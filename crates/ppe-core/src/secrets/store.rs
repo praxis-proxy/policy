@@ -37,6 +37,13 @@ struct CellState {
 /// The shared location a [`SecretRef`] points at.
 struct SecretCell {
     state: ArcSwap<CellState>,
+    /// Newest refresh ticket that committed a value to this cell.
+    ///
+    /// Store-wide `RefreshGate::applied` orders provider health. Per-cell
+    /// tickets let an older refresh still publish a binding that no newer
+    /// refresh has committed, which is what keeps a cancelled newer pass from
+    /// leaving another credential stale.
+    applied: AtomicU64,
 }
 
 impl SecretCell {
@@ -46,6 +53,7 @@ impl SecretCell {
                 value,
                 generation: 0,
             }),
+            applied: AtomicU64::new(0),
         }
     }
 
@@ -64,6 +72,30 @@ impl SecretCell {
             generation: current.generation + 1,
         }));
         true
+    }
+
+    /// Commit `value` when `ticket` is at least as new as this cell's last
+    /// outcome. Returns whether the bytes changed.
+    fn commit_if_current(&self, ticket: u64, value: Zeroizing<String>) -> Option<bool> {
+        let applied = self.applied.load(AtomicOrdering::Acquire);
+        if ticket < applied {
+            return None;
+        }
+        let changed = self.replace_if_changed(value);
+        if ticket > applied {
+            self.applied.store(ticket, AtomicOrdering::Release);
+        }
+        Some(changed)
+    }
+
+    /// Record that `ticket` observed an outcome for this binding without
+    /// changing its bytes (a failed re-read). An older success must not write
+    /// after that.
+    fn observe_if_current(&self, ticket: u64) {
+        let applied = self.applied.load(AtomicOrdering::Acquire);
+        if ticket > applied {
+            self.applied.store(ticket, AtomicOrdering::Release);
+        }
     }
 }
 
@@ -104,6 +136,15 @@ impl fmt::Debug for SecretSnapshot {
     }
 }
 
+/// Staged bytes a [`SecretRef`] exposes until the shared cell catches up.
+#[derive(Clone)]
+struct PendingView {
+    bytes: Arc<Zeroizing<String>>,
+    /// Cell generation observed when the pending view was installed. Once the
+    /// cell moves past this, live reads (including refresh rotations) win.
+    at_generation: u64,
+}
+
 /// A handle to one declared value.
 ///
 /// Reads go through the handle, so the holder sees whatever the last refresh
@@ -112,6 +153,7 @@ impl fmt::Debug for SecretSnapshot {
 #[derive(Clone)]
 pub struct SecretRef {
     cell: Arc<SecretCell>,
+    pending: Option<PendingView>,
 }
 
 impl SecretRef {
@@ -122,7 +164,29 @@ impl SecretRef {
     /// rather than as a one-time fetch.
     #[must_use]
     pub fn get(&self) -> Zeroizing<String> {
-        self.cell.state.load().value.clone()
+        let state = self.cell.state.load();
+        if let Some(pending) = &self.pending
+            && state.generation == pending.at_generation
+        {
+            return (*pending.bytes).clone();
+        }
+        state.value.clone()
+    }
+
+    /// A handle that exposes `bytes` until the shared cell's generation moves.
+    ///
+    /// Used when a reload publishes a runtime before applying staged cell
+    /// writes, so the new key view can read validated bytes immediately.
+    #[must_use]
+    pub(crate) fn with_pending(cell: Arc<SecretCell>, bytes: Zeroizing<String>) -> Self {
+        let at_generation = cell.state.load().generation;
+        Self {
+            cell,
+            pending: Some(PendingView {
+                bytes: Arc::new(bytes),
+                at_generation,
+            }),
+        }
     }
 
     /// A handle to a fixed value, for tests that need a secret without a
@@ -131,6 +195,7 @@ impl SecretRef {
     pub(crate) fn fixed(value: &str) -> Self {
         Self {
             cell: Arc::new(SecretCell::new(Zeroizing::new(value.to_owned()))),
+            pending: None,
         }
     }
 
@@ -147,6 +212,14 @@ impl SecretRef {
     #[must_use]
     pub fn snapshot(&self) -> SecretSnapshot {
         let state = self.cell.state.load();
+        if let Some(pending) = &self.pending
+            && state.generation == pending.at_generation
+        {
+            return SecretSnapshot {
+                value: (*pending.bytes).clone(),
+                generation: state.generation,
+            };
+        }
         SecretSnapshot {
             value: state.value.clone(),
             generation: state.generation,
@@ -188,6 +261,9 @@ pub struct ProviderFailure {
     /// What the provider reported. Carries neither the value nor the
     /// credentials the provider used to read it, per [`SecretProvider`].
     pub reason: String,
+    /// Monotonic observation order for merge decisions. UTC timestamps stay
+    /// for reporting; this distinguishes equal or clock-adjusted times.
+    observed: u64,
 }
 
 /// How one provider's refreshes have been going.
@@ -310,65 +386,160 @@ impl ReloadedSecrets {
             .map(|binding| binding.cell.state.load().value.len())
     }
 
-    /// A handle to a replacement binding, or `None` if it is undeclared.
-    ///
-    /// Retained bindings expose their previous bytes until publication.
-    pub(crate) fn secret(&self, name: &str) -> Option<SecretRef> {
-        self.store.secret(name)
+    /// A handle that reads validated staged bytes when the cell still holds
+    /// the pre-publication generation.
+    pub(crate) fn secret_with_staged(&self, name: &str) -> Option<SecretRef> {
+        let binding = self.store.values.get(name)?;
+        if let Some((_, _, value)) = self.updates.iter().find(|(n, _, _)| n == name) {
+            return Some(SecretRef::with_pending(
+                Arc::clone(&binding.cell),
+                value.clone(),
+            ));
+        }
+        Some(SecretRef {
+            cell: Arc::clone(&binding.cell),
+            pending: None,
+        })
     }
 
-    /// Commit staged values and return the replacement store.
+    /// Merge health and return the replacement without writing shared cells.
     ///
     /// Call only after accepting the reload. Hold `previous`'s refresh lock
-    /// until the replacement is installed.
-    pub(crate) fn publish(mut self, previous: Option<&SecretStore>) -> SecretStore {
+    /// until the replacement is installed. Apply staged cell writes with
+    /// [`SharedPublication::apply_staged_cells`] only after the replacement
+    /// runtime is published, so an old snapshot cannot capture staged
+    /// provenance bytes before the swap.
+    pub(crate) fn publish(self, previous: Option<&SecretStore>) -> PublishedSecrets {
+        let ReloadedSecrets {
+            reused_health,
+            store,
+            updates,
+            ..
+        } = self;
         if let Some(previous) = previous {
-            for reused in &self.reused_health {
+            for reused in &reused_health {
                 if let Some(source) = previous.health.get(&reused.name)
-                    && let Some(target) = self.store.health.get(&reused.name)
+                    && let Some(target) = store.health.get(&reused.name)
                 {
                     let current = source.load_full();
-                    if let Some(confirmed_at) = reused.confirmed_at {
+                    let serves = store
+                        .values
+                        .values()
+                        .any(|binding| binding.provider_name == reused.name);
+                    if !serves {
+                        // Declared but no remaining bindings: nothing left to
+                        // confirm, so clear failing while keeping outage history.
                         target.store(Arc::new(ProviderHealth {
-                            last_success: Some(
-                                current
-                                    .last_success
-                                    .map_or(confirmed_at, |at| at.max(confirmed_at)),
-                            ),
+                            last_success: current.last_success,
                             last_failure: current.last_failure.clone(),
-                            failing: current.failing
-                                && current
-                                    .last_failure
-                                    .as_ref()
-                                    .is_some_and(|failure| failure.at > confirmed_at),
+                            failing: false,
                         }));
-                    } else {
-                        target.store(current);
+                        continue;
+                    }
+                    match (reused.confirmed_at, reused.confirmed_observed) {
+                        (Some(confirmed_at), Some(confirmed_observed)) => {
+                            // Staged confirmation is for the replacement's
+                            // bindings. A refresh of the previous store may have
+                            // confirmed a different reference; do not credit that
+                            // timestamp to the new binding set. Observation order,
+                            // not wall-clock, decides whether a failure landed
+                            // after this confirmation.
+                            target.store(Arc::new(ProviderHealth {
+                                last_success: Some(confirmed_at),
+                                last_failure: current.last_failure.clone(),
+                                failing: current.failing
+                                    && current.last_failure.as_ref().is_some_and(|failure| {
+                                        failure.observed > confirmed_observed
+                                    }),
+                            }));
+                        },
+                        _ => target.store(current),
                     }
                 }
             }
         }
-        for (_, cell, value) in self.updates.drain(..) {
+        PublishedSecrets {
+            store,
+            updates,
+            #[cfg(test)]
+            reused_health,
+        }
+    }
+}
+
+/// A replacement store whose shared-cell writes are still pending.
+pub(crate) struct PublishedSecrets {
+    store: SecretStore,
+    updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
+    /// Retained for tests that inspect staged confirmation times.
+    #[cfg(test)]
+    reused_health: Vec<ReusedHealth>,
+}
+
+impl PublishedSecrets {
+    /// Wrap the replacement for installation. Carried cells still expose
+    /// previous bytes until [`SharedPublication::apply_staged_cells`].
+    #[must_use]
+    pub(crate) fn share(self) -> SharedPublication {
+        let store = Arc::new(self.store);
+        SharedPublication {
+            store,
+            updates: self.updates,
+        }
+    }
+
+    /// Apply any staged writes and take the owned store.
+    ///
+    /// Used by the first resolve, which never shares the store before
+    /// publication completes.
+    #[must_use]
+    pub(crate) fn finish(self) -> SecretStore {
+        for (_, cell, value) in self.updates {
             cell.replace_if_changed(value);
         }
         self.store
     }
 }
 
+/// An installed replacement whose staged cell writes are still pending.
+pub(crate) struct SharedPublication {
+    store: Arc<SecretStore>,
+    updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
+}
+
+impl SharedPublication {
+    /// The replacement store already published to readers.
+    #[must_use]
+    pub(crate) fn store(&self) -> Arc<SecretStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// Write staged values into the shared cells they were retained against.
+    ///
+    /// Visible through every `Arc` of this store and through any
+    /// [`SecretRef`] that already pointed at those cells.
+    pub(crate) fn apply_staged_cells(self) {
+        for (_, cell, value) in self.updates {
+            cell.replace_if_changed(value);
+        }
+    }
+}
+
 struct ReusedHealth {
     name: String,
     confirmed_at: Option<DateTime<Utc>>,
+    confirmed_observed: Option<u64>,
 }
 
 /// Serializes refresh publication.
 ///
 /// Shared by stores that share cells. The mutex is not held across a provider
-/// read. `applied` is the newest refresh that has published a value or health
-/// outcome, so an older read cannot replace it or hide a later failure.
+/// read. Health outcome ordering is per-provider on the store.
+/// `observations` orders health merges across wall-clock ties.
 struct RefreshGate {
     lock: Mutex<()>,
     next: AtomicU64,
-    applied: AtomicU64,
+    observations: AtomicU64,
 }
 
 impl RefreshGate {
@@ -376,8 +547,12 @@ impl RefreshGate {
         Arc::new(Self {
             lock: Mutex::new(()),
             next: AtomicU64::new(0),
-            applied: AtomicU64::new(0),
+            observations: AtomicU64::new(0),
         })
+    }
+
+    fn observe(&self) -> u64 {
+        self.observations.fetch_add(1, AtomicOrdering::AcqRel) + 1
     }
 }
 
@@ -395,6 +570,10 @@ pub struct SecretStore {
     /// a host alarming on a name can tell "declared and idle" from "not
     /// declared".
     health: HashMap<String, ArcSwap<ProviderHealth>>,
+    /// Newest refresh ticket that recorded a health outcome for each provider.
+    /// Per-provider so a success for `aa` cannot block recovery recording for
+    /// `zz`.
+    provider_applied: HashMap<String, AtomicU64>,
     /// Serializes refreshes so two callers cannot interleave publication, and
     /// so a slow refresh does not overwrite a newer one. Stores that share
     /// cells after a reload share one gate. The lock is not held across a
@@ -427,7 +606,8 @@ impl SecretStore {
     ) -> Result<Self, SecretResolveError> {
         Ok(Self::resolve_replacing(config, registry, None)
             .await?
-            .publish(None))
+            .publish(None)
+            .finish())
     }
 
     /// Resolve `config`, retaining bindings whose provider and reference are
@@ -490,8 +670,9 @@ impl SecretStore {
         let mut values = HashMap::new();
         let mut updates = Vec::new();
         let mut carried = 0;
-        let mut confirmed_at = HashMap::new();
+        let mut confirmed_at: HashMap<&str, (DateTime<Utc>, u64)> = HashMap::new();
         let mut unread_providers = HashSet::new();
+        let gate = previous.map_or_else(RefreshGate::new, |previous| Arc::clone(&previous.gate));
         let mut declared_values: Vec<_> = config.values.iter().collect();
         declared_values.sort_by(|a, b| a.0.cmp(b.0));
         for (name, declared) in declared_values {
@@ -535,7 +716,7 @@ impl SecretStore {
                                 provider: declared.provider.clone(),
                                 source,
                             })?;
-                    confirmed_at.insert(declared.provider.as_str(), Utc::now());
+                    confirmed_at.insert(declared.provider.as_str(), (Utc::now(), gate.observe()));
                     updates.push((name.clone(), Arc::clone(&cell), value));
                 }
                 cell
@@ -548,7 +729,7 @@ impl SecretStore {
                         provider: declared.provider.clone(),
                         source,
                     })?;
-                confirmed_at.insert(declared.provider.as_str(), Utc::now());
+                confirmed_at.insert(declared.provider.as_str(), (Utc::now(), gate.observe()));
                 Arc::new(SecretCell::new(value))
             };
             values.insert(
@@ -567,6 +748,7 @@ impl SecretStore {
         // from observing the replacement's later refreshes.
         let resolved_at = Utc::now();
         let mut health = HashMap::new();
+        let mut provider_applied = HashMap::new();
         for name in providers.keys() {
             health.insert(
                 name.clone(),
@@ -576,21 +758,29 @@ impl SecretStore {
                     failing: false,
                 }),
             );
+            provider_applied.insert(name.clone(), AtomicU64::new(0));
         }
-
-        let gate = previous.map_or_else(RefreshGate::new, |previous| Arc::clone(&previous.gate));
 
         Ok(ReloadedSecrets {
             reused_health: reused_provider
                 .into_iter()
                 .filter_map(|(name, reused)| {
                     reused.then(|| {
-                        let confirmed_at = if unread_providers.contains(name.as_str()) {
-                            None
+                        let (confirmed_at, confirmed_observed) = if unread_providers
+                            .contains(name.as_str())
+                        {
+                            (None, None)
                         } else {
-                            confirmed_at.get(name.as_str()).copied()
+                            confirmed_at
+                                .get(name.as_str())
+                                .copied()
+                                .map_or((None, None), |(at, observed)| (Some(at), Some(observed)))
                         };
-                        ReusedHealth { name, confirmed_at }
+                        ReusedHealth {
+                            name,
+                            confirmed_at,
+                            confirmed_observed,
+                        }
                     })
                 })
                 .collect(),
@@ -598,6 +788,7 @@ impl SecretStore {
                 declared: config.clone(),
                 values,
                 health,
+                provider_applied,
                 gate,
                 retired: Arc::new(AtomicBool::new(false)),
             },
@@ -613,6 +804,7 @@ impl SecretStore {
             declared: SecretsConfig::default(),
             values: HashMap::new(),
             health: HashMap::new(),
+            provider_applied: HashMap::new(),
             gate: RefreshGate::new(),
             retired: Arc::new(AtomicBool::new(false)),
         }
@@ -640,6 +832,7 @@ impl SecretStore {
     pub fn secret(&self, name: &str) -> Option<SecretRef> {
         self.values.get(name).map(|binding| SecretRef {
             cell: Arc::clone(&binding.cell),
+            pending: None,
         })
     }
 
@@ -725,69 +918,76 @@ impl SecretStore {
             self.gate.next.fetch_add(1, AtomicOrdering::AcqRel) + 1
         };
 
-        let mut by_provider: BTreeMap<
-            &str,
-            Vec<(&str, Arc<SecretCell>, Arc<dyn SecretProvider>, String)>,
-        > = BTreeMap::new();
+        let mut by_provider: BTreeMap<&str, Vec<(&str, &Binding)>> = BTreeMap::new();
         for (name, binding) in &self.values {
             by_provider
                 .entry(binding.provider_name.as_str())
                 .or_default()
-                .push((
-                    name.as_str(),
-                    Arc::clone(&binding.cell),
-                    Arc::clone(&binding.provider),
-                    binding.reference.clone(),
-                ));
+                .push((name.as_str(), binding));
         }
 
         let mut report = RefreshReport::default();
         for (provider_name, mut bound) in by_provider {
-            bound.sort_unstable_by_key(|(name, _, _, _)| *name);
+            bound.sort_unstable_by_key(|(name, _)| *name);
             // The first failure, since one is enough to make the provider's
             // values unconfirmed and the report carries them all anyway.
             let mut failure: Option<String> = None;
             let mut pending_failures = Vec::new();
-            for (name, cell, provider, reference) in bound {
-                match provider.get_secret(&reference).await {
+            for (name, binding) in bound {
+                match binding.provider.get_secret(&binding.reference).await {
                     Ok(value) => {
                         let _guard = self.gate.lock.lock().await;
-                        if self.retired.load(AtomicOrdering::Acquire)
-                            || ticket < self.gate.applied.load(AtomicOrdering::Acquire)
-                        {
+                        if self.retired.load(AtomicOrdering::Acquire) {
                             return report;
                         }
-                        if cell.replace_if_changed(value) {
-                            report.updated.push(name.to_owned());
-                        } else {
-                            report.unchanged += 1;
-                        }
-                        let applied = self.gate.applied.load(AtomicOrdering::Acquire);
-                        if ticket > applied {
-                            self.gate.applied.store(ticket, AtomicOrdering::Release);
+                        // Per-cell ordering: a newer refresh that committed a
+                        // different binding must not block this one.
+                        match binding.cell.commit_if_current(ticket, value) {
+                            None => {},
+                            Some(true) => report.updated.push(name.to_owned()),
+                            Some(false) => report.unchanged += 1,
                         }
                     },
                     Err(source) => {
                         if failure.is_none() {
                             failure = Some(format!("{source}"));
                         }
-                        pending_failures.push(SecretResolveError {
-                            secret: name.to_owned(),
-                            provider: provider_name.to_owned(),
-                            source,
-                        });
+                        pending_failures.push((
+                            Arc::clone(&binding.cell),
+                            SecretResolveError {
+                                secret: name.to_owned(),
+                                provider: provider_name.to_owned(),
+                                source,
+                            },
+                        ));
                     },
                 }
             }
             let _guard = self.gate.lock.lock().await;
-            if self.retired.load(AtomicOrdering::Acquire)
-                || ticket < self.gate.applied.load(AtomicOrdering::Acquire)
-            {
+            if self.retired.load(AtomicOrdering::Acquire) {
                 return report;
             }
-            self.gate.applied.store(ticket, AtomicOrdering::Release);
+            // Per-provider ordering: a newer outcome for `aa` must not block
+            // recording recovery for `zz`, but still blocks an older pass for
+            // the same provider from clearing a newer failure.
+            let provider_applied = self
+                .provider_applied
+                .get(provider_name)
+                .map(|slot| slot.load(AtomicOrdering::Acquire))
+                .unwrap_or(0);
+            if ticket < provider_applied {
+                continue;
+            }
+            for (cell, _) in &pending_failures {
+                cell.observe_if_current(ticket);
+            }
+            if let Some(slot) = self.provider_applied.get(provider_name) {
+                slot.store(ticket, AtomicOrdering::Release);
+            }
             self.record_refresh(provider_name, failure);
-            report.failed.extend(pending_failures);
+            report
+                .failed
+                .extend(pending_failures.into_iter().map(|(_, error)| error));
         }
         report
     }
@@ -814,7 +1014,11 @@ impl SecretStore {
             },
             Some(reason) => ProviderHealth {
                 last_success: current.last_success,
-                last_failure: Some(ProviderFailure { at: now, reason }),
+                last_failure: Some(ProviderFailure {
+                    at: now,
+                    reason,
+                    observed: self.gate.observe(),
+                }),
                 failing: true,
             },
         };
@@ -860,10 +1064,13 @@ pub(crate) fn fixed(name: &str, value: &str) -> SecretStore {
             cell: Arc::new(SecretCell::new(Zeroizing::new(value.to_owned()))),
         },
     );
+    let mut provider_applied = HashMap::new();
+    provider_applied.insert("fixed".to_owned(), AtomicU64::new(0));
     SecretStore {
         declared: SecretsConfig::default(),
         values,
         health: HashMap::new(),
+        provider_applied,
         gate: RefreshGate::new(),
         retired: Arc::new(AtomicBool::new(false)),
     }
@@ -956,10 +1163,13 @@ mod tests {
                 failing: false,
             }),
         );
+        let mut provider_applied = HashMap::new();
+        provider_applied.insert("scripted".to_owned(), AtomicU64::new(0));
         SecretStore {
             declared: SecretsConfig::default(),
             values,
             health,
+            provider_applied,
             gate: RefreshGate::new(),
             retired: Arc::new(AtomicBool::new(false)),
         }
@@ -1001,7 +1211,8 @@ values:
         )
         .await
         .expect("the provider is rebuilt")
-        .publish(Some(&first));
+        .publish(Some(&first))
+        .finish();
 
         first.retire();
         provider.set("stale-from-old-refresh");
@@ -1188,10 +1399,13 @@ values:
                 failing: false,
             }),
         );
+        let mut provider_applied = HashMap::new();
+        provider_applied.insert("scripted".to_owned(), AtomicU64::new(0));
         let store = Arc::new(SecretStore {
             declared: SecretsConfig::default(),
             values,
             health,
+            provider_applied,
             gate: RefreshGate::new(),
             retired: Arc::new(AtomicBool::new(false)),
         });
@@ -1254,6 +1468,132 @@ values:
         assert_eq!(handle.generation(), 0);
     }
 
+    /// A newer refresh that commits `aa` and is then cancelled must not stop
+    /// an older pass from publishing `zz`, which the newer pass never wrote.
+    #[tokio::test]
+    async fn a_cancelled_newer_refresh_does_not_leave_another_binding_stale() {
+        struct PauseEachRead {
+            answer: std::sync::Mutex<String>,
+            first_entered: tokio::sync::Notify,
+            first_release: tokio::sync::Notify,
+            second_entered: tokio::sync::Notify,
+            reads: AtomicU64,
+        }
+
+        #[async_trait]
+        impl SecretProvider for PauseEachRead {
+            async fn get_secret(&self, _reference: &str) -> Result<Zeroizing<String>, SecretError> {
+                let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+                let value = self.answer.lock().expect("not poisoned").clone();
+                if read == 1 {
+                    self.first_entered.notify_one();
+                    self.first_release.notified().await;
+                } else if read == 2 {
+                    self.second_entered.notify_one();
+                    // Cancelled while waiting — never released.
+                    std::future::pending::<()>().await;
+                }
+                Ok(Zeroizing::new(value))
+            }
+        }
+
+        let aa = Scripted::new("fresh-a");
+        let zz = Arc::new(PauseEachRead {
+            answer: std::sync::Mutex::new("fresh-z".to_owned()),
+            first_entered: tokio::sync::Notify::new(),
+            first_release: tokio::sync::Notify::new(),
+            second_entered: tokio::sync::Notify::new(),
+            reads: AtomicU64::new(0),
+        });
+        let mut store = store_over_value(Arc::clone(&aa), "stale-a");
+        store
+            .values
+            .get_mut("api_key")
+            .expect("first binding")
+            .provider_name = "aa".to_owned();
+        let aa_health = store.health.remove("scripted").expect("first health");
+        store.health.insert("aa".to_owned(), aa_health);
+        let aa_applied = store
+            .provider_applied
+            .remove("scripted")
+            .expect("first applied");
+        store.provider_applied.insert("aa".to_owned(), aa_applied);
+        store
+            .provider_applied
+            .insert("zz".to_owned(), AtomicU64::new(0));
+        store.health.insert(
+            "zz".to_owned(),
+            ArcSwap::from_pointee(ProviderHealth {
+                failing: false,
+                last_failure: None,
+                last_success: None,
+            }),
+        );
+        store.values.insert(
+            "second_key".to_owned(),
+            Binding {
+                provider: zz.clone(),
+                provider_name: "zz".to_owned(),
+                reference: "ignored".to_owned(),
+                cell: Arc::new(SecretCell::new(Zeroizing::new("stale-z".to_owned()))),
+            },
+        );
+        let store = Arc::new(store);
+        let older = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { store.refresh().await })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            zz.first_entered.notified(),
+        )
+        .await
+        .expect("older refresh pauses on zz after committing aa");
+        assert_eq!(
+            store.value("api_key").expect("binding exists").as_str(),
+            "fresh-a"
+        );
+
+        aa.set("newer-a");
+        let newer = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { store.refresh().await })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            zz.second_entered.notified(),
+        )
+        .await
+        .expect("newer refresh reaches zz after committing aa");
+        assert_eq!(
+            store.value("api_key").expect("binding exists").as_str(),
+            "newer-a",
+            "newer advanced store-wide applied via aa"
+        );
+        assert_eq!(
+            store.value("second_key").expect("binding exists").as_str(),
+            "stale-z",
+            "newer has not committed zz yet"
+        );
+        newer.abort();
+        assert!(newer.await.unwrap_err().is_cancelled());
+
+        zz.first_release.notify_one();
+        let older = tokio::time::timeout(std::time::Duration::from_secs(5), older)
+            .await
+            .expect("older refresh finishes")
+            .expect("older task succeeds");
+        assert!(
+            older.updated.contains(&"second_key".to_owned()),
+            "older must still publish zz when no newer read of zz committed: {older:?}"
+        );
+        assert_eq!(
+            store.value("second_key").expect("binding exists").as_str(),
+            "fresh-z",
+            "a cancelled newer refresh must not leave zz stale"
+        );
+    }
+
     /// Refresh while a consumer reads. Every value the scripted provider
     /// returns names the generation it produces, so a snapshot pairing bytes
     /// with a generation from either side of a refresh fails the invariant.
@@ -1306,7 +1646,10 @@ values:
     #[test]
     fn a_ref_does_not_print_its_value() {
         let cell = Arc::new(SecretCell::new(Zeroizing::new("hunter2".to_owned())));
-        let handle = SecretRef { cell };
+        let handle = SecretRef {
+            cell,
+            pending: None,
+        };
         let printed = format!("{handle:?}");
         assert!(!printed.contains("hunter2"), "{printed}");
     }
@@ -1378,7 +1721,8 @@ values:
         )
         .await
         .expect("the added value resolves")
-        .publish(Some(&first));
+        .publish(Some(&first))
+        .finish();
 
         provider.set("rotated");
         let report = replaced.refresh().await;
@@ -1410,7 +1754,8 @@ values:
         )
         .await
         .expect("the new reference resolves")
-        .publish(Some(&first));
+        .publish(Some(&first))
+        .finish();
 
         assert_eq!(
             handle.get().as_str(),
@@ -1548,7 +1893,7 @@ values:
         .await
         .expect("every active replacement binding is read successfully");
         let guard = first.lock_refresh().await;
-        let next = staged.publish(Some(&first));
+        let next = staged.publish(Some(&first)).finish();
         drop(guard);
         let health = next.provider_health("scripted").expect("provider exists");
         assert_eq!(
@@ -1584,7 +1929,7 @@ values:
             &registry, Some(&first),
         ).await.expect("added binding resolves");
         let guard = first.lock_refresh().await;
-        let next = staged.publish(Some(&first));
+        let next = staged.publish(Some(&first)).finish();
         drop(guard);
         assert_eq!(
             next.provider_health("scripted"),
@@ -1622,7 +1967,7 @@ values:
         assert_eq!(failed.failed.len(), 1);
         let failure = first.provider_health("scripted").expect("provider exists");
         let guard = first.lock_refresh().await;
-        let next = staged.publish(Some(&first));
+        let next = staged.publish(Some(&first)).finish();
         drop(guard);
         let health = next.provider_health("scripted").expect("provider exists");
         assert!(
@@ -1657,7 +2002,7 @@ values:
         let failure = first.provider_health("scripted").expect("provider exists");
         assert!(failure.failing);
         let guard = first.lock_refresh().await;
-        let next = staged.publish(Some(&first));
+        let next = staged.publish(Some(&first)).finish();
         drop(guard);
         assert_eq!(
             next.provider_health("scripted"),
@@ -1671,7 +2016,7 @@ values:
     }
 
     #[tokio::test]
-    async fn replacement_keeps_a_later_success_timestamp() {
+    async fn replacement_confirmation_ignores_a_refresh_of_the_old_reference() {
         let provider = Scripted::new("initial");
         let registry = scripted_registry(Arc::clone(&provider));
         let first = SecretStore::resolve(
@@ -1690,14 +2035,25 @@ values:
         first.refresh().await;
         let latest = first.provider_health("scripted").expect("provider exists");
         let guard = first.lock_refresh().await;
-        let next = staged.publish(Some(&first));
+        let published = staged.publish(Some(&first));
+        let staged_at = published
+            .reused_health
+            .iter()
+            .find(|entry| entry.name == "scripted")
+            .and_then(|entry| entry.confirmed_at)
+            .expect("changed reference confirms the replacement");
+        assert!(
+            latest.last_success.expect("refreshed") > staged_at,
+            "the old store's refresh lands after staged confirmation"
+        );
+        let next = published.finish();
         drop(guard);
         assert_eq!(
             next.provider_health("scripted")
                 .expect("provider exists")
                 .last_success,
-            latest.last_success,
-            "publication must retain a success recorded after staged resolution"
+            Some(staged_at),
+            "a refresh of the old reference must not confirm the new binding"
         );
     }
 
@@ -1724,6 +2080,14 @@ values:
             .provider_name = "aa".to_owned();
         let a_health = store.health.remove("scripted").expect("first health");
         store.health.insert("aa".to_owned(), a_health);
+        let a_applied = store
+            .provider_applied
+            .remove("scripted")
+            .expect("first applied");
+        store.provider_applied.insert("aa".to_owned(), a_applied);
+        store
+            .provider_applied
+            .insert("zz".to_owned(), AtomicU64::new(0));
         store.health.insert(
             "zz".to_owned(),
             ArcSwap::from_pointee(ProviderHealth {
