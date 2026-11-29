@@ -3,6 +3,7 @@
 
 //! Private mechanics shared by HTTP-backed builtin adapters.
 
+mod media_type;
 pub(crate) mod request;
 pub(crate) mod response;
 mod template;
@@ -12,15 +13,38 @@ use praxis_policy_core::metadata_callout::{
     CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorCode,
 };
 
+/// Structure observed in a response, without its values.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ResponseCounts {
+    pub(crate) nodes: u32,
+    pub(crate) rejected_keys: u32,
+}
+
 /// A normalized runtime failure with no source-controlled detail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CalloutFailure {
     code: MetadataCalloutErrorCode,
+    counts: ResponseCounts,
 }
 
 impl CalloutFailure {
     pub(crate) const fn new(code: MetadataCalloutErrorCode) -> Self {
-        Self { code }
+        Self {
+            code,
+            counts: ResponseCounts {
+                nodes: 0,
+                rejected_keys: 0,
+            },
+        }
+    }
+
+    pub(crate) const fn with_counts(mut self, counts: ResponseCounts) -> Self {
+        self.counts = counts;
+        self
+    }
+
+    pub(crate) const fn counts(&self) -> ResponseCounts {
+        self.counts
     }
 
     pub(crate) fn facts(self) -> AcquiredFacts {
