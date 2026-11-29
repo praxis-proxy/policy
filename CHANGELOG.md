@@ -140,6 +140,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
+  shows only the URL scheme and host. User-info, paths, and queries can carry
+  interpolated credentials.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385))
+
 - **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
   expression and type information without serializing metadata values,
   provenance, or normalized source errors into downstream audit records.
