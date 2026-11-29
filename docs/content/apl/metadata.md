@@ -113,17 +113,35 @@ Enable the `metadata-http` Cargo feature and call
 `praxis_policy::install_builtins` to register `kind: metadata/http`. The
 [loaded example](metadata-http.example.yaml) shows a complete source and route.
 
+`require_authenticated` defaults to `true`: without an authenticated subject the
+source makes no call and returns `metadata.subject_required`. The default needs
+a capability that exposes the subject, such as `read_subject`, or the source
+fails to load. Set it to `false` only for a lookup that is safe for anonymous
+callers. The example does so because it looks up the tool, not the caller.
+
 The source fixes scheme, host, and port at load. Templates are allowed only in
 path segments, query values, header values, and whole JSON or form fields. PPE
-encodes each destination in its own context, rejects dot segments and `Host`
-headers, and requires HTTPS unless `request.insecure_http: true` is explicit.
-Each protected template reference requires its matching read capability;
-`meta.*` is unrestricted. Credential interpolation additionally requires the
-source capability, `allow_credential_interpolation: true`, and the exact target
-in `credential_fields`. Raw inbound tokens use
-`raw_credentials.inbound_tokens.<role>.token`; they resolve directly from the
-filtered request extensions and never enter the general policy attribute bag.
-Missing, empty, ambiguous, or unsupported raw credential paths fail closed.
+encodes each destination in its own context, rejects empty and dot segments and
+`Host` headers, and requires HTTPS unless `request.insecure_http: true` is
+explicit. Each protected template reference requires its matching read
+capability; `meta.*` is unrestricted. Credential interpolation additionally
+requires the source capability, `allow_credential_interpolation: true`, and the
+exact target in `credential_fields`. It covers `raw_credentials.*` and the
+inbound `Authorization`, `Cookie`, `Proxy-Authorization`, and `X-API-Key`
+headers. A source cannot see which other headers or query parameters the
+deployment authenticates with, so `read_headers` and `read_query` alone release
+those; do not template them.
+
+A `credential_fields` entry names a destination as `request.query.<name>`,
+`request.headers.<name>`, `request.path_segments[<index>]`,
+`request.form.<name>`, or `request.json` followed by `.<key>` and `[<index>]`
+steps. Quote an empty JSON key, or one containing `.`, `[`, or `]`, as a JSON
+string: `request.json["a.b"]`.
+
+Raw inbound tokens use `raw_credentials.inbound_tokens.<role>.token`; they
+resolve directly from the filtered request extensions and never enter the
+general policy attribute bag. Missing, empty, ambiguous, or unsupported raw
+credential paths fail closed.
 
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and
@@ -142,8 +160,10 @@ host transport. Retry and total-budget behavior belongs to issue #251.
 `CalloutObserver`. It contains only the configured instance, parsed source
 authority, outcome and normalized code, accepted status, cache and stale state,
 credential-interpolation use, bounded response counts, and an optional breaker
-transition. It has no fields for URL paths or queries, headers, bodies, secret
-identifiers or material, response values, or raw upstream error text. Schema
-version `1` is serialized in every event. The builtin emits one event for each
-completed source operation through its observer, including the
-credential-interpolation marker when that escape hatch was used.
+transition. Counts stop where validation stops, so a rejected response reports
+the nodes read and at most one rejected key. It has no fields for URL paths or
+queries, headers, bodies, secret identifiers or material, response values, or
+raw upstream error text. Schema version `1` is serialized in every event. The
+builtin emits one event for each completed source operation through its
+observer, including the credential-interpolation marker when that escape hatch
+was used.
