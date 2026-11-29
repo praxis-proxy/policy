@@ -514,11 +514,14 @@ secrets:
     verifier_token: { provider: local, ref: verifier.token }
 
 plugins:
-  - name: ops-basic
-    kind: identity/basic
-    hooks: [identity.resolve]
+  - name: verifier
+    kind: example/verifier
+    hooks: [cmf.tool_pre_invoke]
     capabilities: [perform_http, read_secret:verifier_token]
 ```
+
+`example/verifier` stands for a kind the host registers. No builtin reads a
+secret this way yet.
 
 The plugin asks for the value once, during initialization, and keeps the
 handle. A host's `refresh_secrets()` reaches that handle, so a rotated value
@@ -528,17 +531,26 @@ takes effect without a restart. Rust plugin authors call
 Two failures are reported separately, because they have different fixes. A
 plugin asking for a value its entry does not grant is told which
 `read_secret:` capability to add. A plugin granted a name that `secrets.values`
-does not declare is told to declare it. A plugin that needs the value fails
-its initialization either way, which stops startup.
+does not declare is told to declare it. If the plugin's own entry lacks a value
+the plugin needs, its initialization fails either way, which stops startup.
 
-The grant is fixed for the life of a plugin instance. A reload that removes it
-builds new instances, and those never receive the handle.
+The grant is fixed for the life of a plugin instance. Changing one takes a new
+engine: build it, load the document, and call `initialize()`. Loading a document
+that declares the same plugin into a running engine is refused.
 
 A route that overrides a plugin's `capabilities` can narrow its secret grants
-but not widen them. A `read_secret:` entry the plugin's own entry lacks is
-ignored, with a warning naming the plugin and the capability. A route that
-drops a grant runs its own instance of the plugin, initialized without that
-handle, because the shared instance already holds it.
+but not widen them. The override replaces the whole list, so repeat each
+`read_secret:` grant the route still needs. A grant the plugin's own entry lacks
+is ignored, with a warning naming the plugin and the capability.
+
+A route that drops a grant runs its own instance of the plugin, initialized
+without that handle, because the shared instance already holds it. Loading warns
+about the drop. The instance is built on the route's first request, so a plugin
+that requires the value fails there rather than at startup, and the route denies
+unless a delegation or elicitation step sets `on_error: continue`.
+
+Identity and rate-limit plugins always run their own entry, which holds the
+secret. An override that drops a grant from one is refused at load.
 
 ### Per-plugin secret sources
 

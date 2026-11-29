@@ -95,8 +95,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `secrets.values` fail as distinct `SecretAccessError` variants, each naming
   its fix. `SecretRef::fixed` is now public under the `test-util` feature, so
   plugin tests can grant a secret without a provider behind it.
+  ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 ### Changed
+
+- **Route capability overrides on delegation and elicitation plugins.** A
+  route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
+  elicitation steps, which ignored it. An override that drops a `read_secret:`
+  grant from an identity or rate-limit plugin is refused at load.
+  Plugin instances built for route overrides are now shut down, with the engine
+  or once a rebuilt route stops using them. ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 - **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
   attempt, shrinks later attempt budgets, and returns
