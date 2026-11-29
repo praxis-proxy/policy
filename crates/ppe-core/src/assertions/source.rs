@@ -345,9 +345,8 @@ impl SourcePath {
     /// during `initialize_with`, under a per-name `read_secret:<name>` grant
     /// that [`Capability`] cannot carry because it names a value. Naming a
     /// capability here would print one in the artifact and tell an operator
-    /// that a plugin holding it could read every secret this path names, which
-    /// is the blanket `read_secrets` grant the secrets work deliberately did
-    /// not ship.
+    /// that a plugin holding it could read every secret this path names. No
+    /// such blanket grant exists.
     #[must_use]
     pub fn capability(&self) -> Option<Capability> {
         match self {

@@ -52,8 +52,7 @@
 // exchanges a name its entry grants (`read_secret:<name>`) for a `SecretRef`
 // during `initialize_with` and keeps it, because the handle is what a refresh
 // reaches; asking again per request would buy nothing. The grant is decided
-// per plugin entry at that point, and a reload that withdraws it builds new
-// instances that never receive the handle.
+// per plugin entry at that point, and withdrawing it takes a new engine.
 //
 // `InitExtensions` is a distinct type rather than an `Extensions` with
 // every slot empty. Handing a plugin a request context when there is no
@@ -507,8 +506,7 @@ impl InitExtensions {
     /// Keep the [`SecretRef`], not what [`SecretRef::get`] returns: the handle
     /// reads through, so a host's `refresh_secrets()` reaches it. Unlike the
     /// HTTP operation, this is offered here only and not at request time. The
-    /// grant is fixed for the life of the plugin instance, and a reload that
-    /// drops it builds a new instance that never receives the handle.
+    /// grant is fixed for the life of the plugin instance.
     ///
     /// ```
     /// use praxis_policy_core::host::{InitExtensions, SecretAccessError};
