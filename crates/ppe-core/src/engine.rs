@@ -4605,10 +4605,9 @@ impl PolicyEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A route cache and any request still running hold their own
             // reference, so a sole owner here means nothing can call it again.
-            let (retired, live) = std::mem::take(&mut *instances)
-                .into_iter()
-                .partition::<Vec<_>, _>(|instance| Arc::strong_count(instance) == 1);
-            *instances = live;
+            let retired: Vec<_> = instances
+                .extract_if(.., |instance| Arc::strong_count(instance) == 1)
+                .collect();
             instances.push(Arc::clone(plugin));
             retired
         };
