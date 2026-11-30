@@ -26,7 +26,7 @@ praxis-policy (facade)
 
 ## Bundled extensions
 
-All nine ship in one published crate, `praxis-policy-builtins`, each behind
+These ship in one published crate, `praxis-policy-builtins`, each behind
 its own feature and reached through the matching feature on the facade rather
 than named directly. See [Builtins](builtins.md).
 
@@ -35,6 +35,7 @@ than named directly. See [Builtins](builtins.md).
 | `jwt` | `plugins::identity_jwt` | `identity/jwt` |
 | `api-key` | `plugins::identity_api_key` | `identity/api-key` |
 | `kubernetes-token-review` | `plugins::identity_kubernetes` | `identity/kubernetes-token-review` |
+| `metadata-http` | `plugins::metadata_http` | `metadata/http` |
 | `oauth` | `plugins::delegator_oauth` | `delegator/oauth` |
 | `elicitation-ciba` | `plugins::elicitation_ciba` | `elicitation/ciba` |
 | `oauth-introspection` | `plugins::oauth_introspection` | `oauth/introspection` |

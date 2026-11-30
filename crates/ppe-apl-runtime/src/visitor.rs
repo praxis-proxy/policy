@@ -86,6 +86,7 @@ use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
 use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
 use praxis_policy_core::identity::HOOK_IDENTITY_RESOLVE;
 use praxis_policy_core::plugin::{PluginConfig, PluginMode};
@@ -1125,6 +1126,7 @@ impl ConfigVisitor for AplConfigVisitor {
             .plugin_registry
             .clone();
         validate_metadata_fetch_sources("global", &compiled, &plugin_registry, mgr)?;
+        validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1447,6 +1449,7 @@ impl ConfigVisitor for AplConfigVisitor {
             // representative — guarding on `idx == 0` keeps it to one pass.
             if idx == 0 {
                 warn_unreferenced_plugin_overrides(&effective);
+                validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -1879,6 +1882,7 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
             .into_iter()
             .collect();
     referenced.extend(crate::dispatch_plan::collect_delegate_plugin_names(route));
+    referenced.extend(crate::dispatch_plan::collect_elicit_plugin_names(route));
     referenced.extend(crate::dispatch_plan::collect_fetch_plugin_names(route));
     for name in route.plugin_overrides.keys() {
         if !referenced.contains(name) {
@@ -1890,6 +1894,53 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
             );
         }
     }
+}
+
+/// Refuse an override that drops a secret grant where the drop cannot apply.
+///
+/// Identity and rate-limit plugins run outside the route's dispatch plan, as
+/// the instance that already holds the secret. Elsewhere the drop applies, but
+/// a plugin that needs the secret fails only once the route is first called,
+/// so it is reported here.
+fn validate_secret_narrowing(
+    location: &str,
+    route: &CompiledRoute,
+    registry: &PluginRegistry,
+) -> Result<(), VisitorError> {
+    for (name, plugin_override) in &route.plugin_overrides {
+        let (Some(capabilities), Some(declared)) =
+            (&plugin_override.capabilities, registry.get(name))
+        else {
+            continue;
+        };
+        for grant in declared
+            .capabilities
+            .iter()
+            .filter(|grant| grant.starts_with(SECRET_CAPABILITY_PREFIX))
+            .filter(|grant| !capabilities.contains(grant))
+        {
+            if let Some(hook) = declared
+                .hooks
+                .iter()
+                .find(|hook| hook.as_str() == HOOK_IDENTITY_RESOLVE || is_rate_limit_hook(hook))
+            {
+                return Err(format!(
+                    "{location}: the `plugins:` override of `{name}` drops `{grant}`, but \
+                     `{hook}` always runs the plugin's own entry, which holds that secret; list \
+                     the grant in the override, or use a separate plugin entry without it"
+                )
+                .into());
+            }
+            tracing::warn!(
+                plugin = %name,
+                route = %location,
+                capability = %grant,
+                "override drops a secret grant; if the plugin requires that secret, its steps \
+                 on this route will fail",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Strip the engine wiring keys

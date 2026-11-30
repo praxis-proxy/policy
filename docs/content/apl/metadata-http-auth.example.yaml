@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+engine_settings:
+  dispatch: policy
+
+secrets:
+  providers:
+    local: { kind: file, base_dir: /etc/ppe/secrets }
+  values:
+    account-api-token: { provider: local, ref: account-api.token }
+
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    mode: sequential
+    on_error: fail
+    capabilities: [perform_http, read_secret:account-api-token]
+    config:
+      require_authenticated: false
+      request:
+        method: GET
+        url: https://metadata.example
+        path_segments: [v1, accounts, "{meta.entity_name}"]
+      auth:
+        kind: shared_secret
+        scheme: bearer
+        secret: account-api-token
+
+routes:
+  - tool: check_account
+    authorization:
+      pre_invocation:
+        - "fetch(account_status)"
+        - "require(metadata.account_status.active)"

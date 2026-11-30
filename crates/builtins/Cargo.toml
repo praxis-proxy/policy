@@ -24,6 +24,7 @@ features = [
   "api-key",
   "basic",
   "kubernetes-token-review",
+  "metadata-http",
   "oauth",
   "delegator-vault",
   "elicitation-ciba",
@@ -68,6 +69,14 @@ kubernetes-token-review = [
   "_token_lookup",
   "_validation",
   "dep:base64",
+]
+metadata-http = [
+  "_engine-core",
+  "_engine-apl-core",
+  "_engine-apl-cmf",
+  "_plugins",
+  "dep:base64",
+  "dep:url",
 ]
 # RFC 7617 Basic authentication. `base64` decodes the credential and
 # `unicode-normalization` NFC-folds the user-id before it is used as an index
@@ -171,6 +180,7 @@ arc-swap = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -204,12 +214,10 @@ openssl = { workspace = true, optional = true }
 
 # --- jwt, basic, oauth, elicitation-ciba, oauth-introspection ----------------
 
-# `base64` for the peek-at-iss helpers in the JWT resolver and the
-# introspection plugin, the RFC 7617 credential decode in the Basic resolver,
-# the read-only `act` claim interop check in the OAuth delegator, and the
-# approver-claim decode in CIBA. None of them verifies a signature with it.
-# jsonwebtoken 11 still
-# pulls 0.22, so both versions sit in the tree until it catches up.
+# `base64` for the peek-at-iss helpers in the JWT resolver and introspection
+# plugin, the RFC 7617 credential decode in the Basic resolver, the read-only
+# `act` claim interop check in the OAuth delegator, and the approver-claim decode
+# in CIBA. None of them verifies a signature with it.
 base64 = { workspace = true, optional = true }
 
 # --- basic -------------------------------------------------------------------
@@ -319,7 +327,7 @@ stacker = { version = "0.1", optional = true }
 #     credential is fresh enough").
 # `json` and `bytes` are deliberately off — APL marshals JSON at its
 # own layer, and CEL bytes ops aren't needed for ABAC predicates.
-cel = { version = "0.15.0", optional = true, default-features = false, features = [
+cel = { version = "0.16.0", optional = true, default-features = false, features = [
   "regex",
   "chrono",
 ] }
@@ -346,7 +354,7 @@ cel = { version = "0.15.0", optional = true, default-features = false, features 
 # it, which requires a newer Rust version than this workspace's 1.92 MSRV.
 # The resolver reads files itself and uses regorus's core engine API. This also
 # leaves the std-only `rand.intn` builtin unavailable to policies.
-regorus = { version = "0.13", optional = true, default-features = false, features = [
+regorus = { version = "0.15", optional = true, default-features = false, features = [
   "arc",
   "rvm",
   "regex",
@@ -468,6 +476,11 @@ required-features = ["basic"]
 name = "token_review"
 path = "tests/token_review/main.rs"
 required-features = ["kubernetes-token-review"]
+
+[[test]]
+name = "metadata_http"
+path = "tests/metadata_http/main.rs"
+required-features = ["metadata-http"]
 
 [[test]]
 name = "oauth"

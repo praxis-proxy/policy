@@ -275,6 +275,17 @@ impl AcquiredFacts {
         self
     }
 
+    /// State how this evaluation obtained the record.
+    ///
+    /// For a source returning a copy of a retained record, whose own
+    /// disposition never changes.
+    #[must_use]
+    pub const fn with_cache(mut self, cache: MetadataCacheDisposition) -> Self {
+        self.cache = cache;
+        self.stale = matches!(cache, MetadataCacheDisposition::Stale);
+        self
+    }
+
     /// Mark a successful record as an explicitly permitted stale value.
     #[must_use]
     pub const fn with_stale(mut self) -> Self {

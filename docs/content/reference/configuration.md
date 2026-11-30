@@ -472,9 +472,12 @@ The optional `namespace` is sent as `X-Vault-Namespace` on login, renewal, and
 KV reads.
 
 In-cluster Vault (Kubernetes service DNS, RFC 1918) is refused by the
-bundled `HyperTransport` unless the host builds it with
-`with_allow_private_destinations`. A proxy injecting its own transport
-already chose an egress policy.
+bundled `HyperTransport` unless the host permits it with
+`with_private_destinations`, which names a host, its ports, and the networks it
+may resolve to. Every other private address stays refused, and link-local and
+cloud metadata addresses must each be named exactly. The list is host code: a
+policy document cannot extend it. `with_allow_private_destinations` permits all
+of them. A proxy injecting its own transport already chose an egress policy.
 
 <!-- validate: fragment -->
 ```yaml
@@ -565,6 +568,60 @@ Rotating the bytes behind an existing reference is unaffected: that is what
 A host that reloads by constructing a new engine, loading the document into it,
 and calling `initialize()` sees none of this, since nothing is resolved yet at
 load time.
+
+### Reading a secret from a plugin
+
+A plugin reads a declared value only when its own entry grants it by name,
+with one `read_secret:<name>` capability per value. Declaring a value in
+`secrets.values` grants it to nobody, and there is no capability granting every
+secret at once.
+
+<!-- validate: fragment -->
+```yaml
+secrets:
+  providers:
+    local: { kind: file, base_dir: /etc/ppe }
+  values:
+    verifier_token: { provider: local, ref: verifier.token }
+
+plugins:
+  - name: verifier
+    kind: example/verifier
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [perform_http, read_secret:verifier_token]
+```
+
+`example/verifier` stands for a kind the host registers. Among the builtins,
+`metadata/http` reads its `auth.secret` this way.
+
+The plugin asks for the value once, during initialization, and keeps the
+handle. A host's `refresh_secrets()` reaches that handle, so a rotated value
+takes effect without a restart. Rust plugin authors call
+`InitExtensions::resolve_secret(name)` from `initialize_with`.
+
+Two failures are reported separately, because they have different fixes. A
+plugin asking for a value its entry does not grant is told which
+`read_secret:` capability to add. A plugin granted a name that `secrets.values`
+does not declare is told to declare it. If the plugin's own entry lacks a value
+the plugin needs, its initialization fails either way, which stops startup.
+
+The grant is fixed for the life of a plugin instance. Changing one takes a new
+engine: build it, load the document, and call `initialize()`. Loading a document
+that declares the same plugin into a running engine is refused.
+
+A route that overrides a plugin's `capabilities` can narrow its secret grants
+but not widen them. The override replaces the whole list, so repeat each
+`read_secret:` grant the route still needs. A grant the plugin's own entry lacks
+is ignored, with a warning naming the plugin and the capability.
+
+A route that drops a grant runs its own instance of the plugin, initialized
+without that handle, because the shared instance already holds it. Loading warns
+about the drop. The instance is built on the route's first request, so a plugin
+that requires the value fails there rather than at startup, and the route denies
+unless a delegation or elicitation step sets `on_error: continue`.
+
+Identity and rate-limit plugins always run their own entry, which holds the
+secret. An override that drops a grant from one is refused at load.
 
 ### Per-plugin secret sources
 
