@@ -35,14 +35,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `kind: metadata/http`, which builds static-authority GET and POST requests
   from capability-filtered policy context through the host HTTP transport.
   Context-specific encoding, method-safe retries within a total budget, strict
-  status and media checks, duplicate-aware JSON parsing, and hard byte and structural ceilings
-  keep acquired facts bounded and atomic. Bearer, custom-header, and Basic
-  authentication attach a granted top-level secret and follow its rotation.
-  An optional bounded cache partitions responses by principal, tenant, and
-  credential.
+  status and media checks, duplicate-aware JSON parsing, and hard byte and
+  structural ceilings keep acquired facts bounded and atomic. Bearer,
+  custom-header, and Basic authentication attach a granted top-level secret and
+  follow its rotation. An optional bounded cache partitions responses by
+  principal, tenant, and credential. Callout audit events report
+  `cache_key_exemptions`, and `AcquiredFacts::with_cache` stamps how an
+  evaluation obtained a record.
   ([#248](https://github.com/praxis-proxy/policy/issues/248),
   [#249](https://github.com/praxis-proxy/policy/issues/249),
   [#250](https://github.com/praxis-proxy/policy/issues/250),
+  [#251](https://github.com/praxis-proxy/policy/issues/251),
   [#252](https://github.com/praxis-proxy/policy/issues/252),
   [#372](https://github.com/praxis-proxy/policy/issues/372))
 
