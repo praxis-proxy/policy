@@ -335,6 +335,33 @@ async fn a_listed_name_resolving_outside_its_networks_is_refused() {
 }
 
 #[tokio::test]
+async fn the_later_private_destination_setting_applies() {
+    let mut server = mockito::Server::new_async().await;
+    server.mock("GET", "/").expect(2).create_async().await;
+    let port = server.socket_address().port();
+    let url = format!("http://localhost:{port}/");
+    let list = |networks| {
+        let entry = PrivateDestination::new("localhost", &[port], networks).expect("entry");
+        PrivateDestinations::new([entry]).expect("list")
+    };
+
+    let narrowed = local_transport().with_private_destinations(list(&["10.0.0.0/8"]));
+    assert_rejected(&narrowed, &url).await;
+    let reopened = narrowed.with_allow_private_destinations();
+    reopened
+        .execute(HttpRequest::get(&url))
+        .await
+        .expect("the global opt-out is the later setting");
+    let replaced = reopened.with_private_destinations(list(&["127.0.0.0/8", "::1"]));
+    replaced
+        .execute(HttpRequest::get(&url))
+        .await
+        .expect("a new list applies after the pool was built");
+    let emptied = replaced.with_private_destinations(PrivateDestinations::default());
+    assert_rejected(&emptied, &url).await;
+}
+
+#[tokio::test]
 async fn a_redirect_from_a_permitted_destination_is_not_followed() {
     let mut other = mockito::Server::new_async().await;
     let target = other.mock("GET", "/").expect(0).create_async().await;

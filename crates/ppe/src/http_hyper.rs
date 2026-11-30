@@ -218,6 +218,7 @@ impl HyperTransport {
     #[must_use]
     pub fn with_allow_private_destinations(mut self) -> Self {
         self.allow_private_destinations = true;
+        self.client = OnceLock::new();
         self
     }
 
@@ -225,7 +226,8 @@ impl HyperTransport {
     ///
     /// For an `IdP`, Vault or metadata source on a private address. The check
     /// is on the address dialled, so a listed name that resolves outside its
-    /// networks is refused.
+    /// networks is refused. Replaces an earlier list, and undoes
+    /// [`Self::with_allow_private_destinations`]: the later of the two applies.
     ///
     /// ```
     /// use praxis_policy::HyperTransport;
@@ -239,6 +241,9 @@ impl HyperTransport {
     #[must_use]
     pub fn with_private_destinations(mut self, destinations: PrivateDestinations) -> Self {
         self.private_destinations = Arc::new(destinations);
+        self.allow_private_destinations = false;
+        // A pool built earlier resolves and connects under the old list.
+        self.client = OnceLock::new();
         self
     }
 

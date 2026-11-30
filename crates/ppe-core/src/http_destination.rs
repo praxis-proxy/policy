@@ -173,19 +173,24 @@ impl PrivateDestinations {
 
     /// Why a request to `host` must not dial `address`, or `None` when it may.
     ///
+    /// A listed host may dial only its own networks, public addresses included.
+    ///
     /// Call it with the address about to be connected to, not one resolved
     /// earlier. Pair it with [`Self::port_denial`], which the address cannot
     /// answer.
     #[must_use]
     pub fn denial(&self, host: &str, address: &IpAddr) -> Option<&'static str> {
-        let reason = private_address_reason(address)?;
-        let permitted = self.entry(host).is_some_and(|entry| {
-            entry
-                .networks
-                .iter()
-                .any(|network| network.reaches(address))
-        });
-        (!permitted).then_some(reason)
+        let Some(entry) = self.entry(host) else {
+            return private_address_reason(address);
+        };
+        let permitted = entry
+            .networks
+            .iter()
+            .any(|network| network.reaches(address));
+        (!permitted).then(|| {
+            private_address_reason(address)
+                .unwrap_or("a permitted private host may resolve only inside its networks")
+        })
     }
 
     /// Why a request must not use `port` on `host`, or `None` when it may.
@@ -277,6 +282,10 @@ fn normalize_host(host: &str) -> String {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
+    // One address has many spellings.
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return address.to_string();
+    }
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
@@ -327,6 +336,8 @@ mod tests {
             "fd12:3457::9",
             "64:ff9b::a01:1",
             "0.0.0.0",
+            "8.8.8.8",
+            "2606:4700::1111",
         ] {
             assert!(
                 denial(&list, "idp.internal", address).is_some(),
@@ -467,6 +478,13 @@ mod tests {
         let list = list("[::1]", &["::1"]);
         assert_eq!(denial(&list, "::1", "::1"), None);
         assert_eq!(denial(&list, "[::1]", "::1"), None);
+        assert_eq!(denial(&list, "[0:0:0:0:0:0:0:1]", "::1"), None);
+        let entry = |host| PrivateDestination::new(host, &[80], &["::1"]).expect("entry");
+        assert_eq!(
+            PrivateDestinations::new([entry("::1"), entry("[0::1]")]),
+            Err(PrivateDestinationError::DuplicateHost("::1".to_owned())),
+            "two spellings are one host"
+        );
     }
 
     #[test]
