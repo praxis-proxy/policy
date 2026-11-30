@@ -22,14 +22,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **HTTP metadata source.** The `metadata-http` feature registers
   `kind: metadata/http`, which builds static-authority GET and POST requests
   from capability-filtered policy context through the host HTTP transport.
-  Context-specific encoding, GET requests use idempotent retry policies while
-  POST requests retry only failures where the request was not delivered, both
-  subject to a configurable total attempt budget. Strict status and media
+  Context-specific encoding, single-attempt execution, strict status and media
   checks, duplicate-aware JSON parsing, and hard byte and structural ceilings
-  keep acquired facts bounded and atomic. Named shared-secret authentication
-  remains gated on the per-name plugin secret grants in #384.
+  keep acquired facts bounded and atomic. Bearer, custom-header, and Basic
+  authentication attach a granted top-level secret and follow its rotation.
   ([#248](https://github.com/praxis-proxy/policy/issues/248),
   [#249](https://github.com/praxis-proxy/policy/issues/249),
+  [#250](https://github.com/praxis-proxy/policy/issues/250),
   [#372](https://github.com/praxis-proxy/policy/issues/372))
 
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
@@ -101,7 +100,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 [RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
 [What Basic asks of the host]: docs/content/reference/builtins.md#what-basic-asks-of-the-host
 
+- **Plugin-facing secret reads.** A plugin whose entry declares
+  `read_secret:<name>` can exchange that name for a `SecretRef` during
+  `initialize_with`, through the new `InitExtensions::resolve_secret`. One grant
+  covers one declared value. A missing grant and a grant naming nothing in
+  `secrets.values` fail as distinct `SecretAccessError` variants, each naming
+  its fix. `SecretRef::fixed` is now public under the `test-util` feature, so
+  plugin tests can grant a secret without a provider behind it.
+  ([#384](https://github.com/praxis-proxy/policy/pull/384))
+
 ### Changed
+
+- **Route capability overrides on delegation and elicitation plugins.** A
+  route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
+  elicitation steps, which ignored it. An override that drops a `read_secret:`
+  grant from an identity or rate-limit plugin is refused at load.
+  Plugin instances built for route overrides are now shut down, with the engine
+  or once a rebuilt route stops using them. ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 - **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
   attempt, shrinks later attempt budgets, and returns
@@ -141,6 +156,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#242](https://github.com/praxis-proxy/policy/issues/242))
 
 ### Security
+
+- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
+  shows only the URL scheme and host. User-info, paths, and queries can carry
+  interpolated credentials.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385))
 
 - **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
   expression and type information without serializing metadata values,

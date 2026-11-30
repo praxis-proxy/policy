@@ -171,7 +171,7 @@ impl std::fmt::Debug for HttpRequest {
 
         let mut dbg = f.debug_struct("HttpRequest");
         dbg.field("method", &self.method);
-        dbg.field("url", &self.url);
+        dbg.field("url", &format_args!("{}", redacted_url(&self.url)));
         dbg.field("headers", &RedactedHeaders(&self.headers));
         dbg.field("body", &format_args!("[{} bytes]", self.body.len()));
         dbg.field("timeout", &self.timeout);
@@ -179,6 +179,22 @@ impl std::fmt::Debug for HttpRequest {
         dbg.field("max_response_bytes", &self.max_response_bytes);
         dbg.finish()
     }
+}
+
+/// The scheme and host of `url`. User-info, path and query may carry
+/// credentials.
+fn redacted_url(url: &str) -> String {
+    url.parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            let scheme = uri.scheme_str()?;
+            let authority = uri.authority()?.as_str();
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            Some(format!("{scheme}://{host}/[REDACTED]"))
+        })
+        .unwrap_or_else(|| "[REDACTED]".to_owned())
 }
 
 impl HttpRequest {
@@ -906,6 +922,31 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(debug.contains("content-type"));
         assert!(debug.contains("vault.test"));
+    }
+
+    #[test]
+    fn debug_redacts_everything_in_the_url_but_scheme_and_host() {
+        for url in [
+            "https://m.test:8443/users/SENSITIVE",
+            "https://m.test:8443/?token=SENSITIVE",
+            "https://user:SENSITIVE@m.test:8443/",
+        ] {
+            let debug = format!("{:?}", HttpRequest::get(url));
+            assert!(
+                !debug.contains("SENSITIVE"),
+                "{url} leaks a credential: {debug}"
+            );
+            assert!(
+                debug.contains("https://m.test:8443/[REDACTED]"),
+                "scheme and host stay visible: {debug}"
+            );
+        }
+
+        let unparseable = format!("{:?}", HttpRequest::get("not a url SENSITIVE"));
+        assert!(
+            !unparseable.contains("SENSITIVE"),
+            "an unparseable URL is withheld whole: {unparseable}"
+        );
     }
 
     #[test]

@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
+use praxis_policy_apl_cmf::constants::BAG_HTTP_REQUEST_HEADERS_PREFIX;
 use praxis_policy_apl_cmf::{BagBuilder, capability_namespaces, known_read_capabilities};
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::http::{HttpRequest, form_urlencode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -15,15 +16,20 @@ use super::CalloutFailure;
 use super::template::Template;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
 
+/// Inbound headers that carry credentials by convention. A deployment can read
+/// credentials from other headers, which a plugin cannot see at load.
+const CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+];
+
 pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(crate) const HARD_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-fn default_attempt_timeout_milliseconds() -> u64 {
+fn default_timeout_milliseconds() -> u64 {
     1_500
-}
-
-fn default_total_timeout_milliseconds() -> u64 {
-    5_000
 }
 
 fn default_connect_timeout_milliseconds() -> u64 {
@@ -32,6 +38,15 @@ fn default_connect_timeout_milliseconds() -> u64 {
 
 fn default_max_response_bytes() -> usize {
     DEFAULT_MAX_RESPONSE_BYTES
+}
+
+/// Keeps an explicit null distinct from an omitted field.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,17 +67,20 @@ pub(crate) struct RequestConfig {
     pub(crate) query: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) headers: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) json: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) form: Option<BTreeMap<String, String>>,
     #[serde(
-        default = "default_attempt_timeout_milliseconds",
-        alias = "timeout_milliseconds"
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) attempt_timeout_milliseconds: u64,
-    #[serde(default = "default_total_timeout_milliseconds")]
-    pub(crate) total_timeout_milliseconds: u64,
+    pub(crate) json: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) form: Option<BTreeMap<String, String>>,
+    #[serde(default = "default_timeout_milliseconds")]
+    pub(crate) timeout_milliseconds: u64,
     #[serde(default = "default_connect_timeout_milliseconds")]
     pub(crate) connect_timeout_milliseconds: u64,
     #[serde(default = "default_max_response_bytes")]
@@ -110,7 +128,7 @@ impl JsonTemplate {
                     }
                     Self::compile(
                         value,
-                        &format!("{destination}.{key}"),
+                        &json_member(destination, key),
                         references,
                         uses,
                     )
@@ -157,6 +175,16 @@ impl JsonTemplate {
     }
 }
 
+/// The `credential_fields` spelling of an object member. Keys that could be
+/// read as path syntax are quoted, so each spelling names one location.
+fn json_member(object: &str, key: &str) -> String {
+    if key.is_empty() || key.contains(['.', '[', ']']) {
+        format!("{object}[{}]", Value::String(key.to_owned()))
+    } else {
+        format!("{object}.{key}")
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReferenceUse {
     reference: String,
@@ -177,7 +205,6 @@ pub(crate) struct CompiledRequest {
     timeout: Duration,
     connect_timeout: Duration,
     max_response_bytes: usize,
-    total_budget: Duration,
 }
 
 impl CompiledRequest {
@@ -198,6 +225,11 @@ impl CompiledRequest {
             .iter()
             .enumerate()
             .map(|(index, raw)| {
+                if raw.is_empty() {
+                    return Err(format!(
+                        "`request.path_segments[{index}]` must not be empty"
+                    ));
+                }
                 compile_template(
                     raw,
                     &format!("request.path_segments[{index}]"),
@@ -313,10 +345,9 @@ impl CompiledRequest {
             headers,
             json,
             form,
-            timeout: Duration::from_millis(config.attempt_timeout_milliseconds),
+            timeout: Duration::from_millis(config.timeout_milliseconds),
             connect_timeout: Duration::from_millis(config.connect_timeout_milliseconds),
             max_response_bytes: config.max_response_bytes,
-            total_budget: Duration::from_millis(config.total_timeout_milliseconds),
         })
     }
 
@@ -326,22 +357,22 @@ impl CompiledRequest {
             .map_err(|_error| bad_response())?
             .build();
         let mut url = self.base_url.clone();
-        {
-            let mut segments = url.path_segments_mut().map_err(|()| bad_response())?;
+        if !self.path_segments.is_empty() {
+            let base = url.path();
+            let mut path = base.strip_suffix('/').unwrap_or(base).to_owned();
             for segment in &self.path_segments {
                 let rendered = segment.render_text(&bag, extensions)?;
-                if rendered == "." || rendered == ".." {
+                if matches!(rendered.as_str(), "" | "." | "..")
+                    || rendered.contains(['\t', '\n', '\r'])
+                {
                     return Err(CalloutFailure::new(
                         MetadataCalloutErrorCode::RejectedDestination,
                     ));
                 }
-                if rendered.contains(['\t', '\n', '\r']) {
-                    return Err(CalloutFailure::new(
-                        MetadataCalloutErrorCode::RejectedDestination,
-                    ));
-                }
-                segments.push(&rendered);
+                path.push('/');
+                push_path_segment(&mut path, &rendered);
             }
+            url.set_path(&path);
         }
         if !self.query.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -410,21 +441,19 @@ impl CompiledRequest {
     pub(crate) const fn uses_credential_interpolation(&self) -> bool {
         self.credential_interpolation
     }
-
-    pub(crate) const fn total_budget(&self) -> Duration {
-        self.total_budget
-    }
-
-    pub(crate) const fn method(&self) -> RequestMethod {
-        self.method
-    }
 }
 
 impl ReferenceUse {
     fn is_credential(&self) -> bool {
-        self.reference
-            .eq_ignore_ascii_case("http.request_headers.authorization")
-            || self.reference.starts_with("raw_credentials.")
+        self.reference.starts_with("raw_credentials.")
+            || self
+                .reference
+                .strip_prefix(BAG_HTTP_REQUEST_HEADERS_PREFIX)
+                .is_some_and(|header| {
+                    CREDENTIAL_HEADERS
+                        .iter()
+                        .any(|credential| header.eq_ignore_ascii_case(credential))
+                })
     }
 }
 
@@ -484,23 +513,14 @@ fn authority(url: &Url) -> Result<http::uri::Authority, String> {
 }
 
 fn validate_bounds(config: &RequestConfig) -> Result<(), String> {
-    if config.attempt_timeout_milliseconds == 0 {
-        return Err("`request.attempt_timeout_milliseconds` must be greater than zero".to_owned());
-    }
-    if config.total_timeout_milliseconds == 0 {
-        return Err("`request.total_timeout_milliseconds` must be greater than zero".to_owned());
-    }
-    if config.total_timeout_milliseconds < config.attempt_timeout_milliseconds {
-        return Err(
-            "`request.total_timeout_milliseconds` must be at least as large as `attempt_timeout_milliseconds`"
-                .to_owned(),
-        );
+    if config.timeout_milliseconds == 0 {
+        return Err("`request.timeout_milliseconds` must be greater than zero".to_owned());
     }
     if config.connect_timeout_milliseconds == 0
-        || config.connect_timeout_milliseconds > config.attempt_timeout_milliseconds
+        || config.connect_timeout_milliseconds > config.timeout_milliseconds
     {
         return Err(
-            "`request.connect_timeout_milliseconds` must be greater than zero and no larger than the attempt timeout"
+            "`request.connect_timeout_milliseconds` must be greater than zero and no larger than the request timeout"
                 .to_owned(),
         );
     }
@@ -625,6 +645,20 @@ fn validate_credential_uses(
         }
     }
     Ok(())
+}
+
+/// Append `segment`, encoding every byte outside the unreserved set of
+/// [RFC 3986 Section 2.3].
+///
+/// [RFC 3986 Section 2.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-2.3
+fn push_path_segment(path: &mut String, segment: &str) {
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            path.push_str(&format!("%{byte:02X}"));
+        }
+    }
 }
 
 const fn bad_response() -> CalloutFailure {
@@ -984,5 +1018,236 @@ mod tests {
             compiled.build(&extensions),
             Err(error) if error == bad_response()
         ));
+    }
+
+    #[test]
+    fn credential_headers_require_the_credential_gates() {
+        for header in [
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-api-key",
+            "X-API-Key",
+        ] {
+            let request = config(json!({
+                "method": "GET",
+                "url": "https://metadata.example",
+                "query": {"t": format!("{{http.request_headers.{header}}}")}
+            }));
+            let capabilities = caps(&["perform_http", "read_headers"]);
+
+            let error = CompiledRequest::compile(&request, &capabilities, false, &BTreeSet::new())
+                .expect_err("read_headers alone must not release a credential header");
+            assert!(
+                error.contains("allow_credential_interpolation"),
+                "{header}: {error}"
+            );
+            let compiled = CompiledRequest::compile(
+                &request,
+                &capabilities,
+                true,
+                &BTreeSet::from(["request.query.t".to_owned()]),
+            )
+            .expect("all credential gates are present");
+            assert!(
+                compiled.uses_credential_interpolation(),
+                "{header} must be marked for audit"
+            );
+        }
+
+        let ordinary = compile(
+            json!({
+                "method": "GET",
+                "url": "https://metadata.example",
+                "query": {"t": "{http.request_headers.x-trace-id}"}
+            }),
+            &["perform_http", "read_headers"],
+        )
+        .expect("an ordinary header needs only read_headers");
+        assert!(!ordinary.uses_credential_interpolation());
+    }
+
+    #[test]
+    fn each_credential_field_names_one_json_location() {
+        let token = "{raw_credentials.inbound_tokens.user.token}";
+        let compile = |body: Value, field: &str| {
+            CompiledRequest::compile(
+                &config(json!({
+                    "method": "POST",
+                    "url": "https://metadata.example",
+                    "json": body
+                })),
+                &caps(&["perform_http", "read_inbound_credentials"]),
+                true,
+                &BTreeSet::from([field.to_owned()]),
+            )
+            .map(|_| ())
+        };
+
+        for (body, field) in [
+            (json!({"a": {"b": token}}), "request.json.a.b"),
+            (json!({"a.b": token}), r#"request.json["a.b"]"#),
+            (json!({"x": [token]}), "request.json.x[0]"),
+            (json!({"x[0]": token}), r#"request.json["x[0]"]"#),
+            (json!({"": token}), r#"request.json[""]"#),
+            (json!({"a.\"b": token}), r#"request.json["a.\"b"]"#),
+        ] {
+            assert_eq!(compile(body, field), Ok(()), "{field} names its location");
+        }
+        for (body, field) in [
+            (json!({"a.b": token}), "request.json.a.b"),
+            (json!({"x[0]": token}), "request.json.x[0]"),
+            (json!({"a": {"b": token}, "a.b": token}), "request.json.a.b"),
+        ] {
+            let error = compile(body, field).expect_err("another location must not be approved");
+            assert!(error.contains("credential_fields"), "{field}: {error}");
+        }
+    }
+
+    /// Path segments keep only the unreserved set of [RFC 3986 Section 2.3].
+    ///
+    /// [RFC 3986 Section 2.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-2.3
+    #[test]
+    fn path_segments_encode_everything_outside_the_unreserved_set() {
+        for (segment, expected) in [
+            ("report;draft", "report%3Bdraft"),
+            (":@!$&'()*+,=", "%3A%40%21%24%26%27%28%29%2A%2B%2C%3D"),
+            ("a/b?c#d%e\\f", "a%2Fb%3Fc%23d%25e%5Cf"),
+            ("%2e%2e", "%252e%252e"),
+            ("Az09-._~", "Az09-._~"),
+            ("\u{e9}", "%C3%A9"),
+        ] {
+            let url = segment_url("https://metadata.example/base", segment)
+                .expect("the segment is encodable");
+            assert_eq!(url, format!("https://metadata.example/base/{expected}"));
+        }
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_base_url_adds_no_segment() {
+        for base in ["https://metadata.example/a", "https://metadata.example/a/"] {
+            assert_eq!(
+                segment_url(base, "v1").as_deref(),
+                Ok("https://metadata.example/a/v1"),
+                "{base}"
+            );
+        }
+        let bare = compile(
+            json!({"method": "GET", "url": "https://metadata.example/a/"}),
+            &["perform_http"],
+        )
+        .expect("a base URL without segments")
+        .build(&extensions())
+        .expect("request renders");
+        assert_eq!(
+            bare.url, "https://metadata.example/a/",
+            "a base URL without segments is sent as written"
+        );
+    }
+
+    #[test]
+    fn empty_and_control_character_path_segments_are_rejected() {
+        let error = compile(
+            json!({
+                "method": "GET",
+                "url": "https://metadata.example",
+                "path_segments": ["", "item"]
+            }),
+            &["perform_http"],
+        )
+        .expect_err("a configured empty segment must fail at load");
+        assert!(error.contains("path_segments[0]"), "{error}");
+
+        for segment in ["", "a\tb", "a\nb", "a\rb"] {
+            assert_eq!(
+                segment_url("https://metadata.example", segment),
+                Err(CalloutFailure::new(
+                    MetadataCalloutErrorCode::RejectedDestination
+                )),
+                "{segment:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_null_body_is_present() {
+        let request = compile(
+            json!({"method": "POST", "url": "https://metadata.example", "json": null}),
+            &["perform_http"],
+        )
+        .expect("null is a JSON body")
+        .build(&extensions())
+        .expect("request renders");
+        assert_eq!(&*request.body, b"null");
+        assert_eq!(
+            request.headers.get("content-type").unwrap(),
+            "application/json"
+        );
+
+        for (value, reason) in [
+            (
+                json!({"method": "POST", "url": "https://metadata.example", "json": null, "form": {}}),
+                "mutually exclusive",
+            ),
+            (
+                json!({"method": "GET", "url": "https://metadata.example", "json": null}),
+                "GET",
+            ),
+        ] {
+            let error = compile(value, &["perform_http"]).expect_err("null is still a body");
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(
+            serde_json::from_value::<RequestConfig>(
+                json!({"method": "POST", "url": "https://metadata.example", "form": null})
+            )
+            .is_err(),
+            "a null form has no field mapping"
+        );
+    }
+
+    #[test]
+    fn unmatched_template_braces_fail_at_load() {
+        for raw in [
+            "{meta.entity_name",
+            "meta.entity_name}",
+            "a}{meta.entity_name}",
+        ] {
+            let error = compile(
+                json!({
+                    "method": "GET",
+                    "url": "https://metadata.example",
+                    "query": {"resource": raw}
+                }),
+                &["perform_http"],
+            )
+            .expect_err("unmatched braces must not become literals");
+            assert!(error.contains("unmatched"), "{raw}: {error}");
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn segment_url(base: &str, segment: &str) -> Result<String, CalloutFailure> {
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_name: Some(segment.to_owned()),
+                ..MetaExtension::default()
+            })),
+            ..Extensions::default()
+        };
+        compile(
+            json!({
+                "method": "GET",
+                "url": base,
+                "path_segments": ["{meta.entity_name}"]
+            }),
+            &["perform_http"],
+        )
+        .expect("segment template compiles")
+        .build(&extensions)
+        .map(|request| request.url)
     }
 }

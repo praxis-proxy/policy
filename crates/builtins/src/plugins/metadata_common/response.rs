@@ -11,7 +11,7 @@ use serde::de::{DeserializeSeed as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::CalloutFailure;
+use super::{CalloutFailure, ResponseCounts, media_type};
 
 const DEFAULT_MAX_DEPTH: usize = 8;
 const HARD_MAX_DEPTH: usize = 16;
@@ -79,6 +79,12 @@ impl Default for ResponseConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ParsedResponse {
+    pub(crate) counts: ResponseCounts,
+    pub(crate) facts: AcquiredFacts,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ResponseParser {
     config: ResponseConfig,
@@ -114,7 +120,7 @@ impl ResponseParser {
         })
     }
 
-    pub(crate) fn parse(&self, response: &HttpResponse) -> Result<AcquiredFacts, CalloutFailure> {
+    pub(crate) fn parse(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {
         if !self.accepts_status(response.status) {
             return Err(CalloutFailure::new(match response.status {
                 401 | 403 => MetadataCalloutErrorCode::AuthFailed,
@@ -123,14 +129,14 @@ impl ResponseParser {
             }));
         }
         self.validate_content_type(response)?;
-        let mut facts = match self.config.response_type {
+        let mut parsed = match self.config.response_type {
             ResponseType::Json => self.parse_json(&response.body)?,
             ResponseType::Text => self.parse_text(&response.body)?,
         };
         if self.config.expose_status {
-            facts = facts.with_status(response.status);
+            parsed.facts = parsed.facts.with_status(response.status);
         }
-        Ok(facts)
+        Ok(parsed)
     }
 
     fn accepts_status(&self, status: u16) -> bool {
@@ -139,69 +145,50 @@ impl ResponseParser {
 
     fn validate_content_type(&self, response: &HttpResponse) -> Result<(), CalloutFailure> {
         let mut content_types = response.headers.get_all("content-type").iter();
-        let raw = content_types
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(bad_response)?;
+        let raw = content_types.next().ok_or_else(bad_response)?;
         if content_types.next().is_some() {
             return Err(bad_response());
         }
-        let mut parts = raw.split(';');
-        let media = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-        for parameter in parts {
-            let parameter = parameter.trim();
-            if parameter.is_empty() {
-                continue;
-            }
-            let (name, value) = parameter.split_once('=').ok_or_else(bad_response)?;
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(bad_response());
-            }
-            let value = value.trim();
-            if value.is_empty() {
-                return Err(bad_response());
-            }
-            if value.starts_with('"') && (!value.ends_with('"') || value.len() < 2) {
-                return Err(bad_response());
-            }
-        }
-        if let Some((mtype, msubtype)) = media.split_once('/') {
-            if mtype.is_empty() || msubtype.is_empty() {
-                return Err(bad_response());
-            }
-            let matches = match self.config.response_type {
-                ResponseType::Json => {
-                    mtype == "application" && (msubtype == "json" || msubtype.ends_with("+json"))
-                },
-                ResponseType::Text => mtype == "text" && msubtype == "plain",
-            };
-            if matches { Ok(()) } else { Err(bad_response()) }
-        } else {
-            Err(bad_response())
-        }
+        let (kind, subtype) = media_type::parse(raw.as_bytes()).ok_or_else(bad_response)?;
+        let subtype = subtype.to_ascii_lowercase();
+        let matches = match self.config.response_type {
+            ResponseType::Json => {
+                kind.eq_ignore_ascii_case("application")
+                    && (subtype == "json" || subtype.ends_with("+json"))
+            },
+            ResponseType::Text => kind.eq_ignore_ascii_case("text") && subtype == "plain",
+        };
+        if matches { Ok(()) } else { Err(bad_response()) }
     }
 
-    fn parse_json(&self, body: &[u8]) -> Result<AcquiredFacts, CalloutFailure> {
+    fn parse_json(&self, body: &[u8]) -> Result<ParsedResponse, CalloutFailure> {
         let json = std::str::from_utf8(body).map_err(|_error| bad_response())?;
         if json.trim().is_empty() {
             return Err(bad_response());
         }
-        validate_json_structure(json, &self.config).map_err(|_error| bad_response())?;
+        let counts = validate_json_structure(json, &self.config)
+            .map_err(|counts| bad_response().with_counts(counts))?;
         AcquiredFacts::success_json(json, Utc::now(), MetadataCacheDisposition::Disabled)
-            .map_err(|_error| bad_response())
+            .map(|facts| ParsedResponse { counts, facts })
+            .map_err(|_error| bad_response().with_counts(counts))
     }
 
-    fn parse_text(&self, body: &[u8]) -> Result<AcquiredFacts, CalloutFailure> {
+    fn parse_text(&self, body: &[u8]) -> Result<ParsedResponse, CalloutFailure> {
         let text = std::str::from_utf8(body).map_err(|_error| bad_response())?;
         if text.len() > self.config.max_string_bytes {
             return Err(bad_response());
         }
-        Ok(AcquiredFacts::success(
-            Value::String(text.to_owned()),
-            Utc::now(),
-            MetadataCacheDisposition::Disabled,
-        ))
+        Ok(ParsedResponse {
+            counts: ResponseCounts {
+                nodes: 1,
+                rejected_keys: 0,
+            },
+            facts: AcquiredFacts::success(
+                Value::String(text.to_owned()),
+                Utc::now(),
+                MetadataCacheDisposition::Disabled,
+            ),
+        })
     }
 }
 
@@ -212,22 +199,34 @@ fn validate_limit(name: &str, value: usize, hard: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_json_structure(json: &str, config: &ResponseConfig) -> Result<(), String> {
-    let mut state = ValidationState { config, nodes: 0 };
+fn validate_json_structure(
+    json: &str,
+    config: &ResponseConfig,
+) -> Result<ResponseCounts, ResponseCounts> {
+    let mut state = ValidationState {
+        config,
+        nodes: 0,
+        rejected_keys: 0,
+    };
     let mut deserializer = serde_json::Deserializer::from_str(json);
-    NodeSeed {
+    let result = NodeSeed {
         state: &mut state,
         depth: 1,
         root: true,
     }
     .deserialize(&mut deserializer)
-    .map_err(|error| error.to_string())?;
-    deserializer.end().map_err(|error| error.to_string())
+    .and_then(|()| deserializer.end());
+    let counts = ResponseCounts {
+        nodes: u32::try_from(state.nodes).unwrap_or(u32::MAX),
+        rejected_keys: state.rejected_keys,
+    };
+    result.map(|()| counts).map_err(|_error| counts)
 }
 
 struct ValidationState<'a> {
     config: &'a ResponseConfig,
     nodes: usize,
+    rejected_keys: u32,
 }
 
 impl ValidationState<'_> {
@@ -346,9 +345,11 @@ impl<'de> Visitor<'de> for NodeVisitor<'_, '_> {
                 || key.starts_with('$')
                 || (self.root && key == "value")
             {
+                self.state.rejected_keys = 1;
                 return Err(serde::de::Error::custom("JSON object key is not permitted"));
             }
             if !keys.insert(key) {
+                self.state.rejected_keys = 1;
                 return Err(serde::de::Error::custom("duplicate JSON object key"));
             }
             map.next_value_seed(NodeSeed {
@@ -403,7 +404,8 @@ mod tests {
         ] {
             let facts = parser()
                 .parse(&response("Application/JSON; charset=utf-8", 200, body))
-                .expect("valid JSON response");
+                .expect("valid JSON response")
+                .facts;
             assert_eq!(facts.value(), Some(&expected));
             assert_eq!(facts.status(), None);
         }
@@ -419,8 +421,8 @@ mod tests {
             r#"{"":1}"#,
         ] {
             assert_eq!(
-                parser().parse(&response("application/json", 200, body)),
-                Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
+                code(parser().parse(&response("application/json", 200, body))),
+                Some(MetadataCalloutErrorCode::BadResponse),
                 "{body} must be rejected"
             );
         }
@@ -443,8 +445,8 @@ mod tests {
         }
         for body in ["9223372036854775808", "0.1", "9007199254740993.0"] {
             assert_eq!(
-                parser().parse(&response("application/json", 200, body)),
-                Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
+                code(parser().parse(&response("application/json", 200, body))),
+                Some(MetadataCalloutErrorCode::BadResponse),
                 "{body} must not be rounded into the accepted domain"
             );
         }
@@ -485,8 +487,8 @@ mod tests {
         for (config, body) in cases {
             let parser = ResponseParser::compile(&config).expect("limits are below hard ceilings");
             assert_eq!(
-                parser.parse(&response("application/json", 200, body)),
-                Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))
+                code(parser.parse(&response("application/json", 200, body))),
+                Some(MetadataCalloutErrorCode::BadResponse)
             );
         }
     }
@@ -514,7 +516,8 @@ mod tests {
         let facts = ResponseParser::compile(&config)
             .expect("text config")
             .parse(&response("text/plain; charset=UTF-8", 404, ""))
-            .expect("empty text and configured status are valid");
+            .expect("empty text and configured status are valid")
+            .facts;
         assert_eq!(facts.value(), Some(&json!("")));
         assert_eq!(facts.status(), Some(404));
     }
@@ -527,8 +530,8 @@ mod tests {
             .append("content-type", "application/json".parse().unwrap());
 
         assert_eq!(
-            parser().parse(&duplicate),
-            Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))
+            code(parser().parse(&duplicate)),
+            Some(MetadataCalloutErrorCode::BadResponse)
         );
     }
 
@@ -554,5 +557,51 @@ mod tests {
         ] {
             assert!(ResponseParser::compile(&config).is_err());
         }
+    }
+
+    #[test]
+    fn counts_response_nodes_and_rejected_keys() {
+        for (body, nodes) in [("null", 1), ("[1,2]", 3), (r#"{"a":[1,2,3]}"#, 5)] {
+            let parsed = parser()
+                .parse(&response("application/json", 200, body))
+                .expect("valid JSON response");
+            assert_eq!(
+                parsed.counts,
+                ResponseCounts {
+                    nodes,
+                    rejected_keys: 0
+                },
+                "{body}"
+            );
+        }
+        for (body, nodes) in [(r#"{"a":1,"a":2}"#, 2), (r#"{"a":{"b.c":1}}"#, 2)] {
+            let failure = parser()
+                .parse(&response("application/json", 200, body))
+                .expect_err("the key is not permitted");
+            assert_eq!(
+                failure.counts(),
+                ResponseCounts {
+                    nodes,
+                    rejected_keys: 1
+                },
+                "{body}"
+            );
+        }
+        let rounded = parser()
+            .parse(&response("application/json", 200, "[0.1]"))
+            .expect_err("the number would be rounded");
+        assert_eq!(
+            rounded.counts().nodes,
+            2,
+            "a response rejected after validation keeps its counts"
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn code(result: Result<ParsedResponse, CalloutFailure>) -> Option<MetadataCalloutErrorCode> {
+        result.err().map(|failure| failure.code())
     }
 }

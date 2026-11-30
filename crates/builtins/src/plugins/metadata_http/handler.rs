@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::StatusCode;
 use praxis_policy_core::context::PluginContext;
+use praxis_policy_core::error::PluginError;
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
-use praxis_policy_core::host::{HostServices as _, HttpRequestError};
+use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
 use praxis_policy_core::http::HttpTransportError;
 use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
@@ -16,6 +18,7 @@ use praxis_policy_core::metadata_callout::{
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 
+use crate::plugins::metadata_common::response::ParsedResponse;
 use crate::plugins::metadata_common::{CalloutFailure, TracingCalloutObserver};
 
 use super::config::CompiledConfig;
@@ -28,7 +31,7 @@ pub(super) struct MetadataHttp {
 
 struct FetchSuccess {
     accepted_status: StatusCode,
-    facts: praxis_policy_core::extensions::AcquiredFacts,
+    response: ParsedResponse,
 }
 
 impl MetadataHttp {
@@ -67,21 +70,12 @@ impl MetadataHttp {
             ));
         }
         let request = self.compiled.request.build(extensions)?;
-        // Select retry policy based on HTTP method idempotency:
-        // GET is idempotent and safe to retry on any failure (including timeout).
-        // POST is non-idempotent and only safe to retry if the peer never saw it.
-        // Both policies respect the total_budget deadline from the request path context.
-        let retry_policy = match self.compiled.request.method() {
-            crate::plugins::metadata_common::request::RequestMethod::Get => {
-                RetryPolicy::idempotent().with_total_budget(self.compiled.request.total_budget())
-            },
-            crate::plugins::metadata_common::request::RequestMethod::Post => {
-                RetryPolicy::undelivered_only()
-                    .with_total_budget(self.compiled.request.total_budget())
-            },
+        let request = match &self.compiled.auth {
+            Some(auth) => auth.apply(request)?,
+            None => request,
         };
         let response = extensions
-            .http_request(request, retry_policy)
+            .http_request(request, RetryPolicy::none())
             .await
             .map_err(map_transport_error)?;
         if response.body.len() > self.compiled.request.max_response_bytes() {
@@ -89,19 +83,32 @@ impl MetadataHttp {
                 MetadataCalloutErrorCode::ResponseTooLarge,
             ));
         }
-        let facts = self.compiled.response.parse(&response)?;
+        let parsed = self.compiled.response.parse(&response)?;
         let accepted_status = StatusCode::from_u16(response.status)
             .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
         Ok(FetchSuccess {
             accepted_status,
-            facts,
+            response: parsed,
         })
     }
 }
 
+#[async_trait]
 impl Plugin for MetadataHttp {
     fn config(&self) -> &PluginConfig {
         &self.config
+    }
+
+    async fn initialize_with(&self, ext: &InitExtensions) -> Result<(), Box<PluginError>> {
+        let Some(auth) = &self.compiled.auth else {
+            return Ok(());
+        };
+        auth.resolve(ext).map_err(|error| {
+            PluginError::Config {
+                message: format!("metadata/http plugin `{}` {error}", self.config.name),
+            }
+            .boxed()
+        })
     }
 }
 
@@ -117,7 +124,7 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
             Ok(success) => MetadataCalloutAuditEvent::success_with_accepted_status(
                 &self.config.name,
                 self.compiled.request.authority(),
-                success.facts.cache(),
+                success.response.facts.cache(),
                 success.accepted_status,
             ),
             Err(error) => MetadataCalloutAuditEvent::error(
@@ -127,6 +134,11 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
                 error.code(),
             ),
         };
+        let counts = match &result {
+            Ok(success) => success.response.counts,
+            Err(error) => error.counts(),
+        };
+        event = event.with_response_counts(counts.nodes, counts.rejected_keys);
         if self.compiled.request.uses_credential_interpolation()
             && !matches!(
                 &result,
@@ -137,7 +149,7 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
         }
         self.observer.observe(&event);
         let facts = result
-            .map(|success| success.facts)
+            .map(|success| success.response.facts)
             .unwrap_or_else(CalloutFailure::facts);
         PluginResult::modify_payload(payload.clone().with_facts(facts))
     }
@@ -173,14 +185,15 @@ mod tests {
 
     use bytes::Bytes;
     use praxis_policy_core::engine::PolicyEngine;
-    use praxis_policy_core::extensions::MetadataOutcome;
     use praxis_policy_core::extensions::raw_credentials::{
         Credential, RawCredentialsExtension, RawInboundToken, TokenKind, TokenRole,
     };
+    use praxis_policy_core::extensions::{MetadataOutcome, SecurityExtension, SubjectExtension};
     use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
     use praxis_policy_core::plugin::PluginMode;
+    use praxis_policy_core::secrets::SecretRef;
     use serde_json::{Value, json};
 
     use super::*;
@@ -306,6 +319,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_failures_are_normalized_and_never_retried() {
+        let http =
+            Arc::new(FakeTransport::new().fail("metadata.example", HttpTransportError::Timeout));
+        let (result, http) = invoke(http).await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("error facts");
+        assert_eq!(facts.outcome(), MetadataOutcome::Error);
+        assert_eq!(facts.error_code(), Some("metadata.timeout"));
+        assert_eq!(facts.value(), None::<&Value>);
+        assert_eq!(http.call_count(), 1, "RetryPolicy::none must stay in force");
+    }
+
+    #[tokio::test]
     async fn rejects_a_transport_that_violates_the_response_byte_ceiling() {
         let mut config = config();
         config
@@ -377,5 +404,144 @@ mod tests {
             !event.to_string().contains("never-audited-credential"),
             "audit event must remain value-free"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_events_report_response_structure() {
+        for (body, nodes, rejected_keys) in
+            [(r#"{"a":[1,2,3]}"#, 5, 0), (r#"{"a":1,"b.c":2}"#, 2, 1)]
+        {
+            let observer = Arc::new(RecordingObserver::default());
+            let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", move |_| Ok(json_response(body))),
+            );
+            invoke_with_context(http, config(), Extensions::default(), Some(observer_handle)).await;
+
+            let events = observer.events.lock().expect("recording observer lock");
+            let event = events.first().expect("one audit event");
+            assert_eq!(event.get("response_node_count"), Some(&json!(nodes)));
+            assert_eq!(event.get("rejected_key_count"), Some(&json!(rejected_keys)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_gate_calls_upstream_only_for_an_authenticated_subject() {
+        for (subject, calls, error_code) in [
+            (None, 0, Some("metadata.subject_required")),
+            (
+                Some(SubjectExtension::default()),
+                0,
+                Some("metadata.subject_required"),
+            ),
+            (
+                Some(SubjectExtension {
+                    id: Some("alice".to_owned()),
+                    ..SubjectExtension::default()
+                }),
+                1,
+                None,
+            ),
+        ] {
+            let extensions = Extensions {
+                security: Some(Arc::new(SecurityExtension {
+                    subject,
+                    ..SecurityExtension::default()
+                })),
+                ..Extensions::default()
+            };
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", |_| Ok(json_response("null"))),
+            );
+
+            let (result, http) =
+                invoke_with_context(http, authenticated_config(), extensions, None).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("source facts");
+            assert_eq!(facts.error_code(), error_code);
+            assert_eq!(
+                http.call_count(),
+                calls,
+                "upstream calls for {error_code:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_events_never_carry_the_shared_secret() {
+        let mut config = config();
+        config
+            .capabilities
+            .insert("read_secret:source-key".to_owned());
+        config.config.as_mut().expect("config")["auth"] = json!({
+            "kind": "shared_secret",
+            "scheme": "bearer",
+            "secret": "source-key"
+        });
+        for (secret, error_code) in [
+            ("never-audited-secret", "metadata.upstream_error"),
+            ("never-audited-secret\n", "metadata.auth_failed"),
+        ] {
+            let observer = Arc::new(RecordingObserver::default());
+            let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = MetadataHttp::with_observer(config.clone(), compiled, observer_handle);
+            source
+                .initialize_with(
+                    &InitExtensions::new().with_secret("source-key", SecretRef::fixed(secret)),
+                )
+                .await
+                .expect("the secret is granted");
+            let result = source
+                .handle(
+                    &MetadataFetchRequest::new(),
+                    &Extensions::default(),
+                    &mut PluginContext::default(),
+                )
+                .await;
+            let facts = result
+                .modified_payload
+                .as_ref()
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(error_code));
+
+            let events = observer.events.lock().expect("recording observer lock");
+            let event = events.first().expect("one audit event");
+            assert!(
+                !format!("{event} {facts:?}").contains("never-audited-secret"),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_gate_requires_a_subject_capability() {
+        let mut config = authenticated_config();
+        config.capabilities.remove("read_subject");
+
+        let error = CompiledConfig::compile(&config)
+            .err()
+            .expect("the gate cannot see the subject");
+        assert!(error.contains("read_subject"), "{error}");
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn authenticated_config() -> PluginConfig {
+        let mut config = config();
+        config.capabilities.insert("read_subject".to_owned());
+        config
+            .config
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .expect("source config")
+            .remove("require_authenticated");
+        config
     }
 }
