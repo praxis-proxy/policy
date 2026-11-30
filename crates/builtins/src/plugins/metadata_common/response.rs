@@ -121,6 +121,11 @@ impl ResponseParser {
     }
 
     pub(crate) fn parse(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {
+        self.parse_response(response)
+            .map_err(|failure| failure.with_status(response.status))
+    }
+
+    fn parse_response(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {
         if !self.accepts_status(response.status) {
             return Err(CalloutFailure::new(match response.status {
                 401 | 403 => MetadataCalloutErrorCode::AuthFailed,
@@ -595,6 +600,45 @@ mod tests {
             2,
             "a response rejected after validation keeps its counts"
         );
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 9110 Section 15.5.2
+    // -----------------------------------------------------------------------------
+
+    /// A 401 refuses the credential, per [RFC 9110 Section 15.5.2].
+    ///
+    /// [RFC 9110 Section 15.5.2]: https://datatracker.ietf.org/doc/html/rfc9110#section-15.5.2
+    #[test]
+    fn unauthorized_refuses_the_credential() {
+        let accepting = ResponseParser::compile(&ResponseConfig {
+            accepted_statuses: vec![401],
+            ..ResponseConfig::default()
+        })
+        .expect("response config");
+        for (parser, body) in [(parser(), "{}"), (accepting, "not JSON")] {
+            let failure = parser
+                .parse(&response("application/json", 401, body))
+                .expect_err("no facts");
+            assert!(failure.credential_refused(), "{failure:?}");
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 9110 Section 15.5.4
+    // -----------------------------------------------------------------------------
+
+    /// A 403 does not say the credential is invalid, per
+    /// [RFC 9110 Section 15.5.4].
+    ///
+    /// [RFC 9110 Section 15.5.4]: https://datatracker.ietf.org/doc/html/rfc9110#section-15.5.4
+    #[test]
+    fn forbidden_does_not_refuse_the_credential() {
+        let failure = parser()
+            .parse(&response("application/json", 403, "{}"))
+            .expect_err("no facts");
+        assert_eq!(failure.code(), MetadataCalloutErrorCode::AuthFailed);
+        assert!(!failure.credential_refused());
     }
 
     // -----------------------------------------------------------------------------

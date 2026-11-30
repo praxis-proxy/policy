@@ -162,6 +162,37 @@ value the scheme cannot carry makes no call and returns `metadata.auth_failed`:
 an empty one, or for `bearer` one outside RFC 6750's token grammar. A route that
 overrides the source's `capabilities` must repeat the grant, or its fetch fails.
 
+`cache` keeps successful responses in this process; without the block nothing is
+cached. The [cached example](metadata-http-cache.example.yaml) shows one.
+
+- `key` must list every template reference. One that cannot change the answer
+  may go in `key_exempt` with a reason instead; a warning is logged at load and
+  each audit event counts them.
+- `scope` declares `principal` and `tenant`, each as an attribute or as
+  `invariant: true` with a reason. `credential` is `secret.<name>` for the secret
+  `auth` attaches, and `invariant: true` with a reason when there is no `auth`.
+- `ttl_seconds` defaults to 30. `volatile: true` caps it at 30, for a source
+  that varies on something the request does not carry.
+- `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
+  used responses make room, and one larger than `max_bytes` is not kept. The bytes
+  counted are the values and their spare capacity, without map or allocator
+  overhead.
+
+A request whose key or scope attribute is missing is not cached, and neither is
+one whose credential comes from a provider that does not track rotation.
+Credential interpolation and `cache` cannot be combined. The subject gate, the
+source's capabilities, and the request itself are checked before the cache.
+Identical concurrent misses make one call, which each request waits for within
+its own deadline. If the request that made it ran out of time, a waiting GET
+makes its own call; a waiting POST does not, because the first may have been
+delivered. Errors are never kept.
+
+Rotating the secret drops everything fetched with the old one before the new one
+is used, and a `401` drops what the refused secret fetched. `$cache` reports
+`miss`, `hit`, or `disabled` for each evaluation. Keys are HMACs under a
+per-process secret, so a build using the `fips` backend, which has no HMAC,
+refuses `cache` at load.
+
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and
 `expose_status: true` publishes `$status`. JSON is rejected atomically on
@@ -170,8 +201,17 @@ depth, node, key, or string limit violations. Defaults are 1 MiB, depth 8, 256
 nodes, 128-byte keys, and 4 KiB strings; hard ceilings are 4 MiB, depth 16,
 1,024 nodes, 256-byte keys, and 16 KiB strings.
 
-The source makes one attempt and does not retry. Redirects are disabled by the
-host transport.
+`request.attempt_timeout_milliseconds` (default 1,500) bounds one attempt and
+`request.total_timeout_milliseconds` (default 5,000) bounds all attempts and the
+backoff between them. The total must be greater than the attempt. The
+invocation deadline caps both.
+
+A source makes at most three attempts. GET retries timeouts, connection
+failures, and I/O failures. POST retries only a connection failure, where the
+request cannot have been delivered. A rejected destination, an oversized
+response, or any HTTP status is final. The source follows no redirects: a 3xx
+status outside `accepted_statuses` is `metadata.bad_response`, and the host
+transport must not follow them either.
 
 ## Callout audit contract
 

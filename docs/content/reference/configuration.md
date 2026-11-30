@@ -404,9 +404,12 @@ The optional `namespace` is sent as `X-Vault-Namespace` on login, renewal, and
 KV reads.
 
 In-cluster Vault (Kubernetes service DNS, RFC 1918) is refused by the
-bundled `HyperTransport` unless the host builds it with
-`with_allow_private_destinations`. A proxy injecting its own transport
-already chose an egress policy.
+bundled `HyperTransport` unless the host permits it with
+`with_private_destinations`, which names a host, its ports, and the networks it
+may resolve to. Every other private address stays refused, and link-local and
+cloud metadata addresses must each be named exactly. The list is host code: a
+policy document cannot extend it. `with_allow_private_destinations` permits all
+of them. A proxy injecting its own transport already chose an egress policy.
 
 <!-- validate: fragment -->
 ```yaml

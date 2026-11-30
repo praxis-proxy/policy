@@ -1,49 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use http::StatusCode;
+use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::error::PluginError;
-use praxis_policy_core::extensions::Extensions;
+use praxis_policy_core::extensions::{Extensions, MetadataCacheDisposition};
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
 use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
 use praxis_policy_core::http::HttpTransportError;
-use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
 use praxis_policy_core::metadata_callout::{
     CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorCode,
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use praxis_policy_core::secrets::{SecretRotationObserver, SecretSnapshot};
+use tokio::time::Instant;
 
-use crate::plugins::metadata_common::response::ParsedResponse;
-use crate::plugins::metadata_common::{CalloutFailure, TracingCalloutObserver};
+use crate::plugins::metadata_common::auth::SharedSecretAuth;
+use crate::plugins::metadata_common::cache::{Call, MetadataCache};
+use crate::plugins::metadata_common::request::CompiledRequest;
+use crate::plugins::metadata_common::{CalloutFailure, Fetched, TracingCalloutObserver};
 
 use super::config::CompiledConfig;
 
 pub(super) struct MetadataHttp {
     config: PluginConfig,
-    compiled: CompiledConfig,
+    compiled: Arc<CompiledConfig>,
     observer: Arc<dyn CalloutObserver>,
 }
 
-struct FetchSuccess {
-    accepted_status: StatusCode,
-    response: ParsedResponse,
+/// One evaluation's result, and how the cache took part in it.
+struct Evaluation {
+    cache: MetadataCacheDisposition,
+    result: Result<Arc<Fetched>, CalloutFailure>,
+}
+
+impl Evaluation {
+    const fn uncached(result: Result<Arc<Fetched>, CalloutFailure>) -> Self {
+        Self {
+            cache: MetadataCacheDisposition::Disabled,
+            result,
+        }
+    }
 }
 
 impl MetadataHttp {
     pub(super) fn new(config: PluginConfig, compiled: CompiledConfig) -> Self {
-        Self {
-            config,
-            compiled,
-            observer: Arc::new(TracingCalloutObserver),
-        }
+        Self::with_observer(config, compiled, Arc::new(TracingCalloutObserver))
     }
 
-    #[cfg(test)]
     fn with_observer(
         config: PluginConfig,
         compiled: CompiledConfig,
@@ -51,45 +60,136 @@ impl MetadataHttp {
     ) -> Self {
         Self {
             config,
-            compiled,
+            compiled: Arc::new(compiled),
             observer,
         }
     }
 
-    async fn fetch(&self, extensions: &Extensions) -> Result<FetchSuccess, CalloutFailure> {
-        if self.compiled.require_authenticated
-            && extensions
-                .security
-                .as_ref()
-                .and_then(|security| security.subject.as_ref())
-                .and_then(|subject| subject.id.as_deref())
-                .is_none()
-        {
-            return Err(CalloutFailure::new(
+    async fn fetch(&self, extensions: &Extensions) -> Evaluation {
+        if self.compiled.require_authenticated && !has_subject(extensions) {
+            return Evaluation::uncached(Err(CalloutFailure::new(
                 MetadataCalloutErrorCode::SubjectRequired,
-            ));
+            )));
         }
-        let request = self.compiled.request.build(extensions)?;
-        let request = match &self.compiled.auth {
-            Some(auth) => auth.apply(request)?,
-            None => request,
+        let deadline = extensions
+            .remaining_invocation_time()
+            .and_then(|remaining| Instant::now().checked_add(remaining));
+        let (bag, snapshot) = match self.inputs(extensions) {
+            Ok(inputs) => inputs,
+            Err(failure) => return Evaluation::uncached(Err(failure)),
         };
-        let response = extensions
-            .http_request(request, RetryPolicy::none())
-            .await
-            .map_err(map_transport_error)?;
-        if response.body.len() > self.compiled.request.max_response_bytes() {
-            return Err(CalloutFailure::new(
-                MetadataCalloutErrorCode::ResponseTooLarge,
-            ));
+        let generation = match (&self.compiled.auth, &snapshot) {
+            (Some(auth), Some(snapshot)) => auth.generation(snapshot),
+            _ => None,
+        };
+        // Before any lookup: a retained answer must not reach an evaluation that
+        // may no longer make the call, or whose request would not render.
+        let call = match self.start(&bag, snapshot.as_ref(), extensions) {
+            Ok(call) => call,
+            Err(failure) => return Evaluation::uncached(Err(failure)),
+        };
+        let cached = self
+            .compiled
+            .cache
+            .as_ref()
+            .and_then(|cache| Some((cache, cache.key(&bag, generation)?)));
+        let Some((cache, key)) = cached else {
+            let result = call.await;
+            if let Some(cache) = &self.compiled.cache {
+                cache.observe(generation, &result);
+            }
+            return Evaluation::uncached(result);
+        };
+        let (cache, result) = cache.fetch(key, generation, deadline, call).await;
+        Evaluation { cache, result }
+    }
+
+    /// What this evaluation's request and cache key are both made from.
+    fn inputs(
+        &self,
+        extensions: &Extensions,
+    ) -> Result<(AttributeBag, Option<SecretSnapshot>), CalloutFailure> {
+        let bag = CompiledRequest::attributes(extensions)?;
+        let snapshot = self
+            .compiled
+            .auth
+            .as_ref()
+            .map(SharedSecretAuth::snapshot)
+            .transpose()?;
+        Ok((bag, snapshot))
+    }
+
+    /// Authorize one upstream call, which is sent only when awaited. It borrows
+    /// nothing from this evaluation, so others may wait for it.
+    fn start(
+        &self,
+        bag: &AttributeBag,
+        snapshot: Option<&SecretSnapshot>,
+        extensions: &Extensions,
+    ) -> Result<Call, CalloutFailure> {
+        let mut request = self.compiled.request.build(bag, extensions)?;
+        if let (Some(auth), Some(snapshot)) = (&self.compiled.auth, snapshot) {
+            request = auth.apply(request, snapshot)?;
         }
-        let parsed = self.compiled.response.parse(&response)?;
-        let accepted_status = StatusCode::from_u16(response.status)
-            .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
-        Ok(FetchSuccess {
-            accepted_status,
-            response: parsed,
-        })
+        let response = extensions
+            .start_http_request(request, self.compiled.request.retry_policy())
+            .map_err(map_transport_error)?;
+        let compiled = Arc::clone(&self.compiled);
+        Ok(Box::pin(async move {
+            let response = response.await.map_err(map_transport_error)?;
+            if response.body.len() > compiled.request.max_response_bytes() {
+                return Err(
+                    CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge)
+                        .with_status(response.status),
+                );
+            }
+            let parsed = compiled.response.parse(&response)?;
+            let accepted_status = StatusCode::from_u16(response.status)
+                .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
+            Ok(Arc::new(Fetched {
+                accepted_status,
+                response: parsed,
+            }))
+        }))
+    }
+
+    fn audit_event(&self, evaluation: &Evaluation) -> MetadataCalloutAuditEvent {
+        let authority = self.compiled.request.authority();
+        let (event, counts) = match &evaluation.result {
+            Ok(fetched) => (
+                MetadataCalloutAuditEvent::success_with_accepted_status(
+                    &self.config.name,
+                    authority,
+                    evaluation.cache,
+                    fetched.accepted_status,
+                ),
+                fetched.response.counts,
+            ),
+            Err(failure) => (
+                MetadataCalloutAuditEvent::error(
+                    &self.config.name,
+                    authority,
+                    evaluation.cache,
+                    failure.code(),
+                ),
+                failure.counts(),
+            ),
+        };
+        let mut event = event.with_response_counts(counts.nodes, counts.rejected_keys);
+        if evaluation.cache != MetadataCacheDisposition::Disabled
+            && let Some(cache) = &self.compiled.cache
+        {
+            event = event.with_cache_key_exemptions(cache.exemptions());
+        }
+        if self.compiled.request.uses_credential_interpolation()
+            && !matches!(
+                &evaluation.result,
+                Err(failure) if failure.code() == MetadataCalloutErrorCode::SubjectRequired
+            )
+        {
+            event = event.with_credential_interpolation();
+        }
+        event
     }
 }
 
@@ -103,7 +203,11 @@ impl Plugin for MetadataHttp {
         let Some(auth) = &self.compiled.auth else {
             return Ok(());
         };
-        auth.resolve(ext).map_err(|error| {
+        let observer = self.compiled.cache.as_ref().map(|cache| {
+            let observer: Weak<dyn SecretRotationObserver> = Arc::<MetadataCache>::downgrade(cache);
+            observer
+        });
+        auth.resolve(ext, observer).map_err(|error| {
             PluginError::Config {
                 message: format!("metadata/http plugin `{}` {error}", self.config.name),
             }
@@ -119,40 +223,25 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
         extensions: &Extensions,
         _context: &mut PluginContext,
     ) -> MetadataFetchResult {
-        let result = self.fetch(extensions).await;
-        let mut event = match &result {
-            Ok(success) => MetadataCalloutAuditEvent::success_with_accepted_status(
-                &self.config.name,
-                self.compiled.request.authority(),
-                success.response.facts.cache(),
-                success.accepted_status,
-            ),
-            Err(error) => MetadataCalloutAuditEvent::error(
-                &self.config.name,
-                self.compiled.request.authority(),
-                praxis_policy_core::extensions::MetadataCacheDisposition::Disabled,
-                error.code(),
-            ),
+        let evaluation = self.fetch(extensions).await;
+        self.observer.observe(&self.audit_event(&evaluation));
+        let facts = match evaluation.result {
+            Ok(fetched) => Arc::unwrap_or_clone(fetched)
+                .response
+                .facts
+                .with_cache(evaluation.cache),
+            Err(failure) => failure.facts(evaluation.cache),
         };
-        let counts = match &result {
-            Ok(success) => success.response.counts,
-            Err(error) => error.counts(),
-        };
-        event = event.with_response_counts(counts.nodes, counts.rejected_keys);
-        if self.compiled.request.uses_credential_interpolation()
-            && !matches!(
-                &result,
-                Err(error) if error.code() == MetadataCalloutErrorCode::SubjectRequired
-            )
-        {
-            event = event.with_credential_interpolation();
-        }
-        self.observer.observe(&event);
-        let facts = result
-            .map(|success| success.response.facts)
-            .unwrap_or_else(CalloutFailure::facts);
         PluginResult::modify_payload(payload.clone().with_facts(facts))
     }
+}
+
+fn has_subject(extensions: &Extensions) -> bool {
+    extensions
+        .security
+        .as_ref()
+        .and_then(|security| security.subject.as_ref())
+        .is_some_and(|subject| subject.id.is_some())
 }
 
 fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
@@ -182,6 +271,8 @@ fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use praxis_policy_core::engine::PolicyEngine;
@@ -319,17 +410,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_failures_are_normalized_and_never_retried() {
-        let http =
-            Arc::new(FakeTransport::new().fail("metadata.example", HttpTransportError::Timeout));
-        let (result, http) = invoke(http).await;
+    async fn each_method_retries_only_what_is_safe_to_repeat() {
+        let io = || HttpTransportError::Io("reset".to_owned());
+        let connect = || HttpTransportError::Connect("refused".to_owned());
+        let rejected = || HttpTransportError::Rejected("egress policy".to_owned());
+        let invalid = || HttpTransportError::InvalidRequest("header".to_owned());
+        let oversized = || HttpTransportError::ResponseTooLarge {
+            actual: 2,
+            limit: 1,
+        };
+        for (method, failure, calls, code) in [
+            ("GET", HttpTransportError::Timeout, 3, "metadata.timeout"),
+            ("GET", io(), 3, "metadata.upstream_error"),
+            ("GET", connect(), 3, "metadata.upstream_error"),
+            ("GET", rejected(), 1, "metadata.rejected_destination"),
+            ("GET", invalid(), 1, "metadata.bad_response"),
+            ("GET", oversized(), 1, "metadata.response_too_large"),
+            ("POST", HttpTransportError::Timeout, 1, "metadata.timeout"),
+            ("POST", io(), 1, "metadata.upstream_error"),
+            ("POST", connect(), 3, "metadata.upstream_error"),
+            ("POST", rejected(), 1, "metadata.rejected_destination"),
+            ("POST", invalid(), 1, "metadata.bad_response"),
+            ("POST", oversized(), 1, "metadata.response_too_large"),
+        ] {
+            let case = format!("{method} {failure:?}");
+            let http = Arc::new(FakeTransport::new().fail("metadata.example", failure));
+            let (result, http) = invoke_with_config(http, config_for(method, &json!({}))).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(code), "{case}");
+            assert_eq!(facts.value(), None::<&Value>, "{case}");
+            assert_eq!(http.call_count(), calls, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_recovers_from_a_transient_failure() {
+        let failed = AtomicBool::new(false);
+        let http = Arc::new(
+            FakeTransport::new().respond_with("metadata.example", move |_| {
+                if failed.swap(true, Ordering::Relaxed) {
+                    Ok(json_response(r#"{"active":true}"#))
+                } else {
+                    Err(HttpTransportError::Connect("refused".to_owned()))
+                }
+            }),
+        );
+        let (result, http) = invoke_with_config(http, config_for("POST", &json!({}))).await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("source facts");
+        assert_eq!(facts.outcome(), MetadataOutcome::Success);
+        assert_eq!(http.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_http_error_status_is_an_answer_and_is_not_retried() {
+        for (status, code) in [
+            (302, "metadata.bad_response"),
+            (401, "metadata.auth_failed"),
+            (503, "metadata.upstream_error"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("location", "https://other.example/".parse().unwrap());
+            let http = Arc::new(FakeTransport::new().respond("", status, "{}", headers));
+            let (result, http) = invoke(http).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(code));
+            assert_eq!(
+                http.call_count(),
+                1,
+                "{status} must reach no other authority"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attempts_share_the_total_budget() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond_with("metadata.example", |_| Ok(json_response("null")))
+                .with_latency(Duration::from_secs(30)),
+        );
+        let timeouts = json!({
+            "attempt_timeout_milliseconds": 200,
+            "total_timeout_milliseconds": 300,
+            "connect_timeout_milliseconds": 100
+        });
+        let (result, http) = invoke_with_config(http, config_for("GET", &timeouts)).await;
         let facts = MetadataFetchRequest::from_pipeline_result(&result)
             .and_then(MetadataFetchRequest::facts)
             .expect("error facts");
-        assert_eq!(facts.outcome(), MetadataOutcome::Error);
         assert_eq!(facts.error_code(), Some("metadata.timeout"));
-        assert_eq!(facts.value(), None::<&Value>);
-        assert_eq!(http.call_count(), 1, "RetryPolicy::none must stay in force");
+        let attempts: Vec<_> = http
+            .requests()
+            .iter()
+            .map(|request| request.timeout)
+            .collect();
+        assert_eq!(attempts.first(), Some(&Duration::from_millis(200)));
+        assert!(
+            attempts.iter().sum::<Duration>() <= Duration::from_millis(300),
+            "every attempt fits in the total budget: {attempts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_invocation_deadline_caps_every_attempt() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond_with("metadata.example", |_| Ok(json_response("null")))
+                .with_latency(Duration::from_secs(30)),
+        );
+        let deadline = Duration::from_millis(200);
+        let extensions = Extensions::default().with_invocation_deadline(deadline);
+        let (result, http) = invoke_with_context(http, config(), extensions, None).await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("error facts");
+        assert_eq!(facts.error_code(), Some("metadata.timeout"));
+        let attempts: Vec<_> = http
+            .requests()
+            .iter()
+            .map(|request| request.timeout)
+            .collect();
+        assert!(!attempts.is_empty(), "the first attempt had time left");
+        assert!(
+            attempts.iter().sum::<Duration>() <= deadline,
+            "no attempt outlives the invocation: {attempts:?}"
+        );
+
+        let http = Arc::new(
+            FakeTransport::new().respond_with("metadata.example", |_| Ok(json_response("null"))),
+        );
+        let extensions = Extensions::default().with_invocation_deadline(Duration::ZERO);
+        let (_, http) = invoke_with_context(http, config(), extensions, None).await;
+        assert_eq!(http.call_count(), 0, "an expired deadline makes no call");
     }
 
     #[tokio::test]
@@ -533,6 +751,19 @@ mod tests {
     // Test Utilities
     // -----------------------------------------------------------------------------
 
+    fn config_for(method: &str, timeouts: &Value) -> PluginConfig {
+        let mut config = config();
+        let request = config
+            .config
+            .as_mut()
+            .and_then(|value| value.pointer_mut("/request"))
+            .and_then(Value::as_object_mut)
+            .expect("request config");
+        request.insert("method".to_owned(), json!(method));
+        request.extend(timeouts.as_object().expect("timeouts").clone());
+        config
+    }
+
     fn authenticated_config() -> PluginConfig {
         let mut config = config();
         config.capabilities.insert("read_subject".to_owned());
@@ -543,5 +774,177 @@ mod tests {
             .expect("source config")
             .remove("require_authenticated");
         config
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    mod cached {
+        use praxis_policy_core::extensions::MetaExtension;
+        use praxis_policy_core::secrets::{
+            SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
+            SecretProviderRegistry, SecretStore,
+        };
+        use zeroize::Zeroizing;
+
+        use super::*;
+        use crate::plugins::metadata_common::cache::tests::fetched;
+
+        #[tokio::test]
+        async fn audit_events_report_the_cache_and_its_exemptions() {
+            let mut config = config();
+            config
+                .config
+                .as_mut()
+                .and_then(|value| value.pointer_mut("/request"))
+                .and_then(Value::as_object_mut)
+                .expect("request config")
+                .insert("query".to_owned(), json!({"kind": "{meta.entity_type}"}));
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "key_exempt": {"meta.entity_type": "the source ignores it"},
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": {"invariant": true, "reason": "none attached"}
+                }
+            });
+            let observer = Arc::new(RecordingObserver::default());
+            let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = Arc::new(MetadataHttp::with_observer(
+                config.clone(),
+                compiled,
+                observer_handle,
+            ));
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", |_| Ok(json_response("null"))),
+            );
+            let engine = PolicyEngine::default();
+            engine
+                .register_handler_for_names::<MetadataFetchHook, _>(
+                    source,
+                    config,
+                    &[HOOK_METADATA_FETCH],
+                )
+                .expect("register metadata source");
+            let transport: Arc<dyn HttpTransport> = http.clone();
+            assert!(
+                engine.set_http_transport(transport),
+                "no transport is installed yet"
+            );
+            engine.initialize().await.expect("initialize engine");
+            for _ in 0..2 {
+                let extensions = Extensions {
+                    meta: Some(Arc::new(MetaExtension {
+                        entity_type: Some("tool".to_owned()),
+                        ..MetaExtension::default()
+                    })),
+                    ..Extensions::default()
+                };
+                engine
+                    .invoke_named::<MetadataFetchHook>(
+                        HOOK_METADATA_FETCH,
+                        MetadataFetchRequest::new(),
+                        extensions,
+                        None,
+                    )
+                    .await;
+            }
+
+            assert_eq!(http.call_count(), 1);
+            let events = observer.events.lock().expect("recording observer lock");
+            let field = |name: &str| -> Vec<_> {
+                events
+                    .iter()
+                    .map(|event| event.get(name).cloned().expect("field"))
+                    .collect()
+            };
+            assert_eq!(field("cache"), [json!("miss"), json!("hit")]);
+            assert_eq!(field("cache_key_exemptions"), [json!(1), json!(1)]);
+            assert_eq!(field("accepted_status"), [json!(200), json!(200)]);
+            assert_eq!(field("response_node_count"), [json!(1), json!(1)]);
+        }
+
+        #[tokio::test]
+        async fn a_refresh_evicts_what_the_old_secret_fetched() {
+            let mut config = config();
+            config
+                .capabilities
+                .insert("read_secret:source-key".to_owned());
+            config.config.as_mut().expect("config")["auth"] = json!({
+                "kind": "shared_secret",
+                "scheme": "bearer",
+                "secret": "source-key"
+            });
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": "secret.source-key"
+                }
+            });
+            let value = Arc::new(Mutex::new("first".to_owned()));
+            let store = secret_store(Arc::clone(&value)).await;
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = MetadataHttp::new(config, compiled);
+            let secret = store.secret("source-key").expect("declared");
+            source
+                .initialize_with(&InitExtensions::new().with_secret("source-key", secret))
+                .await
+                .expect("the secret is granted");
+            let cache = source.compiled.cache.as_ref().expect("cache");
+            let key = cache
+                .key(&AttributeBag::new(), Some(0))
+                .expect("nothing varies");
+            let call: Call = Box::pin(std::future::ready(Ok(fetched(json!(1)))));
+            cache.fetch(key, Some(0), None, call).await.1.expect("kept");
+
+            store.refresh().await;
+            assert!(cache.retains(&key), "an unchanged secret evicts nothing");
+            "second".clone_into(&mut value.lock().expect("value lock"));
+            store.refresh().await;
+            assert!(!cache.retains(&key), "the old partition is gone");
+        }
+
+        // -----------------------------------------------------------------------------
+        // Test Utilities
+        // -----------------------------------------------------------------------------
+
+        async fn secret_store(value: Arc<Mutex<String>>) -> SecretStore {
+            let mut registry = SecretProviderRegistry::new();
+            registry.register(Box::new(ScriptedFactory(value)));
+            let config = serde_yaml::from_str(
+            "providers:\n  p: { kind: scripted }\nvalues:\n  source-key: { provider: p, ref: r }\n",
+        )
+        .expect("secrets config");
+            SecretStore::resolve(&config, &registry)
+                .await
+                .expect("resolves")
+        }
+
+        struct Scripted(Arc<Mutex<String>>);
+
+        #[async_trait]
+        impl SecretProvider for Scripted {
+            async fn get_secret(&self, _reference: &str) -> Result<Zeroizing<String>, SecretError> {
+                Ok(Zeroizing::new(self.0.lock().expect("value lock").clone()))
+            }
+        }
+
+        struct ScriptedFactory(Arc<Mutex<String>>);
+
+        impl SecretProviderFactory for ScriptedFactory {
+            fn kind(&self) -> &'static str {
+                "scripted"
+            }
+
+            fn build(
+                &self,
+                _config: &SecretProviderConfig,
+            ) -> Result<Arc<dyn SecretProvider>, SecretError> {
+                Ok(Arc::new(Scripted(Arc::clone(&self.0))))
+            }
+        }
     }
 }

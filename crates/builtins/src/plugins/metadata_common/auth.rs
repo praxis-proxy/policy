@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -11,7 +11,7 @@ use http::{HeaderName, HeaderValue};
 use praxis_policy_core::host::{InitExtensions, SecretAccessError, secret_capability};
 use praxis_policy_core::http::HttpRequest;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
-use praxis_policy_core::secrets::SecretRef;
+use praxis_policy_core::secrets::{SecretRef, SecretRotationObserver, SecretSnapshot};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -94,16 +94,50 @@ impl SharedSecretAuth {
         })
     }
 
-    /// Take the handle that later refreshes reach.
-    pub(crate) fn resolve(&self, ext: &InitExtensions) -> Result<(), SecretAccessError> {
+    /// The declared secret this attaches.
+    pub(crate) fn secret_name(&self) -> &str {
+        &self.secret_name
+    }
+
+    /// Take the handle that later refreshes reach, announcing its rotations to
+    /// `observer`.
+    pub(crate) fn resolve(
+        &self,
+        ext: &InitExtensions,
+        observer: Option<Weak<dyn SecretRotationObserver>>,
+    ) -> Result<(), SecretAccessError> {
         let secret = ext.resolve_secret(&self.secret_name)?;
-        self.secret.get_or_init(|| secret);
+        self.secret.get_or_init(|| {
+            if let Some(observer) = observer {
+                secret.observe_rotation(observer);
+            }
+            secret
+        });
         Ok(())
     }
 
-    /// Attach the current credential.
-    pub(crate) fn apply(&self, mut request: HttpRequest) -> Result<HttpRequest, CalloutFailure> {
-        let snapshot = self.secret.get().ok_or_else(auth_failed)?.snapshot();
+    /// The current credential, to attach and to identify together.
+    pub(crate) fn snapshot(&self) -> Result<SecretSnapshot, CalloutFailure> {
+        self.secret
+            .get()
+            .map(SecretRef::snapshot)
+            .ok_or_else(auth_failed)
+    }
+
+    /// The generation identifying `snapshot`, when it reliably does.
+    pub(crate) fn generation(&self, snapshot: &SecretSnapshot) -> Option<u64> {
+        self.secret
+            .get()
+            .filter(|secret| secret.tracks_rotation())
+            .map(|_| snapshot.generation())
+    }
+
+    /// Attach the credential in `snapshot`.
+    pub(crate) fn apply(
+        &self,
+        mut request: HttpRequest,
+        snapshot: &SecretSnapshot,
+    ) -> Result<HttpRequest, CalloutFailure> {
         let credential = self
             .scheme
             .credential(snapshot.value())
@@ -214,7 +248,7 @@ mod tests {
             ),
         ] {
             let request = resolved(config, "s3cret")
-                .apply(HttpRequest::get("https://metadata.example"))
+                .attach("https://metadata.example")
                 .expect("the credential is attachable");
             let value = request.headers.get(header).expect("the header is attached");
             assert_eq!(value, expected);
@@ -239,7 +273,7 @@ mod tests {
             (json!({"scheme": "basic", "username": "policy"}), ""),
             (json!({"scheme": "basic", "username": "policy"}), "a\tb"),
         ] {
-            let result = resolved(config, secret).apply(HttpRequest::get("https://m.example"));
+            let result = resolved(config, secret).attach("https://m.example");
             assert_eq!(result.err(), Some(auth_failed()), "{secret:?}");
         }
     }
@@ -247,10 +281,7 @@ mod tests {
     #[test]
     fn an_unresolved_secret_is_an_auth_failure() {
         let auth = compile(bearer(), &json!({})).expect("bearer config");
-        assert_eq!(
-            auth.apply(HttpRequest::get("https://m.example")).err(),
-            Some(auth_failed())
-        );
+        assert_eq!(auth.attach("https://m.example").err(), Some(auth_failed()));
     }
 
     #[test]
@@ -259,7 +290,7 @@ mod tests {
             json!({"scheme": "basic", "username": "policy"}),
             " caf\u{e9} ",
         )
-        .apply(HttpRequest::get("https://m.example"))
+        .attach("https://m.example")
         .expect("base64 carries any text without control characters");
         assert_eq!(
             request.headers.get("authorization").expect("attached"),
@@ -337,7 +368,7 @@ mod tests {
     fn bearer_tokens_follow_the_b64token_grammar() {
         for token in ["abc", "aZ09-._~+/", "dG9rZW4=", "dG9rZW4=="] {
             let request = resolved(bearer(), token)
-                .apply(HttpRequest::get("https://m.example"))
+                .attach("https://m.example")
                 .expect("a conforming token is attachable");
             assert_eq!(
                 request.headers.get("authorization").expect("attached"),
@@ -353,7 +384,7 @@ mod tests {
             "abc ",
             "caf\u{e9}",
         ] {
-            let result = resolved(bearer(), token).apply(HttpRequest::get("https://m.example"));
+            let result = resolved(bearer(), token).attach("https://m.example");
             assert_eq!(result.err(), Some(auth_failed()), "{token:?}");
         }
     }
@@ -388,6 +419,12 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    impl SharedSecretAuth {
+        fn attach(&self, url: &str) -> Result<HttpRequest, CalloutFailure> {
+            self.apply(HttpRequest::get(url), &self.snapshot()?)
+        }
+    }
 
     fn bearer() -> Value {
         json!({"scheme": "bearer"})
@@ -429,8 +466,11 @@ mod tests {
 
     fn resolved(config: Value, secret: &str) -> SharedSecretAuth {
         let auth = compile(config, &json!({})).expect("auth config compiles");
-        auth.resolve(&InitExtensions::new().with_secret("source-key", SecretRef::fixed(secret)))
-            .expect("the secret is granted");
+        auth.resolve(
+            &InitExtensions::new().with_secret("source-key", SecretRef::fixed(secret)),
+            None,
+        )
+        .expect("the secret is granted");
         auth
     }
 }
