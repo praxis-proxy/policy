@@ -449,7 +449,7 @@ fn http_routes_declaring(
 enum StructuralList {
     /// `authentication:`, for `identity.resolve`.
     Authentication,
-    /// `rate_limits:`, for one of the two rate-limit hooks.
+    /// `rate_limits:`, for a rate-limit hook.
     RateLimits(RateLimitStage),
     /// `revocation:`, for `revocation.check`.
     Revocation,
@@ -466,6 +466,9 @@ impl StructuralList {
             crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY => {
                 Some(Self::RateLimits(RateLimitStage::PostIdentity))
             },
+            crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT => {
+                Some(Self::RateLimits(RateLimitStage::LLMInput))
+            },
             _ => None,
         }
     }
@@ -481,11 +484,12 @@ impl StructuralList {
     }
 }
 
-/// Which side of identity resolution a rate-limit hook runs on.
+/// Which stage a rate-limit hook runs at.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RateLimitStage {
     PreIdentity,
     PostIdentity,
+    LLMInput,
 }
 
 // A route-cache miss must not rebuild an override and reset its state (a
@@ -951,6 +955,7 @@ struct RuntimeSnapshot {
     // path cannot allow unchecked requests.
     declares_pre_identity_rate_limits: bool,
     declares_post_identity_rate_limits: bool,
+    declares_llm_input_rate_limits: bool,
     declares_revocation: bool,
 
     // Snapshot ownership keeps state across route-cache and registry changes.
@@ -990,6 +995,9 @@ impl RuntimeSnapshot {
             },
             Some(StructuralList::RateLimits(RateLimitStage::PostIdentity)) => {
                 self.declares_post_identity_rate_limits
+            },
+            Some(StructuralList::RateLimits(RateLimitStage::LLMInput)) => {
+                self.declares_llm_input_rate_limits
             },
             Some(StructuralList::Revocation) => self.declares_revocation,
             _ => false,
@@ -1721,6 +1729,8 @@ fn snapshot_from_config(
         declares_rate_limits_at(crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY);
     let declares_post_identity_rate_limits =
         declares_rate_limits_at(crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY);
+    let declares_llm_input_rate_limits =
+        declares_rate_limits_at(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT);
     let declares_revocation = policy_config.dispatch_mode().is_policy()
         && config::step_list_declares_hook(
             &policy_config,
@@ -1742,6 +1752,7 @@ fn snapshot_from_config(
         http_routes_declaring_revocation,
         declares_pre_identity_rate_limits,
         declares_post_identity_rate_limits,
+        declares_llm_input_rate_limits,
         declares_revocation,
         step_overrides,
         declares_assertions,
@@ -1778,6 +1789,7 @@ impl PolicyEngine {
             http_routes_declaring_revocation: Arc::from(Vec::new()),
             declares_pre_identity_rate_limits: false,
             declares_post_identity_rate_limits: false,
+            declares_llm_input_rate_limits: false,
             declares_revocation: false,
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
@@ -4531,7 +4543,8 @@ impl PolicyEngine {
                 hook_name,
                 &self.rate_limit_unavailable_warned,
             )?,
-            Some(StructuralList::RateLimits(RateLimitStage::PostIdentity)) => rate_limit_entries(
+            Some(StructuralList::RateLimits(RateLimitStage::PostIdentity))
+            | Some(StructuralList::RateLimits(RateLimitStage::LLMInput)) => rate_limit_entries(
                 snapshot,
                 policy_config,
                 entries,
@@ -15540,7 +15553,9 @@ mod rate_limit_dispatch_tests {
     use crate::error::PluginViolation;
     use crate::extensions::{HttpExtension, MetaExtension};
     use crate::http_hook::{HttpHook, HttpPayload};
-    use crate::ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY};
+    use crate::ratelimit_hook::{
+        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+    };
     use crate::trace_capture::capturing;
     use async_trait::async_trait;
 
@@ -16285,13 +16300,17 @@ mod rate_limit_dispatch_tests {
 
     const INIT_FAILURE: &str = "the test limiter fails to initialize";
 
-    /// Two limiters at each stage.
+    /// Two limiters at each identity stage.
     const LIMITERS: &str = "plugins:
   - { name: edge-a, kind: test/limiter, hooks: [ratelimit.pre_identity] }
   - { name: edge-b, kind: test/limiter, hooks: [ratelimit.pre_identity] }
   - { name: user-a, kind: test/limiter, hooks: [ratelimit.post_identity] }
   - { name: user-b, kind: test/limiter, hooks: [ratelimit.post_identity] }
 ";
+
+    /// An LLM-input limiter.
+    const LLM_LIMITER: &str =
+        "  - { name: model-a, kind: test/limiter, hooks: [ratelimit.llm_input] }\n";
 
     /// A typed hook for `invoke::<H>`, which takes its name from the type.
     struct PreIdentityHook;
@@ -16453,6 +16472,51 @@ mod rate_limit_dispatch_tests {
         }
     }
 
+    struct LimiterCmfHandler(Arc<Limiter>);
+
+    #[async_trait]
+    impl AnyHookHandler for LimiterCmfHandler {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let limiter = &self.0;
+            let count = limiter.count.fetch_add(1, Ordering::AcqRel) + 1;
+            let tag = limiter
+                .setting("tag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("base")
+                .to_owned();
+            limiter
+                .probe
+                .hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((limiter.cfg.name.clone(), tag, count));
+            let result: PluginResult<crate::cmf::MessagePayload> =
+                if limiter.setting("deny") == Some(&serde_json::Value::Bool(true)) {
+                    let details = std::collections::HashMap::from([(
+                        "retry_after_seconds".to_owned(),
+                        serde_json::json!(7),
+                    )]);
+                    PluginResult::deny(
+                        PluginViolation::new(DENIAL_CODE, "over the limit")
+                            .with_details(details)
+                            .with_proto_error_code(429),
+                    )
+                } else {
+                    PluginResult::allow()
+                };
+            Ok(crate::executor::erase_result(result))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            crate::cmf::CmfHook::NAME
+        }
+    }
+
     struct LimiterFactory(Probe);
 
     impl crate::factory::PluginFactory for LimiterFactory {
@@ -16472,15 +16536,24 @@ mod rate_limit_dispatch_tests {
             let limiter = Arc::new(Limiter::new(config.clone(), &self.0));
             let serves_handlers =
                 limiter.setting("no_handlers") != Some(&serde_json::Value::Bool(true));
-            let handlers = [HOOK_RATELIMIT_PRE_IDENTITY, HOOK_RATELIMIT_POST_IDENTITY]
-                .into_iter()
-                .filter(|hook| {
-                    serves_handlers && config.hooks.iter().any(|declared| declared == hook)
-                })
-                .map(|hook| -> (&'static str, Arc<dyn AnyHookHandler>) {
-                    (hook, Arc::new(LimiterHandler(Arc::clone(&limiter))))
-                })
-                .collect();
+            let mut handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> = Vec::new();
+            if serves_handlers {
+                for hook in [HOOK_RATELIMIT_PRE_IDENTITY, HOOK_RATELIMIT_POST_IDENTITY] {
+                    if config.hooks.iter().any(|declared| declared == hook) {
+                        handlers.push((hook, Arc::new(LimiterHandler(Arc::clone(&limiter)))));
+                    }
+                }
+                if config
+                    .hooks
+                    .iter()
+                    .any(|declared| declared == HOOK_RATELIMIT_LLM_INPUT)
+                {
+                    handlers.push((
+                        HOOK_RATELIMIT_LLM_INPUT,
+                        Arc::new(LimiterCmfHandler(Arc::clone(&limiter))),
+                    ));
+                }
+            }
             Ok(crate::factory::PluginInstance {
                 plugin: limiter,
                 handlers,
@@ -16572,5 +16645,102 @@ mod rate_limit_dispatch_tests {
             })),
             ..Default::default()
         }
+    }
+
+    fn llm(entity_name: &str) -> Extensions {
+        named(crate::cmf::constants::ENTITY_LLM, entity_name)
+    }
+
+    // -------------------------------------------------------------------------
+    // llm_input tests
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn llm_input_hook_runs_only_llm_input_plugins_in_list_order() {
+        let (engine, probe) = limiter_engine(&format!(
+            "{LIMITERS}{LLM_LIMITER}global:\n  rate_limits: [edge-a, user-a, model-a]\n\
+             routes:\n  - llm: m\n"
+        ))
+        .await;
+
+        dispatch(&engine, HOOK_RATELIMIT_LLM_INPUT, llm("m")).await;
+        assert_eq!(
+            probe.fired(),
+            vec!["model-a"],
+            "llm_input runs only the llm-input plugin"
+        );
+
+        probe.clear();
+        dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, http("/")).await;
+        assert_eq!(
+            probe.fired(),
+            vec!["edge-a"],
+            "pre_identity does not run the llm-input plugin"
+        );
+
+        probe.clear();
+        dispatch(&engine, HOOK_RATELIMIT_POST_IDENTITY, llm("m")).await;
+        assert_eq!(
+            probe.fired(),
+            vec!["user-a"],
+            "post_identity does not run the llm-input plugin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_llm_input_replace_inherited_step_takes_precedence_over_global() {
+        let (engine, probe) = limiter_engine(&format!(
+            "{LIMITERS}{LLM_LIMITER}  - {{ name: model-b, kind: test/limiter, hooks: \
+             [ratelimit.llm_input] }}\nglobal:\n  rate_limits: [model-a]\nroutes:\n  - llm: \
+             m\n    rate_limits:\n      replace_inherited: true\n      steps: [model-b]\n"
+        ))
+        .await;
+
+        dispatch(&engine, HOOK_RATELIMIT_LLM_INPUT, llm("m")).await;
+
+        assert_eq!(
+            probe.fired(),
+            vec!["model-b"],
+            "replace_inherited: true drops the global list; only the route's plugin runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_llm_input_step_config_override_runs_its_own_instance_with_its_own_state() {
+        let (engine, probe) = limiter_engine(&format!(
+            "{LIMITERS}{LLM_LIMITER}routes:\n  - llm: m\n    rate_limits:\n      - name: \
+             model-a\n        config: {{ tag: route }}\n"
+        ))
+        .await;
+
+        dispatch(&engine, HOOK_RATELIMIT_LLM_INPUT, llm("m")).await;
+
+        assert_eq!(
+            probe.hits(),
+            vec![("model-a".to_owned(), "route".to_owned(), 1)],
+            "the step override runs the route instance, not the base"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_llm_input_limiter_denies_with_rate_limit_unavailable() {
+        let (engine, _probe) = limiter_engine(&format!(
+            "{LIMITERS}{LLM_LIMITER}global:\n  rate_limits: [model-a]\nroutes:\n  - llm: m\n"
+        ))
+        .await;
+        engine.unregister("model-a");
+        let (events, sink) = capturing();
+
+        for _ in 0..2 {
+            let result = dispatch(&engine, HOOK_RATELIMIT_LLM_INPUT, llm("m")).await;
+            assert_unavailable(&result);
+        }
+
+        assert_eq!(
+            events.matching("ratelimit.unavailable").len(),
+            1,
+            "the missing limiter is logged once per cycle"
+        );
+        drop(sink);
     }
 }
