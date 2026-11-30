@@ -4,10 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
+use bytes::Bytes;
 use praxis_policy_apl_cmf::constants::BAG_HTTP_REQUEST_HEADERS_PREFIX;
 use praxis_policy_apl_cmf::{BagBuilder, capability_namespaces, known_read_capabilities};
+use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::http::{HttpRequest, form_urlencode};
+use praxis_policy_core::http_retry::RetryPolicy;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -28,8 +31,12 @@ const CREDENTIAL_HEADERS: &[&str] = &[
 pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(crate) const HARD_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-fn default_timeout_milliseconds() -> u64 {
+fn default_attempt_timeout_milliseconds() -> u64 {
     1_500
+}
+
+fn default_total_timeout_milliseconds() -> u64 {
+    5_000
 }
 
 fn default_connect_timeout_milliseconds() -> u64 {
@@ -79,8 +86,10 @@ pub(crate) struct RequestConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) form: Option<BTreeMap<String, String>>,
-    #[serde(default = "default_timeout_milliseconds")]
-    pub(crate) timeout_milliseconds: u64,
+    #[serde(default = "default_attempt_timeout_milliseconds")]
+    pub(crate) attempt_timeout_milliseconds: u64,
+    #[serde(default = "default_total_timeout_milliseconds")]
+    pub(crate) total_timeout_milliseconds: u64,
     #[serde(default = "default_connect_timeout_milliseconds")]
     pub(crate) connect_timeout_milliseconds: u64,
     #[serde(default = "default_max_response_bytes")]
@@ -149,11 +158,7 @@ impl JsonTemplate {
         }
     }
 
-    fn render(
-        &self,
-        bag: &praxis_policy_apl_core::AttributeBag,
-        extensions: &Extensions,
-    ) -> Result<Value, CalloutFailure> {
+    fn render(&self, bag: &AttributeBag, extensions: &Extensions) -> Result<Value, CalloutFailure> {
         match self {
             Self::Array(values) => values
                 .iter()
@@ -192,6 +197,45 @@ struct ReferenceUse {
 }
 
 #[derive(Clone, Debug)]
+enum Body {
+    Empty,
+    Form(BTreeMap<String, Template>),
+    Json(JsonTemplate),
+}
+
+impl Body {
+    const fn content_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Empty => None,
+            Self::Form(_) => Some("application/x-www-form-urlencoded"),
+            Self::Json(_) => Some("application/json"),
+        }
+    }
+
+    fn render(&self, bag: &AttributeBag, extensions: &Extensions) -> Result<Bytes, CalloutFailure> {
+        match self {
+            Self::Empty => Ok(Bytes::new()),
+            Self::Form(form) => {
+                let mut values = Vec::new();
+                for (name, template) in form {
+                    for value in template.render_repeated(bag, extensions)? {
+                        values.push((name.as_str(), value));
+                    }
+                }
+                let borrowed: Vec<_> = values
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str()))
+                    .collect();
+                Ok(form_urlencode(&borrowed))
+            },
+            Self::Json(json) => serde_json::to_vec(&json.render(bag, extensions)?)
+                .map(Bytes::from)
+                .map_err(|_error| bad_response()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct CompiledRequest {
     method: RequestMethod,
     authority: http::uri::Authority,
@@ -200,8 +244,8 @@ pub(crate) struct CompiledRequest {
     path_segments: Vec<Template>,
     query: BTreeMap<String, Template>,
     headers: BTreeMap<String, Template>,
-    json: Option<JsonTemplate>,
-    form: Option<BTreeMap<String, Template>>,
+    body: Body,
+    retry_policy: RetryPolicy,
     timeout: Duration,
     connect_timeout: Duration,
     max_response_bytes: usize,
@@ -309,13 +353,18 @@ impl CompiledRequest {
             })
             .transpose()?;
 
-        if json.is_some() && form.is_some() {
-            return Err("`request.json` and `request.form` are mutually exclusive".to_owned());
-        }
-        if config.method == RequestMethod::Get && (json.is_some() || form.is_some()) {
+        let body = match (json, form) {
+            (None, None) => Body::Empty,
+            (Some(json), None) => Body::Json(json),
+            (None, Some(form)) => Body::Form(form),
+            (Some(_), Some(_)) => {
+                return Err("`request.json` and `request.form` are mutually exclusive".to_owned());
+            },
+        };
+        if config.method == RequestMethod::Get && body.content_type().is_some() {
             return Err("GET metadata requests cannot carry `json` or `form` bodies".to_owned());
         }
-        if (json.is_some() || form.is_some())
+        if body.content_type().is_some()
             && headers
                 .keys()
                 .any(|name| name.eq_ignore_ascii_case("content-type"))
@@ -343,9 +392,9 @@ impl CompiledRequest {
             path_segments,
             query,
             headers,
-            json,
-            form,
-            timeout: Duration::from_millis(config.timeout_milliseconds),
+            body,
+            retry_policy: retry_policy(config),
+            timeout: Duration::from_millis(config.attempt_timeout_milliseconds),
             connect_timeout: Duration::from_millis(config.connect_timeout_milliseconds),
             max_response_bytes: config.max_response_bytes,
         })
@@ -383,39 +432,19 @@ impl CompiledRequest {
             }
         }
 
-        let body = if let Some(json) = &self.json {
-            serde_json::to_vec(&json.render(&bag, extensions)?).map_err(|_error| bad_response())?
-        } else if let Some(form) = &self.form {
-            let mut values = Vec::new();
-            for (name, template) in form {
-                for value in template.render_repeated(&bag, extensions)? {
-                    values.push((name.as_str(), value));
-                }
-            }
-            let borrowed: Vec<_> = values
-                .iter()
-                .map(|(name, value)| (*name, value.as_str()))
-                .collect();
-            form_urlencode(&borrowed).to_vec()
-        } else {
-            Vec::new()
-        };
-
         let mut request = match self.method {
             RequestMethod::Get => HttpRequest::get(url.to_string()),
-            RequestMethod::Post => HttpRequest::post(url.to_string(), body.into()),
+            RequestMethod::Post => {
+                HttpRequest::post(url.to_string(), self.body.render(&bag, extensions)?)
+            },
         }
         .timeout(self.timeout)
         .connect_timeout(self.connect_timeout)
         .max_response_bytes(self.max_response_bytes);
 
-        if self.json.is_some() {
+        if let Some(content_type) = self.body.content_type() {
             request = request
-                .header("content-type", "application/json")
-                .map_err(|_error| bad_response())?;
-        } else if self.form.is_some() {
-            request = request
-                .header("content-type", "application/x-www-form-urlencoded")
+                .header("content-type", content_type)
                 .map_err(|_error| bad_response())?;
         }
         for (name, template) in &self.headers {
@@ -436,6 +465,10 @@ impl CompiledRequest {
 
     pub(crate) const fn authority(&self) -> &http::uri::Authority {
         &self.authority
+    }
+
+    pub(crate) const fn retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
     }
 
     pub(crate) const fn uses_credential_interpolation(&self) -> bool {
@@ -512,15 +545,30 @@ fn authority(url: &Url) -> Result<http::uri::Authority, String> {
         .map_err(|_error| "`request.url` has an invalid HTTP authority".to_owned())
 }
 
+/// A delivered POST may already have had an effect, so only a GET repeats one.
+fn retry_policy(config: &RequestConfig) -> RetryPolicy {
+    let policy = match config.method {
+        RequestMethod::Get => RetryPolicy::idempotent(),
+        RequestMethod::Post => RetryPolicy::undelivered_only(),
+    };
+    policy.with_total_budget(Duration::from_millis(config.total_timeout_milliseconds))
+}
+
 fn validate_bounds(config: &RequestConfig) -> Result<(), String> {
-    if config.timeout_milliseconds == 0 {
-        return Err("`request.timeout_milliseconds` must be greater than zero".to_owned());
+    if config.attempt_timeout_milliseconds == 0 {
+        return Err("`request.attempt_timeout_milliseconds` must be greater than zero".to_owned());
+    }
+    if config.total_timeout_milliseconds <= config.attempt_timeout_milliseconds {
+        return Err(
+            "`request.total_timeout_milliseconds` must be greater than `request.attempt_timeout_milliseconds`, so a retry has time left"
+                .to_owned(),
+        );
     }
     if config.connect_timeout_milliseconds == 0
-        || config.connect_timeout_milliseconds > config.timeout_milliseconds
+        || config.connect_timeout_milliseconds > config.attempt_timeout_milliseconds
     {
         return Err(
-            "`request.connect_timeout_milliseconds` must be greater than zero and no larger than the request timeout"
+            "`request.connect_timeout_milliseconds` must be greater than zero and no larger than the attempt timeout"
                 .to_owned(),
         );
     }
@@ -1207,6 +1255,65 @@ mod tests {
     }
 
     #[test]
+    fn timeouts_must_leave_room_for_a_retry() {
+        for (timeouts, reason) in [
+            (
+                json!({"attempt_timeout_milliseconds": 0}),
+                "attempt_timeout",
+            ),
+            (
+                json!({"attempt_timeout_milliseconds": 2000, "total_timeout_milliseconds": 2000}),
+                "total_timeout",
+            ),
+            (
+                json!({"attempt_timeout_milliseconds": 2000, "total_timeout_milliseconds": 1999}),
+                "total_timeout",
+            ),
+            (
+                json!({"attempt_timeout_milliseconds": 6000}),
+                "total_timeout",
+            ),
+            (json!({"total_timeout_milliseconds": 0}), "total_timeout"),
+            (
+                json!({"connect_timeout_milliseconds": 1501}),
+                "connect_timeout",
+            ),
+        ] {
+            let error = compile(timed_request(&timeouts), &["perform_http"])
+                .expect_err("the timeouts leave no useful budget");
+            assert!(error.contains(reason), "{timeouts}: {error}");
+        }
+
+        compile(
+            timed_request(&json!({
+                "attempt_timeout_milliseconds": 1999,
+                "total_timeout_milliseconds": 2000
+            })),
+            &["perform_http"],
+        )
+        .expect("the attempt timeout is below the total");
+        assert!(
+            serde_json::from_value::<RequestConfig>(timed_request(
+                &json!({"timeout_milliseconds": 1500})
+            ))
+            .is_err(),
+            "a single timeout names neither bound"
+        );
+    }
+
+    #[test]
+    fn default_timeouts_bound_the_attempt_and_the_total() {
+        let compiled = compile(timed_request(&json!({})), &["perform_http"]).expect("defaults");
+        let request = compiled.build(&extensions()).expect("request renders");
+        assert_eq!(request.timeout, Duration::from_millis(1_500));
+        assert_eq!(request.connect_timeout, Some(Duration::from_millis(500)));
+        assert_eq!(
+            compiled.retry_policy().total_budget,
+            Some(Duration::from_millis(5_000))
+        );
+    }
+
+    #[test]
     fn unmatched_template_braces_fail_at_load() {
         for raw in [
             "{meta.entity_name",
@@ -1229,6 +1336,15 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    fn timed_request(timeouts: &Value) -> Value {
+        let mut request = json!({"method": "GET", "url": "https://metadata.example"});
+        request
+            .as_object_mut()
+            .expect("request object")
+            .extend(timeouts.as_object().expect("timeout object").clone());
+        request
+    }
 
     fn segment_url(base: &str, segment: &str) -> Result<String, CalloutFailure> {
         let extensions = Extensions {

@@ -27,7 +27,7 @@ use praxis_policy_core::extensions::{
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
-use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
+use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport, HttpTransportError};
 use praxis_policy_core::http_testing::FakeTransport;
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
@@ -104,6 +104,45 @@ async fn inactive_account_response_is_denied() {
         "routes.tool:check_account.pre_invocation[1]",
         "the predicate denies, not the fetch"
     );
+}
+
+#[tokio::test]
+async fn a_rejected_destination_is_denied_and_never_retried() {
+    let http = Arc::new(FakeTransport::new().fail(
+        "/v1/accounts/",
+        HttpTransportError::Rejected("egress policy".to_owned()),
+    ));
+    let result = evaluate(&engine(POLICY, &http).await, extensions()).await;
+
+    assert!(!result.continue_processing);
+    assert_eq!(
+        result.violation.expect("a denial carries a violation").code,
+        "metadata.rejected_destination",
+        "a refusal must not read as a network failure"
+    );
+    assert_eq!(http.call_count(), 1);
+}
+
+#[tokio::test]
+async fn a_transient_failure_is_retried_before_the_next_predicate() {
+    let calls = AtomicUsize::new(0);
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(HttpTransportError::Timeout);
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            Ok(
+                HttpResponse::new(200, Bytes::from_static(br#"{"active":true}"#))
+                    .with_headers(headers),
+            )
+        }),
+    );
+    let result = evaluate(&engine(POLICY, &http).await, extensions()).await;
+
+    assert!(result.continue_processing, "{:?}", result.violation);
+    assert_eq!(http.call_count(), 2);
 }
 
 #[tokio::test]

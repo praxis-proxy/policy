@@ -11,7 +11,6 @@ use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
 use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
 use praxis_policy_core::http::HttpTransportError;
-use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
 use praxis_policy_core::metadata_callout::{
     CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorCode,
@@ -75,7 +74,7 @@ impl MetadataHttp {
             None => request,
         };
         let response = extensions
-            .http_request(request, RetryPolicy::none())
+            .http_request(request, self.compiled.request.retry_policy())
             .await
             .map_err(map_transport_error)?;
         if response.body.len() > self.compiled.request.max_response_bytes() {
@@ -182,6 +181,8 @@ fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use praxis_policy_core::engine::PolicyEngine;
@@ -319,17 +320,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_failures_are_normalized_and_never_retried() {
-        let http =
-            Arc::new(FakeTransport::new().fail("metadata.example", HttpTransportError::Timeout));
-        let (result, http) = invoke(http).await;
+    async fn each_method_retries_only_what_is_safe_to_repeat() {
+        let io = || HttpTransportError::Io("reset".to_owned());
+        let connect = || HttpTransportError::Connect("refused".to_owned());
+        let rejected = || HttpTransportError::Rejected("egress policy".to_owned());
+        let invalid = || HttpTransportError::InvalidRequest("header".to_owned());
+        let oversized = || HttpTransportError::ResponseTooLarge {
+            actual: 2,
+            limit: 1,
+        };
+        for (method, failure, calls, code) in [
+            ("GET", HttpTransportError::Timeout, 3, "metadata.timeout"),
+            ("GET", io(), 3, "metadata.upstream_error"),
+            ("GET", connect(), 3, "metadata.upstream_error"),
+            ("GET", rejected(), 1, "metadata.rejected_destination"),
+            ("GET", invalid(), 1, "metadata.bad_response"),
+            ("GET", oversized(), 1, "metadata.response_too_large"),
+            ("POST", HttpTransportError::Timeout, 1, "metadata.timeout"),
+            ("POST", io(), 1, "metadata.upstream_error"),
+            ("POST", connect(), 3, "metadata.upstream_error"),
+            ("POST", rejected(), 1, "metadata.rejected_destination"),
+            ("POST", invalid(), 1, "metadata.bad_response"),
+            ("POST", oversized(), 1, "metadata.response_too_large"),
+        ] {
+            let case = format!("{method} {failure:?}");
+            let http = Arc::new(FakeTransport::new().fail("metadata.example", failure));
+            let (result, http) = invoke_with_config(http, config_for(method, &json!({}))).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(code), "{case}");
+            assert_eq!(facts.value(), None::<&Value>, "{case}");
+            assert_eq!(http.call_count(), calls, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_recovers_from_a_transient_failure() {
+        let failed = AtomicBool::new(false);
+        let http = Arc::new(
+            FakeTransport::new().respond_with("metadata.example", move |_| {
+                if failed.swap(true, Ordering::Relaxed) {
+                    Ok(json_response(r#"{"active":true}"#))
+                } else {
+                    Err(HttpTransportError::Connect("refused".to_owned()))
+                }
+            }),
+        );
+        let (result, http) = invoke_with_config(http, config_for("POST", &json!({}))).await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("source facts");
+        assert_eq!(facts.outcome(), MetadataOutcome::Success);
+        assert_eq!(http.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_http_error_status_is_an_answer_and_is_not_retried() {
+        for (status, code) in [
+            (302, "metadata.bad_response"),
+            (401, "metadata.auth_failed"),
+            (503, "metadata.upstream_error"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("location", "https://other.example/".parse().unwrap());
+            let http = Arc::new(FakeTransport::new().respond("", status, "{}", headers));
+            let (result, http) = invoke(http).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(code));
+            assert_eq!(
+                http.call_count(),
+                1,
+                "{status} must reach no other authority"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attempts_share_the_total_budget() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond_with("metadata.example", |_| Ok(json_response("null")))
+                .with_latency(Duration::from_secs(30)),
+        );
+        let timeouts = json!({
+            "attempt_timeout_milliseconds": 200,
+            "total_timeout_milliseconds": 300,
+            "connect_timeout_milliseconds": 100
+        });
+        let (result, http) = invoke_with_config(http, config_for("GET", &timeouts)).await;
         let facts = MetadataFetchRequest::from_pipeline_result(&result)
             .and_then(MetadataFetchRequest::facts)
             .expect("error facts");
-        assert_eq!(facts.outcome(), MetadataOutcome::Error);
         assert_eq!(facts.error_code(), Some("metadata.timeout"));
-        assert_eq!(facts.value(), None::<&Value>);
-        assert_eq!(http.call_count(), 1, "RetryPolicy::none must stay in force");
+        let attempts: Vec<_> = http
+            .requests()
+            .iter()
+            .map(|request| request.timeout)
+            .collect();
+        assert_eq!(attempts.first(), Some(&Duration::from_millis(200)));
+        assert!(
+            attempts.iter().sum::<Duration>() <= Duration::from_millis(300),
+            "every attempt fits in the total budget: {attempts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_invocation_deadline_caps_every_attempt() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond_with("metadata.example", |_| Ok(json_response("null")))
+                .with_latency(Duration::from_secs(30)),
+        );
+        let deadline = Duration::from_millis(200);
+        let extensions = Extensions::default().with_invocation_deadline(deadline);
+        let (result, http) = invoke_with_context(http, config(), extensions, None).await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("error facts");
+        assert_eq!(facts.error_code(), Some("metadata.timeout"));
+        let attempts: Vec<_> = http
+            .requests()
+            .iter()
+            .map(|request| request.timeout)
+            .collect();
+        assert!(!attempts.is_empty(), "the first attempt had time left");
+        assert!(
+            attempts.iter().sum::<Duration>() <= deadline,
+            "no attempt outlives the invocation: {attempts:?}"
+        );
+
+        let http = Arc::new(
+            FakeTransport::new().respond_with("metadata.example", |_| Ok(json_response("null"))),
+        );
+        let extensions = Extensions::default().with_invocation_deadline(Duration::ZERO);
+        let (_, http) = invoke_with_context(http, config(), extensions, None).await;
+        assert_eq!(http.call_count(), 0, "an expired deadline makes no call");
     }
 
     #[tokio::test]
@@ -532,6 +660,19 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    fn config_for(method: &str, timeouts: &Value) -> PluginConfig {
+        let mut config = config();
+        let request = config
+            .config
+            .as_mut()
+            .and_then(|value| value.pointer_mut("/request"))
+            .and_then(Value::as_object_mut)
+            .expect("request config");
+        request.insert("method".to_owned(), json!(method));
+        request.extend(timeouts.as_object().expect("timeouts").clone());
+        config
+    }
 
     fn authenticated_config() -> PluginConfig {
         let mut config = config();

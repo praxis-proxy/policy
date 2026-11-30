@@ -170,8 +170,17 @@ depth, node, key, or string limit violations. Defaults are 1 MiB, depth 8, 256
 nodes, 128-byte keys, and 4 KiB strings; hard ceilings are 4 MiB, depth 16,
 1,024 nodes, 256-byte keys, and 16 KiB strings.
 
-The source makes one attempt and does not retry. Redirects are disabled by the
-host transport.
+`request.attempt_timeout_milliseconds` (default 1,500) bounds one attempt and
+`request.total_timeout_milliseconds` (default 5,000) bounds all attempts and the
+backoff between them. The total must be greater than the attempt. The
+invocation deadline caps both.
+
+A source makes at most three attempts. GET retries timeouts, connection
+failures, and I/O failures. POST retries only a connection failure, where the
+request cannot have been delivered. A rejected destination, an oversized
+response, or any HTTP status is final. The source follows no redirects: a 3xx
+status outside `accepted_statuses` is `metadata.bad_response`, and the host
+transport must not follow them either.
 
 ## Callout audit contract
 
