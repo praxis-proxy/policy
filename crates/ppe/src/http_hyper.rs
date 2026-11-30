@@ -34,7 +34,7 @@
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use praxis_policy_core::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
-use praxis_policy_core::http_addr::private_address_reason;
+use praxis_policy_core::http_destination::PrivateDestinations;
 use tower_service::Service;
 
 /// Marker in resolver errors so [`classify`] can turn a filtered DNS
@@ -84,6 +84,8 @@ pub struct HyperTransport {
     /// When true, skip [`http_addr`](praxis_policy_core::http_addr). For a
     /// local `IdP` or a test harness on loopback. Default is false.
     allow_private_destinations: bool,
+    /// The private destinations permitted while the rest stay refused.
+    private_destinations: Arc<PrivateDestinations>,
 }
 
 impl Default for HyperTransport {
@@ -108,6 +110,7 @@ impl Default for HyperTransport {
             // nothing against a peer that does not speak it.
             http2: true,
             allow_private_destinations: false,
+            private_destinations: Arc::default(),
         }
     }
 }
@@ -207,14 +210,35 @@ impl HyperTransport {
     /// would refuse: loopback, RFC 1918, link-local (including cloud
     /// metadata), CGNAT.
     ///
-    /// Default is to refuse them. Reach for this when the `IdP` or
-    /// in-cluster Vault is on a private address, or in tests that bind a
-    /// mock on `127.0.0.1`.
+    /// Default is to refuse them. It opens all of them to every caller of
+    /// this transport; [`Self::with_private_destinations`] opens named ones.
+    /// Reach for this in tests that bind a mock on `127.0.0.1`.
     /// A host that injects its own transport never sees this knob —
     /// that transport's egress policy is the one that counts.
     #[must_use]
     pub fn with_allow_private_destinations(mut self) -> Self {
         self.allow_private_destinations = true;
+        self
+    }
+
+    /// Permit named private destinations and keep refusing the rest.
+    ///
+    /// For an `IdP`, Vault or metadata source on a private address. The check
+    /// is on the address dialled, so a listed name that resolves outside its
+    /// networks is refused.
+    ///
+    /// ```
+    /// use praxis_policy::HyperTransport;
+    /// use praxis_policy_core::http_destination::{PrivateDestination, PrivateDestinations};
+    ///
+    /// let vault = PrivateDestination::new("vault.svc", &[8200], &["10.0.0.0/8"])?;
+    /// let transport =
+    ///     HyperTransport::new().with_private_destinations(PrivateDestinations::new([vault])?);
+    /// # Ok::<(), praxis_policy_core::http_destination::PrivateDestinationError>(())
+    /// ```
+    #[must_use]
+    pub fn with_private_destinations(mut self, destinations: PrivateDestinations) -> Self {
+        self.private_destinations = Arc::new(destinations);
         self
     }
 
@@ -235,6 +259,7 @@ impl HyperTransport {
     fn build_client(&self) -> Result<HyperClient, HttpTransportError> {
         let mut http = HttpConnector::new_with_resolver(EgressResolver {
             allow_private: self.allow_private_destinations,
+            destinations: Arc::clone(&self.private_destinations),
         });
         // The HTTPS connector wraps this one, so it must accept the
         // `https` scheme rather than rejecting it as non-HTTP.
@@ -335,8 +360,8 @@ fn denied_reason(err: &(dyn Error + 'static)) -> Option<String> {
     None
 }
 
-/// DNS resolver that drops addresses [`private_address_reason`] would
-/// refuse. IP literals never hit DNS, so [`HyperTransport::execute`]
+/// DNS resolver that drops addresses the egress policy would refuse. IP
+/// literals never hit DNS, so [`HyperTransport::execute`]
 /// checks those separately; this is the connect-time check the table's
 /// docs require, so a name that rebinds from public to metadata is
 /// refused on the lookup that actually dials.
@@ -346,9 +371,10 @@ fn denied_reason(err: &(dyn Error + 'static)) -> Option<String> {
 /// between the filter and `connect`. The residual is that an address we
 /// accepted is still a public host, and this transport cannot see whether
 /// that host forwards to a private one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct EgressResolver {
     allow_private: bool,
+    destinations: Arc<PrivateDestinations>,
 }
 
 impl Service<Name> for EgressResolver {
@@ -363,6 +389,8 @@ impl Service<Name> for EgressResolver {
 
     fn call(&mut self, name: Name) -> Self::Future {
         let allow_private = self.allow_private;
+        let destinations = Arc::clone(&self.destinations);
+        let host = name.as_str().to_owned();
         let fut = GaiResolver::new().call(name);
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = fut.await?.collect();
@@ -372,7 +400,7 @@ impl Service<Name> for EgressResolver {
             let mut kept = Vec::new();
             let mut denied = None;
             for addr in addrs {
-                match private_address_reason(&addr.ip()) {
+                match destinations.denial(&host, &addr.ip()) {
                     Some(reason) => denied = Some(reason),
                     None => kept.push(addr),
                 }
@@ -408,10 +436,18 @@ impl HttpTransport for HyperTransport {
 
         if !self.allow_private_destinations
             && let Some(host) = uri.host()
-            && let Some(ip) = host_as_ip(host)
-            && let Some(reason) = private_address_reason(&ip)
         {
-            return Err(HttpTransportError::Rejected(reason.to_owned()));
+            // The resolver sees the host without the port.
+            let port = uri.port_u16().unwrap_or_else(|| default_port(&uri));
+            let denied = self
+                .private_destinations
+                .port_denial(host, port)
+                .or_else(|| {
+                    host_as_ip(host).and_then(|ip| self.private_destinations.denial(host, &ip))
+                });
+            if let Some(reason) = denied {
+                return Err(HttpTransportError::Rejected(reason.to_owned()));
+            }
         }
 
         let mut builder = http::Request::builder().method(req.method.clone()).uri(uri);
@@ -477,6 +513,14 @@ impl HttpTransport for HyperTransport {
     }
 }
 
+fn default_port(uri: &http::Uri) -> u16 {
+    if uri.scheme() == Some(&http::uri::Scheme::HTTP) {
+        80
+    } else {
+        443
+    }
+}
+
 /// Parse a URI host as an IP address.
 ///
 /// `http::Uri::host()` keeps the brackets on an IPv6 literal
@@ -500,6 +544,8 @@ fn host_as_ip(host: &str) -> Option<IpAddr> {
     reason = "tests"
 )]
 mod tests {
+    use praxis_policy_core::http_addr::private_address_reason;
+
     use super::*;
 
     #[tokio::test]
