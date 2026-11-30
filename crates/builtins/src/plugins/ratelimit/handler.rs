@@ -3,13 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use limitador::RateLimiter;
 use limitador::counter::Counter;
-use limitador::limit::{Context, Expression, Limit, Namespace, Predicate};
-use limitador_cel::{Context as CelContext, ExecutionError, Value};
+use limitador::errors::LimitadorError;
+use limitador::limit::{Context, EvaluationError, Expression, Limit, Namespace, Predicate};
 use praxis_policy_apl_cmf::constants::{
     BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_METHOD, BAG_SUBJECT_ID, DETAIL_HTTP_STATUS,
 };
@@ -24,7 +23,7 @@ use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use serde::Deserialize as _;
 use tokio::sync::Mutex;
 
-use super::cel::Variables;
+use super::cel::free_variables;
 use super::config::{
     DEFAULT_COUNTER_CAPACITY, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
 };
@@ -83,25 +82,10 @@ pub(super) struct RateLimit {
     check_failure_log: IntervalLog,
     check_lock: Mutex<()>,
     config: PluginConfig,
-    condition_rules: Vec<Vec<ConditionCheck>>,
-    computed_rules: Vec<ComputedCounterRule>,
     crypto_failure_log: IntervalLog,
-    has_limit_conditions: bool,
     limiter: RateLimiter,
-    macro_locals: BTreeSet<String>,
     namespace: Namespace,
     unbound_log: IntervalLog,
-}
-
-/// A rule with counter expressions that can fail to produce a key at runtime.
-struct ComputedCounterRule {
-    index: usize,
-    variables: Vec<Expression>,
-}
-
-struct ConditionCheck {
-    predicate: Predicate,
-    with_limit: Option<limitador_cel::IdedExpr>,
 }
 
 impl RateLimit {
@@ -119,10 +103,6 @@ impl RateLimit {
 
         let namespace: Namespace = typed.namespace.into();
         let limiter = RateLimiter::new(typed.counter_capacity);
-        let mut condition_rules = Vec::with_capacity(typed.limits.len());
-        let mut computed_rules = Vec::new();
-        let mut has_limit_conditions = false;
-        let mut macro_locals = BTreeSet::new();
         let mut referenced = BTreeSet::new();
         let mut counter_keys = BTreeSet::new();
         for (index, entry) in typed.limits.iter().enumerate() {
@@ -132,11 +112,10 @@ impl RateLimit {
                 .map(|source| (source, true))
                 .chain(entry.variables.iter().map(|source| (source, false)))
             {
-                let variables = Variables::parse(source).map_err(|error| {
+                let variables = free_variables(source).map_err(|error| {
                     config_error(name, format!("limits[{index}] invalid CEL: {error}"))
                 })?;
-                macro_locals.extend(variables.local);
-                for variable in variables.free {
+                for variable in variables {
                     if variable == "limit" {
                         if !is_condition {
                             return Err(config_error(
@@ -169,31 +148,6 @@ impl RateLimit {
                 .map_err(|error| {
                     config_error(name, format!("limits[{index}] invalid condition: {error}"))
                 })?;
-            let mut checks = BTreeMap::new();
-            for (source, predicate) in entry.conditions.iter().zip(&conditions) {
-                let references_limit = Variables::parse(source)
-                    .map_err(|error| config_error(name, error.to_string()))?
-                    .free
-                    .contains("limit");
-                has_limit_conditions |= references_limit;
-                let with_limit = if references_limit {
-                    Some(
-                        limitador_cel::parser::Parser::new()
-                            .parse(source)
-                            .map_err(|error| config_error(name, error.to_string()))?,
-                    )
-                } else {
-                    None
-                };
-                checks.insert(
-                    source.as_str(),
-                    ConditionCheck {
-                        predicate: predicate.clone(),
-                        with_limit,
-                    },
-                );
-            }
-            condition_rules.push(checks.into_values().collect());
             let variables: Vec<Expression> = entry
                 .variables
                 .iter()
@@ -202,31 +156,19 @@ impl RateLimit {
                 .map_err(|error| {
                     config_error(name, format!("limits[{index}] invalid variable: {error}"))
                 })?;
-            // A direct bound name is present in every checked context. CEL
-            // expressions can still fail to resolve even when all bindings exist.
-            let computed_variables: Vec<Expression> = variables
-                .iter()
-                .filter(|variable| !typed.bindings.contains_key(variable.source().trim()))
-                .cloned()
-                .collect();
-            let limit = Limit::new(
+            let limit = Limit::with_id(
+                format!("limits[{index}]"),
                 namespace.clone(),
                 entry.max,
                 entry.seconds,
                 conditions,
                 variables,
             );
-            if !limiter.add_limit(limit.clone()) {
+            if !limiter.add_limit(limit) {
                 return Err(config_error(
                     name,
                     format!("limits[{index}] duplicates an earlier limit"),
                 ));
-            }
-            if !computed_variables.is_empty() {
-                computed_rules.push(ComputedCounterRule {
-                    index,
-                    variables: computed_variables,
-                });
             }
         }
         // An unreferenced binding is allowed but never resolved, so a request
@@ -242,105 +184,11 @@ impl RateLimit {
             check_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             check_lock: Mutex::new(()),
             config,
-            condition_rules,
-            computed_rules,
             crypto_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
-            has_limit_conditions,
             limiter,
-            macro_locals,
             namespace,
             unbound_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
         })
-    }
-
-    /// Refuse a matching rule that cannot form every configured counter key.
-    fn matching_conditions(
-        &self,
-        context: &Context<'_>,
-        values: Option<&HashMap<String, String>>,
-    ) -> Result<Vec<bool>, String> {
-        let mut cel_context = None;
-        let mut matches = Vec::with_capacity(self.condition_rules.len());
-        for (index, conditions) in self.condition_rules.iter().enumerate() {
-            let mut matched = true;
-            for condition in conditions {
-                let result = if let Some(expression) = &condition.with_limit {
-                    let Some(values) = values else {
-                        return Err("limit condition context is unavailable".to_owned());
-                    };
-                    let scoped = cel_context.get_or_insert_with(|| {
-                        let mut scoped = CelContext::default();
-                        for (name, value) in values {
-                            scoped.add_variable_from_value(name.clone(), value.clone());
-                        }
-                        scoped.add_variable_from_value(
-                            "limit",
-                            Value::Map(limitador_cel::objects::Map::from(HashMap::from([
-                                ("name", Value::Null),
-                                ("id", Value::Null),
-                            ]))),
-                        );
-                        scoped
-                    });
-                    match scoped.resolve(expression) {
-                        Ok(Value::Bool(value)) => Ok(value),
-                        Ok(value) => Err(format!("unexpected condition value: {value:?}")),
-                        Err(ExecutionError::NoSuchKey(_)) => Ok(false),
-                        Err(error) => Err(error.to_string()),
-                    }
-                } else {
-                    condition
-                        .predicate
-                        .test(context)
-                        .map_err(|error| error.to_string())
-                };
-                match result {
-                    Ok(true) => {},
-                    Ok(false) => {
-                        matched = false;
-                        break;
-                    },
-                    Err(error) => return Err(format!("limits[{index}] condition failed: {error}")),
-                }
-            }
-            matches.push(matched);
-        }
-        Ok(matches)
-    }
-
-    fn check_computed_counter_keys(
-        &self,
-        context: &Context<'_>,
-        matching_conditions: &[bool],
-    ) -> Result<(), String> {
-        for rule in &self.computed_rules {
-            let matches = matching_conditions
-                .get(rule.index)
-                .ok_or_else(|| format!("limits[{}] condition result is missing", rule.index))?;
-            if !matches {
-                continue;
-            }
-            for variable in &rule.variables {
-                match variable.eval(context) {
-                    Ok(Some(_)) => {},
-                    Ok(None) => {
-                        return Err(format!(
-                            "limits[{}] counter expression '{}' resolved to no key",
-                            rule.index,
-                            variable.source()
-                        ));
-                    },
-                    Err(error) => {
-                        return Err(format!(
-                            "limits[{}] counter expression '{}' failed: {error}",
-                            rule.index,
-                            variable.source()
-                        ));
-                    },
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Deny a request lacking a bound attribute, telling the operator which
@@ -437,6 +285,24 @@ impl RateLimit {
         check_failed_denial()
     }
 
+    /// Deny a request whose matching rule could not form its counter key,
+    /// logging the rule as `limits[N]` and its counter expression at most once
+    /// per interval.
+    fn deny_unresolved(&self, limit: &Limit, variable: &str) -> PluginResult<HttpPayload> {
+        if let Some(suppressed) = self.check_failure_log.admit() {
+            tracing::error!(
+                plugin = %self.config.name,
+                limit = limit.id(),
+                variable,
+                suppressed,
+                interval_seconds = FAILURE_LOG_INTERVAL_SECS,
+                "ratelimit: a matching rule's counter key did not resolve, so the request is \
+                 denied; repeats are counted in `suppressed` and logged once per interval",
+            );
+        }
+        check_failed_denial()
+    }
+
     /// Deny an over-limit request with the client-safe view of its most
     /// restrictive counter, keeping the limit's identity in the log.
     fn deny_exceeded(
@@ -517,51 +383,25 @@ impl HookHandler<HttpHook> for RateLimit {
             };
             values.insert(variable.clone(), value);
         }
-        // Limitador's presence checks include macro locals. Validation above
-        // rejects unbound free names; these placeholders satisfy only those
-        // checks, while the CEL evaluator supplies the scoped local values.
-        for local in &self.macro_locals {
-            values.entry(local.clone()).or_default();
-        }
-        let cel_values = self.has_limit_conditions.then(|| values.clone());
         let context: Context<'_> = values.into();
-        let matching_conditions = match self.matching_conditions(&context, cel_values.as_ref()) {
-            Ok(matched) => matched,
-            Err(error) => return self.deny_check_failed(&error),
-        };
-        // Limitador treats a missing key inside a counter expression as no
-        // counter, even when the rule's conditions match. Deny before any
-        // counter changes, including when another matching rule has a key.
-        if !self.computed_rules.is_empty() {
-            let resolved = catch_unwind(AssertUnwindSafe(|| {
-                self.check_computed_counter_keys(&context, &matching_conditions)
-            }));
-            match resolved {
-                Ok(Ok(())) => {},
-                Ok(Err(error)) => return self.deny_check_failed(&error),
-                Err(_) => {
-                    return self.deny_check_failed(&"Limitador condition evaluation panicked");
-                },
-            }
-        }
         // Limitador's in-memory check and update are separate operations. Serialize them
         // across this plugin instance so concurrent requests cannot exceed the limit.
         let _guard = self.check_lock.lock().await;
-        // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
-        // here so it denies instead of reaching the executor, where `on_error:
-        // ignore` would admit the request. The limiter's locks are released
-        // before conditions run, so no state is left poisoned.
-        let checked = catch_unwind(AssertUnwindSafe(|| {
-            self.limiter
-                .check_rate_limited_and_update(&self.namespace, &context, 1)
-        }));
-        match checked {
-            Ok(Ok(result)) if result.limited => {
+        // Limitador evaluates every rule before it changes a counter, so a rule it
+        // cannot evaluate leaves every counter of this instance unchanged.
+        match self
+            .limiter
+            .check_rate_limited_and_update(&self.namespace, &context, 1)
+        {
+            Ok(result) if result.limited => {
                 self.deny_exceeded(&result.counters, result.limit_name.as_deref())
             },
-            Ok(Ok(_)) => PluginResult::allow(),
-            Ok(Err(error)) => self.deny_check_failed(&error),
-            Err(_) => self.deny_check_failed(&"Limitador condition evaluation panicked"),
+            Ok(_) => PluginResult::allow(),
+            Err(LimitadorError::InterpreterError(EvaluationError::UnresolvedVariable {
+                limit,
+                variable,
+            })) => self.deny_unresolved(&limit, &variable),
+            Err(error) => self.deny_check_failed(&error),
         }
     }
 }

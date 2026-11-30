@@ -116,7 +116,6 @@ experimental-ratelimit = [
   "_engine-apl-cmf",
   "_plugins",
   "dep:limitador",
-  "dep:limitador-cel",
 ]
 cedar = ["_engine-apl-core", "_pdps", "dep:cedar-policy", "dep:stacker"]
 # The feature and the crate share a name, so `dep:cel` is required: without it
@@ -190,7 +189,6 @@ zeroize = { workspace = true }
 
 # Versions and the in-memory-only feature set live in the workspace table.
 limitador = { workspace = true, optional = true }
-limitador-cel = { workspace = true, optional = true }
 
 # --- jwt ---------------------------------------------------------------------
 

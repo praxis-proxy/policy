@@ -519,11 +519,31 @@ async fn cel_macros_select_limits_and_partition_counters() {
     }
 }
 
+// #[tokio::test]
+// async fn an_extension_function_selects_a_limit() {
+//     let policy = POLICY.replace(
+//         "subject_id == 'alice'",
+//         "subject_id.lowerAscii() == 'alice'",
+//     );
+//     let manager = engine_with(&policy).await;
+//     for number in 1..=5 {
+//         assert!(
+//             verdict(&manager, Some("ALICE"), Some("GET")).await.0,
+//             "request #{number} is within Alice's limit"
+//         );
+//     }
+//     assert_eq!(
+//         verdict(&manager, Some("ALICE"), Some("GET")).await.1,
+//         Some((CODE_EXCEEDED.to_owned(), Some(429))),
+//         "`lowerAscii` selects Alice's limit for an uppercase subject"
+//     );
+// }
+
 #[tokio::test]
 async fn limit_metadata_conditions_select_and_enforce_a_limit() {
     let policy = POLICY.replace("max: 5", "max: 1").replace(
         "subject_id == 'alice'",
-        "limit.name == null && limit.id == null && subject_id == 'alice'",
+        "limit.name == null && limit.id == 'limits[0]' && subject_id == 'alice'",
     );
     let manager = engine_with(&policy).await;
     assert!(
@@ -597,7 +617,72 @@ async fn a_condition_evaluation_error_denies_as_check_failed() {
     assert_eq!(
         verdict(&manager, Some("alice"), Some("GET")).await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition using limit metadata must fail before Limitador unwraps the error"
+        "a condition using limit metadata denies when it fails to evaluate"
+    );
+
+    let string_field = POLICY.replace("subject_id == 'alice'", "subject_id.tier == 'gold'");
+    let manager = engine_with(&string_field).await;
+    assert_eq!(
+        verdict(&manager, Some("alice"), Some("GET")).await,
+        (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
+        "a field selected from a string binding denies instead of skipping the rule"
+    );
+}
+
+#[tokio::test]
+async fn a_condition_error_denies_before_other_counters_change() {
+    let policy = r#"
+plugins:
+  - name: app-ratelimit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.post_identity]
+    capabilities: [read_subject, read_headers]
+    config:
+      namespace: condition-error
+      bindings:
+        subject_id: subject.id
+        http_method: http.method
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [subject_id]
+        - max: 5
+          seconds: 60
+          conditions: ["http_method == 'GET'", "int(subject_id) > 1"]
+          variables: [subject_id]
+global:
+  rate_limits: [app-ratelimit]
+"#;
+    let manager = engine_with(policy).await;
+
+    start_capture();
+    let violation = violation_at(
+        &manager,
+        HOOK_RATELIMIT_POST_IDENTITY,
+        request(Some("alice"), Some("GET")),
+    )
+    .await
+    .expect("a matching rule whose condition fails to evaluate denies");
+    let errors = finish_capture(tracing::Level::ERROR);
+    assert_eq!(
+        (violation.code.as_str(), violation.proto_error_code),
+        (CODE_CHECK_FAILED, Some(503)),
+        "a condition evaluation error denies even when another rule has a counter"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|event| event.contains("error evaluating limit: Error executing function 'int'")),
+        "the operator log carries the cause: {errors:?}"
+    );
+    assert!(
+        verdict(&manager, Some("alice"), Some("POST")).await.0,
+        "the failed GET must leave the per-subject counter untouched"
+    );
+    assert_eq!(
+        verdict(&manager, Some("alice"), Some("POST")).await.1,
+        Some((CODE_EXCEEDED.to_owned(), Some(429))),
+        "the per-subject rule must still enforce its own counter"
     );
 }
 
@@ -710,13 +795,13 @@ global:
     assert!(
         errors
             .iter()
-            .any(|event| event.contains("limits[0]") && event.contains("failed")),
-        "the operator log names the failing expression: {errors:?}"
+            .any(|event| event.contains("error evaluating limit: unexpected value of type list")),
+        "the operator log carries the CEL error: {errors:?}"
     );
 }
 
 #[tokio::test]
-async fn a_panicking_condition_on_a_computed_key_rule_denies_as_check_failed() {
+async fn a_condition_error_on_a_computed_key_rule_denies_as_check_failed() {
     let policy = r#"
 plugins:
   - name: app-ratelimit
@@ -745,7 +830,7 @@ global:
         )
         .await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition that panics while checking computed keys denies"
+        "a condition that fails to evaluate on a computed-key rule denies"
     );
     assert!(
         verdict_at(
@@ -1278,7 +1363,7 @@ async fn a_persistent_check_failure_logs_once_per_interval() {
     );
     assert!(
         failures[0].contains("app-ratelimit")
-            && failures[0].contains("condition failed")
+            && failures[0].contains("Error executing function 'int'")
             && !failures[0].contains("panicked"),
         "the one log names the plugin and the cause: {failures:?}"
     );

@@ -173,6 +173,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `this.workload.*` need `read_client` or `read_workload` in the host baseline.
   ([#242](https://github.com/praxis-proxy/policy/issues/242))
 
+- **Removed duplicated checks of Limitador expressions** `ratelimit/limitador`
+  no longer evaluates conditions and counter keys, which is now done solely on
+  the Limitador side. Limitador now returns condition errors and refuses a matching rule
+  whose counter key does not resolve, before any counter changes. The request
+  still denies with `ratelimit.check_failed`.
+  Removed `panic = "abort"` from the Limitador plugin load config.
+  ([#325](https://github.com/praxis-proxy/policy/issues/325))
+
+- **Rate-limit expressions now use [cel-rust 0.16](https://github.com/cel-rust/cel-rust/releases/tag/v0.16.0).** 
+  `lists` and `strings` extensions are available. CEL syntax changes might break existing configs after the upgrade.
+
 ### Security
 
 - **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
