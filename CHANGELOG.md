@@ -19,6 +19,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **HTTP metadata source.** The `metadata-http` feature registers
+  `kind: metadata/http`, which builds static-authority GET and POST requests
+  from capability-filtered policy context through the host HTTP transport.
+  Context-specific encoding, single-attempt execution, strict status and media
+  checks, duplicate-aware JSON parsing, and hard byte and structural ceilings
+  keep acquired facts bounded and atomic. Bearer, custom-header, and Basic
+  authentication attach a granted top-level secret and follow its rotation.
+  ([#248](https://github.com/praxis-proxy/policy/issues/248),
+  [#249](https://github.com/praxis-proxy/policy/issues/249),
+  [#250](https://github.com/praxis-proxy/policy/issues/250),
+  [#372](https://github.com/praxis-proxy/policy/issues/372))
+
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
   and `Extensions::with_invocation_deadline` let the embedding propagate the
   gateway invocation budget through nested metadata dispatch. Stable metadata
@@ -144,6 +156,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#242](https://github.com/praxis-proxy/policy/issues/242))
 
 ### Security
+
+- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
+  shows only the URL scheme and host. User-info, paths, and queries can carry
+  interpolated credentials.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385))
 
 - **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
   expression and type information without serializing metadata values,

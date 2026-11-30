@@ -520,8 +520,8 @@ plugins:
     capabilities: [perform_http, read_secret:verifier_token]
 ```
 
-`example/verifier` stands for a kind the host registers. No builtin reads a
-secret this way yet.
+`example/verifier` stands for a kind the host registers. Among the builtins,
+`metadata/http` reads its `auth.secret` this way.
 
 The plugin asks for the value once, during initialization, and keeps the
 handle. A host's `refresh_secrets()` reaches that handle, so a rotated value
