@@ -823,6 +823,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_error_queries_never_reach_discovery_or_jwks_logs() {
+        let discovery_url = format!("https://idp.example{WELL_KNOWN}?sig=DISCOVERY-QUERY-MARKER");
+        let jwks_path = format!("{KEYS_ONE}?sig=JWKS-QUERY-MARKER");
+        let jwks_url = format!("https://keys.example{jwks_path}");
+        for failed_discovery in [true, false] {
+            let source = OidcDiscoveryConfig {
+                discovery_url: Some(discovery_url.clone()),
+                ..OidcDiscoveryConfig::default()
+            };
+            let http = Arc::new(if failed_discovery {
+                FakeTransport::new().fail(
+                    WELL_KNOWN,
+                    HttpTransportError::Connect(format!("request to {discovery_url}")),
+                )
+            } else {
+                FakeTransport::new()
+                    .json(WELL_KNOWN, 200, &doc(&jwks_path, None))
+                    .fail(
+                        KEYS_ONE,
+                        HttpTransportError::Connect(format!("request to {jwks_url}")),
+                    )
+            });
+            let issuer = issuer(source, &[]);
+            let (_, events) = captured(run(&issuer, &http, JwksFetchBudget::RequestPath)).await;
+            let logged = events.recorded().join("\n");
+
+            assert!(
+                logged.contains("connection failed"),
+                "the transport failure was logged: {logged}"
+            );
+            assert!(
+                !logged.contains("DISCOVERY-QUERY-MARKER") && !logged.contains("JWKS-QUERY-MARKER"),
+                "transport queries must stay out of logs: {logged}"
+            );
+            assert_eq!(
+                http.requests()[0].url,
+                discovery_url,
+                "discovery fetches the full URL"
+            );
+            if !failed_discovery {
+                assert_eq!(
+                    http.requests()[1].url,
+                    jwks_url,
+                    "JWKS fetches the full URL"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_changed_algorithm_set_rebinds_the_held_keys() {
         let http = Arc::new(
             FakeTransport::new()

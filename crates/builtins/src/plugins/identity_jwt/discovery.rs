@@ -626,13 +626,26 @@ fn url_fault(url: &str, allow_query: bool) -> Option<&'static str> {
     if authority.is_empty() || authority.starts_with(':') {
         return Some("has no host");
     }
-    // RFC 3986 Section 3.2.3: a port is digits, and may be empty. A bracketed
-    // IPv6 literal is the host, so its colons are not port separators.
-    let after_host = authority
-        .rsplit_once(']')
-        .map_or(authority, |(_, after)| after);
-    if let Some((_, port)) = after_host.rsplit_once(':')
-        && !port.is_empty()
+    let Ok(parsed) = authority.parse::<http::uri::Authority>() else {
+        return Some("has a malformed authority");
+    };
+    let host = parsed.host();
+    if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Some("has an invalid IPv6 host");
+        }
+    } else if host.contains(['[', ']']) {
+        return Some("has a malformed authority");
+    }
+    let after_host = parsed.as_str().strip_prefix(host).unwrap_or_default();
+    if !after_host.is_empty() && !after_host.starts_with(':') {
+        return Some("has a malformed authority");
+    }
+    // RFC 3986 Section 3.2.3 permits an empty port; only digits are valid otherwise.
+    if let Some(port) = after_host.strip_prefix(':')
         && !port.bytes().all(|b| b.is_ascii_digit())
     {
         return Some("has a non-numeric port");
@@ -866,6 +879,88 @@ mod tests {
                 .validate(issuer, &[])
                 .unwrap_or_else(|e| panic!("{issuer} should load: {e}"));
         }
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 3986 Section 3.2
+    // -----------------------------------------------------------------------------
+
+    /// Invalid IP literals and malformed authorities per [RFC 3986 Section 3.2].
+    ///
+    /// [RFC 3986 Section 3.2]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.2
+    #[test]
+    fn malformed_authorities_are_refused_in_every_discovery_url() {
+        for url in [
+            "https://idp.example:abc]/realm",
+            "https://[2001:db8::1/realm",
+            "https://[2001:db8::1]suffix/realm",
+            "https://idp.example:443:8443/realm",
+            "https://[not-ipv6]/realm",
+            "https://idp.example[::1]/realm",
+        ] {
+            let error = OidcDiscoveryConfig::default()
+                .validate(url, &[])
+                .expect_err(url);
+            assert!(
+                error.contains("`issuer`"),
+                "the configured issuer fails at load: {error}"
+            );
+
+            let source = OidcDiscoveryConfig {
+                discovery_url: Some(url.to_owned()),
+                ..OidcDiscoveryConfig::default()
+            };
+            let error = source.validate(ISSUER, &[]).expect_err(url);
+            assert!(
+                error.contains("discovery_url"),
+                "the discovery URL fails at load: {error}"
+            );
+
+            let source = OidcDiscoveryConfig {
+                discovery_issuer: Some(url.to_owned()),
+                discovery_url: Some(format!("{ISSUER}{WELL_KNOWN_PATH}")),
+                ..OidcDiscoveryConfig::default()
+            };
+            let error = source.validate(ISSUER, &[]).expect_err(url);
+            assert!(
+                error.contains("discovery_issuer"),
+                "the expected issuer fails at load: {error}"
+            );
+
+            let error = parse(json!({ "issuer": ISSUER, "jwks_uri": url })).expect_err(url);
+            assert!(
+                !error.config_fault,
+                "the provider must repair its JWKS URL: {}",
+                error.reason
+            );
+        }
+    }
+
+    #[test]
+    fn authority_validation_preserves_exact_issuer_comparison() {
+        let issuer = "https://IDP.example:443/realms/%61";
+        OidcDiscoveryConfig::default()
+            .validate(issuer, &[])
+            .expect("a well-formed authority");
+
+        let expected = Expectations {
+            issuer,
+            insecure_http: false,
+            configured: &[],
+        };
+        let document = body(json!({ "issuer": issuer, "jwks_uri": "https://idp.example/k" }));
+        parse_document(&document, &expected).expect("the exact configured bytes still match");
+
+        let normalized = body(
+            json!({ "issuer": "https://idp.example/realms/a", "jwks_uri": "https://idp.example/k" }),
+        );
+        let error = parse_document(&normalized, &expected)
+            .expect_err("normalized URLs must not widen trust");
+        assert!(
+            error.config_fault,
+            "issuer comparison remains byte-for-byte: {}",
+            error.reason
+        );
     }
 
     #[test]

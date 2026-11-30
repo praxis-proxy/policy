@@ -39,6 +39,30 @@ const CERTS: &str = "/realms/apps/protocol/openid-connect/certs";
 const CERTS_V2: &str = "/realms/apps/keys-v2";
 const KID: &str = "realm-rs256";
 
+#[test]
+fn malformed_authorities_fail_policy_load_without_fetching() {
+    let http = Arc::new(FakeTransport::new());
+    for issuer in [
+        "https://idp.example:abc]/realm",
+        "https://[2001:db8::1]suffix/realm",
+    ] {
+        let engine = yaml_engine(&http);
+        let error = engine
+            .load_config_yaml(&yaml_for(issuer))
+            .expect_err("a malformed authority must fail at load");
+
+        assert!(
+            error.to_string().contains("malformed authority"),
+            "the load error names the URL fault: {error}"
+        );
+        assert_eq!(
+            http.call_count(),
+            0,
+            "an invalid issuer never reaches the transport"
+        );
+    }
+}
+
 #[tokio::test]
 async fn boot_discovers_and_a_valid_token_is_allowed_with_mapped_claims() {
     let http = idp(&doc(CERTS, &["RS256"]), &jwks(&[KID]));

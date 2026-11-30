@@ -18,7 +18,7 @@ use praxis_policy_core::extensions::raw_credentials::{Credential, TokenRole};
 use serde::{Deserialize, Serialize};
 
 use praxis_policy_core::host::{HostServices, HttpRequestError};
-use praxis_policy_core::http::{HttpRequest, HttpResponse};
+use praxis_policy_core::http::{HttpRequest, HttpResponse, HttpTransportError};
 use praxis_policy_core::http_retry::RetryPolicy;
 
 use crate::plugins::identity_jwt::discovery::{OidcDiscoveryConfig, clip, redact_query};
@@ -848,7 +848,21 @@ pub(super) async fn conditional_get(
     };
 
     let resp = svc.http_request(req, bounds.retry).await.map_err(|e| {
-        let msg = format!("{what} GET {logged_url} failed: {e}");
+        // Host diagnostics can quote full URLs or extracted query credentials.
+        let reason = match &e {
+            HttpRequestError::Unavailable(error) => error.to_string(),
+            HttpRequestError::Transport(error) => match error {
+                HttpTransportError::Connect(_) => "connection failed".to_owned(),
+                HttpTransportError::Io(_) => "transport error".to_owned(),
+                HttpTransportError::InvalidRequest(_) => "malformed request".to_owned(),
+                HttpTransportError::Rejected(_) => "request refused by the host".to_owned(),
+                HttpTransportError::Timeout | HttpTransportError::ResponseTooLarge { .. } => {
+                    error.to_string()
+                },
+                _ => "transport failed".to_owned(),
+            },
+        };
+        let msg = format!("{what} GET {logged_url} failed: {reason}");
         match e {
             // No transport wired, or `perform_http` not granted. The call
             // never left the process and never will until someone changes
@@ -1573,6 +1587,78 @@ mod tests {
     async fn a_non_2xx_jwks_response_is_rejected() {
         let e = jwks_err(r#"{"keys":[]}"#, 500).await;
         assert!(e.contains("non-2xx"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn transport_errors_keep_categories_without_query_credentials() {
+        let url = "https://idp.example/jwks?sig=QUERY-CREDENTIAL-MARKER";
+        let cases = [
+            (
+                HttpTransportError::Connect(format!("request to {url}")),
+                "connection failed",
+            ),
+            (
+                HttpTransportError::Io("QUERY-CREDENTIAL-MARKER".to_owned()),
+                "transport error",
+            ),
+            (
+                HttpTransportError::InvalidRequest(format!("url '{url}'")),
+                "malformed request",
+            ),
+            (
+                HttpTransportError::Rejected(format!("denied {url}")),
+                "request refused by the host",
+            ),
+            (HttpTransportError::Timeout, "request timed out"),
+            (
+                HttpTransportError::ResponseTooLarge {
+                    actual: 16,
+                    limit: 8,
+                },
+                "8-byte ceiling (saw at least 16 bytes)",
+            ),
+        ];
+        for (failure, category) in cases {
+            let http = Arc::new(FakeTransport::new().fail("/jwks", failure));
+            let source = DecodingKeySource::JwksUrl {
+                url: url.to_owned(),
+                insecure_http: false,
+                refresh_secs: 600,
+                min_refresh_interval_secs: 30,
+            };
+            let error = source
+                .build_async(&granting(Arc::clone(&http)), JwksFetchBudget::RequestPath)
+                .await
+                .expect_err("the transport failed");
+
+            assert!(
+                matches!(error, KeySourceError::Recoverable(_)),
+                "transport failures remain recoverable: {error}"
+            );
+
+            let display = error.to_string();
+            assert!(
+                display.contains(category),
+                "the category remains actionable: {display}"
+            );
+            assert!(
+                display.contains("https://idp.example/jwks?[REDACTED]"),
+                "the endpoint remains identifiable: {display}"
+            );
+            assert!(
+                !display.contains("QUERY-CREDENTIAL-MARKER"),
+                "Display leaked a credential: {display}"
+            );
+            assert!(
+                !format!("{error:?}").contains("QUERY-CREDENTIAL-MARKER"),
+                "Debug must redact the same credential"
+            );
+            assert_eq!(
+                http.last_request().expect("one fetch").url,
+                url,
+                "the transport receives the original URL"
+            );
+        }
     }
 
     #[tokio::test]
