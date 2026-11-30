@@ -143,6 +143,25 @@ resolve directly from the filtered request extensions and never enter the
 general policy attribute bag. Missing, empty, ambiguous, or unsupported raw
 credential paths fail closed.
 
+`auth` attaches a value declared under the top-level `secrets:` block; the
+[authenticated example](metadata-http-auth.example.yaml) shows one. The source
+must hold `read_secret:<name>` for that value or it fails to load. The schemes
+are:
+
+| `scheme` | Attaches |
+|---|---|
+| `bearer` | `Authorization: Bearer <secret>` |
+| `header` | the header named by `header`, holding the secret |
+| `basic` | `Authorization: Basic`, from `username` and the secret |
+
+The credential is added after templates render. `request.headers` cannot set the
+same header, and `header` cannot name `Content-Length`, `Content-Type`, `Host`,
+or `Transfer-Encoding`. Each callout uses the current value, so a secret rotated
+by the host's `refresh_secrets()` applies to the next one without a reload. A
+value the scheme cannot carry, such as an empty one, makes no call and returns
+`metadata.auth_failed`. A route that overrides the source's `capabilities` must
+repeat the grant, or its fetch fails.
+
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and
 `expose_status: true` publishes `$status`. JSON is rejected atomically on
@@ -151,8 +170,8 @@ depth, node, key, or string limit violations. Defaults are 1 MiB, depth 8, 256
 nodes, 128-byte keys, and 4 KiB strings; hard ceilings are 4 MiB, depth 16,
 1,024 nodes, 256-byte keys, and 16 KiB strings.
 
-This initial transport path performs one attempt with redirects disabled by the
-host transport. Retry and total-budget behavior belongs to issue #251.
+The source makes one attempt and does not retry. Redirects are disabled by the
+host transport.
 
 ## Callout audit contract
 

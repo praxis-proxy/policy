@@ -24,10 +24,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   from capability-filtered policy context through the host HTTP transport.
   Context-specific encoding, single-attempt execution, strict status and media
   checks, duplicate-aware JSON parsing, and hard byte and structural ceilings
-  keep acquired facts bounded and atomic. Named shared-secret authentication
-  remains gated on the per-name plugin secret grants in #384.
+  keep acquired facts bounded and atomic. Bearer, custom-header, and Basic
+  authentication attach a granted top-level secret and follow its rotation.
   ([#248](https://github.com/praxis-proxy/policy/issues/248),
   [#249](https://github.com/praxis-proxy/policy/issues/249),
+  [#250](https://github.com/praxis-proxy/policy/issues/250),
   [#372](https://github.com/praxis-proxy/policy/issues/372))
 
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
