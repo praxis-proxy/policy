@@ -191,14 +191,14 @@ impl RouteDispatchPlan {
         // Resolve token.delegate entries for any plugins the route
         // calls via `Step::Delegate`. These don't go through the
         // step/field classification — they're a separate hook family.
-        // We still apply per-call config overrides via the existing
-        // `build_override_entries` pathway, threading the step's
-        // `config_override` as the only override surface (per-step
-        // caps and on_error overrides aren't exposed on delegation
-        // entries — the on_error lives in the IR step itself and is
-        // honored by the evaluator).
+        // Only the route's `capabilities` override applies here: config
+        // comes from the step, and the step's own `on_error` is honored
+        // by the evaluator.
         for name in collect_delegate_plugin_names(route) {
-            let entries = engine.build_override_entries(&name, None, None, None).await;
+            let capabilities = capabilities_override(route, &name);
+            let entries = engine
+                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .await;
             // Pick the first token.delegate entry. Per delegation-hooks
             // spec, plugins typically register one handler under the
             // single `token.delegate` hook name; multiple handlers
@@ -223,7 +223,10 @@ impl RouteDispatchPlan {
         // Same `name → entry` resolution as delegation — elicitation
         // routes by plugin name, not `(kind, channel)`.
         for name in collect_elicit_plugin_names(route) {
-            let entries = engine.build_override_entries(&name, None, None, None).await;
+            let capabilities = capabilities_override(route, &name);
+            let entries = engine
+                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .await;
             let elicit_entry = entries
                 .into_iter()
                 .find(|(hook_name, _)| hook_name == HOOK_ELICIT);
@@ -303,22 +306,18 @@ async fn build_effective_plugin_entries(
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Option<Vec<(String, HookEntry)>> {
-    let Some(effective) = EffectivePlugin::resolve(name, registry, &route.plugin_overrides) else {
+    if !registry.contains_key(name) {
         tracing::warn!(
             plugin = %name,
             route = %route.route_key,
             "APL route references plugin not in `plugins:` block — skipping",
         );
         return None;
-    };
+    }
 
     let override_block = route.plugin_overrides.get(name);
     let config_override = override_block.and_then(|override_| override_.config.as_ref());
-    let capabilities_override: Option<HashSet<String>> = matches!(
-        effective.capabilities,
-        praxis_policy_apl_core::plugin_decl::CapsView::Override(_)
-    )
-    .then(|| effective.capabilities.as_slice().iter().cloned().collect());
+    let capabilities = capabilities_override(route, name);
     let on_error_override = override_block
         .and_then(|override_| override_.on_error.as_deref())
         .and_then(parse_on_error);
@@ -327,7 +326,7 @@ async fn build_effective_plugin_entries(
         .build_override_entries(
             name,
             config_override,
-            capabilities_override.as_ref(),
+            capabilities.as_ref(),
             on_error_override,
         )
         .await;
@@ -342,6 +341,12 @@ async fn build_effective_plugin_entries(
     }
 
     Some(entries)
+}
+
+/// The capability list a route declares for a plugin, if it declares one.
+fn capabilities_override(route: &CompiledRoute, name: &str) -> Option<HashSet<String>> {
+    let declared = route.plugin_overrides.get(name)?.capabilities.as_ref()?;
+    Some(declared.iter().cloned().collect())
 }
 
 fn parse_on_error(s: &str) -> Option<OnError> {
