@@ -188,6 +188,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Introspection cache expiry follows the wall clock.** Cached answers are
+  checked against their absolute `exp` on every use, so a suspend or clock
+  adjustment cannot extend their validity. Expired answers are refreshed,
+  concurrent lookups share the refresh, and failed refreshes are not cached.
+
 - **A replaced identity no longer keeps the previous identity's token.**
   When a later `identity.resolve` plugin replaced a slot without storing a
   token of its own, such as an API-key resolver after a JWT one, the earlier

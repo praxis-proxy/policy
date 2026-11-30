@@ -37,15 +37,14 @@
 // An `exp` that has passed, or that cannot be read as a time, keeps the
 // answer for no time at all, so the next check asks again.
 //
-// moka expires entries on a monotonic clock, which can stall across a host
-// suspend. With a TTL of seconds that stretches the window by at most one TTL
-// after resume, so no wall-clock check is added. `exp` is converted to a
-// duration against the wall clock once, when the answer is stored.
+// A monotonic TTL can stall across a host suspend or disagree with a wall-clock
+// adjustment. Cache hits also check absolute expiry so neither extends `exp`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use moka::ops::compute::Op;
 use praxis_policy_core::crypto::sha256;
 use serde_json::Value;
 
@@ -107,13 +106,16 @@ impl StatusCache {
         })
     }
 
-    /// The cached answer for `token`, or the result of `fetch`, stored only
-    /// when it succeeded.
+    /// An unexpired cached answer for `token`, or the result of `fetch`,
+    /// stored only when it succeeded. Absolute expiry is checked against
+    /// the wall clock on every cache hit, per [RFC 7662 Section 4].
     ///
     /// # Errors
     ///
     /// Returns `fetch`'s error, or a message when the token could not be
     /// hashed.
+    ///
+    /// [RFC 7662 Section 4]: https://datatracker.ietf.org/doc/html/rfc7662#section-4
     pub(crate) async fn get_or_fetch(
         &self,
         token: &str,
@@ -123,11 +125,33 @@ impl StatusCache {
             tracing::error!(alarm = "policy_crypto_failure", op = "revocation_cache", %error);
             "cache key could not be computed".to_owned()
         })?;
+        if let Some(answer) = self.inner.get(&key).await {
+            if !expired(&answer) {
+                return Ok(answer);
+            }
+            // Another lookup may already have refreshed this entry. Only remove
+            // an answer that is still expired before sharing the next lookup.
+            let _ = self
+                .inner
+                .entry(key)
+                .and_compute_with(|entry| async move {
+                    if entry.is_some_and(|entry| expired(entry.value())) {
+                        Op::Remove
+                    } else {
+                        Op::Nop
+                    }
+                })
+                .await;
+        }
         self.inner
             .try_get_with(key, fetch)
             .await
             .map_err(|error| error.as_ref().clone())
     }
+}
+
+fn expired(answer: &Answer) -> bool {
+    keep_for(Duration::MAX, answer.exp, SystemTime::now()).is_zero()
 }
 
 #[cfg(test)]
@@ -136,6 +160,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    const TTL: Duration = Duration::from_secs(60);
 
     // -------------------------------------------------------------------------
     // Tests
@@ -151,20 +177,6 @@ mod tests {
             StatusCache::new(Duration::from_secs(1), 100).is_some(),
             "a window caches"
         );
-    }
-
-    const TTL: Duration = Duration::from_secs(60);
-
-    fn answer(active: bool, exp: Option<f64>) -> Answer {
-        Answer {
-            active,
-            exp,
-            claims: Arc::default(),
-        }
-    }
-
-    fn epoch_secs(at: SystemTime) -> f64 {
-        at.duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
     }
 
     #[tokio::test]
@@ -192,11 +204,6 @@ mod tests {
         );
         assert_eq!(reused, Ok(answer(false, None)), "the answer was stored");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "two fetches ran");
-    }
-
-    /// A whole second, so `exp` arithmetic in `f64` is exact.
-    fn fixed_now() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
     }
 
     #[test]
@@ -232,6 +239,89 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------------
+    // RFC 7662 Section 4
+    // -----------------------------------------------------------------------------
+
+    /// Cached responses must not outlive `exp` per [RFC 7662 Section 4].
+    ///
+    /// [RFC 7662 Section 4]: https://datatracker.ietf.org/doc/html/rfc7662#section-4
+    #[tokio::test]
+    async fn a_wall_clock_expiry_refreshes_a_monotonically_live_answer() {
+        let cache = monotonically_live_cache().await;
+        let calls = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            let found = cache
+                .get_or_fetch("a", async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(answer(false, None))
+                })
+                .await
+                .unwrap();
+
+            assert!(
+                !found.active,
+                "the expired active answer must not be reused"
+            );
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the refresh is cached");
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 7662 Section 4
+    // -----------------------------------------------------------------------------
+
+    /// Failed refreshes must not preserve an expired answer under [RFC 7662 Section 4].
+    ///
+    /// [RFC 7662 Section 4]: https://datatracker.ietf.org/doc/html/rfc7662#section-4
+    #[tokio::test]
+    async fn a_failed_wall_clock_refresh_is_not_cached() {
+        let cache = monotonically_live_cache().await;
+
+        let failed = cache.get_or_fetch("a", async { Err("down".into()) }).await;
+        let retried = cache
+            .get_or_fetch("a", async { Ok(answer(false, None)) })
+            .await;
+
+        assert_eq!(failed, Err("down".into()), "expiry requires a live answer");
+        assert_eq!(retried, Ok(answer(false, None)), "a failure is retried");
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 7662 Section 4
+    // -----------------------------------------------------------------------------
+
+    /// Concurrent refreshes obey the absolute expiry bound in [RFC 7662 Section 4].
+    ///
+    /// [RFC 7662 Section 4]: https://datatracker.ietf.org/doc/html/rfc7662#section-4
+    #[tokio::test]
+    async fn concurrent_wall_clock_refreshes_share_one_lookup() {
+        let cache = monotonically_live_cache().await;
+        let calls = AtomicUsize::new(0);
+
+        let results = futures::future::join_all(
+            std::iter::repeat_with(|| {
+                cache.get_or_fetch("a", async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(answer(false, None))
+                })
+            })
+            .take(8),
+        )
+        .await;
+
+        for found in results {
+            assert!(
+                !found.unwrap().active,
+                "every caller sees the refreshed answer"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one shared refresh");
+    }
+
     #[tokio::test]
     async fn an_answer_at_its_exp_is_not_stored() {
         let cache = StatusCache::new(TTL, 100).unwrap();
@@ -246,5 +336,37 @@ mod tests {
 
         assert_eq!(first, Ok(answer(true, expired)), "the answer is returned");
         assert_eq!(second, Ok(answer(false, None)), "but not reused");
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn answer(active: bool, exp: Option<f64>) -> Answer {
+        Answer {
+            active,
+            exp,
+            claims: Arc::default(),
+        }
+    }
+
+    fn epoch_secs(at: SystemTime) -> f64 {
+        at.duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+    }
+
+    fn fixed_now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    async fn monotonically_live_cache() -> StatusCache {
+        let cache = StatusCache {
+            inner: moka::future::Cache::builder().time_to_live(TTL).build(),
+        };
+        let expired = Some(epoch_secs(SystemTime::now()) - 1.0);
+        cache
+            .inner
+            .insert(sha256(b"a").unwrap(), answer(true, expired))
+            .await;
+        cache
     }
 }
