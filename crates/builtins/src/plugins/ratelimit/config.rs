@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use praxis_policy_apl_cmf::constants::{
     BAG_AGENT_PREFIX, BAG_ARGS_PREFIX, BAG_AUTHENTICATED, BAG_CALLER_WORKLOAD_PREFIX,
     BAG_CLAIM_PREFIX, BAG_CLIENT_PREFIX, BAG_CUSTOM_PREFIX, BAG_DELEGATED, BAG_DELEGATION_PREFIX,
-    BAG_HTTP_HOST, BAG_HTTP_PATH, BAG_HTTP_QUERY, BAG_HTTP_REQUEST_HEADERS_PREFIX, BAG_PERM_PREFIX,
-    BAG_ROLE_PREFIX, BAG_TEAM_PREFIX,
+    BAG_HTTP_HOST, BAG_HTTP_PATH, BAG_HTTP_QUERY, BAG_HTTP_REQUEST_HEADERS_PREFIX,
+    BAG_LLM_MODEL_ID, BAG_PERM_PREFIX, BAG_ROLE_PREFIX, BAG_TEAM_PREFIX,
 };
 use praxis_policy_core::ratelimit_hook::{
-    HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+    HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
 };
 use serde::Deserialize;
 
@@ -32,6 +32,10 @@ const IDENTITY_DERIVED_ATTRIBUTES: &[&str] = &[
     BAG_DELEGATION_PREFIX,
     BAG_DELEGATED,
 ];
+
+/// Bag attributes that llm input resolution writes, so none is present before
+/// it runs. An entry ending in `.` matches every key under it.
+const LLM_INPUT_DERIVED_ATTRIBUTES: &[&str] = &["llm.input.", BAG_LLM_MODEL_ID];
 
 /// The default `counter_capacity`, and the floor below which a counter keyed
 /// on an unbounded attribute warns at load.
@@ -67,6 +71,7 @@ const CALLER_CONTROLLED_ATTRIBUTES: &[&str] = &[
 pub(super) enum Stage {
     PreIdentity,
     PostIdentity,
+    LLMInput,
 }
 
 impl Stage {
@@ -77,11 +82,19 @@ impl Stage {
             match hook.as_str() {
                 HOOK_RATELIMIT_PRE_IDENTITY => stages.push(Self::PreIdentity),
                 HOOK_RATELIMIT_POST_IDENTITY => stages.push(Self::PostIdentity),
+                HOOK_RATELIMIT_LLM_INPUT => stages.push(Self::LLMInput),
+                other if other.starts_with("cmf.") => {
+                    return Err(format!(
+                        "hook `{other}` is not served by this kind; to key on model, \
+                         declare `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]`"
+                    ));
+                },
                 other => {
                     return Err(format!(
                         "hook `{other}` is not served by this kind; declare only \
                          `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]` or \
-                         `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` and list the plugin under \
+                         `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` or \
+                         `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]` and list the plugin under \
                          `rate_limits:`"
                     ));
                 },
@@ -92,12 +105,12 @@ impl Stage {
             [stage] => Ok(*stage),
             [] => Err(format!(
                 "no rate-limit hook is declared; set `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]` or \
-                 `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]`"
+                 `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` or \
+                 `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]`"
             )),
             _ => Err(format!(
-                "both `{HOOK_RATELIMIT_PRE_IDENTITY}` and `{HOOK_RATELIMIT_POST_IDENTITY}` are \
-                 declared, but an instance runs at one stage; declare a second plugin for the \
-                 other stage"
+                "multiple ratelimit hooks are declared, but an instance runs at one stage; \
+                declare a second plugin for another stage"
             )),
         }
     }
@@ -107,6 +120,7 @@ impl Stage {
         match self {
             Self::PreIdentity => HOOK_RATELIMIT_PRE_IDENTITY,
             Self::PostIdentity => HOOK_RATELIMIT_POST_IDENTITY,
+            Self::LLMInput => HOOK_RATELIMIT_LLM_INPUT,
         }
     }
 }
@@ -114,6 +128,11 @@ impl Stage {
 /// Whether identity resolution writes `attribute`.
 pub(super) fn is_identity_derived(attribute: &str) -> bool {
     matches_any(attribute, IDENTITY_DERIVED_ATTRIBUTES)
+}
+
+/// Whether llm input resolution writes `attribute`.
+pub(super) fn is_llm_input_derived(attribute: &str) -> bool {
+    matches_any(attribute, LLM_INPUT_DERIVED_ATTRIBUTES)
 }
 
 /// Whether the caller chooses `attribute` freely.
@@ -227,6 +246,7 @@ fn matches_any(attribute: &str, entries: &[&str]) -> bool {
 mod tests {
     use super::{
         MAX_WINDOW_SECONDS, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
+        is_llm_input_derived,
     };
 
     #[test]
@@ -366,6 +386,12 @@ mod tests {
                 vec!["ratelimit.post_identity", "ratelimit.post_identity"],
                 Stage::PostIdentity,
             ),
+            (vec!["ratelimit.llm_input"], Stage::LLMInput),
+            // test dedup
+            (
+                vec!["ratelimit.llm_input", "ratelimit.llm_input"],
+                Stage::LLMInput,
+            ),
         ] {
             let hooks: Vec<String> = hooks.into_iter().map(str::to_owned).collect();
             assert_eq!(
@@ -396,6 +422,14 @@ mod tests {
             (
                 vec!["ratelimit.post_identity", "identity.resolve"],
                 "hook `identity.resolve` is not served by this kind",
+            ),
+            (
+                vec!["cmf.llm_input"],
+                "to key on model, declare `hooks: [ratelimit.llm_input]`",
+            ),
+            (
+                vec!["cmf.llm_output"],
+                "to key on model, declare `hooks: [ratelimit.llm_input]`",
             ),
         ] {
             let hooks: Vec<String> = hooks.into_iter().map(str::to_owned).collect();
@@ -438,6 +472,35 @@ mod tests {
             assert!(
                 !is_identity_derived(attribute),
                 "{attribute} is present before identity resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn llm_input_derived_attributes_cover_every_llm_family() {
+        for attribute in [
+            "llm.model.id",
+            "llm.input.max_tokens",
+            "llm.input.temperature",
+            "llm.input.tool_choice",
+            "llm.input.stream",
+        ] {
+            assert!(
+                is_llm_input_derived(attribute),
+                "{attribute} is only present after LLM body parsing"
+            );
+        }
+        for attribute in [
+            "http.method",
+            "http.path",
+            "subject.id",
+            "agent.session_id",
+            "llm_model.id",
+            "llm.output.tokens",
+        ] {
+            assert!(
+                !is_llm_input_derived(attribute),
+                "{attribute} is not an LLM-input-derived attribute"
             );
         }
     }
