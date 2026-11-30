@@ -41,21 +41,7 @@ impl PluginFactory for RateLimitFactory {
 /// The stage `config` runs at, once settings that could admit an unchecked
 /// request are refused.
 fn check_dispatch(config: &PluginConfig) -> Result<Stage, Box<PluginError>> {
-    check_dispatch_with(config, cfg!(panic = "abort"))
-}
-
-/// Validate the stage using the supplied panic behavior.
-fn check_dispatch_with(config: &PluginConfig, aborts: bool) -> Result<Stage, Box<PluginError>> {
     let name = config.name.as_str();
-    // Limitador 0.14 panics on a condition evaluation error. The handler
-    // contains that panic as a denial, which an aborting build cannot do.
-    if aborts {
-        return Err(config_error(
-            name,
-            "this build aborts on panic, and Limitador panics on a condition evaluation \
-             error; build the host with `panic = \"unwind\"` to use this kind",
-        ));
-    }
     let stage = Stage::from_hooks(&config.hooks).map_err(|message| config_error(name, message))?;
     if config.on_error != OnError::Fail {
         return Err(config_error(
@@ -91,8 +77,7 @@ mod tests {
         HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
     };
 
-    use super::{KIND, RateLimitFactory, check_dispatch_with};
-    use crate::plugins::ratelimit::config::Stage;
+    use super::{KIND, RateLimitFactory};
 
     #[test]
     fn create_registers_one_handler_on_the_declared_stage() {
@@ -145,29 +130,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("app-ratelimit")),
             "a config with no limits is refused, naming the plugin: {error:?}"
-        );
-    }
-
-    #[test]
-    fn an_aborting_build_refuses_to_load() {
-        let config = PluginConfig {
-            name: "app-ratelimit".to_owned(),
-            kind: KIND.to_owned(),
-            hooks: vec![HOOK_RATELIMIT_POST_IDENTITY.to_owned()],
-            ..Default::default()
-        };
-
-        let aborting = check_dispatch_with(&config, true).map_err(|error| error.to_string());
-        assert!(
-            matches!(&aborting, Err(error) if error.contains("app-ratelimit")
-                && error.contains("panic = \"unwind\"")),
-            "an aborting build cannot contain a Limitador panic: {aborting:?}"
-        );
-        let unwinding = check_dispatch_with(&config, false).map_err(|error| error.to_string());
-        assert_eq!(
-            unwinding,
-            Ok(Stage::PostIdentity),
-            "an unwinding build loads at the declared stage"
         );
     }
 }

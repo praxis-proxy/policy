@@ -29,9 +29,6 @@ ignore = [
     # shipped tree, so it never reaches consumers.
     "RUSTSEC-2023-0071",
     # --- Opt-in: Limitador under the experimental-ratelimit feature ---
-    # `paste` is unmaintained. It is a proc macro in Limitador's `cel` 0.12, so
-    # it runs at build time only, and no `cel` 0.12 release drops it.
-    "RUSTSEC-2024-0436",
     # `atomic-polyfill` is unmaintained. Limitador enables postcard's default
     # `heapless-cas`, which pulls it in; on targets with native atomics it
     # re-exports `core` atomics, and Limitador gives no way to turn it off.

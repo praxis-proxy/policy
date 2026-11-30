@@ -125,14 +125,15 @@ matches Charlie, the plugin denies with `ratelimit.check_failed` (503)
 before changing this instance's counters. To apply the rule only to Alice,
 put `subject_id == 'alice'` in `conditions`.
 
-Conditions and variables use Limitador CEL (parsed with `cel` 0.12) over
-the binding names, rather than the `cel:` decision point's attribute-bag
-dialect. CEL macros such as
-`exists`, `all`, `map`, and `filter` can introduce local names. For example,
+Conditions and variables use Limitador CEL (`cel` 0.16, with the `strings` and
+`lists` extensions) over the binding names, rather than the `cel:` decision
+point's attribute-bag dialect. CEL macros such as `exists`, `all`, `map`, 
+and `filter` can introduce local names. For example,
 `['/api/'].exists(prefix, path.startsWith(prefix))` needs a binding for
 `path`, not for the local `prefix`. An unbound free name fails the load.
 Limitador's `limit.name` and `limit.id` metadata are available in
-conditions, not counter expressions.
+conditions, not counter expressions. `limit.id` is the rule's position, such
+as `limits[0]`, and `limit.name` is `null`.
 There is no mapping from Kuadrant's `auth.identity.*` or `request.*`
 attributes; bind PPE attributes explicitly.
 
@@ -247,12 +248,10 @@ Each IPv6 /64 gets its own address key. A client with a larger allocation
 can rotate among /64s. Pair a per-address rule with a coarser rule, such
 as one with no `variables`.
 
-Limitador can panic on a condition that fails at request time, such as
-`int(subject_id)` for a non-numeric subject. The plugin checks conditions
-before calling Limitador and denies evaluation errors with
-`ratelimit.check_failed`. A `catch_unwind` guard contains unexpected
-Limitador panics, which still invoke the host's panic hook. A build with
-`panic = "abort"` cannot contain a panic, so the plugin refuses to load.
+A condition or counter expression that fails at request time denies with
+`ratelimit.check_failed` before any counter of the instance changes, even
+when another matching rule has a counter, such as `int(subject_id)` applied to
+a non-numeric subject. The operator log carries the CEL error. 
 
 `quota/limitador` serves a different purpose: it checks and reports token
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador
