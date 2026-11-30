@@ -133,6 +133,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 - **`identity/jwt` algorithm checks.** For every key source (`jwks_url`, `oidc_discovery` and static keys), a token whose `alg` belongs to another key family than the key its `kid` selects (for example an ES256 token naming an RSA key) now denies with `auth.algorithm_mismatch` instead of `auth.token_invalid`. The token was denied before too. An issuer whose `algorithms` list spans key families (for example `[RS256, ES256]`) now accepts a valid token of each family, where every token was previously denied. ([#290](https://github.com/praxis-proxy/policy/issues/290))
 
+- **Breaking for Rust callers:** `DecodingKeySource` adds the `OidcDiscovery`
+  variant. The enum stays exhaustive, so a `match` over every key source must
+  add an arm for it; the addition is treated as compatible at 0.x.
+  ([#290](https://github.com/praxis-proxy/policy/issues/290))
+
 - **Route capability overrides on delegation and elicitation plugins.** A
   route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
   elicitation steps, which ignored it. An override that drops a `read_secret:`

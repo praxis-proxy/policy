@@ -590,18 +590,24 @@ one is dropped with the engine that held it.
   than `refresh_secs`, or when the token's `kid` is not in the held key set (a
   provider that rotated keys). A refresh is at most one document fetch and one
   key set fetch, and at most one runs per `min_refresh_interval_secs` per
-  issuer. Requests whose key is missing wait for the refresh in flight. Requests
-  that already verify against the held keys do not wait, and see the new keys
-  and algorithms once the refresh commits.
+  issuer. A verification whose key is missing waits for the refresh in flight.
+  A verification that already verified never queues behind a refresh in
+  flight; the one that finds no refresh running, floor permitting, refreshes
+  inline and pays its latency, so a stalled IdP can delay even a request whose
+  token already verified (the 4 second bound below).
 - On the request path each fetch gets a 2 second budget and one attempt, so a
-  stalled IdP delays one request by at most about 4 seconds.
+  stalled IdP delays the request that runs a refresh by at most about 4
+  seconds.
 - Fetches are conditional. An unchanged document or key set answered with
   `304 Not Modified` costs no parsing and no new state.
 - The document is re-read once it is `refresh_secs` old, so a moved `jwks_uri`
   or a changed algorithm set is picked up without a restart. A `jwks_uri` that
   changed is adopted only together with a successful fetch of the new key set.
   If that fetch fails, the previous keys stay and the document is read again on
-  the next attempt.
+  the next attempt. An unknown-`kid` refresh that finds the document fresh and
+  the last key set fetch successful re-fetches only the key set, so an IdP that
+  moves its `jwks_uri` while the old URL still serves the old keys makes tokens
+  signed with the new keys deny `auth.unknown_kid` for up to `refresh_secs`.
 - Keys and algorithms are replaced together, so a verification never pairs new
   keys with old algorithms. Key sets are replaced whole, never merged, so the
   memory an issuer holds is bounded by one document, one key set and a few
@@ -681,7 +687,8 @@ A token whose `alg` is outside the effective set is denied with
 | Situation | Result |
 |---|---|
 | Invalid settings: bad or non-ASCII URL, `http://` without `insecure_http`, `discovery_issuer` without `discovery_url`, a symmetric algorithm in `algorithms`, `min_refresh_interval_secs` of 0 or above `refresh_secs` | The policy fails to load, naming the issuer and the setting. No request is made. |
-| No HTTP transport installed, or `perform_http` not declared | The engine fails to initialize, naming the plugin and the missing capability. |
+| `perform_http` not declared | The policy fails to load, naming the plugin, the issuer and the capability to grant. No request is made. |
+| No HTTP transport installed | The engine fails to initialize, naming the plugin and the issuer. |
 | IdP unreachable, slow, or serving an invalid document at startup | The plugin loads. Tokens for that issuer are denied with `auth.jwks_unavailable` until a refresh succeeds. The first token after a failed startup retries at once, without waiting for the floor. |
 | Refresh fails while keys are held (outage, bad document, issuer mismatch, `5xx`) | The last good keys stay in force and tokens signed with held keys keep verifying. A same-URL document that narrows the algorithm list takes effect during the outage; one that would widen it waits for a successful key set fetch. The failure is logged, and a document that needs an operator's change is logged at error level. |
 | Lasting discovery outage | The issuer stays stale. One request per `min_refresh_interval_secs` waits out the failing fetch, up to about 4 seconds, while held keys keep verifying. |
@@ -737,7 +744,7 @@ global:
 | AuthPolicy | PPE |
 |---|---|
 | `jwt.issuerUrl: U` | `issuer: U` with `decoding_key: { kind: oidc_discovery }`. The well-known path is derived the same way. |
-| `jwt.ttl: N` | `decoding_key.refresh_secs: N`. PPE has no "never refresh" setting (`0` or unset in AuthPolicy), so omit it for the 600 second default. |
+| `jwt.ttl: N` | `decoding_key.refresh_secs: N`. A positive value below 30 also needs `min_refresh_interval_secs` set to a positive value no greater than `refresh_secs`; against the default 30 second floor the policy fails to load. PPE has no "never refresh" setting (`0` or unset in AuthPolicy), so omit it for the 600 second default. |
 | `jwt.issuer: I`, different from `issuerUrl` | `issuer: I` with `decoding_key.discovery_url` set to the document's URL, and `discovery_issuer` if the document advertises something other than `I`. |
 | `jwt.audiences` | `audiences`, accepted when any one matches. |
 | no `audiences` | PPE refuses to load without an audience decision. Set `audiences` (recommended), or `skip_audience_validation: true` for the same behaviour as before. |
@@ -765,7 +772,8 @@ Differences to be aware of:
         - idp.example.svc.cluster.local
   ```
 
-- Refresh happens while verifying tokens, not on a timer. A gateway with no
+- Refresh happens while verifying tokens, not on a timer. Apart from the
+  document and key set each issuer fetches once at startup, a gateway with no
   traffic makes no calls to the IdP.
 
 ## Next
