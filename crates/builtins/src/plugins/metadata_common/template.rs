@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use praxis_policy_apl_core::{AttributeBag, AttributeValue};
@@ -132,7 +133,7 @@ impl Template {
         };
         if reference.starts_with("raw_credentials.") {
             return raw_credential(reference, extensions)
-                .map(Value::String)
+                .map(|token| Value::String(token.to_owned()))
                 .ok_or_else(bad_response);
         }
         match bag.get(reference).ok_or_else(bad_response)? {
@@ -154,15 +155,19 @@ impl Template {
     }
 }
 
-fn reference_text(reference: &str, bag: &AttributeBag, extensions: &Extensions) -> Option<String> {
+fn reference_text<'a>(
+    reference: &str,
+    bag: &'a AttributeBag,
+    extensions: &'a Extensions,
+) -> Option<Cow<'a, str>> {
     if reference.starts_with("raw_credentials.") {
-        raw_credential(reference, extensions)
+        raw_credential(reference, extensions).map(Cow::Borrowed)
     } else {
         scalar_text(bag.get(reference))
     }
 }
 
-fn raw_credential(reference: &str, extensions: &Extensions) -> Option<String> {
+fn raw_credential<'a>(reference: &str, extensions: &'a Extensions) -> Option<&'a str> {
     let role = reference
         .strip_prefix("raw_credentials.inbound_tokens.")?
         .strip_suffix(".token")?;
@@ -178,7 +183,7 @@ fn raw_credential(reference: &str, extensions: &Extensions) -> Option<String> {
     if matches.next().is_some() || token.token.trim().is_empty() {
         return None;
     }
-    Some(token.token.as_str().to_owned())
+    Some(token.token.as_str())
 }
 
 fn token_role_name(role: &TokenRole) -> Option<&str> {
@@ -191,12 +196,12 @@ fn token_role_name(role: &TokenRole) -> Option<&str> {
     }
 }
 
-fn scalar_text(value: Option<&AttributeValue>) -> Option<String> {
+fn scalar_text(value: Option<&AttributeValue>) -> Option<Cow<'_, str>> {
     match value? {
-        AttributeValue::Bool(value) => Some(value.to_string()),
-        AttributeValue::Int(value) => Some(value.to_string()),
-        AttributeValue::Float(value) if value.is_finite() => Some(value.to_string()),
-        AttributeValue::String(value) => Some(value.clone()),
+        AttributeValue::Bool(value) => Some(Cow::Owned(value.to_string())),
+        AttributeValue::Int(value) => Some(Cow::Owned(value.to_string())),
+        AttributeValue::Float(value) if value.is_finite() => Some(Cow::Owned(value.to_string())),
+        AttributeValue::String(value) => Some(Cow::Borrowed(value)),
         AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
     }
 }
