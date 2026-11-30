@@ -178,8 +178,8 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 
 A request whose key or scope attribute is missing is not cached, and neither is
 one whose credential comes from a provider that does not track rotation.
-Credential interpolation and `cache` cannot be combined. The subject gate runs
-before the cache. Identical concurrent misses make one call, which each request
+Credential interpolation and `cache` cannot be combined. The subject gate, the
+source's capabilities, and the request itself are checked before the cache. Identical concurrent misses make one call, which each request
 waits for within its own deadline. Errors are never kept.
 
 Rotating the secret drops everything fetched with the old one before the new one

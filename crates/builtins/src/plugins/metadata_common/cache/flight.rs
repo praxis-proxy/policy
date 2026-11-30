@@ -29,7 +29,7 @@ pub(crate) enum Boarding {
 }
 
 impl Flights {
-    /// Join the call for `key`, or start one.
+    /// Join the call for `key`, or run `call`.
     ///
     /// `landed` is asked under the same lock that admits a new call, so a call
     /// that finishes after the caller's own lookup is found rather than
@@ -38,25 +38,25 @@ impl Flights {
         &self,
         key: CacheKey,
         landed: impl FnOnce() -> Option<Arc<Fetched>>,
-        start: impl FnOnce() -> Result<Call, CalloutFailure>,
-    ) -> Result<Boarding, CalloutFailure> {
+        call: Call,
+    ) -> Boarding {
         let mut flights = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let current = flights.get(&key).and_then(WeakShared::upgrade);
         if let Some(flight) = current.filter(|flight| flight.peek().is_none()) {
-            return Ok(Boarding::Waiting(flight));
+            return Boarding::Waiting(flight);
         }
         if let Some(response) = landed() {
-            return Ok(Boarding::Landed(response));
+            return Boarding::Landed(response);
         }
         flights.retain(|_, flight| {
             flight
                 .upgrade()
                 .is_some_and(|flight| flight.peek().is_none())
         });
-        let flight = start()?.shared();
+        let flight = call.shared();
         if let Some(waiting) = flight.downgrade() {
             flights.insert(key, waiting);
         }
-        Ok(Boarding::Waiting(flight))
+        Boarding::Waiting(flight)
     }
 }

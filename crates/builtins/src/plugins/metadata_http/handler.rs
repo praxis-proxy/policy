@@ -78,21 +78,22 @@ impl MetadataHttp {
             (Some(auth), Some(snapshot)) => auth.generation(snapshot),
             _ => None,
         };
-        let start = || self.start(&bag, snapshot.as_ref(), extensions);
+        // Before any lookup: a retained answer must not reach an evaluation that
+        // may no longer make the call, or whose request would not render.
+        let call = match self.start(&bag, snapshot.as_ref(), extensions) {
+            Ok(call) => call,
+            Err(failure) => return Evaluation::uncached(Err(failure)),
+        };
         let cached = self
             .compiled
             .cache
             .as_ref()
             .and_then(|cache| Some((cache, cache.key(&bag, generation)?)));
         let Some((cache, key)) = cached else {
-            let result = match start() {
-                Ok(call) => call.await,
-                Err(failure) => Err(failure),
-            };
-            return Evaluation::uncached(result);
+            return Evaluation::uncached(call.await);
         };
         let remaining = extensions.remaining_invocation_time();
-        let (cache, result) = cache.fetch(key, generation, remaining, start).await;
+        let (cache, result) = cache.fetch(key, generation, remaining, call).await;
         Evaluation { cache, result }
     }
 
@@ -111,8 +112,8 @@ impl MetadataHttp {
         Ok((bag, snapshot))
     }
 
-    /// Authorize one upstream call. The call borrows nothing from this
-    /// evaluation, so others may wait for it.
+    /// Authorize one upstream call, which is sent only when awaited. It borrows
+    /// nothing from this evaluation, so others may wait for it.
     fn start(
         &self,
         bag: &AttributeBag,
@@ -791,9 +792,7 @@ mod tests {
         let key = cache
             .key(&AttributeBag::new(), Some(0))
             .expect("nothing varies");
-        let call = || -> Result<Call, CalloutFailure> {
-            Ok(Box::pin(std::future::ready(Ok(fetched(json!(1))))))
-        };
+        let call: Call = Box::pin(std::future::ready(Ok(fetched(json!(1)))));
         cache.fetch(key, Some(0), None, call).await.1.expect("kept");
 
         store.refresh().await;

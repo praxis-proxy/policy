@@ -68,7 +68,10 @@ impl MetadataCache {
         u32::try_from(self.keys.exempt().len()).unwrap_or(u32::MAX)
     }
 
-    /// Serve `key`, or run `start` and keep what it returns.
+    /// Serve `key`, or run `call` and keep what it returns.
+    ///
+    /// The caller has already authorized `call`, so a hit is served only to an
+    /// evaluation that could have made it.
     ///
     /// Waits at most `remaining`, whoever started the call.
     pub(crate) async fn fetch(
@@ -76,7 +79,7 @@ impl MetadataCache {
         key: CacheKey,
         generation: Option<u64>,
         remaining: Option<Duration>,
-        start: impl FnOnce() -> Result<Call, CalloutFailure>,
+        call: Call,
     ) -> (
         MetadataCacheDisposition,
         Result<Arc<Fetched>, CalloutFailure>,
@@ -87,14 +90,13 @@ impl MetadataCache {
         let boarding = self.flights.board(
             key,
             || self.store.get(&key, Now::read()),
-            || start().map(|call| self.keeping(key, generation, call)),
+            self.keeping(key, generation, call),
         );
         let flight = match boarding {
-            Ok(Boarding::Landed(response)) => {
+            Boarding::Landed(response) => {
                 return (MetadataCacheDisposition::Hit, Ok(response));
             },
-            Ok(Boarding::Waiting(flight)) => flight,
-            Err(failure) => return (MetadataCacheDisposition::Miss, Err(failure)),
+            Boarding::Waiting(flight) => flight,
         };
         let result = match remaining {
             Some(remaining) => tokio::time::timeout(remaining, flight)
@@ -241,9 +243,12 @@ pub(crate) mod tests {
         let (cache, calls) = (cache(), Upstream::held());
         let mut leader = Box::pin(fetch(&cache, &calls, 1));
         assert!((&mut leader).now_or_never().is_none());
-        let late = cache.fetch(key(1), None, Some(Duration::from_millis(20)), || {
-            calls.start(Ok(fetched(json!(1))))
-        });
+        let late = cache.fetch(
+            key(1),
+            None,
+            Some(Duration::from_millis(20)),
+            calls.start(Ok(fetched(json!(1)))),
+        );
         let (_, late) = tokio::time::timeout(Duration::from_secs(2), late)
             .await
             .expect("the follower gives up on its own deadline");
@@ -261,9 +266,12 @@ pub(crate) mod tests {
     async fn failures_are_shared_by_waiters_and_never_kept() {
         let (cache, calls) = (cache(), Upstream::held());
         let failing = || {
-            cache.fetch(key(1), None, None, || {
-                calls.start(Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout)))
-            })
+            cache.fetch(
+                key(1),
+                None,
+                None,
+                calls.start(Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))),
+            )
         };
         let mut leader = Box::pin(failing());
         assert!((&mut leader).now_or_never().is_none());
@@ -286,33 +294,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_call_that_could_not_start_is_not_remembered() {
-        let (cache, calls) = (cache(), Upstream::default());
-        let refused = CalloutFailure::new(MetadataCalloutErrorCode::RejectedDestination);
-        let (_, result) = cache.fetch(key(1), None, None, || Err(refused)).await;
-        assert_eq!(result.err(), Some(refused));
-        let (_, result) = fetch(&cache, &calls, 1).await;
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[tokio::test]
     async fn a_call_that_landed_meanwhile_is_found_not_repeated() {
         let (cache, calls) = (cache(), Upstream::default());
         let boarding = cache.flights.board(
             key(1),
             || Some(fetched(json!("landed"))),
-            || calls.start(Ok(fetched(json!("repeated")))),
+            calls.start(Ok(fetched(json!("repeated")))),
         );
-        assert!(matches!(boarding, Ok(Boarding::Landed(_))));
+        assert!(matches!(boarding, Boarding::Landed(_)));
         assert_eq!(calls.started(), 0);
     }
 
     #[tokio::test]
     async fn a_rotation_drops_the_old_partition_even_for_a_call_in_flight() {
         let (cache, calls) = (cache(), Upstream::held());
-        let mut in_flight = Box::pin(cache.fetch(key(1), Some(0), None, || {
-            calls.start(Ok(fetched(json!("old"))))
-        }));
+        let mut in_flight = Box::pin(cache.fetch(
+            key(1),
+            Some(0),
+            None,
+            calls.start(Ok(fetched(json!("old")))),
+        ));
         assert!((&mut in_flight).now_or_never().is_none());
         cache.rotating(1);
         calls.release();
@@ -328,7 +329,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_credential_drops_its_partition() {
         let (cache, calls) = (cache(), Upstream::default());
-        let ok = || calls.start(Ok(fetched(json!(1))));
+        let ok = calls.start(Ok(fetched(json!(1))));
         cache
             .fetch(key(1), Some(0), None, ok)
             .await
@@ -340,7 +341,7 @@ pub(crate) mod tests {
             let cache = &cache;
             async move {
                 cache
-                    .fetch(key(2), Some(0), None, || calls.start(Err(failure)))
+                    .fetch(key(2), Some(0), None, calls.start(Err(failure)))
                     .await
             }
         };
@@ -438,7 +439,7 @@ pub(crate) mod tests {
         Result<Arc<Fetched>, CalloutFailure>,
     ) {
         cache
-            .fetch(key(id), None, None, || calls.start(Ok(fetched(json!(id)))))
+            .fetch(key(id), None, None, calls.start(Ok(fetched(json!(id)))))
             .await
     }
 
@@ -447,7 +448,7 @@ pub(crate) mod tests {
     struct Upstream {
         dropped: Arc<AtomicUsize>,
         gate: Option<Arc<Gate>>,
-        started: AtomicUsize,
+        started: Arc<AtomicUsize>,
     }
 
     #[derive(Default)]
@@ -472,19 +473,14 @@ pub(crate) mod tests {
             }
         }
 
-        #[expect(
-            clippy::unnecessary_wraps,
-            reason = "matches the signature the cache starts calls with"
-        )]
-        fn start(
-            &self,
-            result: Result<Arc<Fetched>, CalloutFailure>,
-        ) -> Result<Call, CalloutFailure> {
-            self.started.fetch_add(1, Ordering::SeqCst);
+        /// A call counts as started once it is polled, as a request is sent.
+        fn start(&self, result: Result<Arc<Fetched>, CalloutFailure>) -> Call {
             let gate = self.gate.clone();
-            let dropped = Dropped(Arc::clone(&self.dropped));
-            Ok(Box::pin(async move {
-                let _dropped = dropped;
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _dropped = Dropped(dropped);
                 if let Some(gate) = gate {
                     let opened = gate.notify.notified();
                     if !gate.open.load(Ordering::SeqCst) {
@@ -492,7 +488,7 @@ pub(crate) mod tests {
                     }
                 }
                 result
-            }))
+            })
         }
 
         fn release(&self) {

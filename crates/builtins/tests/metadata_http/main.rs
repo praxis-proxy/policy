@@ -408,6 +408,76 @@ async fn an_anonymous_caller_is_denied_before_a_warm_cache() {
 }
 
 #[tokio::test]
+async fn a_warm_cache_grants_nothing_to_a_route_without_the_capability() {
+    let secrets = SecretDir::new("token");
+    for dropped in ["perform_http, ", "read_subject, "] {
+        let capabilities =
+            "perform_http, read_subject, read_secret:account-api-token".replace(dropped, "");
+        let policy = format!(
+            "{}  - tool: narrowed\n    plugins:\n      account_status:\n        capabilities: \
+             [{capabilities}]\n    authorization:\n      pre_invocation:\n        - \
+             \"fetch(account_status)\"\n",
+            secrets
+                .policy_from(CACHE_POLICY)
+                .replace("[subject.id, meta.entity_name]", "[subject.id]")
+                .replace(
+                    "        query:\n          tool: \"{meta.entity_name}\"\n",
+                    ""
+                )
+        );
+        let http = upstream("application/json", r#"{"active":true}"#);
+        let engine = engine(&policy, &http).await;
+        let warm = evaluate(&engine, subject("alice")).await;
+        assert!(warm.continue_processing, "{:?}", warm.violation);
+
+        let narrowed = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("narrowed".to_owned()),
+                ..MetaExtension::default()
+            })),
+            ..subject("alice")
+        };
+        let result = evaluate(&engine, narrowed).await;
+        assert!(
+            !result.continue_processing,
+            "without {dropped}the route may not receive the answer"
+        );
+        assert_eq!(http.call_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_would_not_render_is_not_served_from_the_cache() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets.policy_from(CACHE_POLICY).replace(
+        "key: [subject.id, meta.entity_name]\n",
+        "key: [subject.id]\n        key_exempt:\n          meta.scope: the source ignores it\n",
+    );
+    let policy = policy.replace("{meta.entity_name}", "{meta.scope}");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&policy, &http).await;
+    let scoped = |scope: Option<&str>| Extensions {
+        meta: Some(Arc::new(MetaExtension {
+            entity_type: Some("tool".to_owned()),
+            entity_name: Some("check_account".to_owned()),
+            scope: scope.map(str::to_owned),
+            ..MetaExtension::default()
+        })),
+        ..subject("alice")
+    };
+    assert!(
+        evaluate(&engine, scoped(Some("a")))
+            .await
+            .continue_processing
+    );
+    assert!(
+        !evaluate(&engine, scoped(None)).await.continue_processing,
+        "an exempt reference must still be present"
+    );
+}
+
+#[tokio::test]
 async fn a_rotated_secret_is_used_at_once_and_its_old_answers_are_not() {
     let secrets = SecretDir::new("first");
     let http = upstream("application/json", r#"{"active":true}"#);
