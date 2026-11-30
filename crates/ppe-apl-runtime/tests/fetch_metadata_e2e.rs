@@ -293,6 +293,7 @@ impl PdpResolver for MetadataPdp {
             rule_source: "metadata-check".to_owned(),
         };
         Ok(PdpDecision {
+            cacheable: true,
             decision,
             diagnostics: Vec::new(),
         })
@@ -310,11 +311,13 @@ impl PdpResolver for MetadataPdp {
             .and_then(serde_json::Value::as_bool);
         if bag.get_bool("metadata.account.active") == Some(true) && projected == Some(true) {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
         } else {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some("structured fetched metadata missing".to_owned()),
                     rule_source: "metadata-check".to_owned(),

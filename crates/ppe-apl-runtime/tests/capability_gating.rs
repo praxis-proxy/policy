@@ -168,6 +168,7 @@ impl PdpResolver for MetadataPdpRecorder {
             .unwrap()
             .push(bag.contains("metadata.account.active"));
         Ok(PdpDecision {
+            cacheable: true,
             decision: Decision::Allow,
             diagnostics: Vec::new(),
         })
@@ -1472,6 +1473,7 @@ impl PdpResolver for StructuredRecorder {
     ) -> Result<PdpDecision, PdpError> {
         self.seen.lock().unwrap().push(structured.clone());
         Ok(PdpDecision {
+            cacheable: true,
             decision: Decision::Allow,
             diagnostics: Vec::new(),
         })

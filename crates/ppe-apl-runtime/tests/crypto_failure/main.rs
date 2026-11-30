@@ -368,6 +368,7 @@ mod tests {
         ) -> Result<PdpDecision, PdpError> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

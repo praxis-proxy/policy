@@ -76,6 +76,7 @@ impl PdpResolver for FaultPdp {
     ) -> Result<PdpDecision, PdpError> {
         match self.failure {
             InjectedFailure::None => Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
             }),
@@ -83,6 +84,7 @@ impl PdpResolver for FaultPdp {
             InjectedFailure::Hang => {
                 tokio::time::sleep(PDP_EVALUATE_TIMEOUT + Duration::from_secs(30)).await;
                 Ok(PdpDecision {
+                    cacheable: true,
                     decision: Decision::Allow,
                     diagnostics: vec![],
                 })
