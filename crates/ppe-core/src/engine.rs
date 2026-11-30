@@ -507,6 +507,16 @@ fn narrow_secret_grants(
         .collect()
 }
 
+async fn shut_down_route_instance(plugin: Arc<dyn Plugin>) {
+    if let Err(e) = plugin.shutdown().await {
+        error!(
+            plugin = %plugin.config().name,
+            error = %e,
+            "Error shutting down a route override instance",
+        );
+    }
+}
+
 /// The `read_secret:` grants in a capability set.
 fn secret_grants(
     capabilities: &std::collections::HashSet<String>,
@@ -1047,6 +1057,9 @@ pub struct PolicyEngine {
     /// that reads a secret finds one. Empty when the document declares none,
     /// which costs nothing and keeps every read site free of an `Option`.
     secrets: std::sync::OnceLock<Arc<crate::secrets::SecretStore>>,
+
+    /// Plugin instances built for route overrides, until they are shut down.
+    route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
 }
 
 /// Fold top-level `groups:` into the internal bundle store and validate, the
@@ -1566,6 +1579,7 @@ impl PolicyEngine {
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
+            route_instances: Mutex::new(Vec::new()),
         }
     }
 
@@ -2766,6 +2780,20 @@ impl PolicyEngine {
                 );
             }
         }
+        let route_instances = std::mem::take(
+            &mut *self
+                .route_instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for plugin in route_instances {
+            shut_down_route_instance(plugin).await;
+        }
+
+        // A route cache entry outlives this call, and a later `initialize()`
+        // re-initializes only the registered instances. Both caches rebuild.
+        self.mutate_runtime(|_| ());
+        self.clear_routing_cache();
 
         self.initialized.store(false, Ordering::Release);
         info!("PolicyEngine shutdown complete");
@@ -4429,6 +4457,8 @@ impl PolicyEngine {
             return Vec::new();
         }
 
+        self.track_route_instance(&instance.plugin);
+
         // One PluginRef shared across the new instance's handlers —
         // all hooks served by one instance share a circuit breaker
         // (matches registration semantics).
@@ -4550,6 +4580,8 @@ impl PolicyEngine {
             return None;
         }
 
+        self.track_route_instance(&instance.plugin);
+
         // Independent circuit breaker + fresh UUID per (kind, name, config)
         // — see the doc comment above for why we don't share with the base.
         // Arc-wrapped for cheap cloning under group_by_mode.
@@ -4561,6 +4593,27 @@ impl PolicyEngine {
             plugin_ref,
             handler,
         })
+    }
+
+    /// Keep an override instance until it is shut down, and shut down the ones
+    /// no route uses any more.
+    fn track_route_instance(&self, plugin: &Arc<dyn Plugin>) {
+        let retired = {
+            let mut instances = self
+                .route_instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A route cache and any request still running hold their own
+            // reference, so a sole owner here means nothing can call it again.
+            let retired: Vec<_> = instances
+                .extract_if(.., |instance| Arc::strong_count(instance) == 1)
+                .collect();
+            instances.push(Arc::clone(plugin));
+            retired
+        };
+        for instance in retired {
+            self.task_tracker.spawn(shut_down_route_instance(instance));
+        }
     }
 
     /// Clear the routing cache. Call when config is reloaded or

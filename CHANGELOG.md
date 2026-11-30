@@ -19,6 +19,36 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Named private destinations.** `HyperTransport::with_private_destinations`
+  permits listed hosts, ports, and networks while every other private address
+  stays refused. `PrivateDestinations` is available to hosts that inject their
+  own transport.
+  ([#209](https://github.com/praxis-proxy/policy/issues/209))
+
+- **Secret rotation observers.** `SecretRef::observe_rotation` announces a
+  rotation before the new value is readable, and
+  `SecretProvider::tracks_rotation` lets a provider say that its values do not
+  identify a credential.
+  ([#253](https://github.com/praxis-proxy/policy/issues/253))
+
+- **HTTP metadata source.** The `metadata-http` feature registers
+  `kind: metadata/http`, which builds static-authority GET and POST requests
+  from capability-filtered policy context through the host HTTP transport.
+  Context-specific encoding, method-safe retries within a total budget, strict
+  status and media checks, duplicate-aware JSON parsing, and hard byte and
+  structural ceilings keep acquired facts bounded and atomic. Bearer,
+  custom-header, and Basic authentication attach a granted top-level secret and
+  follow its rotation. An optional bounded cache partitions responses by
+  principal, tenant, and credential. Callout audit events report
+  `cache_key_exemptions`, and `AcquiredFacts::with_cache` stamps how an
+  evaluation obtained a record.
+  ([#248](https://github.com/praxis-proxy/policy/issues/248),
+  [#249](https://github.com/praxis-proxy/policy/issues/249),
+  [#250](https://github.com/praxis-proxy/policy/issues/250),
+  [#251](https://github.com/praxis-proxy/policy/issues/251),
+  [#252](https://github.com/praxis-proxy/policy/issues/252),
+  [#372](https://github.com/praxis-proxy/policy/issues/372))
+
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
   and `Extensions::with_invocation_deadline` let the embedding propagate the
   gateway invocation budget through nested metadata dispatch. Stable metadata
@@ -109,8 +139,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `secrets.values` fail as distinct `SecretAccessError` variants, each naming
   its fix. `SecretRef::fixed` is now public under the `test-util` feature, so
   plugin tests can grant a secret without a provider behind it.
+  ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 ### Changed
+
+- **Route capability overrides on delegation and elicitation plugins.** A
+  route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
+  elicitation steps, which ignored it. An override that drops a `read_secret:`
+  grant from an identity or rate-limit plugin is refused at load.
+  Plugin instances built for route overrides are now shut down, with the engine
+  or once a rebuilt route stops using them. ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 - **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
   attempt, shrinks later attempt budgets, and returns
@@ -150,6 +188,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#242](https://github.com/praxis-proxy/policy/issues/242))
 
 ### Security
+
+- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
+  shows only the URL scheme and host. User-info, paths, and queries can carry
+  interpolated credentials.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385))
 
 - **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
   expression and type information without serializing metadata values,

@@ -24,6 +24,7 @@ features = [
   "api-key",
   "basic",
   "kubernetes-token-review",
+  "metadata-http",
   "oauth",
   "delegator-vault",
   "elicitation-ciba",
@@ -67,6 +68,14 @@ kubernetes-token-review = [
   "_token_lookup",
   "_validation",
   "dep:base64",
+]
+metadata-http = [
+  "_engine-core",
+  "_engine-apl-core",
+  "_engine-apl-cmf",
+  "_plugins",
+  "dep:base64",
+  "dep:url",
 ]
 # RFC 7617 Basic authentication. `base64` decodes the credential and
 # `unicode-normalization` NFC-folds the user-id before it is used as an index
@@ -166,6 +175,7 @@ arc-swap = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -202,8 +212,7 @@ openssl = { workspace = true, optional = true }
 # `base64` for the peek-at-iss helper in the JWT resolver, the RFC 7617
 # credential decode in the Basic resolver, the read-only `act` claim interop
 # check in the OAuth delegator, and the approver-claim decode in CIBA. None of
-# the four verifies a signature with it. jsonwebtoken 11 still
-# pulls 0.22, so both versions sit in the tree until it catches up.
+# the four verifies a signature with it.
 base64 = { workspace = true, optional = true }
 
 # --- basic -------------------------------------------------------------------
@@ -459,6 +468,11 @@ required-features = ["basic"]
 name = "token_review"
 path = "tests/token_review/main.rs"
 required-features = ["kubernetes-token-review"]
+
+[[test]]
+name = "metadata_http"
+path = "tests/metadata_http/main.rs"
+required-features = ["metadata-http"]
 
 [[test]]
 name = "oauth"
