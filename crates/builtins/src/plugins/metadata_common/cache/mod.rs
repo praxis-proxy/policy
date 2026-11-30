@@ -32,8 +32,9 @@ pub(crate) use self::key::CacheKey;
 /// One source's cache.
 pub(crate) struct MetadataCache {
     /// How long before its deadline a call may give up, for want of time to
-    /// back off.
-    early: Duration,
+    /// back off. `None` when a timed-out call must not be made again, because it
+    /// may have been delivered.
+    early: Option<Duration>,
     flights: Flights,
     keys: KeySpec,
     store: Arc<dyn MetadataCacheStore>,
@@ -57,7 +58,10 @@ impl MetadataCache {
             );
         }
         Ok(Self {
-            early: longest_backoff(request.retry_policy()),
+            early: request
+                .retry_policy()
+                .retry_delivered
+                .then(|| longest_backoff(request.retry_policy())),
             flights: Flights::default(),
             keys,
             store: Arc::new(InProcessStore::new(config)),
@@ -125,7 +129,9 @@ impl MetadataCache {
                 // Their invocation ran out, which says nothing about the source.
                 Some((Some(bound), unused))
                     if matches!(&result, Err(failure) if failure.code() == MetadataCalloutErrorCode::Timeout)
-                        && bound.saturating_duration_since(Instant::now()) <= self.early
+                        && self.early.is_some_and(|early| {
+                            bound.saturating_duration_since(Instant::now()) <= early
+                        })
                         && deadline.is_none_or(|deadline| Instant::now() < deadline) =>
                 {
                     call = unused;
@@ -529,6 +535,23 @@ pub(crate) mod tests {
         assert_eq!(calls.started(), 2);
     }
 
+    #[tokio::test]
+    async fn a_post_that_may_have_been_delivered_is_not_made_again() {
+        let (cache, calls) = (cache_for("POST"), Upstream::held());
+        let bound = Some(Instant::now() + Duration::from_millis(50));
+        let mut leader = Box::pin(cache.fetch(key(1), None, bound, calls.start(Err(timed_out()))));
+        assert!((&mut leader).now_or_never().is_none());
+        let later = Some(Instant::now() + Duration::from_secs(60));
+        let unused = calls.start(Ok(fetched(json!(1))));
+        let mut follower = Box::pin(cache.fetch(key(1), None, later, unused));
+        assert!((&mut follower).now_or_never().is_none());
+        calls.release();
+        let ((_, leader), (_, follower)) = futures::join!(leader, follower);
+        assert_eq!(leader.err(), Some(timed_out()));
+        assert_eq!(follower.err(), Some(timed_out()), "it shares the outcome");
+        assert_eq!(calls.started(), 1);
+    }
+
     #[test]
     fn the_longest_backoff_covers_every_attempt() {
         for policy in [
@@ -624,8 +647,12 @@ pub(crate) mod tests {
     }
 
     fn cache() -> MetadataCache {
+        cache_for("GET")
+    }
+
+    fn cache_for(method: &str) -> MetadataCache {
         let request = serde_json::from_value(json!({
-            "method": "GET",
+            "method": method,
             "url": "https://metadata.example",
             "path_segments": ["{meta.entity_name}"]
         }))
