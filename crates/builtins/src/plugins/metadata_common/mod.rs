@@ -54,6 +54,13 @@ impl CalloutFailure {
         self.credential_refused
     }
 
+    /// Note a status that refuses the credential attached to the call.
+    pub(crate) fn with_status(mut self, status: u16) -> Self {
+        self.credential_refused |= status == http::StatusCode::UNAUTHORIZED.as_u16();
+        self
+    }
+
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     pub(crate) const fn with_credential_refused(mut self) -> Self {
         self.credential_refused = true;
         self

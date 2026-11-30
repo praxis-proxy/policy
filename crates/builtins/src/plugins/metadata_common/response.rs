@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use http::StatusCode;
 use praxis_policy_core::extensions::{AcquiredFacts, MetadataCacheDisposition};
 use praxis_policy_core::http::HttpResponse;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
@@ -122,13 +121,8 @@ impl ResponseParser {
     }
 
     pub(crate) fn parse(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {
-        self.parse_response(response).map_err(|failure| {
-            if response.status == StatusCode::UNAUTHORIZED.as_u16() {
-                failure.with_credential_refused()
-            } else {
-                failure
-            }
-        })
+        self.parse_response(response)
+            .map_err(|failure| failure.with_status(response.status))
     }
 
     fn parse_response(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {

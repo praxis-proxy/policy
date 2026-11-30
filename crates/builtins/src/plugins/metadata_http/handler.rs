@@ -138,9 +138,10 @@ impl MetadataHttp {
         Ok(Box::pin(async move {
             let response = response.await.map_err(map_transport_error)?;
             if response.body.len() > compiled.request.max_response_bytes() {
-                return Err(CalloutFailure::new(
-                    MetadataCalloutErrorCode::ResponseTooLarge,
-                ));
+                return Err(
+                    CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge)
+                        .with_status(response.status),
+                );
             }
             let parsed = compiled.response.parse(&response)?;
             let accepted_status = StatusCode::from_u16(response.status)

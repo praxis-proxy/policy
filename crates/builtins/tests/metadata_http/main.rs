@@ -574,6 +574,38 @@ async fn a_refused_credential_drops_what_it_fetched() {
 }
 
 #[tokio::test]
+async fn an_oversized_refusal_still_drops_what_the_credential_fetched() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace("      auth:", "        max_response_bytes: 64\n      auth:");
+    for (status, calls) in [(200, 2), (401, 3)] {
+        let http = Arc::new(
+            FakeTransport::new().respond_with("/v1/accounts/", move |request| {
+                if request.url.contains("/mallory?") {
+                    let mut oversized = json_response(&format!("\"{}\"", "x".repeat(100)));
+                    oversized.status = status;
+                    return Ok(oversized);
+                }
+                Ok(json_response(r#"{"active":true}"#))
+            }),
+        );
+        let engine = engine(&policy, &http).await;
+        evaluate(&engine, subject("alice")).await;
+        let refused = evaluate(&engine, subject("mallory")).await;
+        assert_eq!(
+            refused
+                .violation
+                .expect("a denial carries a violation")
+                .code,
+            "metadata.response_too_large"
+        );
+        evaluate(&engine, subject("alice")).await;
+        assert_eq!(http.call_count(), calls, "after an oversized {status}");
+    }
+}
+
+#[tokio::test]
 async fn concurrent_identical_requests_make_one_call() {
     let secrets = SecretDir::new("token");
     let http = Arc::new(

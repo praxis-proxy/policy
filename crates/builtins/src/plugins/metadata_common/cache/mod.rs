@@ -114,6 +114,10 @@ impl MetadataCache {
             let result = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, flight)
                     .await
+                    .ok()
+                    // A finished call is returned even to a caller that resumes
+                    // too late for it.
+                    .filter(|_| Instant::now() < deadline)
                     .unwrap_or(Err(timed_out())),
                 None => flight.await,
             };
@@ -313,6 +317,24 @@ pub(crate) mod tests {
         calls.release();
         let (_, result) = leader.await;
         assert!(result.is_ok(), "the leader is unaffected: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_resumes_too_late_is_timed_out() {
+        let (cache, calls) = (cache(), Upstream::held());
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let call = calls.start(Ok(fetched(json!(1))));
+        let mut late = Box::pin(cache.fetch(key(1), None, Some(deadline), call));
+        assert!((&mut late).now_or_never().is_none());
+        let mut prompt = Box::pin(fetch(&cache, &calls, 1));
+        assert!((&mut prompt).now_or_never().is_none());
+
+        calls.release();
+        let (_, result) = prompt.await;
+        assert!(result.is_ok(), "the call finished in time: {result:?}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (_, result) = late.await;
+        assert_eq!(result.err(), Some(timed_out()));
     }
 
     #[tokio::test]
