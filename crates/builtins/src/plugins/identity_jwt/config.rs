@@ -21,7 +21,7 @@ use praxis_policy_core::host::{HostServices, HttpRequestError};
 use praxis_policy_core::http::{HttpRequest, HttpResponse};
 use praxis_policy_core::http_retry::RetryPolicy;
 
-use crate::plugins::identity_jwt::discovery::{OidcDiscoveryConfig, clip};
+use crate::plugins::identity_jwt::discovery::{OidcDiscoveryConfig, clip, redact_query};
 use crate::plugins::identity_jwt::trusted_issuer::{KeyStore, RefreshGate, TrustedIssuer};
 use praxis_policy_core::identity::mapping::ClaimMapConfig;
 
@@ -428,7 +428,7 @@ impl std::fmt::Debug for DecodingKeySource {
                 min_refresh_interval_secs,
             } => f
                 .debug_struct("JwksUrl")
-                .field("url", url)
+                .field("url", &redact_query(url))
                 .field("insecure_http", insecure_http)
                 .field("refresh_secs", refresh_secs)
                 .field("min_refresh_interval_secs", min_refresh_interval_secs)
@@ -661,6 +661,10 @@ pub(super) async fn fetch_jwks(
     // plaintext is reached by setting `insecure_http`, not by retrying.
     require_https("JWKS URL", url, insecure_http).map_err(KeySourceError::Fatal)?;
 
+    // Messages below name the URL, so they carry the redacted one: a query
+    // can hold a credential, and these errors reach the logs.
+    let logged_url = redact_query(url);
+
     // A ceiling reqwest never gave us. The document is a few kilobytes;
     // anything approaching this is a hostile or broken endpoint, and
     // buffering it would be the whole point of the limit.
@@ -676,7 +680,7 @@ pub(super) async fn fetch_jwks(
 
     if !resp.is_success() {
         return Err(KeySourceError::Recoverable(format!(
-            "JWKS GET {url} returned non-2xx: {}",
+            "JWKS GET {logged_url} returned non-2xx: {}",
             resp.status
         )));
     }
@@ -688,14 +692,14 @@ pub(super) async fn fetch_jwks(
     // so a body we cannot parse is the `IdP` being unhelpful now rather than
     // a settled fault.
     let body = std::str::from_utf8(&resp.body).map_err(|e| {
-        KeySourceError::Recoverable(format!("JWKS GET {url} body is not UTF-8: {e}"))
+        KeySourceError::Recoverable(format!("JWKS GET {logged_url} body is not UTF-8: {e}"))
     })?;
 
     // The serde message is not echoed: an "invalid type" or "unknown variant"
     // error quotes the offending value, which is body content.
     let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(body).map_err(|e| {
         KeySourceError::Recoverable(format!(
-            "JWKS {url} body is not a JWKSet ({:?} error at line {}, column {})",
+            "JWKS {logged_url} body is not a JWKSet ({:?} error at line {}, column {})",
             e.classify(),
             e.line(),
             e.column()
@@ -759,7 +763,7 @@ pub(super) async fn fetch_jwks(
         // mid-rotation can briefly publish a document we cannot index, and
         // that fixes itself.
         return Err(KeySourceError::Recoverable(format!(
-            "JWKS at {url} contained no usable signature keys \
+            "JWKS at {logged_url} contained no usable signature keys \
              (skipped {skipped_no_kid} entries with no kid and \
              {skipped_symmetric} symmetric entries; \
              {unusable} entries failed to parse: [{}{}])",
@@ -803,6 +807,9 @@ pub(super) async fn conditional_get(
     max_response_bytes: usize,
     if_none_match: Option<&str>,
 ) -> Result<HttpResponse, KeySourceError> {
+    // Messages below name the URL, so they carry the redacted one: a query
+    // can hold a credential, and these errors reach the logs.
+    let logged_url = redact_query(url);
     let req = HttpRequest::get(url)
         .timeout(bounds.timeout)
         .connect_timeout(JWKS_CONNECT_TIMEOUT)
@@ -817,7 +824,7 @@ pub(super) async fn conditional_get(
             Ok(conditional) => conditional,
             Err(e) => {
                 tracing::debug!(
-                    url = %url,
+                    url = %logged_url,
                     error = %e,
                     "dropping an unusable ETag; refetching in full"
                 );
@@ -827,7 +834,7 @@ pub(super) async fn conditional_get(
     };
 
     let resp = svc.http_request(req, bounds.retry).await.map_err(|e| {
-        let msg = format!("{what} GET {url} failed: {e}");
+        let msg = format!("{what} GET {logged_url} failed: {e}");
         match e {
             // No transport wired, or `perform_http` not granted. The call
             // never left the process and never will until someone changes
@@ -843,7 +850,7 @@ pub(super) async fn conditional_get(
     // ignores it must not hand an unbounded document to the parser.
     if resp.body.len() > max_response_bytes {
         return Err(KeySourceError::Recoverable(format!(
-            "{what} GET {url} returned {} bytes, over the {max_response_bytes}-byte ceiling",
+            "{what} GET {logged_url} returned {} bytes, over the {max_response_bytes}-byte ceiling",
             resp.body.len()
         )));
     }
@@ -1259,9 +1266,12 @@ pub(super) fn require_https(what: &str, url: &str, insecure_http: bool) -> Resul
         if insecure_http {
             return Ok(());
         }
+        // The URL is redacted because these messages reach the logs, and a
+        // query can carry a credential an operator or an `IdP` put there.
         return Err(format!(
-            "{what} must use https:// (got '{url}'). Set `insecure_http: true` \
-             to allow plaintext for localhost/dev only — never production."
+            "{what} must use https:// (got '{}'). Set `insecure_http: true` \
+             to allow plaintext for localhost/dev only — never production.",
+            redact_query(url)
         ));
     }
     Ok(())

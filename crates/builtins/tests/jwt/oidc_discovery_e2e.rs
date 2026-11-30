@@ -311,10 +311,12 @@ async fn a_moved_key_set_is_followed_after_the_ttl() {
             .json(CERTS_V2, 200, &jwks(&["realm-rs256-v2"])),
     );
     let engine = engine(discovery_config(true, json!({})), &http, true).await;
-    assert_eq!(
-        denial(&call(&engine, &token("realm-rs256-v2", json!({}))).await),
-        "auth.unknown_kid"
-    );
+    // No assertion on this first call: whether the v2 key denies as unknown
+    // or verifies depends on the document's age when the request lands, so
+    // only a controlled clock could pin it. The fresh-document behaviour is
+    // covered by a_moved_key_set_is_not_adopted_while_the_document_is_fresh;
+    // this test is about adoption once the TTL expires.
+    call(&engine, &token("realm-rs256-v2", json!({}))).await;
 
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let result = call(&engine, &token("realm-rs256-v2", json!({}))).await;
@@ -327,6 +329,30 @@ async fn a_moved_key_set_is_followed_after_the_ttl() {
         http.call_count_for(CERTS),
         old_url_calls,
         "the old URL is never contacted again"
+    );
+}
+
+#[tokio::test]
+async fn a_moved_key_set_is_not_adopted_while_the_document_is_fresh() {
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(WELL_KNOWN, 200, &doc(CERTS, &["RS256"]))
+            .json(WELL_KNOWN, 200, &doc(CERTS_V2, &["RS256"]))
+            .json(CERTS, 200, &jwks(&[KID])),
+    );
+    let engine = engine(discovery_config(false, json!({})), &http, true).await;
+
+    let result = call(&engine, &token("realm-rs256-v2", json!({}))).await;
+
+    assert_eq!(
+        denial(&result),
+        "auth.unknown_kid",
+        "the moved key set is not adopted while the document is fresh"
+    );
+    assert_eq!(
+        http.call_count_for(WELL_KNOWN),
+        1,
+        "an unknown kid refreshes the key set, not a fresh document"
     );
 }
 

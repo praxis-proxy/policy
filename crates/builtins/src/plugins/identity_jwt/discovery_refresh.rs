@@ -17,7 +17,7 @@ use crate::plugins::identity_jwt::config::{
 };
 use crate::plugins::identity_jwt::discovery::{
     DiscoveryError, Document, DocumentFetch, Expectations, OidcDiscoveryConfig, authority,
-    fetch_document,
+    fetch_document, redact_query,
 };
 use crate::plugins::identity_jwt::trusted_issuer::{TrustedIssuer, older_than};
 
@@ -42,11 +42,12 @@ pub(super) struct DiscoveryState {
     rediscover: bool,
 }
 
-// Manual so a validator never reaches a log line through `Debug`.
+// Manual so a validator never reaches a log line through `Debug`, and the
+// `jwks_uri` never carries its query into one.
 impl std::fmt::Debug for DiscoveryState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DiscoveryState")
-            .field("jwks_uri", &self.jwks_uri)
+            .field("jwks_uri", &self.jwks_uri.as_deref().map(redact_query))
             .field("algorithms", &self.algorithms)
             .field("has_etag", &self.etag.is_some())
             .field("discovered_at", &self.discovered_at)
@@ -88,7 +89,10 @@ enum Hop {
 /// its floor claimed. At most one document fetch and one JWKS fetch. A
 /// document is re-read only when none was accepted yet, when it is older than
 /// `refresh_secs`, or after a JWKS failure; the JWKS is always fetched,
-/// conditionally when the URL is unchanged.
+/// conditionally when the URL is unchanged. The re-read a failure owes stays
+/// pending until a document hop succeeds or a `304` confirms the held
+/// document, so a JWKS answer from the old URL cannot leave a moved
+/// `jwks_uri` waiting for the TTL.
 ///
 /// Returns whether what a verify checks against changed (keys or
 /// algorithms), so the caller knows whether re-validating is worth anything.
@@ -122,7 +126,7 @@ pub(super) async fn refresh(
     let log = Log {
         plugin,
         issuer: &issuer.issuer,
-        discovery_url: &discovery_url,
+        discovery_url: redact_query(&discovery_url),
     };
 
     let hop = if held.needs_discovery(max_age) {
@@ -178,10 +182,15 @@ pub(super) async fn refresh(
     let mut next = held.clone();
     let now = Instant::now();
     let discovered = !matches!(hop, Hop::Skipped | Hop::Failed);
+    // The re-read a failed document hop owes survives the JWKS answer below:
+    // a `200` or `304` from the old URL says nothing about where the
+    // document would send the next fetch, so only a document hop that
+    // succeeded or confirmed the held one clears the flag.
+    let rediscover_pending = matches!(hop, Hop::Failed);
     match fetched {
         Ok(JwksFetch::Fetched { keys, etag }) => {
             commit_hop(&mut next, hop, now);
-            next.rediscover = false;
+            next.rediscover = rediscover_pending;
             let count = keys.len();
             // Keys first, discovery state last, each under its own lock. A
             // verify in between sees new keys with an old `discovered_at` and
@@ -203,7 +212,7 @@ pub(super) async fn refresh(
         },
         Ok(JwksFetch::NotModified) if validator.is_some() => {
             commit_hop(&mut next, hop, now);
-            next.rediscover = false;
+            next.rediscover = rediscover_pending;
             let changed = next.algorithms != held.algorithms;
             if changed {
                 set_algorithms(issuer, &next.algorithms);
@@ -219,7 +228,8 @@ pub(super) async fn refresh(
             let error = match other {
                 Err(e) => e,
                 Ok(_) => KeySourceError::Recoverable(format!(
-                    "JWKS GET {target} answered 304 to a request carrying no If-None-Match"
+                    "JWKS GET {} answered 304 to a request carrying no If-None-Match",
+                    redact_query(&target)
                 )),
             };
             if error.is_fatal() {
@@ -276,11 +286,12 @@ fn set_algorithms(issuer: &TrustedIssuer, algorithms: &[Algorithm]) {
         .set_algorithms(algorithms.to_vec());
 }
 
-/// The fields every discovery event carries.
+/// The fields every discovery event carries. The discovery URL is redacted:
+/// its query can carry a credential, and no event needs it.
 struct Log<'a> {
     plugin: &'a str,
     issuer: &'a str,
-    discovery_url: &'a str,
+    discovery_url: std::borrow::Cow<'a, str>,
 }
 
 impl Log<'_> {
@@ -321,7 +332,7 @@ impl Log<'_> {
                 plugin = %self.plugin,
                 issuer = %self.issuer,
                 discovery_url = %self.discovery_url,
-                jwks_uri = next.jwks_uri.as_deref().unwrap_or_default(),
+                jwks_uri = %redact_query(next.jwks_uri.as_deref().unwrap_or_default()),
                 algorithms = ?next.algorithms,
                 keys = keys.unwrap_or_default(),
                 "OIDC discovery resolved"
@@ -348,8 +359,8 @@ impl Log<'_> {
                 plugin = %self.plugin,
                 issuer = %self.issuer,
                 discovery_url = %self.discovery_url,
-                old_jwks_uri = %old_uri,
-                new_jwks_uri = %new_uri,
+                old_jwks_uri = %redact_query(old_uri),
+                new_jwks_uri = %redact_query(new_uri),
                 old_algorithms = ?held.algorithms,
                 new_algorithms = ?next.algorithms,
                 "OIDC discovery changed; the key set moved to another host"
@@ -359,8 +370,8 @@ impl Log<'_> {
                 plugin = %self.plugin,
                 issuer = %self.issuer,
                 discovery_url = %self.discovery_url,
-                old_jwks_uri = %old_uri,
-                new_jwks_uri = %new_uri,
+                old_jwks_uri = %redact_query(old_uri),
+                new_jwks_uri = %redact_query(new_uri),
                 old_algorithms = ?held.algorithms,
                 new_algorithms = ?next.algorithms,
                 "OIDC discovery changed"
@@ -374,7 +385,7 @@ impl Log<'_> {
         tracing::info!(
             plugin = %self.plugin,
             issuer = %self.issuer,
-            jwks_uri = %jwks_uri,
+            jwks_uri = %redact_query(jwks_uri),
             keys,
             "refreshed JWKS on demand"
         );
@@ -447,7 +458,7 @@ impl Log<'_> {
             plugin = %self.plugin,
             issuer = %self.issuer,
             discovery_url = %self.discovery_url,
-            jwks_uri = %jwks_uri,
+            jwks_uri = %redact_query(jwks_uri),
             error = %error,
             "{outcome}"
         );
@@ -628,6 +639,186 @@ mod tests {
             http.call_count_for(WELL_KNOWN),
             3,
             "re-discovered without waiting a TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_jwks_200_from_the_old_url_keeps_rediscovery_pending() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .json(WELL_KNOWN, 200, &doc(KEYS_ONE, None))
+                .json(KEYS_ONE, 200, &jwks(&[rsa("k1")]))
+                .fail(KEYS_ONE, HttpTransportError::Timeout)
+                .fail(WELL_KNOWN, HttpTransportError::Connect("refused".into()))
+                .json(KEYS_ONE, 200, &jwks(&[rsa("k2")]))
+                .json(WELL_KNOWN, 200, &doc(KEYS_TWO, None))
+                .json(KEYS_TWO, 200, &jwks(&[rsa("k3")])),
+        );
+        let issuer = issuer(OidcDiscoveryConfig::default(), &[]);
+        run(&issuer, &http, JwksFetchBudget::Startup).await;
+        run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        let changed = run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert!(changed, "the key rotated at the old URL is installed");
+        assert!(holds(&issuer, "k2"), "the old URL still serves keys");
+        assert!(
+            issuer.refresh.discovery().rediscover,
+            "a JWKS answer says nothing about where the document would send \
+             the next fetch"
+        );
+
+        run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert!(
+            holds(&issuer, "k3") && !holds(&issuer, "k1"),
+            "the moved key set is adopted without waiting for the TTL"
+        );
+        assert!(
+            !issuer.refresh.discovery().rediscover,
+            "the re-read is settled once the document hop succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_jwks_304_from_the_old_url_keeps_rediscovery_pending() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond(WELL_KNOWN, 200, &doc(KEYS_ONE, None), etag("\"doc-1\""))
+                .respond(KEYS_ONE, 200, &jwks(&[rsa("k1")]), etag("\"jwks-1\""))
+                .fail(KEYS_ONE, HttpTransportError::Timeout)
+                .fail(WELL_KNOWN, HttpTransportError::Connect("refused".into()))
+                .respond(KEYS_ONE, 304, "", HeaderMap::new())
+                .json(WELL_KNOWN, 200, &doc(KEYS_TWO, None))
+                .json(KEYS_TWO, 200, &jwks(&[rsa("k3")])),
+        );
+        let issuer = issuer(OidcDiscoveryConfig::default(), &[]);
+        run(&issuer, &http, JwksFetchBudget::Startup).await;
+        run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        let changed = run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert!(!changed, "a 304 confirms the old keys, nothing more");
+        assert!(
+            issuer.refresh.discovery().rediscover,
+            "a JWKS 304 says nothing about where the document would send the \
+             next fetch"
+        );
+
+        run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert!(
+            holds(&issuer, "k3") && !holds(&issuer, "k1"),
+            "the moved key set is adopted without waiting for the TTL"
+        );
+        assert!(
+            !issuer.refresh.discovery().rediscover,
+            "the re-read is settled once the document hop succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn url_queries_never_reach_a_log() {
+        let source = OidcDiscoveryConfig {
+            discovery_url: Some(format!(
+                "https://idp.example{WELL_KNOWN}?tenant=DISCOVERY-QUERY-MARKER"
+            )),
+            ..OidcDiscoveryConfig::default()
+        };
+        let jwks_path = "/keys-one?sig=JWKS-QUERY-MARKER";
+        let http = Arc::new(
+            FakeTransport::new()
+                .json(WELL_KNOWN, 200, &doc(jwks_path, Some(&["RS256"])))
+                .json(jwks_path, 200, &jwks(&[rsa("k1")]))
+                .json(WELL_KNOWN, 500, "{}")
+                .json(jwks_path, 200, &jwks(&[rsa("k1"), rsa("k2")])),
+        );
+        let issuer = issuer(source, &[]);
+
+        let (_, events) = captured(async {
+            run(&issuer, &http, JwksFetchBudget::Startup).await;
+            age_document(&issuer);
+            run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+        })
+        .await;
+
+        assert!(
+            http.requests()[0].url.contains("DISCOVERY-QUERY-MARKER"),
+            "the transport gets the full discovery URL"
+        );
+        assert!(
+            http.requests()[1].url.contains("JWKS-QUERY-MARKER"),
+            "the transport gets the full JWKS URL"
+        );
+        let logged = events.recorded().join("\n");
+        assert!(!logged.is_empty(), "the scenario logs something");
+        assert!(
+            !logged.contains("DISCOVERY-QUERY-MARKER"),
+            "no discovery query reaches a log: {logged}"
+        );
+        assert!(
+            !logged.contains("JWKS-QUERY-MARKER"),
+            "no JWKS query reaches a log: {logged}"
+        );
+        assert!(
+            logged.contains("[REDACTED]"),
+            "the redaction shows: {logged}"
+        );
+        assert!(
+            !format!("{:?}", issuer.refresh.discovery()).contains("JWKS-QUERY-MARKER"),
+            "Debug elides the query"
+        );
+    }
+
+    #[tokio::test]
+    async fn url_queries_never_reach_an_error_path_log() {
+        let source = OidcDiscoveryConfig {
+            discovery_url: Some(format!(
+                "https://idp.example{WELL_KNOWN}?tenant=DISCOVERY-QUERY-MARKER"
+            )),
+            ..OidcDiscoveryConfig::default()
+        };
+        let plaintext_jwks = json!({
+            "issuer": ISSUER,
+            "jwks_uri": "http://keys.example/k?sig=JWKS-QUERY-MARKER",
+        });
+        let unusable = jwks(&[json!({
+            "kty": "RSA", "use": "sig", "kid": "k1", "n": "!!", "e": "!!"
+        })]);
+        let http = Arc::new(
+            FakeTransport::new()
+                .json(WELL_KNOWN, 200, &plaintext_jwks.to_string())
+                .json(
+                    WELL_KNOWN,
+                    200,
+                    &doc("/k?sig=JWKS-QUERY-MARKER", Some(&["RS256"])),
+                )
+                .json("/k?sig=JWKS-QUERY-MARKER", 200, &unusable),
+        );
+        let issuer = issuer(source, &[]);
+
+        let (_, events) = captured(async {
+            run(&issuer, &http, JwksFetchBudget::Startup).await;
+            run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+        })
+        .await;
+
+        let logged = events.recorded().join("\n");
+        assert!(
+            logged.contains("must use https"),
+            "the plaintext jwks_uri was refused: {logged}"
+        );
+        assert!(
+            logged.contains("no usable signature keys"),
+            "the unusable JWKS was reported: {logged}"
+        );
+        assert!(
+            !logged.contains("DISCOVERY-QUERY-MARKER"),
+            "no discovery query reaches a log: {logged}"
+        );
+        assert!(
+            !logged.contains("JWKS-QUERY-MARKER"),
+            "no JWKS query reaches a log: {logged}"
         );
     }
 

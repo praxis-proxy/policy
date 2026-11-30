@@ -94,7 +94,7 @@ const SUPPORTED_ALGORITHMS: [Algorithm; 8] =
 /// ```
 ///
 /// [OpenID Connect Discovery 1.0 Section 4]: https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcDiscoveryConfig {
     /// The `issuer` the document must advertise, when it differs from the
@@ -135,6 +135,26 @@ impl Default for OidcDiscoveryConfig {
             min_refresh_interval_secs: default_min_refresh_interval_secs(),
             refresh_secs: default_refresh_secs(),
         }
+    }
+}
+
+// Manual so the configured URLs never carry their queries into a Debug
+// render: a query can hold a credential, and these renders are public.
+impl std::fmt::Debug for OidcDiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcDiscoveryConfig")
+            .field(
+                "discovery_issuer",
+                &self.discovery_issuer.as_deref().map(redact_query),
+            )
+            .field(
+                "discovery_url",
+                &self.discovery_url.as_deref().map(redact_query),
+            )
+            .field("insecure_http", &self.insecure_http)
+            .field("min_refresh_interval_secs", &self.min_refresh_interval_secs)
+            .field("refresh_secs", &self.refresh_secs)
+            .finish()
     }
 }
 
@@ -238,7 +258,7 @@ pub(super) struct Expectations<'a> {
 }
 
 /// A provider configuration document that passed every check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Document {
     /// Where the issuer publishes its keys.
     pub(super) jwks_uri: String,
@@ -250,6 +270,18 @@ pub(super) struct Document {
     /// Whether the document listed no algorithms, so `algorithms` is the
     /// configured list or the mandatory one.
     pub(super) algorithms_omitted: bool,
+}
+
+// Manual so the `jwks_uri` never carries its query into a Debug render.
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("jwks_uri", &redact_query(&self.jwks_uri))
+            .field("algorithms", &self.algorithms)
+            .field("ignored", &self.ignored)
+            .field("algorithms_omitted", &self.algorithms_omitted)
+            .finish()
+    }
 }
 
 /// Why a document was refused.
@@ -285,7 +317,7 @@ impl Rejection {
 struct RawDocument {
     issuer: String,
     jwks_uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "array_when_present")]
     id_token_signing_alg_values_supported: Option<Vec<String>>,
 }
 
@@ -297,9 +329,10 @@ struct RawDocument {
 /// # Errors
 ///
 /// A [`Rejection`] when the body is not a JSON object with string `issuer`
-/// and `jwks_uri`, when the issuer differs from the expected one in any
-/// byte, when `jwks_uri` is not an acceptable URL, or when no algorithm
-/// survives [`effective_algorithms`].
+/// and `jwks_uri` and, when present, an array
+/// `id_token_signing_alg_values_supported`, when the issuer differs from the
+/// expected one in any byte, when `jwks_uri` is not an acceptable URL, or
+/// when no algorithm survives [`effective_algorithms`].
 pub(super) fn parse_document(
     body: &[u8],
     expected: &Expectations<'_>,
@@ -307,8 +340,9 @@ pub(super) fn parse_document(
     // The serde message is not echoed: it can quote the body.
     let raw: RawDocument = serde_json::from_slice(body).map_err(|e| {
         Rejection::transient(format!(
-            "the discovery document is not a JSON object with string `issuer` and `jwks_uri` \
-             ({:?} error at line {}, column {})",
+            "the discovery document is malformed: `issuer` and `jwks_uri` must be strings and \
+             `id_token_signing_alg_values_supported`, when present, an array ({:?} error at \
+             line {}, column {})",
             e.classify(),
             e.line(),
             e.column()
@@ -353,7 +387,7 @@ fn check_jwks_uri(uri: &str, insecure_http: bool) -> Result<(), Rejection> {
         return Err(Rejection::transient(format!(
             "the discovery document's jwks_uri '{}' is not an absolute http(s) URL with a host \
              and no userinfo or fragment; it {reason}",
-            clip_url(uri)
+            clip_url(&redact_query(uri))
         )));
     }
     require_https("the discovery document's jwks_uri", uri, insecure_http)
@@ -502,6 +536,9 @@ pub(super) async fn fetch_document(
     bounds: FetchBounds,
     if_none_match: Option<&str>,
 ) -> Result<DocumentFetch, DiscoveryError> {
+    // Every message below names the URL, so it carries the redacted one:
+    // a query can hold a credential, and errors reach the logs.
+    let logged_url = redact_query(url);
     let resp = conditional_get(
         "OIDC discovery",
         url,
@@ -518,19 +555,19 @@ pub(super) async fn fetch_document(
             return Ok(DocumentFetch::NotModified);
         }
         return Err(DiscoveryError::Rejected(Rejection::transient(format!(
-            "OIDC discovery GET {url} answered 304 to a request carrying no If-None-Match"
+            "OIDC discovery GET {logged_url} answered 304 to a request carrying no If-None-Match"
         ))));
     }
     if (300..400).contains(&resp.status) {
         return Err(DiscoveryError::Rejected(Rejection::config(format!(
-            "OIDC discovery GET {url} answered {}, a redirect; redirects are not followed, so \
-             set `discovery_url` to the final location",
+            "OIDC discovery GET {logged_url} answered {}, a redirect; redirects are not \
+             followed, so set `discovery_url` to the final location",
             resp.status
         ))));
     }
     if !resp.is_success() {
         return Err(DiscoveryError::Rejected(Rejection::transient(format!(
-            "OIDC discovery GET {url} returned non-2xx: {}",
+            "OIDC discovery GET {logged_url} returned non-2xx: {}",
             resp.status
         ))));
     }
@@ -538,7 +575,7 @@ pub(super) async fn fetch_document(
     let etag = resp.etag().map(ToOwned::to_owned);
     let document = parse_document(&resp.body, expected).map_err(|r| {
         DiscoveryError::Rejected(Rejection {
-            reason: format!("OIDC discovery GET {url}: {}", r.reason),
+            reason: format!("OIDC discovery GET {logged_url}: {}", r.reason),
             config_fault: r.config_fault,
         })
     })?;
@@ -560,8 +597,9 @@ pub(super) fn authority(url: &str) -> Option<&str> {
 /// userinfo or fragment (nor query, unless `allow_query`), or `None` when it
 /// is one. The reason reads after "it".
 ///
-/// RFC 3986 URIs are ASCII, so anything else is refused: an accepted URL is
-/// then safe to log as is.
+/// RFC 3986 URIs are ASCII, so anything else is refused. An accepted URL is
+/// then safe to log apart from its query, which [`redact_query`] removes
+/// before one is written.
 fn url_fault(url: &str, allow_query: bool) -> Option<&'static str> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Some("contains whitespace or control characters");
@@ -588,6 +626,17 @@ fn url_fault(url: &str, allow_query: bool) -> Option<&'static str> {
     if authority.is_empty() || authority.starts_with(':') {
         return Some("has no host");
     }
+    // RFC 3986 Section 3.2.3: a port is digits, and may be empty. A bracketed
+    // IPv6 literal is the host, so its colons are not port separators.
+    let after_host = authority
+        .rsplit_once(']')
+        .map_or(authority, |(_, after)| after);
+    if let Some((_, port)) = after_host.rsplit_once(':')
+        && !port.is_empty()
+        && !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some("has a non-numeric port");
+    }
     None
 }
 
@@ -606,6 +655,34 @@ pub(super) fn clip(s: &str) -> String {
 /// escaped too (`\u{430}`), so a look-alike host reads as what it is.
 fn clip_url(s: &str) -> String {
     clip_escaping(s, |c| !c.is_ascii() || c.is_control())
+}
+
+/// `url` with its query, if any, replaced by `[REDACTED]`.
+///
+/// A query can carry a credential the operator or the `IdP` put there, while
+/// everything before it is what an operator needs in order to recognize the
+/// endpoint. The full URL is still the one fetched.
+pub(super) fn redact_query(url: &str) -> std::borrow::Cow<'_, str> {
+    match url.split_once('?') {
+        Some((before, _)) => std::borrow::Cow::Owned(format!("{before}?[REDACTED]")),
+        None => std::borrow::Cow::Borrowed(url),
+    }
+}
+
+/// Deserialize `id_token_signing_alg_values_supported`, refusing an explicit
+/// `null`: only an omitted field selects the configured-list fallback, and a
+/// field that is there must be an array.
+fn array_when_present<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let listed = Option::<Vec<String>>::deserialize(deserializer)?;
+    if listed.is_some() {
+        return Ok(listed);
+    }
+    Err(serde::de::Error::custom(
+        "id_token_signing_alg_values_supported must be an array when present, not null",
+    ))
 }
 
 /// `s` cut to [`MAX_ECHOED_CHARS`] characters, with each character `escape`
@@ -752,6 +829,9 @@ mod tests {
             ("https://user:pw@idp.example/realms/a", "userinfo"),
             ("https:///realms/a", "no host"),
             ("https://:443/realms/a", "no host"),
+            ("https://idp.example:abc/realms/a", "non-numeric port"),
+            ("https://idp.example:44x/realms/a", "non-numeric port"),
+            ("https://[2001:db8::1]:x/realms/a", "non-numeric port"),
             ("spiffe://example.org/ns/a", "scheme"),
             ("idp.example/realms/a", "absolute"),
             ("https://idp.example/realms a", "whitespace"),
@@ -766,6 +846,25 @@ mod tests {
                 err.contains(reason),
                 "{issuer} should mention {reason}: {err}"
             );
+        }
+    }
+
+    /// RFC 3986 Section 3.2.3 permits a port of digits, and an empty one; a
+    /// bracketed IPv6 literal is a host whose colons are not separators.
+    ///
+    /// [RFC 3986 Section 3.2.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.2.3
+    #[test]
+    fn a_numeric_port_is_accepted_in_every_position_it_can_appear() {
+        for issuer in [
+            "https://idp.example/realms/a",
+            "https://idp.example:8443/realms/a",
+            "https://idp.example:/realms/a",
+            "https://[2001:db8::1]/realms/a",
+            "https://[2001:db8::1]:8443/realms/a",
+        ] {
+            OidcDiscoveryConfig::default()
+                .validate(issuer, &[])
+                .unwrap_or_else(|e| panic!("{issuer} should load: {e}"));
         }
     }
 
@@ -909,7 +1008,7 @@ mod tests {
     #[test]
     fn malformed_documents_are_transient_rejections() {
         let long = format!("https://idp.example/{}", "k".repeat(MAX_JWKS_URI_BYTES));
-        let cases: [(&str, Vec<u8>); 9] = [
+        let cases: [(&str, Vec<u8>); 10] = [
             ("not JSON", b"<html>".to_vec()),
             ("not UTF-8", vec![0xff, 0xfe, b'{']),
             (
@@ -940,11 +1039,68 @@ mod tests {
                 "jwks_uri with userinfo",
                 body(json!({ "issuer": ISSUER, "jwks_uri": "https://u@idp.example/k" })),
             ),
+            (
+                "jwks_uri with a non-numeric port",
+                body(json!({ "issuer": ISSUER, "jwks_uri": "https://idp.example:abc/k" })),
+            ),
         ];
         for (label, bytes) in cases {
             let r = parse_document(&bytes, &expect(&[])).expect_err(label);
             assert!(!r.config_fault, "{label} is the IdP's to fix: {}", r.reason);
         }
+    }
+
+    #[test]
+    fn a_null_algorithm_list_is_a_malformed_document_not_an_omission() {
+        let null_list = body(json!({
+            "issuer": ISSUER,
+            "jwks_uri": "https://idp.example/k",
+            "id_token_signing_alg_values_supported": null,
+        }));
+        let r = parse_document(&null_list, &expect(&[])).expect_err("null is not an omission");
+        assert!(!r.config_fault, "the IdP's to fix: {}", r.reason);
+        assert!(
+            r.reason.contains("id_token_signing_alg_values_supported"),
+            "the reason names the field: {}",
+            r.reason
+        );
+
+        let empty_list = body(json!({
+            "issuer": ISSUER,
+            "jwks_uri": "https://idp.example/k",
+            "id_token_signing_alg_values_supported": [],
+        }));
+        let r = parse_document(&empty_list, &expect(&[]))
+            .expect_err("an empty array is a list with nothing usable");
+        assert!(
+            r.config_fault,
+            "an explicit empty array is refused: {}",
+            r.reason
+        );
+
+        let omitted = body(json!({
+            "issuer": ISSUER,
+            "jwks_uri": "https://idp.example/k",
+        }));
+        let document =
+            parse_document(&omitted, &expect(&[])).expect("an omitted field selects the fallback");
+        assert!(document.algorithms_omitted, "{document:?}");
+    }
+
+    #[test]
+    fn a_query_is_redacted_but_the_rest_of_the_url_is_kept() {
+        assert_eq!(
+            redact_query("https://idp.example/realms/a"),
+            "https://idp.example/realms/a"
+        );
+        assert_eq!(
+            redact_query("https://idp.example/realms/a?tenant=x"),
+            "https://idp.example/realms/a?[REDACTED]"
+        );
+        assert_eq!(
+            redact_query("https://idp.example/realms/a?"),
+            "https://idp.example/realms/a?[REDACTED]"
+        );
     }
 
     #[test]
