@@ -642,6 +642,7 @@ async fn evaluate_pdp_contained(
 /// Deny a PDP step that requires a request document the host did not supply.
 fn llm_request_missing() -> crate::step::PdpDecision {
     crate::step::PdpDecision {
+        cacheable: true,
         decision: Decision::Deny {
             reason: Some("PDP step denied: LLM request document is missing".to_owned()),
             rule_source: crate::route::LLM_REQUEST_MISSING_CODE.to_owned(),
@@ -654,6 +655,7 @@ fn llm_request_missing() -> crate::step::PdpDecision {
 /// no value from the input.
 fn input_too_deep() -> crate::step::PdpDecision {
     crate::step::PdpDecision {
+        cacheable: true,
         decision: Decision::Deny {
             reason: Some(format!(
                 "PDP step denied: structured input nests deeper than {} levels",
@@ -3744,6 +3746,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: self.decision.clone(),
                 diagnostics: vec![],
             })
@@ -3975,6 +3978,7 @@ mod tests {
         ) -> Result<PdpDecision, PdpError> {
             self.seen.lock().unwrap().push(structured.clone());
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
             })

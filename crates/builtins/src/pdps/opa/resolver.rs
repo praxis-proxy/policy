@@ -378,11 +378,13 @@ impl OpaResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
+                    cacheable: true,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "opa".to_owned(),
@@ -402,6 +404,7 @@ impl OpaResolver {
             "OPA fail-closed condition — denying the request regardless of on_error mode."
         );
         PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "opa".to_owned(),
