@@ -30,8 +30,10 @@
 //! | `elicitation-ciba` | `plugins::elicitation_ciba` |
 //! | `quota/limitador` | `plugins::quota` |
 //! | `ratelimit/limitador` | `plugins::ratelimit` |
+//! | `oauth-introspection` | `plugins::oauth_introspection` |
 //! | `cedar` | `pdps::cedar_direct` |
 //! | `cel` | `pdps::cel` |
+//! | `kubernetes-sar` | `pdps::kubernetes_sar`; implies `cel` |
 //! | `opa` | `pdps::opa` |
 //! | `valkey` | `session::valkey` |
 //! | `secrets-vault` | `secrets::vault` |
@@ -53,6 +55,11 @@ compile_error!("api-key requires crypto-rustcrypto or fips");
     not(any(feature = "crypto-rustcrypto", feature = "fips"))
 ))]
 compile_error!("kubernetes-token-review requires crypto-rustcrypto or fips");
+#[cfg(all(
+    feature = "oauth-introspection",
+    not(any(feature = "crypto-rustcrypto", feature = "fips"))
+))]
+compile_error!("oauth-introspection requires crypto-rustcrypto or fips");
 #[cfg(all(feature = "jwt", feature = "jwt-openssl-fips"))]
 compile_error!("select one JWT backend: jwt or jwt-openssl-fips");
 #[cfg(all(feature = "jwt-openssl-fips", not(feature = "fips")))]
@@ -62,6 +69,9 @@ pub mod plugins;
 
 #[cfg(feature = "_token_lookup")]
 mod token_lookup;
+
+#[cfg(feature = "_kubernetes")]
+mod kubernetes;
 
 #[cfg(feature = "_validation")]
 mod validation;
@@ -110,5 +120,9 @@ pub fn bundled_crypto_capabilities() -> Vec<BundledCryptoCapability> {
     ]
 }
 
-#[cfg(any(feature = "valkey", feature = "elicitation-ciba"))]
+#[cfg(any(
+    feature = "valkey",
+    feature = "elicitation-ciba",
+    feature = "oauth-introspection"
+))]
 mod env_secret;
