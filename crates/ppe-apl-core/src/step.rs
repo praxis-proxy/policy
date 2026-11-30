@@ -1264,8 +1264,23 @@ impl ElicitationInvoker for AutoApprovingElicitor {
 }
 
 /// What a PDP returned.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// ```
+/// use praxis_policy_apl_core::{Decision, PdpDecision};
+///
+/// let fallback = PdpDecision {
+///     cacheable: false,
+///     decision: Decision::Allow,
+///     diagnostics: vec!["authorizer unavailable".to_owned()],
+/// };
+/// assert!(!fallback.cacheable);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct PdpDecision {
+    /// Whether an enabled decision cache may reuse this result.
+    /// Set to `false` for transient fallback decisions that require a fresh
+    /// evaluation on the next request.
+    pub cacheable: bool,
     /// Whether the plugin permitted the call.
     pub decision: Decision,
     /// Optional diagnostic info: matched policy IDs, error codes, etc.
@@ -1602,6 +1617,7 @@ query:
                 .unwrap()
                 .push(bag.get_string("subject.id").map(str::to_owned));
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

@@ -2935,6 +2935,7 @@ routes:
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some(self.label.clone()),
                     rule_source: "test".to_owned(),
@@ -3214,6 +3215,7 @@ routes:
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
@@ -3305,6 +3307,7 @@ routes:
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

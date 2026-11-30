@@ -102,6 +102,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Per-result PDP cacheability.** `PdpDecision` adds `cacheable`; Rust
+  callers constructing a decision must set it explicitly. A configured
+  decision cache stores only results marked cacheable. Kubernetes
+  SubjectAccessReview outage fallback allows apply to the current request
+  without suppressing subsequent reviews after recovery. Valid Kubernetes
+  Allow and Deny answers remain cacheable.
+
 - **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
   attempt, shrinks later attempt budgets, and returns
   `HttpTransportError::Timeout` when an attempt or retry budget expires.

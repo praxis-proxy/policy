@@ -67,6 +67,11 @@ const NON_RESOURCE_STEP: &str = "
               path: \"'/tools/' + meta.entity_name\"
               verb: \"'post'\"";
 
+const DECISION_CACHE: &str = "      cache:
+        ttl_seconds: 60
+        max_entries: 16
+";
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -262,6 +267,64 @@ async fn no_answer_from_the_api_server_follows_on_error() {
             result.continue_processing, allowed,
             "on_error: {on_error} with a {status} answer: {:?}",
             result.violation
+        );
+    }
+}
+
+#[tokio::test]
+async fn outage_fallbacks_are_not_cached_and_recovered_verdicts_are() {
+    for (on_error, recovery, initial_allowed, recovered_allowed) in [
+        ("allow", NO_OPINION, true, false),
+        ("deny", ALLOWED, false, true),
+    ] {
+        let token = TokenFile::write(REVIEWER);
+        let api = Arc::new(FakeTransport::new().json(REVIEW_PATH, 503, "{}").json(
+            REVIEW_PATH,
+            201,
+            recovery,
+        ));
+        let block = format!("      on_error: {on_error}\n{DECISION_CACHE}");
+        let engine = engine(
+            &policy(&token, &block, "search", NON_RESOURCE_STEP),
+            Some(&api),
+        )
+        .await
+        .expect("the policy loads");
+
+        let initial = call(&engine, "search", serde_json::json!({}), Some(agent())).await;
+
+        assert_eq!(
+            initial.continue_processing, initial_allowed,
+            "on_error: {on_error} applies to the current request during an outage"
+        );
+        assert_eq!(
+            api.call_count(),
+            1,
+            "the first request reaches the unavailable server"
+        );
+
+        let recovered = call(&engine, "search", serde_json::json!({}), Some(agent())).await;
+
+        assert_eq!(
+            recovered.continue_processing, recovered_allowed,
+            "the recovered server's verdict replaces the on_error: {on_error} fallback"
+        );
+        assert_eq!(
+            api.call_count(),
+            2,
+            "the fallback never suppresses the next review"
+        );
+
+        let cached = call(&engine, "search", serde_json::json!({}), Some(agent())).await;
+
+        assert_eq!(
+            cached.continue_processing, recovered_allowed,
+            "the valid recovered verdict is reusable"
+        );
+        assert_eq!(
+            api.call_count(),
+            2,
+            "valid allow and deny verdicts remain cached"
         );
     }
 }

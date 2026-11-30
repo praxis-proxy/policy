@@ -160,10 +160,9 @@ impl SubjectAccessReviewResolver {
 
     /// The outcome when the API server gave no answer.
     ///
-    /// A deny is returned as an error, which the evaluator turns into a
-    /// denial and a decision cache never stores, so an outage's deny does not
-    /// outlive the outage. The error text becomes the denial's reason, which
-    /// can reach the client, so the cause goes only to the log.
+    /// Neither fallback is cached, so the next request asks again. A dispatch
+    /// error's text can reach the client as the denial's reason, so the cause
+    /// goes only to the log.
     fn on_error_outcome(&self, cause: &str) -> Result<PdpDecision, PdpError> {
         match self.on_error {
             OnError::Deny => {
@@ -182,6 +181,7 @@ impl SubjectAccessReviewResolver {
                      `on_error: allow`"
                 );
                 Ok(PdpDecision {
+                    cacheable: false,
                     decision: Decision::Allow,
                     diagnostics: vec![format!("kubernetes-sar: {cause}")],
                 })
@@ -224,6 +224,7 @@ impl PdpResolver for SubjectAccessReviewResolver {
 
         match self.review(spec).await {
             Ok(Verdict::Allowed(diagnostics)) => Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics,
             }),
@@ -318,6 +319,7 @@ impl CompiledSubject {
 /// A denial carrying the API server's or the policy's own explanation.
 fn deny(diagnostics: Vec<String>) -> PdpDecision {
     PdpDecision {
+        cacheable: true,
         decision: Decision::Deny {
             reason: Some("not allowed by Kubernetes authorization".to_owned()),
             rule_source: DIALECT.to_owned(),

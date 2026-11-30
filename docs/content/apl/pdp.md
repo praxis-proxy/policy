@@ -58,7 +58,8 @@ global:
 
 A `pdp:` entry may carry an optional `cache:` block with positive
 `ttl_seconds` and `max_entries`. Omission leaves evaluation uncached.
-The cache stores Allow and Deny only; dispatch errors are never stored.
+The cache stores Allow and Deny only when the resolver marks the result as
+cacheable; dispatch errors are never stored.
 External PDP policy can still go stale until the TTL expires. See
 [PDP decision cache](../../pdp-decision-cache.md).
 
@@ -559,10 +560,9 @@ needs `create` on `subjectaccessreviews`, which the `system:auth-delegator`
 ClusterRole grants together with `tokenreviews`.
 
 The `cache:` option above applies, and it keys on the whole bag. While an
-answer is cached, an RBAC change waits out its `ttl_seconds`. A denial
-because the API server gave no answer is never cached. Under
-`on_error: allow`, the fallback allow is cached like any answer, so it can
-outlast the outage by up to `ttl_seconds`.
+answer is cached, an RBAC change waits out its `ttl_seconds`. Neither
+`on_error` fallback is cached: the current request follows `on_error`, and
+the next request asks the API server again.
 
 [SubjectAccessReview]: https://kubernetes.io/docs/reference/kubernetes-api/authorization-resources/subject-access-review-v1/
 

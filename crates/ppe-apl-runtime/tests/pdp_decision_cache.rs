@@ -50,10 +50,12 @@ impl PdpResolver for CountingResolver {
         match bag.get_string("subject.id") {
             Some("err") => Err(PdpError::Dispatch("timeout".to_owned())),
             Some("alice") => Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec!["count".to_owned()],
             }),
             _ => Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some("not alice".to_owned()),
                     rule_source: "counter".to_owned(),

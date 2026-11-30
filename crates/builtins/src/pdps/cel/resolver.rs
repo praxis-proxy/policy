@@ -356,11 +356,13 @@ impl CelResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
+                    cacheable: true,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "cel".to_owned(),
@@ -381,6 +383,7 @@ impl CelResolver {
              Denying request regardless of on_error mode."
         );
         PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -395,6 +398,7 @@ impl CelResolver {
         tracing::error!("CEL function registration failed during evaluation; denying request");
         let cause = "CEL function registration failed".to_owned();
         PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -523,6 +527,7 @@ impl CelResolver {
         // 4. Evaluate and map the result to a decision.
         match program.execute(&ctx) {
             Ok(Value::Bool(true)) => PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
             },
@@ -535,6 +540,7 @@ impl CelResolver {
                 let mut diagnostics = vec![format!("cel: {expr}")];
                 diagnostics.extend(snapshot_referenced_values(program, bag, structured));
                 PdpDecision {
+                    cacheable: true,
                     decision: Decision::Deny {
                         reason: Some("CEL expression evaluated to false".to_owned()),
                         rule_source: "cel".to_owned(),
