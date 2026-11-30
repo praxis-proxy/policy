@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use praxis_policy_core::plugin::PluginConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::plugins::metadata_common::auth::{AuthConfig, SharedSecretAuth};
+use crate::plugins::metadata_common::cache::MetadataCache;
+use crate::plugins::metadata_common::cache::config::CacheConfig;
 use crate::plugins::metadata_common::request::{CompiledRequest, RequestConfig};
 use crate::plugins::metadata_common::response::{ResponseConfig, ResponseParser};
 
@@ -28,10 +31,13 @@ struct MetadataHttpConfig {
     credential_fields: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth: Option<AuthConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<CacheConfig>,
 }
 
 pub(super) struct CompiledConfig {
     pub(super) auth: Option<SharedSecretAuth>,
+    pub(super) cache: Option<Arc<MetadataCache>>,
     pub(super) require_authenticated: bool,
     pub(super) request: CompiledRequest,
     pub(super) response: ResponseParser,
@@ -67,8 +73,17 @@ impl CompiledConfig {
             .as_ref()
             .map(|auth| SharedSecretAuth::compile(auth, &config.request, &plugin.capabilities))
             .transpose()?;
+        let cache = config
+            .cache
+            .as_ref()
+            .map(|cache| {
+                let secret = auth.as_ref().map(SharedSecretAuth::secret_name);
+                MetadataCache::compile(cache, &request, secret, plugin).map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
             auth,
+            cache,
             require_authenticated: config.require_authenticated,
             request,
             response,

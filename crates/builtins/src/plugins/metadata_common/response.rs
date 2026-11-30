@@ -123,7 +123,11 @@ impl ResponseParser {
     pub(crate) fn parse(&self, response: &HttpResponse) -> Result<ParsedResponse, CalloutFailure> {
         if !self.accepts_status(response.status) {
             return Err(CalloutFailure::new(match response.status {
-                401 | 403 => MetadataCalloutErrorCode::AuthFailed,
+                401 => {
+                    return Err(CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed)
+                        .with_credential_refused());
+                },
+                403 => MetadataCalloutErrorCode::AuthFailed,
                 500..=599 => MetadataCalloutErrorCode::UpstreamError,
                 _ => MetadataCalloutErrorCode::BadResponse,
             }));

@@ -244,6 +244,7 @@ pub(crate) struct CompiledRequest {
     path_segments: Vec<Template>,
     query: BTreeMap<String, Template>,
     headers: BTreeMap<String, Template>,
+    references: BTreeSet<String>,
     body: Body,
     retry_policy: RetryPolicy,
     timeout: Duration,
@@ -392,6 +393,7 @@ impl CompiledRequest {
             path_segments,
             query,
             headers,
+            references,
             body,
             retry_policy: retry_policy(config),
             timeout: Duration::from_millis(config.attempt_timeout_milliseconds),
@@ -400,17 +402,25 @@ impl CompiledRequest {
         })
     }
 
-    pub(crate) fn build(&self, extensions: &Extensions) -> Result<HttpRequest, CalloutFailure> {
-        let bag = BagBuilder::new()
+    /// The attributes a source sees in one evaluation.
+    pub(crate) fn attributes(extensions: &Extensions) -> Result<AttributeBag, CalloutFailure> {
+        BagBuilder::new()
             .with_extensions(extensions)
-            .map_err(|_error| bad_response())?
-            .build();
+            .map(BagBuilder::build)
+            .map_err(|_error| bad_response())
+    }
+
+    pub(crate) fn build(
+        &self,
+        bag: &AttributeBag,
+        extensions: &Extensions,
+    ) -> Result<HttpRequest, CalloutFailure> {
         let mut url = self.base_url.clone();
         if !self.path_segments.is_empty() {
             let base = url.path();
             let mut path = base.strip_suffix('/').unwrap_or(base).to_owned();
             for segment in &self.path_segments {
-                let rendered = segment.render_text(&bag, extensions)?;
+                let rendered = segment.render_text(bag, extensions)?;
                 if matches!(rendered.as_str(), "" | "." | "..")
                     || rendered.contains(['\t', '\n', '\r'])
                 {
@@ -426,7 +436,7 @@ impl CompiledRequest {
         if !self.query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (name, template) in &self.query {
-                for value in template.render_repeated(&bag, extensions)? {
+                for value in template.render_repeated(bag, extensions)? {
                     pairs.append_pair(name, &value);
                 }
             }
@@ -435,7 +445,7 @@ impl CompiledRequest {
         let mut request = match self.method {
             RequestMethod::Get => HttpRequest::get(url.to_string()),
             RequestMethod::Post => {
-                HttpRequest::post(url.to_string(), self.body.render(&bag, extensions)?)
+                HttpRequest::post(url.to_string(), self.body.render(bag, extensions)?)
             },
         }
         .timeout(self.timeout)
@@ -448,7 +458,7 @@ impl CompiledRequest {
                 .map_err(|_error| bad_response())?;
         }
         for (name, template) in &self.headers {
-            let value = template.render_text(&bag, extensions)?;
+            let value = template.render_text(bag, extensions)?;
             if value.contains(['\r', '\n', '\0']) {
                 return Err(bad_response());
             }
@@ -467,6 +477,11 @@ impl CompiledRequest {
         &self.authority
     }
 
+    /// Every attribute a template references.
+    pub(crate) const fn references(&self) -> &BTreeSet<String> {
+        &self.references
+    }
+
     pub(crate) const fn retry_policy(&self) -> RetryPolicy {
         self.retry_policy
     }
@@ -478,16 +493,19 @@ impl CompiledRequest {
 
 impl ReferenceUse {
     fn is_credential(&self) -> bool {
-        self.reference.starts_with("raw_credentials.")
-            || self
-                .reference
-                .strip_prefix(BAG_HTTP_REQUEST_HEADERS_PREFIX)
-                .is_some_and(|header| {
-                    CREDENTIAL_HEADERS
-                        .iter()
-                        .any(|credential| header.eq_ignore_ascii_case(credential))
-                })
+        is_credential_reference(&self.reference)
     }
+}
+
+pub(crate) fn is_credential_reference(reference: &str) -> bool {
+    reference.starts_with("raw_credentials.")
+        || reference
+            .strip_prefix(BAG_HTTP_REQUEST_HEADERS_PREFIX)
+            .is_some_and(|header| {
+                CREDENTIAL_HEADERS
+                    .iter()
+                    .any(|credential| header.eq_ignore_ascii_case(credential))
+            })
 }
 
 fn compile_template(
@@ -593,7 +611,7 @@ fn validate_header_name(name: &str) -> Result<(), String> {
         .map_err(|_error| format!("`{name}` is not a valid request header name"))
 }
 
-fn validate_reference_capabilities(
+pub(crate) fn validate_reference_capabilities(
     references: &BTreeSet<String>,
     capabilities: &HashSet<String>,
 ) -> Result<(), String> {
@@ -772,7 +790,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("meta and custom are unrestricted")
-        .build(&extensions())
+        .build_for(&extensions())
         .expect("request renders");
 
         assert!(
@@ -803,7 +821,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("JSON config")
-        .build(&extensions())
+        .build_for(&extensions())
         .expect("JSON request renders");
         assert_eq!(
             serde_json::from_slice::<Value>(&json_request.body).unwrap(),
@@ -828,7 +846,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("form config")
-        .build(&extensions())
+        .build_for(&extensions())
         .expect("form request renders");
         assert_eq!(
             std::str::from_utf8(&form_request.body).unwrap(),
@@ -864,7 +882,7 @@ mod tests {
             ..Extensions::default()
         };
         assert!(matches!(
-            request.build(&traversal),
+            request.build_for(&traversal),
             Err(error)
                 if error
                     == CalloutFailure::new(MetadataCalloutErrorCode::RejectedDestination)
@@ -887,7 +905,7 @@ mod tests {
             ..Extensions::default()
         };
         assert!(matches!(
-            request.build(&injection),
+            request.build_for(&injection),
             Err(error) if error == bad_response()
         ));
     }
@@ -1007,7 +1025,7 @@ mod tests {
         };
 
         let outbound = compiled
-            .build(&extensions)
+            .build_for(&extensions)
             .expect("the raw credential is present");
         assert_eq!(
             serde_json::from_slice::<Value>(&outbound.body).unwrap(),
@@ -1063,7 +1081,7 @@ mod tests {
         };
 
         assert!(matches!(
-            compiled.build(&extensions),
+            compiled.build_for(&extensions),
             Err(error) if error == bad_response()
         ));
     }
@@ -1185,7 +1203,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("a base URL without segments")
-        .build(&extensions())
+        .build_for(&extensions())
         .expect("request renders");
         assert_eq!(
             bare.url, "https://metadata.example/a/",
@@ -1224,7 +1242,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("null is a JSON body")
-        .build(&extensions())
+        .build_for(&extensions())
         .expect("request renders");
         assert_eq!(&*request.body, b"null");
         assert_eq!(
@@ -1304,7 +1322,7 @@ mod tests {
     #[test]
     fn default_timeouts_bound_the_attempt_and_the_total() {
         let compiled = compile(timed_request(&json!({})), &["perform_http"]).expect("defaults");
-        let request = compiled.build(&extensions()).expect("request renders");
+        let request = compiled.build_for(&extensions()).expect("request renders");
         assert_eq!(request.timeout, Duration::from_millis(1_500));
         assert_eq!(request.connect_timeout, Some(Duration::from_millis(500)));
         assert_eq!(
@@ -1337,6 +1355,12 @@ mod tests {
     // Test Utilities
     // -----------------------------------------------------------------------------
 
+    impl CompiledRequest {
+        fn build_for(&self, extensions: &Extensions) -> Result<HttpRequest, CalloutFailure> {
+            self.build(&Self::attributes(extensions)?, extensions)
+        }
+    }
+
     fn timed_request(timeouts: &Value) -> Value {
         let mut request = json!({"method": "GET", "url": "https://metadata.example"});
         request
@@ -1363,7 +1387,7 @@ mod tests {
             &["perform_http"],
         )
         .expect("segment template compiles")
-        .build(&extensions)
+        .build_for(&extensions)
         .map(|request| request.url)
     }
 }

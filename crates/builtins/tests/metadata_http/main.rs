@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_policy_apl_runtime::{AplOptions, register_apl};
 use praxis_policy_builtins::plugins::metadata_http::{KIND, MetadataHttpFactory};
@@ -23,7 +24,8 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::PluginError;
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    Extensions, MetaExtension, MetadataOutcome, SubjectExtension,
+    Extensions, MetaExtension, MetadataCacheDisposition, MetadataOutcome, SecurityExtension,
+    SubjectExtension,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
@@ -33,12 +35,19 @@ use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
-use praxis_policy_core::secrets::SecretProviderRegistry;
+use praxis_policy_core::secrets::{
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
+    SecretProviderRegistry,
+};
+use zeroize::Zeroizing;
 
 const POLICY: &str = include_str!("../../../../docs/content/apl/metadata-http.example.yaml");
 
 const AUTH_POLICY: &str =
     include_str!("../../../../docs/content/apl/metadata-http-auth.example.yaml");
+
+const CACHE_POLICY: &str =
+    include_str!("../../../../docs/content/apl/metadata-http-cache.example.yaml");
 
 const AUTHENTICATED_POLICY: &str = r#"
 engine_settings:
@@ -318,6 +327,237 @@ async fn a_route_dropping_the_grant_denies_without_an_upstream_call() {
     );
 }
 
+#[tokio::test]
+async fn documented_cache_serves_a_repeat_and_reports_how() {
+    let secrets = SecretDir::new("token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    for (expected, calls) in [
+        (MetadataCacheDisposition::Miss, 1),
+        (MetadataCacheDisposition::Hit, 1),
+    ] {
+        let result = evaluate(&engine, subject("alice")).await;
+        assert!(result.continue_processing, "{:?}", result.violation);
+        assert_eq!(disposition(&result), expected);
+        assert_eq!(http.call_count(), calls);
+    }
+}
+
+#[tokio::test]
+async fn one_principal_never_receives_anothers_answer() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", |request| {
+            let active = request.url.contains("/alice?");
+            Ok(json_response(&format!(r#"{{"active":{active}}}"#)))
+        }),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    for _ in 0..2 {
+        assert!(
+            evaluate(&engine, subject("alice"))
+                .await
+                .continue_processing
+        );
+        assert!(
+            !evaluate(&engine, subject("mallory"))
+                .await
+                .continue_processing
+        );
+    }
+    assert_eq!(http.call_count(), 2, "one call for each principal");
+}
+
+#[tokio::test]
+async fn a_scope_is_a_partition_even_when_the_request_omits_it() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace(
+            r#"[v1, accounts, "{subject.id}"]"#,
+            "[v1, accounts, shared]",
+        )
+        .replace(
+            "key: [subject.id, meta.entity_name]",
+            "key: [meta.entity_name]",
+        );
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&policy, &http).await;
+
+    for (principal, calls) in [("alice", 1), ("bob", 2), ("alice", 2), ("bob", 2)] {
+        evaluate(&engine, subject(principal)).await;
+        assert_eq!(http.call_count(), calls, "{principal}");
+    }
+}
+
+#[tokio::test]
+async fn an_anonymous_caller_is_denied_before_a_warm_cache() {
+    let secrets = SecretDir::new("token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    evaluate(&engine, subject("alice")).await;
+
+    let result = evaluate(&engine, extensions()).await;
+    assert!(!result.continue_processing);
+    assert_eq!(
+        result.violation.expect("a denial carries a violation").code,
+        "metadata.subject_required"
+    );
+}
+
+#[tokio::test]
+async fn a_rotated_secret_is_used_at_once_and_its_old_answers_are_not() {
+    let secrets = SecretDir::new("first");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    evaluate(&engine, subject("alice")).await;
+    evaluate(&engine, subject("alice")).await;
+    assert_eq!(http.call_count(), 1);
+
+    engine.refresh_secrets().await;
+    evaluate(&engine, subject("alice")).await;
+    assert_eq!(http.call_count(), 1, "an unchanged secret rotates nothing");
+
+    secrets.write("second");
+    engine.refresh_secrets().await;
+    let result = evaluate(&engine, subject("alice")).await;
+    assert_eq!(disposition(&result), MetadataCacheDisposition::Miss);
+    assert_eq!(
+        http.last_request()
+            .expect("a new call")
+            .headers
+            .get("authorization")
+            .expect("attached"),
+        "Bearer second"
+    );
+    assert_eq!(http.call_count(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_credential_drops_what_it_fetched() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", |request| {
+            if request.url.contains("/mallory?") {
+                return Ok(HttpResponse::new(401, Bytes::new()));
+            }
+            Ok(json_response(r#"{"active":true}"#))
+        }),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    evaluate(&engine, subject("alice")).await;
+    evaluate(&engine, subject("mallory")).await;
+    evaluate(&engine, subject("alice")).await;
+    assert_eq!(http.call_count(), 3, "alice's answer is fetched again");
+}
+
+#[tokio::test]
+async fn concurrent_identical_requests_make_one_call() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#)))
+            .with_latency(std::time::Duration::from_millis(50)),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let (a, b, c) = tokio::join!(
+        evaluate(&engine, subject("alice")),
+        evaluate(&engine, subject("alice")),
+        evaluate(&engine, subject("bob")),
+    );
+    for result in [a, b, c] {
+        assert!(result.continue_processing, "{:?}", result.violation);
+        assert_eq!(disposition(&result), MetadataCacheDisposition::Miss);
+    }
+    assert_eq!(http.call_count(), 2, "one call for each principal");
+}
+
+#[tokio::test]
+async fn errors_are_not_cached() {
+    let secrets = SecretDir::new("token");
+    let calls = AtomicUsize::new(0);
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok(HttpResponse::new(503, Bytes::new()));
+            }
+            Ok(json_response(r#"{"active":true}"#))
+        }),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    assert!(
+        !evaluate(&engine, subject("alice"))
+            .await
+            .continue_processing
+    );
+    assert!(
+        evaluate(&engine, subject("alice"))
+            .await
+            .continue_processing
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_partition_or_an_absent_block_bypasses_the_cache() {
+    let secrets = SecretDir::new("token");
+    let cached = secrets.policy_from(CACHE_POLICY);
+    let unknown_tenant = cached.replace(
+        "tenant:\n            invariant: true\n            reason: account identifiers are unique across tenants",
+        "tenant: meta.scope",
+    );
+    let start = cached
+        .find("      cache:")
+        .expect("the example configures a cache");
+    let end = cached.find("routes:").expect("the example has a route");
+    let absent = format!(
+        "{}\n{}",
+        cached.get(..start).expect("prefix"),
+        cached.get(end..).expect("suffix")
+    );
+    for policy in [unknown_tenant, absent] {
+        assert_ne!(policy, cached);
+        let http = upstream("application/json", r#"{"active":true}"#);
+        let engine = engine(&policy, &http).await;
+        for calls in 1..=2 {
+            let result = evaluate(&engine, subject("alice")).await;
+            assert!(result.continue_processing, "{:?}", result.violation);
+            assert_eq!(disposition(&result), MetadataCacheDisposition::Disabled);
+            assert_eq!(http.call_count(), calls);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_secret_that_does_not_track_rotation_bypasses_the_cache() {
+    let policy = CACHE_POLICY.replace(
+        "local: { kind: file, base_dir: /etc/ppe/secrets }",
+        "local: { kind: aliased }",
+    );
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&policy, &http).await;
+    for calls in 1..=2 {
+        let result = evaluate(&engine, subject("alice")).await;
+        assert_eq!(disposition(&result), MetadataCacheDisposition::Disabled);
+        assert_eq!(http.call_count(), calls);
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_misses_a_template_reference_stops_startup() {
+    let secrets = SecretDir::new("hunter2");
+    let error = load_error(
+        &secrets
+            .policy_from(CACHE_POLICY)
+            .replace("key: [subject.id, meta.entity_name]", "key: [subject.id]"),
+    )
+    .await;
+    assert!(error.contains("meta.entity_name"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -341,7 +581,11 @@ impl SecretDir {
     }
 
     fn policy(&self) -> String {
-        AUTH_POLICY.replace("/etc/ppe/secrets", &self.0.display().to_string())
+        self.policy_from(AUTH_POLICY)
+    }
+
+    fn policy_from(&self, document: &str) -> String {
+        document.replace("/etc/ppe/secrets", &self.0.display().to_string())
     }
 
     fn write(&self, token: &str) {
@@ -418,8 +662,10 @@ async fn load_error(policy: &str) -> String {
 
 async fn try_engine(policy: &str, http: &Arc<FakeTransport>) -> Result<Arc<PolicyEngine>, String> {
     let engine = Arc::new(PolicyEngine::default());
+    let mut providers = SecretProviderRegistry::with_builtin_backends();
+    providers.register(Box::new(AliasedFactory));
     assert!(
-        engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()),
+        engine.set_secret_providers(providers),
         "no providers are installed yet"
     );
     engine.register_factory(KIND, Box::new(MetadataHttpFactory));
@@ -474,4 +720,62 @@ fn extensions() -> Extensions {
         })),
         ..Extensions::default()
     }
+}
+
+/// A provider whose value names a credential held elsewhere.
+struct Aliased;
+
+#[async_trait]
+impl SecretProvider for Aliased {
+    async fn get_secret(&self, _reference: &str) -> Result<Zeroizing<String>, SecretError> {
+        Ok(Zeroizing::new("alias".to_owned()))
+    }
+
+    fn tracks_rotation(&self) -> bool {
+        false
+    }
+}
+
+struct AliasedFactory;
+
+impl SecretProviderFactory for AliasedFactory {
+    fn kind(&self) -> &'static str {
+        "aliased"
+    }
+
+    fn build(
+        &self,
+        _config: &SecretProviderConfig,
+    ) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(Aliased))
+    }
+}
+
+fn json_response(body: &str) -> HttpResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    HttpResponse::new(200, Bytes::copy_from_slice(body.as_bytes())).with_headers(headers)
+}
+
+fn subject(id: &str) -> Extensions {
+    Extensions {
+        security: Some(Arc::new(SecurityExtension {
+            subject: Some(SubjectExtension {
+                id: Some(id.to_owned()),
+                ..SubjectExtension::default()
+            }),
+            ..SecurityExtension::default()
+        })),
+        ..extensions()
+    }
+}
+
+fn disposition(result: &PipelineResult) -> MetadataCacheDisposition {
+    result
+        .modified_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.metadata.as_deref())
+        .and_then(|metadata| metadata.get("account_status"))
+        .expect("the source published a record")
+        .cache()
 }

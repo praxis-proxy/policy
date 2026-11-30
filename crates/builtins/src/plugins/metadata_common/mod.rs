@@ -4,6 +4,7 @@
 //! Private mechanics shared by HTTP-backed builtin adapters.
 
 pub(crate) mod auth;
+pub(crate) mod cache;
 mod media_type;
 pub(crate) mod request;
 pub(crate) mod response;
@@ -21,11 +22,19 @@ pub(crate) struct ResponseCounts {
     pub(crate) rejected_keys: u32,
 }
 
+/// One successful callout, before any evaluation is stamped on it.
+#[derive(Clone, Debug)]
+pub(crate) struct Fetched {
+    pub(crate) accepted_status: http::StatusCode,
+    pub(crate) response: response::ParsedResponse,
+}
+
 /// A normalized runtime failure with no source-controlled detail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CalloutFailure {
     code: MetadataCalloutErrorCode,
     counts: ResponseCounts,
+    credential_refused: bool,
 }
 
 impl CalloutFailure {
@@ -36,7 +45,18 @@ impl CalloutFailure {
                 nodes: 0,
                 rejected_keys: 0,
             },
+            credential_refused: false,
         }
+    }
+
+    /// Whether the source refused the credential attached to the call.
+    pub(crate) const fn credential_refused(&self) -> bool {
+        self.credential_refused
+    }
+
+    pub(crate) const fn with_credential_refused(mut self) -> Self {
+        self.credential_refused = true;
+        self
     }
 
     pub(crate) const fn with_counts(mut self, counts: ResponseCounts) -> Self {
@@ -48,8 +68,8 @@ impl CalloutFailure {
         self.counts
     }
 
-    pub(crate) fn facts(self) -> AcquiredFacts {
-        AcquiredFacts::error(self.code, MetadataCacheDisposition::Disabled)
+    pub(crate) fn facts(self, cache: MetadataCacheDisposition) -> AcquiredFacts {
+        AcquiredFacts::error(self.code, cache)
     }
 
     pub(crate) const fn code(&self) -> MetadataCalloutErrorCode {
@@ -63,6 +83,11 @@ pub(crate) struct TracingCalloutObserver;
 impl CalloutObserver for TracingCalloutObserver {
     fn observe(&self, event: &MetadataCalloutAuditEvent) {
         match serde_json::to_string(event) {
+            Ok(serialized) if event.cache_key_exemptions() > 0 => tracing::warn!(
+                target: "praxis_policy::metadata_callout",
+                audit_event = %serialized,
+                "metadata callout relied on an incomplete cache key"
+            ),
             Ok(event) => tracing::info!(
                 target: "praxis_policy::metadata_callout",
                 audit_event = %event,
