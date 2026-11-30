@@ -342,7 +342,9 @@ also apply its own failure limit, since `failure_limit` here is per process.
 
 `cache` is optional. `ttl_secs` is the revocation window: a password changed
 or a user disabled at the service keeps working here until the entry
-expires. `negative_ttl_secs` (default 0, off) remembers a refusal, and only
+expires. An entry never outlives the `expires_at` the service sent with it,
+and an answer already past its expiry is not cached, so a credential the
+service renews is accepted on the next request. `negative_ttl_secs` (default 0, off) remembers a refusal, and only
 absorbs repeats of one identical guess, since every new password is a new
 key. `max_entries` and `max_negative_entries` (default 10,000 each) bound the
 two maps separately, and a full map stops caching rather than evicting a

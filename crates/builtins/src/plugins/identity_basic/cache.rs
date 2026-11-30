@@ -18,7 +18,8 @@
 // # The positive TTL is the revocation window
 //
 // A password changed or a user disabled at the service keeps authenticating
-// here until its entry expires.
+// here until its entry expires. An entry never outlives the `expires_at` the
+// service sent with it, and an answer already past that expiry is not cached.
 //
 // # What negative caching does not buy
 //
@@ -30,6 +31,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use chrono::Utc;
 use praxis_policy_core::crypto::{hmac_sha256, random_bytes};
 use praxis_policy_core::host::{HostServices, InitExtensions};
 use serde::{Deserialize, Serialize};
@@ -201,17 +203,26 @@ impl CredentialDirectory for CachingDirectory {
         // become an outage lasting the TTL.
         let answer = self.inner.lookup(credential, services).await?;
 
-        let (map, capacity, ttl_secs) = match &answer {
-            Some(_) => (&self.hits, self.config.max_entries, self.config.ttl_secs),
+        let (map, capacity, lifetime_ms) = match &answer {
+            Some(record) => {
+                let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
+                let Some(lifetime_ms) = lifetime_within_expiry(ttl_ms, record) else {
+                    // Already expired: the resolver denies it, and the next
+                    // request must ask the service again, which may have
+                    // renewed it.
+                    return Ok(answer);
+                };
+                (&self.hits, self.config.max_entries, lifetime_ms)
+            },
             None if self.config.negative_ttl_secs > 0 => (
                 &self.misses,
                 self.config.max_negative_entries,
-                self.config.negative_ttl_secs,
+                self.config.negative_ttl_secs.saturating_mul(1000),
             ),
             None => return Ok(answer),
         };
         let entry = Entry {
-            expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
+            expires_at_ms: now.saturating_add(lifetime_ms),
             record: answer.clone(),
         };
         put(map, capacity, key, entry, now);
@@ -276,6 +287,25 @@ struct Entry {
 
 fn default_max_entries() -> usize {
     DEFAULT_MAX_ENTRIES
+}
+
+/// How long an accepted `record` may be reused: `ttl_ms`, cut short by the
+/// record's own expiry. `None` when that expiry has already passed.
+///
+/// Reusing an answer past its expiry would deny a correct password as
+/// expired, and charge the failure limiter for it, until the TTL ran out, even
+/// after the service had renewed the credential.
+fn lifetime_within_expiry(ttl_ms: u64, record: &UserRecord) -> Option<u64> {
+    let Some(expires_at) = record.expires_at else {
+        return Some(ttl_ms);
+    };
+    let remaining_ms = expires_at
+        .signed_duration_since(Utc::now())
+        .num_milliseconds();
+    u64::try_from(remaining_ms)
+        .ok()
+        .filter(|&ms| ms > 0)
+        .map(|ms| ms.min(ttl_ms))
 }
 
 /// A live entry for `key`, if there is one.

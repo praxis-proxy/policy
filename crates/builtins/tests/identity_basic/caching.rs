@@ -4,6 +4,7 @@
 //! The cache in front of the delegated-verification backend.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use praxis_policy_builtins::plugins::identity_basic::{
@@ -258,29 +259,77 @@ async fn the_resolver_reuses_a_cached_verdict() {
 }
 
 #[tokio::test]
-async fn a_cached_record_past_its_expiry_still_denies() {
+async fn an_expired_answer_is_not_cached_so_a_renewal_is_seen() {
     let resolver = resolver(http_block(
         serde_json::json!({ "cache": { "ttl_secs": 60 } }),
     ))
     .expect("the resolver builds");
-    let transport = verify_service(
-        200,
-        r#"{"valid": true, "expires_at": "2020-01-01T00:00:00Z"}"#,
+    let renewed = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(FakeTransport::new().respond_with("verify.example", {
+        let renewed = Arc::clone(&renewed);
+        move |_request| {
+            let answer = if renewed.load(Ordering::SeqCst) {
+                r#"{"valid": true, "expires_at": "2999-01-01T00:00:00Z"}"#
+            } else {
+                r#"{"valid": true, "expires_at": "2020-01-01T00:00:00Z"}"#
+            };
+            Ok(HttpResponse::new(200, answer.into()))
+        }
+    }));
+
+    let expired = resolve_over_http(
+        &resolver,
+        &basic_header("alice", "pw"),
+        Arc::clone(&transport),
+    )
+    .await;
+    assert_eq!(
+        denial_code(&expired).as_deref(),
+        Some(codes::CREDENTIAL_EXPIRED)
     );
 
-    for _ in 0..2 {
-        let result = resolve_over_http(
-            &resolver,
-            &basic_header("alice", "pw"),
-            Arc::clone(&transport),
-        )
-        .await;
-        assert_eq!(
-            denial_code(&result).as_deref(),
-            Some(codes::CREDENTIAL_EXPIRED),
-            "reuse does not skip the expiry check"
-        );
-    }
+    renewed.store(true, Ordering::SeqCst);
+    let after_renewal = resolve_over_http(
+        &resolver,
+        &basic_header("alice", "pw"),
+        Arc::clone(&transport),
+    )
+    .await;
+    assert!(
+        after_renewal.violation.is_none(),
+        "the renewal is seen at once, got {:?}",
+        after_renewal.violation
+    );
+    assert_eq!(
+        transport.call_count(),
+        2,
+        "the expired answer was not reused"
+    );
+}
+
+#[tokio::test]
+async fn an_entry_does_not_outlive_its_records_expiry() -> Result<(), DirectoryError> {
+    let expires_at = (chrono::Utc::now() + chrono::TimeDelta::seconds(1)).to_rfc3339();
+    let transport = verify_service(
+        200,
+        &format!(r#"{{"valid": true, "expires_at": "{expires_at}"}}"#),
+    );
+    let services = granting(Arc::clone(&transport));
+    let cache = cache(serde_json::json!({ "ttl_secs": 60 }));
+    let alice = credential("alice", "pw");
+
+    cache.lookup(&alice, &services).await?;
+    cache.lookup(&alice, &services).await?;
+    assert_eq!(transport.call_count(), 1, "reused before the expiry");
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    cache.lookup(&alice, &services).await?;
+    assert_eq!(
+        transport.call_count(),
+        2,
+        "past the record's expiry the service is asked again, well inside the TTL"
+    );
+    Ok(())
 }
 
 #[test]
