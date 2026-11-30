@@ -19,6 +19,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Named private destinations.** `HyperTransport::with_private_destinations`
+  permits listed hosts, ports, and networks while every other private address
+  stays refused. `PrivateDestinations` is available to hosts that inject their
+  own transport.
+  ([#209](https://github.com/praxis-proxy/policy/issues/209))
+
+- **Secret rotation observers.** `SecretRef::observe_rotation` announces a
+  rotation before the new value is readable, and
+  `SecretProvider::tracks_rotation` lets a provider say that its values do not
+  identify a credential.
+  ([#253](https://github.com/praxis-proxy/policy/issues/253))
+
 - **HTTP metadata source.** The `metadata-http` feature registers
   `kind: metadata/http`, which builds static-authority GET and POST requests
   from capability-filtered policy context through the host HTTP transport.
@@ -26,9 +38,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   status and media checks, duplicate-aware JSON parsing, and hard byte and structural ceilings
   keep acquired facts bounded and atomic. Bearer, custom-header, and Basic
   authentication attach a granted top-level secret and follow its rotation.
+  An optional bounded cache partitions responses by principal, tenant, and
+  credential.
   ([#248](https://github.com/praxis-proxy/policy/issues/248),
   [#249](https://github.com/praxis-proxy/policy/issues/249),
   [#250](https://github.com/praxis-proxy/policy/issues/250),
+  [#252](https://github.com/praxis-proxy/policy/issues/252),
   [#372](https://github.com/praxis-proxy/policy/issues/372))
 
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
