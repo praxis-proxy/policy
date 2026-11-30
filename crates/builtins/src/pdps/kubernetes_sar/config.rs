@@ -152,10 +152,10 @@ pub struct NonResourceFields<T> {
 }
 
 /// `spec.resourceAttributes`. An unset field is omitted, which Kubernetes
-/// reads as the empty value. That is not a wildcard: it asks a different,
-/// usually broader question, so a narrow grant does not allow it. `"*"` asks
-/// about all values of `group`, `resource` and `verb`; for `name` and
-/// `namespace` it is a literal value, not a wildcard.
+/// reads as the empty value. Omitting a field changes the question and can
+/// make access easier or harder to allow. `"*"` asks about all values of
+/// `group`, `resource` and `verb`; for `name` and `namespace` it is a literal
+/// value, not a wildcard.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceFields<T> {

@@ -515,9 +515,10 @@ How a step is built and decided:
   `non_resource_attributes` (`path`, `verb`). An unset resource field is
   omitted, which Kubernetes reads as the empty value, not as a wildcard:
   an empty `group` is the core group, `subresource` the resource itself,
-  `name` every object, and `namespace` every namespace. Each of those asks a
-  different or broader question than a narrow grant covers, so leaving a
-  field out can only make a request harder to allow. `"*"` asks about every
+  `name` every object, and `namespace` every namespace. Omitting a field
+  changes the question and can make access easier or harder to allow. For
+  example, a grant limited to `pods` does not grant `pods/log`, so omitting
+  `subresource: log` can turn a denial into an allow. `"*"` asks about every
   value only for `group`, `resource` and `verb`, and only a rule that itself
   grants `"*"` allows it. For `name` and `namespace` it is a literal value,
   not a wildcard; leave those out to ask about every object or namespace.
