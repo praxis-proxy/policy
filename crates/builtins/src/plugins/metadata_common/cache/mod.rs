@@ -9,9 +9,11 @@ mod key;
 mod store;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::MetadataCacheDisposition;
+use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
@@ -29,6 +31,9 @@ pub(crate) use self::key::CacheKey;
 
 /// One source's cache.
 pub(crate) struct MetadataCache {
+    /// How long before its deadline a call may give up, for want of time to
+    /// back off.
+    early: Duration,
     flights: Flights,
     keys: KeySpec,
     store: Arc<dyn MetadataCacheStore>,
@@ -52,6 +57,7 @@ impl MetadataCache {
             );
         }
         Ok(Self {
+            early: longest_backoff(request.retry_policy()),
             flights: Flights::default(),
             keys,
             store: Arc::new(InProcessStore::new(config)),
@@ -115,7 +121,7 @@ impl MetadataCache {
                 // Their invocation ran out, which says nothing about the source.
                 Some((Some(bound), unused))
                     if matches!(&result, Err(failure) if failure.code() == MetadataCalloutErrorCode::Timeout)
-                        && bound <= Instant::now()
+                        && bound.saturating_duration_since(Instant::now()) <= self.early
                         && deadline.is_none_or(|deadline| Instant::now() < deadline) =>
                 {
                     call = unused;
@@ -163,6 +169,14 @@ fn credential_refused(result: &Result<Arc<Fetched>, CalloutFailure>) -> bool {
     }
 }
 
+fn longest_backoff(policy: RetryPolicy) -> Duration {
+    let doublings = policy.max_attempts.saturating_sub(2).min(16);
+    policy
+        .initial_backoff
+        .saturating_mul(1_u32 << doublings)
+        .min(policy.max_backoff)
+}
+
 const fn timed_out() -> CalloutFailure {
     CalloutFailure::new(MetadataCalloutErrorCode::Timeout)
 }
@@ -184,7 +198,6 @@ impl SecretRotationObserver for MetadataCache {
 #[expect(clippy::expect_used, reason = "tests")]
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use chrono::Utc;
     use futures::FutureExt as _;
@@ -475,6 +488,39 @@ pub(crate) mod tests {
         assert_eq!(leader.err(), Some(timed_out()));
         assert!(follower.is_ok(), "it had time left: {follower:?}");
         assert_eq!(calls.started(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_follower_outlives_a_leader_that_had_no_time_to_back_off() {
+        let (cache, calls) = (cache(), Upstream::held());
+        let bound = Some(Instant::now() + Duration::from_millis(150));
+        let mut leader = Box::pin(cache.fetch(key(1), None, bound, calls.start(Err(timed_out()))));
+        assert!((&mut leader).now_or_never().is_none());
+        let later = Some(Instant::now() + Duration::from_secs(60));
+        let mut follower =
+            Box::pin(cache.fetch(key(1), None, later, calls.start(Ok(fetched(json!(1))))));
+        assert!((&mut follower).now_or_never().is_none());
+        calls.release();
+        let ((_, leader), (_, follower)) = futures::join!(leader, follower);
+        assert_eq!(leader.err(), Some(timed_out()));
+        assert!(follower.is_ok(), "it had time left: {follower:?}");
+        assert_eq!(calls.started(), 2);
+    }
+
+    #[test]
+    fn the_longest_backoff_covers_every_attempt() {
+        for policy in [
+            RetryPolicy::none(),
+            RetryPolicy::idempotent(),
+            RetryPolicy::undelivered_only(),
+        ] {
+            let longest = longest_backoff(policy);
+            for _ in 0..500 {
+                for attempt in 1..policy.max_attempts {
+                    assert!(policy.backoff_after(attempt) <= longest, "{policy:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
