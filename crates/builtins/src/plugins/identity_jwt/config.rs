@@ -526,9 +526,16 @@ impl DecodingKeySource {
     }
 
     /// Asynchronously resolve the source into a [`KeyStore`] —
-    /// handles every variant including `JwksUrl` (which does an
+    /// handles every variant except `OidcDiscovery`: `jwks_url` does an
     /// async HTTP GET against the `IdP`'s JWKS endpoint and indexes
-    /// every signature-use key by its `kid`).
+    /// every signature-use key by its `kid`.
+    ///
+    /// An `oidc_discovery` source is refused with a [`Fatal`] error,
+    /// because its document must be checked against the trusted issuer it
+    /// belongs to, which this enum does not know. Callers resolving a
+    /// discovery issuer go through [`JwtIdentityResolver`], which drives the
+    /// document and key set together; the standalone async builder remains
+    /// the path for a `jwks_url` issuer resolved outside the resolver.
     ///
     /// Called from `JwtIdentityResolver::initialize_with()` so the
     /// host's `PolicyEngine` can drive multiple resolvers' JWKS fetches
@@ -542,11 +549,13 @@ impl DecodingKeySource {
     ///
     /// [`Startup`]: JwksFetchBudget::Startup
     /// [`RequestPath`]: JwksFetchBudget::RequestPath
+    /// [`JwtIdentityResolver`]: crate::plugins::identity_jwt::resolver::JwtIdentityResolver
     ///
     /// # Errors
     ///
     /// [`Fatal`] when the URL is one the config forbids, when no transport
-    /// is installed, or when the plugin lacks `perform_http` — none of which
+    /// is installed, when the plugin lacks `perform_http`, or when the
+    /// source is `oidc_discovery` — none of which
     /// a later attempt resolves. [`Recoverable`] when the endpoint is
     /// unreachable, answers with a non-success status, or returns a document
     /// with no usable signature key.
@@ -707,10 +716,15 @@ pub(super) async fn fetch_jwks(
     })?;
 
     // Iterate every signature-use key (or every key, if none declared
-    // `use: sig`) and index by `kid`. OIDC spec requires JWKS entries to
-    // carry a `kid`; any entry missing one is dropped with a clear diagnostic
-    // appended to the error string. If NO usable keys remain, treat that as a
-    // config error.
+    // `use: sig`) and index by `kid`. A `kid` is optional on a JWK —
+    // RFC 7517 Section 4.5 — but PPE requires one, since the store is
+    // indexed by it and a token without a `kid` selects only a
+    // fallback the JWKS path never installs. That is a PPE limitation,
+    // not a JWKS requirement: entries missing a `kid` are dropped and
+    // counted, though the count reaches the error string only when no
+    // usable key remains at all — including when the provider
+    // publishes a sole signing key without one. If NO usable keys
+    // remain, treat that as a config error.
     let mut entries: Vec<(String, DecodingKey)> = Vec::new();
     let mut skipped_no_kid: usize = 0;
     let mut skipped_symmetric: usize = 0;
@@ -1196,9 +1210,15 @@ impl TrustedIssuerConfig {
     }
 
     /// Asynchronously build a `TrustedIssuer`, handling every
-    /// `decoding_key` variant including `JwksUrl`. Called from
+    /// `decoding_key` variant except `OidcDiscovery`, which it refuses
+    /// with a fatal error: the discovery document has to be checked
+    /// against the issuer this config belongs to, which only
+    /// [`JwtIdentityResolver`]'s initialization does. Called from
     /// `JwtIdentityResolver::initialize_with()` for sources that
-    /// deferred resolution past construction.
+    /// deferred resolution past construction, `jwks_url` among them.
+    ///
+    /// [`JwtIdentityResolver`]: crate::plugins::identity_jwt::resolver::JwtIdentityResolver
+    ///
     /// # Errors
     ///
     /// [`Fatal`] when [`Self::validate`] rejects the shape, since a

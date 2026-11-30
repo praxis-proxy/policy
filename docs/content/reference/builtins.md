@@ -608,6 +608,9 @@ one is dropped with the engine that held it.
   the last key set fetch successful re-fetches only the key set, so an IdP that
   moves its `jwks_uri` while the old URL still serves the old keys makes tokens
   signed with the new keys deny `auth.unknown_kid` for up to `refresh_secs`.
+  A request near the end of that window can refresh the old key set once
+  more, which starts the `min_refresh_interval_secs` floor, so the denial
+  can outlast `refresh_secs` by up to that interval.
 - Keys and algorithms are replaced together, so a verification never pairs new
   keys with old algorithms. Key sets are replaced whole, never merged, so the
   memory an issuer holds is bounded by one document, one key set and a few
@@ -621,7 +624,13 @@ restricted to the asymmetric algorithms the build verifies: `RS256`, `RS384`,
 under `jwt-openssl-fips`). Everything else the provider lists, including
 `HS*`, `none` and names PPE does not know, is ignored and logged, and does not
 fail the document. `oct` keys in the key set are dropped, so a shared secret
-published there never becomes a verification key.
+published there never becomes a verification key. Keys without a `kid` are
+dropped as well: the `kid` member is optional under [RFC 7517 Section 4.5],
+but PPE indexes the key set by it, so a provider that publishes a sole
+signing key with no `kid` leaves the issuer with no usable keys. That is a
+PPE limitation, not a JWKS requirement.
+
+[RFC 7517 Section 4.5]: https://datatracker.ietf.org/doc/html/rfc7517#section-4.5
 
 The issuer's `algorithms` list is optional here, where it is required for other
 key sources. When set, it can only narrow what the provider advertises:
@@ -636,11 +645,14 @@ trusted_issuers:
       kind: oidc_discovery
 ```
 
-A document that advertises no algorithms falls back to the configured list, or
-to `RS256`, which the specification requires every provider to support. A
-document whose advertised algorithms and the configured list share none is
-refused, and the last good configuration stays in force. An `algorithms` list
-holding `HS256`, `HS384` or `HS512` fails when the policy loads.
+A document that omits `id_token_signing_alg_values_supported` falls back to
+the configured list, or to `RS256`, which the specification requires every
+provider to support. An explicit empty array is not an omission: it is a list
+with nothing usable, and the document is refused, as when the advertised
+algorithms and the configured list share none. An explicit `null` is a
+malformed document, refused the same way. The last good configuration
+stays in force. An `algorithms` list holding `HS256`, `HS384` or `HS512`
+fails when the policy loads.
 
 `id_token_signing_alg_values_supported` describes ID tokens. A provider that
 signs access tokens with an algorithm missing from that list cannot be widened
@@ -671,16 +683,23 @@ A token whose `alg` is outside the effective set is denied with
   escaped.
 - **URL shape.** The issuer, `discovery_url`, `discovery_issuer` and the
   `jwks_uri` must be absolute `http(s)` URLs, in ASCII, with a host and no
-  userinfo or fragment (the issuer and `discovery_issuer` also no query). The
-  host of `jwks_uri` may differ from the issuer's.
+  userinfo or fragment (the issuer and `discovery_issuer` also no query). A
+  port, where one is given, must be numeric — [RFC 3986 Section 3.2.3]
+  allows nothing else — so `https://idp.example:abc/realms/a` fails when the
+  policy loads, and a document's `jwks_uri` with such a port is refused when
+  it is fetched. The host of `jwks_uri` may differ from the issuer's.
 - **Egress allowlist.** PPE does not bypass the host's outbound policy, and it
   applies to both fetches. Where the host refuses private addresses by default,
   an in-cluster IdP must be allowed for the discovery host *and* for the host of
   the `jwks_uri` it advertises. With Praxis, list both in the `policy` filter's
   `trusted_private_endpoints`. Allow only hosts the operator controls: a
   document served from an allowed host can point `jwks_uri` at any other
-  allowed host. When the host refuses a call, the issuer denies every token
-  with `auth.jwks_unavailable`.
+  allowed host. When the host refuses a call, tokens that verify against the
+  keys already held keep passing; `auth.jwks_unavailable` is the denial for an
+  issuer with no usable held keys, as at startup before the first fetch
+  succeeds.
+
+[RFC 3986 Section 3.2.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.2.3
 
 #### Failure behaviour
 
