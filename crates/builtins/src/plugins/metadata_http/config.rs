@@ -41,9 +41,9 @@ impl CompiledConfig {
     pub(super) fn compile(plugin: &PluginConfig) -> Result<Self, String> {
         let raw = plugin
             .config
-            .clone()
+            .as_ref()
             .ok_or_else(|| "a `config:` block is required".to_owned())?;
-        let config: MetadataHttpConfig = serde_json::from_value(raw)
+        let config = MetadataHttpConfig::deserialize(raw)
             .map_err(|error| format!("invalid metadata/http config: {error}"))?;
         if config.require_authenticated
             && !plugin.capabilities.iter().any(|capability| {

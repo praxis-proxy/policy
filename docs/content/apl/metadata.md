@@ -158,9 +158,9 @@ The credential is added after templates render. `request.headers` cannot set the
 same header, and `header` cannot name `Content-Length`, `Content-Type`, `Host`,
 or `Transfer-Encoding`. Each callout uses the current value, so a secret rotated
 by the host's `refresh_secrets()` applies to the next one without a reload. A
-value the scheme cannot carry, such as an empty one, makes no call and returns
-`metadata.auth_failed`. A route that overrides the source's `capabilities` must
-repeat the grant, or its fetch fails.
+value the scheme cannot carry makes no call and returns `metadata.auth_failed`:
+an empty one, or for `bearer` one outside RFC 6750's token grammar. A route that
+overrides the source's `capabilities` must repeat the grant, or its fetch fails.
 
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and

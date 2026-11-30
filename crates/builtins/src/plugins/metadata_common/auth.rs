@@ -29,25 +29,18 @@ const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, T
 // Configuration
 // -----------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SharedSecretScheme {
-    Bearer,
-    Header,
-    Basic,
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub(crate) enum AuthConfig {
+    SharedSecret(SharedSecretConfig),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
-pub(crate) enum AuthConfig {
-    SharedSecret {
-        scheme: SharedSecretScheme,
-        secret: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        header: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-    },
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "scheme")]
+pub(crate) enum SharedSecretConfig {
+    Basic { secret: String, username: String },
+    Bearer { secret: String },
+    Header { header: String, secret: String },
 }
 
 // -----------------------------------------------------------------------------
@@ -73,16 +66,11 @@ impl SharedSecretAuth {
         request: &RequestConfig,
         capabilities: &HashSet<String>,
     ) -> Result<Self, String> {
-        let AuthConfig::SharedSecret {
-            scheme,
-            secret,
-            header,
-            username,
-        } = config;
+        let AuthConfig::SharedSecret(config) = config;
+        let (scheme, secret) = compile_scheme(config)?;
         if secret.trim().is_empty() {
             return Err("`auth.secret` must name a top-level secret value".to_owned());
         }
-        let scheme = compile_scheme(*scheme, header.as_deref(), username.as_deref())?;
         let target = scheme.target();
         if request
             .headers
@@ -102,7 +90,7 @@ impl SharedSecretAuth {
         Ok(Self {
             scheme,
             secret: OnceLock::new(),
-            secret_name: secret.clone(),
+            secret_name: secret.to_owned(),
         })
     }
 
@@ -151,44 +139,19 @@ impl Scheme {
                 let encoded = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
                 Some(Zeroizing::new(["Basic ", encoded.as_str()].concat()))
             },
+            Self::Bearer if !is_b64token(secret) => None,
             // A recipient strips surrounding whitespace and may decode other
             // bytes differently, so it could check another credential.
-            Self::Bearer | Self::Header(_) if !secret.is_ascii() || secret.trim() != secret => None,
+            Self::Header(_) if !secret.is_ascii() || secret.trim() != secret => None,
             Self::Bearer => Some(Zeroizing::new(["Bearer ", secret].concat())),
             Self::Header(_) => Some(Zeroizing::new(secret.to_owned())),
         }
     }
 }
 
-fn compile_scheme(
-    scheme: SharedSecretScheme,
-    header: Option<&str>,
-    username: Option<&str>,
-) -> Result<Scheme, String> {
-    match scheme {
-        SharedSecretScheme::Bearer => {
-            if header.is_some() || username.is_some() {
-                return Err("bearer auth does not accept `header` or `username`".to_owned());
-            }
-            Ok(Scheme::Bearer)
-        },
-        SharedSecretScheme::Header => {
-            if username.is_some() {
-                return Err("header auth does not accept `username`".to_owned());
-            }
-            let header = header.ok_or_else(|| "header auth requires `header`".to_owned())?;
-            let name = HeaderName::try_from(header)
-                .map_err(|_error| "`auth.header` is not a valid header name".to_owned())?;
-            if RESERVED_HEADERS.contains(&name) {
-                return Err(format!("shared-secret auth cannot target `{name}`"));
-            }
-            Ok(Scheme::Header(name))
-        },
-        SharedSecretScheme::Basic => {
-            if header.is_some() {
-                return Err("basic auth does not accept `header`".to_owned());
-            }
-            let username = username.ok_or_else(|| "basic auth requires `username`".to_owned())?;
+fn compile_scheme(config: &SharedSecretConfig) -> Result<(Scheme, &str), String> {
+    match config {
+        SharedSecretConfig::Basic { secret, username } => {
             if username.is_empty()
                 || username.contains(':')
                 || username.chars().any(char::is_control)
@@ -198,11 +161,30 @@ fn compile_scheme(
                         .to_owned(),
                 );
             }
-            Ok(Scheme::Basic {
-                username: username.to_owned(),
-            })
+            let username = username.clone();
+            Ok((Scheme::Basic { username }, secret))
+        },
+        SharedSecretConfig::Bearer { secret } => Ok((Scheme::Bearer, secret)),
+        SharedSecretConfig::Header { header, secret } => {
+            let name = HeaderName::try_from(header)
+                .map_err(|_error| "`auth.header` is not a valid header name".to_owned())?;
+            if RESERVED_HEADERS.contains(&name) {
+                return Err(format!("shared-secret auth cannot target `{name}`"));
+            }
+            Ok((Scheme::Header(name), secret))
         },
     }
+}
+
+/// Whether `token` matches `b64token` in [RFC 6750 Section 2.1].
+///
+/// [RFC 6750 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc6750#section-2.1
+fn is_b64token(token: &str) -> bool {
+    let unpadded = token.trim_end_matches('=');
+    !unpadded.is_empty()
+        && unpadded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
 }
 
 const fn auth_failed() -> CalloutFailure {
@@ -251,10 +233,9 @@ mod tests {
         for (config, secret) in [
             (bearer(), ""),
             (bearer(), "line\nbreak"),
-            (bearer(), " padded"),
-            (bearer(), "caf\u{e9}"),
-            (bearer(), "del\u{7f}"),
             (json!({"scheme": "header", "header": "x-key"}), "padded "),
+            (json!({"scheme": "header", "header": "x-key"}), "caf\u{e9}"),
+            (json!({"scheme": "header", "header": "x-key"}), "del\u{7f}"),
             (json!({"scheme": "basic", "username": "policy"}), ""),
             (json!({"scheme": "basic", "username": "policy"}), "a\tb"),
         ] {
@@ -287,15 +268,35 @@ mod tests {
     }
 
     #[test]
+    fn fields_a_scheme_does_not_take_fail_to_parse() {
+        for config in [
+            json!({"scheme": "bearer", "header": "x-key"}),
+            json!({"scheme": "bearer", "username": "u"}),
+            json!({"scheme": "header"}),
+            json!({"scheme": "header", "header": "x-key", "username": "u"}),
+            json!({"scheme": "basic"}),
+            json!({"scheme": "basic", "username": "u", "header": "x"}),
+            json!({"scheme": "bearer", "surprise": true}),
+            json!({"scheme": "digest"}),
+            json!({}),
+        ] {
+            assert!(
+                parse(config.clone()).is_err(),
+                "{config} names a shape no scheme takes"
+            );
+        }
+        assert!(
+            serde_json::from_value::<AuthConfig>(
+                json!({"kind": "shared_secret", "scheme": "bearer"})
+            )
+            .is_err(),
+            "every scheme names its secret"
+        );
+    }
+
+    #[test]
     fn invalid_configurations_fail_at_load() {
         for (config, reason) in [
-            (json!({"scheme": "bearer", "header": "x-key"}), "bearer"),
-            (json!({"scheme": "bearer", "username": "u"}), "bearer"),
-            (json!({"scheme": "header"}), "requires `header`"),
-            (
-                json!({"scheme": "header", "header": "x-key", "username": "u"}),
-                "username",
-            ),
             (
                 json!({"scheme": "header", "header": "bad name"}),
                 "valid header",
@@ -313,20 +314,47 @@ mod tests {
                 json!({"scheme": "header", "header": "transfer-encoding"}),
                 "transfer-encoding",
             ),
-            (json!({"scheme": "basic"}), "requires `username`"),
             (json!({"scheme": "basic", "username": ""}), "nonempty"),
             (json!({"scheme": "basic", "username": "a:b"}), "colon"),
             (json!({"scheme": "basic", "username": "a\nb"}), "control"),
-            (
-                json!({"scheme": "basic", "username": "u", "header": "x"}),
-                "header",
-            ),
             (json!({"scheme": "bearer", "secret": " "}), "auth.secret"),
         ] {
             let error = compile(config.clone(), &json!({}))
                 .err()
                 .expect("the configuration is invalid");
             assert!(error.contains(reason), "{config}: {error}");
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // RFC 6750 Section 2.1
+    // -----------------------------------------------------------------------------
+
+    /// Bearer tokens follow `b64token` in [RFC 6750 Section 2.1].
+    ///
+    /// [RFC 6750 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc6750#section-2.1
+    #[test]
+    fn bearer_tokens_follow_the_b64token_grammar() {
+        for token in ["abc", "aZ09-._~+/", "dG9rZW4=", "dG9rZW4=="] {
+            let request = resolved(bearer(), token)
+                .apply(HttpRequest::get("https://m.example"))
+                .expect("a conforming token is attachable");
+            assert_eq!(
+                request.headers.get("authorization").expect("attached"),
+                &format!("Bearer {token}")
+            );
+        }
+        for token in [
+            "abc def",
+            "abc=def",
+            "=",
+            "a:b",
+            " abc",
+            "abc ",
+            "caf\u{e9}",
+        ] {
+            let result = resolved(bearer(), token).apply(HttpRequest::get("https://m.example"));
+            assert_eq!(result.err(), Some(auth_failed()), "{token:?}");
         }
     }
 
@@ -365,13 +393,17 @@ mod tests {
         json!({"scheme": "bearer"})
     }
 
-    fn auth_config(mut config: Value) -> AuthConfig {
+    fn auth_config(config: Value) -> AuthConfig {
+        parse(config).expect("auth config")
+    }
+
+    fn parse(mut config: Value) -> serde_json::Result<AuthConfig> {
         let object = config.as_object_mut().expect("auth object");
         object.insert("kind".to_owned(), json!("shared_secret"));
         object
             .entry("secret")
             .or_insert_with(|| json!("source-key"));
-        serde_json::from_value(config).expect("auth config")
+        serde_json::from_value(config)
     }
 
     fn request_config(headers: &Value) -> RequestConfig {
