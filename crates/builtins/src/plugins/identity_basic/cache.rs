@@ -49,6 +49,9 @@ const DOMAIN: &[u8] = b"ppe.basic.verify-cache.v1";
 /// The default ceiling for each of the two maps.
 const DEFAULT_MAX_ENTRIES: usize = 10_000;
 
+/// The bytes the two big-endian `u64` field lengths add to the MAC input.
+const LENGTH_PREFIX_BYTES: usize = 16; // 2 x 8 bytes
+
 // -----------------------------------------------------------------------------
 // Public types
 // -----------------------------------------------------------------------------
@@ -101,12 +104,12 @@ impl CacheConfig {
 /// A directory whose answers are reused for a while.
 #[derive(Debug)]
 pub struct CachingDirectory {
-    inner: Arc<dyn CredentialDirectory>,
     config: CacheConfig,
-    key: MacKey,
-    started: Instant,
     hits: RwLock<HashMap<[u8; 32], Entry>>,
+    inner: Arc<dyn CredentialDirectory>,
+    key: MacKey,
     misses: RwLock<HashMap<[u8; 32], Entry>>,
+    started: Instant,
 }
 
 impl CachingDirectory {
@@ -122,28 +125,18 @@ impl CachingDirectory {
         random_bytes(secret.as_mut())
             .map_err(|e| format!("could not draw the cache-key secret: {e}"))?;
         Ok(Self {
-            inner,
             config,
-            key: MacKey(secret),
-            started: Instant::now(),
             hits: RwLock::new(HashMap::new()),
+            inner,
+            key: MacKey(secret),
             misses: RwLock::new(HashMap::new()),
+            started: Instant::now(),
         })
-    }
-
-    /// How many accepted credentials are held.
-    pub fn len(&self) -> usize {
-        self.hits.read().map_or(0, |map| map.len())
     }
 
     /// Whether no accepted credential is held.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// How many refused credentials are held.
-    pub fn negative_len(&self) -> usize {
-        self.misses.read().map_or(0, |map| map.len())
     }
 
     /// The cache key for a credential: a keyed MAC, never the credential.
@@ -153,7 +146,7 @@ impl CachingDirectory {
             let mut input = Zeroizing::new(Vec::with_capacity(
                 DOMAIN
                     .len()
-                    .saturating_add(16)
+                    .saturating_add(LENGTH_PREFIX_BYTES)
                     .saturating_add(user_id.len())
                     .saturating_add(password.len()),
             ));
@@ -168,6 +161,16 @@ impl CachingDirectory {
                 DirectoryError::Unavailable("the cache key could not be derived".to_owned())
             })
         })
+    }
+
+    /// How many accepted credentials are held.
+    pub fn len(&self) -> usize {
+        self.hits.read().map_or(0, |map| map.len())
+    }
+
+    /// How many refused credentials are held.
+    pub fn negative_len(&self) -> usize {
+        self.misses.read().map_or(0, |map| map.len())
     }
 
     fn now_ms(&self) -> u64 {
@@ -208,8 +211,8 @@ impl CredentialDirectory for CachingDirectory {
             None => return Ok(answer),
         };
         let entry = Entry {
-            record: answer.clone(),
             expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
+            record: answer.clone(),
         };
         put(map, capacity, key, entry, now);
         Ok(answer)
@@ -261,10 +264,10 @@ impl std::fmt::Debug for MacKey {
 /// One cached answer.
 #[derive(Clone, Debug)]
 struct Entry {
-    /// `None` for a credential the directory refused.
-    record: Option<UserRecord>,
     /// Milliseconds since the cache was built, after which this is stale.
     expires_at_ms: u64,
+    /// `None` for a credential the directory refused.
+    record: Option<UserRecord>,
 }
 
 // -----------------------------------------------------------------------------

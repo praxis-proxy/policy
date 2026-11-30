@@ -313,6 +313,48 @@ async fn the_cache_forwards_initialization_and_kind_to_its_backend() {
     assert!(error.contains("read_secret:verifier_token"), "got: {error}");
 }
 
+#[tokio::test]
+async fn a_full_cache_of_expired_entries_admits_a_new_one() -> Result<(), DirectoryError> {
+    let transport = verify_service(200, VALID);
+    let services = granting(Arc::clone(&transport));
+    let cache = cache(serde_json::json!({ "ttl_secs": 1, "max_entries": 1 }));
+    let bob = credential("bob", "pw");
+
+    assert!(cache.is_empty(), "a new cache holds nothing");
+    cache.lookup(&credential("alice", "pw"), &services).await?;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    cache.lookup(&bob, &services).await?;
+    let calls = transport.call_count();
+    cache.lookup(&bob, &services).await?;
+
+    assert_eq!(cache.len(), 1, "the expired entry made room");
+    assert_eq!(
+        transport.call_count(),
+        calls,
+        "the new entry is answered from the cache"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cache_verifies_through_its_backend() -> Result<(), DirectoryError> {
+    let services = granting(verify_service(200, VALID));
+    let cache = cache(serde_json::json!({ "ttl_secs": 60 }));
+    let alice = credential("alice", "pw");
+
+    let record = cache.lookup(&alice, &services).await?;
+
+    assert!(
+        cache.verify(record.as_ref(), &alice, &services).await?,
+        "a cached acceptance verifies"
+    );
+    assert!(
+        !cache.verify(None, &alice, &services).await?,
+        "a miss does not verify"
+    );
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------

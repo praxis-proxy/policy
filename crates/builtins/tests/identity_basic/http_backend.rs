@@ -615,6 +615,96 @@ async fn a_stored_hash_cannot_verify_against_a_delegating_backend() {
     );
 }
 
+#[test]
+fn settings_that_cannot_work_fail_at_load() {
+    for (extra, expected) in [
+        (
+            serde_json::json!({ "user_id_field": " " }),
+            "`user_id_field` is empty",
+        ),
+        (
+            serde_json::json!({ "valid_field": "" }),
+            "`valid_field` is empty",
+        ),
+        (serde_json::json!({ "timeout_secs": 0 }), "`timeout_secs`"),
+        (
+            serde_json::json!({ "max_concurrent_verifications": 0 }),
+            "`max_concurrent_verifications`",
+        ),
+        (
+            serde_json::json!({ "service_auth": { "secret": " " } }),
+            "`service_auth.secret` is empty",
+        ),
+        (
+            serde_json::json!({ "cache": { "ttl_secs": 0 } }),
+            "`cache.ttl_secs`",
+        ),
+    ] {
+        let error = HttpUserDirectory::new(config(extra.clone()))
+            .expect_err("a setting that cannot work must fail at load");
+
+        assert!(
+            error.contains(expected),
+            "{extra} must name {expected}, got: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_configured_connect_timeout_reaches_the_request() -> Result<(), DirectoryError> {
+    let transport = verify_service(200, VALID);
+
+    directory(serde_json::json!({ "connect_timeout_secs": 2 }))
+        .lookup(
+            &credential("alice", "pw"),
+            &granting(Arc::clone(&transport)),
+        )
+        .await?;
+
+    let sent = transport.last_request().expect("a request was sent");
+    assert_eq!(
+        sent.connect_timeout,
+        Some(Duration::from_secs(2)),
+        "the configured connect bound is applied"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_illegal_service_credential_value_sends_nothing() -> Result<(), String> {
+    let transport = verify_service(200, VALID);
+    let dir = directory(serde_json::json!({ "service_auth": { "secret": "verifier_token" } }));
+    dir.initialize(
+        &InitExtensions::new().with_secret("verifier_token", SecretRef::fixed("to\nken")),
+    )?;
+
+    let outcome = dir
+        .lookup(
+            &credential("alice", "pw"),
+            &granting(Arc::clone(&transport)),
+        )
+        .await;
+
+    let Err(DirectoryError::Unavailable(message)) = outcome else {
+        panic!("a value that cannot be a header must be unavailable, got {outcome:?}");
+    };
+    assert!(
+        message.contains("verifier_token") && !message.contains("to\nken"),
+        "the error names the secret, never its value, got: {message}"
+    );
+    assert_eq!(
+        transport.call_count(),
+        0,
+        "the password must not be sent without the service credential"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_backend_without_service_auth_needs_nothing_at_initialization() -> Result<(), String> {
+    directory(serde_json::json!({})).initialize(&InitExtensions::new())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
