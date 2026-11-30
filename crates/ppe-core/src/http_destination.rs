@@ -35,12 +35,25 @@ const PERMITTED_RANGES: [(IpAddr, u8); 9] = [
     (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
 ];
 
-/// Cloud credential endpoints. A network reaches one only by naming exactly it.
-const METADATA_ADDRESSES: [IpAddr; 4] = [
-    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-    IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
-    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
-    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
+/// Ranges holding cloud credential endpoints. An address in one is reached only
+/// by a network naming exactly that address, because the endpoints inside keep
+/// growing.
+const EXACT_RANGES: [(IpAddr, u8); 6] = [
+    (IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)), 32),
+    (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+    (
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0)),
+        32,
+    ),
+    (
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0, 0)),
+        32,
+    ),
+    (
+        IpAddr::V6(Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0)),
+        32,
+    ),
 ];
 
 // -----------------------------------------------------------------------------
@@ -62,6 +75,10 @@ pub enum PrivateDestinationError {
     /// The network is not `address/prefix`, or has bits set past the prefix.
     #[error("`{0}` is not a network such as `10.1.0.0/16`")]
     InvalidNetwork(String),
+
+    /// The network covers part of a range where each address must be named.
+    #[error("`{0}` covers cloud metadata or link-local addresses; name each one exactly")]
+    NotExact(String),
 
     /// The network is not inside one loopback, private, shared or link-local
     /// range.
@@ -201,15 +218,11 @@ impl Network {
     fn parse_private(network: &str) -> Result<Self, PrivateDestinationError> {
         let parsed = Self::parse(network)
             .ok_or_else(|| PrivateDestinationError::InvalidNetwork(network.to_owned()))?;
-        let is_private = PERMITTED_RANGES.iter().any(|(address, prefix)| {
-            let range = Self {
-                address: *address,
-                prefix: *prefix,
-            };
-            parsed.prefix >= range.prefix && range.contains(&parsed.address)
-        });
-        if !is_private {
+        if !parsed.is_inside(&PERMITTED_RANGES) {
             return Err(PrivateDestinationError::NotPrivate(network.to_owned()));
+        }
+        if !parsed.is_exact() && parsed.is_inside(&EXACT_RANGES) {
+            return Err(PrivateDestinationError::NotExact(network.to_owned()));
         }
         Ok(parsed)
     }
@@ -229,6 +242,16 @@ impl Network {
             .then_some(Self { address, prefix })
     }
 
+    fn is_exact(&self) -> bool {
+        self.prefix == width(&self.address)
+    }
+
+    fn is_inside(&self, ranges: &[(IpAddr, u8)]) -> bool {
+        ranges.iter().any(|&(address, prefix)| {
+            self.prefix >= prefix && Self { address, prefix }.contains(&self.address)
+        })
+    }
+
     fn contains(&self, address: &IpAddr) -> bool {
         let host_bits = u32::from(width(&self.address).saturating_sub(self.prefix));
         self.address.is_ipv4() == address.is_ipv4()
@@ -237,8 +260,11 @@ impl Network {
 
     fn reaches(&self, address: &IpAddr) -> bool {
         let address = canonical(*address);
-        let names_exactly = self.prefix == width(&self.address);
-        (names_exactly || !METADATA_ADDRESSES.contains(&address)) && self.contains(&address)
+        let exact = Self {
+            address,
+            prefix: width(&address),
+        };
+        self.contains(&address) && (self.is_exact() || !exact.is_inside(&EXACT_RANGES))
     }
 }
 
@@ -331,11 +357,12 @@ mod tests {
     #[test]
     fn metadata_is_reached_only_by_naming_its_exact_address() {
         for (wide, exact) in [
-            ("169.254.0.0/16", "169.254.169.254"),
-            ("169.254.169.254/31", "169.254.169.254"),
-            ("169.254.0.0/16", "169.254.170.2"),
             ("100.64.0.0/10", "100.100.100.200"),
             ("fc00::/7", "fd00:ec2::254"),
+            ("fc00::/7", "fd00:ec2::23"),
+            ("fc00::/7", "fd00:c1::a9fe:a9fe"),
+            ("fc00::/7", "fd20:ce::254"),
+            ("fd00::/16", "fd00:ec2::254"),
         ] {
             assert!(
                 denial(&list("m", &[wide]), "m", exact).is_some(),
@@ -343,15 +370,43 @@ mod tests {
             );
             assert_eq!(denial(&list("m", &[exact]), "m", exact), None, "{exact}");
         }
+        for exact in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "fe80::1",
+        ] {
+            assert_eq!(denial(&list("m", &[exact]), "m", exact), None, "{exact}");
+        }
         assert!(
             denial(
-                &list("m", &["169.254.0.0/16"]),
+                &list("m", &["169.254.170.2"]),
                 "m",
                 "::ffff:169.254.169.254"
             )
             .is_some(),
-            "a mapped address is the address it carries"
+            "naming one endpoint opens no other, mapped or not"
         );
+    }
+
+    #[test]
+    fn ranges_holding_metadata_cannot_be_listed_wholesale() {
+        for network in [
+            "169.254.0.0/16",
+            "169.254.169.254/31",
+            "169.254.170.0/24",
+            "fe80::/10",
+            "fe80::/64",
+            "fd00:ec2::/32",
+            "fd00:ec2::/64",
+            "fd00:c1::/32",
+            "fd20:ce::/120",
+        ] {
+            assert_eq!(
+                PrivateDestination::new("m", &[80], &[network]),
+                Err(PrivateDestinationError::NotExact(network.to_owned()))
+            );
+        }
     }
 
     #[test]
