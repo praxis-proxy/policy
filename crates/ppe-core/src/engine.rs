@@ -3134,7 +3134,7 @@ impl PolicyEngine {
             };
         }
 
-        let (result, tasks, refused) = {
+        let (mut result, tasks, mut refused) = {
             let _boundary = self.enter_executor();
             snapshot
                 .executor
@@ -3149,6 +3149,14 @@ impl PolicyEngine {
                 )
                 .await
         };
+        // A host can disable a checker between route selection and executor
+        // grouping. An allow requires every checker that the route selected.
+        if hook_name == crate::revocation::HOOK_REVOCATION_CHECK
+            && let Some(violation) = crate::revocation::skipped_checkers(entries.len(), &result)
+        {
+            refused = result.modified_payload.take();
+            result = deny_allowed(violation, result);
+        }
         Dispatched {
             result,
             tasks,

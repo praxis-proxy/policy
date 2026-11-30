@@ -188,6 +188,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Selected revocation checkers cannot be silently skipped.** If a host
+  disables a checker between route selection and executor dispatch, an
+  otherwise allowed request is denied with `auth.revocation_unavailable`.
+  This holds even when another checker vouched for every identity.
+
 - **Introspection cache expiry follows the wall clock.** Cached answers are
   checked against their absolute `exp` on every use, so a suspend or clock
   adjustment cannot extend their validity. Expired answers are refreshed,
