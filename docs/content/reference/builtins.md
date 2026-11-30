@@ -313,6 +313,8 @@ as a wrong password on a file provider. On `valid: true`, every other field
 is projected through `record_map`, except `valid`, `reason`, the two request
 fields and `expires_at` (`expires_at_field`). An `expires_at` must be an
 RFC 3339 timestamp and is enforced on every request, including a cached one.
+A config whose `valid_field` and `expires_at_field`, or whose
+`user_id_field` and `password_field`, name the same field fails at load.
 
 Anything else denies as `auth.directory_unavailable` and is never cached:
 a status other than `200`, a body that is not an object, a missing or

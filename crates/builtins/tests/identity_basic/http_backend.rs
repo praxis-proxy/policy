@@ -626,6 +626,10 @@ fn settings_that_cannot_work_fail_at_load() {
             serde_json::json!({ "valid_field": "" }),
             "`valid_field` is empty",
         ),
+        (
+            serde_json::json!({ "expires_at_field": "valid" }),
+            "`valid_field` and `expires_at_field` name the same field",
+        ),
         (serde_json::json!({ "timeout_secs": 0 }), "`timeout_secs`"),
         (
             serde_json::json!({ "max_concurrent_verifications": 0 }),

@@ -193,6 +193,11 @@ impl HttpUserConfig {
         if self.user_id_field == self.password_field {
             return Err("`user_id_field` and `password_field` name the same field".to_owned());
         }
+        // One field cannot be both: the expiry read would consume the
+        // boolean verdict and deny every accepted login as malformed.
+        if self.valid_field == self.expires_at_field {
+            return Err("`valid_field` and `expires_at_field` name the same field".to_owned());
+        }
         if self.timeout_secs == 0 {
             return Err("`timeout_secs` is zero, so every verification would time out".to_owned());
         }
