@@ -225,6 +225,24 @@ async fn the_cache_holds_no_bare_digest_of_the_credential() -> Result<(), Direct
     Ok(())
 }
 
+#[tokio::test]
+async fn each_cache_keys_by_its_own_secret() -> Result<(), DirectoryError> {
+    let services = granting(verify_service(200, VALID));
+    let alice = credential("alice", "hunter2");
+    let first = cache(serde_json::json!({ "ttl_secs": 60 }));
+    let second = cache(serde_json::json!({ "ttl_secs": 60 }));
+
+    first.lookup(&alice, &services).await?;
+    second.lookup(&alice, &services).await?;
+
+    let (first_key, second_key) = (held_key(&first), held_key(&second));
+    assert_ne!(
+        first_key, second_key,
+        "a fixed MAC key would give every process the same verifier for a password"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_cache_that_caches_nothing_fails_at_load() {
     for block in [
@@ -417,6 +435,22 @@ fn cache(config: serde_json::Value) -> CachingDirectory {
         serde_json::from_value(config).expect("the cache config parses"),
     )
     .expect("the cache builds")
+}
+
+/// The one accepted-credential key `cache` holds, as its `Debug` prints it.
+fn held_key(cache: &CachingDirectory) -> String {
+    let printed = format!("{cache:?}");
+    let after_hits = printed
+        .split_once("hits: ")
+        .map(|(_, rest)| rest)
+        .expect("the cache prints its accepted map");
+    let key = after_hits
+        .split_once('[')
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(key, _)| key.to_owned())
+        .expect("the accepted map holds one key");
+    assert_eq!(cache.len(), 1, "exactly one key is held");
+    key
 }
 
 fn credential(user_id: &str, password: &str) -> BasicCredential {

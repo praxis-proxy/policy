@@ -310,21 +310,43 @@ fn colliding_request_field_names_fail_at_load() {
 
 #[tokio::test]
 async fn transport_failures_are_unavailable_and_do_not_vary_by_user_id() {
-    for failure in [
-        HttpTransportError::Timeout,
-        HttpTransportError::Connect("connection refused".to_owned()),
-        HttpTransportError::ResponseTooLarge {
-            actual: 70_000,
-            limit: 65_536,
-        },
+    // The attempts pin the retry policy: a password POST is repeated only
+    // when it provably never reached the service. A timeout or an oversized
+    // answer may have landed, and counted a failed login there, so it is
+    // sent once; a refused connection is retried up to the policy's limit.
+    for (failure, attempts) in [
+        (HttpTransportError::Timeout, 1),
+        (
+            HttpTransportError::Connect("connection refused".to_owned()),
+            3,
+        ),
+        (
+            HttpTransportError::ResponseTooLarge {
+                actual: 70_000,
+                limit: 65_536,
+            },
+            1,
+        ),
     ] {
         let mut messages = Vec::new();
         for (user_id, password) in [("alice", "hunter2"), ("mallory", "letmein")] {
-            let transport = Arc::new(FakeTransport::new().fail("verify.example", failure.clone()));
+            let mut fake = FakeTransport::new();
+            for _ in 0..attempts {
+                fake = fake.fail("verify.example", failure.clone());
+            }
+            let transport = Arc::new(fake);
 
             let outcome = directory(serde_json::json!({}))
-                .lookup(&credential(user_id, password), &granting(transport))
+                .lookup(
+                    &credential(user_id, password),
+                    &granting(Arc::clone(&transport)),
+                )
                 .await;
+            assert_eq!(
+                transport.call_count(),
+                attempts,
+                "{failure:?} must be sent {attempts} time(s)"
+            );
 
             let Err(DirectoryError::Unavailable(message)) = outcome else {
                 panic!("{failure:?} must be unavailable, got {outcome:?}");
