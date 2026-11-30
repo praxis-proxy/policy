@@ -357,8 +357,15 @@ impl JwtIdentityResolver {
             })?;
             #[cfg(feature = "jwt-openssl-fips")]
             {
-                use crate::plugins::identity_jwt::openssl_fips::probe_algorithms;
-                probe_algorithms(&raw.algorithms)?;
+                use crate::plugins::identity_jwt::openssl_fips::{
+                    APPROVED_ALGORITHMS, probe_algorithms,
+                };
+                // A discovery issuer with no configured `algorithms` takes
+                // them from its document, so everything the document can
+                // select is probed at load: under this feature that is
+                // exactly `APPROVED_ALGORITHMS`. A configured list can only
+                // narrow the document, so probing it is enough.
+                probe_algorithms(raw.probed_algorithms(&APPROVED_ALGORITHMS))?;
                 if raw.dpop.mode != DpopMode::Off {
                     probe_algorithms(&raw.dpop.algorithms)?;
                 }

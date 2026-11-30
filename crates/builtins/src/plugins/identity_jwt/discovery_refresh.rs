@@ -93,7 +93,10 @@ enum Hop {
 /// Returns whether what a verify checks against changed (keys or
 /// algorithms), so the caller knows whether re-validating is worth anything.
 /// Recoverable failures are logged here and keep the last good state; they
-/// return `Ok`, as the caller has nothing more to do about them.
+/// return `Ok`, as the caller has nothing more to do about them. A failed
+/// JWKS fetch keeps the held keys and commits a same-URL document only when
+/// its algorithm list narrows the held one: a wider list waits for a
+/// successful key fetch.
 ///
 /// A failed document fetch does not advance the document's age, so during a
 /// lasting discovery outage the issuer stays stale: one request per
@@ -222,10 +225,13 @@ pub(super) async fn refresh(
             if error.is_fatal() {
                 return Err(error);
             }
-            // A moved key set is adopted only with keys from it; a document
-            // that kept the URL is committed either way, so a narrowed
-            // algorithm list takes effect while the JWKS endpoint is down.
-            if !moved {
+            // A moved key set is adopted only with keys from it, and a
+            // document that kept the URL is adopted only when its algorithm
+            // list narrows the held one: a failed key fetch must not widen
+            // what the held keys accept, so a wider list waits for a
+            // successful fetch, while a narrowed one takes effect during
+            // the outage.
+            if !moved && only_narrows(&hop, &held.algorithms) {
                 commit_hop(&mut next, hop, now);
             }
             next.rediscover = true;
@@ -248,6 +254,16 @@ fn commit_hop(state: &mut DiscoveryState, hop: Hop, now: Instant) {
         Hop::Fresh(document, etag) => state.adopt(document, etag, now),
         Hop::Confirmed => state.discovered_at = Some(now),
         Hop::Skipped | Hop::Failed => {},
+    }
+}
+
+/// Whether `hop` can only narrow the algorithms the held keys accept: a
+/// fresh document when its list is a subset of the held one, and any other
+/// hop, which carries no list of its own.
+fn only_narrows(hop: &Hop, held: &[Algorithm]) -> bool {
+    match hop {
+        Hop::Fresh(document, _) => document.algorithms.iter().all(|a| held.contains(a)),
+        Hop::Confirmed | Hop::Failed | Hop::Skipped => true,
     }
 }
 
@@ -661,6 +677,47 @@ mod tests {
         assert!(changed);
         assert_eq!(algorithms(&issuer), Some(vec![Algorithm::ES256]));
         assert!(issuer.refresh.discovery().rediscover);
+    }
+
+    #[tokio::test]
+    async fn a_widened_algorithm_set_waits_for_a_successful_jwks() {
+        let http = Arc::new(
+            FakeTransport::new()
+                .json(WELL_KNOWN, 200, &doc(KEYS_ONE, Some(&["RS256"])))
+                .json(WELL_KNOWN, 200, &doc(KEYS_ONE, Some(&["RS256", "ES256"])))
+                .json(KEYS_ONE, 200, &jwks(&[rsa("k1")]))
+                .fail(KEYS_ONE, HttpTransportError::Timeout)
+                .json(KEYS_ONE, 200, &jwks(&[rsa("k1")])),
+        );
+        let issuer = issuer(OidcDiscoveryConfig::default(), &[]);
+        run(&issuer, &http, JwksFetchBudget::Startup).await;
+        age_document(&issuer);
+
+        let changed = run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert!(!changed, "nothing from the wider document is committed");
+        assert_eq!(
+            algorithms(&issuer),
+            Some(vec![Algorithm::RS256]),
+            "the held keys keep the last good list"
+        );
+        assert!(
+            issuer.refresh.discovery().rediscover,
+            "the next attempt re-reads the document"
+        );
+
+        run(&issuer, &http, JwksFetchBudget::RequestPath).await;
+
+        assert_eq!(
+            http.call_count_for(WELL_KNOWN),
+            3,
+            "the wider document is re-read, not adopted"
+        );
+        assert_eq!(
+            algorithms(&issuer),
+            Some(vec![Algorithm::RS256, Algorithm::ES256]),
+            "the widened list lands with the keys it will verify"
+        );
     }
 
     #[tokio::test]

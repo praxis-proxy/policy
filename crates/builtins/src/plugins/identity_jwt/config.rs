@@ -1146,6 +1146,24 @@ impl TrustedIssuerConfig {
         check_algorithms(&self.issuer, "dpop.algorithms", &self.dpop.algorithms)
     }
 
+    /// The algorithms to probe at load for this issuer: the configured list
+    /// or, for a discovery issuer that takes its algorithms from the
+    /// provider's document, every algorithm the document can select
+    /// (`selectable`, the backend's supported set).
+    ///
+    /// Present for `jwt-openssl-fips`, which probes at load, and for tests,
+    /// which pin the selection without the backend.
+    #[cfg(any(feature = "jwt-openssl-fips", test))]
+    pub(super) fn probed_algorithms<'a>(&'a self, selectable: &'a [Algorithm]) -> &'a [Algorithm] {
+        if self.algorithms.is_empty()
+            && matches!(self.decoding_key, DecodingKeySource::OidcDiscovery(_))
+        {
+            selectable
+        } else {
+            &self.algorithms
+        }
+    }
+
     /// Synchronously build a runtime `TrustedIssuer`. Works for
     /// inline / on-disk `decoding_key` sources; **errors when
     /// `decoding_key.kind == jwks_url`** — use [`build_async`] for
@@ -1699,6 +1717,48 @@ mod tests {
             .expect_err("skip plus a list must fail");
         assert!(err.contains("skip_audience_validation"), "{err}");
         assert!(err.contains("pick one"), "{err}");
+    }
+
+    /// A discovery issuer with no configured algorithms takes them from its
+    /// document, so at load every algorithm the document can select is
+    /// probed; a configured list can only narrow the document, so probing
+    /// it is enough.
+    #[test]
+    fn a_discovery_issuer_with_no_algorithms_probes_the_selectable_set() {
+        let discovery = TrustedIssuerConfig {
+            issuer: "https://idp.example".into(),
+            audiences: vec!["api".into()],
+            skip_audience_validation: false,
+            algorithms: Vec::new(),
+            decoding_key: DecodingKeySource::OidcDiscovery(OidcDiscoveryConfig::default()),
+            leeway_seconds: 0,
+            dpop: DpopConfig::default(),
+        };
+        let selectable = [Algorithm::RS256, Algorithm::ES256];
+        assert_eq!(
+            discovery.probed_algorithms(&selectable),
+            selectable,
+            "an empty configured list probes everything the document can select"
+        );
+        let narrowed = TrustedIssuerConfig {
+            algorithms: vec![Algorithm::RS256],
+            ..discovery.clone()
+        };
+        assert_eq!(
+            narrowed.probed_algorithms(&selectable),
+            &[Algorithm::RS256],
+            "a configured list probes only itself"
+        );
+        let inline = TrustedIssuerConfig {
+            algorithms: vec![Algorithm::ES256],
+            decoding_key: DecodingKeySource::Secret { secret: "s".into() },
+            ..discovery
+        };
+        assert_eq!(
+            inline.probed_algorithms(&selectable),
+            &[Algorithm::ES256],
+            "a non-discovery issuer probes its configured list"
+        );
     }
 
     // -----------------------------------------------------------------------------
