@@ -74,6 +74,7 @@ metadata-http = [
   "_engine-apl-core",
   "_engine-apl-cmf",
   "_plugins",
+  "dep:base64",
   "dep:url",
 ]
 # RFC 7617 Basic authentication. `base64` decodes the credential and

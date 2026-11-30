@@ -6,32 +6,12 @@ use std::collections::BTreeSet;
 use praxis_policy_core::plugin::PluginConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::plugins::metadata_common::auth::{AuthConfig, SharedSecretAuth};
 use crate::plugins::metadata_common::request::{CompiledRequest, RequestConfig};
 use crate::plugins::metadata_common::response::{ResponseConfig, ResponseParser};
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum SharedSecretScheme {
-    Bearer,
-    Header,
-    Basic,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
-enum AuthConfig {
-    SharedSecret {
-        scheme: SharedSecretScheme,
-        secret: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        header: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -51,6 +31,7 @@ struct MetadataHttpConfig {
 }
 
 pub(super) struct CompiledConfig {
+    pub(super) auth: Option<SharedSecretAuth>,
     pub(super) require_authenticated: bool,
     pub(super) request: CompiledRequest,
     pub(super) response: ResponseParser,
@@ -81,80 +62,16 @@ impl CompiledConfig {
             &config.credential_fields,
         )?;
         let response = ResponseParser::compile(&config.response)?;
-        if let Some(auth) = &config.auth {
-            validate_auth(auth, &config.request)?;
-            return Err(
-                "`auth` requires the exact per-name secret grant from prerequisite PR #384"
-                    .to_owned(),
-            );
-        }
+        let auth = config
+            .auth
+            .as_ref()
+            .map(|auth| SharedSecretAuth::compile(auth, &config.request, &plugin.capabilities))
+            .transpose()?;
         Ok(Self {
+            auth,
             require_authenticated: config.require_authenticated,
             request,
             response,
         })
     }
-}
-
-fn validate_auth(auth: &AuthConfig, request: &RequestConfig) -> Result<(), String> {
-    let AuthConfig::SharedSecret {
-        scheme,
-        secret,
-        header,
-        username,
-    } = auth;
-    if secret.trim().is_empty() {
-        return Err("`auth.secret` must name a top-level secret value".to_owned());
-    }
-    let target = match scheme {
-        SharedSecretScheme::Bearer => {
-            if header.is_some() || username.is_some() {
-                return Err("bearer auth does not accept `header` or `username`".to_owned());
-            }
-            "authorization"
-        },
-        SharedSecretScheme::Header => {
-            if username.is_some() {
-                return Err("header auth does not accept `username`".to_owned());
-            }
-            let header = header
-                .as_deref()
-                .ok_or_else(|| "header auth requires `header`".to_owned())?;
-            if header.eq_ignore_ascii_case("host") {
-                return Err("shared-secret auth cannot target `Host`".to_owned());
-            }
-            praxis_policy_core::http::HttpRequest::get("https://header-validation.invalid")
-                .header(header, "value")
-                .map_err(|_error| "`auth.header` is not a valid header name".to_owned())?;
-            header
-        },
-        SharedSecretScheme::Basic => {
-            if header.is_some() {
-                return Err("basic auth does not accept `header`".to_owned());
-            }
-            let username = username
-                .as_deref()
-                .ok_or_else(|| "basic auth requires `username`".to_owned())?;
-            if username.is_empty()
-                || username.contains(':')
-                || username.chars().any(char::is_control)
-            {
-                return Err(
-                    "basic auth username must be nonempty and contain no colon or control character"
-                        .to_owned(),
-                );
-            }
-            "authorization"
-        },
-    };
-    if request
-        .headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case(target))
-    {
-        return Err(format!(
-            "shared-secret auth header `{target}` collides with `request.headers`"
-        ));
-    }
-    Ok(())
 }

@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_auth_stays_blocked_on_the_exact_prerequisite() {
+    fn auth_requires_the_grant_for_its_own_secret() {
         let mut auth = config();
         auth.config.as_mut().expect("config")["auth"] = json!({
             "kind": "shared_secret",
@@ -150,8 +150,15 @@ mod tests {
         let error = MetadataHttpFactory
             .create(&auth)
             .err()
-            .expect("secret grants are not on main")
+            .expect("the entry does not grant the secret")
             .to_string();
-        assert!(error.contains("#384"));
+        assert!(error.contains("read_secret:metadata-token"), "{error}");
+
+        auth.capabilities
+            .insert("read_secret:metadata-token".to_owned());
+        MetadataHttpFactory
+            .create(&auth)
+            .map(|_| ())
+            .expect("the entry grants the secret");
     }
 }

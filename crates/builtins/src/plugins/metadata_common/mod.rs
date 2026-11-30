@@ -3,6 +3,7 @@
 
 //! Private mechanics shared by HTTP-backed builtin adapters.
 
+pub(crate) mod auth;
 mod media_type;
 pub(crate) mod request;
 pub(crate) mod response;

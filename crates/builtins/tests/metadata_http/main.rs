@@ -9,7 +9,9 @@
 )]
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use praxis_policy_apl_runtime::{AplOptions, register_apl};
@@ -31,8 +33,12 @@ use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use praxis_policy_core::secrets::SecretProviderRegistry;
 
 const POLICY: &str = include_str!("../../../../docs/content/apl/metadata-http.example.yaml");
+
+const AUTH_POLICY: &str =
+    include_str!("../../../../docs/content/apl/metadata-http-auth.example.yaml");
 
 const AUTHENTICATED_POLICY: &str = r#"
 engine_settings:
@@ -159,9 +165,156 @@ async fn content_type_decides_whether_a_response_is_accepted() {
     }
 }
 
+#[tokio::test]
+async fn documented_auth_attaches_the_secret_and_follows_rotation() {
+    let secrets = SecretDir::new("first-token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy(), &http).await;
+
+    for token in ["first-token", "second-token"] {
+        secrets.write(token);
+        let report = engine.refresh_secrets().await;
+        assert!(report.is_ok(), "{report:?}");
+
+        let result = evaluate(&engine, extensions()).await;
+        assert!(result.continue_processing, "{:?}", result.violation);
+        let request = http.last_request().expect("one outbound request");
+        assert_eq!(
+            request.headers.get("authorization").expect("attached"),
+            &format!("Bearer {token}"),
+            "the next callout uses the current secret"
+        );
+        assert!(
+            !format!("{request:?} {:?}", result.modified_extensions).contains(token),
+            "diagnostics must not print the secret"
+        );
+    }
+}
+
+#[tokio::test]
+async fn header_and_basic_auth_reach_the_source() {
+    for (scheme, header, expected) in [
+        (
+            "header\n        header: x-account-key",
+            "x-account-key",
+            "token",
+        ),
+        (
+            "basic\n        username: policy",
+            "authorization",
+            "Basic cG9saWN5OnRva2Vu",
+        ),
+    ] {
+        let secrets = SecretDir::new("token");
+        let http = upstream("application/json", r#"{"active":true}"#);
+        let policy = secrets
+            .policy()
+            .replace("scheme: bearer", &format!("scheme: {scheme}"));
+        let result = evaluate(&engine(&policy, &http).await, extensions()).await;
+
+        assert!(result.continue_processing, "{:?}", result.violation);
+        let request = http.last_request().expect("one outbound request");
+        assert_eq!(request.headers.get(header).expect("attached"), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_rotated_secret_denies_without_an_upstream_call() {
+    let secrets = SecretDir::new("token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy(), &http).await;
+    secrets.write("two\nlines");
+    let report = engine.refresh_secrets().await;
+    assert!(report.is_ok(), "{report:?}");
+
+    let result = evaluate(&engine, extensions()).await;
+    assert!(!result.continue_processing);
+    let violation = result.violation.expect("a denial carries a violation");
+    assert_eq!(violation.code, "metadata.auth_failed");
+    assert!(
+        !format!("{violation:?}").contains("lines"),
+        "the denial must not print the secret"
+    );
+    assert_eq!(
+        http.call_count(),
+        0,
+        "no request leaves without its credential"
+    );
+}
+
+#[tokio::test]
+async fn an_ungranted_or_undeclared_secret_stops_startup() {
+    let secrets = SecretDir::new("hunter2");
+    let ungranted = secrets
+        .policy()
+        .replace(", read_secret:account-api-token", "");
+    let error = load_error(&ungranted).await;
+    assert!(error.contains("read_secret:account-api-token"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+
+    let undeclared = secrets
+        .policy()
+        .replace("    account-api-token: {", "    other-token: {");
+    let error = load_error(&undeclared).await;
+    assert!(error.contains("secrets.values"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}
+
+#[tokio::test]
+async fn a_route_dropping_the_grant_denies_without_an_upstream_call() {
+    let secrets = SecretDir::new("token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let policy = secrets.policy().replace(
+        "  - tool: check_account\n",
+        "  - tool: check_account\n    plugins:\n      account_status:\n        \
+         capabilities: [perform_http]\n",
+    );
+    let result = evaluate(&engine(&policy, &http).await, extensions()).await;
+
+    assert!(!result.continue_processing);
+    assert_eq!(
+        http.call_count(),
+        0,
+        "the source must not call unauthenticated"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+/// A file secret provider holding the documented source's token.
+struct SecretDir(PathBuf);
+
+impl SecretDir {
+    fn new(token: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ppe-metadata-http-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let secrets = Self(dir);
+        secrets.write(token);
+        secrets
+    }
+
+    fn policy(&self) -> String {
+        AUTH_POLICY.replace("/etc/ppe/secrets", &self.0.display().to_string())
+    }
+
+    fn write(&self, token: &str) {
+        std::fs::write(self.0.join("account-api.token"), token).expect("write the secret");
+    }
+}
+
+impl Drop for SecretDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Resolver(PluginConfig);
 
@@ -213,7 +366,23 @@ fn upstream(content_type: &'static str, body: &'static str) -> Arc<FakeTransport
 }
 
 async fn engine(policy: &str, http: &Arc<FakeTransport>) -> Arc<PolicyEngine> {
+    try_engine(policy, http).await.expect("policy loads")
+}
+
+async fn load_error(policy: &str) -> String {
+    let http = upstream("application/json", "null");
+    try_engine(policy, &http)
+        .await
+        .err()
+        .expect("the engine must not start")
+}
+
+async fn try_engine(policy: &str, http: &Arc<FakeTransport>) -> Result<Arc<PolicyEngine>, String> {
     let engine = Arc::new(PolicyEngine::default());
+    assert!(
+        engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()),
+        "no providers are installed yet"
+    );
     engine.register_factory(KIND, Box::new(MetadataHttpFactory));
     engine.register_factory("test/identity", Box::new(ResolverFactory));
     register_apl(&engine, AplOptions::in_process());
@@ -222,9 +391,14 @@ async fn engine(policy: &str, http: &Arc<FakeTransport>) -> Arc<PolicyEngine> {
         engine.set_http_transport(transport),
         "no transport is installed yet"
     );
-    engine.load_config_yaml(policy).expect("policy loads");
-    engine.initialize().await.expect("engine initializes");
     engine
+        .load_config_yaml(policy)
+        .map_err(|error| error.to_string())?;
+    engine
+        .initialize()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(engine)
 }
 
 async fn evaluate(engine: &Arc<PolicyEngine>, extensions: Extensions) -> PipelineResult {

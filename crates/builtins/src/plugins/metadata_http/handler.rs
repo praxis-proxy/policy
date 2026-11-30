@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::StatusCode;
 use praxis_policy_core::context::PluginContext;
+use praxis_policy_core::error::PluginError;
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
-use praxis_policy_core::host::{HostServices as _, HttpRequestError};
+use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
 use praxis_policy_core::http::HttpTransportError;
 use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
@@ -68,6 +70,10 @@ impl MetadataHttp {
             ));
         }
         let request = self.compiled.request.build(extensions)?;
+        let request = match &self.compiled.auth {
+            Some(auth) => auth.apply(request)?,
+            None => request,
+        };
         let response = extensions
             .http_request(request, RetryPolicy::none())
             .await
@@ -87,9 +93,22 @@ impl MetadataHttp {
     }
 }
 
+#[async_trait]
 impl Plugin for MetadataHttp {
     fn config(&self) -> &PluginConfig {
         &self.config
+    }
+
+    async fn initialize_with(&self, ext: &InitExtensions) -> Result<(), Box<PluginError>> {
+        let Some(auth) = &self.compiled.auth else {
+            return Ok(());
+        };
+        auth.resolve(ext).map_err(|error| {
+            PluginError::Config {
+                message: format!("metadata/http plugin `{}` {error}", self.config.name),
+            }
+            .boxed()
+        })
     }
 }
 
@@ -174,6 +193,7 @@ mod tests {
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
     use praxis_policy_core::plugin::PluginMode;
+    use praxis_policy_core::secrets::SecretRef;
     use serde_json::{Value, json};
 
     use super::*;
@@ -446,6 +466,54 @@ mod tests {
                 http.call_count(),
                 calls,
                 "upstream calls for {error_code:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_events_never_carry_the_shared_secret() {
+        let mut config = config();
+        config
+            .capabilities
+            .insert("read_secret:source-key".to_owned());
+        config.config.as_mut().expect("config")["auth"] = json!({
+            "kind": "shared_secret",
+            "scheme": "bearer",
+            "secret": "source-key"
+        });
+        for (secret, error_code) in [
+            ("never-audited-secret", "metadata.upstream_error"),
+            ("never-audited-secret\n", "metadata.auth_failed"),
+        ] {
+            let observer = Arc::new(RecordingObserver::default());
+            let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = MetadataHttp::with_observer(config.clone(), compiled, observer_handle);
+            source
+                .initialize_with(
+                    &InitExtensions::new().with_secret("source-key", SecretRef::fixed(secret)),
+                )
+                .await
+                .expect("the secret is granted");
+            let result = source
+                .handle(
+                    &MetadataFetchRequest::new(),
+                    &Extensions::default(),
+                    &mut PluginContext::default(),
+                )
+                .await;
+            let facts = result
+                .modified_payload
+                .as_ref()
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(facts.error_code(), Some(error_code));
+
+            let events = observer.events.lock().expect("recording observer lock");
+            let event = events.first().expect("one audit event");
+            assert!(
+                !format!("{event} {facts:?}").contains("never-audited-secret"),
+                "{event}"
             );
         }
     }
