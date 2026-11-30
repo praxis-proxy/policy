@@ -258,6 +258,7 @@ FIPS_JWT_PROVIDER_TESTS := \
 	verify::jwks_rotation_picks_up_a_new_key \
 	verify::dpop_binding_and_replay_hold_under_fips \
 	verify::shared_secrets_and_hmac_algorithms_are_refused \
+	verify::a_discovery_issuer_with_no_algorithms_probes_the_supported_set_at_load \
 	refusals::a_non_fips_default_is_refused \
 	refusals::a_conflicting_provider_is_refused \
 	refusals::random_bytes_draws_from_the_fips_drbg
@@ -338,7 +339,7 @@ test-fips-provider:
 	@$(call run_selected,$(CARGO) test -p praxis-policy --no-default-features --features fips \
 		--lib -- --exact $(FIPS_ENGINE_TEST),1)
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
-		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),11)
+		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),12)
 
 .PHONY: clean
 clean:

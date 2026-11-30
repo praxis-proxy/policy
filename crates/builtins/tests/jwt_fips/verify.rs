@@ -24,7 +24,9 @@ use praxis_policy_core::plugin::Plugin as _;
 use serde_json::{Value, json};
 
 use crate::oracle::{P256, audience, fixtures, issuer, now, text, token};
-use crate::support::{Openssl, build, config, config_error, denial_code, isolated, resolve};
+use crate::support::{
+    Openssl, build, capturing, config, config_error, denial_code, isolated, resolve,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -121,6 +123,25 @@ fn shared_secrets_and_hmac_algorithms_are_refused() {
     );
 }
 
+#[test]
+fn a_discovery_issuer_with_no_algorithms_probes_the_supported_set_at_load() {
+    isolated(
+        "verify::a_discovery_issuer_with_no_algorithms_probes_the_supported_set_at_load",
+        Openssl::FipsDefault,
+        || {
+            let (events, _guard) = capturing();
+            let settings = config(
+                issuer(),
+                audience(),
+                &[],
+                json!({ "kind": "oidc_discovery" }),
+            );
+            build(settings).expect("the whole supported set probes clean at load");
+            events.assert_crypto_alarms("jwt_algorithm_probe", 0);
+        },
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -196,7 +217,7 @@ async fn invalid_tokens() {
         None,
         "the control token verifies against the inline PEM"
     );
-    let (events, _guard) = crate::support::capturing();
+    let (events, _guard) = capturing();
     for (name, code) in [
         ("ES256_bad_signature", "auth.signature_invalid"),
         ("ES256_expired", "auth.token_expired"),
