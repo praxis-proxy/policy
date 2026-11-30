@@ -45,7 +45,7 @@ pub(crate) struct KeySpec {
     tenant: Dimension,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 impl CacheKey {
     pub(super) const fn test(id: u8) -> Self {
         Self([id; 32])
@@ -300,7 +300,7 @@ fn process_secret() -> Result<&'static [u8; 32], String> {
     Ok(PROCESS_SECRET.get_or_init(|| secret))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
     use std::collections::HashMap;

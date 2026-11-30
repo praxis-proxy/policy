@@ -56,9 +56,10 @@ pub const KIND: &str = "vault";
 /// `get_secret`, which is `PolicyEngine::initialize()`.
 ///
 /// In-cluster Vault (Kubernetes service DNS, RFC 1918) is refused by
-/// the facade's `HyperTransport` unless the host builds it with
-/// `with_allow_private_destinations`. A proxy injecting its own
-/// transport already chose an egress policy.
+/// the facade's `HyperTransport` unless the host names it with
+/// `with_private_destinations`, which opens nothing else, or permits every
+/// private address with `with_allow_private_destinations`. A proxy
+/// injecting its own transport already chose an egress policy.
 ///
 /// This is not folded into `install_builtins`. The factory needs a
 /// transport, so the host calls this (or [`registry_with_vault`])

@@ -168,13 +168,15 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 - `key` must list every template reference. One that cannot change the answer
   may go in `key_exempt` with a reason instead; a warning is logged at load and
   each audit event counts them.
-- `scope` declares `principal`, `tenant`, and `credential`, each as an attribute
-  or as `invariant: true` with a reason. With `auth`, `credential` is
-  `secret.<name>` for the secret it attaches.
+- `scope` declares `principal` and `tenant`, each as an attribute or as
+  `invariant: true` with a reason. `credential` is `secret.<name>` for the secret
+  `auth` attaches, and `invariant: true` with a reason when there is no `auth`.
 - `ttl_seconds` defaults to 30. `volatile: true` caps it at 30, for a source
   that varies on something the request does not carry.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
-  used responses make room, and one larger than `max_bytes` is not kept.
+  used responses make room, and one larger than `max_bytes` is not kept. The bytes
+  counted are the values and their spare capacity, without map or allocator
+  overhead.
 
 A request whose key or scope attribute is missing is not cached, and neither is
 one whose credential comes from a provider that does not track rotation.

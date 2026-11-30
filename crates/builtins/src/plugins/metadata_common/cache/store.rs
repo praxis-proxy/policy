@@ -36,20 +36,33 @@ impl Now {
 /// Where successful responses are kept.
 pub(crate) trait MetadataCacheStore: Send + Sync {
     /// The retained response, if it is still fresh.
-    fn get(&self, key: &CacheKey, now: Now) -> Option<Arc<Fetched>>;
+    fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>>;
 
-    /// Keep a response, unless it does not fit or its credential is retired.
-    fn insert(&self, key: CacheKey, response: Arc<Fetched>, generation: Option<u64>, now: Now);
+    /// What a call starting now is fetched under.
+    fn depart(&self, generation: Option<u64>) -> Departure;
+
+    /// Keep a response, unless it does not fit, or its credential was retired or
+    /// refused since it departed.
+    fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure);
 
     /// Drop every response fetched before credential `next`, and keep no more.
     fn retire_before(&self, next: u64);
 
-    /// Drop every response fetched with credential `generation`.
-    fn evict_credential(&self, generation: u64);
+    /// Drop every response fetched with credential `generation`, and keep none
+    /// that departed before this.
+    fn refuse(&self, generation: u64);
+}
+
+/// The credential a call carries, and which refusals it departed after.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Departure {
+    generation: Option<u64>,
+    refusals: u64,
 }
 
 /// A least-recently-used store in this process.
 pub(crate) struct InProcessStore {
+    clock: Box<dyn Fn() -> Now + Send + Sync>,
     max_bytes: usize,
     max_entries: usize,
     state: Mutex<State>,
@@ -63,6 +76,7 @@ struct State {
     entries: HashMap<CacheKey, Entry>,
     /// Keys by last use, oldest first.
     order: BTreeMap<u64, CacheKey>,
+    refusals: u64,
     retired_before: u64,
 }
 
@@ -77,6 +91,7 @@ struct Entry {
 impl InProcessStore {
     pub(crate) fn new(config: &CacheConfig) -> Self {
         Self {
+            clock: Box::new(Now::read),
             max_bytes: config.max_bytes,
             max_entries: config.max_entries,
             state: Mutex::default(),
@@ -100,8 +115,10 @@ impl InProcessStore {
 }
 
 impl MetadataCacheStore for InProcessStore {
-    fn get(&self, key: &CacheKey, now: Now) -> Option<Arc<Fetched>> {
+    fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>> {
         let mut state = self.state();
+        // Read under the lock, so waiting for it cannot serve an expired entry.
+        let now = (self.clock)();
         if !self.is_fresh(state.entries.get(key)?, now) {
             state.remove(key);
             return None;
@@ -109,13 +126,18 @@ impl MetadataCacheStore for InProcessStore {
         state.touch(key)
     }
 
-    fn insert(&self, key: CacheKey, response: Arc<Fetched>, generation: Option<u64>, now: Now) {
+    fn depart(&self, generation: Option<u64>) -> Departure {
+        Departure {
+            generation,
+            refusals: self.state().refusals,
+        }
+    }
+
+    fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
         let bytes = retained_bytes(&response);
         let mut state = self.state();
         state.remove(&key);
-        if bytes > self.max_bytes
-            || generation.is_some_and(|generation| generation < state.retired_before)
-        {
+        if bytes > self.max_bytes || state.has_outrun(departure) {
             return;
         }
         while state.entries.len() >= self.max_entries
@@ -133,8 +155,8 @@ impl MetadataCacheStore for InProcessStore {
             key,
             Entry {
                 bytes,
-                generation,
-                kept: now,
+                generation: departure.generation,
+                kept: (self.clock)(),
                 response,
                 used,
             },
@@ -147,13 +169,21 @@ impl MetadataCacheStore for InProcessStore {
         state.remove_where(|generation| generation < next);
     }
 
-    fn evict_credential(&self, generation: u64) {
-        self.state()
-            .remove_where(|candidate| candidate == generation);
+    fn refuse(&self, generation: u64) {
+        let mut state = self.state();
+        state.refusals = state.refusals.saturating_add(1);
+        state.remove_where(|candidate| candidate == generation);
     }
 }
 
 impl State {
+    /// Whether the credential was retired or refused while a call was away.
+    fn has_outrun(&self, departure: Departure) -> bool {
+        departure.generation.is_some_and(|generation| {
+            generation < self.retired_before || departure.refusals < self.refusals
+        })
+    }
+
     fn touch(&mut self, key: &CacheKey) -> Option<Arc<Fetched>> {
         self.clock = self.clock.saturating_add(1);
         let entry = self.entries.get_mut(key)?;
@@ -191,33 +221,35 @@ impl State {
     }
 }
 
-/// The memory one entry holds, counted from its value and provenance.
+/// The memory one entry holds, spare capacity included. Map and allocator
+/// overhead is not.
 fn retained_bytes(response: &Fetched) -> usize {
     size_of::<Entry>()
         .saturating_add(size_of::<CacheKey>().saturating_mul(2))
         .saturating_add(size_of::<Fetched>())
-        .saturating_add(response.response.facts.value().map_or(0, value_bytes))
+        .saturating_add(response.response.facts.value().map_or(0, heap_bytes))
 }
 
-fn value_bytes(value: &Value) -> usize {
-    let owned = match value {
+/// What `value` owns beyond its own size.
+fn heap_bytes(value: &Value) -> usize {
+    match value {
         Value::Null | Value::Bool(_) => 0,
         // Numbers may keep their source text.
         Value::Number(number) => number.to_string().len(),
-        Value::String(text) => text.len(),
-        Value::Array(values) => values.iter().fold(0, |sum: usize, value| {
-            sum.saturating_add(value_bytes(value))
-        }),
+        Value::String(text) => text.capacity(),
+        Value::Array(values) => values.iter().fold(
+            values.capacity().saturating_mul(size_of::<Value>()),
+            |sum, value| sum.saturating_add(heap_bytes(value)),
+        ),
         Value::Object(values) => values.iter().fold(0, |sum: usize, (key, value)| {
-            sum.saturating_add(size_of::<String>())
-                .saturating_add(key.len())
-                .saturating_add(value_bytes(value))
+            sum.saturating_add(size_of::<String>().saturating_add(size_of::<Value>()))
+                .saturating_add(key.capacity())
+                .saturating_add(heap_bytes(value))
         }),
-    };
-    owned.saturating_add(size_of::<Value>())
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
     use serde_json::json;
@@ -227,71 +259,53 @@ mod tests {
 
     #[test]
     fn a_retained_response_is_served_unchanged() {
-        let (store, now) = (store(&json!({})), Now::read());
+        let store = store(&json!({}));
         let response = fetched(json!({"active": true}));
-        store.insert(key(1), Arc::clone(&response), None, now);
+        store.insert(key(1), Arc::clone(&response), sent(&store, None));
 
-        let served = store.get(&key(1), now).expect("retained");
+        let served = store.get(&key(1)).expect("retained");
         assert!(Arc::ptr_eq(&served, &response), "the same record is served");
-        assert!(store.get(&key(2), now).is_none(), "another key misses");
+        assert!(store.get(&key(2)).is_none(), "another key misses");
     }
 
     #[test]
     fn entries_expire_on_either_clock_and_reads_do_not_renew_them() {
-        let store = store(&json!({"ttl_seconds": 60}));
-        let kept = Now::read();
-        let later = |monotonic, wall| Now {
-            monotonic: kept
+        for (monotonic, wall, fresh) in [
+            (59, 59, true),
+            (60, 0, false),
+            (0, 60, false),
+            (59, -3600, true),
+        ] {
+            let (store, clock) = clocked(&json!({"ttl_seconds": 60}));
+            let departure = sent(&store, None);
+            store.insert(key(1), fetched(json!("x".repeat(100))), departure);
+            assert!(store.get(&key(1)).is_some(), "fresh when kept");
+            let mut now = clock.lock().expect("clock");
+            now.monotonic = now
                 .monotonic
                 .checked_add(Duration::from_secs(monotonic))
-                .expect("instant"),
-            wall: kept
+                .expect("instant");
+            now.wall = now
                 .wall
                 .checked_add_signed(chrono::Duration::seconds(wall))
-                .expect("time"),
-        };
-        for (now, fresh) in [
-            (later(59, 59), true),
-            (later(60, 0), false),
-            (later(0, 60), false),
-            (later(59, -3600), true),
-        ] {
-            store.insert(key(1), fetched(json!(1)), None, kept);
-            assert!(store.get(&key(1), kept).is_some(), "fresh when kept");
-            assert_eq!(store.get(&key(1), now).is_some(), fresh, "{now:?}");
+                .expect("time");
+            drop(now);
+            assert_eq!(store.get(&key(1)).is_some(), fresh, "{monotonic} {wall}");
+            assert_consistent(&store, usize::from(fresh));
         }
     }
 
     #[test]
-    fn an_expired_entry_releases_its_bytes() {
-        let store = store(&json!({"ttl_seconds": 1}));
-        let kept = Now::read();
-        store.insert(key(1), fetched(json!("x".repeat(100))), None, kept);
-        let late = Now {
-            monotonic: kept
-                .monotonic
-                .checked_add(Duration::from_secs(2))
-                .expect("instant"),
-            ..kept
-        };
-        assert!(store.get(&key(1), late).is_none());
-        assert_consistent(&store, 0);
-    }
-
-    #[test]
     fn the_least_recently_used_entry_makes_room() {
-        let (store, now) = (store(&json!({"max_entries": 2})), Now::read());
-        store.insert(key(1), fetched(json!(1)), None, now);
-        store.insert(key(2), fetched(json!(2)), None, now);
-        assert!(store.get(&key(1), now).is_some(), "1 is now the newest use");
-        store.insert(key(3), fetched(json!(3)), None, now);
+        let store = store(&json!({"max_entries": 2}));
+        store.insert(key(1), fetched(json!(1)), sent(&store, None));
+        store.insert(key(2), fetched(json!(2)), sent(&store, None));
+        assert!(store.get(&key(1)).is_some(), "1 is now the newest use");
+        store.insert(key(3), fetched(json!(3)), sent(&store, None));
 
-        assert!(store.get(&key(1), now).is_some());
-        assert!(
-            store.get(&key(2), now).is_none(),
-            "2 was used least recently"
-        );
-        assert!(store.get(&key(3), now).is_some());
+        assert!(store.get(&key(1)).is_some());
+        assert!(store.get(&key(2)).is_none(), "2 was used least recently");
+        assert!(store.get(&key(3)).is_some());
         assert_consistent(&store, 2);
     }
 
@@ -299,10 +313,13 @@ mod tests {
     fn retained_bytes_never_exceed_the_bound() {
         let one = retained_bytes(&fetched(json!("x".repeat(1_000))));
         let store = store(&json!({"max_bytes": one * 3}));
-        let now = Now::read();
         for id in 0..50 {
             let size = 200 + usize::from(id) * 37 % 1_900;
-            store.insert(key(id), fetched(json!("x".repeat(size))), None, now);
+            store.insert(
+                key(id),
+                fetched(json!("x".repeat(size))),
+                sent(&store, None),
+            );
             let state = store.state();
             assert!(state.bytes <= one * 3, "{} bytes retained", state.bytes);
         }
@@ -314,15 +331,22 @@ mod tests {
     fn a_response_larger_than_the_bound_is_not_kept_and_evicts_nothing() {
         let small = fetched(json!(1));
         let store = store(&json!({"max_bytes": retained_bytes(&small) + 10}));
-        let now = Now::read();
-        store.insert(key(1), small, None, now);
-        store.insert(key(2), fetched(json!("x".repeat(1_000))), None, now);
+        store.insert(key(1), small, sent(&store, None));
+        store.insert(
+            key(2),
+            fetched(json!("x".repeat(1_000))),
+            sent(&store, None),
+        );
 
-        assert!(store.get(&key(1), now).is_some());
-        assert!(store.get(&key(2), now).is_none());
-        store.insert(key(1), fetched(json!("x".repeat(1_000))), None, now);
+        assert!(store.get(&key(1)).is_some());
+        assert!(store.get(&key(2)).is_none());
+        store.insert(
+            key(1),
+            fetched(json!("x".repeat(1_000))),
+            sent(&store, None),
+        );
         assert!(
-            store.get(&key(1), now).is_none(),
+            store.get(&key(1)).is_none(),
             "a replaced answer must not outlive its replacement"
         );
         assert_consistent(&store, 0);
@@ -335,72 +359,76 @@ mod tests {
             (json!("x".repeat(500)), 500),
             (json!({("k".repeat(500)): null}), 500),
             (json!([["x".repeat(250)], "x".repeat(250)]), 500),
+            (
+                serde_json::from_str("[[[[[1]]]]]").expect("JSON"),
+                5 * 4 * size_of::<Value>(),
+            ),
         ] {
-            let bytes = retained_bytes(&fetched(value.clone()));
-            assert!(bytes >= base + at_least, "{value} counted as {bytes}");
+            let text = value.to_string();
+            let bytes = retained_bytes(&fetched(value));
+            assert!(bytes >= base + at_least, "{text} counted as {bytes}");
         }
     }
 
     #[test]
     fn a_retired_credential_is_evicted_and_cannot_land_later() {
-        let (store, now) = (store(&json!({})), Now::read());
-        store.insert(key(1), fetched(json!(1)), Some(0), now);
-        store.insert(key(2), fetched(json!(2)), None, now);
+        let store = store(&json!({}));
+        store.insert(key(1), fetched(json!(1)), sent(&store, Some(0)));
+        store.insert(key(2), fetched(json!(2)), sent(&store, None));
         store.retire_before(1);
-        assert!(
-            store.get(&key(1), now).is_none(),
-            "fetched with the old one"
-        );
-        assert!(store.get(&key(2), now).is_some(), "carries no credential");
+        assert!(store.get(&key(1)).is_none(), "fetched with the old one");
+        assert!(store.get(&key(2)).is_some(), "carries no credential");
 
-        store.insert(key(3), fetched(json!(3)), Some(0), now);
-        assert!(
-            store.get(&key(3), now).is_none(),
-            "landed after the rotation"
-        );
-        store.insert(key(4), fetched(json!(4)), Some(1), now);
-        assert!(
-            store.get(&key(4), now).is_some(),
-            "fetched with the new one"
-        );
+        store.insert(key(3), fetched(json!(3)), sent(&store, Some(0)));
+        assert!(store.get(&key(3)).is_none(), "landed after the rotation");
+        store.insert(key(4), fetched(json!(4)), sent(&store, Some(1)));
+        assert!(store.get(&key(4)).is_some(), "fetched with the new one");
         store.retire_before(0);
-        store.insert(key(5), fetched(json!(5)), Some(0), now);
-        assert!(
-            store.get(&key(5), now).is_none(),
-            "retirement never reverts"
-        );
+        store.insert(key(5), fetched(json!(5)), sent(&store, Some(0)));
+        assert!(store.get(&key(5)).is_none(), "retirement never reverts");
         assert_consistent(&store, 2);
     }
 
     #[test]
     fn a_refused_credential_evicts_only_its_own_responses() {
-        let (store, now) = (store(&json!({})), Now::read());
+        let store = store(&json!({}));
         for generation in 0..3 {
             let id = u8::try_from(generation).expect("small");
-            store.insert(key(id), fetched(json!(id)), Some(generation), now);
+            store.insert(key(id), fetched(json!(id)), sent(&store, Some(generation)));
         }
-        store.evict_credential(1);
-        assert!(store.get(&key(0), now).is_some());
-        assert!(store.get(&key(1), now).is_none());
-        assert!(store.get(&key(2), now).is_some());
-        store.insert(key(1), fetched(json!(1)), Some(1), now);
+        store.refuse(1);
+        assert!(store.get(&key(0)).is_some());
+        assert!(store.get(&key(1)).is_none());
+        assert!(store.get(&key(2)).is_some());
+        store.insert(key(1), fetched(json!(1)), sent(&store, Some(1)));
         assert!(
-            store.get(&key(1), now).is_some(),
+            store.get(&key(1)).is_some(),
             "a refusal does not retire the credential"
+        );
+
+        let away = sent(&store, Some(1));
+        store.refuse(1);
+        store.insert(key(1), fetched(json!(1)), away);
+        assert!(
+            store.get(&key(1)).is_none(),
+            "a call that departed before the refusal is not kept"
         );
     }
 
     #[test]
     fn concurrent_inserts_and_retirement_leave_nothing_retired() {
         let store = Arc::new(store(&json!({})));
-        let now = Now::read();
         std::thread::scope(|scope| {
             for worker in 0..4_u8 {
                 let store = Arc::clone(&store);
                 scope.spawn(move || {
                     for round in 0..500_u64 {
                         let id = worker.wrapping_mul(50).wrapping_add((round % 50) as u8);
-                        store.insert(key(id), fetched(json!(round)), Some(round / 100), now);
+                        store.insert(
+                            key(id),
+                            fetched(json!(round)),
+                            sent(&store, Some(round / 100)),
+                        );
                     }
                 });
             }
@@ -426,9 +454,23 @@ mod tests {
         InProcessStore::new(&cache_config(overrides))
     }
 
+    fn clocked(overrides: &Value) -> (InProcessStore, Arc<Mutex<Now>>) {
+        let clock = Arc::new(Mutex::new(Now::read()));
+        let reading = Arc::clone(&clock);
+        let store = InProcessStore {
+            clock: Box::new(move || *reading.lock().expect("clock")),
+            ..store(overrides)
+        };
+        (store, clock)
+    }
+
+    fn sent(store: &InProcessStore, generation: Option<u64>) -> Departure {
+        store.depart(generation)
+    }
+
     fn assert_consistent(store: &InProcessStore, entries: usize) {
         let state = store.state();
-        assert_eq!(state.entries.len(), entries);
+        assert_eq!(state.entries.len(), entries, "entries retained");
         assert_eq!(state.order.len(), entries, "every entry has one position");
         let bytes: usize = state.entries.values().map(|entry| entry.bytes).sum();
         assert_eq!(state.bytes, bytes, "the running total matches the entries");

@@ -9,18 +9,18 @@ mod key;
 mod store;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::MetadataCacheDisposition;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
+use tokio::time::Instant;
 
 use self::config::CacheConfig;
 use self::flight::{Boarding, Flights};
 use self::key::KeySpec;
-use self::store::{InProcessStore, MetadataCacheStore, Now};
+use self::store::{InProcessStore, MetadataCacheStore};
 use super::request::CompiledRequest;
 use super::{CalloutFailure, Fetched};
 
@@ -71,67 +71,106 @@ impl MetadataCache {
     /// Serve `key`, or run `call` and keep what it returns.
     ///
     /// The caller has already authorized `call`, so a hit is served only to an
-    /// evaluation that could have made it.
-    ///
-    /// Waits at most `remaining`, whoever started the call.
+    /// evaluation that could have made it. Waits until `deadline` at the latest,
+    /// whoever started the call.
     pub(crate) async fn fetch(
         &self,
         key: CacheKey,
         generation: Option<u64>,
-        remaining: Option<Duration>,
-        call: Call,
+        deadline: Option<Instant>,
+        mut call: Call,
     ) -> (
         MetadataCacheDisposition,
         Result<Arc<Fetched>, CalloutFailure>,
     ) {
-        if let Some(response) = self.store.get(&key, Now::read()) {
+        if let Some(response) = self.store.get(&key) {
             return (MetadataCacheDisposition::Hit, Ok(response));
         }
-        let boarding = self.flights.board(
-            key,
-            || self.store.get(&key, Now::read()),
-            self.keeping(key, generation, call),
-        );
-        let flight = match boarding {
-            Boarding::Landed(response) => {
-                return (MetadataCacheDisposition::Hit, Ok(response));
-            },
-            Boarding::Waiting(flight) => flight,
-        };
-        let result = match remaining {
-            Some(remaining) => tokio::time::timeout(remaining, flight)
-                .await
-                .unwrap_or(Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))),
-            None => flight.await,
-        };
-        (MetadataCacheDisposition::Miss, result)
+        loop {
+            let boarding = self.flights.board(
+                key,
+                deadline,
+                || self.store.get(&key),
+                |call| self.keeping(key, generation, call),
+                call,
+            );
+            let (flight, theirs) = match boarding {
+                Boarding::Landed(response) => {
+                    return (MetadataCacheDisposition::Hit, Ok(response));
+                },
+                Boarding::Started(flight) => (flight, None),
+                Boarding::Joined {
+                    call,
+                    deadline,
+                    unused,
+                } => (call, Some((deadline, unused))),
+            };
+            let result = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, flight)
+                    .await
+                    .unwrap_or(Err(timed_out())),
+                None => flight.await,
+            };
+            match theirs {
+                // Their invocation ran out, which says nothing about the source.
+                Some((Some(bound), unused))
+                    if matches!(&result, Err(failure) if failure.code() == MetadataCalloutErrorCode::Timeout)
+                        && bound <= Instant::now()
+                        && deadline.is_none_or(|deadline| Instant::now() < deadline) =>
+                {
+                    call = unused;
+                },
+                _ => return (MetadataCacheDisposition::Miss, result),
+            }
+        }
+    }
+
+    /// Drop what a refused credential fetched. For a call made outside
+    /// [`Self::fetch`], which does this itself.
+    pub(crate) fn observe(
+        &self,
+        generation: Option<u64>,
+        result: &Result<Arc<Fetched>, CalloutFailure>,
+    ) {
+        if let Some(generation) = generation.filter(|_| credential_refused(result)) {
+            self.store.refuse(generation);
+        }
     }
 
     /// Keep a success before anyone sees it.
     fn keeping(&self, key: CacheKey, generation: Option<u64>, call: Call) -> Call {
         let store = Arc::clone(&self.store);
+        let departure = store.depart(generation);
         Box::pin(async move {
             let result = call.await;
-            match &result {
-                Ok(response) => {
-                    store.insert(key, Arc::clone(response), generation, Now::read());
-                },
-                Err(failure) if failure.credential_refused() => {
-                    if let Some(generation) = generation {
-                        store.evict_credential(generation);
-                    }
-                },
-                Err(_) => {},
+            if credential_refused(&result) {
+                if let Some(generation) = generation {
+                    store.refuse(generation);
+                }
+            } else if let Ok(response) = &result {
+                store.insert(key, Arc::clone(response), departure);
             }
             result
         })
     }
 }
 
-#[cfg(test)]
+/// Whether the source refused the credential, answered or not.
+fn credential_refused(result: &Result<Arc<Fetched>, CalloutFailure>) -> bool {
+    match result {
+        Ok(fetched) => fetched.accepted_status == http::StatusCode::UNAUTHORIZED,
+        Err(failure) => failure.credential_refused(),
+    }
+}
+
+const fn timed_out() -> CalloutFailure {
+    CalloutFailure::new(MetadataCalloutErrorCode::Timeout)
+}
+
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 impl MetadataCache {
     pub(crate) fn retains(&self, key: &CacheKey) -> bool {
-        self.store.get(key, Now::read()).is_some()
+        self.store.get(key).is_some()
     }
 }
 
@@ -141,10 +180,11 @@ impl SecretRotationObserver for MetadataCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[expect(clippy::expect_used, reason = "tests")]
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use chrono::Utc;
     use futures::FutureExt as _;
@@ -246,7 +286,7 @@ pub(crate) mod tests {
         let late = cache.fetch(
             key(1),
             None,
-            Some(Duration::from_millis(20)),
+            Some(Instant::now() + Duration::from_millis(20)),
             calls.start(Ok(fetched(json!(1)))),
         );
         let (_, late) = tokio::time::timeout(Duration::from_secs(2), late)
@@ -298,7 +338,9 @@ pub(crate) mod tests {
         let (cache, calls) = (cache(), Upstream::default());
         let boarding = cache.flights.board(
             key(1),
+            None,
             || Some(fetched(json!("landed"))),
+            |call| call,
             calls.start(Ok(fetched(json!("repeated")))),
         );
         assert!(matches!(boarding, Boarding::Landed(_)));
@@ -355,6 +397,116 @@ pub(crate) mod tests {
             .1
             .expect_err("unauthorized");
         assert!(!cache.retains(&key(1)));
+    }
+
+    #[tokio::test]
+    async fn an_accepted_refusal_is_returned_and_not_kept() {
+        let (cache, calls) = (cache(), Upstream::default());
+        let kept = calls.start(Ok(fetched(json!(1))));
+        cache
+            .fetch(key(1), Some(0), None, kept)
+            .await
+            .1
+            .expect("kept");
+        let refusal = Arc::new(Fetched {
+            accepted_status: http::StatusCode::UNAUTHORIZED,
+            ..Fetched::clone(&fetched(json!("who are you")))
+        });
+        let call = calls.start(Ok(refusal));
+        cache
+            .fetch(key(2), Some(0), None, call)
+            .await
+            .1
+            .expect("accepted");
+
+        assert!(
+            !cache.retains(&key(1)),
+            "fetched with the refused credential"
+        );
+        assert!(
+            !cache.retains(&key(2)),
+            "a refusal is not an answer to reuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_outside_the_cache_still_reports_a_refusal() {
+        let (cache, calls) = (cache(), Upstream::default());
+        for (result, kept) in [
+            (
+                Err(CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed)),
+                true,
+            ),
+            (
+                Err(CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed)
+                    .with_credential_refused()),
+                false,
+            ),
+        ] {
+            let call = calls.start(Ok(fetched(json!(1))));
+            cache
+                .fetch(key(1), Some(0), None, call)
+                .await
+                .1
+                .expect("kept");
+            cache.observe(None, &result);
+            assert!(cache.retains(&key(1)), "no generation identifies it");
+            cache.observe(Some(0), &result);
+            assert_eq!(cache.retains(&key(1)), kept, "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follower_outlives_a_leader_whose_invocation_ran_out() {
+        let (cache, calls) = (cache(), Upstream::default());
+        let bound = Instant::now() + Duration::from_millis(30);
+        let expiring: Call = Box::pin(async move {
+            tokio::time::sleep_until(bound).await;
+            Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
+        });
+        let leader = cache.fetch(key(1), None, Some(bound), expiring);
+        let follower = cache.fetch(
+            key(1),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            calls.start(Ok(fetched(json!(1)))),
+        );
+        let ((_, leader), (_, follower)) = futures::join!(leader, follower);
+        assert_eq!(leader.err(), Some(timed_out()));
+        assert!(follower.is_ok(), "it had time left: {follower:?}");
+        assert_eq!(calls.started(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_of_the_source_itself_is_shared_and_not_repeated() {
+        let (cache, calls) = (cache(), Upstream::held());
+        let later = Some(Instant::now() + Duration::from_secs(60));
+        let timeout = || calls.start(Err(timed_out()));
+        let mut leader = Box::pin(cache.fetch(key(1), None, later, timeout()));
+        assert!((&mut leader).now_or_never().is_none());
+        let mut follower = Box::pin(cache.fetch(key(1), None, later, timeout()));
+        assert!((&mut follower).now_or_never().is_none());
+        calls.release();
+        let (_, (_, result)) = futures::join!(leader, follower);
+        assert_eq!(result.err(), Some(timed_out()));
+        assert_eq!(calls.started(), 1);
+    }
+
+    #[tokio::test]
+    async fn finished_and_abandoned_calls_are_forgotten() {
+        let (cache, calls) = (cache(), Upstream::held());
+        let mut waiting: Vec<_> = (0..20)
+            .map(|id| Box::pin(fetch(&cache, &calls, id)))
+            .collect();
+        for fetch in &mut waiting {
+            assert!(fetch.now_or_never().is_none());
+        }
+        assert_eq!(cache.flights.aloft(), 20);
+        waiting.truncate(10);
+        assert_eq!(cache.flights.aloft(), 10, "nobody waits for the rest");
+        calls.release();
+        futures::future::join_all(waiting).await;
+        assert_eq!(cache.flights.aloft(), 0);
     }
 
     #[test]
@@ -505,5 +657,38 @@ pub(crate) mod tests {
         fn dropped(&self) -> usize {
             self.dropped.load(Ordering::SeqCst)
         }
+    }
+}
+
+#[cfg(all(test, feature = "fips"))]
+#[expect(clippy::expect_used, reason = "tests")]
+mod fips_tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_backend_without_hmac_refuses_the_cache() {
+        let request = serde_json::from_value(json!({
+            "method": "GET",
+            "url": "https://metadata.example"
+        }))
+        .expect("request");
+        let plugin = PluginConfig::default();
+        let compiled =
+            CompiledRequest::compile(&request, &plugin.capabilities, false, &BTreeSet::new())
+                .expect("compiles");
+        let invariant = json!({"invariant": true, "reason": "public"});
+        let config: CacheConfig = serde_json::from_value(json!({
+            "key": [],
+            "scope": {"principal": invariant, "tenant": invariant, "credential": invariant}
+        }))
+        .expect("config");
+        let error = MetadataCache::compile(&config, &compiled, None, &plugin)
+            .err()
+            .expect("there is no HMAC to key with");
+        assert!(error.contains("cannot be keyed"), "{error}");
     }
 }

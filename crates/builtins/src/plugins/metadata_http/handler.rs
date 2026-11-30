@@ -18,6 +18,7 @@ use praxis_policy_core::metadata_callout::{
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::secrets::{SecretRotationObserver, SecretSnapshot};
+use tokio::time::Instant;
 
 use crate::plugins::metadata_common::auth::SharedSecretAuth;
 use crate::plugins::metadata_common::cache::{Call, MetadataCache};
@@ -70,6 +71,9 @@ impl MetadataHttp {
                 MetadataCalloutErrorCode::SubjectRequired,
             )));
         }
+        let deadline = extensions
+            .remaining_invocation_time()
+            .and_then(|remaining| Instant::now().checked_add(remaining));
         let (bag, snapshot) = match self.inputs(extensions) {
             Ok(inputs) => inputs,
             Err(failure) => return Evaluation::uncached(Err(failure)),
@@ -90,10 +94,13 @@ impl MetadataHttp {
             .as_ref()
             .and_then(|cache| Some((cache, cache.key(&bag, generation)?)));
         let Some((cache, key)) = cached else {
-            return Evaluation::uncached(call.await);
+            let result = call.await;
+            if let Some(cache) = &self.compiled.cache {
+                cache.observe(generation, &result);
+            }
+            return Evaluation::uncached(result);
         };
-        let remaining = extensions.remaining_invocation_time();
-        let (cache, result) = cache.fetch(key, generation, remaining, call).await;
+        let (cache, result) = cache.fetch(key, generation, deadline, call).await;
         Evaluation { cache, result }
     }
 
@@ -218,7 +225,10 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
         let evaluation = self.fetch(extensions).await;
         self.observer.observe(&self.audit_event(&evaluation));
         let facts = match evaluation.result {
-            Ok(fetched) => fetched.response.facts.clone().with_cache(evaluation.cache),
+            Ok(fetched) => Arc::unwrap_or_clone(fetched)
+                .response
+                .facts
+                .with_cache(evaluation.cache),
             Err(failure) => failure.facts(evaluation.cache),
         };
         PluginResult::modify_payload(payload.clone().with_facts(facts))
@@ -268,22 +278,15 @@ mod tests {
     use praxis_policy_core::extensions::raw_credentials::{
         Credential, RawCredentialsExtension, RawInboundToken, TokenKind, TokenRole,
     };
-    use praxis_policy_core::extensions::{
-        MetaExtension, MetadataOutcome, SecurityExtension, SubjectExtension,
-    };
+    use praxis_policy_core::extensions::{MetadataOutcome, SecurityExtension, SubjectExtension};
     use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
     use praxis_policy_core::plugin::PluginMode;
-    use praxis_policy_core::secrets::{
-        SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
-        SecretProviderRegistry, SecretRef, SecretStore,
-    };
+    use praxis_policy_core::secrets::SecretRef;
     use serde_json::{Value, json};
-    use zeroize::Zeroizing;
 
     use super::*;
-    use crate::plugins::metadata_common::cache::tests::fetched;
     use crate::plugins::metadata_http::factory::KIND;
 
     #[derive(Default)]
@@ -685,124 +688,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_events_report_the_cache_and_its_exemptions() {
-        let mut config = config();
-        config
-            .config
-            .as_mut()
-            .and_then(|value| value.pointer_mut("/request"))
-            .and_then(Value::as_object_mut)
-            .expect("request config")
-            .insert("query".to_owned(), json!({"kind": "{meta.entity_type}"}));
-        config.config.as_mut().expect("config")["cache"] = json!({
-            "key": [],
-            "key_exempt": {"meta.entity_type": "the source ignores it"},
-            "scope": {
-                "principal": {"invariant": true, "reason": "public"},
-                "tenant": {"invariant": true, "reason": "public"},
-                "credential": {"invariant": true, "reason": "none attached"}
-            }
-        });
-        let observer = Arc::new(RecordingObserver::default());
-        let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
-        let compiled = CompiledConfig::compile(&config).expect("compiled config");
-        let source = Arc::new(MetadataHttp::with_observer(
-            config.clone(),
-            compiled,
-            observer_handle,
-        ));
-        let http = Arc::new(
-            FakeTransport::new().respond_with("metadata.example", |_| Ok(json_response("null"))),
-        );
-        let engine = PolicyEngine::default();
-        engine
-            .register_handler_for_names::<MetadataFetchHook, _>(
-                source,
-                config,
-                &[HOOK_METADATA_FETCH],
-            )
-            .expect("register metadata source");
-        let transport: Arc<dyn HttpTransport> = http.clone();
-        assert!(
-            engine.set_http_transport(transport),
-            "no transport is installed yet"
-        );
-        engine.initialize().await.expect("initialize engine");
-        for _ in 0..2 {
-            let extensions = Extensions {
-                meta: Some(Arc::new(MetaExtension {
-                    entity_type: Some("tool".to_owned()),
-                    ..MetaExtension::default()
-                })),
-                ..Extensions::default()
-            };
-            engine
-                .invoke_named::<MetadataFetchHook>(
-                    HOOK_METADATA_FETCH,
-                    MetadataFetchRequest::new(),
-                    extensions,
-                    None,
-                )
-                .await;
-        }
-
-        assert_eq!(http.call_count(), 1);
-        let events = observer.events.lock().expect("recording observer lock");
-        let field = |name: &str| -> Vec<_> {
-            events
-                .iter()
-                .map(|event| event.get(name).cloned().expect("field"))
-                .collect()
-        };
-        assert_eq!(field("cache"), [json!("miss"), json!("hit")]);
-        assert_eq!(field("cache_key_exemptions"), [json!(1), json!(1)]);
-        assert_eq!(field("accepted_status"), [json!(200), json!(200)]);
-        assert_eq!(field("response_node_count"), [json!(1), json!(1)]);
-    }
-
-    #[tokio::test]
-    async fn a_refresh_evicts_what_the_old_secret_fetched() {
-        let mut config = config();
-        config
-            .capabilities
-            .insert("read_secret:source-key".to_owned());
-        config.config.as_mut().expect("config")["auth"] = json!({
-            "kind": "shared_secret",
-            "scheme": "bearer",
-            "secret": "source-key"
-        });
-        config.config.as_mut().expect("config")["cache"] = json!({
-            "key": [],
-            "scope": {
-                "principal": {"invariant": true, "reason": "public"},
-                "tenant": {"invariant": true, "reason": "public"},
-                "credential": "secret.source-key"
-            }
-        });
-        let value = Arc::new(Mutex::new("first".to_owned()));
-        let store = secret_store(Arc::clone(&value)).await;
-        let compiled = CompiledConfig::compile(&config).expect("compiled config");
-        let source = MetadataHttp::new(config, compiled);
-        let secret = store.secret("source-key").expect("declared");
-        source
-            .initialize_with(&InitExtensions::new().with_secret("source-key", secret))
-            .await
-            .expect("the secret is granted");
-        let cache = source.compiled.cache.as_ref().expect("cache");
-        let key = cache
-            .key(&AttributeBag::new(), Some(0))
-            .expect("nothing varies");
-        let call: Call = Box::pin(std::future::ready(Ok(fetched(json!(1)))));
-        cache.fetch(key, Some(0), None, call).await.1.expect("kept");
-
-        store.refresh().await;
-        assert!(cache.retains(&key), "an unchanged secret evicts nothing");
-        "second".clone_into(&mut value.lock().expect("value lock"));
-        store.refresh().await;
-        assert!(!cache.retains(&key), "the old partition is gone");
-    }
-
-    #[tokio::test]
     async fn audit_events_never_carry_the_shared_secret() {
         let mut config = config();
         config
@@ -865,42 +750,6 @@ mod tests {
     // Test Utilities
     // -----------------------------------------------------------------------------
 
-    async fn secret_store(value: Arc<Mutex<String>>) -> SecretStore {
-        let mut registry = SecretProviderRegistry::new();
-        registry.register(Box::new(ScriptedFactory(value)));
-        let config = serde_yaml::from_str(
-            "providers:\n  p: { kind: scripted }\nvalues:\n  source-key: { provider: p, ref: r }\n",
-        )
-        .expect("secrets config");
-        SecretStore::resolve(&config, &registry)
-            .await
-            .expect("resolves")
-    }
-
-    struct Scripted(Arc<Mutex<String>>);
-
-    #[async_trait]
-    impl SecretProvider for Scripted {
-        async fn get_secret(&self, _reference: &str) -> Result<Zeroizing<String>, SecretError> {
-            Ok(Zeroizing::new(self.0.lock().expect("value lock").clone()))
-        }
-    }
-
-    struct ScriptedFactory(Arc<Mutex<String>>);
-
-    impl SecretProviderFactory for ScriptedFactory {
-        fn kind(&self) -> &'static str {
-            "scripted"
-        }
-
-        fn build(
-            &self,
-            _config: &SecretProviderConfig,
-        ) -> Result<Arc<dyn SecretProvider>, SecretError> {
-            Ok(Arc::new(Scripted(Arc::clone(&self.0))))
-        }
-    }
-
     fn config_for(method: &str, timeouts: &Value) -> PluginConfig {
         let mut config = config();
         let request = config
@@ -924,5 +773,177 @@ mod tests {
             .expect("source config")
             .remove("require_authenticated");
         config
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    mod cached {
+        use praxis_policy_core::extensions::MetaExtension;
+        use praxis_policy_core::secrets::{
+            SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
+            SecretProviderRegistry, SecretStore,
+        };
+        use zeroize::Zeroizing;
+
+        use super::*;
+        use crate::plugins::metadata_common::cache::tests::fetched;
+
+        #[tokio::test]
+        async fn audit_events_report_the_cache_and_its_exemptions() {
+            let mut config = config();
+            config
+                .config
+                .as_mut()
+                .and_then(|value| value.pointer_mut("/request"))
+                .and_then(Value::as_object_mut)
+                .expect("request config")
+                .insert("query".to_owned(), json!({"kind": "{meta.entity_type}"}));
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "key_exempt": {"meta.entity_type": "the source ignores it"},
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": {"invariant": true, "reason": "none attached"}
+                }
+            });
+            let observer = Arc::new(RecordingObserver::default());
+            let observer_handle: Arc<dyn CalloutObserver> = observer.clone();
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = Arc::new(MetadataHttp::with_observer(
+                config.clone(),
+                compiled,
+                observer_handle,
+            ));
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", |_| Ok(json_response("null"))),
+            );
+            let engine = PolicyEngine::default();
+            engine
+                .register_handler_for_names::<MetadataFetchHook, _>(
+                    source,
+                    config,
+                    &[HOOK_METADATA_FETCH],
+                )
+                .expect("register metadata source");
+            let transport: Arc<dyn HttpTransport> = http.clone();
+            assert!(
+                engine.set_http_transport(transport),
+                "no transport is installed yet"
+            );
+            engine.initialize().await.expect("initialize engine");
+            for _ in 0..2 {
+                let extensions = Extensions {
+                    meta: Some(Arc::new(MetaExtension {
+                        entity_type: Some("tool".to_owned()),
+                        ..MetaExtension::default()
+                    })),
+                    ..Extensions::default()
+                };
+                engine
+                    .invoke_named::<MetadataFetchHook>(
+                        HOOK_METADATA_FETCH,
+                        MetadataFetchRequest::new(),
+                        extensions,
+                        None,
+                    )
+                    .await;
+            }
+
+            assert_eq!(http.call_count(), 1);
+            let events = observer.events.lock().expect("recording observer lock");
+            let field = |name: &str| -> Vec<_> {
+                events
+                    .iter()
+                    .map(|event| event.get(name).cloned().expect("field"))
+                    .collect()
+            };
+            assert_eq!(field("cache"), [json!("miss"), json!("hit")]);
+            assert_eq!(field("cache_key_exemptions"), [json!(1), json!(1)]);
+            assert_eq!(field("accepted_status"), [json!(200), json!(200)]);
+            assert_eq!(field("response_node_count"), [json!(1), json!(1)]);
+        }
+
+        #[tokio::test]
+        async fn a_refresh_evicts_what_the_old_secret_fetched() {
+            let mut config = config();
+            config
+                .capabilities
+                .insert("read_secret:source-key".to_owned());
+            config.config.as_mut().expect("config")["auth"] = json!({
+                "kind": "shared_secret",
+                "scheme": "bearer",
+                "secret": "source-key"
+            });
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": "secret.source-key"
+                }
+            });
+            let value = Arc::new(Mutex::new("first".to_owned()));
+            let store = secret_store(Arc::clone(&value)).await;
+            let compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let source = MetadataHttp::new(config, compiled);
+            let secret = store.secret("source-key").expect("declared");
+            source
+                .initialize_with(&InitExtensions::new().with_secret("source-key", secret))
+                .await
+                .expect("the secret is granted");
+            let cache = source.compiled.cache.as_ref().expect("cache");
+            let key = cache
+                .key(&AttributeBag::new(), Some(0))
+                .expect("nothing varies");
+            let call: Call = Box::pin(std::future::ready(Ok(fetched(json!(1)))));
+            cache.fetch(key, Some(0), None, call).await.1.expect("kept");
+
+            store.refresh().await;
+            assert!(cache.retains(&key), "an unchanged secret evicts nothing");
+            "second".clone_into(&mut value.lock().expect("value lock"));
+            store.refresh().await;
+            assert!(!cache.retains(&key), "the old partition is gone");
+        }
+
+        // -----------------------------------------------------------------------------
+        // Test Utilities
+        // -----------------------------------------------------------------------------
+
+        async fn secret_store(value: Arc<Mutex<String>>) -> SecretStore {
+            let mut registry = SecretProviderRegistry::new();
+            registry.register(Box::new(ScriptedFactory(value)));
+            let config = serde_yaml::from_str(
+            "providers:\n  p: { kind: scripted }\nvalues:\n  source-key: { provider: p, ref: r }\n",
+        )
+        .expect("secrets config");
+            SecretStore::resolve(&config, &registry)
+                .await
+                .expect("resolves")
+        }
+
+        struct Scripted(Arc<Mutex<String>>);
+
+        #[async_trait]
+        impl SecretProvider for Scripted {
+            async fn get_secret(&self, _reference: &str) -> Result<Zeroizing<String>, SecretError> {
+                Ok(Zeroizing::new(self.0.lock().expect("value lock").clone()))
+            }
+        }
+
+        struct ScriptedFactory(Arc<Mutex<String>>);
+
+        impl SecretProviderFactory for ScriptedFactory {
+            fn kind(&self) -> &'static str {
+                "scripted"
+            }
+
+            fn build(
+                &self,
+                _config: &SecretProviderConfig,
+            ) -> Result<Arc<dyn SecretProvider>, SecretError> {
+                Ok(Arc::new(Scripted(Arc::clone(&self.0))))
+            }
+        }
     }
 }

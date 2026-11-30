@@ -448,6 +448,56 @@ async fn a_warm_cache_grants_nothing_to_a_route_without_the_capability() {
 }
 
 #[tokio::test]
+async fn an_expired_invocation_is_not_served_from_the_cache() {
+    let secrets = SecretDir::new("token");
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    assert!(
+        evaluate(&engine, subject("alice"))
+            .await
+            .continue_processing
+    );
+
+    let expired = subject("alice").with_invocation_deadline(std::time::Duration::ZERO);
+    let result = evaluate(&engine, expired).await;
+    assert!(!result.continue_processing);
+    assert_eq!(http.call_count(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_outside_the_cache_drops_what_the_credential_fetched() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets.policy_from(CACHE_POLICY).replace(
+        "tenant:\n            invariant: true\n            reason: account identifiers are unique across tenants",
+        "tenant: meta.scope",
+    );
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", |request| {
+            if request.url.contains("/mallory?") {
+                return Ok(HttpResponse::new(401, Bytes::new()));
+            }
+            Ok(json_response(r#"{"active":true}"#))
+        }),
+    );
+    let engine = engine(&policy, &http).await;
+    let scoped = || Extensions {
+        meta: Some(Arc::new(MetaExtension {
+            entity_type: Some("tool".to_owned()),
+            entity_name: Some("check_account".to_owned()),
+            scope: Some("acme".to_owned()),
+            ..MetaExtension::default()
+        })),
+        ..subject("alice")
+    };
+    evaluate(&engine, scoped()).await;
+    evaluate(&engine, scoped()).await;
+    assert_eq!(http.call_count(), 1);
+    evaluate(&engine, subject("mallory")).await;
+    evaluate(&engine, scoped()).await;
+    assert_eq!(http.call_count(), 3, "the refusal was not cacheable itself");
+}
+
+#[tokio::test]
 async fn a_request_that_would_not_render_is_not_served_from_the_cache() {
     let secrets = SecretDir::new("token");
     let policy = secrets.policy_from(CACHE_POLICY).replace(
