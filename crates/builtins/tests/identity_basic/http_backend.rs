@@ -84,6 +84,12 @@ async fn unreadable_answers_are_failures_not_misses() {
         (200, r#"{"valid": null}"#),
         (200, r#"{"valid": true,"#),
         (200, "not json"),
+        (200, r#"{"valid": false, "valid": true}"#),
+        (
+            200,
+            r#"{"valid": true, "expires_at": "2000-01-01T00:00:00Z", "expires_at": "2030-01-01T00:00:00Z"}"#,
+        ),
+        (200, r#"{"valid": true, "roles": [], "roles": ["admin"]}"#),
     ] {
         let services = granting(verify_service(status, body));
 
@@ -250,6 +256,30 @@ fn an_ungranted_service_credential_fails_initialization() {
 }
 
 #[test]
+fn a_service_auth_header_debug_prints_or_negotiates_fails_at_load() {
+    for header in ["x-request-id", "Content-Type", "ACCEPT"] {
+        let error = HttpUserDirectory::new(config(serde_json::json!({
+            "service_auth": { "secret": "verifier_token", "header": header },
+        })))
+        .expect_err("a credential header Debug prints, or one this backend sets, is refused");
+        assert!(
+            error.contains("`service_auth.header`"),
+            "{header}: got {error}"
+        );
+    }
+
+    for header in ["authorization", "x-api-key"] {
+        let loaded = HttpUserDirectory::new(config(serde_json::json!({
+            "service_auth": { "secret": "verifier_token", "header": header },
+        })));
+        assert!(
+            loaded.is_ok(),
+            "{header} is redacted and set by no one else, so it loads"
+        );
+    }
+}
+
+#[test]
 fn an_illegal_service_auth_header_fails_at_load() {
     let error = HttpUserDirectory::new(config(serde_json::json!({
         "service_auth": { "secret": "verifier_token", "header": "bad header" },
@@ -366,6 +396,41 @@ async fn transport_failures_are_unavailable_and_do_not_vary_by_user_id() {
 }
 
 #[tokio::test]
+async fn retries_stay_within_the_verification_timeout() {
+    let mut fake = FakeTransport::new().with_latency(Duration::from_millis(600));
+    for _ in 0..3 {
+        fake = fake.fail(
+            "verify.example",
+            HttpTransportError::Connect("connection refused".to_owned()),
+        );
+    }
+    let transport = Arc::new(fake);
+    let started = std::time::Instant::now();
+
+    let outcome = directory(serde_json::json!({ "timeout_secs": 1 }))
+        .lookup(
+            &credential("alice", "pw"),
+            &granting(Arc::clone(&transport)),
+        )
+        .await;
+
+    assert!(
+        matches!(outcome, Err(DirectoryError::Unavailable(_))),
+        "an exhausted budget is unavailable, got {outcome:?}"
+    );
+    assert!(
+        transport.call_count() < 3,
+        "three 600 ms attempts cannot fit a one-second budget, got {}",
+        transport.call_count()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "the retries must end near `timeout_secs`, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn the_response_body_is_capped() -> Result<(), DirectoryError> {
     let transport = verify_service(200, VALID);
 
@@ -429,18 +494,21 @@ async fn a_readable_expiry_reaches_the_record() -> Result<(), DirectoryError> {
 
 #[tokio::test]
 async fn a_malformed_expiry_is_unreadable_rather_than_absent() {
-    for expiry in [r#""tomorrow""#, "1735689600", "null"] {
-        let body = format!(r#"{{"valid": true, "expires_at": {expiry}}}"#);
-        let services = granting(verify_service(200, &body));
+    for valid in [true, false] {
+        for expiry in [r#""tomorrow""#, "1735689600", "null"] {
+            let body = format!(r#"{{"valid": {valid}, "expires_at": {expiry}}}"#);
+            let services = granting(verify_service(200, &body));
 
-        let outcome = directory(serde_json::json!({}))
-            .lookup(&credential("alice", "pw"), &services)
-            .await;
+            let outcome = directory(serde_json::json!({}))
+                .lookup(&credential("alice", "pw"), &services)
+                .await;
 
-        assert!(
-            matches!(outcome, Err(DirectoryError::Malformed(_))),
-            "`expires_at: {expiry}` must not read as never expiring, got {outcome:?}"
-        );
+            assert!(
+                matches!(outcome, Err(DirectoryError::Malformed(_))),
+                "`valid: {valid}, expires_at: {expiry}` must be unreadable rather than a \
+                 verdict, got {outcome:?}"
+            );
+        }
     }
 }
 
@@ -654,6 +722,14 @@ fn settings_that_cannot_work_fail_at_load() {
         ),
         (serde_json::json!({ "timeout_secs": 0 }), "`timeout_secs`"),
         (
+            serde_json::json!({ "url": "https://" }),
+            "`url` must name a host",
+        ),
+        (
+            serde_json::json!({ "url": "https:///verify" }),
+            "`url` must name a host",
+        ),
+        (
             serde_json::json!({ "max_concurrent_verifications": 0 }),
             "`max_concurrent_verifications`",
         ),
@@ -729,6 +805,44 @@ async fn an_illegal_service_credential_value_sends_nothing() -> Result<(), Strin
 #[test]
 fn a_backend_without_service_auth_needs_nothing_at_initialization() -> Result<(), String> {
     directory(serde_json::json!({})).initialize(&InitExtensions::new())
+}
+
+// -----------------------------------------------------------------------------
+// RFC 3339 Section 5.6: a numeric offset is `+HH:MM`
+// -----------------------------------------------------------------------------
+
+/// [RFC 3339 Section 5.6] writes a numeric offset as `time-numoffset`, with a
+/// colon between hours and minutes.
+///
+/// [RFC 3339 Section 5.6]: https://datatracker.ietf.org/doc/html/rfc3339#section-5.6
+#[tokio::test]
+async fn rfc3339_5_6_an_expiry_offset_needs_its_colon() -> Result<(), DirectoryError> {
+    let with_colon = granting(verify_service(
+        200,
+        r#"{"valid": true, "expires_at": "2030-01-01T02:00:00+02:00"}"#,
+    ));
+    let record = directory(serde_json::json!({}))
+        .lookup(&credential("alice", "pw"), &with_colon)
+        .await?
+        .expect("a valid verdict is a record");
+    assert_eq!(
+        record.expires_at.map(|at| at.to_rfc3339()),
+        Some("2030-01-01T00:00:00+00:00".to_owned()),
+        "`+02:00` is an RFC 3339 offset"
+    );
+
+    let without_colon = granting(verify_service(
+        200,
+        r#"{"valid": true, "expires_at": "2030-01-01T00:00:00+0000"}"#,
+    ));
+    let outcome = directory(serde_json::json!({}))
+        .lookup(&credential("alice", "pw"), &without_colon)
+        .await;
+    assert!(
+        matches!(outcome, Err(DirectoryError::Malformed(_))),
+        "`+0000` is not an RFC 3339 offset, got {outcome:?}"
+    );
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------

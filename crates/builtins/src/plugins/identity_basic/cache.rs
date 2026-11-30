@@ -18,8 +18,9 @@
 // # The positive TTL is the revocation window
 //
 // A password changed or a user disabled at the service keeps authenticating
-// here until its entry expires. An entry never outlives the `expires_at` the
-// service sent with it, and an answer already past that expiry is not cached.
+// here until its entry expires. An entry is not served past the `expires_at`
+// the service sent with it, and an answer already past that expiry is not
+// cached.
 //
 // # What negative caching does not buy
 //
@@ -107,10 +108,10 @@ impl CacheConfig {
 #[derive(Debug)]
 pub struct CachingDirectory {
     config: CacheConfig,
-    hits: RwLock<HashMap<[u8; 32], Entry>>,
+    hits: RwLock<Shelf>,
     inner: Arc<dyn CredentialDirectory>,
     key: MacKey,
-    misses: RwLock<HashMap<[u8; 32], Entry>>,
+    misses: RwLock<Shelf>,
     started: Instant,
 }
 
@@ -128,10 +129,10 @@ impl CachingDirectory {
             .map_err(|e| format!("could not draw the cache-key secret: {e}"))?;
         Ok(Self {
             config,
-            hits: RwLock::new(HashMap::new()),
+            hits: RwLock::new(Shelf::default()),
             inner,
             key: MacKey(secret),
-            misses: RwLock::new(HashMap::new()),
+            misses: RwLock::new(Shelf::default()),
             started: Instant::now(),
         })
     }
@@ -167,12 +168,12 @@ impl CachingDirectory {
 
     /// How many accepted credentials are held.
     pub fn len(&self) -> usize {
-        self.hits.read().map_or(0, |map| map.len())
+        self.hits.read().map_or(0, |shelf| shelf.entries.len())
     }
 
     /// How many refused credentials are held.
     pub fn negative_len(&self) -> usize {
-        self.misses.read().map_or(0, |map| map.len())
+        self.misses.read().map_or(0, |shelf| shelf.entries.len())
     }
 
     fn now_ms(&self) -> u64 {
@@ -221,11 +222,14 @@ impl CredentialDirectory for CachingDirectory {
             ),
             None => return Ok(answer),
         };
-        let entry = Entry {
-            expires_at_ms: now.saturating_add(lifetime_ms),
-            record: answer.clone(),
-        };
-        put(map, capacity, key, entry, now);
+        put(
+            map,
+            capacity,
+            key,
+            now.saturating_add(lifetime_ms),
+            answer.as_ref(),
+            now,
+        );
         Ok(answer)
     }
 
@@ -272,6 +276,24 @@ impl std::fmt::Debug for MacKey {
     }
 }
 
+/// One map of cached answers.
+#[derive(Debug)]
+struct Shelf {
+    entries: HashMap<[u8; 32], Entry>,
+    /// No later than the earliest `expires_at_ms` held, so a full shelf with
+    /// nothing expired yet refuses an entry without sweeping every one.
+    soonest_expiry_ms: u64,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            soonest_expiry_ms: u64::MAX,
+        }
+    }
+}
+
 /// One cached answer.
 #[derive(Clone, Debug)]
 struct Entry {
@@ -311,31 +333,116 @@ fn lifetime_within_expiry(ttl_ms: u64, record: &UserRecord) -> Option<u64> {
 /// A live entry for `key`, if there is one.
 ///
 /// Expired entries are left for `put` to clear, so a read never takes the
-/// write lock.
-fn get(map: &RwLock<HashMap<[u8; 32], Entry>>, key: &[u8; 32], now: u64) -> Option<Entry> {
+/// write lock. The record's own expiry is checked against the wall clock as
+/// well as the monotonic deadline: a forward clock step can pass it first,
+/// and the next request must then ask the service again.
+fn get(map: &RwLock<Shelf>, key: &[u8; 32], now: u64) -> Option<Entry> {
     let guard = map.read().ok()?;
-    let entry = guard.get(key)?;
-    (entry.expires_at_ms > now).then(|| entry.clone())
+    let entry = guard.entries.get(key)?;
+    let record_live = entry
+        .record
+        .as_ref()
+        .and_then(|record| record.expires_at)
+        .is_none_or(|expires_at| expires_at > Utc::now());
+    (entry.expires_at_ms > now && record_live).then(|| entry.clone())
 }
 
-/// Store `entry`, unless the map is full of live entries.
+/// Store `record` until `expires_at_ms`, unless the map is full of live
+/// entries.
 fn put(
-    map: &RwLock<HashMap<[u8; 32], Entry>>,
+    map: &RwLock<Shelf>,
     capacity: usize,
     key: [u8; 32],
-    entry: Entry,
+    expires_at_ms: u64,
+    record: Option<&UserRecord>,
     now: u64,
 ) {
     let Ok(mut guard) = map.write() else {
         return;
     };
-    if guard.len() >= capacity && !guard.contains_key(&key) {
-        guard.retain(|_, held| held.expires_at_ms > now);
-        if guard.len() >= capacity {
+    let shelf = &mut *guard;
+    if shelf.entries.len() >= capacity && !shelf.entries.contains_key(&key) {
+        if now < shelf.soonest_expiry_ms {
+            return;
+        }
+        shelf.entries.retain(|_, held| held.expires_at_ms > now);
+        shelf.soonest_expiry_ms = shelf
+            .entries
+            .values()
+            .map(|held| held.expires_at_ms)
+            .min()
+            .unwrap_or(u64::MAX);
+        if shelf.entries.len() >= capacity {
             // Uncached rather than evicting an entry in use, so a flood
             // cannot displace real traffic.
             return;
         }
     }
-    guard.insert(key, entry);
+    shelf.soonest_expiry_ms = shelf.soonest_expiry_ms.min(expires_at_ms);
+    shelf.entries.insert(
+        key,
+        Entry {
+            expires_at_ms,
+            record: record.cloned(),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    use chrono::{TimeDelta, Utc};
+
+    use super::{Entry, Shelf, get, put};
+    use crate::plugins::identity_basic::directory::{StoredVerifier, UserRecord};
+
+    #[test]
+    fn a_read_refuses_a_record_the_wall_clock_has_passed() {
+        let expired = UserRecord::new(
+            HashMap::new(),
+            StoredVerifier::Delegated { valid: true },
+            Some(Utc::now() - TimeDelta::seconds(1)),
+        );
+        let shelf = RwLock::new(Shelf::default());
+        put(&shelf, 4, [1; 32], 60_000, Some(&expired), 0);
+
+        assert!(
+            get(&shelf, &[1; 32], 10).is_none(),
+            "a record past its own expiry must miss while its monotonic deadline is ahead"
+        );
+    }
+
+    #[test]
+    fn a_full_shelf_sweeps_only_once_an_entry_can_have_expired() {
+        let shelf = RwLock::new(Shelf::default());
+        put(&shelf, 2, [1; 32], 100, None, 0);
+        put(&shelf, 2, [2; 32], 200, None, 0);
+
+        put(&shelf, 2, [3; 32], 300, None, 50);
+        assert!(
+            shelf
+                .read()
+                .is_ok_and(|guard| !guard.entries.contains_key(&[3; 32])),
+            "a full shelf with nothing expired refuses the newcomer"
+        );
+
+        put(&shelf, 2, [3; 32], 300, None, 150);
+        let held = shelf.read().map(|guard| {
+            (
+                guard.entries.contains_key(&[1; 32]),
+                guard
+                    .entries
+                    .get(&[3; 32])
+                    .map(|entry: &Entry| entry.expires_at_ms),
+                guard.soonest_expiry_ms,
+            )
+        });
+        assert!(
+            matches!(held, Ok((false, Some(300), 200))),
+            "the sweep drops the expired entry, admits the newcomer and records the next \
+             expiry, got {held:?}"
+        );
+    }
 }

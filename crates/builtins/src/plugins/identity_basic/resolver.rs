@@ -127,6 +127,9 @@ pub struct BasicIdentityResolver {
     ///
     /// [`LOG_COUNT_BITS`]: LOG_COUNT_BITS
     log_budget: AtomicU64,
+    /// `log_budget`'s shape, spent only by directory outages, so a flood of
+    /// wrong passwords cannot silence the outage an operator is paged for.
+    outage_log_budget: AtomicU64,
     started: std::time::Instant,
 }
 
@@ -226,6 +229,7 @@ impl BasicIdentityResolver {
             directory,
             mapper,
             log_budget: AtomicU64::new(0),
+            outage_log_budget: AtomicU64::new(0),
             started: std::time::Instant::now(),
         })
     }
@@ -289,9 +293,14 @@ impl BasicIdentityResolver {
     ///
     /// [`deny_directory`]: BasicIdentityResolver::deny_directory
     fn may_log_failure(&self) -> bool {
+        self.may_log(&self.log_budget)
+    }
+
+    /// Whether `budget` admits one more warn line in its current window.
+    fn may_log(&self, budget: &AtomicU64) -> bool {
         let now = self.now_ms();
         loop {
-            let packed = self.log_budget.load(Ordering::Relaxed);
+            let packed = budget.load(Ordering::Relaxed);
             let window_start = packed >> LOG_COUNT_BITS;
             let count = packed & LOG_COUNT_MASK;
             let elapsed = now.saturating_sub(window_start);
@@ -306,8 +315,7 @@ impl BasicIdentityResolver {
             // bounds the count far below `LOG_COUNT_MASK`, so neither half can
             // overflow into the other.
             let next = (next_start << LOG_COUNT_BITS) | next_count;
-            if self
-                .log_budget
+            if budget
                 .compare_exchange_weak(packed, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
@@ -616,12 +624,18 @@ impl BasicIdentityResolver {
         // request for as long as the index is past its ceiling. Both would
         // evict the records an operator needs to diagnose them.
         //
-        // `Unavailable` and `Malformed` are not rate-limited: they report a
-        // broken file or backend rather than a caller's traffic, they do not
-        // repeat per attacker request the way the other two do, and silently
-        // dropping them would hide the outage an operator is paged for.
-        let budgeted = matches!(error, DirectoryError::Saturated | DirectoryError::Stale);
-        if !budgeted || self.may_log_failure() {
+        // `Unavailable` and `Malformed` report a broken file or backend rather
+        // than a caller's traffic, but a delegating backend meets them on
+        // every request for as long as its service is down. They spend a
+        // budget of their own: shared, a flood of wrong passwords would
+        // silence the outage an operator is paged for.
+        let budget = match error {
+            DirectoryError::Saturated | DirectoryError::Stale => &self.log_budget,
+            DirectoryError::Unavailable(_) | DirectoryError::Malformed(_) => {
+                &self.outage_log_budget
+            },
+        };
+        if self.may_log(budget) {
             tracing::warn!(
                 directory = self.directory.kind(),
                 %error,

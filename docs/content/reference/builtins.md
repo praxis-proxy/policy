@@ -317,17 +317,19 @@ A config whose `valid_field` and `expires_at_field`, or whose
 `user_id_field` and `password_field`, name the same field fails at load.
 
 Anything else denies as `auth.directory_unavailable` and is never cached:
-a status other than `200`, a body that is not an object, a missing or
-non-boolean verdict, an unreadable `expires_at`, a body over 64 KiB, a
-timeout, or a full `max_concurrent_verifications` (default 32). A redirect
+a status other than `200`, a body that is not an object, a field name that
+appears twice, a missing or non-boolean verdict, an unreadable `expires_at`
+(on a refusal too), a body over 64 KiB, a timeout, or a full
+`max_concurrent_verifications` (default 32). `timeout_secs` (default 5)
+bounds the whole verification, retries included. A redirect
 is one of those failures. It is not followed, because following it would
 send the password to whatever host the `Location` names.
 
 The provider is stricter than the API-key HTTP backend, because it sends a
 reusable password and the answer is the whole trust decision:
 
-- The URL must be `https://`. `allow_cleartext: true` admits `http://`, for
-  a loopback or otherwise protected link only.
+- The URL must be `https://` and name a host. `allow_cleartext: true`
+  admits `http://`, for a loopback or otherwise protected link only.
 - TLS trust roots and client certificates belong to the host transport.
   `ca_bundle`, `client_cert` and `client_key` are refused at load rather
   than accepted and ignored. Mutual TLS to the service is the host's to
@@ -336,6 +338,9 @@ reusable password and the answer is the whole trust decision:
   `authorization`) after `prefix`. The entry must grant
   `read_secret:<secret>`, or startup fails naming the capability to add. A
   value that is empty at request time denies, and the password is not sent.
+  `header` cannot be one that request debug output prints in the clear
+  (`accept`, `content-length`, `content-type`, `host`, `user-agent`,
+  `x-request-id`).
 
 The service owns two properties Policy cannot check from its side of the
 transport. It must spend the same work on an unknown user as on a wrong

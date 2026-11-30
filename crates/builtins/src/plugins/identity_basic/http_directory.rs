@@ -33,18 +33,20 @@
 // work on both.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use praxis_policy_core::host::{HostServices, HttpRequestError, InitExtensions};
-use praxis_policy_core::http::HttpRequest;
+use praxis_policy_core::http::{HttpRequest, header_shown_in_debug};
 use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::secrets::SecretRef;
-use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use serde_json::error::Category;
 use zeroize::Zeroizing;
 
 use super::BasicCredential;
@@ -153,9 +155,10 @@ impl HttpUserConfig {
     ///
     /// # Errors
     ///
-    /// A URL that is not HTTPS without the cleartext opt-in, TLS material, an
-    /// empty or colliding field name, a zero timeout, a verification capacity
-    /// out of range, or a service credential that cannot be sent as a header.
+    /// A URL that is not HTTPS without the cleartext opt-in or names no host,
+    /// TLS material, an empty or colliding field name, a zero timeout, a
+    /// verification capacity out of range, or a service credential that
+    /// cannot be sent as a header.
     pub fn validate(&self) -> Result<(), String> {
         let url = self.url.to_ascii_lowercase();
         if !url.starts_with("https://") {
@@ -172,6 +175,14 @@ impl HttpUserConfig {
                         .to_owned(),
                 );
             }
+        }
+        let host = self.url.parse::<http::Uri>().ok();
+        if host
+            .as_ref()
+            .and_then(http::Uri::host)
+            .is_none_or(str::is_empty)
+        {
+            return Err(format!("`url` must name a host, got '{}'", self.url));
         }
         if self.ca_bundle.is_some() || self.client_cert.is_some() || self.client_key.is_some() {
             return Err(
@@ -243,6 +254,16 @@ impl ServiceAuthConfig {
         if self.secret.trim().is_empty() {
             return Err("`service_auth.secret` is empty".to_owned());
         }
+        // These are printed by the request's `Debug`, and `accept` and
+        // `content-type` would also replace the JSON negotiation this backend
+        // sets.
+        if header_shown_in_debug(&self.header) {
+            return Err(format!(
+                "`service_auth.header` cannot be `{}`: that header is printed in request debug \
+                 output, or is one this backend sets itself",
+                self.header
+            ));
+        }
         HttpRequest::get("https://localhost")
             .header(&self.header, &self.prefix)
             .map(|_| ())
@@ -277,8 +298,8 @@ impl HttpUserDirectory {
     ///
     /// Escaped straight into a zeroizing buffer sized for the worst case, so
     /// it never reallocates and leaves a copy behind. That is partial: the
-    /// transport gets its own copy as `Bytes`, and the host's header map
-    /// still holds the inbound credential.
+    /// transport may copy the bytes it sends, and the host's header map still
+    /// holds the inbound credential.
     fn body(&self, credential: &BasicCredential) -> Result<Zeroizing<Vec<u8>>, DirectoryError> {
         credential.password().verify_with(|password| {
             // The decoder admits only UTF-8, so this is unreachable in
@@ -343,7 +364,7 @@ impl HttpUserDirectory {
     /// The outbound request, complete before anything is sent.
     fn request(&self, credential: &BasicCredential) -> Result<HttpRequest, DirectoryError> {
         let body = self.body(credential)?;
-        let mut request = HttpRequest::post(&self.config.url, Bytes::copy_from_slice(&body))
+        let mut request = HttpRequest::post(&self.config.url, Bytes::from_owner(body))
             .timeout(Duration::from_secs(self.config.timeout_secs))
             .max_response_bytes(RESPONSE_MAX_BYTES)
             .header("content-type", "application/json")
@@ -372,13 +393,25 @@ impl HttpUserDirectory {
     /// Turn a 200 body into an outcome.
     fn read_response(&self, body: &[u8]) -> Result<Option<UserRecord>, DirectoryError> {
         // The parse error is not carried: it can quote the body.
-        let parsed: Value = serde_json::from_slice(body).map_err(|_may_quote_the_body| {
-            DirectoryError::Malformed("the response is not a JSON document".to_owned())
-        })?;
-        let Value::Object(mut object) = parsed else {
-            return Err(DirectoryError::Malformed(
-                "the response is not a JSON object".to_owned(),
-            ));
+        let mut object = match serde_json::from_slice::<UniqueObject>(body) {
+            Ok(UniqueObject(Some(object))) => object,
+            // Readers disagree on which of two repeated names wins, so a
+            // repeat is unreadable rather than resolved either way.
+            Ok(UniqueObject(None)) => {
+                return Err(DirectoryError::Malformed(
+                    "the response repeats a field name".to_owned(),
+                ));
+            },
+            Err(error) if error.classify() == Category::Data => {
+                return Err(DirectoryError::Malformed(
+                    "the response is not a JSON object".to_owned(),
+                ));
+            },
+            Err(_may_quote_the_body) => {
+                return Err(DirectoryError::Malformed(
+                    "the response is not a JSON document".to_owned(),
+                ));
+            },
         };
 
         // A missing verdict is unreadable rather than a refusal: defaulting it
@@ -397,20 +430,21 @@ impl HttpUserDirectory {
                 )));
             },
         };
-        if !valid {
-            return Ok(None);
-        }
 
+        // Read before the verdict is acted on, so a refusal carrying a
+        // malformed expiry is a failure rather than a cacheable refusal.
         let expires_at = match object.remove(&self.config.expires_at_field) {
             None => None,
-            Some(Value::String(text)) => {
-                Some(text.parse::<DateTime<Utc>>().map_err(|_unparsed| {
-                    DirectoryError::Malformed(format!(
-                        "`{}` is not an RFC 3339 timestamp",
-                        self.config.expires_at_field
-                    ))
-                })?)
-            },
+            Some(Value::String(text)) => Some(
+                DateTime::parse_from_rfc3339(&text)
+                    .map(|at| at.with_timezone(&Utc))
+                    .map_err(|_unparsed| {
+                        DirectoryError::Malformed(format!(
+                            "`{}` is not an RFC 3339 timestamp",
+                            self.config.expires_at_field
+                        ))
+                    })?,
+            ),
             // Null included: an expiry that is present and unreadable must not
             // read as "never expires".
             Some(_) => {
@@ -420,6 +454,9 @@ impl HttpUserDirectory {
                 )));
             },
         };
+        if !valid {
+            return Ok(None);
+        }
 
         let stripped = [
             valid_field.as_str(),
@@ -458,18 +495,22 @@ impl CredentialDirectory for HttpUserDirectory {
             .map_err(|_at_capacity| DirectoryError::Saturated)?;
 
         // Undelivered only: a verification that may have landed can have
-        // counted a failed login at the service.
-        let response = services
-            .http_request(request, RetryPolicy::undelivered_only())
-            .await
-            .map_err(|error| match error {
-                HttpRequestError::Unavailable(detail) => DirectoryError::Unavailable(format!(
-                    "no HTTP transport for the verification service: {detail}"
-                )),
-                HttpRequestError::Transport(error) => {
-                    DirectoryError::Unavailable(format!("{UNREACHABLE}: {error}"))
-                },
-            })?;
+        // counted a failed login at the service. The budget holds the retries
+        // to the one deadline `timeout_secs` promises.
+        let policy = RetryPolicy::undelivered_only()
+            .with_total_budget(Duration::from_secs(self.config.timeout_secs));
+        let response =
+            services
+                .http_request(request, policy)
+                .await
+                .map_err(|error| match error {
+                    HttpRequestError::Unavailable(detail) => DirectoryError::Unavailable(format!(
+                        "no HTTP transport for the verification service: {detail}"
+                    )),
+                    HttpRequestError::Transport(error) => {
+                        DirectoryError::Unavailable(format!("{UNREACHABLE}: {error}"))
+                    },
+                })?;
 
         match response.status {
             200 => self.read_response(&response.body),
@@ -519,6 +560,45 @@ impl CredentialDirectory for HttpUserDirectory {
 
     fn kind(&self) -> &'static str {
         KIND
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Private types
+// -----------------------------------------------------------------------------
+
+/// A top-level JSON object read without collapsing repeated names. `None`
+/// when a name repeats.
+struct UniqueObject(Option<HashMap<String, Value>>);
+
+impl<'de> Deserialize<'de> for UniqueObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(UniqueObjectVisitor)
+    }
+}
+
+struct UniqueObjectVisitor;
+
+impl<'de> Visitor<'de> for UniqueObjectVisitor {
+    type Value = UniqueObject;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = HashMap::new();
+        let mut repeated = false;
+        while let Some(name) = map.next_key::<String>()? {
+            // The rest is still consumed, so the document is checked whole.
+            if repeated || object.contains_key(&name) {
+                repeated = true;
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                object.insert(name, map.next_value::<Value>()?);
+            }
+        }
+        Ok(UniqueObject((!repeated).then_some(object)))
     }
 }
 
