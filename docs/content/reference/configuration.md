@@ -47,6 +47,7 @@ declared by a sink still produce warnings.
 | `audit_timeout_milliseconds` | `100` | maximum time per audit sink callback, in milliseconds |
 | `short_circuit_on_deny` | `true` | stop a hook's remaining plugins once one denies |
 | `route_cache_max_entries` | `10000` | dispatch-plan cache size |
+| `require_revocation` | `false` | fail the load if a route authenticates callers but has no revocation check; see [Revocation](#revocation) |
 
 ## What each scope accepts
 
@@ -56,15 +57,17 @@ its scope's set is a load error naming the scope and the set.
 | Scope | Keys |
 |---|---|
 | the document | `global`, `plugins`, `groups`, `routes`, `secrets`, `engine_settings` |
-| `global:` | `defaults`, `authentication`, `rate_limits`, `assertions`, `response`, `authorization`, `pdp`, `session_store`, `attribute_files` |
-| `global.defaults.<entity>:` | `description`, `metadata`, `plugins`, `authentication`, `rate_limits`, `assertions`, `response`, `authorization`, `args`, `result` |
+| `global:` | `defaults`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `pdp`, `session_store`, `attribute_files` |
+| `global.defaults.<entity>:` | `description`, `metadata`, `plugins`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `args`, `result` |
 | `groups.<name>:` | the same set as `global.defaults.<entity>:` |
-| `routes[]` | `tool`, `resource`, `prompt`, `llm`, `http`, `meta`, `groups`, `plugins`, `authentication`, `rate_limits`, `assertions`, `response`, `authorization`, `args`, `result` |
-| `engine_settings:` | `dispatch`, `plugin_timeout`, `audit_timeout_milliseconds`, `short_circuit_on_deny`, `route_cache_max_entries`, `effect_log_path`, `effect_log_compaction_threshold`, `capture_content_provenance`, `content_provenance_key`, `audit_stream_namespace` |
+| `routes[]` | `tool`, `resource`, `prompt`, `llm`, `http`, `meta`, `groups`, `plugins`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `args`, `result` |
+| `engine_settings:` | `dispatch`, `plugin_timeout`, `audit_timeout_milliseconds`, `short_circuit_on_deny`, `route_cache_max_entries`, `require_revocation`, `effect_log_path`, `effect_log_compaction_threshold`, `capture_content_provenance`, `content_provenance_key`, `audit_stream_namespace` |
 | an `authentication:` block | `steps`, `replace_inherited` |
 | an `authentication:` step | `name`, `config` |
 | a `rate_limits:` block | `steps`, `replace_inherited` |
 | a `rate_limits:` step | `name`, `config` |
+| a `revocation:` block | `steps`, `replace_inherited` |
+| a `revocation:` step | `name`, `config` |
 | an `assertions:` block | `request`, `response` |
 | an `assertions:` direction | `headers`, `strip`, `replace_inherited` |
 | an `assertions:` header entry | `name`, `from`, `members`, `on_missing`, `encode`, `allow_credential_target` |
@@ -332,6 +335,71 @@ like the other policy scopes. See
 must do, and [Rate Limiting](../guides/rate-limiting.md) for plugin settings and
 counter behavior.
 
+## Revocation
+
+`revocation:` lists the plugins that check whether a caller's credentials
+have been revoked since they were issued. You can set it in the same four
+places as `rate_limits:`, it accepts the same list and object forms, and the
+lists combine the same way, from `global:` down to the route.
+
+A step can carry its own `config:`, which is merged over the plugin's
+config, and the engine builds a separate instance of the plugin for that
+step. In the example below, every route caches answers for 10 seconds,
+`transfer_funds` asks the IdP on every call, and `/healthz` is not checked
+at all:
+
+```yaml
+plugins:
+  - name: kc-introspect
+    kind: oauth/introspection
+    hooks: [revocation.check]
+    capabilities: [perform_http, read_inbound_credentials]
+    config:
+      issuer: https://keycloak.example/realms/demo
+      introspection_endpoint: https://keycloak.example/realms/demo/protocol/openid-connect/token/introspect
+      client_id: ppe-introspect
+      client_secret_source: { kind: env_var, name: PPE_INTROSPECT_SECRET }
+      cache_ttl_seconds: 10
+
+global:
+  revocation: [kc-introspect]
+
+routes:
+  - tool: transfer_funds
+    revocation:
+      - name: kc-introspect
+        config: { cache_ttl_seconds: 0 }
+  - http: { path: /healthz }
+    revocation: { steps: [], replace_inherited: true }
+```
+
+The load fails if a listed plugin does not exist, does not declare the
+`revocation.check` hook, or is not set to `mode: sequential` and
+`on_error: fail`. The error message says which scope the step is in. A
+plugin whose only hook is `revocation.check` cannot be called from a
+`run(name)` step. Like the other policy keys, `revocation:` is not allowed
+under `dispatch: hooks`.
+
+How strict the check is depends on how you set it up:
+
+| Configuration | Effect |
+|---|---|
+| No `revocation:` block anywhere | Nothing changes. The hook is never called and the load reports nothing. |
+| Checkers on some routes, with `require_revocation: false` (the default) | Checks run where you listed them. For each route that authenticates callers but has no checker, the load raises the `revocation_partial_coverage` alarm. |
+| `require_revocation: true` | Those same routes fail the load. |
+| A route with `revocation: { steps: [], replace_inherited: true }` | The route opts out on purpose. The load raises `revocation_replaced_inherited` so the opt-out is visible. This is allowed even with `require_revocation: true`. |
+
+Requests that do not match any route are still checked, using the checkers
+from `global.revocation` and the default for their entity type. If
+`global.authentication` is set, those requests count as covered only when
+`global.revocation` lists a checker, because an entity default covers only
+its own entity type. Otherwise they are reported like an uncovered route,
+as `global (requests matching no route)`.
+
+[Identity](../guides/identity-delegation.md#revocation) covers where the checks run,
+which identities a checker has to cover, the denial codes, and the
+settings for `oauth/introspection`.
+
 ## Requests with no entity
 
 A request carrying no entity metadata resolves no route. It is denied
@@ -404,9 +472,12 @@ The optional `namespace` is sent as `X-Vault-Namespace` on login, renewal, and
 KV reads.
 
 In-cluster Vault (Kubernetes service DNS, RFC 1918) is refused by the
-bundled `HyperTransport` unless the host builds it with
-`with_allow_private_destinations`. A proxy injecting its own transport
-already chose an egress policy.
+bundled `HyperTransport` unless the host permits it with
+`with_private_destinations`, which names a host, its ports, and the networks it
+may resolve to. Every other private address stays refused, and link-local and
+cloud metadata addresses must each be named exactly. The list is host code: a
+policy document cannot extend it. `with_allow_private_destinations` permits all
+of them. A proxy injecting its own transport already chose an egress policy.
 
 <!-- validate: fragment -->
 ```yaml
@@ -497,6 +568,60 @@ Rotating the bytes behind an existing reference is unaffected: that is what
 A host that reloads by constructing a new engine, loading the document into it,
 and calling `initialize()` sees none of this, since nothing is resolved yet at
 load time.
+
+### Reading a secret from a plugin
+
+A plugin reads a declared value only when its own entry grants it by name,
+with one `read_secret:<name>` capability per value. Declaring a value in
+`secrets.values` grants it to nobody, and there is no capability granting every
+secret at once.
+
+<!-- validate: fragment -->
+```yaml
+secrets:
+  providers:
+    local: { kind: file, base_dir: /etc/ppe }
+  values:
+    verifier_token: { provider: local, ref: verifier.token }
+
+plugins:
+  - name: verifier
+    kind: example/verifier
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [perform_http, read_secret:verifier_token]
+```
+
+`example/verifier` stands for a kind the host registers. Among the builtins,
+`metadata/http` reads its `auth.secret` this way.
+
+The plugin asks for the value once, during initialization, and keeps the
+handle. A host's `refresh_secrets()` reaches that handle, so a rotated value
+takes effect without a restart. Rust plugin authors call
+`InitExtensions::resolve_secret(name)` from `initialize_with`.
+
+Two failures are reported separately, because they have different fixes. A
+plugin asking for a value its entry does not grant is told which
+`read_secret:` capability to add. A plugin granted a name that `secrets.values`
+does not declare is told to declare it. If the plugin's own entry lacks a value
+the plugin needs, its initialization fails either way, which stops startup.
+
+The grant is fixed for the life of a plugin instance. Changing one takes a new
+engine: build it, load the document, and call `initialize()`. Loading a document
+that declares the same plugin into a running engine is refused.
+
+A route that overrides a plugin's `capabilities` can narrow its secret grants
+but not widen them. The override replaces the whole list, so repeat each
+`read_secret:` grant the route still needs. A grant the plugin's own entry lacks
+is ignored, with a warning naming the plugin and the capability.
+
+A route that drops a grant runs its own instance of the plugin, initialized
+without that handle, because the shared instance already holds it. Loading warns
+about the drop. The instance is built on the route's first request, so a plugin
+that requires the value fails there rather than at startup, and the route denies
+unless a delegation or elicitation step sets `on_error: continue`.
+
+Identity and rate-limit plugins always run their own entry, which holds the
+secret. An override that drops a grant from one is refused at load.
 
 ### Per-plugin secret sources
 

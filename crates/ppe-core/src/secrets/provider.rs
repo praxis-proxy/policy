@@ -39,6 +39,16 @@ pub trait SecretProvider: Send + Sync {
     /// error must not carry the value, and must not carry the credentials the
     /// provider used to read it.
     async fn get_secret(&self, reference: &str) -> Result<Zeroizing<String>, SecretError>;
+
+    /// Whether the credential a value stands for changes only when its bytes
+    /// do.
+    ///
+    /// Return false when a value names a credential held elsewhere, which can
+    /// be replaced while the name stays the same. Consumers then reuse nothing
+    /// across requests on the strength of its generation.
+    fn tracks_rotation(&self) -> bool {
+        true
+    }
 }
 
 /// Builds providers of one kind from their config.

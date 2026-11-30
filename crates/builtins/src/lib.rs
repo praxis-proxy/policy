@@ -23,12 +23,14 @@
 //! | `api-key` | `plugins::identity_api_key` |
 //! | `basic` | `plugins::identity_basic`; password crypto is RustCrypto only |
 //! | `kubernetes-token-review` | `plugins::identity_kubernetes` |
+//! | `metadata-http` | `plugins::metadata_http` |
 //! | `crypto-rustcrypto` | RustCrypto SHA-256 and HMAC; on by default |
 //! | `fips` | OpenSSL FIPS SHA-256, shared by Policy, API-key and DPoP; no HMAC |
 //! | `oauth` | `plugins::delegator_oauth` |
 //! | `elicitation-ciba` | `plugins::elicitation_ciba` |
 //! | `quota/limitador` | `plugins::quota` |
 //! | `ratelimit/limitador` | `plugins::ratelimit` |
+//! | `oauth-introspection` | `plugins::oauth_introspection` |
 //! | `cedar` | `pdps::cedar_direct` |
 //! | `cel` | `pdps::cel` |
 //! | `kubernetes-sar` | `pdps::kubernetes_sar`; implies `cel` |
@@ -53,6 +55,11 @@ compile_error!("api-key requires crypto-rustcrypto or fips");
     not(any(feature = "crypto-rustcrypto", feature = "fips"))
 ))]
 compile_error!("kubernetes-token-review requires crypto-rustcrypto or fips");
+#[cfg(all(
+    feature = "oauth-introspection",
+    not(any(feature = "crypto-rustcrypto", feature = "fips"))
+))]
+compile_error!("oauth-introspection requires crypto-rustcrypto or fips");
 #[cfg(all(feature = "jwt", feature = "jwt-openssl-fips"))]
 compile_error!("select one JWT backend: jwt or jwt-openssl-fips");
 #[cfg(all(feature = "jwt-openssl-fips", not(feature = "fips")))]
@@ -113,5 +120,9 @@ pub fn bundled_crypto_capabilities() -> Vec<BundledCryptoCapability> {
     ]
 }
 
-#[cfg(any(feature = "valkey", feature = "elicitation-ciba"))]
+#[cfg(any(
+    feature = "valkey",
+    feature = "elicitation-ciba",
+    feature = "oauth-introspection"
+))]
 mod env_secret;

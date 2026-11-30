@@ -11,9 +11,11 @@ name it by `kind`.
 |---|---|---|---|
 | `identity/jwt` | identity | `jwt` | Resolve a subject from a verified JWT, with configurable claim mapping. See [Identity](../apl/identity.md). |
 | `identity/api-key` | identity | `api-key` | Resolve an API key against a file or HTTP directory. See [Recipe 7](../guides/identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory). |
+| `metadata/http` | metadata source | `metadata-http` | Fetch bounded JSON or text policy facts through the host HTTP transport. See [Fetched Metadata](../apl/metadata.md#builtin-http-source). |
 | `delegator/oauth` | delegator | `oauth` | RFC 8693 token exchange, with optional caching. See [Delegation](../apl/delegation.md). |
 | `delegator/vault` | delegator | `delegator-vault` | Resolve caller-scoped or workload-owned downstream credentials from Vault KV v2. See [Vault delegation recipes](../guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential). |
 | `elicitation/ciba` | elicitation | `elicitation-ciba` | OIDC CIBA human approval. See [Elicitation](../apl/elicitation.md). |
+| `oauth/introspection` | identity resolver, revocation checker | `oauth-introspection` | Ask the issuer through RFC 7662 introspection about a token: authenticate it, typically an opaque one, under `authentication:`, or check each resolved identity's token is still active under `revocation:`. See [Recipe 13](../guides/identity-delegation.md#recipe-13-an-opaque-oauth-token-authenticated-by-introspection). |
 | `cedar-direct` | decision point | `cedar` | Evaluate Cedar policy (dialect `cedar`). |
 | `cel` | decision point | `cel` | Evaluate CEL expressions (dialect `cel`). |
 | `kubernetes-sar` | decision point | `kubernetes-sar` | Ask the Kubernetes API server with a SubjectAccessReview (step `pdp(kubernetes-sar)`). Needs the host HTTP transport. See [Kubernetes authorization](../apl/pdp.md#kubernetes-authorization). |
@@ -64,16 +66,18 @@ praxis-policy = { version = "0.7.0", features = ["jwt", "cedar"] }
 
 | Feature | Pulls in |
 |---|---|
-| `builtins` | all thirteen below: `jwt`, `api-key`, `basic`, `kubernetes-token-review`, `oauth`, `delegator-vault`, `elicitation-ciba`, `cedar`, `cel`, `kubernetes-sar`, `opa`, `valkey`, `secrets-vault`. `basic` is unreleased: it is on `main` and not in 0.6.0, so a host pinned to a published version cannot select it yet |
+| `builtins` | all fifteen below: `jwt`, `api-key`, `basic`, `kubernetes-token-review`, `metadata-http`, `oauth`, `delegator-vault`, `elicitation-ciba`, `oauth-introspection`, `cedar`, `cel`, `kubernetes-sar`, `opa`, `valkey`, `secrets-vault`. `basic` is unreleased: it is on `main` and not in 0.6.0, so a host pinned to a published version cannot select it yet |
 | `jwt` | `identity/jwt`, verified with AWS-LC |
 | `jwt-openssl-fips` | `identity/jwt` and DPoP, verified with system OpenSSL under the FIPS provider. Requires `fips`; cannot be combined with `jwt`. HMAC (HS256, HS384, HS512) and EdDSA are refused at config load |
 | `api-key` | `identity/api-key` |
 | `basic` | `identity/basic`, and the argon2, bcrypt and sha-crypt verifiers it carries. Unreleased; track `main` to use it |
 | `kubernetes-token-review` | `identity/kubernetes-token-review` |
+| `metadata-http` | `metadata/http` |
 | `fips` | OpenSSL FIPS SHA-256 for Policy's shared hashing, used by the engine and API-key. Needs no identity builtin. Keyed content provenance is rejected because it requires HMAC. Select with `default-features = false`; other crypto-using builtins are reported and make the profile unsafe. |
 | `oauth` | `delegator/oauth` |
 | `delegator-vault` | `delegator/vault` |
 | `elicitation-ciba` | `elicitation/ciba` |
+| `oauth-introspection` | `oauth/introspection`. Hashes its cache keys with Policy's shared SHA-256, so it is safe under `fips` |
 | `cedar` | the `cedar-direct` decision point |
 | `cel` | the `cel` decision point |
 | `kubernetes-sar` | the `kubernetes-sar` decision point; implies `cel` |

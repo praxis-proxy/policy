@@ -139,6 +139,7 @@ pub struct MetadataCalloutAuditEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     breaker_transition: Option<MetadataCircuitBreakerTransition>,
     cache: MetadataCacheDisposition,
+    cache_key_exemptions: u32,
     credential_interpolation: bool,
     instance: String,
     rejected_key_count: u32,
@@ -211,6 +212,14 @@ impl MetadataCalloutAuditEvent {
         self
     }
 
+    /// Record how many template references this evaluation's cache key does not
+    /// cover.
+    #[must_use]
+    pub const fn with_cache_key_exemptions(mut self, exemptions: u32) -> Self {
+        self.cache_key_exemptions = exemptions;
+        self
+    }
+
     /// Attach bounded structural response counts, never response values.
     #[must_use]
     pub const fn with_response_counts(mut self, nodes: u32, rejected_keys: u32) -> Self {
@@ -229,6 +238,12 @@ impl MetadataCalloutAuditEvent {
     #[must_use]
     pub const fn cache(&self) -> MetadataCacheDisposition {
         self.cache
+    }
+
+    /// How many template references the cache key does not cover.
+    #[must_use]
+    pub const fn cache_key_exemptions(&self) -> u32 {
+        self.cache_key_exemptions
     }
 
     /// Normalized source error code, when the operation failed.
@@ -271,6 +286,7 @@ impl MetadataCalloutAuditEvent {
             authority,
             breaker_transition: None,
             cache,
+            cache_key_exemptions: 0,
             credential_interpolation: false,
             instance: instance.into(),
             rejected_key_count: 0,
@@ -379,6 +395,7 @@ mod tests {
             StatusCode::OK,
         )
         .with_breaker_transition(MetadataCircuitBreakerTransition::ClosedToOpen)
+        .with_cache_key_exemptions(3)
         .with_credential_interpolation()
         .with_response_counts(17, 2);
 
@@ -391,6 +408,7 @@ mod tests {
                 "authority": "metadata.example:8443",
                 "breaker_transition": "closed_to_open",
                 "cache": "miss",
+                "cache_key_exemptions": 3,
                 "credential_interpolation": true,
                 "instance": "account",
                 "outcome": "success",
@@ -432,6 +450,7 @@ mod tests {
             json!({
                 "authority": "metadata.example:8443",
                 "cache": "miss",
+                "cache_key_exemptions": 0,
                 "credential_interpolation": false,
                 "error_code": "metadata.timeout",
                 "instance": "account",

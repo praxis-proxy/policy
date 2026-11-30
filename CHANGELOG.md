@@ -31,6 +31,83 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   and needs the host HTTP transport.
   ([#214](https://github.com/praxis-proxy/policy/issues/214))
 
+- **Named private destinations.** `HyperTransport::with_private_destinations`
+  permits listed hosts, ports, and networks while every other private address
+  stays refused. `PrivateDestinations` is available to hosts that inject their
+  own transport.
+  ([#209](https://github.com/praxis-proxy/policy/issues/209))
+
+- **Secret rotation observers.** `SecretRef::observe_rotation` announces a
+  rotation before the new value is readable, and
+  `SecretProvider::tracks_rotation` lets a provider say that its values do not
+  identify a credential.
+  ([#253](https://github.com/praxis-proxy/policy/issues/253))
+
+- **HTTP metadata source.** The `metadata-http` feature registers
+  `kind: metadata/http`, which builds static-authority GET and POST requests
+  from capability-filtered policy context through the host HTTP transport.
+  Context-specific encoding, method-safe retries within a total budget, strict
+  status and media checks, duplicate-aware JSON parsing, and hard byte and
+  structural ceilings keep acquired facts bounded and atomic. Bearer,
+  custom-header, and Basic authentication attach a granted top-level secret and
+  follow its rotation. An optional bounded cache partitions responses by
+  principal, tenant, and credential. Callout audit events report
+  `cache_key_exemptions`, and `AcquiredFacts::with_cache` stamps how an
+  evaluation obtained a record.
+  ([#248](https://github.com/praxis-proxy/policy/issues/248),
+  [#249](https://github.com/praxis-proxy/policy/issues/249),
+  [#250](https://github.com/praxis-proxy/policy/issues/250),
+  [#251](https://github.com/praxis-proxy/policy/issues/251),
+  [#252](https://github.com/praxis-proxy/policy/issues/252),
+  [#372](https://github.com/praxis-proxy/policy/issues/372))
+
+- **Revocation checks.** A new `revocation:` list names plugins on the
+  `revocation.check` hook that check whether a caller's credentials have
+  been revoked. It can be set at `global:`, `global.defaults.<entity>:`,
+  `groups.<name>:` and on routes, and combines the same way as
+  `rate_limits:`. The engine runs the checks on every `Pre` and `Post` hook,
+  before and after the request's policy pipeline and before the response
+  goes back, so hosts call nothing new. A checker denies with `auth.revoked`
+  or `auth.revocation_unavailable`, or vouches for the identities it
+  confirmed with the issuer. A request is denied if any of its identities
+  was not vouched for. Checkers must use `mode: sequential` and
+  `on_error: fail`. Configurations without a `revocation:` block behave as
+  before. Setting `engine_settings.require_revocation` makes a route that
+  authenticates callers but has no checker fail the load, instead of only
+  raising `revocation_partial_coverage`.
+  ([#205](https://github.com/praxis-proxy/policy/issues/205))
+- **`oauth/introspection` checker.** The `oauth-introspection`
+  feature, part of `builtins`, asks the issuer through RFC 7662
+  introspection whether a JWT from the configured `issuer` is still active.
+  Answers can be cached with `cache_ttl_seconds`, which defaults to `0`, so
+  every check is a live call. A cached answer never outlives the response's
+  `exp`. The cache key is the token's SHA-256 from
+  Policy's shared hashing, so the feature works under `fips`. It
+  authenticates with `client_secret_basic`, form-encoding the client ID and
+  secret first as RFC 6749 section 2.3.1 requires.
+- **`oauth/introspection` identity resolver.** With an `identity:` block
+  and the `identity.resolve` hook, the same plugin authenticates a bearer
+  token, typically an opaque one, by introspecting it. An active answer is
+  checked against `exp`, `nbf`, `iss` and, when configured, `audiences`,
+  then mapped onto the slot `identity.role` names through the shared claim
+  mapper, by default with `identity/jwt`'s `standard` map. The token is kept
+  with its issuer recorded, so the same plugin under `revocation:` covers
+  it, and both hooks share one cache. A JWT naming another issuer is
+  declined without being sent. New denial codes: `auth.token_inactive` and
+  `auth.introspection_unavailable`. A route cannot yet combine it with
+  `identity/jwt` on one header; see
+  [#379](https://github.com/praxis-proxy/policy/issues/379).
+  ([#378](https://github.com/praxis-proxy/policy/issues/378))
+- **`form_urlencode_component`.** `praxis_policy_core::http` exposes the
+  per-value encoder `form_urlencode` already used, for callers building an
+  RFC 6749 Basic credential.
+- **`RawInboundToken::issuer`.** A resolver can record the issuer that
+  vouched for a token with `RawInboundToken::with_issuer`. It is serialized
+  and shown in `Debug`; the token still is not. The introspection checker
+  sends a token to its endpoint when the recorded issuer is its own, so an
+  opaque token can be checked, and never when the recorded issuer is
+  another, whatever a JWT's `iss` says.
+
 - **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
   and `Extensions::with_invocation_deadline` let the embedding propagate the
   gateway invocation budget through nested metadata dispatch. Stable metadata
@@ -100,6 +177,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 [RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
 [What Basic asks of the host]: docs/content/reference/builtins.md#what-basic-asks-of-the-host
 
+- **Plugin-facing secret reads.** A plugin whose entry declares
+  `read_secret:<name>` can exchange that name for a `SecretRef` during
+  `initialize_with`, through the new `InitExtensions::resolve_secret`. One grant
+  covers one declared value. A missing grant and a grant naming nothing in
+  `secrets.values` fail as distinct `SecretAccessError` variants, each naming
+  its fix. `SecretRef::fixed` is now public under the `test-util` feature, so
+  plugin tests can grant a secret without a provider behind it.
+  ([#384](https://github.com/praxis-proxy/policy/pull/384))
+
 ### Changed
 
 - **Per-result PDP cacheability.** `PdpDecision` adds `cacheable`; Rust
@@ -108,6 +194,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   SubjectAccessReview outage fallback allows apply to the current request
   without suppressing subsequent reviews after recovery. Valid Kubernetes
   Allow and Deny answers remain cacheable.
+
+- **Route capability overrides on delegation and elicitation plugins.** A
+  route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
+  elicitation steps, which ignored it. An override that drops a `read_secret:`
+  grant from an identity or rate-limit plugin is refused at load.
+  Plugin instances built for route overrides are now shut down, with the engine
+  or once a rebuilt route stops using them. ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 - **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
   attempt, shrinks later attempt budgets, and returns
@@ -121,6 +214,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   and a gateway integration guide, and update links and documentation test
   fixtures to use the new page paths.
   ([#362](https://github.com/praxis-proxy/policy/pull/362))
+
+- **Breaking for Rust callers:** `EngineSettings` adds `require_revocation`,
+  and `GlobalConfig`, `PolicyGroup` and `RouteEntry` each add `revocation`;
+  exhaustive struct literals must initialize them or use
+  `..Default::default()`, and exhaustive destructuring must name the fields
+  or use `..`. `ConfigScope` adds `Revocation` and `RevocationStep`, and
+  `RouteResolutionError` adds `RevocationUnavailable`; downstream exhaustive
+  matches must handle the new variants. `RawInboundToken` adds `issuer`;
+  build it with `RawInboundToken::new`, or initialize the field in an
+  exhaustive literal. All of these are also reachable
+  through the `praxis_policy` facade's crate re-exports.
+  ([#205](https://github.com/praxis-proxy/policy/issues/205))
 
 - **Breaking for Rust callers:** `MetadataFetchOutcome` adds `metadata`,
   `cedar_metadata`, and `metadata_provenance`; `HeaderEntry` and
@@ -159,7 +264,47 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   other engine-backed features.
   ([#214](https://github.com/praxis-proxy/policy/issues/214))
 
+### Fixed
+
+- **Revocation unavailability has a consistent status.** Engine-generated
+  unavailable denials carry HTTP and protocol status 503, including failed
+  and skipped checkers and identities left uncovered.
+
+- **Selected revocation checkers cannot be silently skipped.** If a host
+  disables a checker between route selection and executor dispatch, an
+  otherwise allowed request is denied with `auth.revocation_unavailable`.
+  This holds even when another checker vouched for every identity.
+
+- **Introspection cache expiry follows the wall clock.** Cached answers are
+  checked against their absolute `exp` on every use, so a suspend or clock
+  adjustment cannot extend their validity. Expired answers are refreshed,
+  concurrent lookups share the refresh, and failed refreshes are not cached.
+
+- **A replaced identity no longer keeps the previous identity's token.**
+  When a later `identity.resolve` plugin replaced a slot without storing a
+  token of its own, such as an API-key resolver after a JWT one, the earlier
+  identity's raw token stayed under that slot's role. A delegator exchanging
+  the user's token, or a revocation checker, then acted on the first
+  caller's credential for the second. A token now belongs to the identity
+  its slot held when the token was stored. When a later resolver changes
+  that slot in any way, the token is dropped unless the resolver stores it
+  again with the new `IdentityPayload::supply_inbound_token`, or stores a
+  different one. The whole slot is compared, so the same ID from two
+  authorities, such as a JWT `sub` and an API key's subject, counts as a
+  change. `identity/jwt` stores its token through `supply_inbound_token`, so
+  a second JWT resolver that maps the same token to a new subject keeps it.
+  A resolver outside this repository that edits a slot after `identity/jwt`
+  and still needs the token must store it again the same way.
+  `IdentityPayload::merge` applies the same rule. `SubjectExtension`,
+  `ClientExtension` and `WorkloadIdentity` now implement `PartialEq` and
+  `Eq`.
+
 ### Security
+
+- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
+  shows only the URL scheme and host. User-info, paths, and queries can carry
+  interpolated credentials.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385))
 
 - **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
   expression and type information without serializing metadata values,
