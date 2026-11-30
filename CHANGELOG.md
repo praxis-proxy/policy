@@ -234,6 +234,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Revocation unavailability has a consistent status.** Engine-generated
+  unavailable denials carry HTTP and protocol status 503, including failed
+  and skipped checkers and identities left uncovered.
+
 - **Selected revocation checkers cannot be silently skipped.** If a host
   disables a checker between route selection and executor dispatch, an
   otherwise allowed request is denied with `auth.revocation_unavailable`.

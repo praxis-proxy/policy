@@ -139,15 +139,7 @@ impl RouteResolutionError {
                 serde_json::json!(503),
             )]))
             .with_proto_error_code(503),
-            Self::RevocationUnavailable => crate::error::PluginViolation::new(
-                crate::revocation::REVOCATION_UNAVAILABLE_CODE,
-                crate::revocation::REVOCATION_UNAVAILABLE_REASON,
-            )
-            .with_details(std::collections::HashMap::from([(
-                DETAIL_HTTP_STATUS.to_owned(),
-                serde_json::json!(503),
-            )]))
-            .with_proto_error_code(503),
+            Self::RevocationUnavailable => crate::revocation::unavailable(),
         }
     }
 }

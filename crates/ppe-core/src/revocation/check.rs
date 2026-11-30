@@ -29,6 +29,8 @@ use crate::hooks::HookPhase;
 /// underlying failure, so they are replaced before reaching the caller.
 const EXECUTION_FAILURE_CODES: [&str; 3] = ["plugin_error", "plugin_timeout", "plugin_panic"];
 
+const UNAVAILABLE_STATUS: i64 = 503;
+
 // -----------------------------------------------------------------------------
 // Check Points
 // -----------------------------------------------------------------------------
@@ -82,10 +84,7 @@ pub(crate) fn skipped_checkers(
             selected,
             executed, "a selected revocation checker did not run; denying request"
         );
-        return Some(PluginViolation::new(
-            REVOCATION_UNAVAILABLE_CODE,
-            REVOCATION_UNAVAILABLE_REASON,
-        ));
+        return Some(unavailable());
     }
     None
 }
@@ -168,8 +167,13 @@ fn caller_facing(violation: PluginViolation, check_point: CheckPoint) -> PluginV
 }
 
 /// The violation for a revocation status that could not be established.
-fn unavailable() -> PluginViolation {
+pub(crate) fn unavailable() -> PluginViolation {
     PluginViolation::new(REVOCATION_UNAVAILABLE_CODE, REVOCATION_UNAVAILABLE_REASON)
+        .with_details(std::collections::HashMap::from([(
+            "http.status".to_owned(),
+            serde_json::json!(UNAVAILABLE_STATUS),
+        )]))
+        .with_proto_error_code(UNAVAILABLE_STATUS)
 }
 
 #[cfg(test)]
@@ -408,6 +412,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_engine_denials_report_service_unavailable() {
+        for (behavior, disable) in [
+            ("{ fail: true }", false),
+            ("{ vouch: [client] }", false),
+            ("{ vouch: [subject, client] }", true),
+        ] {
+            let (engine, _) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", behavior)
+            ))
+            .await;
+            if disable {
+                engine.get_plugin("kc").expect("registered").disable();
+            }
+
+            let denied = check(&engine, both_slots()).await.expect("unavailable");
+
+            assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "{behavior}");
+            assert_eq!(
+                denied.proto_error_code,
+                Some(503),
+                "host status for {behavior}"
+            );
+            assert_eq!(
+                denied.details,
+                HashMap::from([("http.status".to_owned(), serde_json::json!(503))]),
+                "only the status is exposed for {behavior}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_checker_disabled_after_selection_cannot_be_skipped() {
         for disable_all in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -457,9 +493,15 @@ mod tests {
 
             assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "skipped checker");
             assert_eq!(denied.reason, REVOCATION_UNAVAILABLE_REASON, "fixed reason");
-            assert!(
-                denied.details.is_empty(),
-                "no checker detail reaches the caller"
+            assert_eq!(
+                denied.proto_error_code,
+                Some(503),
+                "the skipped checker has the same wire status as a disabled checker"
+            );
+            assert_eq!(
+                denied.details,
+                HashMap::from([("http.status".to_owned(), serde_json::json!(503))]),
+                "only the status reaches the caller"
             );
             assert_eq!(
                 calls.load(Ordering::Acquire),

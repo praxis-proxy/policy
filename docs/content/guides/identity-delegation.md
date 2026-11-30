@@ -1688,8 +1688,11 @@ engine denies with `auth.revocation_unavailable`, even if the remaining
 checkers vouched for every identity.
 
 Both codes come with a fixed reason, "credential revoked" or "revocation
-status unavailable", and no details. Hosts pass a violation's reason and
-details back to the caller, so anything more specific, such as the
+status unavailable", and no upstream details. Engine-generated unavailable
+denials carry `http.status: 503` and protocol error code `503` consistently,
+whether a checker is missing, skipped, fails, or leaves an identity uncovered.
+Hosts pass a violation's reason and details back to the caller, so anything
+more specific, such as the
 endpoint or the upstream error, goes to the log instead. If a checker
 denies with any other code, the request is still denied and the engine
 logs a warning. Checkers run one at a time in the order they are listed,
