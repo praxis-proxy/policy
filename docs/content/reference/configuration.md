@@ -562,8 +562,14 @@ A value that fails to re-read keeps its last-good bytes, so a backend
 outage after startup degrades to a possibly-stale credential rather than
 to none. The report omits pending failures superseded by a newer outcome
 for the same binding. Failures that remain current are reported and keep
-the provider unhealthy. The interval a host picks is therefore the upper
-bound on how long a revoked credential stays in use.
+the provider unhealthy. `RefreshReport::is_ok()` means that the report contains
+no failures; a retired or superseded pass may still be incomplete. Check
+`is_complete(expected_bindings)` with the number of values declared by the
+configuration of the store refreshed when every outcome is required.
+
+The interval sets the time between refresh attempts. Failed or missing reads
+retain the last-good credential for as long as those failures continue. A host
+requiring a staleness limit must enforce one using provider health.
 
 `PolicyEngine::secrets_last_success(provider)` is the staleness signal to
 alarm on: the gap between it and now is how long the credentials in memory
@@ -601,9 +607,11 @@ publication; a failed read leaves the whole replacement unapplied. Provider
 settings changes rebuild that provider. Unchanged bindings retain their cells,
 so existing `SecretRef` handles see later refreshes without resetting their
 generations. Handles for a removed or repointed binding stay on their old
-binding; obtain a new handle for its replacement. Assertions evaluated with
-the replacement store use its resolved values as soon as it is published,
-including while retained handles are being updated.
+binding. Plugins acquire handles during `initialize_with`, which secret reload
+does not rerun. Initialize a new engine with the replacement declarations to
+start its plugins with replacement handles. Assertions evaluated with the
+replacement store use its resolved values as soon as it is published, including
+while retained handles are being updated.
 
 ```rust
 use praxis_policy::SecretsConfig;
