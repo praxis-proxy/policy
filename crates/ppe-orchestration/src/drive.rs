@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
@@ -32,14 +33,20 @@ thread_local! {
 /// ```
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let _driven = CallerDriven::enter();
-    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let notify = Arc::new(Notify {
+        thread: thread::current(),
+        woken: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&notify));
     let mut cx = Context::from_waker(&waker);
     let mut future = pin!(future);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return output;
         }
-        thread::park();
+        while !notify.woken.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
     }
 }
 
@@ -71,15 +78,22 @@ pub(crate) fn runtime() -> Option<tokio::runtime::Handle> {
     }
 }
 
-struct Unpark(Thread);
+/// One [`block_on`] call's wake. The thread has a single park token, which a
+/// nested call can consume; the flag records the wake for this call alone, so
+/// a token taken by another call cannot strand it.
+struct Notify {
+    thread: Thread,
+    woken: AtomicBool,
+}
 
-impl Wake for Unpark {
+impl Wake for Notify {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+        self.woken.store(true, Ordering::Release);
+        self.thread.unpark();
     }
 }
 

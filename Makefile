@@ -222,7 +222,9 @@ assert_no_tokio = status=0; out="$$($(1) -i tokio 2>&1)" || status=$$?; \
 # The build therefore names one, through the facade so every default member
 # that forwards a backend gets it. Scope is default-members: `ppe-benches` and
 # the suites under tests/ are unpublished async harnesses and keep Tokio as a
-# normal dependency.
+# normal dependency. Core's suite runs here too: a test that asserts Tokio's
+# behaviour (detached work, cancelling timeouts, overlapping branches) is
+# gated on `tokio`, and everything else runs on the calling thread.
 NO_TOKIO_SELECTION := --no-default-features --features praxis-policy/crypto-rustcrypto
 
 .PHONY: check-no-tokio
@@ -232,13 +234,17 @@ check-no-tokio:
 	@$(call assert_no_tokio,$(CARGO) tree --locked $(NO_TOKIO_SELECTION) -e normal$(,)build,Cargo.lock)
 	@$(CARGO) clippy --locked $(NO_TOKIO_SELECTION) --lib -- -D warnings
 	@$(CARGO) test --locked -p praxis-policy-orchestration --no-default-features
+	@$(CARGO) test --locked -p praxis-policy-core --no-default-features \
+		--features crypto-rustcrypto,test-util
 	@echo "Workspace builds without Tokio in its normal and build graph"
 
 # A plain synchronous host outside the workspace's feature unification. Its
 # tests run the public blocking lifecycle on RustCrypto. FIPS is built and its
 # graph checked; the lifecycle needs a FIPS provider, so `test-fips-provider`
-# runs it. Normal and build edges are checked apart from dev edges, so a
-# test-only Tokio cannot hide behind, or be mistaken for, a production one.
+# runs it. The production graph (normal and build edges) is checked on its
+# own, then the test graph adds dev edges. `-e dev` alone would show only the
+# root's dev-dependencies, not what those depend on, so the test graph names
+# all three kinds.
 SYNC_CONSUMER_MANIFEST := tests/consumers/sync/Cargo.toml
 SYNC_CONSUMER_LOCK := tests/consumers/sync/Cargo.lock
 
@@ -248,12 +254,12 @@ check-sync-consumer:
 	@for features in crypto-rustcrypto fips; do \
 		$(CRYPTO_CONSUMER_CARGO) clippy --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked \
 			--no-default-features --features "$$features" --all-targets -- -D warnings || exit 1; \
-		for edges in normal$(,)build dev; do \
+		for edges in normal$(,)build normal$(,)build$(,)dev; do \
 			$(call assert_no_tokio,$(CARGO) tree --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked \
 				--no-default-features --features "$$features" -e "$$edges",$(SYNC_CONSUMER_LOCK)); \
 		done; \
 	done
-	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,3)
+	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,5)
 	@echo "Synchronous consumer lifecycle and Tokio-free graph passed"
 
 .PHONY: check-fips-graph
@@ -400,7 +406,7 @@ test-fips-provider:
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
 		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),12)
 	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) \
-		--locked --no-default-features --features fips --lib,3)
+		--locked --no-default-features --features fips --lib,5)
 
 .PHONY: clean
 clean:

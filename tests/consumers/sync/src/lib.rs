@@ -19,7 +19,7 @@ mod tests {
     use policy::praxis_policy_core::extensions::MetaExtension;
     use policy::prelude::{
         CmfHook, Extensions, HookHandler, MessagePayload, Plugin, PluginConfig, PluginContext,
-        PluginError, PluginFactory, PluginInstance, PluginResult, TypedHandlerAdapter,
+        PluginError, PluginFactory, PluginInstance, PluginMode, PluginResult, TypedHandlerAdapter,
     };
     use policy::{AplOptions, DispatchCache, MemorySessionStore, PolicyEngine, register_apl};
 
@@ -45,6 +45,21 @@ routes:
         - "run(counter)"
 "#;
 
+    const FIRE_AND_FORGET_RELOAD: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: late
+    kind: counter
+    hooks: [cmf.tool_pre_invoke]
+    mode: fire_and_forget
+routes:
+  - tool: late
+    authorization:
+      pre_invocation:
+        - "run(late)"
+"#;
+
     // -------------------------------------------------------------------------
     // Tests
     // -------------------------------------------------------------------------
@@ -62,7 +77,9 @@ routes:
         );
         assert_eq!(host.pdp.calls(), 1, "the PDP step must run once");
         assert_eq!(host.plugin_calls(), 1, "the plugin step must run once");
-        host.engine.shutdown_blocking();
+        host.engine
+            .shutdown_blocking()
+            .expect("a sync host has no async work to drain");
     }
 
     #[test]
@@ -78,7 +95,9 @@ routes:
             0,
             "a deny stops the route before the plugin"
         );
-        host.engine.shutdown_blocking();
+        host.engine
+            .shutdown_blocking()
+            .expect("a sync host has no async work to drain");
     }
 
     #[test]
@@ -99,6 +118,64 @@ routes:
         assert!(
             err.to_string().contains("counter") && err.to_string().contains("audit"),
             "the error names the plugin and the sync alternative: {err}"
+        );
+    }
+
+    #[test]
+    fn a_reload_cannot_add_fire_and_forget_work_and_keeps_the_previous_policy() {
+        let host = Host::start(POLICY);
+        let err = host
+            .engine
+            .load_config_yaml(FIRE_AND_FORGET_RELOAD)
+            .expect_err("an initialized sync engine cannot take fire-and-forget work");
+
+        assert!(
+            err.to_string().contains("fire_and_forget"),
+            "refused for the mode, not another reason: {err}"
+        );
+        assert!(
+            host.call("allowed").continue_processing,
+            "the previous policy still evaluates"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            1,
+            "the previous plugin still runs inline"
+        );
+    }
+
+    #[test]
+    fn a_registration_cannot_add_fire_and_forget_work_and_keeps_the_previous_policy() {
+        let host = Host::start(POLICY);
+        let config = PluginConfig {
+            name: "late".to_owned(),
+            kind: "counter".to_owned(),
+            hooks: vec!["cmf.tool_pre_invoke".to_owned()],
+            mode: PluginMode::FireAndForget,
+            ..Default::default()
+        };
+        let plugin = Arc::new(Counter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            cfg: config.clone(),
+        });
+
+        let err = host
+            .engine
+            .register_handler::<CmfHook, Counter>(plugin, config)
+            .expect_err("an initialized sync engine cannot take fire-and-forget work");
+
+        assert!(
+            err.to_string().contains("fire_and_forget"),
+            "refused for the mode, not another reason: {err}"
+        );
+        assert!(
+            host.call("allowed").continue_processing,
+            "the previous policy still evaluates"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            1,
+            "the previous plugin still runs inline"
         );
     }
 

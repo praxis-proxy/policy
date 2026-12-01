@@ -762,6 +762,41 @@ mod caller_thread_tests {
         assert_eq!(refused, (false, true), "work comes back unstarted");
     }
 
+    #[test]
+    fn a_nested_block_on_does_not_consume_the_outer_wake() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut polled = false;
+            let out = block_on(futures::future::poll_fn(move |cx| {
+                if polled {
+                    return std::task::Poll::Ready("outer done");
+                }
+                polled = true;
+                let outer = cx.waker().clone();
+                let mut inner_polled = false;
+                block_on(futures::future::poll_fn(move |inner_cx| {
+                    if inner_polled {
+                        return std::task::Poll::Ready(());
+                    }
+                    inner_polled = true;
+                    outer.wake_by_ref();
+                    inner_cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }));
+                std::task::Poll::Pending
+            }));
+            let _ = done_tx.send(out);
+        });
+
+        let out = done_rx.recv_timeout(Duration::from_secs(5));
+
+        assert_eq!(
+            out,
+            Ok("outer done"),
+            "the outer future must complete from its own wake"
+        );
+    }
+
     #[cfg(feature = "tokio")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_blocking_call_inside_a_runtime_stays_on_the_caller_thread() {

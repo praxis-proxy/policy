@@ -51,6 +51,7 @@ fn plugin_fault_catalog_every_dispatch_mode_has_a_non_allow_cell() {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn plugin_fault_catalog_asserts_the_safe_verdict() {
     let tracker = praxis_policy_core::executor::Background::default();
@@ -166,6 +167,7 @@ fn test_payload() -> Box<dyn PluginPayload> {
 /// I4 outside concurrent: ignore and disable must not halt serial, transform,
 /// or audit, and disable must trip the circuit breaker. Concurrent already
 /// has the nine-cell matrix in `executor.rs`.
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn plugin_ignore_and_disable_do_not_halt_serial_transform_or_audit() {
     let tracker = praxis_policy_core::executor::Background::default();

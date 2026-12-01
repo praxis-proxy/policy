@@ -37,7 +37,7 @@ use praxis_policy::prelude::{CmfHook, Extensions, Message, MessagePayload, Role}
 use praxis_policy::praxis_policy_core::extensions::MetaExtension;
 use praxis_policy::{AplOptions, PolicyEngine, register_apl};
 
-fn run(policy: &str) -> Result<bool, Box<praxis_policy::prelude::PluginError>> {
+fn run(policy: &str) -> Result<bool, Box<dyn std::error::Error>> {
     let engine = Arc::new(PolicyEngine::default());
     // register_factory(..) for host plugins; AplOptions.pdps for host PDPs.
     register_apl(&engine, AplOptions::in_process());
@@ -58,7 +58,7 @@ fn run(policy: &str) -> Result<bool, Box<praxis_policy::prelude::PluginError>> {
     let result =
         engine.invoke_named_blocking::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None);
 
-    engine.shutdown_blocking();
+    engine.shutdown_blocking()?;
     Ok(result.continue_processing)
 }
 ```
@@ -101,10 +101,22 @@ make the caller wait for something it was promised it would not wait for. So
 each one, and suggests `mode: audit`. Audit is the serial observation phase:
 it cannot deny either, but it runs before the call returns.
 
+The engine remembers that it was initialized on the calling thread. A later
+config load or plugin registration that adds a `fire_and_forget` plugin is
+refused the same way, before anything is published, so the previous policy
+keeps running. Loading config before `initialize` is not checked, so a host
+can load synchronously and then initialize under Tokio.
+
 Because nothing is queued, there is no overload policy, and there is nothing
 for shutdown to drain. If an engine was initialized under Tokio and is then
 invoked from a plain thread, its fire-and-forget plugins are skipped with a
 warning for that call.
+
+`shutdown_blocking` returns `BlockingShutdownRefused`, and changes nothing,
+when it is called from a thread that drives a current-thread Tokio runtime
+while fire-and-forget work an async call started is still in flight. That
+work needs the thread `shutdown_blocking` would park, so await `shutdown()`
+there instead.
 
 ### Timeouts
 

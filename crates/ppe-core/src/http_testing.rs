@@ -409,6 +409,7 @@ mod tests {
         assert_eq!(&*three.body, b"second");
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn peak_in_flight_tells_overlapping_calls_from_serial_ones() {
         let t = FakeTransport::new()

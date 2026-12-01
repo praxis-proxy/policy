@@ -1098,6 +1098,12 @@ pub struct PolicyEngine {
     /// bindings with another document's policy.
     initializations_in_flight: AtomicUsize,
 
+    /// Whether `initialize` ran with no Tokio runtime to detach work onto.
+    /// Such an engine refuses `fire_and_forget` plugins for good: a later
+    /// reload or registration is checked against this, not against the thread
+    /// it happens to be called from.
+    initialized_on_caller_thread: AtomicBool,
+
     /// Monotonic config-generation counter. Bumped every time the runtime
     /// snapshot is swapped (factory mutation, config (re)load, plugin
     /// register/unregister). External orchestrators (praxis-policy-apl-runtime's dispatch
@@ -1688,6 +1694,39 @@ fn reattach_audit_handlers(snap: &mut RuntimeSnapshot) {
     snap.executor.set_audit_handlers(handlers);
 }
 
+/// Refuse every `fire_and_forget` plugin in `plugins`, naming each one, so the
+/// operator learns at load time rather than per request that the work would
+/// never run.
+fn refuse_fire_and_forget<'a>(
+    plugins: impl IntoIterator<Item = &'a PluginConfig>,
+) -> Result<(), Box<PluginError>> {
+    let refused: Vec<&str> = plugins
+        .into_iter()
+        .filter(|config| config.mode == crate::plugin::PluginMode::FireAndForget)
+        .map(|config| config.name.as_str())
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(Box::new(PluginError::Config {
+        message: format!(
+            "fire_and_forget plugin(s) {} cannot run: this engine is driven on the calling \
+             thread, so the work would hold the caller. Run under a Tokio runtime with the \
+             `tokio` feature, or use `mode: audit` to observe without affecting the verdict",
+            refused.join(", ")
+        ),
+    }))
+}
+
+/// [`PolicyEngine::shutdown_blocking`] was called where it could not finish.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "shutdown_blocking would park the only worker of the current-thread Tokio runtime that \
+     in-flight fire-and-forget work needs; await PolicyEngine::shutdown() instead"
+)]
+#[non_exhaustive]
+pub struct BlockingShutdownRefused;
+
 impl PolicyEngine {
     /// Create a new `PolicyEngine` with the given configuration.
     pub fn new(config: PolicyEngineConfig) -> Self {
@@ -1726,6 +1765,7 @@ impl PolicyEngine {
             executor_depth: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
             initializations_in_flight: AtomicUsize::new(0),
+            initialized_on_caller_thread: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
             task_tracker: praxis_policy_orchestration::Background::default(),
@@ -1999,6 +2039,7 @@ impl PolicyEngine {
         // Warn before validating: an operator whose config both sets an inactive
         // knob and fails validation should see both, not just the refusal.
         warn_on_inactive_settings(&policy_config);
+        self.refuse_late_fire_and_forget(&policy_config.plugins)?;
         let has_visitor = !self
             .visitors
             .read()
@@ -2428,6 +2469,7 @@ impl PolicyEngine {
         H::Result: Into<PluginResult<H::Payload>>,
         P: Plugin + HookHandler<H> + 'static,
     {
+        self.refuse_late_fire_and_forget([&config])?;
         let handler: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<H, P>::new(Arc::clone(&plugin)));
         self.try_mutate_runtime(|snap| {
@@ -2470,6 +2512,7 @@ impl PolicyEngine {
         H::Result: Into<PluginResult<H::Payload>>,
         P: Plugin + HookHandler<H> + 'static,
     {
+        self.refuse_late_fire_and_forget([&config])?;
         let handler: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<H, P>::new(Arc::clone(&plugin)));
         self.try_mutate_runtime(|snap| {
@@ -2499,6 +2542,7 @@ impl PolicyEngine {
         config: PluginConfig,
         handler: Arc<dyn AnyHookHandler>,
     ) -> Result<(), Box<PluginError>> {
+        self.refuse_late_fire_and_forget([&config])?;
         self.try_mutate_runtime(|snap| {
             snap.registry
                 .register::<H>(plugin, config, handler)
@@ -2775,7 +2819,18 @@ impl PolicyEngine {
             }
         };
 
-        self.refuse_undetachable_plugins()?;
+        let on_caller_thread = !praxis_policy_orchestration::runs_detached();
+        if on_caller_thread {
+            let registry = &self.load_runtime().registry;
+            let plugins: Vec<_> = registry
+                .plugin_names()
+                .iter()
+                .filter_map(|name| registry.get(name))
+                .collect();
+            refuse_fire_and_forget(plugins.iter().map(|plugin| plugin.trusted_config()))?;
+        }
+        self.initialized_on_caller_thread
+            .store(on_caller_thread, Ordering::Release);
 
         crate::validate_crypto_backend().map_err(|source| {
             error!(
@@ -2923,7 +2978,7 @@ impl PolicyEngine {
     /// let engine = Arc::new(PolicyEngine::default());
     /// engine.load_config_yaml("plugins: []\n")?;
     /// engine.initialize_blocking()?;
-    /// engine.shutdown_blocking();
+    /// engine.shutdown_blocking().expect("no async work is in flight");
     /// # Ok::<(), Box<praxis_policy_core::error::PluginError>>(())
     /// ```
     ///
@@ -2970,39 +3025,37 @@ impl PolicyEngine {
     }
 
     /// [`Self::shutdown`], driven to completion on the calling thread.
-    pub fn shutdown_blocking(&self) {
+    ///
+    /// # Errors
+    ///
+    /// [`BlockingShutdownRefused`] when fire-and-forget work an async call
+    /// started is still in flight and this thread drives a current-thread Tokio
+    /// runtime, which that work needs. Nothing has been shut down; await
+    /// [`Self::shutdown`] instead.
+    pub fn shutdown_blocking(&self) -> Result<(), BlockingShutdownRefused> {
+        if !self.task_tracker.can_wait_here() {
+            return Err(BlockingShutdownRefused);
+        }
         praxis_policy_orchestration::block_on(self.shutdown());
+        Ok(())
     }
 
-    /// Refuse a `fire_and_forget` plugin when no Tokio runtime drives this
-    /// call, so the operator learns at startup rather than per request that
-    /// the work would never run.
-    fn refuse_undetachable_plugins(&self) -> Result<(), Box<PluginError>> {
-        if praxis_policy_orchestration::runs_detached() {
-            return Ok(());
+    /// Refuse a `fire_and_forget` plugin that a reload or registration would
+    /// add to an engine initialized on the calling thread, before anything is
+    /// published. Before initialization there is nothing to check yet:
+    /// `initialize` checks the whole registry, so a host may load its config
+    /// synchronously and initialize under Tokio.
+    fn refuse_late_fire_and_forget<'a>(
+        &self,
+        plugins: impl IntoIterator<Item = &'a PluginConfig>,
+    ) -> Result<(), Box<PluginError>> {
+        if self.initialized.load(Ordering::Acquire)
+            && self.initialized_on_caller_thread.load(Ordering::Acquire)
+        {
+            refuse_fire_and_forget(plugins)
+        } else {
+            Ok(())
         }
-        let registry = &self.load_runtime().registry;
-        let refused: Vec<String> = registry
-            .plugin_names()
-            .into_iter()
-            .filter(|name| {
-                registry.get(name).is_some_and(|plugin| {
-                    plugin.trusted_config().mode == crate::plugin::PluginMode::FireAndForget
-                })
-            })
-            .collect();
-        if refused.is_empty() {
-            return Ok(());
-        }
-        Err(Box::new(PluginError::Config {
-            message: format!(
-                "fire_and_forget plugin(s) {} cannot run: this engine is driven on the \
-                 calling thread, so the work would hold the caller. Run under a Tokio runtime \
-                 with the `tokio` feature, or use `mode: audit` to observe without affecting \
-                 the verdict",
-                refused.join(", ")
-            ),
-        }))
     }
 
     /// Shutdown all registered plugins.
@@ -5156,8 +5209,10 @@ mod tests {
 
     /// Never answers within the deadline. Used with `timeout_seconds: 0`, so
     /// the sleep length only has to outlast the test.
+    #[cfg(feature = "tokio")]
     struct SleepyHandler;
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl AnyHookHandler for SleepyHandler {
         async fn invoke(
@@ -5176,8 +5231,10 @@ mod tests {
 
     /// Panics instead of answering, to exercise the join-error path a
     /// background task reaches when its plugin panics.
+    #[cfg(feature = "tokio")]
     struct PanickingHandler;
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl AnyHookHandler for PanickingHandler {
         async fn invoke(
@@ -6427,6 +6484,7 @@ plugins:
     /// the rest record and continue, and `disable` trips the breaker either
     /// way. `timeout_seconds: 0` makes the deadline expire before the handler
     /// is polled, which is the one timing this can assert deterministically.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_timed_out_plugin_follows_its_on_error_policy() {
         for (mode, on_error, halts, disabled) in [
@@ -6489,6 +6547,7 @@ plugins:
     /// A fire-and-forget task that panics must be reported by
     /// `wait_for_background_tasks` rather than lost with the thread. A host
     /// that awaits its audit tasks before responding needs to know one died.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_panicking_background_task_is_reported() {
         let mgr = PolicyEngine::default();
@@ -6569,10 +6628,12 @@ plugins:
     }
 
     /// Handler that sleeps (for timeout and fire-and-forget testing).
+    #[cfg(feature = "tokio")]
     struct SlowHandler {
         delay_ms: u64,
     }
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl AnyHookHandler for SlowHandler {
         async fn invoke(
@@ -6714,6 +6775,7 @@ plugins:
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_concurrent_multiple_plugins_all_run() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7082,6 +7144,7 @@ plugins:
         assert_eq!(SURVIVOR_CALLS.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_timeout_fires_on_slow_handler() {
         let config = PolicyEngineConfig {
@@ -7125,6 +7188,7 @@ plugins:
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_fire_and_forget_returns_before_task_completes() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -7192,6 +7256,7 @@ plugins:
     /// drops `BackgroundTasks` (the common case for fire-and-forget),
     /// so the only way the engine knows about the in-flight task is the
     /// internal `TaskTracker`.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_shutdown_drains_in_flight_fire_and_forget_tasks() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -7244,6 +7309,111 @@ plugins:
             FAF_COMPLETED.load(Ordering::SeqCst),
             "shutdown returned before fire-and-forget task finished — task was abandoned",
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn blocking_shutdown_on_a_current_thread_runtime_leaves_the_drain_to_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingFafHandler;
+        #[async_trait]
+        impl AnyHookHandler for CountingFafHandler {
+            async fn invoke(
+                &self,
+                _payload: &dyn PluginPayload,
+                _extensions: &Extensions,
+                _ctx: &mut PluginContext,
+            ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                let result: PluginResult<TestPayload> = PluginResult::allow();
+                Ok(crate::executor::erase_result(result))
+            }
+            test_hook_name!();
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = rt.block_on(async {
+                let mgr = PolicyEngine::default();
+                let config = make_config("counting-faf", 10, PluginMode::FireAndForget);
+                let plugin = Arc::new(AllowPlugin {
+                    cfg: config.clone(),
+                });
+                mgr.register_raw::<TestHook>(plugin, config, Arc::new(CountingFafHandler))
+                    .unwrap();
+                mgr.initialize().await.unwrap();
+                let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+                let _ = mgr
+                    .invoke_by_name("test_hook", payload, Extensions::default(), None)
+                    .await;
+                let refused = mgr.shutdown_blocking().is_err();
+                let still_initialized = mgr.is_initialized();
+                mgr.shutdown().await;
+                (refused, still_initialized, CALLS.load(Ordering::SeqCst))
+            });
+            let _ = done_tx.send(outcome);
+        });
+
+        let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        assert_eq!(
+            outcome,
+            Ok((true, true, 1)),
+            "blocking shutdown must refuse before changing state, and the awaited \
+             shutdown must run the queued callback exactly once"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_tokio_host_can_register_fire_and_forget_work_after_initialize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct LateFafHandler;
+        #[async_trait]
+        impl AnyHookHandler for LateFafHandler {
+            async fn invoke(
+                &self,
+                _payload: &dyn PluginPayload,
+                _extensions: &Extensions,
+                _ctx: &mut PluginContext,
+            ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                let result: PluginResult<TestPayload> = PluginResult::allow();
+                Ok(crate::executor::erase_result(result))
+            }
+            test_hook_name!();
+        }
+
+        let mgr = PolicyEngine::default();
+        mgr.initialize().await.unwrap();
+        let config = make_config("late-faf", 10, PluginMode::FireAndForget);
+        let plugin = Arc::new(AllowPlugin {
+            cfg: config.clone(),
+        });
+
+        mgr.register_raw::<TestHook>(plugin, config, Arc::new(LateFafHandler))
+            .expect("a Tokio host can still add fire-and-forget work");
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let (_result, background) = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        let errors = background.wait_for_background_tasks().await;
+
+        assert!(
+            errors.is_empty(),
+            "the background task ran cleanly: {errors:?}"
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "the callback ran once");
     }
 
     #[tokio::test]
@@ -7480,6 +7650,7 @@ plugins:
     /// `FireAndForget`) execute in the documented order, with payload
     /// modifications from earlier phases visible in later ones. Closes
     /// the review's "no multi-phase combination test" gap.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_all_five_phases_run_in_order_with_payload_chaining() {
         use std::sync::Arc as StdArc;

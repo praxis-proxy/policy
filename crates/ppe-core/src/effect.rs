@@ -1594,6 +1594,7 @@ mod tests {
     /// rewrite runs on a blocking thread that outlives the dropped future, and
     /// a lock released with the future let a later append succeed and then
     /// vanish under the rename of a file read before it existed.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_cancelled_sweep_keeps_later_appends_out_until_it_finishes() {
         use futures::FutureExt as _;

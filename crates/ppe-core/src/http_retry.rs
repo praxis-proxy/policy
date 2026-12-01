@@ -394,6 +394,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn late_terminal_errors_do_not_become_retryable_timeouts() {
         for (error, expected_attempts) in [
@@ -613,6 +614,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn budget_shrinks_later_attempts_and_times_out_at_exhaustion() {
         let attempts = Arc::new(AtomicU32::new(0));
@@ -651,6 +653,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn invocation_deadline_caps_the_first_attempt_before_dispatch() {
         let attempts = Arc::new(AtomicU32::new(0));

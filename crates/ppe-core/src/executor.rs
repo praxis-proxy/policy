@@ -2435,6 +2435,7 @@ mod tests {
 
     // ---- timeout ----------------------------------------------------------
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_fail_halts_as_a_timeout() {
         let (r, _) = run_one(InjectedFailure::Hang, OnError::Fail).await;
@@ -2447,6 +2448,7 @@ mod tests {
         assert_eq!(v.plugin_name.as_deref(), Some("mock"));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_ignore_continues_but_is_recorded() {
         let (r, entry) = run_one(InjectedFailure::Hang, OnError::Ignore).await;
@@ -2455,6 +2457,7 @@ mod tests {
         assert!(!entry.plugin_ref.is_disabled());
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_disable_continues_and_disables() {
         let (r, entry) = run_one(InjectedFailure::Hang, OnError::Disable).await;
@@ -2889,6 +2892,7 @@ mod audit_seam_tests {
     /// Only the first concurrent denial becomes the verdict. The others are
     /// still real objections, and each step carries its own reason rather than
     /// every branch pointing at whichever one happened to land first.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn every_concurrent_denial_keeps_its_own_reason() {
         let rec = Arc::new(Recorder::default());
@@ -3198,6 +3202,7 @@ mod audit_seam_tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn audit_timeout_bounds_effect_and_decision_callbacks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3304,9 +3309,11 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[derive(Debug, Default)]
     struct NullLog;
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl crate::effect::DurableEffectLog for NullLog {
         async fn append(&self, _e: &crate::effect::EffectRecord) -> Result<(), Box<PluginError>> {
@@ -3355,6 +3362,7 @@ mod audit_seam_tests {
     /// A plugin cancelled between intent and outcome leaves an orphaned
     /// intent, and recovery has to be free to reconcile it. Its key closes
     /// when the invocation ends rather than staying open until a restart.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_act_releases_its_key() {
         let executor = Executor::new(ExecutorConfig {
@@ -3378,6 +3386,7 @@ mod audit_seam_tests {
 
     /// The credit covers sink time only. A plugin that is itself too slow
     /// still times out.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_plugin_that_is_itself_slow_still_times_out() {
         let excluded = SinkWait::default();
@@ -3479,6 +3488,7 @@ mod audit_seam_tests {
         assert!(refused);
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_fire_and_forget_plugin_is_refused() {
         let (acted, refused, _) = run_effect_in(PluginMode::FireAndForget).await;
