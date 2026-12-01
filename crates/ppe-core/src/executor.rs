@@ -2022,8 +2022,8 @@ impl Executor {
                 Ok(task) => handles.push((plugin_name, task)),
                 Err(_unstarted) => warn!(
                     plugin = %plugin_name,
-                    "FIRE_AND_FORGET plugin not run: no Tokio runtime drives this call, \
-                     and running it inline would hold the caller"
+                    "FIRE_AND_FORGET plugin not run: no Tokio runtime drives this call, or \
+                     blocking shutdown has begun, and running it inline would hold the caller"
                 ),
             }
         }
