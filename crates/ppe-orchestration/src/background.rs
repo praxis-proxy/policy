@@ -83,6 +83,19 @@ impl Background {
         }
     }
 
+    /// Admit work again, for the next lifecycle after a shutdown closed
+    /// admission.
+    pub fn reopen(&self) {
+        #[cfg(feature = "tokio")]
+        {
+            *self
+                .closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            self.tracker.reopen();
+        }
+    }
+
     /// Stop tracking new work and wait for tracked work to finish.
     pub async fn close_and_wait(&self) {
         #[cfg(feature = "tokio")]

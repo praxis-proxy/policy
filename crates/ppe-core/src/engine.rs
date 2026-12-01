@@ -1023,6 +1023,14 @@ struct AnnotationKey {
     hook_name: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs once on a registering thread, just before it takes the
+    /// runtime writer to decide eligibility and publish.
+    static BEFORE_REGISTRATION_DECISION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Keeps config replacement from crossing an in-progress initialization.
 ///
 /// The counter rather than a boolean preserves the barrier if two callers
@@ -2910,6 +2918,10 @@ impl PolicyEngine {
         config: PluginConfig,
         register: impl FnOnce(&mut PluginRegistry, PluginConfig) -> Result<(), String>,
     ) -> Result<(), Box<PluginError>> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_REGISTRATION_DECISION.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
         // Held out here so a refusal drops the plugin and handler it owns after
         // the writer is released: their teardown is host code, and it may call
         // back into the engine.
@@ -3389,11 +3401,14 @@ impl PolicyEngine {
         // where every update checks eligibility, so an update sees either this
         // initializer in flight or its recorded mode. The first success
         // decides; a concurrent one that finishes later does not overwrite it.
+        // It also starts the lifecycle in which background work is admitted,
+        // which a previous blocking shutdown closed.
         {
             let _writer = self.lock_runtime_writer();
             if !self.initialized.load(Ordering::Acquire) {
                 self.initialized_on_caller_thread
                     .store(on_caller_thread, Ordering::Release);
+                self.task_tracker.reopen();
                 self.initialized.store(true, Ordering::Release);
             }
         }
@@ -3472,7 +3487,9 @@ impl PolicyEngine {
     /// park the only thread able to run it. Nothing has been shut down and the
     /// engine stays initialized; await [`Self::shutdown`] to drain the work.
     /// Once blocking shutdown has begun, a concurrent dispatch admits no new
-    /// fire-and-forget work; it is skipped with a warning.
+    /// fire-and-forget work; it is skipped with a warning. Admission stays
+    /// closed until the engine is next initialized successfully, as after
+    /// [`Self::shutdown`].
     pub fn shutdown_blocking(&self) -> Result<(), BlockingShutdownRefused> {
         if !self.task_tracker.close_if_idle() {
             return Err(BlockingShutdownRefused);
@@ -3507,10 +3524,11 @@ impl PolicyEngine {
     /// Calls `plugin.shutdown()` on each registered plugin in reverse
     /// registration order. Errors are logged but do not halt the
     /// shutdown process — all plugins get a chance to clean up.
-    /// Shut the engine down. **Terminal:** after `shutdown()` returns,
-    /// no further `register_*` / `invoke_*` should be called. New
-    /// fire-and-forget tasks spawned after `close()` will not be tracked
-    /// (the background owner is single-shot by design).
+    /// Fire-and-forget work already accepted is drained before any plugin is
+    /// torn down. When this returns the engine is uninitialized: call
+    /// [`Self::initialize`] or [`Self::initialize_blocking`] on the same
+    /// instance before invoking it again. That successful initialization
+    /// admits fire-and-forget work again.
     pub async fn shutdown(&self) {
         if !self.initialized.load(Ordering::Acquire) {
             return;
@@ -8012,27 +8030,41 @@ plugins:
             kept,
         )
         .unwrap();
-        let (pause, held) = pause();
-        mgr.set_effect_log(Arc::new(RecoveryPause(pause)));
+        let (init_pause, init_held) = pause();
+        mgr.set_effect_log(Arc::new(RecoveryPause(init_pause)));
         let initializer = Arc::clone(&mgr);
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = init_tx.send(initializer.initialize_blocking().map_err(|e| e.to_string()));
         });
+        init_held.wait_until_arrived();
+        let (decision_pause, decision_held) = pause();
+        let registrar = Arc::clone(&mgr);
+        let (late_tx, late_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            BEFORE_REGISTRATION_DECISION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || decision_pause.hold()));
+            });
+            let outcome = register_late_fire_and_forget(&registrar).map_err(|e| e.to_string());
+            let _ = late_tx.send(outcome);
+        });
 
-        held.wait_until_arrived();
-        let before = register_late_fire_and_forget(&mgr);
-        held.release();
+        decision_held.wait_until_arrived();
+        init_held.release();
         let initialized = init_rx.recv_timeout(PAUSE_WATCHDOG);
-        let after = register_late_fire_and_forget(&mgr);
+        decision_held.release();
+        let late = late_rx.recv_timeout(PAUSE_WATCHDOG);
 
-        assert_eq!(initialized, Ok(Ok(())), "initialize completes");
-        for (when, outcome) in [("before", before), ("after", after)] {
-            assert!(
-                matches!(&outcome, Err(e) if e.to_string().contains("fire_and_forget")),
-                "a registration {when} initialize records success is refused: {outcome:?}"
-            );
-        }
+        assert_eq!(
+            initialized,
+            Ok(Ok(())),
+            "initialize publishes success while the registration is undecided"
+        );
+        assert!(
+            matches!(&late, Ok(Err(e)) if e.contains("fire_and_forget")),
+            "a registration that started before success and decides after it is \
+             refused for its mode: {late:?}"
+        );
         assert!(
             mgr.get_plugin("late-faf").is_none(),
             "nothing was published"
@@ -8151,6 +8183,34 @@ plugins:
              registration publishes nothing"
         );
         assert_eq!(engine.plugin_count(), 0, "nothing was registered");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_restart_after_shutdown_admits_fire_and_forget_work_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let outcome = callbacks_after_restart(&CALLS, Shutdown::Awaited).await;
+
+        assert_eq!(
+            outcome,
+            (1, 1),
+            "the restarted engine admits a fresh callback and runs it exactly once"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_restart_after_blocking_shutdown_admits_fire_and_forget_work_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let outcome = callbacks_after_restart(&CALLS, Shutdown::Blocking).await;
+
+        assert_eq!(
+            outcome,
+            (1, 1),
+            "the restarted engine admits a fresh callback and runs it exactly once"
+        );
     }
 
     #[test]
@@ -15755,6 +15815,53 @@ routes:
             self.release.notified().await;
             Ok(())
         }
+    }
+
+    /// Which shutdown API [`callbacks_after_restart`] uses.
+    #[cfg(feature = "tokio")]
+    enum Shutdown {
+        Awaited,
+        Blocking,
+    }
+
+    /// Initialize an engine with a fire-and-forget plugin, shut it down, then
+    /// initialize that same engine again and dispatch one fresh callback.
+    /// Returns how many callbacks the dispatch admitted and how many ran.
+    #[cfg(feature = "tokio")]
+    async fn callbacks_after_restart(
+        calls: &'static AtomicUsize,
+        shutdown: Shutdown,
+    ) -> (usize, usize) {
+        let mgr = PolicyEngine::default();
+        let config = make_config("restart-faf", 10, PluginMode::FireAndForget);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(HeldFafHandler {
+            calls,
+            release: Arc::clone(&release),
+        });
+        mgr.register_raw::<TestHook>(
+            Arc::new(AllowPlugin {
+                cfg: config.clone(),
+            }),
+            config,
+            handler,
+        )
+        .unwrap();
+        mgr.initialize().await.unwrap();
+        match shutdown {
+            Shutdown::Awaited => mgr.shutdown().await,
+            Shutdown::Blocking => mgr.shutdown_blocking().unwrap(),
+        }
+        mgr.initialize().await.unwrap();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let (_result, background) = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        let admitted = background.len();
+        release.notify_one();
+        let errors = background.wait_for_background_tasks().await;
+        assert!(errors.is_empty(), "the callback ran cleanly: {errors:?}");
+        (admitted, calls.load(Ordering::SeqCst))
     }
 
     /// An initialized engine with one fire-and-forget callback queued by an

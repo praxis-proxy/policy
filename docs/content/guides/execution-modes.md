@@ -121,6 +121,12 @@ no worker left once this thread parks, or nothing may be driving it at all.
 The engine stays initialized, and awaiting `shutdown()` drains the work. A
 synchronous host never has such work, so its blocking shutdown proceeds.
 
+Once blocking shutdown has begun, a concurrent dispatch admits no new
+fire-and-forget work. Either shutdown leaves the engine uninitialized. The
+same instance can then be initialized again with `initialize()` or
+`initialize_blocking()`, and that successful initialization admits
+fire-and-forget work again.
+
 ### Timeouts
 
 A call on the calling thread cannot be interrupted.
