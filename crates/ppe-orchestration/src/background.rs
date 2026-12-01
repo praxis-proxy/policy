@@ -37,6 +37,26 @@ impl Background {
         Err(work)
     }
 
+    /// Whether waiting for the tracked work from this thread can finish.
+    ///
+    /// `false` while work is tracked and this thread drives a current-thread
+    /// Tokio runtime: blocking here would park the only worker that work needs.
+    pub fn can_wait_here(&self) -> bool {
+        #[cfg(feature = "tokio")]
+        {
+            self.tracker.is_empty()
+                || tokio::runtime::Handle::try_current()
+                    .ok()
+                    .is_none_or(|runtime| {
+                        runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
+                    })
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            true
+        }
+    }
+
     /// Stop tracking new work and wait for tracked work to finish.
     pub async fn close_and_wait(&self) {
         #[cfg(feature = "tokio")]

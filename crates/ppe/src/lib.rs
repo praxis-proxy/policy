@@ -134,7 +134,7 @@
 //!     engine.invoke_named_blocking::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None);
 //! assert!(result.is_denied(), "a caller without the admin role is denied");
 //!
-//! engine.shutdown_blocking();
+//! engine.shutdown_blocking().expect("no async work is in flight");
 //! # Ok::<(), Box<praxis_policy::prelude::PluginError>>(())
 //! ```
 //!
