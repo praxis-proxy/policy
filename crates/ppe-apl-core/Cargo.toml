@@ -34,12 +34,16 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 regex = { workspace = true }
 futures = { workspace = true }
+# `evaluate_pdp_contained` contains the resolver call so a panic or hang
+# becomes a deny rather than unwinding or stalling the phase, and `parallel:`
+# blocks fan out through its branch runner.
 praxis-policy-orchestration = { workspace = true }
-# `evaluate_pdp_contained` spawns the resolver call so a panic or hang
-# becomes a deny rather than unwinding or stalling the phase.
-tokio = { workspace = true }
 
 [features]
+default = ["tokio"]
+# Run PDP calls and `parallel:` branches on the Tokio runtime driving each
+# evaluation. Without it they run inline, in order, on the calling thread.
+tokio = ["praxis-policy-orchestration/tokio"]
 # Scaffolding for compiling one policy block plus its plugin registry, which is
 # what this crate's tests and those of praxis-policy-apl-cmf and
 # praxis-policy-apl-runtime need from the compiler.

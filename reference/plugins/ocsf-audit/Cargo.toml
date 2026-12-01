@@ -31,8 +31,10 @@ rust-version.workspace = true
 
 [features]
 # No `fips` feature: the hash chain and DSSE signer use `sha2` and `p256`.
-default = ["crypto-rustcrypto"]
+default = ["crypto-rustcrypto", "tokio"]
 crypto-rustcrypto = ["praxis-policy-core/crypto-rustcrypto"]
+# The emitter and factory: they write on Tokio's blocking pool.
+tokio = ["dep:tokio", "praxis-policy-core/tokio"]
 
 [dependencies]
 praxis-policy-core = { workspace = true }
@@ -51,7 +53,7 @@ sha2        = { workspace = true }
 thiserror   = { workspace = true }
 # The audit destination runs on blocking workers so a stalled write cannot
 # pin the executor's async audit timeout.
-tokio       = { workspace = true }
+tokio       = { workspace = true, optional = true }
 tracing     = { workspace = true }
 # Random per-process component of the default `chain_uid`.
 uuid        = { workspace = true }
@@ -59,6 +61,26 @@ uuid        = { workspace = true }
 # and tests. The factory rejects inline keys because the engine retains its
 # own config copy.
 zeroize     = { workspace = true }
+
+[[example]]
+name = "decision_sink_demo"
+required-features = ["tokio"]
+
+[[example]]
+name = "demo_stream"
+required-features = ["tokio"]
+
+[[example]]
+name = "emit_sample"
+required-features = ["tokio"]
+
+[[example]]
+name = "panic_drive"
+required-features = ["tokio"]
+
+[[example]]
+name = "provenance_demo"
+required-features = ["tokio"]
 
 [lints]
 workspace = true

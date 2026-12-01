@@ -17,6 +17,32 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tokio is the `tokio` feature, on by default.** `praxis-policy`, core,
+  apl-core, apl-runtime, orchestration and builtins each have it, and it is
+  independent of the crypto backend. **A manifest with
+  `default-features = false` that runs the engine on Tokio must add `tokio`.**
+  Without it, verdicts stay the same, but concurrent work runs one item at a
+  time and timeouts are checked only after each call returns.
+  `Executor::execute` takes `&praxis_policy_core::executor::Background` in place
+  of a `tokio_util` `TaskTracker`. The invokers' shared extensions are
+  `Arc<std::sync::Mutex<Extensions>>` instead of a Tokio mutex.
+  `praxis-policy-plugin-ocsf-audit` compiles only with `tokio`.
+  ([#21](https://github.com/praxis-proxy/policy/issues/21))
+
+### Added
+
+- **Synchronous engine without Tokio.** `PolicyEngine::initialize_blocking`,
+  `invoke_blocking`, `invoke_named_blocking` and `shutdown_blocking` run the
+  engine to completion on the calling thread. A build of `praxis-policy` with
+  `default-features = false` links no Tokio. The plugin, PDP, session store and
+  route interfaces are unchanged. On the calling thread, concurrent plugins and
+  `parallel:` blocks run one at a time in order, timeouts are checked when a
+  call returns, and `fire_and_forget` plugins are refused at `initialize`. See
+  `docs/content/guides/execution-modes.md`.
+  ([#21](https://github.com/praxis-proxy/policy/issues/21))
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
