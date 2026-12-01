@@ -53,7 +53,7 @@ struct SecretCell {
     state: ArcSwap<CellState>,
     /// Newest refresh ticket that committed a value to this cell.
     ///
-    /// Store-wide `RefreshGate::applied` orders provider health. Per-cell
+    /// Provider tickets order health. Per-cell
     /// tickets let an older refresh still publish a binding that no newer
     /// refresh has committed, which is what keeps a cancelled newer pass from
     /// leaving another credential stale.
@@ -124,11 +124,15 @@ impl SecretCell {
     /// Record that `ticket` observed an outcome for this binding without
     /// changing its bytes (a failed re-read). An older success must not write
     /// after that.
-    fn observe_if_current(&self, ticket: u64) {
+    fn observe_if_current(&self, ticket: u64) -> bool {
         let applied = self.applied.load(AtomicOrdering::Acquire);
+        if ticket < applied {
+            return false;
+        }
         if ticket > applied {
             self.applied.store(ticket, AtomicOrdering::Release);
         }
+        true
     }
 }
 
@@ -308,6 +312,16 @@ struct Binding {
 }
 
 /// One failed refresh of a provider.
+///
+/// ```
+/// use praxis_policy_core::secrets::ProviderFailure;
+///
+/// let failure = ProviderFailure {
+///     at: chrono::Utc::now(),
+///     reason: "provider unavailable".to_owned(),
+/// };
+/// assert_eq!(failure.reason, "provider unavailable");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderFailure {
     /// When it happened.
@@ -315,9 +329,6 @@ pub struct ProviderFailure {
     /// What the provider reported. Carries neither the value nor the
     /// credentials the provider used to read it, per [`SecretProvider`].
     pub reason: String,
-    /// Monotonic observation order for merge decisions. UTC timestamps stay
-    /// for reporting; this distinguishes equal or clock-adjusted times.
-    observed: u64,
 }
 
 /// How one provider's refreshes have been going.
@@ -480,44 +491,23 @@ impl ReloadedSecrets {
                         .values
                         .values()
                         .any(|binding| binding.provider_name == reused.name);
+                    let mut merged = (*current).clone();
                     if !serves {
-                        // Declared but no remaining bindings: nothing left to
-                        // confirm, so clear failing while keeping outage history.
-                        target.store(Arc::new(ProviderHealth {
-                            last_success: current.last_success,
-                            last_failure: current.last_failure.clone(),
-                            failing: false,
-                        }));
-                        continue;
+                        merged.health.failing = false;
+                    } else if let (Some(confirmed_at), Some(confirmed_observed)) =
+                        (reused.confirmed_at, reused.confirmed_observed)
+                    {
+                        // An old reference's refresh cannot confirm replacement
+                        // bindings. Event order preserves later outages even if
+                        // wall-clock timestamps tie or move backwards.
+                        merged.health.last_success = Some(confirmed_at);
+                        merged.health.failing &= merged.failure_observed > confirmed_observed;
                     }
-                    match (reused.confirmed_at, reused.confirmed_observed) {
-                        (Some(confirmed_at), Some(confirmed_observed)) => {
-                            // Staged confirmation is for the replacement's
-                            // bindings. A refresh of the previous store may have
-                            // confirmed a different reference; do not credit that
-                            // timestamp to the new binding set. Observation order,
-                            // not wall-clock, decides whether a failure landed
-                            // after this confirmation.
-                            target.store(Arc::new(ProviderHealth {
-                                last_success: Some(confirmed_at),
-                                last_failure: current.last_failure.clone(),
-                                failing: current.failing
-                                    && current.last_failure.as_ref().is_some_and(|failure| {
-                                        failure.observed > confirmed_observed
-                                    }),
-                            }));
-                        },
-                        _ => target.store(current),
-                    }
+                    target.store(Arc::new(merged));
                 }
             }
         }
-        PublishedSecrets {
-            store,
-            updates,
-            #[cfg(test)]
-            reused_health,
-        }
+        PublishedSecrets { store, updates }
     }
 }
 
@@ -525,9 +515,6 @@ impl ReloadedSecrets {
 pub(crate) struct PublishedSecrets {
     store: SecretStore,
     updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
-    /// Retained for tests that inspect staged confirmation times.
-    #[cfg(test)]
-    reused_health: Vec<ReusedHealth>,
 }
 
 impl PublishedSecrets {
@@ -579,6 +566,22 @@ impl SharedPublication {
     }
 }
 
+// Observation order stays private so hosts can construct ProviderFailure.
+#[derive(Clone)]
+struct ProviderState {
+    failure_observed: u64,
+    health: ProviderHealth,
+}
+
+impl From<ProviderHealth> for ProviderState {
+    fn from(health: ProviderHealth) -> Self {
+        Self {
+            failure_observed: 0,
+            health,
+        }
+    }
+}
+
 struct ReusedHealth {
     name: String,
     confirmed_at: Option<DateTime<Utc>>,
@@ -623,7 +626,7 @@ pub struct SecretStore {
     /// provider the document declared, including one no value is bound to, so
     /// a host alarming on a name can tell "declared and idle" from "not
     /// declared".
-    health: HashMap<String, ArcSwap<ProviderHealth>>,
+    health: HashMap<String, ArcSwap<ProviderState>>,
     /// Newest refresh ticket that recorded a health outcome for each provider.
     /// Per-provider so a success for `aa` cannot block recovery recording for
     /// `zz`.
@@ -806,11 +809,11 @@ impl SecretStore {
         for name in providers.keys() {
             health.insert(
                 name.clone(),
-                ArcSwap::from_pointee(ProviderHealth {
+                ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
                     last_success: Some(resolved_at),
                     last_failure: None,
                     failing: false,
-                }),
+                })),
             );
             provider_applied.insert(name.clone(), AtomicU64::new(0));
         }
@@ -935,7 +938,7 @@ impl SecretStore {
     pub fn provider_last_success(&self, provider: &str) -> Option<DateTime<Utc>> {
         self.health
             .get(provider)
-            .and_then(|health| health.load().last_success)
+            .and_then(|state| state.load().health.last_success)
     }
 
     /// How this provider's refreshes have been going, or `None` when nothing
@@ -944,7 +947,7 @@ impl SecretStore {
     pub fn provider_health(&self, provider: &str) -> Option<ProviderHealth> {
         self.health
             .get(provider)
-            .map(|health| ProviderHealth::clone(&health.load()))
+            .map(|state| state.load().health.clone())
     }
 
     /// Re-read every declared value.
@@ -983,9 +986,6 @@ impl SecretStore {
         let mut report = RefreshReport::default();
         for (provider_name, mut bound) in by_provider {
             bound.sort_unstable_by_key(|(name, _)| *name);
-            // The first failure, since one is enough to make the provider's
-            // values unconfirmed and the report carries them all anyway.
-            let mut failure: Option<String> = None;
             let mut pending_failures = Vec::new();
             for (name, binding) in bound {
                 match binding.provider.get_secret(&binding.reference).await {
@@ -1003,11 +1003,8 @@ impl SecretStore {
                         }
                     },
                     Err(source) => {
-                        if failure.is_none() {
-                            failure = Some(format!("{source}"));
-                        }
                         pending_failures.push((
-                            Arc::clone(&binding.cell),
+                            &binding.cell,
                             SecretResolveError {
                                 secret: name.to_owned(),
                                 provider: provider_name.to_owned(),
@@ -1032,9 +1029,10 @@ impl SecretStore {
             if ticket < provider_applied {
                 continue;
             }
-            for (cell, _) in &pending_failures {
-                cell.observe_if_current(ticket);
-            }
+            pending_failures.retain(|(cell, _)| cell.observe_if_current(ticket));
+            let failure = pending_failures
+                .first()
+                .map(|(_, error)| error.source.to_string());
             if let Some(slot) = self.provider_applied.get(provider_name) {
                 slot.store(ticket, AtomicOrdering::Release);
             }
@@ -1058,24 +1056,19 @@ impl SecretStore {
         let Some(slot) = self.health.get(provider) else {
             return;
         };
-        let current = slot.load();
+        let mut updated = (**slot.load()).clone();
         let now = Utc::now();
-        let updated = match failure {
-            None => ProviderHealth {
-                last_success: Some(now),
-                last_failure: current.last_failure.clone(),
-                failing: false,
+        match failure {
+            None => {
+                updated.health.last_success = Some(now);
+                updated.health.failing = false;
             },
-            Some(reason) => ProviderHealth {
-                last_success: current.last_success,
-                last_failure: Some(ProviderFailure {
-                    at: now,
-                    reason,
-                    observed: self.gate.observe(),
-                }),
-                failing: true,
+            Some(reason) => {
+                updated.failure_observed = self.gate.observe();
+                updated.health.last_failure = Some(ProviderFailure { at: now, reason });
+                updated.health.failing = true;
             },
-        };
+        }
         slot.store(Arc::new(updated));
     }
 }
@@ -1211,11 +1204,11 @@ mod tests {
         let mut health = HashMap::new();
         health.insert(
             "scripted".to_owned(),
-            ArcSwap::from_pointee(ProviderHealth {
+            ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
                 last_success: None,
                 last_failure: None,
                 failing: false,
-            }),
+            })),
         );
         let mut provider_applied = HashMap::new();
         provider_applied.insert("scripted".to_owned(), AtomicU64::new(0));
@@ -1583,11 +1576,11 @@ values:
         let mut health = HashMap::new();
         health.insert(
             "scripted".to_owned(),
-            ArcSwap::from_pointee(ProviderHealth {
+            ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
                 last_success: None,
                 last_failure: None,
                 failing: false,
-            }),
+            })),
         );
         let mut provider_applied = HashMap::new();
         provider_applied.insert("scripted".to_owned(), AtomicU64::new(0));
@@ -1713,11 +1706,11 @@ values:
             .insert("zz".to_owned(), AtomicU64::new(0));
         store.health.insert(
             "zz".to_owned(),
-            ArcSwap::from_pointee(ProviderHealth {
+            ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
                 failing: false,
                 last_failure: None,
                 last_success: None,
-            }),
+            })),
         );
         store.values.insert(
             "second_key".to_owned(),
@@ -2215,7 +2208,7 @@ values:
         )
         .await
         .expect("initial binding resolves");
-        let staged = SecretStore::resolve_replacing(
+        let mut staged = SecretStore::resolve_replacing(
             &scripted_config("  api_key: { provider: scripted, ref: second }\n"),
             &registry,
             Some(&first),
@@ -2223,19 +2216,18 @@ values:
         .await
         .expect("replacement resolves");
         first.refresh().await;
-        let latest = first.provider_health("scripted").expect("provider exists");
-        let guard = first.lock_refresh().await;
-        let published = staged.publish(Some(&first));
-        let staged_at = published
+        let staged_at = DateTime::from_timestamp(1, 0).expect("staged confirmation");
+        staged
             .reused_health
-            .iter()
-            .find(|entry| entry.name == "scripted")
-            .and_then(|entry| entry.confirmed_at)
-            .expect("changed reference confirms the replacement");
-        assert!(
-            latest.last_success.expect("refreshed") > staged_at,
-            "the old store's refresh lands after staged confirmation"
-        );
+            .first_mut()
+            .expect("reused provider")
+            .confirmed_at = Some(staged_at);
+        let guard = first.lock_refresh().await;
+        let slot = first.health.get("scripted").expect("provider health");
+        let mut current = (**slot.load()).clone();
+        current.health.last_success = DateTime::from_timestamp(2, 0);
+        slot.store(Arc::new(current));
+        let published = staged.publish(Some(&first));
         let next = published.finish();
         drop(guard);
         assert_eq!(
@@ -2245,6 +2237,121 @@ values:
             Some(staged_at),
             "a refresh of the old reference must not confirm the new binding"
         );
+    }
+
+    #[tokio::test]
+    async fn a_newer_cell_success_supersedes_a_pending_failure() {
+        let (report, health) = pending_failure_report(false, true).await;
+        assert!(report.failed.is_empty(), "superseded failure: {report:?}");
+        assert!(!health.failing, "current bindings recovered: {health:?}");
+        assert!(
+            health.last_success.is_some(),
+            "current outcomes confirm recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_current_failure_survives_another_bindings_success() {
+        let (report, health) = pending_failure_report(true, true).await;
+        let failed: Vec<_> = report
+            .failed
+            .iter()
+            .map(|error| error.secret.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            vec!["second_key"],
+            "only the current failure is reported"
+        );
+        assert!(health.failing, "a current failure must remain visible");
+        assert_eq!(
+            health.last_failure.expect("current outage").reason,
+            "y unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_failure_without_a_newer_outcome_is_reported() {
+        let (report, health) = pending_failure_report(false, false).await;
+        let failed: Vec<_> = report
+            .failed
+            .iter()
+            .map(|error| error.secret.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            vec!["api_key"],
+            "an unsuperseded failure must remain visible"
+        );
+        assert!(health.failing, "the failed binding has not recovered");
+    }
+
+    #[tokio::test]
+    async fn replacement_health_uses_event_order_when_timestamps_tie_or_reverse() {
+        for failure_after_confirmation in [false, true] {
+            for reverse_clock in [false, true] {
+                let provider = Scripted::new("initial");
+                let registry = scripted_registry(Arc::clone(&provider));
+                let first = SecretStore::resolve(
+                    &scripted_config("  api_key: { provider: scripted, ref: first }\n"),
+                    &registry,
+                )
+                .await
+                .expect("initial binding");
+                if !failure_after_confirmation {
+                    provider.fail();
+                    first.refresh().await;
+                    provider.set("replacement");
+                }
+                let mut staged = SecretStore::resolve_replacing(
+                    &scripted_config("  api_key: { provider: scripted, ref: second }\n"),
+                    &registry,
+                    Some(&first),
+                )
+                .await
+                .expect("replacement resolves");
+                if failure_after_confirmation {
+                    provider.fail();
+                    first.refresh().await;
+                }
+                let confirmed_at = DateTime::from_timestamp(2, 0).expect("confirmation time");
+                staged
+                    .reused_health
+                    .first_mut()
+                    .expect("reused provider")
+                    .confirmed_at = Some(confirmed_at);
+                let guard = first.lock_refresh().await;
+                let slot = first.health.get("scripted").expect("provider health");
+                let mut state = (**slot.load()).clone();
+                state
+                    .health
+                    .last_failure
+                    .as_mut()
+                    .expect("failure recorded")
+                    .at = DateTime::from_timestamp(if reverse_clock { 1 } else { 2 }, 0)
+                    .expect("failure time");
+                let failure = state.health.last_failure.clone();
+                slot.store(Arc::new(state));
+                let next = staged.publish(Some(&first)).finish();
+                drop(guard);
+                let health = next
+                    .provider_health("scripted")
+                    .expect("replacement health");
+                assert_eq!(
+                    health.failing, failure_after_confirmation,
+                    "event order must survive a wall-clock tie or reversal"
+                );
+                assert_eq!(
+                    health.last_failure, failure,
+                    "outage history survives recovery"
+                );
+                assert_eq!(
+                    health.last_success,
+                    Some(confirmed_at),
+                    "confirmation belongs to the replacement bindings"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------
@@ -2280,11 +2387,11 @@ values:
             .insert("zz".to_owned(), AtomicU64::new(0));
         store.health.insert(
             "zz".to_owned(),
-            ArcSwap::from_pointee(ProviderHealth {
+            ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
                 failing: false,
                 last_failure: None,
                 last_success: None,
-            }),
+            })),
         );
         store.values.insert(
             "second_key".to_owned(),
@@ -2364,6 +2471,111 @@ values:
                 self.release.notified().await;
             }
             answer.map(Zeroizing::new)
+        }
+    }
+    async fn pending_failure_report(
+        fail_second: bool,
+        newer_commit: bool,
+    ) -> (RefreshReport, ProviderHealth) {
+        let provider = Arc::new(PendingFailureProvider {
+            fail_second,
+            first_entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            second_entered: tokio::sync::Notify::new(),
+            x_reads: AtomicU64::new(0),
+            y_reads: AtomicU64::new(0),
+        });
+        let mut store = store_over_value(Scripted::new("initial"), "initial");
+        let binding = store.values.get_mut("api_key").expect("binding");
+        binding.provider = provider.clone();
+        binding.reference = "x".to_owned();
+        store.values.insert(
+            "second_key".to_owned(),
+            Binding {
+                provider: provider.clone(),
+                provider_name: "scripted".to_owned(),
+                reference: "y".to_owned(),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new("initial-y".to_owned()))),
+            },
+        );
+        let store = Arc::new(store);
+        let old_store = Arc::clone(&store);
+        let mut older = tokio::spawn(async move { old_store.refresh().await });
+        wait_for_secret_read(&provider.first_entered, &mut older).await;
+        if newer_commit {
+            let new_store = Arc::clone(&store);
+            let mut newer = tokio::spawn(async move { new_store.refresh().await });
+            wait_for_secret_read(&provider.second_entered, &mut newer).await;
+            newer.abort();
+            assert!(newer.await.expect_err("cancelled").is_cancelled());
+            assert_eq!(
+                store.value("api_key").expect("x").as_str(),
+                "new-x",
+                "the newer value committed before cancellation"
+            );
+        }
+        provider.release.notify_one();
+        let report = tokio::time::timeout(std::time::Duration::from_secs(5), older)
+            .await
+            .expect("older completes")
+            .expect("worker");
+        let health = store.provider_health("scripted").expect("provider health");
+        (report, health)
+    }
+
+    struct PendingFailureProvider {
+        fail_second: bool,
+        first_entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        second_entered: tokio::sync::Notify,
+        x_reads: AtomicU64,
+        y_reads: AtomicU64,
+    }
+
+    #[async_trait]
+    impl SecretProvider for PendingFailureProvider {
+        async fn get_secret(&self, reference: &str) -> Result<Zeroizing<String>, SecretError> {
+            if reference == "x" {
+                if self.x_reads.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Err(SecretError::backend("x unavailable"));
+                }
+                return Ok(Zeroizing::new("new-x".to_owned()));
+            }
+            if self.y_reads.fetch_add(1, Ordering::AcqRel) != 0 {
+                self.second_entered.notify_one();
+                return std::future::pending().await;
+            }
+            self.first_entered.notify_one();
+            self.release.notified().await;
+            if self.fail_second {
+                Err(SecretError::backend("y unavailable"))
+            } else {
+                Ok(Zeroizing::new("new-y".to_owned()))
+            }
+        }
+    }
+
+    async fn wait_for_secret_read<T: fmt::Debug>(
+        entered: &tokio::sync::Notify,
+        worker: &mut tokio::task::JoinHandle<T>,
+    ) {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                () = entered.notified() => None,
+                result = &mut *worker => Some(result),
+            }
+        })
+        .await;
+        match result {
+            Ok(None) => {},
+            Ok(Some(result)) => panic!("worker exited before the provider read: {result:?}"),
+            Err(error) => {
+                worker.abort();
+                let cleanup =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), &mut *worker).await;
+                panic!("provider read did not start: {error}; worker cleanup: {cleanup:?}");
+            },
         }
     }
 }
