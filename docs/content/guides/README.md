@@ -19,6 +19,8 @@ responses. For a first policy, see [Getting Started](../getting-started/README.m
   record decisions and effects, and configure or write an audit sink
 - [FIPS](fips.md):
   select an OpenSSL FIPS build and validate the host at startup
+- [Execution modes](execution-modes.md):
+  run the engine on Tokio or synchronously on the calling thread
 - [Deployment](deployment.md):
   choose gateway, egress sidecar, or in-process enforcement
 - [Patterns](patterns.md):

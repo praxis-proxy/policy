@@ -43,10 +43,23 @@ features = [
 ]
 
 [features]
-# Engine only by default: no builtin plugins, RustCrypto backend. Opt into every
-# bundled extension with `builtins`, or name granular features for a subset. A
-# build without defaults must name `crypto-rustcrypto` or `fips`.
-default = ["crypto-rustcrypto"]
+# Engine only by default: no builtin plugins, RustCrypto backend, Tokio runtime
+# integration. Opt into every bundled extension with `builtins`, or name
+# granular features for a subset. A build without defaults must name
+# `crypto-rustcrypto` or `fips`, and names `tokio` to keep the async host's
+# concurrency, cancelling timeouts and fire-and-forget plugins.
+default = ["crypto-rustcrypto", "tokio"]
+
+# Run each call's plugins, PDPs and route branches on the Tokio runtime that
+# drives it. Without it no Tokio is linked and the engine runs every call inline
+# on the calling thread; `PolicyEngine::*_blocking` is the API for that host.
+# Independent of the crypto backend. Builtins that need Tokio enable it.
+tokio = [
+  "praxis-policy-core/tokio",
+  "praxis-policy-apl-core/tokio",
+  "praxis-policy-apl-runtime/tokio",
+  "praxis-policy-builtins/tokio",
+]
 crypto-rustcrypto = [
   "praxis-policy-core/crypto-rustcrypto",
   "praxis-policy-apl-cmf/crypto-rustcrypto",
@@ -152,6 +165,7 @@ http-hyper = [
   "dep:async-trait",
   "dep:tokio",
   "dep:tower-service",
+  "tokio",
 ]
 
 # Private marker meaning "at least one builtin is enabled", which is what gates

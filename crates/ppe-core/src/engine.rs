@@ -1123,15 +1123,13 @@ pub struct PolicyEngine {
     /// `annotate_route` after `load_config` has returned, not during.
     runtime_write: Mutex<()>,
 
-    /// Tracks in-flight fire-and-forget background tasks across all
+    /// Owns in-flight fire-and-forget background tasks across all
     /// invocations so `shutdown()` can wait for them to drain before
     /// returning. Without this, audit/telemetry tasks spawned by recent
-    /// invokes get cancelled when the runtime tears down. Tasks are
-    /// `tracker.spawn`'d in `spawn_fire_and_forget`; `shutdown()` calls
-    /// `close().wait().await`.
-    ///
-    /// `TaskTracker` is internally `Arc`'d, so cloning is a refcount bump.
-    task_tracker: tokio_util::task::TaskTracker,
+    /// invokes get cancelled when the runtime tears down. Tasks are spawned
+    /// in `spawn_fire_and_forget`; `shutdown()` closes and drains it. With no
+    /// Tokio runtime driving a call nothing is detached, so nothing is owned.
+    task_tracker: praxis_policy_orchestration::Background,
 
     /// External orchestrators registered via `register_visitor`. Walked
     /// in registration order during `load_config_yaml` (after plugin
@@ -1730,7 +1728,7 @@ impl PolicyEngine {
             initializations_in_flight: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
-            task_tracker: tokio_util::task::TaskTracker::new(),
+            task_tracker: praxis_policy_orchestration::Background::default(),
             visitors: RwLock::new(Vec::new()),
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
@@ -2777,6 +2775,8 @@ impl PolicyEngine {
             }
         };
 
+        self.refuse_undetachable_plugins()?;
+
         crate::validate_crypto_backend().map_err(|source| {
             error!(
                 alarm = "policy_crypto_failure",
@@ -2907,6 +2907,104 @@ impl PolicyEngine {
         Ok(())
     }
 
+    /// [`Self::initialize`], driven to completion on the calling thread.
+    ///
+    /// For a host with no async runtime. Plugins, PDPs and routes run inline
+    /// and in order on this thread, so a slow plugin delays the caller; a
+    /// timeout is checked when the call returns, and a late result is handled
+    /// by the plugin's `on_error` as a timeout. See
+    /// `docs/content/guides/execution-modes.md`.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use praxis_policy_core::engine::PolicyEngine;
+    ///
+    /// let engine = Arc::new(PolicyEngine::default());
+    /// engine.load_config_yaml("plugins: []\n")?;
+    /// engine.initialize_blocking()?;
+    /// engine.shutdown_blocking();
+    /// # Ok::<(), Box<praxis_policy_core::error::PluginError>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::initialize`]. `PluginError::Config` when the config
+    /// declares a `fire_and_forget` plugin: that work cannot leave the
+    /// calling thread, so it is refused rather than run inline.
+    pub fn initialize_blocking(&self) -> Result<(), Box<PluginError>> {
+        praxis_policy_orchestration::block_on(self.initialize())
+    }
+
+    /// [`Self::invoke`], driven to completion on the calling thread.
+    ///
+    /// Concurrent plugins and APL `parallel:` branches run one at a time in
+    /// declaration order, and nothing after a deny starts. There is no
+    /// `BackgroundTasks`: no work outlives the call.
+    pub fn invoke_blocking<H: HookTypeDef>(
+        &self,
+        payload: H::Payload,
+        extensions: Extensions,
+        context_table: Option<PluginContextTable>,
+    ) -> PipelineResult {
+        praxis_policy_orchestration::block_on(self.invoke::<H>(payload, extensions, context_table))
+            .0
+    }
+
+    /// [`Self::invoke_named`], driven to completion on the calling thread, on
+    /// the same terms as [`Self::invoke_blocking`].
+    pub fn invoke_named_blocking<H: HookTypeDef>(
+        &self,
+        hook_name: &str,
+        payload: H::Payload,
+        extensions: Extensions,
+        context_table: Option<PluginContextTable>,
+    ) -> PipelineResult {
+        praxis_policy_orchestration::block_on(self.invoke_named::<H>(
+            hook_name,
+            payload,
+            extensions,
+            context_table,
+        ))
+        .0
+    }
+
+    /// [`Self::shutdown`], driven to completion on the calling thread.
+    pub fn shutdown_blocking(&self) {
+        praxis_policy_orchestration::block_on(self.shutdown());
+    }
+
+    /// Refuse a `fire_and_forget` plugin when no Tokio runtime drives this
+    /// call, so the operator learns at startup rather than per request that
+    /// the work would never run.
+    fn refuse_undetachable_plugins(&self) -> Result<(), Box<PluginError>> {
+        if praxis_policy_orchestration::runs_detached() {
+            return Ok(());
+        }
+        let registry = &self.load_runtime().registry;
+        let refused: Vec<String> = registry
+            .plugin_names()
+            .into_iter()
+            .filter(|name| {
+                registry.get(name).is_some_and(|plugin| {
+                    plugin.trusted_config().mode == crate::plugin::PluginMode::FireAndForget
+                })
+            })
+            .collect();
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(Box::new(PluginError::Config {
+            message: format!(
+                "fire_and_forget plugin(s) {} cannot run: this engine is driven on the \
+                 calling thread, so the work would hold the caller. Run under a Tokio runtime \
+                 with the `tokio` feature, or use `mode: audit` to observe without affecting \
+                 the verdict",
+                refused.join(", ")
+            ),
+        }))
+    }
+
     /// Shutdown all registered plugins.
     ///
     /// Calls `plugin.shutdown()` on each registered plugin in reverse
@@ -2915,7 +3013,7 @@ impl PolicyEngine {
     /// Shut the engine down. **Terminal:** after `shutdown()` returns,
     /// no further `register_*` / `invoke_*` should be called. New
     /// fire-and-forget tasks spawned after `close()` will not be tracked
-    /// (the `TaskTracker` is single-shot by design).
+    /// (the background owner is single-shot by design).
     pub async fn shutdown(&self) {
         if !self.initialized.load(Ordering::Acquire) {
             return;
@@ -2929,8 +3027,7 @@ impl PolicyEngine {
         // mid-flight. `close()` prevents new tasks from being tracked
         // (existing in-flight ones still complete); `wait()` returns
         // when the in-flight count drops to zero.
-        self.task_tracker.close();
-        self.task_tracker.wait().await;
+        self.task_tracker.close_and_wait().await;
 
         let snapshot = self.load_runtime();
         for name in snapshot.registry.plugin_names() {
@@ -4648,7 +4745,7 @@ impl PolicyEngine {
             return Vec::new();
         }
 
-        self.track_route_instance(&instance.plugin);
+        self.track_route_instance(&instance.plugin).await;
 
         // One PluginRef shared across the new instance's handlers —
         // all hooks served by one instance share a circuit breaker
@@ -4771,7 +4868,7 @@ impl PolicyEngine {
             return None;
         }
 
-        self.track_route_instance(&instance.plugin);
+        self.track_route_instance(&instance.plugin).await;
 
         // Independent circuit breaker + fresh UUID per (kind, name, config)
         // — see the doc comment above for why we don't share with the base.
@@ -4788,7 +4885,7 @@ impl PolicyEngine {
 
     /// Keep an override instance until it is shut down, and shut down the ones
     /// no route uses any more.
-    fn track_route_instance(&self, plugin: &Arc<dyn Plugin>) {
+    async fn track_route_instance(&self, plugin: &Arc<dyn Plugin>) {
         let retired = {
             let mut instances = self
                 .route_instances
@@ -4803,7 +4900,9 @@ impl PolicyEngine {
             retired
         };
         for instance in retired {
-            self.task_tracker.spawn(shut_down_route_instance(instance));
+            if let Err(unstarted) = self.task_tracker.spawn(shut_down_route_instance(instance)) {
+                unstarted.await;
+            }
         }
     }
 

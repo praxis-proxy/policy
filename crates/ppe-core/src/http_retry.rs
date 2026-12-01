@@ -34,7 +34,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use praxis_policy_orchestration::Instant;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 
@@ -319,7 +319,7 @@ pub(crate) async fn execute_with_retry_until(
         }
 
         if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            praxis_policy_orchestration::sleep(delay).await;
         }
     }
 }
@@ -332,7 +332,8 @@ async fn execute_at_deadline(
     if Instant::now() >= deadline {
         return Err(());
     }
-    tokio::time::timeout_at(deadline, transport.execute(req))
+    let budget = deadline.saturating_duration_since(Instant::now());
+    praxis_policy_orchestration::timeout(budget, || Duration::ZERO, transport.execute(req))
         .await
         .map_err(|_timeout_error| ())
 }

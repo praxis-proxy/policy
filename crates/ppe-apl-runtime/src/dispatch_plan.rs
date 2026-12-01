@@ -37,9 +37,7 @@
 // form alongside the flat hook list.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
-
-use tokio::sync::OnceCell;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use praxis_policy_core::delegation::HOOK_TOKEN_DELEGATE;
 use praxis_policy_core::elicitation::HOOK_ELICIT;
@@ -994,20 +992,18 @@ impl DispatchCache {
         engine: &PolicyEngine,
     ) -> Arc<RouteDispatchPlan> {
         let cell = self.plan_cell(&route.route_key, engine, engine.config_generation());
-        Arc::clone(
-            cell.get_or_init(|| async {
-                Arc::new(RouteDispatchPlan::build(route, registry, engine).await)
-            })
-            .await,
-        )
+        if let Some(plan) = cell.plan.get() {
+            return Arc::clone(plan);
+        }
+        let _building = cell.building.lock().await;
+        if let Some(plan) = cell.plan.get() {
+            return Arc::clone(plan);
+        }
+        let plan = Arc::new(RouteDispatchPlan::build(route, registry, engine).await);
+        Arc::clone(cell.plan.get_or_init(|| plan))
     }
 
-    fn plan_cell(
-        &self,
-        route_key: &str,
-        engine: &PolicyEngine,
-        current_gen: u64,
-    ) -> Arc<OnceCell<Arc<RouteDispatchPlan>>> {
+    fn plan_cell(&self, route_key: &str, engine: &PolicyEngine, current_gen: u64) -> Arc<PlanCell> {
         let cached = {
             let r = self
                 .inner
@@ -1029,12 +1025,12 @@ impl DispatchCache {
                 .entry(route_key.to_owned())
                 .or_insert_with(|| CachedDispatchPlan {
                     generation: current_gen,
-                    plan: Arc::new(OnceCell::new()),
+                    plan: Arc::default(),
                 });
             if entry.generation != current_gen {
                 *entry = CachedDispatchPlan {
                     generation: current_gen,
-                    plan: Arc::new(OnceCell::new()),
+                    plan: Arc::default(),
                 };
             }
             Arc::clone(&entry.plan)
@@ -1044,7 +1040,16 @@ impl DispatchCache {
 
 struct CachedDispatchPlan {
     generation: u64,
-    plan: Arc<OnceCell<Arc<RouteDispatchPlan>>>,
+    plan: Arc<PlanCell>,
+}
+
+/// One route's plan, built once. Concurrent first requests wait on `building`
+/// for a single build; a build cancelled mid-way leaves `plan` empty and the
+/// next request builds it.
+#[derive(Default)]
+struct PlanCell {
+    building: futures::lock::Mutex<()>,
+    plan: OnceLock<Arc<RouteDispatchPlan>>,
 }
 
 // -----------------------------------------------------------------------------
@@ -1082,6 +1087,7 @@ mod cache_tests {
         let resumed = cache.plan_cell(&route.route_key, &engine, stale_generation);
         assert!(
             resumed
+                .plan
                 .get()
                 .is_some_and(|plan| Arc::ptr_eq(plan, &installed)),
             "a stale request must reuse the installed plan and its plugin state"

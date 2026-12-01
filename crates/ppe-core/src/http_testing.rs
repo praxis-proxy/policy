@@ -285,7 +285,7 @@ impl HttpTransport for FakeTransport {
 
         if let Some(reply) = computed {
             if let Some(latency) = self.latency {
-                tokio::time::sleep(latency).await;
+                praxis_policy_orchestration::sleep(latency).await;
             }
             return reply;
         }
@@ -320,7 +320,7 @@ impl HttpTransport for FakeTransport {
         };
 
         if let Some(latency) = self.latency {
-            tokio::time::sleep(latency).await;
+            praxis_policy_orchestration::sleep(latency).await;
         }
 
         reply

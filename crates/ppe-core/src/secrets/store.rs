@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use tokio::sync::Mutex;
+use futures::lock::Mutex;
 use zeroize::Zeroizing;
 
 use super::config::SecretsConfig;
