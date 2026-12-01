@@ -18,6 +18,10 @@ use crate::Escaped;
 pub struct Background {
     #[cfg(feature = "tokio")]
     tracker: tokio_util::task::TaskTracker,
+    /// Set once [`Self::close_if_idle`] succeeds. Admission and that decision
+    /// take this lock, so exactly one of them wins.
+    #[cfg(feature = "tokio")]
+    closed: std::sync::Arc<std::sync::Mutex<bool>>,
 }
 
 impl Background {
@@ -25,27 +29,53 @@ impl Background {
     ///
     /// # Errors
     ///
-    /// Returns `work` unstarted when no runtime can run it detached.
+    /// Returns `work` unstarted when no runtime can run it detached, or once
+    /// [`Self::close_if_idle`] has closed admission.
     pub fn spawn<F>(&self, work: F) -> Result<Task, F>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         #[cfg(feature = "tokio")]
         if let Some(runtime) = crate::drive::runtime() {
-            return Ok(Task(runtime.spawn(self.tracker.track_future(work))));
+            // Admitted once the token exists: it counts as tracked work. The
+            // spawn, and a drop of `work` if the runtime refuses it, happen
+            // after the lock is released, since both can run host code.
+            let admitted = {
+                let closed = self
+                    .closed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (!*closed).then(|| self.tracker.token())
+            };
+            if let Some(token) = admitted {
+                return Ok(Task(runtime.spawn(async move {
+                    let _tracked = token;
+                    work.await;
+                })));
+            }
         }
         Err(work)
     }
 
-    /// Whether no tracked work remains.
+    /// Stop admitting work, if no tracked work remains.
     ///
-    /// A blocking caller cannot tell whether a thread will be free to run
-    /// tracked work: the runtime may have no worker left, or no one driving it
-    /// at all. So the work must be gone, not just runnable, before it waits.
-    pub fn is_idle(&self) -> bool {
+    /// Returns `false`, admitting as before, while any work is tracked. A
+    /// blocking caller cannot tell whether a thread will be free to run that
+    /// work: the runtime may have no worker left, or no one driving it at all.
+    /// So the work must be gone, not just runnable, before it waits. Once this
+    /// returns `true`, [`Self::spawn`] hands work back unstarted.
+    pub fn close_if_idle(&self) -> bool {
         #[cfg(feature = "tokio")]
         {
-            self.tracker.is_empty()
+            let mut closed = self
+                .closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.tracker.is_empty() {
+                return false;
+            }
+            *closed = true;
+            true
         }
         #[cfg(not(feature = "tokio"))]
         {
