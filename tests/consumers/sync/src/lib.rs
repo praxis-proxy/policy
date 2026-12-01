@@ -171,6 +171,39 @@ routes:
     }
 
     #[test]
+    fn a_restarted_sync_engine_runs_its_policy_and_still_refuses_fire_and_forget_work() {
+        let host = Host::start(POLICY);
+        let first = host.call("allowed");
+        host.engine
+            .shutdown_blocking()
+            .expect("a sync host has no async work to drain");
+        host.engine
+            .initialize_blocking()
+            .expect("the same engine initializes again");
+
+        let second = host.call("allowed");
+        let (plugin, config) = late_fire_and_forget();
+        let late = host
+            .engine
+            .register_handler::<CmfHook, Counter>(plugin, config)
+            .map_err(|e| e.to_string());
+
+        assert!(
+            first.continue_processing && second.continue_processing,
+            "the policy runs before and after the restart"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            2,
+            "the plugin runs once in each lifecycle"
+        );
+        assert!(
+            late.as_ref().is_err_and(|e| e.contains("fire_and_forget")),
+            "the restarted sync engine still refuses fire-and-forget work: {late:?}"
+        );
+    }
+
+    #[test]
     fn a_reload_overlapping_a_sync_initialize_cannot_publish_fire_and_forget_work() {
         let host = Host::loaded(POLICY);
         let (pause, held) = pause();
