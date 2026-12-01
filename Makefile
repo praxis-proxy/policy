@@ -259,7 +259,7 @@ check-sync-consumer:
 				--no-default-features --features "$$features" -e "$$edges",$(SYNC_CONSUMER_LOCK)); \
 		done; \
 	done
-	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,5)
+	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,7)
 	@echo "Synchronous consumer lifecycle and Tokio-free graph passed"
 
 .PHONY: check-fips-graph
@@ -406,7 +406,7 @@ test-fips-provider:
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
 		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),12)
 	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) \
-		--locked --no-default-features --features fips --lib,5)
+		--locked --no-default-features --features fips --lib,7)
 
 .PHONY: clean
 clean:

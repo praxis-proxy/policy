@@ -41,8 +41,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `parallel:` blocks run one at a time in order, timeouts are checked when a
   call returns, and `fire_and_forget` plugins are refused at `initialize` and
   on any later config load or registration. `shutdown_blocking` returns
-  `BlockingShutdownRefused` rather than deadlock a current-thread Tokio
-  runtime that still has fire-and-forget work to finish. See
+  `BlockingShutdownRefused`, leaving the engine initialized, while
+  fire-and-forget work an async call started is still pending; await
+  `shutdown()` to drain it. See
   `docs/content/guides/execution-modes.md`.
   ([#21](https://github.com/praxis-proxy/policy/issues/21))
 

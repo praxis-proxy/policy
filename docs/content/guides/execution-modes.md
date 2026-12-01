@@ -104,8 +104,10 @@ it cannot deny either, but it runs before the call returns.
 The engine remembers that it was initialized on the calling thread. A later
 config load or plugin registration that adds a `fire_and_forget` plugin is
 refused the same way, before anything is published, so the previous policy
-keeps running. Loading config before `initialize` is not checked, so a host
-can load synchronously and then initialize under Tokio.
+keeps running. That includes an update that overlaps `initialize`: the check
+and the publish happen under the lock `initialize` accepts the registry
+under. Loading config before `initialize` is not checked, so a host can load
+synchronously and then initialize under Tokio.
 
 Because nothing is queued, there is no overload policy, and there is nothing
 for shutdown to drain. If an engine was initialized under Tokio and is then
@@ -113,10 +115,11 @@ invoked from a plain thread, its fire-and-forget plugins are skipped with a
 warning for that call.
 
 `shutdown_blocking` returns `BlockingShutdownRefused`, and changes nothing,
-when it is called from a thread that drives a current-thread Tokio runtime
-while fire-and-forget work an async call started is still in flight. That
-work needs the thread `shutdown_blocking` would park, so await `shutdown()`
-there instead.
+while any fire-and-forget work that an async call started is still pending.
+It cannot know that a thread is free to run that work: the runtime may have
+no worker left once this thread parks, or nothing may be driving it at all.
+The engine stays initialized, and awaiting `shutdown()` drains the work. A
+synchronous host never has such work, so its blocking shutdown proceeds.
 
 ### Timeouts
 

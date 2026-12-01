@@ -37,19 +37,15 @@ impl Background {
         Err(work)
     }
 
-    /// Whether waiting for the tracked work from this thread can finish.
+    /// Whether no tracked work remains.
     ///
-    /// `false` while work is tracked and this thread drives a current-thread
-    /// Tokio runtime: blocking here would park the only worker that work needs.
-    pub fn can_wait_here(&self) -> bool {
+    /// A blocking caller cannot tell whether a thread will be free to run
+    /// tracked work: the runtime may have no worker left, or no one driving it
+    /// at all. So the work must be gone, not just runnable, before it waits.
+    pub fn is_idle(&self) -> bool {
         #[cfg(feature = "tokio")]
         {
             self.tracker.is_empty()
-                || tokio::runtime::Handle::try_current()
-                    .ok()
-                    .is_none_or(|runtime| {
-                        runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
-                    })
         }
         #[cfg(not(feature = "tokio"))]
         {
