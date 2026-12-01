@@ -8598,11 +8598,11 @@ secrets:
         }));
         assert!(engine.set_secret_providers(providers));
 
-        let initializing = {
+        let mut initializing = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move { engine.initialize().await })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut initializing).await;
 
         let changed = yaml.replace("ref: upstream.key", "ref: replacement.key");
         let err = engine
@@ -8664,11 +8664,11 @@ secrets:
         *answer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = "old-backend".to_owned();
-        let refreshing = {
+        let mut refreshing = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move { engine.refresh_secrets().await })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut refreshing).await;
 
         *answer
             .lock()
@@ -8683,20 +8683,20 @@ secrets:
             })
         };
 
-        let reload_result =
-            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut reloading).await {
-                Ok(joined) => joined.expect("the reload task does not panic"),
-                Err(_) => {
-                    reloading.abort();
-                    release.notify_one();
-                    let _ = refreshing.await;
-                    let _ = reloading.await;
-                    panic!(
-                        "reload stayed blocked behind the paused refresh; release the refresh gate \
-                     before awaiting publication"
-                    );
-                },
-            };
+        let reload_result = if let Ok(joined) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut reloading).await
+        {
+            joined.expect("the reload task does not panic")
+        } else {
+            reloading.abort();
+            release.notify_one();
+            let _ = refreshing.await;
+            let _ = reloading.await;
+            panic!(
+                "reload stayed blocked behind the paused refresh; release the refresh gate \
+                 before awaiting publication"
+            );
+        };
         reload_result.expect("the provider is rebuilt and the value re-read");
 
         release.notify_one();
@@ -8860,7 +8860,7 @@ routes:
             make_config("pause", 0, PluginMode::Sequential),
         );
 
-        let invoking = {
+        let mut invoking = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move {
                 let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
@@ -8882,7 +8882,7 @@ routes:
                     .await
             })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut invoking).await;
 
         let changed = yaml.replace("ref: first.key", "ref: second.key");
         engine
@@ -8943,11 +8943,11 @@ secrets:
         }));
         assert!(engine.set_secret_providers(providers));
 
-        let initializing = {
+        let mut initializing = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move { engine.initialize().await })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut initializing).await;
         release.notify_one();
         initializing
             .await
@@ -8958,7 +8958,7 @@ secrets:
             .expect("declared");
 
         let changed = yaml.replace("tag: first", "tag: second");
-        let reloading = {
+        let mut reloading = {
             let engine = Arc::clone(&engine);
             let changed = changed.clone();
             tokio::spawn(async move {
@@ -8967,7 +8967,7 @@ secrets:
                     .await
             })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut reloading).await;
         engine.mutate_runtime(|_snap| ());
         release.notify_one();
         let err = reloading
@@ -9087,13 +9087,20 @@ secrets:
         }));
         assert!(engine.set_secret_providers(providers));
         release.notify_one();
-        engine.initialize().await.expect("initializes");
-        entered.notified().await;
+        let mut initializing = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.initialize().await })
+        };
+        wait_for_secret_read(&entered, &mut initializing).await;
+        initializing
+            .await
+            .expect("initialization worker")
+            .expect("initializes");
         let original = resolved_secrets(&engine);
         let health = original.provider_health("local");
         let handle = original.secret("upstream_key").expect("declared");
         let changed = yaml.replace("tag: first", "tag: second");
-        let reloading = {
+        let mut reloading = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move {
                 engine
@@ -9101,7 +9108,7 @@ secrets:
                     .await
             })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut reloading).await;
         reloading.abort();
         assert!(
             reloading
@@ -9547,9 +9554,11 @@ secrets:
             .load_config(parse_fixture_config(&yaml).unwrap())
             .expect_err("nothing would ever resolve these");
         let msg = format!("{err}");
-        // Providers are compared before values, so the provider is the first
-        // difference even though the values are the point.
-        assert!(msg.contains("local") && msg.contains("restart"), "{msg}");
+        assert!(
+            msg.contains("local")
+                && msg.contains("Restart with the document loaded before initialize()"),
+            "{msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14522,12 +14531,13 @@ routes:
         }
     }
 
-    async fn wait_for_secret_read(
+    async fn wait_for_secret_read<T: std::fmt::Debug>(
         entered: &tokio::sync::Notify,
-        worker: &mut tokio::task::JoinHandle<Result<(), Box<PluginError>>>,
+        worker: &mut tokio::task::JoinHandle<T>,
     ) {
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::select! {
+                biased;
                 () = entered.notified() => None,
                 result = &mut *worker => Some(result),
             }
@@ -14535,7 +14545,7 @@ routes:
         .await;
         match result {
             Ok(None) => {},
-            Ok(Some(result)) => panic!("reload exited before the provider read: {result:?}"),
+            Ok(Some(result)) => panic!("worker exited before the provider read: {result:?}"),
             Err(error) => {
                 worker.abort();
                 let cleanup =

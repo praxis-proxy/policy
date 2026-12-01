@@ -998,6 +998,8 @@ impl SecretStore {
     /// so the host can log, meter, and alarm on it.
     ///
     /// A superseded refresh reports only results that already committed.
+    /// Pending failures superseded by newer outcomes for the same binding
+    /// are omitted.
     ///
     /// Values are re-read a provider at a time, so one backend's reads stay
     /// together and a host can reason about the load it puts on each.
@@ -1645,11 +1647,11 @@ values:
         });
         let handle = store.secret("api_key").expect("declared");
 
-        let older = {
+        let mut older = {
             let store = Arc::clone(&store);
             tokio::spawn(async move { store.refresh().await })
         };
-        provider.entered.notified().await;
+        wait_for_secret_read(&provider.entered, &mut older).await;
 
         *provider.answer.lock().expect("not poisoned") = "newer".to_owned();
         let newer = store.refresh().await;
@@ -1678,11 +1680,11 @@ values:
         store.values.get_mut("api_key").expect("declared").provider = provider.clone();
         let store = Arc::new(store);
         let handle = store.secret("api_key").expect("declared");
-        let older = {
+        let mut older = {
             let store = Arc::clone(&store);
             tokio::spawn(async move { store.refresh().await })
         };
-        provider.entered.notified().await;
+        wait_for_secret_read(&provider.entered, &mut older).await;
 
         *provider.answer.lock().expect("not poisoned") =
             Err(SecretError::backend("backend outage"));
