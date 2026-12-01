@@ -455,11 +455,14 @@ pub struct Executor {
 }
 
 /// How this invocation digests content for audit.
-enum InvocationProvenance {
+pub(crate) enum InvocationProvenance {
     /// No keyed capture; digest with the executor's live key when configured.
     Live,
     /// Keyed capture failed; never digest and never fall back to the live key.
-    Suppressed,
+    Suppressed {
+        binding: crate::secrets::SecretRef,
+        error: crate::hooks::payload::InvalidContentKey,
+    },
     /// Digest with this snapshot of the key.
     Captured(crate::hooks::payload::CapturedContentKey),
 }
@@ -487,7 +490,7 @@ impl Invocation<'_> {
             InvocationProvenance::Captured(key) => {
                 payload.audit_bytes().and_then(|bytes| key.digest(&bytes))
             },
-            InvocationProvenance::Suppressed => None,
+            InvocationProvenance::Suppressed { .. } => None,
             InvocationProvenance::Live => self.executor.content_hash(payload),
         }
     }
@@ -495,7 +498,7 @@ impl Invocation<'_> {
     fn digests_content(&self) -> bool {
         match &self.provenance {
             InvocationProvenance::Captured(_) => true,
-            InvocationProvenance::Suppressed => false,
+            InvocationProvenance::Suppressed { .. } => false,
             InvocationProvenance::Live => self.executor.provenance_key().is_some(),
         }
     }
@@ -520,6 +523,7 @@ impl Invocation<'_> {
         if self.audit_handlers.is_empty() {
             return;
         }
+        self.report_key_capture_failure();
         let request = extensions.request.as_ref();
         decisions.set_span(crate::decision::Span::for_request(
             request.and_then(|r| r.trace_id.as_deref()),
@@ -535,6 +539,18 @@ impl Invocation<'_> {
         }
     }
 
+    fn report_key_capture_failure(&self) {
+        if let InvocationProvenance::Suppressed { binding, error } = &self.provenance
+            && binding.record_key_capture_failure(error.generation)
+        {
+            tracing::error!(
+                error = %error.reason,
+                generation = error.generation,
+                "content provenance key capture failed",
+            );
+        }
+    }
+
     /// Finalize and emit under the key captured for this invocation.
     pub(crate) async fn emit_decision(
         &self,
@@ -547,6 +563,7 @@ impl Invocation<'_> {
         if self.audit_handlers.is_empty() {
             return;
         }
+        self.report_key_capture_failure();
         if self.digests_content() {
             decisions.set_output_hash(self.content_hash(payload));
         }
@@ -644,33 +661,37 @@ impl Executor {
         self.content_key = Some(key);
     }
 
-    /// Capture a keyed provenance secret for one audited invocation, or borrow
-    /// the executor when no capture is required.
-    pub(crate) fn for_invocation(&self) -> Invocation<'_> {
-        let provenance = match self.provenance_key() {
-            Some(key @ crate::hooks::payload::ContentKey::Keyed(secret))
+    pub(crate) fn capture_provenance(&self) -> InvocationProvenance {
+        match self.provenance_key() {
+            Some(key @ crate::hooks::payload::ContentKey::Keyed(binding))
                 if !self.audit_handlers.is_empty() =>
             {
                 match key.capture() {
                     Ok(captured) => InvocationProvenance::Captured(captured),
-                    Err(error) => {
-                        if secret.record_key_capture_failure(error.generation) {
-                            tracing::error!(
-                                error = %error.reason,
-                                generation = error.generation,
-                                "content provenance key capture failed",
-                            );
-                        }
-                        InvocationProvenance::Suppressed
+                    Err(error) => InvocationProvenance::Suppressed {
+                        binding: binding.clone(),
+                        error,
                     },
                 }
             },
             _ => InvocationProvenance::Live,
-        };
+        }
+    }
+
+    pub(crate) fn for_captured_invocation(
+        &self,
+        provenance: InvocationProvenance,
+    ) -> Invocation<'_> {
         Invocation {
             executor: self,
             provenance,
         }
+    }
+
+    /// Capture a keyed provenance secret for one audited invocation, or borrow
+    /// the executor when no capture is required.
+    pub(crate) fn for_invocation(&self) -> Invocation<'_> {
+        self.for_captured_invocation(self.capture_provenance())
     }
 
     fn content_hash(&self, payload: &dyn PluginPayload) -> Option<String> {

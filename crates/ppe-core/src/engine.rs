@@ -1896,6 +1896,23 @@ impl PolicyEngine {
         self.runtime.load_full()
     }
 
+    fn capture_invocation_runtime(
+        &self,
+        capture: impl Fn(&RuntimeSnapshot) -> crate::executor::InvocationProvenance,
+    ) -> (Arc<RuntimeSnapshot>, crate::executor::InvocationProvenance) {
+        loop {
+            let revision = self.secrets_revision.load(Ordering::Acquire);
+            let snapshot = self.load_runtime();
+            let provenance = capture(&snapshot);
+            // A reload may rewrite an old runtime's retained key after its
+            // snapshot was loaded. Retry that capture against the replacement;
+            // discarded failures must not emit diagnostics.
+            if self.secrets_revision.load(Ordering::Acquire) == revision {
+                return (snapshot, provenance);
+            }
+        }
+    }
+
     /// Take the runtime writer lock, ignoring poisoning. A panic inside a
     /// mutation closure leaves the `ArcSwap` holding whatever was last
     /// published, which is a complete snapshot either way, so there is no
@@ -2089,7 +2106,9 @@ impl PolicyEngine {
     /// Existing policy, plugins and their state remain installed. Bindings
     /// whose provider and reference are unchanged retain their handles;
     /// provider settings changes refresh those handles. Changed bindings leave
-    /// existing handles on their previous values.
+    /// existing handles on their previous values. Plugins holding removed or
+    /// repointed handles require a new engine initialized with the replacement
+    /// declarations to receive replacement handles.
     ///
     /// Before initialization, reads are deferred to [`Self::initialize`] if
     /// no store has been resolved. Otherwise, every required read must succeed
@@ -2375,11 +2394,11 @@ impl PolicyEngine {
         self.secrets.store(installed);
         self.runtime.store(Arc::new(replacement));
         self.secrets_revision.fetch_add(1, Ordering::Release);
+        drop(writer);
         if let Some(published) = published {
-            // Cell writes are visible through the Arc already installed above.
+            // The refresh gate orders cell writes while observers may mutate runtime.
             published.apply_staged_cells();
         }
-        drop(writer);
         drop(refresh_guard);
         drop(original);
         if let Some(cfg) = warning_config {
@@ -2941,8 +2960,13 @@ impl PolicyEngine {
     ///
     /// A value that fails to re-read keeps its last-good bytes, so a backend
     /// outage after startup degrades to a possibly-stale credential rather than
-    /// to none. The report names every failure for the host to log and alarm
-    /// on.
+    /// to none. The report names current failures for the host to log and
+    /// alarm on. Retired or superseded passes may omit outcomes. Require
+    /// [`RefreshReport::is_complete`] alongside [`RefreshReport::is_ok`] with
+    /// the refreshed configuration's binding count when every outcome is needed.
+    ///
+    /// [`RefreshReport::is_complete`]: crate::secrets::RefreshReport::is_complete
+    /// [`RefreshReport::is_ok`]: crate::secrets::RefreshReport::is_ok
     pub async fn refresh_secrets(&self) -> crate::secrets::RefreshReport {
         match self.installed_secrets() {
             Some(store) => store.refresh().await,
@@ -3343,8 +3367,9 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
-        let snapshot = self.load_runtime();
-        let executor = snapshot.executor.for_invocation();
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
             &snapshot,
             &executor,
@@ -3649,8 +3674,9 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
-        let snapshot = self.load_runtime();
-        let executor = snapshot.executor.for_invocation();
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
             &snapshot,
             &executor,
@@ -3696,8 +3722,9 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
-        let snapshot = self.load_runtime();
-        let executor = snapshot.executor.for_invocation();
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
             &snapshot,
             &executor,
@@ -3754,8 +3781,9 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
-        let snapshot = self.load_runtime();
-        let executor = snapshot.executor.for_invocation();
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.warn_if_dispatch_has_no_boundary(&snapshot);
         if entries.is_empty() {
             let boxed: Box<dyn PluginPayload> = Box::new(payload);
@@ -8715,6 +8743,71 @@ secrets:
                 .as_str(),
             "new-backend"
         );
+    }
+
+    #[tokio::test]
+    async fn secret_rotation_observers_can_mutate_runtime_before_cell_publication() {
+        let (directory, mut yaml) = secret_fixture("original\n");
+        std::fs::write(directory.join("second.key"), "other-original\n").expect("second binding");
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        let replacement_directory = directory.join("replacement");
+        std::fs::create_dir_all(&replacement_directory).expect("replacement directory");
+        std::fs::write(replacement_directory.join("upstream.key"), "replacement\n")
+            .expect("replacement binding");
+        std::fs::write(
+            replacement_directory.join("second.key"),
+            "other-replacement\n",
+        )
+        .expect("second replacement");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let original_generation = engine.config_generation();
+        let store = resolved_secrets(&engine);
+        let handle = store.secret("second_key").expect("first carried update");
+        let observer = Arc::new(RuntimeMutatingRotationObserver {
+            engine: Arc::downgrade(&engine),
+            handle: handle.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+            writer_held: AtomicBool::new(false),
+        });
+        let erased: Arc<dyn crate::secrets::SecretRotationObserver> = observer.clone();
+        handle.observe_rotation(Arc::downgrade(&erased));
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        engine
+            .reload_secrets(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload");
+        assert!(
+            !observer.writer_held.load(Ordering::Acquire),
+            "rotation observers must run after releasing the runtime writer"
+        );
+        assert_eq!(
+            *observer.seen.lock().expect("observer result"),
+            vec![(1, 0, "other-original".to_owned())],
+            "the observer must still see the previous cell before publication"
+        );
+        assert_eq!(
+            engine.config_generation(),
+            original_generation + 1,
+            "the observer's runtime mutation must survive the reload"
+        );
+        assert_eq!(handle.get().as_str(), "other-replacement");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("remaining update")
+                .as_str(),
+            "replacement",
+            "remaining carried updates must finish after the observer callback"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
     }
 
     #[tokio::test]
@@ -14305,6 +14398,124 @@ routes:
 
     #[cfg(feature = "crypto-rustcrypto")]
     #[tokio::test]
+    async fn invocation_key_capture_retries_a_superseded_runtime() {
+        let replacement_key = PROVENANCE_KEY.repeat(2);
+        let (directory, mut yaml) = provenance_fixture(PROVENANCE_KEY);
+        std::fs::write(directory.join("replacement.key"), &replacement_key)
+            .expect("replacement key");
+        yaml.push_str("    replacement_key: { provider: local, ref: replacement.key }\n");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let config = make_config("provenance_probe", 10, PluginMode::Sequential);
+        engine
+            .register_handler_for_names::<crate::cmf::CmfHook, _>(
+                Arc::new(ProvenanceProbe {
+                    calls: AtomicUsize::new(1),
+                    cfg: config.clone(),
+                    denied: false,
+                    entered: Arc::default(),
+                    release: Arc::default(),
+                }),
+                config,
+                &["cmf", "cmf.tool_pre_invoke"],
+            )
+            .expect("audit probe");
+        let old_handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("old key");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, resume) = std::sync::mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let discarded_failure = Arc::new(AtomicBool::new(false));
+        let mut pending = {
+            let engine = Arc::clone(&engine);
+            let entered = Arc::clone(&entered);
+            let attempts = Arc::clone(&attempts);
+            let discarded_failure = Arc::clone(&discarded_failure);
+            tokio::task::spawn_blocking(move || {
+                let (snapshot, provenance) = engine.capture_invocation_runtime(|snapshot| {
+                    if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                        entered.notify_one();
+                        resume
+                            .recv_timeout(std::time::Duration::from_secs(20))
+                            .expect("capture resumes after publication");
+                    }
+                    let provenance = snapshot.executor.capture_provenance();
+                    if matches!(
+                        provenance,
+                        crate::executor::InvocationProvenance::Suppressed { .. }
+                    ) {
+                        discarded_failure.store(true, Ordering::Release);
+                    }
+                    provenance
+                });
+                snapshot
+                    .executor
+                    .for_captured_invocation(provenance)
+                    .entry_decisions(&provenance_payload(), &Extensions::default())
+                    .input_hash()
+                    .map(str::to_owned)
+            })
+        };
+        wait_for_secret_read(&entered, &mut pending).await;
+        let (replacement_directory, _) = secret_fixture("x");
+        std::fs::write(
+            replacement_directory.join("replacement.key"),
+            &replacement_key,
+        )
+        .expect("valid replacement key");
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        engine
+            .reload_secrets_with_key(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+                crate::config::ContentKeySource::Secret("replacement_key"),
+            )
+            .await
+            .expect("reload selects a valid replacement key");
+        assert_eq!(
+            old_handle.get().as_str(),
+            "x",
+            "the old runtime's retained key became invalid"
+        );
+        release.send(()).expect("resume capture");
+        let hash = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("capture finishes")
+            .expect("capture worker");
+        let next = invoke_provenance(&engine, ProvenanceInvocation::Named).await;
+        assert!(
+            hash.is_some(),
+            "runtime/key selection must not lose both published valid keys"
+        );
+        assert_eq!(
+            hash.as_deref(),
+            next.decision_log.input_hash(),
+            "the retried capture must use the replacement runtime's key"
+        );
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            2,
+            "only the superseded capture retries"
+        );
+        assert!(
+            discarded_failure.load(Ordering::Acquire),
+            "the regression must exercise a failed capture from the old runtime"
+        );
+        assert!(
+            old_handle.record_key_capture_failure(old_handle.generation()),
+            "a discarded capture must not consume the diagnostic marker"
+        );
+        std::fs::remove_dir_all(directory).expect("remove original fixture");
+        std::fs::remove_dir_all(replacement_directory).expect("remove replacement fixture");
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
     async fn content_provenance_retains_a_valid_key_across_secret_reload() {
         for invocation in ProvenanceInvocation::all() {
             for denied in [false, true] {
@@ -14528,6 +14739,34 @@ routes:
         fn hook_type_name(&self) -> &'static str {
             self.counts.family_calls.fetch_add(1, Ordering::AcqRel);
             "reload.guard"
+        }
+    }
+
+    struct RuntimeMutatingRotationObserver {
+        engine: std::sync::Weak<PolicyEngine>,
+        handle: crate::secrets::SecretRef,
+        seen: std::sync::Mutex<Vec<(u64, u64, String)>>,
+        writer_held: AtomicBool,
+    }
+
+    impl crate::secrets::SecretRotationObserver for RuntimeMutatingRotationObserver {
+        fn rotating(&self, next: u64) {
+            let Some(engine) = self.engine.upgrade() else {
+                return;
+            };
+            if let Ok(writer) = engine.runtime_write.try_lock() {
+                drop(writer);
+            } else {
+                self.writer_held.store(true, Ordering::Release);
+                return;
+            }
+            let snapshot = self.handle.snapshot();
+            engine.remove_route_annotation("tool", "search", None, "observer_boundary");
+            self.seen.lock().expect("observer result").push((
+                next,
+                snapshot.generation(),
+                snapshot.value().to_owned(),
+            ));
         }
     }
 
