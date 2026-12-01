@@ -1261,7 +1261,8 @@ identity attributes as `identity/jwt`. It needs the `basic` feature.
 
 Basic sends the password itself on every request, and base64 is not
 encryption ([RFC 7617 Section 4]). Serve every route that accepts it over
-TLS. There is no session, so every request pays a full password verify.
+TLS. There is no session, so with a file directory every request pays a
+full password verify.
 
 **`.htpasswd` file:** the minimal case. It needs no `record_map`, because the
 verified user-id becomes `subject.id`:
@@ -1299,9 +1300,9 @@ chmod 0600 /etc/ppe/htpasswd
 Use the same scheme and cost for every line. A file whose records differ in
 cost fails at load, because a cheaper record would verify faster than an
 unknown user and so reveal that the user-id exists. bcrypt, argon2,
-sha256crypt (`$5$`) and sha512crypt (`$6$`) are accepted. apr1 (`$apr1$`),
-`{SHA}`, DES-crypt and plaintext are refused at load, with a message naming
-the fix.
+sha256crypt (`$5$`) and sha512crypt (`$6$`) are accepted. apr1 (`$apr1$`)
+and `{SHA}` are refused at load, with a message naming the schemes to
+re-hash to. DES-crypt and plaintext are refused at load too.
 
 `realm` is required. It names the protection space in the challenge, and a
 client's saved credentials are keyed on it.
@@ -1409,8 +1410,10 @@ limit is scoped to.
 
 #### What it costs
 
-Each request pays one password verify, and so does an unknown user-id: a miss
-runs a full dummy verify, so it costs the same as a wrong password. Measured
+With `htpasswd` or `user_file`, each request pays one password verify, and
+so does an unknown user-id: a miss runs a full dummy verify, so it costs the
+same as a wrong password. The `http` provider does the verify at the service
+instead, and a cached answer skips the service call. Measured
 with `make bench` (`basic_verify`) on an Apple M5 Max laptop on 2026-12-01:
 
 | Stored hash | One verify |
