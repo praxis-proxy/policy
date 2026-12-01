@@ -431,7 +431,45 @@ pub struct RefreshReport {
 }
 
 impl RefreshReport {
-    /// Whether every value was re-read successfully.
+    /// Whether this report contains an outcome for every expected binding.
+    ///
+    /// Pass the number of values declared by the configuration of the store
+    /// refreshed. A retired or superseded pass can omit outcomes; an empty
+    /// report is complete only for an empty store.
+    ///
+    /// A complete report may contain failures. Combine with [`Self::is_ok`]
+    /// to require that every expected binding was read successfully.
+    ///
+    /// ```
+    /// use praxis_policy_core::secrets::RefreshReport;
+    ///
+    /// let skipped = RefreshReport::default();
+    /// assert!(skipped.is_ok());
+    /// assert!(!skipped.is_complete(2));
+    ///
+    /// let confirmed = RefreshReport {
+    ///     unchanged: 2,
+    ///     ..Default::default()
+    /// };
+    /// assert!(confirmed.is_complete(2) && confirmed.is_ok());
+    /// ```
+    ///
+    /// [`Self::is_ok`]: Self::is_ok
+    #[must_use]
+    pub fn is_complete(&self, expected_bindings: usize) -> bool {
+        self.updated
+            .len()
+            .checked_add(self.unchanged)
+            .and_then(|observed| observed.checked_add(self.failed.len()))
+            == Some(expected_bindings)
+    }
+
+    /// Whether this report contains no failed reads.
+    ///
+    /// This does not imply that every binding was read. Check
+    /// [`Self::is_complete`] as well when every expected outcome is required.
+    ///
+    /// [`Self::is_complete`]: Self::is_complete
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.failed.is_empty()
@@ -2048,6 +2086,10 @@ values:
             vec!["api_key"],
             "the first provider update already committed"
         );
+        assert!(
+            !report.is_complete(2),
+            "the superseded pass omits the second provider's outcome"
+        );
     }
 
     #[tokio::test]
@@ -2059,6 +2101,10 @@ values:
             "the first provider outage already committed"
         );
         assert_eq!(report.failed[0].secret, "api_key");
+        assert!(
+            !report.is_complete(2),
+            "committed failures do not make a partial pass complete"
+        );
     }
 
     #[tokio::test]
@@ -2575,6 +2621,59 @@ values:
         assert!(
             !handle.record_key_capture_failure(u64::MAX),
             "a saturated generation reports only once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_refresh_is_ok_but_incomplete_for_its_bindings() {
+        let provider = Scripted::new("initial");
+        let store = store_over(Arc::clone(&provider));
+        let expected = store.names().len();
+        store.retire();
+        let report = store.refresh().await;
+        assert!(report.is_ok(), "a skipped pass reports no read failures");
+        assert!(
+            !report.is_complete(expected),
+            "a skipped pass must not confirm all declared bindings"
+        );
+        assert_eq!(provider.reads(), 0, "a retired store performs no reads");
+    }
+
+    #[tokio::test]
+    async fn a_complete_refresh_can_report_failed_bindings() {
+        let provider = Scripted::new("initial");
+        let store = store_over(Arc::clone(&provider));
+        provider.fail();
+        let report = store.refresh().await;
+        assert!(
+            report.is_complete(store.names().len()),
+            "failed reads are still reported outcomes"
+        );
+        assert!(
+            !report.is_ok(),
+            "completeness must not hide reported failures"
+        );
+        assert_eq!(report.failed.len(), 1);
+    }
+
+    #[test]
+    fn completeness_rejects_overflowing_report_counts() {
+        let report = RefreshReport {
+            unchanged: usize::MAX,
+            updated: vec!["api_key".to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            !report.is_complete(0),
+            "report counts must not wrap into an empty complete pass"
+        );
+        assert!(
+            !report.is_complete(usize::MAX),
+            "an overflowing count must remain incomplete"
+        );
+        assert!(
+            RefreshReport::default().is_complete(0),
+            "an empty declaration has no outcomes to confirm"
         );
     }
 
