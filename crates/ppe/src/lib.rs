@@ -57,8 +57,9 @@
 //! defaults must select it or `fips`. `builtins`
 //! enables every bundled extension, including the Valkey session
 //! store; or pick a granular subset (`jwt`, `api-key`, `basic`,
-//! `kubernetes-token-review`, `oauth`, `elicitation-ciba`, `cedar`, `cel`,
-//! `opa`, `valkey`, `secrets-vault`; or `jwt-openssl-fips` in
+//! `kubernetes-token-review`, `metadata-http`, `oauth`, `elicitation-ciba`,
+//! `oauth-introspection`, `cedar`, `cel`, `kubernetes-sar`, `opa`, `valkey`,
+//! `secrets-vault`; or `jwt-openssl-fips` in
 //! place of `jwt`). Any of them brings in the registration
 //! helpers, and each one re-exports its own concrete factory type here.
 //!
@@ -109,9 +110,9 @@ pub use {
     praxis_policy_apl_cmf, praxis_policy_apl_core, praxis_policy_apl_runtime, praxis_policy_core,
 };
 
-pub use praxis_policy_apl_core::step::PdpFactory;
 pub use praxis_policy_apl_runtime::{
-    AplOptions, DispatchCache, MemorySessionStore, SessionStore, SessionStoreFactory, register_apl,
+    AplOptions, DispatchCache, MemorySessionStore, PdpFactory, PdpHostServices, SessionStore,
+    SessionStoreFactory, register_apl,
 };
 pub use praxis_policy_core::config::ContentKeySource;
 pub use praxis_policy_core::engine::PolicyEngine;
@@ -225,6 +226,8 @@ pub use praxis_policy_core::prelude;
 pub use praxis_policy_builtins::pdps::cedar_direct::CedarDirectPdpFactory;
 #[cfg(feature = "cel")]
 pub use praxis_policy_builtins::pdps::cel::CelPdpFactory;
+#[cfg(feature = "kubernetes-sar")]
+pub use praxis_policy_builtins::pdps::kubernetes_sar::SubjectAccessReviewPdpFactory;
 #[cfg(feature = "opa")]
 pub use praxis_policy_builtins::pdps::opa::OpaPdpFactory;
 #[cfg(feature = "oauth")]
@@ -255,6 +258,14 @@ pub use praxis_policy_builtins::plugins::identity_jwt::{
 #[cfg(feature = "kubernetes-token-review")]
 pub use praxis_policy_builtins::plugins::identity_kubernetes::{
     KIND as KUBERNETES_TOKEN_REVIEW_KIND, TokenReviewIdentityFactory,
+};
+#[cfg(feature = "metadata-http")]
+pub use praxis_policy_builtins::plugins::metadata_http::{
+    KIND as METADATA_HTTP_KIND, MetadataHttpFactory,
+};
+#[cfg(feature = "oauth-introspection")]
+pub use praxis_policy_builtins::plugins::oauth_introspection::{
+    IntrospectionFactory, KIND as OAUTH_INTROSPECTION_KIND,
 };
 #[cfg(feature = "experimental-quota")]
 pub use praxis_policy_builtins::plugins::quota::{KIND as QUOTA_KIND, QuotaFactory};
@@ -295,9 +306,10 @@ pub use praxis_policy_builtins::session::valkey::{
 macro_rules! register_builtins {
     ( $( feature $feat:literal => $krate:ident :: $factory:ident ),* $(,)? ) => {
         /// Register every enabled by-kind plugin factory on `mgr`: identity
-        /// (`jwt`, `api-key`, `basic`), delegators (`oauth`), and elicitation
-        /// approvers (`elicitation-ciba`). Call before loading a config so the
-        /// engine can instantiate plugins whose YAML `kind:` matches.
+        /// (`jwt`, `api-key`, `basic`, `kubernetes-token-review`), delegators
+        /// (`oauth`), elicitation approvers (`elicitation-ciba`), and RFC 7662
+        /// introspection (`oauth-introspection`). Call before loading a config
+        /// so the engine can instantiate plugins whose YAML `kind:` matches.
         ///
         /// A host adds its own with [`PolicyEngine::register_factory`], after
         /// this call so a host registration wins on a shared `kind`.
@@ -333,6 +345,10 @@ use praxis_policy_builtins::plugins::identity_basic as basic_builtin;
 use praxis_policy_builtins::plugins::identity_jwt as jwt_builtin;
 #[cfg(feature = "kubernetes-token-review")]
 use praxis_policy_builtins::plugins::identity_kubernetes as token_review_builtin;
+#[cfg(feature = "metadata-http")]
+use praxis_policy_builtins::plugins::metadata_http as metadata_http_builtin;
+#[cfg(feature = "oauth-introspection")]
+use praxis_policy_builtins::plugins::oauth_introspection as introspection_builtin;
 #[cfg(feature = "experimental-quota")]
 use praxis_policy_builtins::plugins::quota as quota_builtin;
 #[cfg(feature = "experimental-ratelimit")]
@@ -344,17 +360,19 @@ register_builtins! {
     feature "api-key"            => api_key_builtin::ApiKeyIdentityFactory,
     feature "basic"              => basic_builtin::BasicIdentityFactory,
     feature "kubernetes-token-review" => token_review_builtin::TokenReviewIdentityFactory,
+    feature "metadata-http"       => metadata_http_builtin::MetadataHttpFactory,
     feature "oauth"              => oauth_builtin::OAuthDelegatorFactory,
     feature "delegator-vault"    => vault_delegator_builtin::VaultDelegatorFactory,
     feature "elicitation-ciba"   => ciba_builtin::CibaApproverFactory,
+    feature "oauth-introspection" => introspection_builtin::IntrospectionFactory,
     // Experimental: registers only when `experimental-quota` is named, never via `builtins`.
     feature "experimental-quota" => quota_builtin::QuotaFactory,
     feature "experimental-ratelimit" => ratelimit_builtin::RateLimitFactory,
 }
 
 /// The enabled PDP factories, ready to drop into
-/// [`AplOptions::pdp_factories`]. A route's `cedar:`, `cel:` or `opa:` step
-/// selects which one runs.
+/// [`AplOptions::pdp_factories`]. A route's `cedar:`, `cel:`, `opa:` or
+/// `pdp(kubernetes-sar):` step selects which one runs.
 // `vec![]` can't replace the conditional pushes: each element is
 // `#[cfg]`-gated on its feature, so the set is built incrementally.
 #[cfg(feature = "_builtin")]
@@ -365,6 +383,8 @@ pub fn builtin_pdp_factories() -> Vec<std::sync::Arc<dyn PdpFactory>> {
     factories.push(std::sync::Arc::new(CedarDirectPdpFactory::new()));
     #[cfg(feature = "cel")]
     factories.push(std::sync::Arc::new(CelPdpFactory::new()));
+    #[cfg(feature = "kubernetes-sar")]
+    factories.push(std::sync::Arc::new(SubjectAccessReviewPdpFactory::new()));
     #[cfg(feature = "opa")]
     factories.push(std::sync::Arc::new(OpaPdpFactory::new()));
     factories
@@ -652,6 +672,7 @@ mod tests {
     fn pdp_factories_track_enabled_features() {
         let expected = usize::from(cfg!(feature = "cedar"))
             + usize::from(cfg!(feature = "cel"))
+            + usize::from(cfg!(feature = "kubernetes-sar"))
             + usize::from(cfg!(feature = "opa"));
         assert_eq!(
             builtin_pdp_factories().len(),
@@ -669,7 +690,8 @@ mod tests {
         use praxis_policy_pdp_diff::HARNESS_PDP_KINDS;
         for factory in builtin_pdp_factories() {
             assert!(
-                HARNESS_PDP_KINDS.contains(&factory.kind()),
+                HARNESS_PDP_KINDS.contains(&factory.kind())
+                    || EXTERNAL_AUTHORIZER_PDP_KINDS.contains(&factory.kind()),
                 "kind '{}' is registered in builtin_pdp_factories but not in \
                  the ppe-pdp-diff harness. Add a Dialect arm and catalog \
                  coverage there; registering it on PdpRouter is not enough.",
@@ -677,6 +699,11 @@ mod tests {
             );
         }
     }
+
+    /// Decision points that defer to an external authorizer. They hold no
+    /// policy of their own to express in the other dialects, so the
+    /// differential harness has nothing to compare them on.
+    const EXTERNAL_AUTHORIZER_PDP_KINDS: &[&str] = &["kubernetes-sar"];
 
     #[test]
     fn session_store_factories_track_enabled_features() {
@@ -723,9 +750,11 @@ mod tests {
                 cfg!(feature = "kubernetes-token-review"),
                 "identity/kubernetes-token-review",
             ),
+            (cfg!(feature = "metadata-http"), "metadata/http"),
             (cfg!(feature = "oauth"), "delegator/oauth"),
             (cfg!(feature = "delegator-vault"), "delegator/vault"),
             (cfg!(feature = "elicitation-ciba"), "elicitation/ciba"),
+            (cfg!(feature = "oauth-introspection"), "oauth/introspection"),
         ];
         for (enabled, kind) in expected {
             if !enabled {

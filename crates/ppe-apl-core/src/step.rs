@@ -563,7 +563,9 @@ fn identifier_end(bytes: &[u8], mut index: usize) -> usize {
 }
 
 fn metadata_accessor_after(bytes: &[u8], index: usize) -> bool {
-    if bracketed_metadata_after(bytes, index) {
+    if bracketed_named_after(bytes, index, "metadata")
+        || bracketed_named_after(bytes, index, "metadata_provenance")
+    {
         return true;
     }
     let mut index = skip_whitespace(bytes, index);
@@ -571,16 +573,21 @@ fn metadata_accessor_after(bytes: &[u8], index: usize) -> bool {
         return false;
     }
     index = skip_whitespace(bytes, index + 1);
-    let Some(end) = index.checked_add("metadata".len()) else {
-        return false;
-    };
-    bytes.get(index..end) == Some(b"metadata")
-        && bytes
-            .get(end)
-            .is_none_or(|byte| !is_identifier_continue(*byte))
+    ["metadata", "metadata_provenance"].iter().any(|name| {
+        index.checked_add(name.len()).is_some_and(|end| {
+            bytes.get(index..end) == Some(name.as_bytes())
+                && bytes
+                    .get(end)
+                    .is_none_or(|byte| !is_identifier_continue(*byte))
+        })
+    })
 }
 
-fn bracketed_metadata_after(bytes: &[u8], mut index: usize) -> bool {
+fn bracketed_metadata_after(bytes: &[u8], index: usize) -> bool {
+    bracketed_named_after(bytes, index, "metadata")
+}
+
+fn bracketed_named_after(bytes: &[u8], mut index: usize, name: &str) -> bool {
     index = skip_whitespace(bytes, index);
     if bytes.get(index) != Some(&b'[') {
         return false;
@@ -591,10 +598,10 @@ fn bracketed_metadata_after(bytes: &[u8], mut index: usize) -> bool {
         return false;
     };
     index += 1;
-    let Some(end) = index.checked_add("metadata".len()) else {
+    let Some(end) = index.checked_add(name.len()) else {
         return false;
     };
-    if bytes.get(index..end) != Some(b"metadata") || bytes.get(end) != Some(&quote) {
+    if bytes.get(index..end) != Some(name.as_bytes()) || bytes.get(end) != Some(&quote) {
         return false;
     }
     index = end + 1;
@@ -657,39 +664,6 @@ pub struct StructuredInputAvailability {
     pub llm_request: bool,
     /// The route carries native tool arguments.
     pub args: bool,
-}
-
-/// Build a [`PdpResolver`] from a unified-config block. Implemented per
-/// PDP backend (cedar-direct, opa, …) and registered with
-/// the praxis-policy-apl-runtime visitor so unified-config YAML can declare PDPs
-/// without the host pre-constructing them in code.
-///
-/// Hosts register a factory by handing it to praxis-policy-apl-runtime's
-/// `AplOptions.pdp_factories`. When the visitor walks the unified
-/// config and finds a `global.pdp[].kind` matching the factory's
-/// reported `kind()`, it calls `build` with the rest of that block.
-///
-/// The error type is `Box<dyn Error + Send + Sync>` to keep this trait
-/// in praxis-policy-apl-core (which has no engine deps). praxis-policy-apl-runtime's visitor wraps
-/// the boxed error into `VisitorError` → `PluginError::Config` at the
-/// engine boundary.
-pub trait PdpFactory: Send + Sync {
-    /// Identifies which `kind:` in a config block this factory handles.
-    /// Convention: kebab-case matching the published PDP product name
-    /// (`"cedar-direct"`, `"opa"`, …).
-    fn kind(&self) -> &str;
-
-    /// Build a resolver from the rest of the PDP config block (everything
-    /// under the same map level as `kind`). Implementations parse their
-    /// own config shape; missing or malformed fields surface here.
-    /// # Errors
-    ///
-    /// Returns the implementation's own error when a field of its config block is
-    /// missing or malformed.
-    fn build(
-        &self,
-        config: &serde_yaml::Value,
-    ) -> Result<std::sync::Arc<dyn PdpResolver>, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Where in the request lifecycle a plugin dispatch is happening.
@@ -762,6 +736,28 @@ impl<'a> PluginInvocation<'a> {
     }
 }
 
+/// A parent container addressed by a concrete field-path segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldParent {
+    /// An array whose indexes refer to this many elements.
+    Array {
+        /// Number of elements at evaluation time.
+        len: usize,
+    },
+    /// An object addressed by a literal key.
+    Object,
+}
+
+/// The concrete location of one field-stage invocation.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldLocation<'a> {
+    /// Parent containers, one for each path segment. A nonempty path with
+    /// no parents uses legacy field dispatch.
+    pub parents: &'a [FieldParent],
+    /// Object keys and array indexes, with literal key boundaries retained.
+    pub path: &'a [String],
+}
+
 /// Plugin invocation dispatch. praxis-policy-apl-runtime wraps the PPE `PolicyEngine`
 /// behind this trait so the praxis-policy-apl-core evaluator stays free of praxis-policy-core
 /// dependencies.
@@ -776,6 +772,33 @@ pub trait PluginInvoker: Send + Sync {
         invocation: PluginInvocation<'_>,
     ) -> Result<PluginOutcome, PluginError>;
 
+    /// Invoke a field stage at its expanded path. Segments retain object-key
+    /// boundaries and include array indexes. The default uses [`Self::invoke`].
+    ///
+    /// [`Self::invoke`]: Self::invoke
+    async fn invoke_field_at(
+        &self,
+        name: &str,
+        bag: &crate::attributes::AttributeBag,
+        invocation: PluginInvocation<'_>,
+        _location: FieldLocation<'_>,
+    ) -> Result<PluginOutcome, PluginError> {
+        self.invoke(name, bag, invocation).await
+    }
+
+    /// Record a successful policy write, including one that leaves the value
+    /// equal to its input. Hosts use this to reconcile independent plugin edits.
+    /// `value` is the replacement; `None` records an omission. `parents`
+    /// describes the containers before the write.
+    async fn record_field_write(
+        &self,
+        _path: &[String],
+        _phase: DispatchPhase,
+        _value: Option<&serde_json::Value>,
+        _parents: &[FieldParent],
+    ) {
+    }
+
     /// Acquire one named metadata record and return its APL projection.
     async fn fetch_metadata(
         &self,
@@ -786,10 +809,27 @@ pub trait PluginInvoker: Send + Sync {
 }
 
 /// Attributes published by one completed metadata acquisition.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MetadataFetchOutcome {
     /// Fresh `metadata.<instance>.*` attributes for subsequent effects.
     pub attributes: crate::attributes::AttributeBag,
+    /// Complete CEL/OPA projection after this acquisition.
+    pub metadata: serde_json::Value,
+    /// Complete Cedar value projection after this acquisition.
+    pub cedar_metadata: serde_json::Value,
+    /// Complete identifier-safe Cedar provenance projection.
+    pub metadata_provenance: serde_json::Value,
+}
+
+impl Default for MetadataFetchOutcome {
+    fn default() -> Self {
+        Self {
+            attributes: crate::attributes::AttributeBag::new(),
+            metadata: serde_json::json!({}),
+            cedar_metadata: serde_json::json!({}),
+            metadata_provenance: serde_json::json!({}),
+        }
+    }
 }
 
 /// Why one metadata acquisition did not publish a record.
@@ -1224,8 +1264,23 @@ impl ElicitationInvoker for AutoApprovingElicitor {
 }
 
 /// What a PDP returned.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// ```
+/// use praxis_policy_apl_core::{Decision, PdpDecision};
+///
+/// let fallback = PdpDecision {
+///     cacheable: false,
+///     decision: Decision::Allow,
+///     diagnostics: vec!["authorizer unavailable".to_owned()],
+/// };
+/// assert!(!fallback.cacheable);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct PdpDecision {
+    /// Whether an enabled decision cache may reuse this result.
+    /// Set to `false` for transient fallback decisions that require a fresh
+    /// evaluation on the next request.
+    pub cacheable: bool,
     /// Whether the plugin permitted the call.
     pub decision: Decision,
     /// Optional diagnostic info: matched policy IDs, error codes, etc.
@@ -1522,6 +1577,14 @@ query:
             "input [ `metadata` ].account.active",
             "input"
         ));
+        assert!(source_references_metadata_under(
+            "context.metadata_provenance.account.source",
+            "context"
+        ));
+        assert!(source_references_metadata_under(
+            "context['metadata_provenance'].account.source",
+            "context"
+        ));
         assert!(!source_references_metadata_under(
             "data.metadata.account.active",
             "input"
@@ -1554,6 +1617,7 @@ query:
                 .unwrap()
                 .push(bag.get_string("subject.id").map(str::to_owned));
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

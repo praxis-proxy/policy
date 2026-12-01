@@ -191,14 +191,14 @@ impl RouteDispatchPlan {
         // Resolve token.delegate entries for any plugins the route
         // calls via `Step::Delegate`. These don't go through the
         // step/field classification — they're a separate hook family.
-        // We still apply per-call config overrides via the existing
-        // `build_override_entries` pathway, threading the step's
-        // `config_override` as the only override surface (per-step
-        // caps and on_error overrides aren't exposed on delegation
-        // entries — the on_error lives in the IR step itself and is
-        // honored by the evaluator).
+        // Only the route's `capabilities` override applies here: config
+        // comes from the step, and the step's own `on_error` is honored
+        // by the evaluator.
         for name in collect_delegate_plugin_names(route) {
-            let entries = engine.build_override_entries(&name, None, None, None).await;
+            let capabilities = capabilities_override(route, &name);
+            let entries = engine
+                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .await;
             // Pick the first token.delegate entry. Per delegation-hooks
             // spec, plugins typically register one handler under the
             // single `token.delegate` hook name; multiple handlers
@@ -223,7 +223,10 @@ impl RouteDispatchPlan {
         // Same `name → entry` resolution as delegation — elicitation
         // routes by plugin name, not `(kind, channel)`.
         for name in collect_elicit_plugin_names(route) {
-            let entries = engine.build_override_entries(&name, None, None, None).await;
+            let capabilities = capabilities_override(route, &name);
+            let entries = engine
+                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .await;
             let elicit_entry = entries
                 .into_iter()
                 .find(|(hook_name, _)| hook_name == HOOK_ELICIT);
@@ -303,22 +306,18 @@ async fn build_effective_plugin_entries(
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Option<Vec<(String, HookEntry)>> {
-    let Some(effective) = EffectivePlugin::resolve(name, registry, &route.plugin_overrides) else {
+    if !registry.contains_key(name) {
         tracing::warn!(
             plugin = %name,
             route = %route.route_key,
             "APL route references plugin not in `plugins:` block — skipping",
         );
         return None;
-    };
+    }
 
     let override_block = route.plugin_overrides.get(name);
     let config_override = override_block.and_then(|override_| override_.config.as_ref());
-    let capabilities_override: Option<HashSet<String>> = matches!(
-        effective.capabilities,
-        praxis_policy_apl_core::plugin_decl::CapsView::Override(_)
-    )
-    .then(|| effective.capabilities.as_slice().iter().cloned().collect());
+    let capabilities = capabilities_override(route, name);
     let on_error_override = override_block
         .and_then(|override_| override_.on_error.as_deref())
         .and_then(parse_on_error);
@@ -327,7 +326,7 @@ async fn build_effective_plugin_entries(
         .build_override_entries(
             name,
             config_override,
-            capabilities_override.as_ref(),
+            capabilities.as_ref(),
             on_error_override,
         )
         .await;
@@ -342,6 +341,12 @@ async fn build_effective_plugin_entries(
     }
 
     Some(entries)
+}
+
+/// The capability list a route declares for a plugin, if it declares one.
+fn capabilities_override(route: &CompiledRoute, name: &str) -> Option<HashSet<String>> {
+    let declared = route.plugin_overrides.get(name)?.capabilities.as_ref()?;
+    Some(declared.iter().cloned().collect())
 }
 
 fn parse_on_error(s: &str) -> Option<OnError> {
@@ -360,7 +365,7 @@ fn parse_on_error(s: &str) -> Option<OnError> {
 /// lists. Previously these were flat — `Step::Plugin` lived directly under
 /// policy: — so a simple `iter()` was enough; now the IR is tree-
 /// shaped and the same scan needs recursion.
-pub(crate) fn walk_effects<F: FnMut(&Effect)>(effects: &[Effect], visit: &mut F) {
+pub(crate) fn walk_effects<'a, F: FnMut(&'a Effect)>(effects: &'a [Effect], visit: &mut F) {
     for e in effects {
         visit(e);
         match e {
@@ -734,22 +739,32 @@ fn attribute_path_uses_metadata(path: &str) -> bool {
     false
 }
 
-/// Walk a `CompiledRoute` and return the unique plugin names referenced
-/// by any `Effect::Plugin` anywhere in `pre_invocation` / `post_invocation` (including
-/// nested) or `Stage::Plugin` (in `args` / `result` pipelines).
-/// Insertion-ordered for build determinism.
+/// CMF plugin names needed by policy steps, field operations and field pipelines.
 pub(crate) fn collect_plugin_names(route: &CompiledRoute) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut visit = |e: &Effect| {
-        if let Effect::Plugin { name } = e
-            && seen.insert(name.clone())
-        {
-            out.push(name.clone());
-        }
-    };
-    walk_effects(&route.pre_invocation, &mut visit);
-    walk_effects(&route.post_invocation, &mut visit);
+    for (effects, request_half) in [
+        (&route.pre_invocation, true),
+        (&route.post_invocation, false),
+    ] {
+        walk_effects(effects, &mut |effect| match effect {
+            Effect::Plugin { name } => {
+                if seen.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+            },
+            Effect::FieldOp { path, stages } if field_op_runs_in_half(path, request_half) => {
+                for stage in stages {
+                    if let Stage::Plugin { name } = stage
+                        && seen.insert(name.clone())
+                    {
+                        out.push(name.clone());
+                    }
+                }
+            },
+            _ => {},
+        });
+    }
     for fr in route.args.iter().chain(route.result.iter()) {
         for stage in &fr.pipeline.stages {
             if let Stage::Plugin { name } = stage
@@ -765,8 +780,7 @@ pub(crate) fn collect_plugin_names(route: &CompiledRoute) -> Vec<String> {
 /// The plugin names a `CompiledRoute` reaches, split by which half reaches
 /// them: `(pre, post)`.
 ///
-/// [`collect_plugin_names`] unions the two halves, which is what a dispatch
-/// plan wants. The reachability report wants them apart, because a route's two
+/// The reachability report needs the halves apart, because a route's two
 /// halves install under different hooks and a plugin reached on one is not
 /// covered on the other. `args` pipelines run on the pre half and `result`
 /// pipelines on the post half, so each stage joins the side it runs on.
@@ -1040,8 +1054,8 @@ struct CachedDispatchPlan {
 #[cfg(test)]
 mod cache_tests {
     use super::{
-        CompiledRoute, DispatchCache, PluginRegistry, PolicyEngine, collect_plugin_names_by_half,
-        route_uses_metadata,
+        CompiledRoute, DispatchCache, PluginRegistry, PolicyEngine, collect_plugin_names,
+        collect_plugin_names_by_half, route_uses_metadata,
     };
     use std::sync::Arc;
 
@@ -1371,6 +1385,11 @@ mod cache_tests {
             response,
             ["response-luhn"],
             "only the response field operation runs on the response half"
+        );
+        assert_eq!(
+            collect_plugin_names(&route),
+            ["request-luhn", "response-luhn"],
+            "the dispatch plan must resolve field plugins from both active halves"
         );
     }
 }

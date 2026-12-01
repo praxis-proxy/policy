@@ -16,8 +16,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
@@ -34,8 +34,22 @@ struct CellState {
     generation: u64,
 }
 
+/// Told about a secret's rotation before any reader can see it.
+///
+/// Register with [`SecretRef::observe_rotation`].
+pub trait SecretRotationObserver: Send + Sync {
+    /// The value is about to change, and `next` is the generation it will
+    /// carry.
+    ///
+    /// Runs on the refresh, before the new value is readable, so state derived
+    /// from earlier generations can be dropped first. Must not block and must
+    /// not refresh secrets.
+    fn rotating(&self, next: u64);
+}
+
 /// The shared location a [`SecretRef`] points at.
 struct SecretCell {
+    observers: std::sync::Mutex<Vec<Weak<dyn SecretRotationObserver>>>,
     state: ArcSwap<CellState>,
     /// Newest refresh ticket that committed a value to this cell.
     ///
@@ -44,11 +58,19 @@ struct SecretCell {
     /// refresh has committed, which is what keeps a cancelled newer pass from
     /// leaving another credential stale.
     applied: AtomicU64,
+    tracks_rotation: bool,
 }
 
 impl SecretCell {
-    fn new(value: Zeroizing<String>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    fn tracked(value: Zeroizing<String>) -> Self {
+        Self::new(value, true)
+    }
+
+    fn new(value: Zeroizing<String>, tracks_rotation: bool) -> Self {
         Self {
+            observers: std::sync::Mutex::default(),
+            tracks_rotation,
             state: ArcSwap::from_pointee(CellState {
                 value,
                 generation: 0,
@@ -67,10 +89,21 @@ impl SecretCell {
         if current.value.as_str() == value.as_str() {
             return false;
         }
-        self.state.store(Arc::new(CellState {
-            value,
-            generation: current.generation + 1,
-        }));
+        let generation = current.generation.saturating_add(1);
+        // Held across the store, so an observer registered meanwhile either
+        // hears about this rotation or reads the generation it produced.
+        let mut observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observers.retain(|observer| match observer.upgrade() {
+            Some(observer) => {
+                observer.rotating(generation);
+                true
+            },
+            None => false,
+        });
+        self.state.store(Arc::new(CellState { value, generation }));
         true
     }
 
@@ -190,11 +223,12 @@ impl SecretRef {
     }
 
     /// A handle to a fixed value, for tests that need a secret without a
-    /// provider behind it.
-    #[cfg(test)]
-    pub(crate) fn fixed(value: &str) -> Self {
+    /// provider behind it. Requires the `test-util` feature.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn fixed(value: &str) -> Self {
         Self {
-            cell: Arc::new(SecretCell::new(Zeroizing::new(value.to_owned()))),
+            cell: Arc::new(SecretCell::tracked(Zeroizing::new(value.to_owned()))),
             pending: None,
         }
     }
@@ -224,6 +258,26 @@ impl SecretRef {
             value: state.value.clone(),
             generation: state.generation,
         }
+    }
+
+    /// Tell `observer` about every later rotation of this value.
+    ///
+    /// Held weakly, so dropping the observer ends it.
+    pub fn observe_rotation(&self, observer: Weak<dyn SecretRotationObserver>) {
+        self.cell
+            .observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(observer);
+    }
+
+    /// Whether a change of credential always changes the generation.
+    ///
+    /// When false, nothing derived from this value may be reused on the
+    /// strength of its generation. See [`SecretProvider::tracks_rotation`].
+    #[must_use]
+    pub fn tracks_rotation(&self) -> bool {
+        self.cell.tracks_rotation
     }
 
     /// How many times the value has changed since startup.
@@ -730,7 +784,7 @@ impl SecretStore {
                         source,
                     })?;
                 confirmed_at.insert(declared.provider.as_str(), (Utc::now(), gate.observe()));
-                Arc::new(SecretCell::new(value))
+                Arc::new(SecretCell::new(value, provider.tracks_rotation()))
             };
             values.insert(
                 name.clone(),
@@ -1061,7 +1115,7 @@ pub(crate) fn fixed(name: &str, value: &str) -> SecretStore {
             provider_name: "fixed".to_owned(),
             provider: Arc::new(Fixed(value.to_owned())),
             reference: name.to_owned(),
-            cell: Arc::new(SecretCell::new(Zeroizing::new(value.to_owned()))),
+            cell: Arc::new(SecretCell::tracked(Zeroizing::new(value.to_owned()))),
         },
     );
     let mut provider_applied = HashMap::new();
@@ -1148,7 +1202,7 @@ mod tests {
                 provider_name: "scripted".to_owned(),
                 provider,
                 reference: "ignored".to_owned(),
-                cell: Arc::new(SecretCell::new(Zeroizing::new(initial.to_owned()))),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new(initial.to_owned()))),
             },
         );
         // Never refreshed, so no success and no failure yet. `resolve` seeds a
@@ -1245,6 +1299,142 @@ values:
         // The same handle, not a new one: this is what a plugin holds.
         assert_eq!(handle.get().as_str(), "second");
         assert_eq!(handle.generation(), 1);
+    }
+
+    /// Records what a reader could see while it is told about a rotation.
+    struct Watcher {
+        handle: SecretRef,
+        saw: std::sync::Mutex<Vec<(u64, u64, String)>>,
+    }
+
+    impl SecretRotationObserver for Watcher {
+        fn rotating(&self, next: u64) {
+            let snapshot = self.handle.snapshot();
+            self.saw.lock().expect("not poisoned").push((
+                next,
+                snapshot.generation(),
+                snapshot.value().to_owned(),
+            ));
+        }
+    }
+
+    fn watch(handle: &SecretRef) -> Arc<Watcher> {
+        let watcher = Arc::new(Watcher {
+            handle: handle.clone(),
+            saw: std::sync::Mutex::default(),
+        });
+        let observer: Arc<dyn SecretRotationObserver> = watcher.clone();
+        handle.observe_rotation(Arc::downgrade(&observer));
+        watcher
+    }
+
+    #[tokio::test]
+    async fn an_observer_hears_of_a_rotation_before_it_is_readable() {
+        let provider = Scripted::new("second");
+        let store = store_over(Arc::clone(&provider));
+        let watcher = watch(&store.secret("api_key").expect("declared"));
+
+        store.refresh().await;
+        store.refresh().await;
+        provider.fail();
+        store.refresh().await;
+        provider.set("third");
+        store.refresh().await;
+
+        assert_eq!(
+            *watcher.saw.lock().expect("not poisoned"),
+            [(1, 0, "first".to_owned()), (2, 1, "second".to_owned()),],
+            "only a change is announced, and the old value is still the readable one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_observer_is_forgotten() {
+        let provider = Scripted::new("second");
+        let store = store_over(Arc::clone(&provider));
+        let handle = store.secret("api_key").expect("declared");
+        drop(watch(&handle));
+        let kept = watch(&handle);
+
+        store.refresh().await;
+        assert_eq!(kept.saw.lock().expect("not poisoned").len(), 1);
+        assert_eq!(
+            handle.cell.observers.lock().expect("not poisoned").len(),
+            1,
+            "only the live observer is retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_never_pair_a_generation_with_another_value() {
+        let provider = Scripted::new("0");
+        let store = Arc::new(store_over_value(Arc::clone(&provider), "0"));
+        let handle = store.secret("api_key").expect("declared");
+        let readers: Vec<_> = std::iter::repeat_with(|| {
+            let handle = handle.clone();
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..2_000 {
+                    let snapshot = handle.snapshot();
+                    assert_eq!(snapshot.value(), snapshot.generation().to_string());
+                }
+            })
+        })
+        .take(4)
+        .collect();
+        for generation in 1..=200_u64 {
+            provider.set(&generation.to_string());
+            store.refresh().await;
+        }
+        for reader in readers {
+            reader.await.expect("reader");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_says_whether_its_values_track_rotation() {
+        struct Aliased;
+
+        #[async_trait]
+        impl SecretProvider for Aliased {
+            async fn get_secret(&self, _: &str) -> Result<Zeroizing<String>, SecretError> {
+                Ok(Zeroizing::new("alias/current".to_owned()))
+            }
+
+            fn tracks_rotation(&self) -> bool {
+                false
+            }
+        }
+
+        struct Factory;
+
+        impl super::super::provider::SecretProviderFactory for Factory {
+            fn kind(&self) -> &str {
+                "aliased"
+            }
+
+            fn build(
+                &self,
+                _: &super::super::config::SecretProviderConfig,
+            ) -> Result<Arc<dyn SecretProvider>, SecretError> {
+                Ok(Arc::new(Aliased))
+            }
+        }
+
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(Factory));
+        let config: SecretsConfig = serde_yaml::from_str(
+            "providers:\n  p: { kind: aliased }\nvalues:\n  v: { provider: p, ref: r }\n",
+        )
+        .expect("config");
+        let store = SecretStore::resolve(&config, &registry)
+            .await
+            .expect("resolves");
+
+        assert!(!store.secret("v").expect("declared").tracks_rotation());
+        assert!(
+            SecretRef::fixed("x").tracks_rotation(),
+            "the store's own change detection is the default"
+        );
     }
 
     #[tokio::test]
@@ -1387,7 +1577,7 @@ values:
                 provider_name: "scripted".to_owned(),
                 provider: provider_dyn,
                 reference: "ignored".to_owned(),
-                cell: Arc::new(SecretCell::new(Zeroizing::new("base".to_owned()))),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new("base".to_owned()))),
             },
         );
         let mut health = HashMap::new();
@@ -1535,7 +1725,7 @@ values:
                 provider: zz.clone(),
                 provider_name: "zz".to_owned(),
                 reference: "ignored".to_owned(),
-                cell: Arc::new(SecretCell::new(Zeroizing::new("stale-z".to_owned()))),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new("stale-z".to_owned()))),
             },
         );
         let store = Arc::new(store);
@@ -1645,7 +1835,7 @@ values:
 
     #[test]
     fn a_ref_does_not_print_its_value() {
-        let cell = Arc::new(SecretCell::new(Zeroizing::new("hunter2".to_owned())));
+        let cell = Arc::new(SecretCell::tracked(Zeroizing::new("hunter2".to_owned())));
         let handle = SecretRef {
             cell,
             pending: None,
@@ -1839,7 +2029,7 @@ values:
                 provider: provider.clone(),
                 provider_name: "scripted".to_owned(),
                 reference: "ignored".to_owned(),
-                cell: Arc::new(SecretCell::new(Zeroizing::new("initial".to_owned()))),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new("initial".to_owned()))),
             },
         );
         let store = Arc::new(store);
@@ -2102,7 +2292,7 @@ values:
                 provider: b.clone(),
                 provider_name: "zz".to_owned(),
                 reference: "ignored".to_owned(),
-                cell: Arc::new(SecretCell::new(Zeroizing::new("initial-b".to_owned()))),
+                cell: Arc::new(SecretCell::tracked(Zeroizing::new("initial-b".to_owned()))),
             },
         );
         let store = Arc::new(store);
