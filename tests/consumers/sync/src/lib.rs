@@ -7,8 +7,9 @@
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, reason = "tests")]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use policy::praxis_policy_apl_core::{
@@ -147,17 +148,7 @@ routes:
     #[test]
     fn a_registration_cannot_add_fire_and_forget_work_and_keeps_the_previous_policy() {
         let host = Host::start(POLICY);
-        let config = PluginConfig {
-            name: "late".to_owned(),
-            kind: "counter".to_owned(),
-            hooks: vec!["cmf.tool_pre_invoke".to_owned()],
-            mode: PluginMode::FireAndForget,
-            ..Default::default()
-        };
-        let plugin = Arc::new(Counter {
-            calls: Arc::new(AtomicUsize::new(0)),
-            cfg: config.clone(),
-        });
+        let (plugin, config) = late_fire_and_forget();
 
         let err = host
             .engine
@@ -179,9 +170,223 @@ routes:
         );
     }
 
+    #[test]
+    fn a_reload_overlapping_a_sync_initialize_cannot_publish_fire_and_forget_work() {
+        let host = Host::loaded(POLICY);
+        let (pause, held) = pause();
+        host.engine.register_factory(
+            "paused",
+            Box::new(PausedFactory {
+                inner: CounterFactory::default(),
+                pause,
+            }),
+        );
+        let reload = FIRE_AND_FORGET_RELOAD.replace("kind: counter", "kind: paused");
+        let engine = Arc::clone(&host.engine);
+        let (reload_tx, reload_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = engine.load_config_yaml(&reload).map_err(|e| e.to_string());
+            let _ = reload_tx.send(outcome);
+        });
+
+        held.wait_until_arrived();
+        host.engine
+            .initialize_blocking()
+            .expect("initialize accepts the registry it sees");
+        held.release();
+        let reload = reload_rx
+            .recv_timeout(WATCHDOG)
+            .expect("the reload returns");
+
+        assert!(
+            reload
+                .as_ref()
+                .is_err_and(|e| e.contains("fire_and_forget")),
+            "a reload that started before initialize cannot publish after it: {reload:?}"
+        );
+        assert!(
+            host.engine.get_plugin("late").is_none(),
+            "nothing from the refused reload is registered"
+        );
+        assert!(
+            host.call("allowed").continue_processing,
+            "the previous policy still evaluates"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            1,
+            "the previous plugin still runs inline"
+        );
+    }
+
+    #[test]
+    fn a_registration_overlapping_a_sync_initialize_cannot_publish_fire_and_forget_work() {
+        let host = Host::loaded(POLICY);
+        let (pause, held) = pause();
+        let config = PluginConfig {
+            name: "init-pause".to_owned(),
+            kind: "init-pause".to_owned(),
+            hooks: vec!["cmf.tool_pre_invoke".to_owned()],
+            ..Default::default()
+        };
+        let paused = Arc::new(InitPause {
+            cfg: config.clone(),
+            pause,
+        });
+        host.engine
+            .register_handler::<CmfHook, InitPause>(paused, config)
+            .expect("registered before initialize");
+        let engine = Arc::clone(&host.engine);
+        let (init_tx, init_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = engine.initialize_blocking().map_err(|e| e.to_string());
+            let _ = init_tx.send(outcome);
+        });
+
+        held.wait_until_arrived();
+        let (plugin, config) = late_fire_and_forget();
+        let late = host
+            .engine
+            .register_handler::<CmfHook, Counter>(plugin, config)
+            .map_err(|e| e.to_string());
+        held.release();
+        let initialized = init_rx.recv_timeout(WATCHDOG).expect("initialize returns");
+
+        assert_eq!(initialized, Ok(()), "initialize completes");
+        assert!(
+            late.as_ref().is_err_and(|e| e.contains("fire_and_forget")),
+            "a registration during initialize cannot publish fire-and-forget work: {late:?}"
+        );
+        assert!(
+            host.engine.get_plugin("late").is_none(),
+            "nothing from the refused registration is registered"
+        );
+        assert!(
+            host.call("allowed").continue_processing,
+            "the previous policy still evaluates"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            1,
+            "the previous plugin still runs inline"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// How long either side of a [`Pause`] waits before the test fails rather
+    /// than hangs.
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    /// A late `fire_and_forget` plugin and its config, for the update tests.
+    fn late_fire_and_forget() -> (Arc<Counter>, PluginConfig) {
+        let config = PluginConfig {
+            name: "late".to_owned(),
+            kind: "counter".to_owned(),
+            hooks: vec!["cmf.tool_pre_invoke".to_owned()],
+            mode: PluginMode::FireAndForget,
+            ..Default::default()
+        };
+        let plugin = Arc::new(Counter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            cfg: config.clone(),
+        });
+        (plugin, config)
+    }
+
+    /// Hold one thread at a known point while the test drives another.
+    fn pause() -> (Pause, Held) {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pause = Pause {
+            arrived: Mutex::new(arrived_tx),
+            release: Mutex::new(release_rx),
+        };
+        let held = Held {
+            arrived: arrived_rx,
+            release: release_tx,
+        };
+        (pause, held)
+    }
+
+    /// The paused side: announces it has arrived, then waits to be released.
+    struct Pause {
+        arrived: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Pause {
+        fn hold(&self) {
+            let _ = self.arrived.lock().expect("unpoisoned").send(());
+            self.release
+                .lock()
+                .expect("unpoisoned")
+                .recv_timeout(WATCHDOG)
+                .expect("the test releases the pause");
+        }
+    }
+
+    /// The test's side of a [`Pause`].
+    struct Held {
+        arrived: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Held {
+        fn release(&self) {
+            let _ = self.release.send(());
+        }
+
+        fn wait_until_arrived(&self) {
+            self.arrived
+                .recv_timeout(WATCHDOG)
+                .expect("the paused thread arrives");
+        }
+    }
+
+    /// Creates counters, pausing inside `create` each time.
+    struct PausedFactory {
+        inner: CounterFactory,
+        pause: Pause,
+    }
+
+    impl PluginFactory for PausedFactory {
+        fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+            self.pause.hold();
+            self.inner.create(config)
+        }
+    }
+
+    /// A plugin that pauses inside its own initialization.
+    struct InitPause {
+        cfg: PluginConfig,
+        pause: Pause,
+    }
+
+    #[async_trait]
+    impl Plugin for InitPause {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+
+        async fn initialize(&self) -> Result<(), Box<PluginError>> {
+            self.pause.hold();
+            Ok(())
+        }
+    }
+
+    impl HookHandler<CmfHook> for InitPause {
+        async fn handle(
+            &self,
+            _payload: &MessagePayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> PluginResult<MessagePayload> {
+            PluginResult::allow()
+        }
+    }
 
     struct Host {
         engine: Arc<PolicyEngine>,
@@ -190,7 +395,7 @@ routes:
     }
 
     impl Host {
-        fn start(yaml: &str) -> Self {
+        fn loaded(yaml: &str) -> Self {
             let pdp = Arc::new(ExprPdp::default());
             let factory = CounterFactory::default();
             let plugin_calls = Arc::clone(&factory.calls);
@@ -208,14 +413,19 @@ routes:
                 },
             );
             engine.load_config_yaml(yaml).expect("the policy loads");
-            engine
-                .initialize_blocking()
-                .expect("the engine initializes");
             Self {
                 engine,
                 pdp,
                 plugin_calls,
             }
+        }
+
+        fn start(yaml: &str) -> Self {
+            let host = Self::loaded(yaml);
+            host.engine
+                .initialize_blocking()
+                .expect("the engine initializes");
+            host
         }
 
         fn call(&self, tool: &str) -> policy::praxis_policy_core::executor::PipelineResult {
