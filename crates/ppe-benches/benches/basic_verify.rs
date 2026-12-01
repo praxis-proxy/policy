@@ -36,22 +36,18 @@ use base64::Engine as _;
 use criterion::{BatchSize, BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
 use praxis_policy_builtins::plugins::identity_basic::directory::CredentialDirectory as _;
 use praxis_policy_builtins::plugins::identity_basic::{
-    BasicCredential, HtpasswdConfig, HtpasswdDirectory, decode_basic,
+    BasicCredential, CredentialLimits, HtpasswdConfig, HtpasswdDirectory, decode_basic,
 };
 use praxis_policy_core::host::InitExtensions;
 use tokio::runtime::Runtime;
 
 const USER: &str = "alice";
 const PASSWORD: &str = "correct horse battery staple";
-/// The resolver's default length ceilings for both halves of the credential.
-const CEILING: usize = 255;
-/// Directory sizes for the lookup rows: the probe should not grow with them.
 const DIRECTORY_SIZES: [usize; 2] = [100, 100_000];
 /// Twelve raw bytes encode to the sixteen-character salt field sha-crypt caps
 /// at, and are a legal argon2 salt.
 const SALT: &[u8] = b"saltsaltsalt";
 
-/// A `.htpasswd` file in the temp directory, removed when dropped.
 struct TempHtpasswd {
     path: PathBuf,
 }
@@ -68,7 +64,6 @@ impl TempHtpasswd {
         Self { path }
     }
 
-    /// Open the file as a directory whose refresh never falls due mid-run.
     fn open(&self) -> HtpasswdDirectory {
         let config: HtpasswdConfig = serde_yaml::from_str(&format!(
             "path: {}\nrefresh_secs: 3600\nmax_staleness_secs: 7200\n",
@@ -85,7 +80,6 @@ impl Drop for TempHtpasswd {
     }
 }
 
-/// The hashing schemes and parameters a verify row is measured at.
 #[derive(Clone, Copy)]
 enum Hashing {
     Bcrypt(u32),
@@ -132,9 +126,6 @@ impl Hashing {
     }
 }
 
-/// Measured at what operators actually deploy: bcrypt at the common floor and
-/// the common recommendation, argon2id at the OWASP minimum, and sha512crypt
-/// at the glibc default and a hardened count.
 const SCHEMES: [Hashing; 5] = [
     Hashing::Bcrypt(10),
     Hashing::Bcrypt(12),
@@ -146,13 +137,18 @@ const SCHEMES: [Hashing; 5] = [
     Hashing::Sha512Crypt(100_000),
 ];
 
-/// The base64 payload of an `Authorization: Basic` header, after the scheme.
 fn payload(user_id: &str, password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{user_id}:{password}"))
 }
 
+fn decode_payload(encoded: String) -> BasicCredential {
+    let limits = CredentialLimits::default();
+    decode_basic(encoded, limits.max_user_id_bytes, limits.max_password_bytes)
+        .expect("the credential decodes")
+}
+
 fn credential(user_id: &str, password: &str) -> BasicCredential {
-    decode_basic(payload(user_id, password), CEILING, CEILING).expect("the credential decodes")
+    decode_payload(payload(user_id, password))
 }
 
 fn decode(c: &mut Criterion) {
@@ -167,7 +163,7 @@ fn decode(c: &mut Criterion) {
     group.bench_function("decode", |b| {
         b.iter_batched(
             || encoded.clone(),
-            |encoded| black_box(decode_basic(encoded, CEILING, CEILING).expect("decodes")),
+            |encoded| black_box(decode_payload(encoded)),
             BatchSize::SmallInput,
         );
     });
@@ -185,30 +181,28 @@ fn lookup(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(3))
         .sample_size(100);
 
-    // One hash shared by every line: the probe never runs it, and a directory
-    // must hold one cost profile anyway. The cheapest cost keeps setup short.
-    let hash = Hashing::Bcrypt(4).mint(PASSWORD);
+    let shared_hash = Hashing::Bcrypt(4).mint(PASSWORD);
     let known = credential(USER, PASSWORD);
     let unknown = credential("nobody", PASSWORD);
     let (known, unknown, services) = (&known, &unknown, &services);
 
     for size in DIRECTORY_SIZES {
-        let mut contents = format!("{USER}:{hash}\n");
+        let mut contents = format!("{USER}:{shared_hash}\n");
         for n in 1..size {
-            contents.push_str(&format!("user-{n}:{hash}\n"));
+            contents.push_str(&format!("user-{n}:{shared_hash}\n"));
         }
         let file = TempHtpasswd::write(&contents);
         let directory = file.open();
         assert_eq!(directory.len(), size, "every fixture line loads");
         let directory = &directory;
 
-        group.bench_with_input(BenchmarkId::new("hit", size), &size, |b, _| {
+        group.bench_function(BenchmarkId::new("hit", size), |b| {
             b.to_async(&rt).iter(|| async move {
                 let record = directory.lookup(known, services).await.expect("answers");
                 black_box(record.expect("the user is known"));
             });
         });
-        group.bench_with_input(BenchmarkId::new("miss", size), &size, |b, _| {
+        group.bench_function(BenchmarkId::new("miss", size), |b| {
             b.to_async(&rt).iter(|| async move {
                 let record = directory.lookup(unknown, services).await.expect("answers");
                 assert!(record.is_none(), "the user is unknown");
@@ -235,8 +229,6 @@ fn verify(c: &mut Criterion) {
             .expect("the user is known");
         let (directory, record) = (&directory, &record);
 
-        // Pin the fixture before timing it: a hit that fails, or a miss that
-        // passes, would be measuring a different path.
         assert!(
             rt.block_on(directory.verify(Some(record), known, services))
                 .expect("verifies"),
@@ -249,7 +241,6 @@ fn verify(c: &mut Criterion) {
         );
 
         let mut group = c.benchmark_group(format!("basic/verify/{}", scheme.label()));
-        // Slow per iteration by design, so fewer samples over a longer window.
         group
             .sampling_mode(SamplingMode::Flat)
             .warm_up_time(Duration::from_secs(1))
