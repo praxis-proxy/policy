@@ -447,11 +447,6 @@ pub struct Executor {
     /// to an unkeyed digest nobody chose.
     content_key: Option<crate::hooks::payload::ContentKey>,
 
-    /// Secret generation last reported for a failed content-key capture.
-    /// Shared across snapshot clones so concurrent invocations of the same
-    /// rejected generation log once; a later rotation reports again.
-    key_capture_warned_generation: Arc<AtomicU64>,
-
     /// Effect keys open in this process, which a recovery sweep leaves alone.
     /// Belongs with the log rather than the executor, so the engine carries it
     /// across a reload that keeps the log; requests still running on the old
@@ -616,7 +611,6 @@ impl Executor {
             emission_seq: Arc::new(AtomicU64::new(0)),
             stream_namespace,
             content_key: None,
-            key_capture_warned_generation: Arc::new(AtomicU64::new(u64::MAX)),
             in_flight: Arc::default(),
         }
     }
@@ -657,13 +651,16 @@ impl Executor {
             Some(key @ crate::hooks::payload::ContentKey::Keyed(secret))
                 if !self.audit_handlers.is_empty() =>
             {
-                // Generation from the same load as the rejected bytes, so a
-                // concurrent rotation cannot suppress the wrong generation.
-                let generation = secret.generation();
                 match key.capture() {
                     Ok(captured) => InvocationProvenance::Captured(captured),
                     Err(error) => {
-                        self.report_key_capture_failure(generation, &error);
+                        if secret.record_key_capture_failure(error.generation) {
+                            tracing::error!(
+                                error = %error.reason,
+                                generation = error.generation,
+                                "content provenance key capture failed",
+                            );
+                        }
                         InvocationProvenance::Suppressed
                     },
                 }
@@ -673,28 +670,6 @@ impl Executor {
         Invocation {
             executor: self,
             provenance,
-        }
-    }
-
-    /// Log a rejected key capture once per secret generation.
-    fn report_key_capture_failure(&self, generation: u64, error: &str) {
-        let mut last = self.key_capture_warned_generation.load(Ordering::Acquire);
-        loop {
-            if last == generation {
-                return;
-            }
-            match self.key_capture_warned_generation.compare_exchange_weak(
-                last,
-                generation,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    tracing::error!(%error, generation, "content provenance key capture failed");
-                    return;
-                },
-                Err(now) => last = now,
-            }
         }
     }
 

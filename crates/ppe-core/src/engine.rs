@@ -8718,6 +8718,95 @@ secrets:
     }
 
     #[tokio::test]
+    async fn replacement_assertions_use_new_credentials_before_shared_cell_writes() {
+        register_hook_metadata(
+            "publication_assertion_boundary",
+            HookMetadata {
+                entity_type: None,
+                family: None,
+                phase: crate::hooks::metadata::HookPhase::Pre,
+            },
+        );
+        let (dir, yaml) = secret_fixture("old-credential\n");
+        let yaml = format!(
+            "{}\nglobal:\n  assertions:\n    request:\n      headers:\n        - name: X-API-Key\n          from: secret.upstream_key\nroutes:\n  - tool: search\n",
+            yaml.replace("dispatch: hooks", "dispatch: policy")
+        );
+        let replacement_dir = dir.join("replacement");
+        std::fs::create_dir_all(&replacement_dir).expect("replacement directory");
+        std::fs::write(replacement_dir.join("upstream.key"), "new-credential\n")
+            .expect("replacement credential");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let baseline = resolved_secrets(&engine);
+        let old = baseline.secret("upstream_key").expect("old binding");
+        let replacement = parse_fixture_config(&yaml.replace(
+            &dir.display().to_string(),
+            &replacement_dir.display().to_string(),
+        ))
+        .expect("replacement config");
+        let registry = crate::secrets::SecretProviderRegistry::with_builtin_backends();
+        let staged = crate::secrets::SecretStore::resolve_replacing(
+            &replacement.secrets,
+            &registry,
+            Some(&baseline),
+        )
+        .await
+        .expect("staged replacement");
+        let guard = baseline.lock_refresh().await;
+        let publication = staged.publish(Some(&baseline)).share();
+        let installed = publication.store();
+        engine.secrets.store(Some(Arc::clone(&installed)));
+        engine.mutate_runtime(|snapshot| snapshot.secrets = Some(Arc::clone(&installed)));
+        drop(guard);
+        let (result, _) = engine
+            .invoke_by_name(
+                "publication_assertion_boundary",
+                Box::new(TestPayload {
+                    value: "request".to_owned(),
+                }),
+                Extensions {
+                    http: Some(Arc::new(crate::extensions::HttpExtension::default())),
+                    meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                        entity_name: Some("search".to_owned()),
+                        entity_type: Some("tool".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "the assertion must allow a valid staged credential"
+        );
+        let headers = &result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.http.as_deref())
+            .expect("HTTP result")
+            .request_headers;
+        assert_eq!(
+            headers.get("X-API-Key").map(String::as_str),
+            Some("new-credential"),
+            "the replacement runtime must assert its staged credential"
+        );
+        assert_eq!(
+            old.get().as_str(),
+            "old-credential",
+            "old bindings remain unchanged before shared-cell writes"
+        );
+        publication.apply_staged_cells();
+        assert_eq!(
+            old.get().as_str(),
+            "new-credential",
+            "retained bindings follow the completed publication"
+        );
+        std::fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[tokio::test]
     async fn an_in_flight_invocation_keeps_its_snapshot_assertion_secret() {
         register_hook_metadata(
             "assertion_boundary",

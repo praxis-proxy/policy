@@ -58,6 +58,7 @@ struct SecretCell {
     /// refresh has committed, which is what keeps a cancelled newer pass from
     /// leaving another credential stale.
     applied: AtomicU64,
+    key_capture_warned_generation: std::sync::Mutex<Option<u64>>,
     tracks_rotation: bool,
 }
 
@@ -76,7 +77,21 @@ impl SecretCell {
                 generation: 0,
             }),
             applied: AtomicU64::new(0),
+            key_capture_warned_generation: std::sync::Mutex::new(None),
         }
+    }
+
+    fn read_state(&self, view: Option<&PendingView>) -> arc_swap::Guard<Arc<CellState>> {
+        // Clearing pending state follows the cell write. Load it first so a
+        // reader seeing it cleared cannot fall back to a pre-write cell.
+        let pending = view.and_then(|view| view.state.load_full());
+        let current = self.state.load();
+        if let Some(pending) = pending
+            && view.is_some_and(|view| view.at_generation == current.generation)
+        {
+            return arc_swap::Guard::from_inner(pending);
+        }
+        current
     }
 
     /// Replace the value, reporting whether it differs from what was there.
@@ -163,6 +178,11 @@ impl SecretSnapshot {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// The captured value.
+    pub(crate) fn into_value(self) -> Zeroizing<String> {
+        self.value
+    }
 }
 
 impl fmt::Debug for SecretSnapshot {
@@ -173,13 +193,24 @@ impl fmt::Debug for SecretSnapshot {
     }
 }
 
-/// Staged bytes a [`SecretRef`] exposes until the shared cell catches up.
-#[derive(Clone)]
+/// Replacement state retained until its shared cell catches up.
 struct PendingView {
-    bytes: Arc<Zeroizing<String>>,
-    /// Cell generation observed when the pending view was installed. Once the
-    /// cell moves past this, live reads (including refresh rotations) win.
     at_generation: u64,
+    state: arc_swap::ArcSwapOption<CellState>,
+}
+
+impl PendingView {
+    fn new(cell: &SecretCell, value: Zeroizing<String>) -> Self {
+        let current = cell.state.load();
+        let changed = current.value.as_str() != value.as_str();
+        Self {
+            at_generation: current.generation,
+            state: arc_swap::ArcSwapOption::from(Some(Arc::new(CellState {
+                generation: current.generation.saturating_add(u64::from(changed)),
+                value,
+            }))),
+        }
+    }
 }
 
 /// A handle to one declared value.
@@ -190,7 +221,7 @@ struct PendingView {
 #[derive(Clone)]
 pub struct SecretRef {
     cell: Arc<SecretCell>,
-    pending: Option<PendingView>,
+    pending: Option<Arc<PendingView>>,
 }
 
 impl SecretRef {
@@ -201,29 +232,7 @@ impl SecretRef {
     /// rather than as a one-time fetch.
     #[must_use]
     pub fn get(&self) -> Zeroizing<String> {
-        let state = self.cell.state.load();
-        if let Some(pending) = &self.pending
-            && state.generation == pending.at_generation
-        {
-            return (*pending.bytes).clone();
-        }
-        state.value.clone()
-    }
-
-    /// A handle that exposes `bytes` until the shared cell's generation moves.
-    ///
-    /// Used when a reload publishes a runtime before applying staged cell
-    /// writes, so the new key view can read validated bytes immediately.
-    #[must_use]
-    pub(crate) fn with_pending(cell: Arc<SecretCell>, bytes: Zeroizing<String>) -> Self {
-        let at_generation = cell.state.load().generation;
-        Self {
-            cell,
-            pending: Some(PendingView {
-                bytes: Arc::new(bytes),
-                at_generation,
-            }),
-        }
+        self.read_state().value.clone()
     }
 
     /// A handle to a fixed value, for tests that need a secret without a
@@ -249,15 +258,7 @@ impl SecretRef {
     /// [`Self::generation`], which are two loads a refresh can land between.
     #[must_use]
     pub fn snapshot(&self) -> SecretSnapshot {
-        let state = self.cell.state.load();
-        if let Some(pending) = &self.pending
-            && state.generation == pending.at_generation
-        {
-            return SecretSnapshot {
-                value: (*pending.bytes).clone(),
-                generation: state.generation,
-            };
-        }
+        let state = self.read_state();
         SecretSnapshot {
             value: state.value.clone(),
             generation: state.generation,
@@ -291,7 +292,25 @@ impl SecretRef {
     /// [`Self::snapshot`].
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.cell.state.load().generation
+        self.read_state().generation
+    }
+
+    /// Whether this binding's failed generation needs reporting.
+    pub(crate) fn record_key_capture_failure(&self, generation: u64) -> bool {
+        let mut last = self
+            .cell
+            .key_capture_warned_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|last| generation <= last) {
+            return false;
+        }
+        *last = Some(generation);
+        true
+    }
+
+    fn read_state(&self) -> arc_swap::Guard<Arc<CellState>> {
+        self.cell.read_state(self.pending.as_deref())
     }
 }
 
@@ -309,6 +328,28 @@ struct Binding {
     provider: Arc<dyn SecretProvider>,
     reference: String,
     cell: Arc<SecretCell>,
+    pending: std::sync::OnceLock<Arc<PendingView>>,
+}
+
+impl Binding {
+    fn value(&self) -> Zeroizing<String> {
+        self.cell
+            .read_state(self.pending.get().map(Arc::as_ref))
+            .value
+            .clone()
+    }
+
+    fn staged_view(&self, value: &Zeroizing<String>) -> &Arc<PendingView> {
+        self.pending
+            .get_or_init(|| Arc::new(PendingView::new(&self.cell, value.clone())))
+    }
+
+    fn secret(&self) -> SecretRef {
+        SecretRef {
+            cell: Arc::clone(&self.cell),
+            pending: self.pending.get().cloned(),
+        }
+    }
 }
 
 /// One failed refresh of a provider.
@@ -456,15 +497,12 @@ impl ReloadedSecrets {
     pub(crate) fn secret_with_staged(&self, name: &str) -> Option<SecretRef> {
         let binding = self.store.values.get(name)?;
         if let Some((_, _, value)) = self.updates.iter().find(|(n, _, _)| n == name) {
-            return Some(SecretRef::with_pending(
-                Arc::clone(&binding.cell),
-                value.clone(),
-            ));
+            return Some(SecretRef {
+                cell: Arc::clone(&binding.cell),
+                pending: Some(Arc::clone(binding.staged_view(value))),
+            });
         }
-        Some(SecretRef {
-            cell: Arc::clone(&binding.cell),
-            pending: None,
-        })
+        Some(binding.secret())
     }
 
     /// Merge health and return the replacement without writing shared cells.
@@ -481,6 +519,11 @@ impl ReloadedSecrets {
             updates,
             ..
         } = self;
+        for (name, _, value) in &updates {
+            if let Some(binding) = store.values.get(name) {
+                binding.staged_view(value);
+            }
+        }
         if let Some(previous) = previous {
             for reused in &reused_health {
                 if let Some(source) = previous.health.get(&reused.name)
@@ -535,9 +578,7 @@ impl PublishedSecrets {
     /// publication completes.
     #[must_use]
     pub(crate) fn finish(self) -> SecretStore {
-        for (_, cell, value) in self.updates {
-            cell.replace_if_changed(value);
-        }
+        self.store.apply_staged_cells(self.updates);
         self.store
     }
 }
@@ -560,9 +601,7 @@ impl SharedPublication {
     /// Visible through every `Arc` of this store and through any
     /// [`SecretRef`] that already pointed at those cells.
     pub(crate) fn apply_staged_cells(self) {
-        for (_, cell, value) in self.updates {
-            cell.replace_if_changed(value);
-        }
+        self.store.apply_staged_cells(self.updates);
     }
 }
 
@@ -792,6 +831,7 @@ impl SecretStore {
             values.insert(
                 name.clone(),
                 Binding {
+                    pending: std::sync::OnceLock::new(),
                     provider_name: declared.provider.clone(),
                     provider: Arc::clone(provider),
                     reference: declared.reference.clone(),
@@ -887,10 +927,7 @@ impl SecretStore {
     /// A handle to one declared value, or `None` when nothing declares it.
     #[must_use]
     pub fn secret(&self, name: &str) -> Option<SecretRef> {
-        self.values.get(name).map(|binding| SecretRef {
-            cell: Arc::clone(&binding.cell),
-            pending: None,
-        })
+        self.values.get(name).map(Binding::secret)
     }
 
     /// The current value of one declared secret.
@@ -899,9 +936,7 @@ impl SecretStore {
     /// what the header-rendering path does.
     #[must_use]
     pub fn value(&self, name: &str) -> Option<Zeroizing<String>> {
-        self.values
-            .get(name)
-            .map(|binding| binding.cell.state.load().value.clone())
+        self.values.get(name).map(Binding::value)
     }
 
     /// Whether a name is declared. Config validation asks this without
@@ -1044,6 +1079,19 @@ impl SecretStore {
         report
     }
 
+    fn apply_staged_cells(&self, updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>) {
+        for (name, cell, value) in updates {
+            cell.replace_if_changed(value);
+            if let Some(pending) = self
+                .values
+                .get(&name)
+                .and_then(|binding| binding.pending.get())
+            {
+                pending.state.store(None);
+            }
+        }
+    }
+
     /// Fold one provider's result into its health, keeping what the other
     /// outcome established.
     ///
@@ -1105,6 +1153,7 @@ pub(crate) fn fixed(name: &str, value: &str) -> SecretStore {
     values.insert(
         name.to_owned(),
         Binding {
+            pending: std::sync::OnceLock::new(),
             provider_name: "fixed".to_owned(),
             provider: Arc::new(Fixed(value.to_owned())),
             reference: name.to_owned(),
@@ -1192,6 +1241,7 @@ mod tests {
         values.insert(
             "api_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider_name: "scripted".to_owned(),
                 provider,
                 reference: "ignored".to_owned(),
@@ -1567,6 +1617,7 @@ values:
         values.insert(
             "api_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider_name: "scripted".to_owned(),
                 provider: provider_dyn,
                 reference: "ignored".to_owned(),
@@ -1715,6 +1766,7 @@ values:
         store.values.insert(
             "second_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider: zz.clone(),
                 provider_name: "zz".to_owned(),
                 reference: "ignored".to_owned(),
@@ -2019,6 +2071,7 @@ values:
         store.values.insert(
             "second_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider: provider.clone(),
                 provider_name: "scripted".to_owned(),
                 reference: "ignored".to_owned(),
@@ -2354,6 +2407,175 @@ values:
         }
     }
 
+    #[tokio::test]
+    async fn published_assertions_use_staged_values_during_partial_cell_publication() {
+        let provider = Scripted::new("old-credential");
+        let registry = scripted_registry(Arc::clone(&provider));
+        let config = scripted_config(
+            "  api_key: { provider: scripted, ref: first }\n  second_key: { provider: scripted, ref: second }\n",
+        );
+        let first = SecretStore::resolve(&config, &registry)
+            .await
+            .expect("initial store");
+        let old = first.secret("api_key").expect("old binding");
+        provider.set("new-credential");
+        let staged = SecretStore::resolve_replacing(
+            &scripted_config_with_tag("rebuilt", "  api_key: { provider: scripted, ref: first }\n  second_key: { provider: scripted, ref: second }\n"),
+            &registry,
+            Some(&first),
+        ).await.expect("replacement");
+        let key_view = staged
+            .secret_with_staged("api_key")
+            .expect("staged key view");
+        let publication = staged.publish(Some(&first)).share();
+        let new_store = publication.store();
+        assert_eq!(
+            old.get().as_str(),
+            "old-credential",
+            "staging must not alter old readers"
+        );
+        assert_eq!(
+            key_view.snapshot().generation(),
+            1,
+            "staged generation matches the pending rotation"
+        );
+        let contract =
+            secret_assertion_contract(&[("X-API-Key", "api_key"), ("X-Second-Key", "second_key")]);
+        for applied in 0..=2 {
+            let rendered = crate::assertions::render(
+                &contract,
+                &crate::extensions::Extensions::default(),
+                Some(&new_store),
+            )
+            .expect("render");
+            assert_eq!(
+                rendered,
+                vec![
+                    ("X-API-Key".to_owned(), "new-credential".to_owned()),
+                    ("X-Second-Key".to_owned(), "new-credential".to_owned())
+                ],
+                "new assertions must not mix old and staged values after {applied} cell writes"
+            );
+            if let Some((_, cell, value)) = publication.updates.get(applied) {
+                cell.replace_if_changed(value.clone());
+            }
+        }
+        publication.apply_staged_cells();
+        assert_eq!(
+            old.get().as_str(),
+            "new-credential",
+            "retained handles rotate after publication"
+        );
+        provider.set("rotated-credential");
+        new_store.refresh().await;
+        assert_eq!(
+            key_view.get().as_str(),
+            "rotated-credential",
+            "the staged view must yield to later rotations"
+        );
+        let rendered = crate::assertions::render(
+            &contract,
+            &crate::extensions::Extensions::default(),
+            Some(&new_store),
+        )
+        .expect("render after refresh");
+        assert!(
+            rendered
+                .iter()
+                .all(|(_, value)| value == "rotated-credential"),
+            "assertions must also see subsequent rotations"
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_releases_staged_bytes_after_existing_readers_finish() {
+        let provider = Scripted::new("initial");
+        let registry = scripted_registry(Arc::clone(&provider));
+        let config = scripted_config("  api_key: { provider: scripted, ref: first }\n");
+        let first = SecretStore::resolve(&config, &registry)
+            .await
+            .expect("initial store");
+        provider.set("replacement");
+        let staged = SecretStore::resolve_replacing(
+            &scripted_config_with_tag("rebuilt", "  api_key: { provider: scripted, ref: first }\n"),
+            &registry,
+            Some(&first),
+        )
+        .await
+        .expect("replacement");
+        let view = staged.secret_with_staged("api_key").expect("staged handle");
+        let held = view.read_state();
+        let weak = Arc::downgrade(&held);
+        let publication = staged.publish(Some(&first)).share();
+        let store = publication.store();
+        publication.apply_staged_cells();
+        assert!(
+            view.pending
+                .as_ref()
+                .expect("pending view")
+                .state
+                .load()
+                .is_none(),
+            "publication must release its staged state"
+        );
+        assert_eq!(
+            held.value.as_str(),
+            "replacement",
+            "a reader that acquired staged state must finish safely"
+        );
+        drop(held);
+        assert!(
+            weak.upgrade().is_none(),
+            "the installed handle must not retain old staged bytes"
+        );
+        provider.set("rotated");
+        store.refresh().await;
+        assert_eq!(
+            view.get().as_str(),
+            "rotated",
+            "clearing staged state must preserve live refreshes"
+        );
+    }
+
+    #[test]
+    fn key_failure_reports_advance_once_per_binding() {
+        let handle = SecretRef::fixed("short");
+        let shared = handle.clone();
+        assert!(
+            handle.record_key_capture_failure(0),
+            "the first failed generation must report"
+        );
+        assert!(
+            !shared.record_key_capture_failure(0),
+            "cloned handles must share the warning marker"
+        );
+        assert!(
+            shared.record_key_capture_failure(5),
+            "a newer failed generation must report"
+        );
+        assert!(
+            !handle.record_key_capture_failure(4),
+            "a late failure must not move the marker backwards"
+        );
+        assert!(
+            !handle.record_key_capture_failure(5),
+            "a late failure must not cause the current generation to report twice"
+        );
+        let replacement = SecretRef::fixed("other-short");
+        assert!(
+            replacement.record_key_capture_failure(0),
+            "a new binding must have its own warning marker"
+        );
+        assert!(
+            handle.record_key_capture_failure(u64::MAX),
+            "every generation remains distinct from an unreported marker"
+        );
+        assert!(
+            !handle.record_key_capture_failure(u64::MAX),
+            "a saturated generation reports only once"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
@@ -2396,6 +2618,7 @@ values:
         store.values.insert(
             "second_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider: b.clone(),
                 provider_name: "zz".to_owned(),
                 reference: "ignored".to_owned(),
@@ -2492,6 +2715,7 @@ values:
         store.values.insert(
             "second_key".to_owned(),
             Binding {
+                pending: std::sync::OnceLock::new(),
                 provider: provider.clone(),
                 provider_name: "scripted".to_owned(),
                 reference: "y".to_owned(),
@@ -2576,6 +2800,28 @@ values:
                     tokio::time::timeout(std::time::Duration::from_secs(5), &mut *worker).await;
                 panic!("provider read did not start: {error}; worker cleanup: {cleanup:?}");
             },
+        }
+    }
+    fn secret_assertion_contract(headers: &[(&str, &str)]) -> crate::assertions::ResolvedContract {
+        crate::assertions::ResolvedContract {
+            headers: headers
+                .iter()
+                .map(|(name, secret)| crate::assertions::ResolvedHeader {
+                    name: (*name).to_owned(),
+                    allow_credential_target: false,
+                    declared_in: "global".to_owned(),
+                    encode: None,
+                    level: crate::assertions::AssertionLevel::Global,
+                    lowercase: name.to_lowercase(),
+                    on_missing: crate::assertions::OnMissing::Deny,
+                    overrode: None,
+                    source: crate::assertions::ResolvedSource::From(
+                        crate::assertions::source::SourcePath::parse(&format!("secret.{secret}"))
+                            .expect("secret source"),
+                    ),
+                })
+                .collect(),
+            strip: Vec::new(),
         }
     }
 }

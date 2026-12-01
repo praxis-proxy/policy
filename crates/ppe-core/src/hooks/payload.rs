@@ -196,13 +196,16 @@ impl ContentKey {
         Ok(Self::Keyed(secret))
     }
 
-    pub(crate) fn capture(&self) -> Result<CapturedContentKey, String> {
+    pub(crate) fn capture(&self) -> Result<CapturedContentKey, InvalidContentKey> {
         match self {
             Self::Unkeyed => Ok(CapturedContentKey::Unkeyed),
             Self::Keyed(secret) => {
-                let key = secret.get();
-                validate_content_key(&key)?;
-                Ok(CapturedContentKey::Keyed(key))
+                let snapshot = secret.snapshot();
+                validate_content_key(snapshot.value()).map_err(|reason| InvalidContentKey {
+                    generation: snapshot.generation(),
+                    reason,
+                })?;
+                Ok(CapturedContentKey::Keyed(snapshot.into_value()))
             },
         }
     }
@@ -235,6 +238,11 @@ impl CapturedContentKey {
             Self::Keyed(key) => keyed_digest(key.as_bytes(), bytes),
         }
     }
+}
+
+pub(crate) struct InvalidContentKey {
+    pub(crate) generation: u64,
+    pub(crate) reason: String,
 }
 
 fn validate_content_key(key: &str) -> Result<(), String> {
@@ -362,6 +370,21 @@ mod tests {
     const KEY_A: &str = "a-provenance-key-of-thirty-two-bytes-or-more";
     #[cfg(feature = "crypto-rustcrypto")]
     const KEY_B: &str = "another-provenance-key-of-thirty-two-bytes";
+
+    #[test]
+    fn failed_key_capture_identifies_the_snapshot_generation() {
+        let secret = crate::secrets::SecretRef::fixed("short");
+        let key = ContentKey::Keyed(secret.clone());
+        let error = key
+            .capture()
+            .map(|_| ())
+            .expect_err("a short key must fail capture");
+        assert_eq!(error.generation, secret.snapshot().generation());
+        assert!(
+            error.reason.contains("5 bytes"),
+            "capture must validate the rejected snapshot"
+        );
+    }
 
     #[test]
     fn an_unkeyed_digest_is_prefixed_deterministic_and_content_dependent() {
