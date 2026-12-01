@@ -146,7 +146,8 @@ Two on-disk providers ship, and they differ in what a record can carry
 rather than in how they verify one. Both index by user-id, admit the same
 four schemes, enforce one cost profile per file, and share the refresh
 window and staleness ceiling described below. A third provider, `http`,
-keeps no records and asks a service instead: see
+keeps no directory of its own and asks a service instead, reusing a recent
+answer only when `cache` is set: see
 [Delegating verification over HTTP](#delegating-verification-over-http).
 
 One cost profile means every parameter that changes verification time
@@ -273,8 +274,10 @@ to whatever tool owns your directory.
 
 ### Delegating verification over HTTP
 
-The `http` provider keeps no records. It sends each credential to a
-verification service and uses the answer as the record:
+The `http` provider keeps no directory of its own. It sends each credential
+to a verification service and uses the answer as the record. With `cache`
+set, a repeat of the same credential reuses the cached answer until its
+entry expires, without asking the service again:
 
 <!-- validate: fragment -->
 

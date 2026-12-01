@@ -4,13 +4,14 @@
 //! The cache in front of the delegated-verification backend.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use praxis_policy_builtins::plugins::identity_basic::{
-    BasicCredential, CacheConfig, CachingDirectory, CredentialDirectory as _, DirectoryError,
-    HttpUserDirectory, codes,
+    BasicCredential, CacheConfig, CachingDirectory, CredentialDirectory, DirectoryError,
+    HttpUserDirectory, UserRecord, codes,
 };
+use praxis_policy_core::host::HostServices;
 use praxis_policy_core::http::HttpResponse;
 use praxis_policy_core::http_testing::{FakeTransport, granting};
 
@@ -78,6 +79,30 @@ async fn a_refusal_outlives_only_its_own_shorter_ttl() -> Result<(), DirectoryEr
         transport.call_count(),
         3,
         "after the negative TTL only the refusal is asked again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_slower_than_its_ttl_is_still_cached() -> Result<(), DirectoryError> {
+    let backend = Arc::new(SlowRefusal::default());
+    let inner: Arc<dyn CredentialDirectory> = Arc::<SlowRefusal>::clone(&backend);
+    let cache = CachingDirectory::new(
+        inner,
+        serde_json::from_value(serde_json::json!({ "ttl_secs": 60, "negative_ttl_secs": 1 }))
+            .expect("the cache config parses"),
+    )
+    .expect("the cache builds");
+    let services = granting(Arc::new(FakeTransport::new()));
+    let bad = credential("alice", "guess");
+
+    cache.lookup(&bad, &services).await?;
+    cache.lookup(&bad, &services).await?;
+
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        1,
+        "the refusal's lifetime starts when the backend answers, not when it was asked"
     );
     Ok(())
 }
@@ -425,6 +450,39 @@ async fn the_cache_verifies_through_its_backend() -> Result<(), DirectoryError> 
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// A backend that refuses every credential after a delay longer than the
+/// shortest negative TTL the cache accepts.
+#[derive(Debug, Default)]
+struct SlowRefusal {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialDirectory for SlowRefusal {
+    async fn lookup(
+        &self,
+        _credential: &BasicCredential,
+        _services: &dyn HostServices,
+    ) -> Result<Option<UserRecord>, DirectoryError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        Ok(None)
+    }
+
+    async fn verify(
+        &self,
+        _record: Option<&UserRecord>,
+        _credential: &BasicCredential,
+        _services: &dyn HostServices,
+    ) -> Result<bool, DirectoryError> {
+        Ok(false)
+    }
+
+    fn kind(&self) -> &'static str {
+        "slow-refusal"
+    }
+}
 
 fn cache(config: serde_json::Value) -> CachingDirectory {
     let backend: praxis_policy_builtins::plugins::identity_basic::HttpUserConfig =

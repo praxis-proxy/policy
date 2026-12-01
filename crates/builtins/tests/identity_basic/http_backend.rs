@@ -90,6 +90,14 @@ async fn unreadable_answers_are_failures_not_misses() {
             r#"{"valid": true, "expires_at": "2000-01-01T00:00:00Z", "expires_at": "2030-01-01T00:00:00Z"}"#,
         ),
         (200, r#"{"valid": true, "roles": [], "roles": ["admin"]}"#),
+        (
+            200,
+            r#"{"valid": true, "profile": {"team": "ops", "team": "platform"}}"#,
+        ),
+        (
+            200,
+            r#"{"valid": true, "groups": [{"name": "ops"}, {"name": "a", "name": "b"}]}"#,
+        ),
     ] {
         let services = granting(verify_service(status, body));
 
@@ -155,13 +163,16 @@ async fn a_redirect_is_not_followed() {
 
 #[test]
 fn tls_material_is_refused_naming_the_host_transport() {
+    // A null value still names the key, so it is refused like any other value.
     for key in ["ca_bundle", "client_cert", "client_key"] {
-        let error = HttpUserDirectory::new(config(serde_json::json!({ key: "/etc/ppe/x.pem" })))
-            .expect_err("TLS material is not this backend's");
-        assert!(
-            error.contains("host transport"),
-            "`{key}` must say where TLS lives, got: {error}"
-        );
+        for value in [serde_json::json!("/etc/ppe/x.pem"), serde_json::Value::Null] {
+            let error = HttpUserDirectory::new(config(serde_json::json!({ key: value })))
+                .expect_err("TLS material is not this backend's");
+            assert!(
+                error.contains("host transport"),
+                "`{key}: {value}` must say where TLS lives, got: {error}"
+            );
+        }
     }
 }
 
@@ -754,21 +765,29 @@ fn settings_that_cannot_work_fail_at_load() {
 
 #[tokio::test]
 async fn a_configured_connect_timeout_reaches_the_request() -> Result<(), DirectoryError> {
-    let transport = verify_service(200, VALID);
+    // 3 rather than 2: the core request already defaults to 2 seconds, so a
+    // 2-second setting would pass even if the override were dropped. It stays
+    // under the 5-second overall deadline, which caps the connect bound.
+    for (extra, expected) in [
+        (serde_json::json!({ "connect_timeout_secs": 3 }), 3),
+        (serde_json::json!({}), 2),
+    ] {
+        let transport = verify_service(200, VALID);
 
-    directory(serde_json::json!({ "connect_timeout_secs": 2 }))
-        .lookup(
-            &credential("alice", "pw"),
-            &granting(Arc::clone(&transport)),
-        )
-        .await?;
+        directory(extra.clone())
+            .lookup(
+                &credential("alice", "pw"),
+                &granting(Arc::clone(&transport)),
+            )
+            .await?;
 
-    let sent = transport.last_request().expect("a request was sent");
-    assert_eq!(
-        sent.connect_timeout,
-        Some(Duration::from_secs(2)),
-        "the configured connect bound is applied"
-    );
+        let sent = transport.last_request().expect("a request was sent");
+        assert_eq!(
+            sent.connect_timeout,
+            Some(Duration::from_secs(expected)),
+            "{extra} must send a {expected}-second connect bound"
+        );
+    }
     Ok(())
 }
 
@@ -842,6 +861,25 @@ async fn rfc3339_5_6_an_expiry_offset_needs_its_colon() -> Result<(), DirectoryE
         matches!(outcome, Err(DirectoryError::Malformed(_))),
         "`+0000` is not an RFC 3339 offset, got {outcome:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_fields_with_unique_names_project_unchanged() -> Result<(), DirectoryError> {
+    let profile = serde_json::json!({
+        "team": "ops",
+        "groups": [{ "name": "ops", "level": 2 }, { "name": "dev", "tags": [1.5, -3, null, true] }],
+        "motto": "say \"hi\"",
+    });
+    let body = serde_json::json!({ "valid": true, "profile": profile }).to_string();
+    let services = granting(verify_service(200, &body));
+
+    let record = directory(serde_json::json!({}))
+        .lookup(&credential("alice", "pw"), &services)
+        .await?
+        .expect("a valid verdict is a record");
+
+    assert_eq!(record.fields.get("profile"), Some(&profile));
     Ok(())
 }
 

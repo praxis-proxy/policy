@@ -203,6 +203,9 @@ impl CredentialDirectory for CachingDirectory {
         // A failure is returned without being remembered: a blip must not
         // become an outage lasting the TTL.
         let answer = self.inner.lookup(credential, services).await?;
+        // Read again after the service answered: an entry timed from before
+        // a lookup slower than its TTL would be stored already expired.
+        let stored_at = self.now_ms();
 
         let (map, capacity, lifetime_ms) = match &answer {
             Some(record) => {
@@ -226,9 +229,9 @@ impl CredentialDirectory for CachingDirectory {
             map,
             capacity,
             key,
-            now.saturating_add(lifetime_ms),
+            stored_at.saturating_add(lifetime_ms),
             answer.as_ref(),
-            now,
+            stored_at,
         );
         Ok(answer)
     }
