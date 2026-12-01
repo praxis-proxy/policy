@@ -43,7 +43,7 @@ use praxis_policy_core::host::{HostServices, HttpRequestError, InitExtensions};
 use praxis_policy_core::http::{HttpRequest, header_shown_in_debug};
 use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::secrets::SecretRef;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::error::Category;
@@ -95,7 +95,7 @@ pub struct HttpUserConfig {
     pub allow_cleartext: bool,
 
     /// Refused at load; the host transport owns trust roots.
-    #[serde(default, skip_serializing)]
+    #[serde(default, deserialize_with = "present", skip_serializing)]
     ca_bundle: Option<IgnoredAny>,
 
     /// Reuse of the service's answers. Omitted, every request asks.
@@ -103,11 +103,11 @@ pub struct HttpUserConfig {
     pub cache: Option<CacheConfig>,
 
     /// Refused at load; the host transport owns client identity.
-    #[serde(default, skip_serializing)]
+    #[serde(default, deserialize_with = "present", skip_serializing)]
     client_cert: Option<IgnoredAny>,
 
     /// Refused at load; the host transport owns client identity.
-    #[serde(default, skip_serializing)]
+    #[serde(default, deserialize_with = "present", skip_serializing)]
     client_key: Option<IgnoredAny>,
 
     /// Bound on connection establishment alone. Left to the transport when
@@ -595,16 +595,104 @@ impl<'de> Visitor<'de> for UniqueObjectVisitor {
                 repeated = true;
                 map.next_value::<IgnoredAny>()?;
             } else {
-                object.insert(name, map.next_value::<Value>()?);
+                match map.next_value::<UniqueValue>()? {
+                    UniqueValue(Some(value)) => {
+                        object.insert(name, value);
+                    },
+                    UniqueValue(None) => repeated = true,
+                }
             }
         }
         Ok(UniqueObject((!repeated).then_some(object)))
     }
 }
 
+/// Any JSON value, read without collapsing repeated names at any depth.
+/// `None` when a name repeats in an object anywhere inside it.
+///
+/// `serde_json::Value` keeps one of two repeated names, so a field nested in
+/// a projected claim would otherwise be resolved silently rather than refused.
+struct UniqueValue(Option<Value>);
+
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueValueVisitor)
+    }
+}
+
+struct UniqueValueVisitor;
+
+impl<'de> Visitor<'de> for UniqueValueVisitor {
+    type Value = UniqueValue;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::Bool(value))))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::from(value))))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::from(value))))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        // The same mapping `serde_json::Value` applies; JSON text cannot
+        // spell a non-finite number, so the null arm is unreachable here.
+        Ok(UniqueValue(Some(
+            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::String(value.to_owned()))))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::String(value))))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Some(Value::Null)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        let mut repeated = false;
+        while let Some(UniqueValue(item)) = seq.next_element::<UniqueValue>()? {
+            match item {
+                Some(value) if !repeated => items.push(value),
+                Some(_) => {},
+                None => repeated = true,
+            }
+        }
+        Ok(UniqueValue((!repeated).then_some(Value::Array(items))))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let UniqueObject(object) = UniqueObjectVisitor.visit_map(map)?;
+        Ok(UniqueValue(
+            object.map(|fields| Value::Object(fields.into_iter().collect())),
+        ))
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Utilities
 // -----------------------------------------------------------------------------
+
+/// `Some` whenever the key appears, `null` included.
+///
+/// A plain `Option` reads `null` as `None`, the same as an absent key, which
+/// would let `client_cert: null` load as if TLS material were not configured.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<IgnoredAny>, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(Some)
+}
 
 fn default_auth_header() -> String {
     "authorization".to_owned()
