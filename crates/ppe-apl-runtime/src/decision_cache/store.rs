@@ -172,6 +172,7 @@ mod tests {
 
     fn allow() -> PdpDecision {
         PdpDecision {
+            cacheable: true,
             decision: Decision::Allow,
             diagnostics: Vec::new(),
         }
@@ -179,6 +180,7 @@ mod tests {
 
     fn deny() -> PdpDecision {
         PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some("no".to_owned()),
                 rule_source: "test".to_owned(),

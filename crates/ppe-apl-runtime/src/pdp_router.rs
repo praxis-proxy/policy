@@ -232,6 +232,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: self.decision.clone(),
                 diagnostics: Vec::new(),
             })
@@ -296,6 +297,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

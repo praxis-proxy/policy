@@ -1161,6 +1161,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
             })

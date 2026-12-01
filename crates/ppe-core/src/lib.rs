@@ -86,6 +86,8 @@ pub mod http;
 pub mod http_addr;
 /// Parse raw cookie headers and query strings for credentials.
 pub mod http_credential;
+/// The private destinations a host permits its transport to reach.
+pub mod http_destination;
 /// The generic-HTTP hook family: its two names, its payload, and its hook type.
 pub mod http_hook;
 /// The path a route matches on, normalized the way the gateway's own
@@ -111,6 +113,9 @@ pub mod prelude;
 pub mod ratelimit_hook;
 /// Plugin instance and hook registries.
 pub mod registry;
+/// The revocation hook: checkers report revoked identities and vouch for
+/// the ones they verified.
+pub mod revocation;
 /// Secret material: providers, the declared values bound to them, and the
 /// handles consumers read through.
 pub mod secrets;
