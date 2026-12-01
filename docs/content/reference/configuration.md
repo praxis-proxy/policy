@@ -560,9 +560,10 @@ process that never rotates a credential and never says so.
 
 A value that fails to re-read keeps its last-good bytes, so a backend
 outage after startup degrades to a possibly-stale credential rather than
-to none. The returned report names every failure. The interval a host
-picks is therefore the upper bound on how long a revoked credential
-stays in use.
+to none. The report omits pending failures superseded by a newer outcome
+for the same binding. Failures that remain current are reported and keep
+the provider unhealthy. The interval a host picks is therefore the upper
+bound on how long a revoked credential stays in use.
 
 `PolicyEngine::secrets_last_success(provider)` is the staleness signal to
 alarm on: the gap between it and now is how long the credentials in memory
@@ -600,7 +601,9 @@ publication; a failed read leaves the whole replacement unapplied. Provider
 settings changes rebuild that provider. Unchanged bindings retain their cells,
 so existing `SecretRef` handles see later refreshes without resetting their
 generations. Handles for a removed or repointed binding stay on their old
-binding; obtain a new handle for its replacement.
+binding; obtain a new handle for its replacement. Assertions evaluated with
+the replacement store use its resolved values as soon as it is published,
+including while retained handles are being updated.
 
 ```rust
 use praxis_policy::SecretsConfig;
