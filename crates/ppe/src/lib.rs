@@ -96,6 +96,53 @@
 //! `reference/plugins/` in this repository holds two worked examples, a PII
 //! scanner and an audit logger. Neither is published or bundled; a host registers
 //! them.
+//!
+//! # Execution modes
+//!
+//! With the default `tokio` feature, each call runs its plugins, PDPs and route
+//! branches on the Tokio runtime driving it. A host with no async runtime sets
+//! `default-features = false` (no Tokio is linked) and drives the same engine
+//! through the blocking methods, which run every call inline on the calling
+//! thread:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use praxis_policy::prelude::{CmfHook, Extensions, Message, MessagePayload, Role};
+//! use praxis_policy::{AplOptions, PolicyEngine, register_apl};
+//!
+//! let engine = Arc::new(PolicyEngine::default());
+//! register_apl(&engine, AplOptions::in_process());
+//! engine.load_config_yaml(
+//!     "engine_settings:\n  dispatch: policy\nroutes:\n  - tool: get_weather\n    \
+//!      authorization:\n      pre_invocation:\n        - \"!subject.roles contains 'admin': deny\"\n",
+//! )?;
+//! engine.initialize_blocking()?;
+//!
+//! let extensions = Extensions {
+//!     meta: Some(Arc::new(praxis_policy::praxis_policy_core::extensions::MetaExtension {
+//!         entity_type: Some("tool".to_owned()),
+//!         entity_name: Some("get_weather".to_owned()),
+//!         ..Default::default()
+//!     })),
+//!     ..Default::default()
+//! };
+//! let payload = MessagePayload {
+//!     message: Message::text(Role::User, "hello"),
+//! };
+//! let result =
+//!     engine.invoke_named_blocking::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None);
+//! assert!(result.is_denied(), "a caller without the admin role is denied");
+//!
+//! engine.shutdown_blocking().expect("no async work is in flight");
+//! # Ok::<(), Box<praxis_policy::prelude::PluginError>>(())
+//! ```
+//!
+//! On the calling thread, concurrent plugins and `parallel:` blocks run one at
+//! a time in order, a timeout is checked when the call returns, and
+//! `fire_and_forget` plugins are refused at `initialize`. Builtins that do
+//! network or file I/O enable `tokio`. The guide
+//! `docs/content/guides/execution-modes.md` lists each difference.
 
 #[cfg(all(feature = "fips", feature = "http-hyper"))]
 compile_error!("the `fips` profile cannot enable `http-hyper`, which links ring for TLS");

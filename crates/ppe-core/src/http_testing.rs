@@ -285,7 +285,7 @@ impl HttpTransport for FakeTransport {
 
         if let Some(reply) = computed {
             if let Some(latency) = self.latency {
-                tokio::time::sleep(latency).await;
+                praxis_policy_orchestration::sleep(latency).await;
             }
             return reply;
         }
@@ -320,7 +320,7 @@ impl HttpTransport for FakeTransport {
         };
 
         if let Some(latency) = self.latency {
-            tokio::time::sleep(latency).await;
+            praxis_policy_orchestration::sleep(latency).await;
         }
 
         reply
@@ -409,6 +409,7 @@ mod tests {
         assert_eq!(&*three.body, b"second");
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn peak_in_flight_tells_overlapping_calls_from_serial_ones() {
         let t = FakeTransport::new()

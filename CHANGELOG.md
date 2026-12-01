@@ -17,7 +17,35 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tokio is the `tokio` feature, on by default.** `praxis-policy`, core,
+  apl-core, apl-runtime, orchestration and builtins each have it, and it is
+  independent of the crypto backend. **A manifest with
+  `default-features = false` that runs the engine on Tokio must add `tokio`.**
+  Without it, verdicts stay the same, but concurrent work runs one item at a
+  time and timeouts are checked only after each call returns.
+  `Executor::execute` takes `&praxis_policy_core::executor::Background` in place
+  of a `tokio_util` `TaskTracker`. The invokers' shared extensions are
+  `Arc<std::sync::Mutex<Extensions>>` instead of a Tokio mutex.
+  `praxis-policy-plugin-ocsf-audit` compiles only with `tokio`.
+  ([#21](https://github.com/praxis-proxy/policy/issues/21))
+
 ### Added
+
+- **Synchronous engine without Tokio.** `PolicyEngine::initialize_blocking`,
+  `invoke_blocking`, `invoke_named_blocking` and `shutdown_blocking` run the
+  engine to completion on the calling thread. A build of `praxis-policy` with
+  `default-features = false` links no Tokio. The plugin, PDP, session store and
+  route interfaces are unchanged. On the calling thread, concurrent plugins and
+  `parallel:` blocks run one at a time in order, timeouts are checked when a
+  call returns, and `fire_and_forget` plugins are refused at `initialize` and
+  on any later config load or registration. `shutdown_blocking` returns
+  `BlockingShutdownRefused`, leaving the engine initialized, while
+  fire-and-forget work an async call started is still pending; await
+  `shutdown()` to drain it. See
+  `docs/content/guides/execution-modes.md`.
+  ([#21](https://github.com/praxis-proxy/policy/issues/21))
 
 - **OIDC Discovery for `identity/jwt`.** A trusted issuer can set `decoding_key: { kind: oidc_discovery }` and configure only its issuer URL. PPE reads `<issuer>/.well-known/openid-configuration` (or an explicit `discovery_url`), requires the document's `issuer` to match exactly, fetches the JWKS its `jwks_uri` names, and derives the accepted algorithms from `id_token_signing_alg_values_supported`, which must be an array when present — an explicit `null` is a malformed document, not an omission. The issuer, `discovery_url`, `discovery_issuer` and the document's `jwks_uri` must be ASCII (percent-encode, punycode the host) and carry a well-formed authority, so a non-numeric port is refused — at load for the configured URLs, at fetch time for the document's `jwks_uri`. Symmetric algorithms, `none` and `oct` keys are never accepted, and an optional `algorithms` list can only narrow what the provider advertises. Discovery and keys refresh on the verify path every `refresh_secs` (default 600), at most once per `min_refresh_interval_secs` (default 30), with no background task. An unreachable or invalid document keeps the last good configuration, and an outage at startup soft-fails like `jwks_url`. The resolver needs the `perform_http` capability. New public type: `identity_jwt::OidcDiscoveryConfig`. ([#290](https://github.com/praxis-proxy/policy/issues/290))
 

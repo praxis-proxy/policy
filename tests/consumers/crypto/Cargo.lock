@@ -767,7 +767,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tokio",
  "yaml_serde",
 ]
 
@@ -777,12 +776,12 @@ version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures",
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
  "praxis-policy-core",
  "serde_json",
  "thiserror",
- "tokio",
  "tracing",
  "yaml_serde",
 ]
@@ -802,8 +801,10 @@ dependencies = [
  "moka",
  "openssl",
  "praxis-policy-apl-cmf",
+ "praxis-policy-apl-core",
  "praxis-policy-apl-runtime",
  "praxis-policy-core",
+ "praxis-policy-orchestration",
  "serde",
  "serde_json",
  "thiserror",
@@ -833,8 +834,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
- "tokio-util",
  "tracing",
  "uuid",
  "wildmatch",
@@ -848,6 +847,7 @@ version = "0.7.0"
 dependencies = [
  "futures",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

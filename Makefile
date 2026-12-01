@@ -42,6 +42,8 @@ help:
 	@echo "  check-fips-graph  Ensure FIPS graphs link OpenSSL and no other crypto"
 	@echo "  check-features    cargo check each builtin feature and reference plugin"
 	@echo "  check-crypto-consumer  Verify standalone backend composition and reports"
+	@echo "  check-no-tokio  Build the workspace without Tokio and check its graph"
+	@echo "  check-sync-consumer  Run the blocking lifecycle in a Tokio-free consumer"
 	@echo "  clean             Remove the target/ directory"
 	@echo ""
 	@echo "Lint & format:"
@@ -197,6 +199,69 @@ check-crypto-consumer:
 	done
 	@echo "Standalone consumer reports, dependency graph and backend refusals passed"
 
+# Fail unless the `cargo tree ... -i tokio` query in $(1) reaches no Tokio.
+# Cargo reports absence two ways: "nothing to print" (exit 0) when Tokio is in
+# the lockfile $(2) but this selection does not reach it, and "did not match
+# any packages" (exit 101) when the lockfile holds no Tokio at all. Anything
+# else, including that second message while the lockfile does hold Tokio, is a
+# failed query and fails the check rather than passing as an absence.
+assert_no_tokio = status=0; out="$$($(1) -i tokio 2>&1)" || status=$$?; \
+	if [ "$$status" -eq 0 ] && grep -q 'nothing to print' <<< "$$out"; then \
+		echo "no tokio reached: $(strip $(1))"; \
+	elif [ "$$status" -ne 0 ] && grep -q 'specification `tokio` did not match any packages' <<< "$$out" \
+		&& ! grep -q '^name = "tokio"$$' $(2); then \
+		echo "no tokio locked: $(strip $(1))"; \
+	else \
+		echo "$$out"; echo "tokio reachable, or the query failed: $(strip $(1))" >&2; exit 1; \
+	fi
+
+# The engine with Tokio off. The first query is the issue's acceptance check,
+# verbatim: `cargo tree` resolves without compiling, so it runs even though the
+# matching `cargo build --no-default-features` stops at the crypto backend's
+# `compile_error!` (exactly one backend is required, independent of Tokio).
+# The build therefore names one, through the facade so every default member
+# that forwards a backend gets it. Scope is default-members: `ppe-benches` and
+# the suites under tests/ are unpublished async harnesses and keep Tokio as a
+# normal dependency. Core's suite runs here too: a test that asserts Tokio's
+# behaviour (detached work, cancelling timeouts, overlapping branches) is
+# gated on `tokio`, and everything else runs on the calling thread.
+NO_TOKIO_SELECTION := --no-default-features --features praxis-policy/crypto-rustcrypto
+
+.PHONY: check-no-tokio
+check-no-tokio:
+	@$(call assert_no_tokio,$(CARGO) tree --locked --no-default-features -e normal$(,)build,Cargo.lock)
+	@$(CARGO) build --locked $(NO_TOKIO_SELECTION)
+	@$(call assert_no_tokio,$(CARGO) tree --locked $(NO_TOKIO_SELECTION) -e normal$(,)build,Cargo.lock)
+	@$(CARGO) clippy --locked $(NO_TOKIO_SELECTION) --lib -- -D warnings
+	@$(CARGO) test --locked -p praxis-policy-orchestration --no-default-features
+	@$(CARGO) test --locked -p praxis-policy-core --no-default-features \
+		--features crypto-rustcrypto,test-util
+	@echo "Workspace builds without Tokio in its normal and build graph"
+
+# A plain synchronous host outside the workspace's feature unification. Its
+# tests run the public blocking lifecycle on RustCrypto. FIPS is built and its
+# graph checked; the lifecycle needs a FIPS provider, so `test-fips-provider`
+# runs it. The production graph (normal and build edges) is checked on its
+# own, then the test graph adds dev edges. `-e dev` alone would show only the
+# root's dev-dependencies, not what those depend on, so the test graph names
+# all three kinds.
+SYNC_CONSUMER_MANIFEST := tests/consumers/sync/Cargo.toml
+SYNC_CONSUMER_LOCK := tests/consumers/sync/Cargo.lock
+
+.PHONY: check-sync-consumer
+check-sync-consumer:
+	@$(CARGO) fmt --manifest-path $(SYNC_CONSUMER_MANIFEST) -- --check
+	@for features in crypto-rustcrypto fips; do \
+		$(CRYPTO_CONSUMER_CARGO) clippy --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked \
+			--no-default-features --features "$$features" --all-targets -- -D warnings || exit 1; \
+		for edges in normal$(,)build normal$(,)build$(,)dev; do \
+			$(call assert_no_tokio,$(CARGO) tree --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked \
+				--no-default-features --features "$$features" -e "$$edges",$(SYNC_CONSUMER_LOCK)); \
+		done; \
+	done
+	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,8)
+	@echo "Synchronous consumer lifecycle and Tokio-free graph passed"
+
 .PHONY: check-fips-graph
 check-fips-graph:
 	@for features in $(FIPS_SELECTIONS); do \
@@ -329,7 +394,7 @@ test-fips-no-provider:
 test-fips-provider:
 	@test -n "$$PRAXIS_REQUIRE_FIPS_PROVIDER" || \
 		{ echo "test-fips-provider needs PRAXIS_REQUIRE_FIPS_PROVIDER and a FIPS provider" >&2; exit 1; }
-	@$(CARGO) test $(FIPS_LIBS) --no-default-features --features fips --lib \
+	@$(CARGO) test $(FIPS_LIBS) --no-default-features --features fips,tokio --lib \
 		-- --skip crypto::tests::a_missing_fips_provider_fails_closed \
 		--skip engine::tests::a_missing_crypto_backend_stops_initialization
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
@@ -340,6 +405,8 @@ test-fips-provider:
 		--lib -- --exact $(FIPS_ENGINE_TEST),1)
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
 		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),12)
+	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) \
+		--locked --no-default-features --features fips --lib,8)
 
 .PHONY: clean
 clean:
@@ -673,7 +740,7 @@ check-features:
 	@echo "check-features passed"
 
 .PHONY: ci
-ci: lint check-features test
+ci: lint check-features check-no-tokio check-sync-consumer test
 
 # =============================================================================
 # Release

@@ -1,42 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-// Async concurrency primitives shared by the PPE runtime.
-//
-// Two callers today, both running "N async branches concurrently with
-// optional short-circuit on first deny":
-//
-//   * `praxis-policy-core::executor::run_concurrent_phase` — fans out concurrent
-//     plugins for one hook event
-//   * `praxis-policy-apl-core::evaluator::dispatch_parallel` — fans out the effects
-//     inside an APL `parallel:` block
-//
-// Both want the same mechanics — `tokio::task::JoinSet` keyed by task
-// id, react-to-results-as-they-arrive, optional `abort_all` on first
-// deny, per-branch timeout. Without a shared primitive, both would
-// reinvent the pattern (slightly differently) and drift.
-//
-// This crate exposes a single generic function `run_branches`. It
-// speaks `Future<Output = T>` + an `is_deny` predicate — no domain
-// concepts. Each caller adapts its types (HookEntry, EffectOutcome,
-// Decision, …) at the boundary.
-
-//! Runs N async branches concurrently, optionally aborting the rest on the
-//! first deny.
+//! Execution mechanics for the PPE runtime: who drives a future, how a branch
+//! fan-out runs, and how panics, deadlines and detached work are handled.
 //!
-//! One generic function, [`run_branches`], shared by the core executor's
-//! concurrent phase and the APL evaluator's `parallel:` block so the two cannot
-//! drift. It speaks `Future` plus an `is_deny` predicate and knows nothing about
-//! policy.
+//! The engine's plugins, PDPs and routes are plain futures. This crate is the
+//! one place that decides how they run. With the `tokio` feature and a Tokio
+//! runtime driving the calling thread, work is spawned, cancelled at its
+//! deadline and run concurrently. Otherwise, and always inside [`block_on`],
+//! it runs inline on the calling thread, in order, and a deadline is checked
+//! when the work returns.
+//!
+//! [`run_branches`] is shared by the core executor's concurrent phase and the
+//! APL evaluator's `parallel:` block so the two cannot drift. It speaks
+//! `Future` plus an `is_deny` predicate and knows nothing about policy.
 
 #![deny(rust_2018_idioms)]
 
+mod background;
+mod contain;
+mod drive;
+
+#[cfg(feature = "tokio")]
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+#[cfg(feature = "tokio")]
 use tokio::task::{Id, JoinSet};
-use tokio::time::timeout;
+
+pub use background::{Background, Task};
+pub use contain::{Elapsed, Escaped, Instant, blocking, contain, sleep, timeout};
+pub use drive::{block_on, runs_detached};
 
 /// Configuration knobs for [`run_branches`].
 #[derive(Debug, Clone, Copy)]
@@ -105,36 +100,42 @@ impl<T> BranchOutcome<T> {
     }
 }
 
-/// Run `branches` concurrently, returning one [`BranchOutcome`] per
-/// branch in **input order**.
+/// Run `branches`, returning one [`BranchOutcome`] per branch in **input
+/// order**.
 ///
 /// # Behaviour
 ///
-/// * Each branch is spawned onto the current tokio runtime via
-///   `JoinSet::spawn`. The runtime must be `rt-multi-thread` for the
-///   branches to actually run in parallel; single-threaded runtimes
-///   will run them concurrently (interleaved) but on one OS thread.
+/// With a Tokio runtime driving the calling thread:
+///
+/// * Each branch is spawned onto that runtime via `JoinSet::spawn`. The
+///   runtime must be `rt-multi-thread` for the branches to actually run in
+///   parallel; single-threaded runtimes interleave them on one OS thread.
 /// * If `config.short_circuit_on_deny` is set, the moment any branch
-///   completes with a result satisfying `is_deny`, all remaining
-///   branches are aborted via `JoinSet::abort_all`. They surface as
-///   `BranchOutcome::Aborted`.
+///   completes with a result satisfying `is_deny`, all remaining branches
+///   are aborted via `JoinSet::abort_all`. They surface as
+///   `BranchOutcome::Aborted`, and may already have run part of the way.
 /// * If `config.timeout_per_branch` is set, each branch is wrapped in
 ///   `tokio::time::timeout`. Timeouts surface as `BranchOutcome::TimedOut`.
-/// * Panics inside a branch are caught (tokio's `JoinSet` returns
-///   them via `JoinError::is_panic`) and surfaced as
-///   `BranchOutcome::Panicked` rather than re-panicking — the
-///   intent is that one misbehaving branch shouldn't take down the
-///   whole orchestrator.
+///
+/// Otherwise (no `tokio` feature, no runtime, or inside [`block_on`]):
+///
+/// * Branches run one at a time in input order on the calling thread.
+/// * After a deny with `short_circuit_on_deny`, no later branch starts; each
+///   later position is `Aborted` and its future is dropped unpolled.
+/// * A branch runs to completion even past `timeout_per_branch`; its output
+///   is then discarded and the position is `TimedOut`.
+///
+/// In both modes a panic inside a branch is caught and surfaced as
+/// `BranchOutcome::Panicked` rather than re-panicking, so one misbehaving
+/// branch cannot take down the whole orchestrator.
 ///
 /// # Cost notes
 ///
-/// * `tokio::task::spawn` has ~1 µs overhead per spawn — fine for
-///   the workload sizes this is designed for (typically 2-20
-///   branches). If you need 1000+ branches, profile first.
-/// * Each branch's future is `Send + 'static` (it's spawned onto a
-///   task) — captured state must satisfy those bounds. Most callers
-///   handle this by cloning state per branch before constructing the
-///   future.
+/// * `tokio::task::spawn` has ~1 µs overhead per spawn — fine for the
+///   workload sizes this is designed for (typically 2-20 branches).
+/// * Each branch's future is `Send + 'static` — captured state must satisfy
+///   those bounds. Most callers clone state per branch before constructing
+///   the future.
 pub async fn run_branches<T, F, P>(
     branches: Vec<F>,
     config: BranchConfig,
@@ -142,7 +143,63 @@ pub async fn run_branches<T, F, P>(
 ) -> Vec<BranchOutcome<T>>
 where
     T: Send + 'static,
-    F: std::future::Future<Output = T> + Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+    P: Fn(&T) -> bool + Send + Sync,
+{
+    #[cfg(feature = "tokio")]
+    if drive::runtime().is_some() {
+        return run_spawned(branches, config, is_deny).await;
+    }
+    run_serial(branches, config, is_deny).await
+}
+
+async fn run_serial<T, F, P>(
+    branches: Vec<F>,
+    config: BranchConfig,
+    is_deny: P,
+) -> Vec<BranchOutcome<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+    P: Fn(&T) -> bool,
+{
+    let mut outcomes = Vec::with_capacity(branches.len());
+    let mut halted = false;
+    for branch in branches {
+        let outcome = if halted {
+            BranchOutcome::Aborted
+        } else {
+            let budget = config.timeout_per_branch;
+            let bounded = async move {
+                match budget {
+                    None => Ok(branch.await),
+                    Some(budget) => timeout(budget, || Duration::ZERO, branch).await,
+                }
+            };
+            match contain(bounded).await {
+                Ok(Ok(value)) => BranchOutcome::Completed(value),
+                Ok(Err(Elapsed)) => BranchOutcome::TimedOut,
+                Err(Escaped::Panicked(message) | Escaped::Cancelled(message)) => {
+                    BranchOutcome::Panicked(message)
+                },
+            }
+        };
+        halted |= config.short_circuit_on_deny
+            && matches!(&outcome, BranchOutcome::Completed(value) if is_deny(value));
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+#[cfg(feature = "tokio")]
+async fn run_spawned<T, F, P>(
+    branches: Vec<F>,
+    config: BranchConfig,
+    is_deny: P,
+) -> Vec<BranchOutcome<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
     P: Fn(&T) -> bool + Send + Sync,
 {
     let n = branches.len();
@@ -161,7 +218,7 @@ where
         let handle = set.spawn(async move {
             let result = match to {
                 None => Ok(fut.await),
-                Some(dur) => timeout(dur, fut).await,
+                Some(dur) => tokio::time::timeout(dur, fut).await,
             };
             let outcome = match result {
                 Ok(val) => BranchOutcome::Completed(val),
@@ -246,7 +303,7 @@ where
 /// inferred types and need erasure to fit in a single `Vec`.
 pub type ErasedBranch<T> = BoxFuture<'static, T>;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 #[allow(
     trivial_casts,
     clippy::expect_used,
@@ -552,5 +609,237 @@ mod tests {
             out[1]
         );
         assert!(matches!(out[2], BranchOutcome::Completed(30)));
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod caller_thread_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    // -------------------------------------------------------------------------
+    // Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn branches_run_one_at_a_time_in_input_order() {
+        let log = Log::default();
+        let branches = (0..3).map(|i| log.branch(i, false)).collect();
+
+        let out = block_on(run_branches(branches, BranchConfig::default(), deny));
+
+        assert_eq!(
+            log.events(),
+            ["start 0", "end 0", "start 1", "end 1", "start 2", "end 2"]
+        );
+        assert!(out.iter().all(|o| matches!(o, BranchOutcome::Completed(_))));
+    }
+
+    #[test]
+    fn no_branch_starts_after_a_deny_and_later_positions_are_aborted() {
+        let log = Log::default();
+        let branches = vec![
+            log.branch(0, false),
+            log.branch(1, true),
+            log.branch(2, false),
+        ];
+
+        let out = block_on(run_branches(branches, BranchConfig::default(), deny));
+
+        assert_eq!(
+            log.events(),
+            ["start 0", "end 0", "start 1", "end 1"],
+            "branch 2 never starts"
+        );
+        assert!(matches!(out[0], BranchOutcome::Completed((0, false))));
+        assert!(matches!(out[1], BranchOutcome::Completed((1, true))));
+        assert!(matches!(out[2], BranchOutcome::Aborted), "got {:?}", out[2]);
+    }
+
+    #[test]
+    fn without_short_circuit_every_branch_runs_after_a_deny() {
+        let log = Log::default();
+        let branches = vec![log.branch(0, true), log.branch(1, false)];
+        let config = BranchConfig {
+            timeout_per_branch: None,
+            short_circuit_on_deny: false,
+        };
+
+        let out = block_on(run_branches(branches, config, deny));
+
+        assert_eq!(log.events(), ["start 0", "end 0", "start 1", "end 1"]);
+        assert!(matches!(out[1], BranchOutcome::Completed((1, false))));
+    }
+
+    #[test]
+    fn a_branch_past_its_budget_finishes_its_effect_but_reports_timed_out() {
+        let log = Log::default();
+        let effects = log.clone();
+        let slow: ErasedBranch<(usize, bool)> = Box::pin(async move {
+            sleep(Duration::from_millis(20)).await;
+            effects.push("slow effect");
+            (0, false)
+        });
+        let config = BranchConfig {
+            timeout_per_branch: Some(Duration::from_millis(1)),
+            short_circuit_on_deny: true,
+        };
+
+        let out = block_on(run_branches(vec![slow], config, deny));
+
+        assert!(
+            matches!(out[0], BranchOutcome::TimedOut),
+            "got {:?}",
+            out[0]
+        );
+        assert_eq!(
+            log.events(),
+            ["slow effect"],
+            "inline work is not cancelled"
+        );
+    }
+
+    #[test]
+    fn a_panicking_branch_is_contained_at_its_position() {
+        let log = Log::default();
+        let boom: ErasedBranch<(usize, bool)> = Box::pin(async { panic!("boom") });
+        let branches = vec![boom, log.branch(1, false)];
+
+        let out = block_on(run_branches(branches, BranchConfig::default(), deny));
+
+        assert!(
+            matches!(&out[0], BranchOutcome::Panicked(m) if m.contains("boom")),
+            "got {:?}",
+            out[0]
+        );
+        assert!(matches!(out[1], BranchOutcome::Completed((1, false))));
+    }
+
+    #[test]
+    fn a_late_result_is_elapsed() {
+        let out = block_on(timeout(
+            Duration::from_millis(1),
+            || Duration::ZERO,
+            async {
+                sleep(Duration::from_millis(20)).await;
+                "late"
+            },
+        ));
+
+        assert!(
+            matches!(out, Err(Elapsed)),
+            "a late result is never used: {out:?}"
+        );
+    }
+
+    #[test]
+    fn the_extension_moves_the_inline_deadline() {
+        let out = block_on(timeout(
+            Duration::from_millis(1),
+            || Duration::from_secs(60),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                "in time"
+            },
+        ));
+
+        assert!(matches!(out, Ok("in time")), "got {out:?}");
+    }
+
+    #[test]
+    fn nothing_is_detached_on_a_caller_driven_thread() {
+        let background = Background::default();
+
+        let refused = block_on(async { (runs_detached(), background.spawn(async {}).is_err()) });
+
+        assert_eq!(refused, (false, true), "work comes back unstarted");
+    }
+
+    #[test]
+    fn a_nested_block_on_does_not_consume_the_outer_wake() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut polled = false;
+            let out = block_on(futures::future::poll_fn(move |cx| {
+                if polled {
+                    return std::task::Poll::Ready("outer done");
+                }
+                polled = true;
+                let outer = cx.waker().clone();
+                let mut inner_polled = false;
+                block_on(futures::future::poll_fn(move |inner_cx| {
+                    if inner_polled {
+                        return std::task::Poll::Ready(());
+                    }
+                    inner_polled = true;
+                    outer.wake_by_ref();
+                    inner_cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }));
+                std::task::Poll::Pending
+            }));
+            let _ = done_tx.send(out);
+        });
+
+        let out = done_rx.recv_timeout(Duration::from_secs(5));
+
+        assert_eq!(
+            out,
+            Ok("outer done"),
+            "the outer future must complete from its own wake"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocking_call_inside_a_runtime_stays_on_the_caller_thread() {
+        let log = Log::default();
+        let branches = vec![log.branch(0, false), log.branch(1, false)];
+
+        let out = block_on(run_branches(branches, BranchConfig::default(), deny));
+
+        assert_eq!(out.len(), 2, "a current-thread runtime must not deadlock");
+        assert_eq!(log.events(), ["start 0", "end 0", "start 1", "end 1"]);
+        assert!(
+            runs_detached(),
+            "the flag is restored after block_on returns"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    fn deny(value: &(usize, bool)) -> bool {
+        value.1
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+
+    impl Log {
+        fn branch(&self, index: usize, denies: bool) -> ErasedBranch<(usize, bool)> {
+            let log = self.clone();
+            Box::pin(async move {
+                log.push(&format!("start {index}"));
+                log.push(&format!("end {index}"));
+                (index, denies)
+            })
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn push(&self, event: &str) {
+            self.0.lock().unwrap().push(event.to_owned());
+        }
     }
 }

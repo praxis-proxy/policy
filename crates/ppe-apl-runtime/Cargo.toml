@@ -28,7 +28,10 @@ categories.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["crypto-rustcrypto"]
+default = ["crypto-rustcrypto", "tokio"]
+# Run route steps on the Tokio runtime driving each request. Without it they
+# run inline on the calling thread. Independent of the crypto backend.
+tokio = ["praxis-policy-apl-core/tokio", "praxis-policy-core/tokio"]
 crypto-rustcrypto = [
   "praxis-policy-apl-cmf/crypto-rustcrypto",
   "praxis-policy-core/crypto-rustcrypto",
@@ -44,10 +47,12 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
+# Single-flight dispatch-plan builds without a runtime-specific lock.
+futures = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true }
 serde = { workspace = true }
 # See praxis-policy-apl-cmf's note: the feature unifies into the non-test build,
 # which costs one module and no behavior.
