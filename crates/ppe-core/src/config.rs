@@ -6310,7 +6310,10 @@ routes:
     #[test]
     fn a_llm_input_plugin_under_a_non_llm_scope_is_rejected() {
         for (scope, body) in [
-            ("route 0", "routes:\n  - tool: t\n    rate_limits: [model-limit]\n"),
+            (
+                "route 0",
+                "routes:\n  - tool: t\n    rate_limits: [model-limit]\n",
+            ),
             (
                 "route 0",
                 "routes:\n  - http: { path_prefix: /v1 }\n    rate_limits: [model-limit]\n",

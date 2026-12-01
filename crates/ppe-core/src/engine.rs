@@ -4543,8 +4543,9 @@ impl PolicyEngine {
                 hook_name,
                 &self.rate_limit_unavailable_warned,
             )?,
-            Some(StructuralList::RateLimits(RateLimitStage::PostIdentity))
-            | Some(StructuralList::RateLimits(RateLimitStage::LLMInput)) => rate_limit_entries(
+            Some(StructuralList::RateLimits(
+                RateLimitStage::PostIdentity | RateLimitStage::LLMInput,
+            )) => rate_limit_entries(
                 snapshot,
                 policy_config,
                 entries,

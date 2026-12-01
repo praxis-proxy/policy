@@ -108,10 +108,11 @@ impl Stage {
                  `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` or \
                  `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]`"
             )),
-            _ => Err(format!(
+            _ => Err(
                 "multiple ratelimit hooks are declared, but an instance runs at one stage; \
                 declare a second plugin for another stage"
-            )),
+                    .to_owned(),
+            ),
         }
     }
 
