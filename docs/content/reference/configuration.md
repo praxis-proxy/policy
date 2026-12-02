@@ -589,12 +589,18 @@ flag is the fourth condition: it separates a provider failing right now from one
 that is healthy. The last failure is kept after recovery, so a flapping provider
 stays visible as one.
 
-A consumer that has to act on rotation rather than just read the new bytes
-reads `SecretRef::snapshot()`, which returns the value and its generation from
-one load, and rebuilds whatever it built when a later snapshot reports a higher
-generation. Reading `get()` and `generation()` separately can straddle a
-refresh and pair old bytes with the new generation, and nothing moves the
-generation again until the value changes once more.
+A consumer that has to act on rotation reads `SecretRef::snapshot()`, which
+returns the value, generation, and rotation guarantee together. Reuse derived
+state only when `SecretSnapshot::tracks_rotation()` is true, and rebuild it
+when a later snapshot's generation changes. When false, the value may name a
+credential held elsewhere that changes without changing the stored bytes, so
+its generation cannot identify reusable state. Reading value and generation
+separately can straddle a refresh and pair old bytes with the new generation.
+
+Reload can change a retained binding's rotation guarantee when its provider
+changes. The generation advances and rotation observers run when either the
+value or its guarantee changes, including a provider change that returns the
+same bytes. Read the current guarantee rather than keeping its startup value.
 
 ### Secrets and reload
 

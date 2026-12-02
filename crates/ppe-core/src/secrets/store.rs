@@ -28,18 +28,19 @@ use super::config::SecretsConfig;
 use super::error::{SecretError, SecretResolveError};
 use super::provider::{SecretProvider, SecretProviderRegistry};
 
-/// One value and the count of times it has changed.
+/// A value with its generation and rotation guarantee.
 struct CellState {
-    value: Zeroizing<String>,
     generation: u64,
+    tracks_rotation: bool,
+    value: Zeroizing<String>,
 }
 
 /// Told about a secret's rotation before any reader can see it.
 ///
 /// Register with [`SecretRef::observe_rotation`].
 pub trait SecretRotationObserver: Send + Sync {
-    /// The value is about to change, and `next` is the generation it will
-    /// carry.
+    /// The value or its rotation guarantee is about to change, and `next` is
+    /// the generation it will carry.
     ///
     /// Runs on the refresh, before the new value is readable, so state derived
     /// from earlier generations can be dropped first. Must not block and must
@@ -62,7 +63,6 @@ struct SecretCell {
     /// leaving another credential stale.
     applied: AtomicU64,
     key_capture_warned_generation: std::sync::Mutex<Option<u64>>,
-    tracks_rotation: bool,
 }
 
 impl SecretCell {
@@ -75,10 +75,10 @@ impl SecretCell {
         Self {
             observers: std::sync::Mutex::default(),
             observer_panicked: AtomicBool::new(false),
-            tracks_rotation,
             state: ArcSwap::from_pointee(CellState {
                 value,
                 generation: 0,
+                tracks_rotation,
             }),
             applied: AtomicU64::new(0),
             key_capture_warned_generation: std::sync::Mutex::new(None),
@@ -98,14 +98,10 @@ impl SecretCell {
         current
     }
 
-    /// Replace the value, reporting whether it differs from what was there.
-    ///
-    /// The generation moves only on a change, never on a successful read of
-    /// the same bytes. A consumer that reconnects on a generation change would
-    /// otherwise reconnect once per refresh interval forever.
-    fn replace_if_changed(&self, value: Zeroizing<String>) -> bool {
+    /// Replace the value and guarantee, advancing the generation on a change.
+    fn replace_if_changed(&self, value: Zeroizing<String>, tracks_rotation: bool) -> bool {
         let current = self.state.load();
-        if current.value.as_str() == value.as_str() {
+        if current.value.as_str() == value.as_str() && current.tracks_rotation == tracks_rotation {
             return false;
         }
         let generation = current.generation.saturating_add(1);
@@ -130,7 +126,11 @@ impl SecretCell {
             },
             None => false,
         });
-        self.state.store(Arc::new(CellState { value, generation }));
+        self.state.store(Arc::new(CellState {
+            generation,
+            tracks_rotation,
+            value,
+        }));
         true
     }
 
@@ -141,7 +141,8 @@ impl SecretCell {
         if ticket < applied {
             return None;
         }
-        let changed = self.replace_if_changed(value);
+        let tracks_rotation = self.state.load().tracks_rotation;
+        let changed = self.replace_if_changed(value, tracks_rotation);
         if ticket > applied {
             self.applied.store(ticket, AtomicOrdering::Release);
         }
@@ -163,29 +164,24 @@ impl SecretCell {
     }
 }
 
-/// One value together with the generation it was read at.
+/// A captured value with its generation and rotation guarantee.
 ///
-/// A consumer that has to act on rotation rather than just read the new bytes
-/// records the generation beside whatever it built from the value, and rebuilds
-/// when the generation moves. That pairing has to come from one load: a value
-/// and a generation read separately can straddle a refresh and pair the old
-/// bytes with the new generation, and the consumer then holds a resource built
-/// from a credential it believes it has already rebuilt against. Nothing moves
-/// the generation again until the value changes once more, so that resource is
-/// never rebuilt.
+/// Consumers may reuse state derived from this value only when
+/// [`Self::tracks_rotation`] is true. Record [`Self::generation`] beside that
+/// state and rebuild when a later snapshot's generation changes. Use the
+/// guarantee captured here so a reload cannot associate a value from an
+/// untracked provider with a tracked provider's guarantee.
+///
+/// [`Self::generation`]: Self::generation
+/// [`Self::tracks_rotation`]: Self::tracks_rotation
 pub struct SecretSnapshot {
-    value: Zeroizing<String>,
     generation: u64,
+    tracks_rotation: bool,
+    value: Zeroizing<String>,
 }
 
 impl SecretSnapshot {
-    /// The value this snapshot was taken at.
-    #[must_use]
-    pub fn value(&self) -> &str {
-        &self.value
-    }
-
-    /// The generation that value belongs to.
+    /// The generation that this value and rotation guarantee belong to.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -194,6 +190,21 @@ impl SecretSnapshot {
     /// The captured value.
     pub(crate) fn into_value(self) -> Zeroizing<String> {
         self.value
+    }
+
+    /// Whether this captured value's generation reliably identifies its credential.
+    ///
+    /// When false, consumers must not reuse derived state on the strength of
+    /// this snapshot's generation.
+    #[must_use]
+    pub fn tracks_rotation(&self) -> bool {
+        self.tracks_rotation
+    }
+
+    /// The value this snapshot was taken at.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
     }
 }
 
@@ -212,13 +223,15 @@ struct PendingView {
 }
 
 impl PendingView {
-    fn new(cell: &SecretCell, value: Zeroizing<String>) -> Self {
+    fn new(cell: &SecretCell, value: Zeroizing<String>, tracks_rotation: bool) -> Self {
         let current = cell.state.load();
-        let changed = current.value.as_str() != value.as_str();
+        let changed =
+            current.value.as_str() != value.as_str() || current.tracks_rotation != tracks_rotation;
         Self {
             at_generation: current.generation,
             state: arc_swap::ArcSwapOption::from(Some(Arc::new(CellState {
                 generation: current.generation.saturating_add(u64::from(changed)),
+                tracks_rotation,
                 value,
             }))),
         }
@@ -258,22 +271,30 @@ impl SecretRef {
         }
     }
 
-    /// The current value and its generation, from one load.
+    /// The current value, generation, and rotation guarantee, from one load.
     ///
     /// What a consumer that acts on rotation reads: a connection pool
     /// authenticated when it connected, so a new password reaches it only when
     /// it reconnects. Record [`SecretSnapshot::generation`] beside whatever was
     /// built from [`SecretSnapshot::value`], and rebuild when a later snapshot
-    /// reports a higher one.
+    /// reports a higher one. Reuse derived state only when
+    /// [`SecretSnapshot::tracks_rotation`] is true.
     ///
     /// Pair them from here rather than from [`Self::get`] and
     /// [`Self::generation`], which are two loads a refresh can land between.
+    ///
+    /// [`SecretSnapshot::generation`]: SecretSnapshot::generation
+    /// [`SecretSnapshot::tracks_rotation`]: SecretSnapshot::tracks_rotation
+    /// [`SecretSnapshot::value`]: SecretSnapshot::value
+    /// [`Self::get`]: Self::get
+    /// [`Self::generation`]: Self::generation
     #[must_use]
     pub fn snapshot(&self) -> SecretSnapshot {
         let state = self.read_state();
         SecretSnapshot {
             value: state.value.clone(),
             generation: state.generation,
+            tracks_rotation: state.tracks_rotation,
         }
     }
 
@@ -291,13 +312,18 @@ impl SecretRef {
     /// Whether a change of credential always changes the generation.
     ///
     /// When false, nothing derived from this value may be reused on the
-    /// strength of its generation. See [`SecretProvider::tracks_rotation`].
+    /// strength of its generation. A reload can change this guarantee; do not
+    /// keep its startup value. Use [`SecretSnapshot::tracks_rotation`] for a
+    /// captured value. See [`SecretProvider::tracks_rotation`].
+    ///
+    /// [`SecretProvider::tracks_rotation`]: SecretProvider::tracks_rotation
+    /// [`SecretSnapshot::tracks_rotation`]: SecretSnapshot::tracks_rotation
     #[must_use]
     pub fn tracks_rotation(&self) -> bool {
-        self.cell.tracks_rotation
+        self.read_state().tracks_rotation
     }
 
-    /// How many times the value has changed since startup.
+    /// How many times the value or its rotation guarantee has changed since startup.
     ///
     /// For reporting the generation on its own. A consumer rebuilding on
     /// rotation needs the value that belongs to it, which is
@@ -351,9 +377,14 @@ impl Binding {
             .clone()
     }
 
-    fn staged_view(&self, value: &Zeroizing<String>) -> &Arc<PendingView> {
-        self.pending
-            .get_or_init(|| Arc::new(PendingView::new(&self.cell, value.clone())))
+    fn staged_view(&self, update: &StagedUpdate) -> &Arc<PendingView> {
+        self.pending.get_or_init(|| {
+            Arc::new(PendingView::new(
+                &self.cell,
+                update.value.clone(),
+                update.tracks_rotation,
+            ))
+        })
     }
 
     fn secret(&self) -> SecretRef {
@@ -550,7 +581,7 @@ pub(crate) struct ReloadedSecrets {
     reused_health: Vec<ReusedHealth>,
     store: SecretStore,
     /// Pending values with their declared names and retained cells.
-    updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
+    updates: Vec<StagedUpdate>,
     /// Number of bindings retained from the previous store.
     carried: usize,
 }
@@ -590,8 +621,8 @@ impl ReloadedSecrets {
     /// even while the previous value is still serving.
     #[must_use]
     pub(crate) fn len_after_publish(&self, name: &str) -> Option<usize> {
-        if let Some((_, _, value)) = self.updates.iter().find(|(n, _, _)| n == name) {
-            return Some(value.len());
+        if let Some(update) = self.updates.iter().find(|update| update.name == name) {
+            return Some(update.value.len());
         }
         self.store
             .values
@@ -603,10 +634,10 @@ impl ReloadedSecrets {
     /// the pre-publication generation.
     pub(crate) fn secret_with_staged(&self, name: &str) -> Option<SecretRef> {
         let binding = self.store.values.get(name)?;
-        if let Some((_, _, value)) = self.updates.iter().find(|(n, _, _)| n == name) {
+        if let Some(update) = self.updates.iter().find(|update| update.name == name) {
             return Some(SecretRef {
                 cell: Arc::clone(&binding.cell),
-                pending: Some(Arc::clone(binding.staged_view(value))),
+                pending: Some(Arc::clone(binding.staged_view(update))),
             });
         }
         Some(binding.secret())
@@ -626,9 +657,9 @@ impl ReloadedSecrets {
             updates,
             ..
         } = self;
-        for (name, _, value) in &updates {
-            if let Some(binding) = store.values.get(name) {
-                binding.staged_view(value);
+        for update in &updates {
+            if let Some(binding) = store.values.get(&update.name) {
+                binding.staged_view(update);
             }
         }
         if let Some(previous) = previous {
@@ -664,7 +695,7 @@ impl ReloadedSecrets {
 /// A replacement store whose shared-cell writes are still pending.
 pub(crate) struct PublishedSecrets {
     store: SecretStore,
-    updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
+    updates: Vec<StagedUpdate>,
 }
 
 impl PublishedSecrets {
@@ -693,7 +724,7 @@ impl PublishedSecrets {
 /// An installed replacement whose staged cell writes are still pending.
 pub(crate) struct SharedPublication {
     store: Arc<SecretStore>,
-    updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>,
+    updates: Vec<StagedUpdate>,
 }
 
 impl SharedPublication {
@@ -710,6 +741,13 @@ impl SharedPublication {
     pub(crate) fn apply_staged_cells(self) {
         self.store.apply_staged_cells(self.updates);
     }
+}
+
+struct StagedUpdate {
+    name: String,
+    cell: Arc<SecretCell>,
+    tracks_rotation: bool,
+    value: Zeroizing<String>,
 }
 
 // Observation order stays private so hosts can construct ProviderFailure.
@@ -920,7 +958,12 @@ impl SecretStore {
                                 source,
                             })?;
                     confirmed_at.insert(declared.provider.as_str(), (Utc::now(), gate.observe()));
-                    updates.push((name.clone(), Arc::clone(&cell), value));
+                    updates.push(StagedUpdate {
+                        name: name.clone(),
+                        cell: Arc::clone(&cell),
+                        tracks_rotation: provider.tracks_rotation(),
+                        value,
+                    });
                 }
                 cell
             } else {
@@ -1226,12 +1269,14 @@ impl SecretStore {
         }
     }
 
-    fn apply_staged_cells(&self, updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>) {
-        for (name, cell, value) in updates {
-            cell.replace_if_changed(value);
+    fn apply_staged_cells(&self, updates: Vec<StagedUpdate>) {
+        for update in updates {
+            update
+                .cell
+                .replace_if_changed(update.value, update.tracks_rotation);
             if let Some(pending) = self
                 .values
-                .get(&name)
+                .get(&update.name)
                 .and_then(|binding| binding.pending.get())
             {
                 pending.state.store(None);
@@ -2677,8 +2722,10 @@ values:
                 ],
                 "new assertions must not mix old and staged values after {applied} cell writes"
             );
-            if let Some((_, cell, value)) = publication.updates.get(applied) {
-                cell.replace_if_changed(value.clone());
+            if let Some(update) = publication.updates.get(applied) {
+                update
+                    .cell
+                    .replace_if_changed(update.value.clone(), update.tracks_rotation);
             }
         }
         publication.apply_staged_cells();
@@ -2935,9 +2982,199 @@ values:
         );
     }
 
+    #[tokio::test]
+    async fn retained_cells_publish_rotation_guarantees_with_their_generations() {
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(RotationFactory {
+            kind: "tracked",
+            tracks_rotation: true,
+        }));
+        registry.register(Box::new(RotationFactory {
+            kind: "aliased",
+            tracks_rotation: false,
+        }));
+        let mut store = SecretStore::resolve(&rotation_config("aliased", "initial"), &registry)
+            .await
+            .expect("initial store");
+        let handle = store.secret("v").expect("retained handle");
+        let watching = watch(&handle);
+        let mut notifications = Vec::new();
+        let mut old_guarantee = false;
+        let mut old_generation = 0;
+        for (index, (kind, guarantee, generation)) in [
+            ("aliased", false, 0),
+            ("tracked", true, 1),
+            ("tracked", true, 1),
+            ("aliased", false, 2),
+            ("aliased", false, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let captured = handle.snapshot();
+            let staged = SecretStore::resolve_replacing(
+                &rotation_config(kind, &index.to_string()),
+                &registry,
+                Some(&store),
+            )
+            .await
+            .expect("replacement store");
+            assert_eq!(
+                staged.carried(),
+                1,
+                "a provider kind change retains the binding"
+            );
+            let pending = staged.secret_with_staged("v").expect("pending view");
+            let snapshot = pending.snapshot();
+            assert_eq!(snapshot.value(), "unchanged");
+            assert_eq!(snapshot.generation(), generation);
+            assert_eq!(snapshot.tracks_rotation(), guarantee);
+            assert_eq!(
+                pending.tracks_rotation(),
+                guarantee,
+                "pending handles expose the staged guarantee"
+            );
+            assert_eq!(
+                handle.tracks_rotation(),
+                old_guarantee,
+                "staging leaves old handles intact"
+            );
+            assert_eq!(handle.generation(), old_generation);
+            assert!(
+                Arc::ptr_eq(&handle.cell, &pending.cell),
+                "retained observers stay attached to the same cell"
+            );
+            store = staged.publish(Some(&store)).finish();
+            assert_eq!(
+                handle.tracks_rotation(),
+                guarantee,
+                "existing handles see the new guarantee"
+            );
+            assert_eq!(handle.generation(), generation);
+            assert_eq!(pending.tracks_rotation(), guarantee);
+            assert_eq!(pending.snapshot().generation(), generation);
+            assert_eq!(
+                captured.tracks_rotation(),
+                old_guarantee,
+                "captured guarantees do not change on reload"
+            );
+            if generation != old_generation {
+                notifications.push((generation, old_generation, "unchanged".to_owned()));
+            }
+            assert_eq!(
+                *watching.saw.lock().expect("notifications"),
+                notifications,
+                "guarantee changes invalidate derived state before publication"
+            );
+            let refreshed = store.refresh_with_status().await;
+            assert_eq!(
+                refreshed.report().unchanged,
+                1,
+                "unchanged refreshes keep the guarantee and generation"
+            );
+            assert_eq!(handle.generation(), generation);
+            old_guarantee = guarantee;
+            old_generation = generation;
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_guarantees_remain_coherent_during_partial_publication() {
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(RotationFactory {
+            kind: "tracked",
+            tracks_rotation: true,
+        }));
+        registry.register(Box::new(RotationFactory {
+            kind: "aliased",
+            tracks_rotation: false,
+        }));
+        let mut initial = rotation_config("tracked", "initial");
+        initial.values.insert(
+            "w".to_owned(),
+            initial.values.get("v").expect("binding").clone(),
+        );
+        let store = SecretStore::resolve(&initial, &registry)
+            .await
+            .expect("initial store");
+        let old = store.secret("w").expect("last update");
+        let mut replacement = rotation_config("aliased", "replacement");
+        replacement.values = initial.values.clone();
+        let staged = SecretStore::resolve_replacing(&replacement, &registry, Some(&store))
+            .await
+            .expect("replacement");
+        let first = staged.secret_with_staged("v").expect("first pending");
+        let last = staged.secret_with_staged("w").expect("last pending");
+        let publication = staged.publish(Some(&store)).share();
+        let update = publication.updates.first().expect("first update");
+        update
+            .cell
+            .replace_if_changed(update.value.clone(), update.tracks_rotation);
+        for handle in [&first, &last] {
+            let snapshot = handle.snapshot();
+            assert_eq!(
+                snapshot.generation(),
+                1,
+                "both views expose the staged generation"
+            );
+            assert!(
+                !snapshot.tracks_rotation(),
+                "both snapshots expose the new guarantee"
+            );
+            assert!(
+                !handle.tracks_rotation(),
+                "published handles must not expose a stale guarantee"
+            );
+        }
+        assert!(
+            old.tracks_rotation(),
+            "the old handle changes only when its cell publishes"
+        );
+        publication.apply_staged_cells();
+        assert!(!old.tracks_rotation());
+        assert_eq!(old.generation(), 1);
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct RotationFactory {
+        kind: &'static str,
+        tracks_rotation: bool,
+    }
+
+    impl SecretProviderFactory for RotationFactory {
+        fn kind(&self) -> &str {
+            self.kind
+        }
+
+        fn build(&self, _: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+            Ok(Arc::new(RotationProvider {
+                tracks_rotation: self.tracks_rotation,
+            }))
+        }
+    }
+
+    struct RotationProvider {
+        tracks_rotation: bool,
+    }
+
+    #[async_trait]
+    impl SecretProvider for RotationProvider {
+        async fn get_secret(&self, _: &str) -> Result<Zeroizing<String>, SecretError> {
+            Ok(Zeroizing::new("unchanged".to_owned()))
+        }
+
+        fn tracks_rotation(&self) -> bool {
+            self.tracks_rotation
+        }
+    }
+
+    fn rotation_config(kind: &str, tag: &str) -> SecretsConfig {
+        serde_yaml::from_str(&format!("providers:\n  p: {{ kind: {kind}, tag: {tag} }}\nvalues:\n  v: {{ provider: p, ref: r }}\n"))
+            .expect("rotation configuration")
+    }
 
     struct PanickingRotationObserver;
 
