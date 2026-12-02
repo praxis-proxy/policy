@@ -166,7 +166,10 @@ issuer string, whichever surface resolved the identity (JWT or
 introspection). Duplicate issuer entries — across either form — are a
 load error, not last-one-wins: a coexisting string and map entry for one
 issuer leaves the ceiling ambiguous, and a mis-generated lowering must
-fail at the seam, not silently drop it.
+fail at the seam, not silently drop it. And the ceiling is only as real
+as the mapping that feeds it: the load requires curated mappers, both
+group surfaces populated, and no raw-claim exposure of the mapper's
+group-source claims (three rules, [Semantics](#semantics)).
 
 Rejected: re-declaring the trusted set in two places (the copies drift,
 and an issuer list that falls back is not a boundary); replacing the
@@ -361,7 +364,7 @@ tenant:                                # NEW (issue #317) — top-level, optiona
 | `tenant.id` | string | — | REQUIRED (with `tenant:`) | designated tenant; RFC 1123 subdomain (dot-separated labels), ≤253 chars; bag key `tenant.id`; engine accessor |
 | `tenant.trusted.issuers` | list[string \| map] | `[]` | optional | exact issuer strings; map form adds a group ceiling (D3); duplicate issuer entries, either form, are load errors |
 | `…trusted.issuers[].issuer` | string | — | REQUIRED (per map entry) | the issuer this entry admits |
-| `…trusted.issuers[].groups` | list[string] | absent | optional | exact group names that issuer may assert; absent = no ceiling, `[]` = none; the issuer's identity sources must keep both group surfaces mapped (load check, D3) |
+| `…trusted.issuers[].groups` | list[string] | absent | optional | exact group names that issuer may assert; absent = no ceiling, `[]` = none; the issuer's identity sources must use curated mappers, keep both group surfaces mapped, and not expose the mapper's group-source claims raw (three load checks, D3) |
 | `tenant.trusted.endpoints` | list[string] | `[]` | optional | permitted outbound endpoints (URL prefix or authority form) |
 | `tenant.trusted.files` | list[string] | `[]` | optional | permitted file-path prefixes (symlinks followed) |
 | `tenant.secrets.allowed` | list[string] | `[]` | optional | permitted secret names, however spelled (D4) |
@@ -405,6 +408,21 @@ agrees with what the outbound request connects to — the same parser the
 transport uses, or a spelling rejected as parser-dependent. A URL that
 checks as contained under one grammar and fetches elsewhere under another
 is a boundary bypass, not a spelling difference.
+
+**Paths — normal form.** Segment-prefix matching operates on the decoded
+path, and refuses anything normalization can move: each segment is
+percent-decoded, and a decoded segment that is `.` or `..` — or that
+contains `/` or `\`, which decoding would turn into a segment boundary —
+makes the entry a load error and the reference a violation. Containment
+then compares decoded segments on boundaries: a `https://host/api` entry
+does not admit `https://host/api/%2e%2e/admin`; the decoded path contains
+`..`, so the reference is refused outright rather than matched. Neither
+`url::Url` nor `http::Uri` resolves encoded dot segments, so the checker
+computes this normal form itself, identically on both sides — extending
+the no-differential contract from *which host the request reaches* to
+*which path the destination resolves*: a server that decodes and
+normalizes can only ever handle a path the boundary has already checked
+in decoded form.
 
 **Authorities.** An authority-shaped reference (Valkey endpoints) is
 contained only by an exact authority-shaped entry — never by a URL entry's
@@ -530,19 +548,43 @@ provider.path) is not within `tenant.trusted.files`
 Specific MUSTs beyond the inventory: every rule of D3–D6 — declared ⊆
 allowed; `base_dir` and env-ref containment; claim coverage and claim
 visibility when `identity_binding` is present; profile attestation — and
-ceiling visibility. The ceiling's check surface is populated by mapping
-defaults: the standard claim mapper routes `roles` → `subject.roles` and
-`groups`/`teams` → `subject.teams`, and the introspection resolver's
-`record_map` defaults to the same standard map — but an authored map
-replaces the default and can leave an issuer's group-bearing fields
-elsewhere in the bag. So when a `trusted.issuers` entry carries `groups:`,
-every identity source that resolves that issuer's identities MUST
-populate both group surfaces — its `roles` and `teams` mapping sections
-each name at least one claim/record path — and a mapping that leaves
-either surface unmapped is a load error naming the plugin and the surface.
-An issuer whose group surface the document's mapping cannot see is an
-issuer the ceiling cannot police; the standard default satisfies the
-check, a minimal authored map fails it, which is the point.
+ceiling visibility. The ceiling's check surface is populated by curated
+mapping knowledge: the standard claim mapper routes `roles` →
+`subject.roles` and `groups`/`teams` → `subject.teams`, and the
+introspection resolver's `record_map` defaults to the same standard map.
+An authored map replaces that knowledge, and a presence-only check is not
+enough against it: an authored map can name harmless claims for both
+surfaces while the issuer's group values stay in another claim, still
+policy-addressable as `claim.<name>`; the ceiling checks only
+`subject.roles`/`subject.teams`, so the groups bypass it and the document
+still loads. When a `trusted.issuers` entry carries `groups:`, three load
+rules therefore hold for every identity source that resolves that
+issuer's identities. First, curated mapping only: the source MUST use the
+default mapper or a shipped preset, and an authored `claim_map`/
+`record_map` on it is a load error — curated presets are the only
+artifact that asserts which paths carry which IdP's groups (each preset's
+description names what it omits and why), while a hand-authored map names
+paths without semantics, leaving its author — not the ceiling — to decide
+what the ceiling sees; an issuer needing a custom map has no ceiling in
+v1 (open question 9). Second, both surfaces populated: the chosen
+mapper's compiled map MUST map both group surfaces, its `roles` and
+`teams` sections each non-empty, else the load fails naming the plugin
+and the surface — applied to a curated map, the presence check is
+meaningful, because a preset without group coverage cannot silently back
+a ceiling. Third, no second, unchecked path: the source's raw-claim
+exposure MUST NOT expose the mapper's group-source claims to policy —
+whatever exposes unmapped claims (`claims: {include:}` on JWT sources;
+the record-field exposure on introspection sources) must be disjoint from
+the paths the mapper draws `roles`/`teams` from, which for the standard
+mapper are `roles`, `groups` and `teams` — so group values reach policy
+only through the ceiling-checked surfaces. The honest residual: an issuer
+that mints group-like values in claims outside the curated mapper's
+knowledge (say `entitlements`) is not policed in those spellings — the
+engine cannot know where an IdP keeps its groups. The three rules make
+the ceiling cover every policy-visible location the document can be shown
+to have for that issuer's group values, which is the strongest checkable
+form; the per-issuer group-claim declaration that would close the
+residual is open question 9.
 
 Additionally, `PolicyEngine::reload_secrets` accepts secret declarations
 without replacing policy, so a replacement `SecretsConfig` presented to a
@@ -564,7 +606,12 @@ applies: the document loads exactly as today and the validator is inert.
 
 The runtime-resolved references are the discovered `jwks_uri` (#4) and
 request-interpolated PIP paths (#27, which stay within a load-checked
-origin), plus two host-side classes the enumeration names to be honest:
+origin), plus two host-side classes the enumeration names to be honest.
+For the PIP's rendered paths, the runtime re-check applies the path
+normal form above to the rendered path, and an interpolated segment value
+that contains `/` or `\`, a `.`/`..` segment, or any percent-encoding
+that decodes to any of those, is refused before the fetch — an
+interpolated value is one segment, not a path:
 
 - **Redirect chains.** The bundled transport does not follow redirects, but
   the transport is host-injectable, so "no redirects" is a property of the
@@ -1198,6 +1245,17 @@ reference inventory.
    imported boundary would extend the trust anchor to the imported
    artifact) and shares its seam with signed config (open question 6) if
    ever revisited.
+9. **Per-issuer group-claim declaration (ceiling residual)**: the ceiling
+   polices the mapped group surfaces, and the load rules (D3) block the
+   second path through the mapper's own group-source claims; an issuer
+   minting group-like values in claims outside the curated mapper's
+   knowledge is not policed in those spellings. A per-issuer declaration
+   of group-bearing claims on the ceiling entry would close the residual
+   — the mapping and exposure rules would key on the declared claims
+   instead of preset knowledge — at the cost of moving IdP claim
+   knowledge into the boundary section. v1 requires curated mappers
+   instead; revisit when a real issuer's group claims sit outside preset
+   coverage.
 
 ## Verified repository foundations
 
