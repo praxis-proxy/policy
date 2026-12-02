@@ -582,7 +582,7 @@ impl ReloadedSecrets {
                         // bindings. Event order preserves later outages even if
                         // wall-clock timestamps tie or move backwards.
                         merged.health.last_success = Some(confirmed_at);
-                        merged.health.failing &= merged.failure_observed > confirmed_observed;
+                        merged.health.failing = merged.failure_observed > confirmed_observed;
                     }
                     target.store(Arc::new(merged));
                 }
@@ -2219,6 +2219,72 @@ values:
             next.provider_health("scripted"),
             Some(failure),
             "unread active bindings cannot confirm recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_reference_recovery_does_not_confirm_a_replacement_after_an_outage() {
+        let provider = Scripted::new("original");
+        let registry = scripted_registry(Arc::clone(&provider));
+        let original = SecretStore::resolve(
+            &scripted_config("  api_key: { provider: scripted, ref: first }\n"),
+            &registry,
+        )
+        .await
+        .expect("initial binding");
+        let replacement = SecretStore::resolve_replacing(
+            &scripted_config("  api_key: { provider: scripted, ref: second }\n"),
+            &registry,
+            Some(&original),
+        )
+        .await
+        .expect("staged replacement");
+        let confirmed_at = replacement
+            .reused_health
+            .first()
+            .expect("provider")
+            .confirmed_at;
+        provider.fail();
+        let failure = original.refresh().await;
+        assert_eq!(failure.failed.len(), 1);
+        let outage = original
+            .provider_health("scripted")
+            .expect("health")
+            .last_failure;
+        provider.set("old-reference-recovered");
+        let recovery = original.refresh().await;
+        assert!(recovery.is_ok(), "old reference recovered: {recovery:?}");
+        assert!(
+            !original
+                .provider_health("scripted")
+                .expect("old health")
+                .failing
+        );
+        let guard = original.lock_refresh().await;
+        let current = replacement.publish(Some(&original)).finish();
+        drop(guard);
+        let health = current
+            .provider_health("scripted")
+            .expect("replacement health");
+        assert!(
+            health.failing,
+            "recovery of the old reference cannot clear a later outage for the replacement"
+        );
+        assert_eq!(
+            health.last_failure, outage,
+            "the later failure history remains visible"
+        );
+        assert_eq!(
+            health.last_success, confirmed_at,
+            "only the staged read confirmed the replacement"
+        );
+        current.refresh().await;
+        assert!(
+            !current
+                .provider_health("scripted")
+                .expect("replacement recovery")
+                .failing,
+            "a read of the replacement can confirm recovery"
         );
     }
 
