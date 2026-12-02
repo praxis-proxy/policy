@@ -1176,12 +1176,6 @@ pub struct PolicyEngine {
     /// not of the document it loaded.
     secret_providers: std::sync::OnceLock<crate::secrets::SecretProviderRegistry>,
 
-    /// Every declared value, resolved.
-    ///
-    /// Available after secret resolution and replaced on reload. In-flight
-    /// requests retain their previous bindings.
-    secrets: arc_swap::ArcSwapOption<crate::secrets::SecretStore>,
-
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
 }
@@ -1814,7 +1808,6 @@ impl PolicyEngine {
             visitors: RwLock::new(Vec::new()),
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
-            secrets: arc_swap::ArcSwapOption::empty(),
             route_instances: Mutex::new(Vec::new()),
         }
     }
@@ -2300,7 +2293,7 @@ impl PolicyEngine {
         let seen_generation = self.generation.load(Ordering::Acquire);
         let seen_secrets_revision = self.secrets_revision.load(Ordering::Acquire);
         let original = self.load_runtime();
-        let baseline = self.installed_secrets();
+        let baseline = original.secrets.clone();
         let mut policy_config = original.policy_config.clone().ok_or_else(|| {
             config_error("cannot reload secrets before loading a configuration".to_owned())
         })?;
@@ -2391,18 +2384,18 @@ impl PolicyEngine {
         if let Some(store) = baseline.as_ref() {
             store.retire();
         }
-        self.secrets.store(installed.clone());
         self.runtime.store(Arc::new(replacement));
         self.secrets_revision.fetch_add(1, Ordering::Release);
         drop(writer);
-        if let Some(published) = published {
-            // The refresh gate orders cell writes while observers may mutate runtime.
-            published.apply_staged_cells();
-        }
+        // The refresh gate orders cell writes while observers may mutate runtime.
+        let panics = published.map_or_else(
+            Vec::new,
+            crate::secrets::store::SharedPublication::apply_staged_cells,
+        );
         drop(refresh_guard);
         drop(original);
-        if let Some(store) = installed {
-            store.report_observer_panics();
+        for name in panics {
+            crate::secrets::store::report_observer_panic(&name);
         }
         if let Some(cfg) = warning_config {
             warn_on_inactive_settings(&cfg);
@@ -2934,7 +2927,7 @@ impl PolicyEngine {
 
     /// The store currently published, if one has been resolved.
     fn installed_secrets(&self) -> Option<Arc<crate::secrets::SecretStore>> {
-        self.secrets.load_full()
+        self.load_runtime().secrets.clone()
     }
 
     /// How `provider` is doing, distinguishing a failing provider from one
@@ -3038,7 +3031,6 @@ impl PolicyEngine {
                 drop(writer);
                 Some(existing)
             } else {
-                self.secrets.store(Some(Arc::clone(&store)));
                 let current = self.runtime.load_full();
                 let mut next = (*current).clone();
                 next.secrets = Some(store);
@@ -3064,8 +3056,7 @@ impl PolicyEngine {
             return Ok(());
         };
         let empty = crate::secrets::SecretStore::empty();
-        let installed = self.installed_secrets();
-        let store = installed.as_deref().unwrap_or(&empty);
+        let store = snapshot.secrets.as_deref().unwrap_or(&empty);
         if let Some(key) = content_key_for(cfg, Some(store))? {
             self.mutate_runtime(|snap| snap.executor.set_content_key(key));
         }
@@ -8761,6 +8752,38 @@ secrets:
     }
 
     #[tokio::test]
+    async fn refresh_selects_the_store_in_the_published_runtime_snapshot() {
+        let (directory, yaml) = secret_fixture("published\n");
+        let engine = engine_reading_secrets(&yaml);
+        let config = parse_fixture_config(&yaml).expect("config");
+        let registry = crate::secrets::SecretProviderRegistry::with_builtin_backends();
+        let store = Arc::new(
+            crate::secrets::SecretStore::resolve(&config.secrets, &registry)
+                .await
+                .expect("replacement store"),
+        );
+        engine.mutate_runtime(|runtime| runtime.secrets = Some(Arc::clone(&store)));
+        let selected = engine
+            .installed_secrets()
+            .expect("the runtime publishes the store");
+        assert!(
+            Arc::ptr_eq(&selected, &store),
+            "refresh and invocation must select the same publication"
+        );
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(outcome.expected_bindings(), Some(1));
+        assert!(outcome.is_complete() && outcome.is_ok());
+        engine.mutate_runtime(|runtime| runtime.secrets = None);
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(
+            outcome.expected_bindings(),
+            None,
+            "removing the runtime's store also removes it from refresh selection"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
     async fn refresh_status_counts_the_store_selected_after_a_reload() {
         let (directory, mut yaml) = secret_fixture("initial\n");
         std::fs::write(directory.join("second.key"), "additional\n").expect("second binding");
@@ -8841,6 +8864,7 @@ secrets:
             &directory.display().to_string(),
             &replacement_directory.display().to_string(),
         );
+        let (events, _capture) = crate::trace_capture::capturing();
         engine
             .reload_secrets(
                 parse_fixture_config(&changed)
@@ -8877,6 +8901,11 @@ secrets:
             outcome.report().unchanged,
             2,
             "a later refresh must not be needed to repair publication"
+        );
+        assert_eq!(
+            events.matching("secret rotation observer panicked").len(),
+            1,
+            "reload reports its own committed observer failure exactly once"
         );
         std::fs::remove_dir_all(directory).expect("remove fixture");
     }
@@ -8985,7 +9014,6 @@ secrets:
         let guard = baseline.lock_refresh().await;
         let publication = staged.publish(Some(&baseline)).share();
         let installed = publication.store();
-        engine.secrets.store(Some(Arc::clone(&installed)));
         engine.mutate_runtime(|snapshot| snapshot.secrets = Some(Arc::clone(&installed)));
         drop(guard);
         let (result, _) = engine
@@ -9026,7 +9054,10 @@ secrets:
             "old-credential",
             "old bindings remain unchanged before shared-cell writes"
         );
-        publication.apply_staged_cells();
+        assert!(
+            publication.apply_staged_cells().is_empty(),
+            "no observer panicked"
+        );
         assert_eq!(
             old.get().as_str(),
             "new-credential",
@@ -14882,7 +14913,15 @@ routes:
 
     impl crate::secrets::SecretRotationObserver for PanickingRotationObserver {
         fn rotating(&self, _next: u64) {
-            panic!("observer failure fixture");
+            std::panic::panic_any(ObserverPanicPayload);
+        }
+    }
+
+    struct ObserverPanicPayload;
+
+    impl Drop for ObserverPanicPayload {
+        fn drop(&mut self) {
+            panic!("observer payload disposal fixture");
         }
     }
 

@@ -589,6 +589,10 @@ flag is the fourth condition: it separates a provider failing right now from one
 that is healthy. The last failure is kept after recovery, so a flapping provider
 stays visible as one.
 
+During reload, a later confirmation of one binding cannot clear an outage that
+occurred while another replacement binding was being read. A complete set of
+reads started after the outage can establish recovery.
+
 A consumer that has to act on rotation reads `SecretRef::snapshot()`, which
 returns the value, generation, and rotation guarantee together. Reuse derived
 state only when `SecretSnapshot::tracks_rotation()` is true, and rebuild it
@@ -602,6 +606,10 @@ changes. The generation advances and rotation observers run when either the
 value or its guarantee changes, including a provider change that returns the
 same bytes. Read the current guarantee rather than keeping its startup value.
 
+Observer panics do not interrupt publication or later notifications. The store
+reports them after committed writes and outside publication locks, so a later
+cancelled refresh cannot lose diagnostics for values it already published.
+
 ### Secrets and reload
 
 Synchronous `load_config` refuses a changed `secrets:` block once a store has
@@ -613,7 +621,9 @@ been resolved, because `initialize()` reads whatever document is loaded.
 Use `PolicyEngine::reload_secrets(SecretsConfig)` to apply secret declarations
 without replacing policy or plugins. New and changed bindings resolve before
 publication; a failed read leaves the whole replacement unapplied. Provider
-settings changes rebuild that provider. Unchanged bindings retain their cells,
+settings changes rebuild that provider. The store and its capture settings
+publish together: a completed refresh of the replacement store cannot precede
+publication of those settings. Unchanged bindings retain their cells,
 so existing `SecretRef` handles see later refreshes without resetting their
 generations. Handles for a removed or repointed binding stay on their old
 binding. Plugins acquire handles during `initialize_with`, which secret reload
