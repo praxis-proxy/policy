@@ -29,7 +29,7 @@
 // nothing else. Spray resistance is the failure limiter's job.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -109,6 +109,7 @@ impl CacheConfig {
 pub struct CachingDirectory {
     config: CacheConfig,
     hits: RwLock<Shelf>,
+    in_flight: Mutex<HashMap<[u8; 32], InFlight>>,
     inner: Arc<dyn CredentialDirectory>,
     key: MacKey,
     misses: RwLock<Shelf>,
@@ -130,6 +131,7 @@ impl CachingDirectory {
         Ok(Self {
             config,
             hits: RwLock::new(Shelf::default()),
+            in_flight: Mutex::new(HashMap::new()),
             inner,
             key: MacKey(secret),
             misses: RwLock::new(Shelf::default()),
@@ -189,7 +191,6 @@ impl CredentialDirectory for CachingDirectory {
         services: &dyn HostServices,
     ) -> Result<Option<UserRecord>, DirectoryError> {
         let key = self.key_of(credential)?;
-        let began = self.now_ms();
 
         if let Some(entry) = get(&self.hits, &key, || self.now_ms()) {
             return Ok(entry.record);
@@ -200,6 +201,8 @@ impl CredentialDirectory for CachingDirectory {
             return Ok(entry.record);
         }
 
+        let pending = Pending::begin(&self.in_flight, key);
+
         // A failure is returned without being remembered: a blip must not
         // become an outage lasting the TTL.
         let answer = self.inner.lookup(credential, services).await?;
@@ -207,45 +210,47 @@ impl CredentialDirectory for CachingDirectory {
         // a lookup slower than its TTL would be stored already expired.
         let stored_at = self.now_ms();
 
-        match &answer {
-            Some(record) => {
-                let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
-                let Some(lifetime_ms) = lifetime_within_expiry(ttl_ms, record) else {
-                    // Already expired: the resolver denies it, and the next
-                    // request must ask the service again, which may have
-                    // renewed it.
-                    return Ok(answer);
-                };
-                // Held across the store, so a refusal cannot land between the
-                // check and the put. A refusal stored since this lookup began
-                // is the newer answer; storing the acceptance over it would
-                // serve a disabled credential past `ttl_secs`.
-                let Ok(misses) = self.misses.read() else {
-                    return Ok(answer);
-                };
-                if refused_since(&misses, &key, began) {
-                    tracing::debug!("acceptance not cached: a newer refusal is held");
-                    return Ok(answer);
-                }
+        let Some(record) = &answer else {
+            pending.record_refusal();
+            if self.config.negative_ttl_secs > 0 {
                 put(
-                    &self.hits,
-                    self.config.max_entries,
+                    &self.misses,
+                    self.config.max_negative_entries,
                     key,
-                    stored_at.saturating_add(lifetime_ms),
-                    Some(record),
+                    stored_at.saturating_add(self.config.negative_ttl_secs.saturating_mul(1000)),
+                    None,
                     stored_at,
                 );
-            },
-            None if self.config.negative_ttl_secs > 0 => put(
-                &self.misses,
-                self.config.max_negative_entries,
-                key,
-                stored_at.saturating_add(self.config.negative_ttl_secs.saturating_mul(1000)),
-                None,
-                stored_at,
-            ),
-            None => {},
+            }
+            return Ok(answer);
+        };
+
+        let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
+        let Some(lifetime_ms) = lifetime_within_expiry(ttl_ms, record) else {
+            // Already expired: the resolver denies it, and the next request
+            // must ask the service again, which may have renewed it.
+            return Ok(answer);
+        };
+
+        // Held across the store, so a refusal cannot land between the check
+        // and the put. A refusal seen since this lookup began is the newer
+        // answer; storing the acceptance over it would serve a disabled
+        // credential past `ttl_secs`. It is counted here rather than looked up
+        // in `misses`, which may never have held it or may have swept it.
+        let table = pending.lock();
+        if pending.refused_since_began(&table) {
+            tracing::debug!("acceptance not cached: a newer refusal was seen");
+            return Ok(answer);
         }
+        put(
+            &self.hits,
+            self.config.max_entries,
+            key,
+            stored_at.saturating_add(lifetime_ms),
+            Some(record),
+            stored_at,
+        );
+        drop(table);
         Ok(answer)
     }
 
@@ -292,6 +297,71 @@ impl std::fmt::Debug for MacKey {
     }
 }
 
+/// The lookups for one key still waiting on the directory.
+///
+/// Held only while at least one is waiting, so the table is bounded by
+/// concurrency rather than by how many credentials were ever refused.
+#[derive(Debug, Default)]
+struct InFlight {
+    /// How many lookups for the key are waiting.
+    lookups: usize,
+    /// How many refusals for the key have come back since the entry was made.
+    refusals: u64,
+}
+
+/// One lookup's place in the in-flight table, released on drop so a failed
+/// or cancelled lookup does not leave its key behind.
+struct Pending<'a> {
+    key: [u8; 32],
+    /// The key's refusal count when this lookup began.
+    refusals_at_start: u64,
+    table: &'a Mutex<HashMap<[u8; 32], InFlight>>,
+}
+
+impl<'a> Pending<'a> {
+    fn begin(table: &'a Mutex<HashMap<[u8; 32], InFlight>>, key: [u8; 32]) -> Self {
+        let mut held = lock(table);
+        let entry = held.entry(key).or_default();
+        entry.lookups = entry.lookups.saturating_add(1);
+        let refusals_at_start = entry.refusals;
+        drop(held);
+        Self {
+            key,
+            refusals_at_start,
+            table,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'a, HashMap<[u8; 32], InFlight>> {
+        lock(self.table)
+    }
+
+    fn record_refusal(&self) {
+        if let Some(entry) = self.lock().get_mut(&self.key) {
+            entry.refusals = entry.refusals.saturating_add(1);
+        }
+    }
+
+    /// Whether a refusal for this key came back after this lookup began.
+    fn refused_since_began(&self, table: &HashMap<[u8; 32], InFlight>) -> bool {
+        table
+            .get(&self.key)
+            .is_some_and(|entry| entry.refusals != self.refusals_at_start)
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let mut held = lock(self.table);
+        if let Some(entry) = held.get_mut(&self.key) {
+            entry.lookups = entry.lookups.saturating_sub(1);
+            if entry.lookups == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// One map of cached answers.
 #[derive(Debug)]
 struct Shelf {
@@ -317,8 +387,6 @@ struct Entry {
     expires_at_ms: u64,
     /// `None` for a credential the directory refused.
     record: Option<UserRecord>,
-    /// Milliseconds since the cache was built, when this was stored.
-    stored_at_ms: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -405,27 +473,24 @@ fn put(
         Entry {
             expires_at_ms,
             record: record.cloned(),
-            stored_at_ms: now,
         },
     );
 }
 
-/// Whether `misses` holds a refusal for `key` stored at or after `since_ms`.
-fn refused_since(misses: &Shelf, key: &[u8; 32], since_ms: u64) -> bool {
-    misses
-        .entries
-        .get(key)
-        .is_some_and(|entry| entry.stored_at_ms >= since_ms)
+/// The in-flight table. Its entries are plain counters left consistent by
+/// every critical section, so a poisoned lock is still safe to use.
+fn lock(table: &Mutex<HashMap<[u8; 32], InFlight>>) -> MutexGuard<'_, HashMap<[u8; 32], InFlight>> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
 
     use chrono::{TimeDelta, Utc};
 
-    use super::{Entry, Shelf, get, put, refused_since};
+    use super::{Entry, Pending, Shelf, get, put};
     use crate::plugins::identity_basic::directory::{StoredVerifier, UserRecord};
 
     #[test]
@@ -460,21 +525,46 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_stored_since_the_lookup_began_counts() {
-        let shelf = RwLock::new(Shelf::default());
-        put(&shelf, 4, [1; 32], 1_000, None, 50);
-        let held = shelf.read().map(|guard| {
+    fn only_a_refusal_seen_since_the_lookup_began_counts() {
+        let table = Mutex::new(HashMap::new());
+        let earlier = Pending::begin(&table, [1; 32]);
+        earlier.record_refusal();
+        let later = Pending::begin(&table, [1; 32]);
+        let other = Pending::begin(&table, [2; 32]);
+        let held = {
+            let guard = later.lock();
             (
-                refused_since(&guard, &[1; 32], 50),
-                refused_since(&guard, &[1; 32], 51),
-                refused_since(&guard, &[2; 32], 0),
+                earlier.refused_since_began(&guard),
+                later.refused_since_began(&guard),
+                other.refused_since_began(&guard),
             )
-        });
+        };
+
+        assert_eq!(
+            held,
+            (true, false, false),
+            "a refusal after the start counts, one before it does not, and another key's \
+             refusal never counts"
+        );
+    }
+
+    #[test]
+    fn the_in_flight_table_empties_once_every_lookup_ends() {
+        let table = Mutex::new(HashMap::new());
+        let first = Pending::begin(&table, [1; 32]);
+        let second = Pending::begin(&table, [1; 32]);
+        first.record_refusal();
+        drop(first);
 
         assert!(
-            matches!(held, Ok((true, false, false))),
-            "a refusal stored at or after the start is newer, one before it is not, and \
-             another key's refusal never counts, got {held:?}"
+            second.refused_since_began(&second.lock()),
+            "the refusal outlives the lookup that saw it while another is waiting"
+        );
+
+        drop(second);
+        assert!(
+            table.lock().is_ok_and(|held| held.is_empty()),
+            "no key is held once nothing is waiting"
         );
     }
 

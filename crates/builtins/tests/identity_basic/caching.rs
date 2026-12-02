@@ -126,6 +126,44 @@ async fn an_acceptance_older_than_a_stored_refusal_is_not_cached() -> Result<(),
 }
 
 #[tokio::test]
+async fn an_acceptance_older_than_an_uncached_refusal_is_not_cached() -> Result<(), DirectoryError>
+{
+    let backend = Arc::new(DisabledMidLookup::default());
+    let inner: Arc<dyn CredentialDirectory> = Arc::<DisabledMidLookup>::clone(&backend);
+    let cache = CachingDirectory::new(
+        inner,
+        serde_json::from_value(serde_json::json!({ "ttl_secs": 60 }))
+            .expect("the cache config parses"),
+    )
+    .expect("the cache builds");
+    let services = granting(Arc::new(FakeTransport::new()));
+    let alice = credential("alice", "pw");
+
+    let (stale, fresh) = tokio::join!(
+        cache.lookup(&alice, &services),
+        cache.lookup(&alice, &services)
+    );
+    assert!(
+        stale?.is_some() && fresh?.is_none(),
+        "the first lookup began before the disable and the second after it"
+    );
+    assert_eq!(
+        (cache.len(), cache.negative_len()),
+        (0, 0),
+        "a refusal never held in the negative cache still keeps the older acceptance out"
+    );
+
+    let after = cache.lookup(&alice, &services).await?;
+    assert!(after.is_none(), "the disabled credential stays refused");
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        3,
+        "the next lookup asks the backend again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_answer_slower_than_its_ttl_is_still_cached() -> Result<(), DirectoryError> {
     let backend = Arc::new(SlowRefusal::default());
     let inner: Arc<dyn CredentialDirectory> = Arc::<SlowRefusal>::clone(&backend);
