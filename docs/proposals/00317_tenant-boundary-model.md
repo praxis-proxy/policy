@@ -425,13 +425,21 @@ them before resolving dot segments, so `/api/..;x/admin` reaches
 `/admin` there); or when it still contains `%` after the single decode
 (a further encoding layer: `/api/%252e%252e/admin` decodes once to
 `/api/%2e%2e/admin`, which would match the prefix while a downstream
-second decode traverses). The stated cost: boundary paths cannot carry a
-literal `%` or `;` after decoding. Containment then compares decoded
+second decode traverses); and when the path contains an **empty interior
+segment** — `//` between content: a merging destination (NGINX with the
+default `merge_slashes on`) serves the collapsed path, so the admitted
+and served paths differ — the merge cannot leave the granted prefix, but
+the contract is that the decided path equals the served path. Trailing
+empty segments are dropped before matching: a trailing slash is not
+significant to containment, and any number of trailing slashes equals
+none. The stated cost: boundary paths cannot carry a literal `%` or `;`
+after decoding, or an interior `//`. Containment then compares decoded
 segments on boundaries — a `https://host/api` entry does not admit
 `https://host/apiary` — and the no-differential contract above is
 thereby extended from *which host the request reaches* to *which path
 the destination resolves*: every spelling a decoding, parameter-
-stripping, normalizing destination could move has already been refused.
+stripping, slash-merging, normalizing destination could move has
+already been refused.
 
 **Authorities.** An authority-shaped reference (Valkey endpoints) is
 contained only by an exact authority-shaped entry — never by a URL entry's
@@ -1184,8 +1192,9 @@ transcribed.
   parse, plugin construction, session-store build, boundary validation,
   including the matching rules' negative cases (encoded-traversal
   references — `/api/%2e%2e/admin` and its double-encoded spelling
-  `/api/%252e%252e/admin` — and the path-parameter spelling
-  `/api/..;x/admin` — fail the load).
+  `/api/%252e%252e/admin` — the path-parameter spelling
+  `/api/..;x/admin`, and the repeated-separator spelling `/api//admin`
+  — fail the load).
   The cold tier needs the two path-bearing files present in-repo; the
   test setting the two environment variables the fixture names
   (`PPE_TAINT_VALKEY_PASSWORD` — the store password resolves during the
