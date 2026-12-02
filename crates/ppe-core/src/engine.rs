@@ -2391,7 +2391,7 @@ impl PolicyEngine {
         if let Some(store) = baseline.as_ref() {
             store.retire();
         }
-        self.secrets.store(installed);
+        self.secrets.store(installed.clone());
         self.runtime.store(Arc::new(replacement));
         self.secrets_revision.fetch_add(1, Ordering::Release);
         drop(writer);
@@ -2401,6 +2401,9 @@ impl PolicyEngine {
         }
         drop(refresh_guard);
         drop(original);
+        if let Some(store) = installed {
+            store.report_observer_panics();
+        }
         if let Some(cfg) = warning_config {
             warn_on_inactive_settings(&cfg);
         }
@@ -8805,6 +8808,80 @@ secrets:
     }
 
     #[tokio::test]
+    async fn observer_panics_do_not_leave_secret_reload_partly_applied() {
+        let (directory, mut yaml) = secret_fixture("original\n");
+        std::fs::write(directory.join("second.key"), "other-original\n").expect("second binding");
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        let replacement_directory = directory.join("replacement");
+        std::fs::create_dir_all(&replacement_directory).expect("replacement directory");
+        std::fs::write(replacement_directory.join("upstream.key"), "replacement\n")
+            .expect("replacement binding");
+        std::fs::write(
+            replacement_directory.join("second.key"),
+            "other-replacement\n",
+        )
+        .expect("second replacement");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let store = resolved_secrets(&engine);
+        let first = store.secret("second_key").expect("first carried update");
+        let remaining = store.secret("upstream_key").expect("remaining update");
+        let panicking: Arc<dyn crate::secrets::SecretRotationObserver> =
+            Arc::new(PanickingRotationObserver);
+        first.observe_rotation(Arc::downgrade(&panicking));
+        let watching = Arc::new(RuntimeMutatingRotationObserver {
+            engine: Arc::downgrade(&engine),
+            handle: first.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+            writer_held: AtomicBool::new(false),
+        });
+        let erased: Arc<dyn crate::secrets::SecretRotationObserver> = watching.clone();
+        first.observe_rotation(Arc::downgrade(&erased));
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        engine
+            .reload_secrets(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload contains observer failure");
+        assert_eq!(
+            *watching.seen.lock().expect("observer result"),
+            vec![(1, 0, "other-original".to_owned())],
+            "later observers must run before the first cell changes"
+        );
+        assert!(!watching.writer_held.load(Ordering::Acquire));
+        assert_eq!(first.get().as_str(), "other-replacement");
+        assert_eq!(
+            remaining.get().as_str(),
+            "replacement",
+            "later staged cells must also publish"
+        );
+        let current = resolved_secrets(&engine);
+        assert_eq!(
+            current.value("second_key").expect("installed binding"),
+            first.get(),
+            "pending views and existing handles must agree after publication"
+        );
+        assert_eq!(
+            current.value("upstream_key").expect("installed binding"),
+            remaining.get()
+        );
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert!(outcome.is_complete() && outcome.is_ok());
+        assert_eq!(
+            outcome.report().unchanged,
+            2,
+            "a later refresh must not be needed to repair publication"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
     async fn secret_rotation_observers_can_mutate_runtime_before_cell_publication() {
         let (directory, mut yaml) = secret_fixture("original\n");
         std::fs::write(directory.join("second.key"), "other-original\n").expect("second binding");
@@ -14798,6 +14875,14 @@ routes:
         fn hook_type_name(&self) -> &'static str {
             self.counts.family_calls.fetch_add(1, Ordering::AcqRel);
             "reload.guard"
+        }
+    }
+
+    struct PanickingRotationObserver;
+
+    impl crate::secrets::SecretRotationObserver for PanickingRotationObserver {
+        fn rotating(&self, _next: u64) {
+            panic!("observer failure fixture");
         }
     }
 

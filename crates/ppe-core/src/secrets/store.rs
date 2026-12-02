@@ -43,13 +43,16 @@ pub trait SecretRotationObserver: Send + Sync {
     ///
     /// Runs on the refresh, before the new value is readable, so state derived
     /// from earlier generations can be dropped first. Must not block and must
-    /// not refresh secrets.
+    /// not refresh secrets. Panics are contained: remaining observers are
+    /// notified and publication continues. The store reports observer panics
+    /// after the completed refresh or reload.
     fn rotating(&self, next: u64);
 }
 
 /// The shared location a [`SecretRef`] points at.
 struct SecretCell {
     observers: std::sync::Mutex<Vec<Weak<dyn SecretRotationObserver>>>,
+    observer_panicked: AtomicBool,
     state: ArcSwap<CellState>,
     /// Newest refresh ticket that committed a value to this cell.
     ///
@@ -71,6 +74,7 @@ impl SecretCell {
     fn new(value: Zeroizing<String>, tracks_rotation: bool) -> Self {
         Self {
             observers: std::sync::Mutex::default(),
+            observer_panicked: AtomicBool::new(false),
             tracks_rotation,
             state: ArcSwap::from_pointee(CellState {
                 value,
@@ -113,7 +117,15 @@ impl SecretCell {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         observers.retain(|observer| match observer.upgrade() {
             Some(observer) => {
-                observer.rotating(generation);
+                // Host callback state is outside the store's invariants; a
+                // failed notification must not interrupt publication.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    observer.rotating(generation);
+                }))
+                .is_err()
+                {
+                    self.observer_panicked.store(true, AtomicOrdering::Release);
+                }
                 true
             },
             None => false,
@@ -1111,6 +1123,7 @@ impl SecretStore {
     /// [`Self::refresh`]: Self::refresh
     pub async fn refresh_with_status(&self) -> RefreshOutcome {
         let report = self.refresh_inner().await;
+        self.report_observer_panics();
         RefreshOutcome {
             expected_bindings: Some(self.values.len()),
             report,
@@ -1193,6 +1206,24 @@ impl SecretStore {
                 .extend(pending_failures.into_iter().map(|(_, error)| error));
         }
         report
+    }
+
+    pub(crate) fn report_observer_panics(&self) {
+        let mut names: Vec<_> = self
+            .values
+            .iter()
+            .filter_map(|(name, binding)| {
+                binding
+                    .cell
+                    .observer_panicked
+                    .swap(false, AtomicOrdering::AcqRel)
+                    .then_some(name)
+            })
+            .collect();
+        names.sort_unstable();
+        for name in names {
+            tracing::error!(secret = %name, "secret rotation observer panicked");
+        }
     }
 
     fn apply_staged_cells(&self, updates: Vec<(String, Arc<SecretCell>, Zeroizing<String>)>) {
@@ -2873,9 +2904,48 @@ values:
         );
     }
 
+    #[tokio::test]
+    async fn observer_panics_do_not_skip_later_notifications_or_refresh_values() {
+        let provider = Scripted::new("initial");
+        let store = store_over_value(Arc::clone(&provider), "initial");
+        let handle = store.secret("api_key").expect("binding");
+        let panicking: Arc<dyn SecretRotationObserver> = Arc::new(PanickingRotationObserver);
+        handle.observe_rotation(Arc::downgrade(&panicking));
+        let watching = watch(&handle);
+        provider.set("replacement");
+        let outcome = store.refresh_with_status().await;
+        assert!(
+            outcome.is_complete() && outcome.is_ok(),
+            "observer failure must not interrupt a successful read"
+        );
+        assert_eq!(outcome.report().updated, vec!["api_key"]);
+        assert_eq!(
+            handle.get().as_str(),
+            "replacement",
+            "the cell must publish despite the observer panic"
+        );
+        assert_eq!(
+            *watching.saw.lock().expect("observer result"),
+            vec![(1, 0, "initial".to_owned())],
+            "the remaining observer must be notified before the value changes"
+        );
+        assert!(
+            !handle.cell.observer_panicked.load(AtomicOrdering::Acquire),
+            "deferred diagnostics must be consumed after refresh completes"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct PanickingRotationObserver;
+
+    impl SecretRotationObserver for PanickingRotationObserver {
+        fn rotating(&self, _next: u64) {
+            panic!("observer failure fixture");
+        }
+    }
 
     async fn suspended_refresh_report(fails: bool) -> RefreshReport {
         suspended_refresh_outcome(fails).await.into_report()
