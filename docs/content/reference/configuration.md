@@ -578,7 +578,9 @@ requiring a staleness limit must enforce one using provider health.
 alarm on: the gap between it and now is how long the credentials in memory
 have gone unconfirmed against the backend. It is kept across a failure, so a
 provider that has been failing for an hour still reports the success from
-before it started failing.
+before it started failing. Freshness uses the oldest confirmation supplying the
+current bindings. An old-store refresh cannot advance a new binding's
+confirmation, and a later full refresh can advance the replacement set.
 
 `PolicyEngine::secrets_health(provider)` answers the other questions, as three
 variants: `Uninitialized` (no store resolved, so nothing is being refreshed),
@@ -646,10 +648,11 @@ engine.reload_secrets(replacement).await?;
 
 The provenance-key selection is retained. To add and select a new key in one
 operation, call `reload_secrets_with_key` with the replacement block and
-`ContentKeySource::Secret("new_key")`. Selecting a key does not enable capture;
-`capture_content_provenance` must already be on. Named keys need a RustCrypto
-build: a FIPS configuration rejects them even when the secret is declared and
-at least 32 bytes long. `ContentKeySource::Unkeyed` explicitly selects plain
+`ContentKeySource::Secret("new_key")`. Selecting a key leaves
+`capture_content_provenance` unchanged. With capture enabled, named
+keys require a RustCrypto build: FIPS rejects them even when the secret is
+declared and at least 32 bytes long. That FIPS refusal does not apply with
+capture disabled. `ContentKeySource::Unkeyed` explicitly selects plain
 SHA-256; `Secret("unkeyed")` is refused because that name is reserved. Capture
 mode remains unchanged. See [content provenance](auditing.md#content-provenance).
 

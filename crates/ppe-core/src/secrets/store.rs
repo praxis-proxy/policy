@@ -35,7 +35,7 @@ struct CellState {
     value: Zeroizing<String>,
 }
 
-/// Told about a secret's rotation before any reader can see it.
+/// Told about a secret's rotation before its shared cell publishes it.
 ///
 /// Register with [`SecretRef::observe_rotation`].
 ///
@@ -44,12 +44,13 @@ pub trait SecretRotationObserver: Send + Sync {
     /// The value or its rotation guarantee is about to change, and `next` is
     /// the generation it will carry.
     ///
-    /// Called during refresh or reload, before the new state is readable, so
-    /// state derived from earlier generations can be dropped first. Must not
-    /// block or refresh secrets. Panics are contained: remaining observers are
-    /// notified and publication continues. Diagnostics follow committed writes
-    /// outside publication locks. Cancelling a refresh cannot discard
-    /// diagnostics for writes it already committed.
+    /// Called during refresh or reload, before the shared cell publishes its
+    /// new state, so state derived from earlier generations can be dropped
+    /// first. Must not block or refresh secrets. Unwinding panics are contained:
+    /// remaining observers are notified and publication continues. Observer
+    /// disposal and diagnostics follow committed writes outside publication
+    /// locks. Cancelling a refresh cannot discard diagnostics for writes it
+    /// already committed.
     fn rotating(&self, next: u64);
 }
 
@@ -64,16 +65,22 @@ struct SecretCell {
     /// refresh has committed, which is what keeps a cancelled newer pass from
     /// leaving another credential stale.
     applied: AtomicU64,
+    /// Successful provider reads committed to this binding, including unchanged bytes.
+    confirmed_at: arc_swap::ArcSwapOption<DateTime<Utc>>,
     key_capture_warned_generation: std::sync::Mutex<Option<u64>>,
 }
 
 impl SecretCell {
     #[cfg(any(test, feature = "test-util"))]
     fn tracked(value: Zeroizing<String>) -> Self {
-        Self::new(value, true)
+        Self::new(value, true, None)
     }
 
-    fn new(value: Zeroizing<String>, tracks_rotation: bool) -> Self {
+    fn new(
+        value: Zeroizing<String>,
+        tracks_rotation: bool,
+        confirmed_at: Option<DateTime<Utc>>,
+    ) -> Self {
         Self {
             observers: std::sync::Mutex::default(),
             state: ArcSwap::from_pointee(CellState {
@@ -82,6 +89,7 @@ impl SecretCell {
                 tracks_rotation,
             }),
             applied: AtomicU64::new(0),
+            confirmed_at: arc_swap::ArcSwapOption::from(confirmed_at.map(Arc::new)),
             key_capture_warned_generation: std::sync::Mutex::new(None),
         }
     }
@@ -112,19 +120,18 @@ impl SecretCell {
             .observers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut observer_panicked = false;
+        let mut retained = Vec::new();
+        let mut panics = Vec::new();
         observers.retain(|observer| match observer.upgrade() {
             Some(observer) => {
                 // Host callback state is outside the store's invariants; a
                 // failed notification must not interrupt publication.
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        observer.rotating(generation);
-                    }))
-                {
-                    observer_panicked = true;
-                    dispose_observer_panic(payload);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.rotating(generation);
+                })) {
+                    panics.push(payload);
                 }
+                retained.push(observer);
                 true
             },
             None => false,
@@ -136,19 +143,26 @@ impl SecretCell {
         }));
         CellUpdate {
             changed: true,
-            observer_panicked,
+            observers: retained,
+            panics,
         }
     }
 
     /// Commit `value` when `ticket` is at least as new as this cell's last
     /// outcome. Returns the committed change and observer outcomes.
-    fn commit_if_current(&self, ticket: u64, value: Zeroizing<String>) -> Option<CellUpdate> {
+    fn commit_if_current(
+        &self,
+        ticket: u64,
+        value: Zeroizing<String>,
+        confirmed_at: DateTime<Utc>,
+    ) -> Option<CellUpdate> {
         let applied = self.applied.load(AtomicOrdering::Acquire);
         if ticket < applied {
             return None;
         }
         let tracks_rotation = self.state.load().tracks_rotation;
         let changed = self.replace_if_changed(value, tracks_rotation);
+        self.confirmed_at.store(Some(Arc::new(confirmed_at)));
         if ticket > applied {
             self.applied.store(ticket, AtomicOrdering::Release);
         }
@@ -431,14 +445,18 @@ pub struct ProviderFailure {
 /// recent attempt worked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderHealth {
-    /// When this provider last re-read all of its values without a failure.
+    /// A conservative confirmation time for every currently served binding.
     ///
-    /// `None` only before any successful read, which [`SecretStore::resolve`]
-    /// rules out for a store it builds.
+    /// A successful refresh uses the oldest confirmation that supplied its
+    /// current values. A failure preserves the prior successful confirmation.
+    /// `None` before the binding set has been confirmed, which
+    /// [`SecretStore::resolve`] rules out for a store it builds.
+    ///
+    /// [`SecretStore::resolve`]: SecretStore::resolve
     pub last_success: Option<DateTime<Utc>>,
 
-    /// The most recent failure, kept after recovery so a host can see that a
-    /// provider has been flapping.
+    /// The most recently observed read failure, kept after recovery so a host
+    /// can see that a provider has been flapping.
     pub last_failure: Option<ProviderFailure>,
 
     /// Whether the most recent refresh failed.
@@ -687,8 +705,16 @@ impl ReloadedSecrets {
                         // An old reference's refresh cannot confirm replacement
                         // bindings. Event order preserves later outages even if
                         // wall-clock timestamps tie or move backwards.
-                        merged.health.last_success = Some(confirmed_at);
-                        merged.health.failing = merged.failure_observed > confirmed_observed;
+                        let later_failure = merged.failure_observed > confirmed_observed;
+                        if reused.fully_read {
+                            merged.health.last_success = Some(confirmed_at);
+                            merged.health.failing = later_failure;
+                        } else {
+                            // Old-store reads cannot confirm newly added bindings.
+                            merged.health.last_success =
+                                merged.health.last_success.map(|at| at.min(confirmed_at));
+                            merged.health.failing |= later_failure;
+                        }
                     }
                     target.store(Arc::new(merged));
                 }
@@ -722,7 +748,7 @@ impl PublishedSecrets {
     /// publication completes.
     #[must_use]
     pub(crate) fn finish(self) -> SecretStore {
-        let panics = self.store.apply_staged_cells(self.updates);
+        let panics = self.store.apply_staged_cells(self.updates).finish();
         for name in panics {
             report_observer_panic(&name);
         }
@@ -748,23 +774,84 @@ impl SharedPublication {
     /// Visible through every `Arc` of this store and through any
     /// [`SecretRef`] that already pointed at those cells.
     ///
-    /// Returns the bindings whose observers panicked. Report those outcomes
-    /// only after releasing the refresh publication gate.
-    #[must_use]
-    pub(crate) fn apply_staged_cells(self) -> Vec<String> {
+    /// Complete the returned notifications only after releasing the refresh
+    /// publication gate, then report any observer failures.
+    pub(crate) fn apply_staged_cells(self) -> PublishedNotifications {
         self.store.apply_staged_cells(self.updates)
     }
 }
 
 #[derive(Default)]
+#[must_use]
 struct CellUpdate {
     changed: bool,
-    observer_panicked: bool,
+    observers: Vec<Arc<dyn SecretRotationObserver>>,
+    panics: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+impl CellUpdate {
+    fn complete_notifications(self) -> bool {
+        let mut panicked = !self.panics.is_empty();
+        for payload in self.panics {
+            dispose_observer_panic(payload);
+        }
+        for observer in self.observers {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(observer)))
+            {
+                panicked = true;
+                dispose_observer_panic(payload);
+            }
+        }
+        panicked
+    }
+}
+
+/// Notification owners retained until publication locks are released.
+#[must_use]
+pub(crate) struct PublishedNotifications {
+    updates: Vec<(String, CellUpdate)>,
+}
+
+impl PublishedNotifications {
+    /// Release observers and panic payloads after publication locks are dropped.
+    /// Returns bindings whose notification or disposal panicked.
+    pub(crate) fn finish(self) -> Vec<String> {
+        self.updates
+            .into_iter()
+            .filter_map(|(name, update)| update.complete_notifications().then_some(name))
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct ObservedFailure {
+    failure: ProviderFailure,
+    observed: u64,
+}
+
+impl ObservedFailure {
+    fn new(reason: String, gate: &RefreshGate) -> Self {
+        Self {
+            failure: ProviderFailure {
+                at: Utc::now(),
+                reason,
+            },
+            observed: gate.observe(),
+        }
+    }
+}
+
+struct PendingFailure<'a> {
+    cell: &'a SecretCell,
+    error: SecretResolveError,
+    failure: ObservedFailure,
 }
 
 struct StagedUpdate {
     name: String,
     cell: Arc<SecretCell>,
+    confirmed_at: DateTime<Utc>,
     tracks_rotation: bool,
     value: Zeroizing<String>,
 }
@@ -790,6 +877,7 @@ struct ReusedHealth {
     confirmed_at: Option<DateTime<Utc>>,
     /// Start of the provider's full replacement confirmation window.
     confirmed_observed: Option<u64>,
+    fully_read: bool,
 }
 
 /// Serializes refresh publication.
@@ -981,11 +1069,12 @@ impl SecretStore {
                     let at = Utc::now();
                     confirmed_at
                         .entry(declared.provider.as_str())
-                        .and_modify(|(confirmed, _)| *confirmed = at)
+                        .and_modify(|(confirmed, _)| *confirmed = (*confirmed).min(at))
                         .or_insert((at, confirmation_started));
                     updates.push(StagedUpdate {
                         name: name.clone(),
                         cell: Arc::clone(&cell),
+                        confirmed_at: at,
                         tracks_rotation: provider.tracks_rotation(),
                         value,
                     });
@@ -1004,9 +1093,9 @@ impl SecretStore {
                 let at = Utc::now();
                 confirmed_at
                     .entry(declared.provider.as_str())
-                    .and_modify(|(confirmed, _)| *confirmed = at)
+                    .and_modify(|(confirmed, _)| *confirmed = (*confirmed).min(at))
                     .or_insert((at, confirmation_started));
-                Arc::new(SecretCell::new(value, provider.tracks_rotation()))
+                Arc::new(SecretCell::new(value, provider.tracks_rotation(), Some(at)))
             };
             values.insert(
                 name.clone(),
@@ -1030,7 +1119,11 @@ impl SecretStore {
             health.insert(
                 name.clone(),
                 ArcSwap::from_pointee(ProviderState::from(ProviderHealth {
-                    last_success: Some(resolved_at),
+                    last_success: Some(
+                        confirmed_at
+                            .get(name.as_str())
+                            .map_or(resolved_at, |(at, _)| *at),
+                    ),
                     last_failure: None,
                     failing: false,
                 })),
@@ -1043,20 +1136,16 @@ impl SecretStore {
                 .into_iter()
                 .filter_map(|(name, reused)| {
                     reused.then(|| {
-                        let (confirmed_at, confirmed_observed) = if unread_providers
-                            .contains(name.as_str())
-                        {
-                            (None, None)
-                        } else {
-                            confirmed_at
-                                .get(name.as_str())
-                                .copied()
-                                .map_or((None, None), |(at, observed)| (Some(at), Some(observed)))
-                        };
+                        let fully_read = !unread_providers.contains(name.as_str());
+                        let (confirmed_at, confirmed_observed) = confirmed_at
+                            .get(name.as_str())
+                            .copied()
+                            .map_or((None, None), |(at, observed)| (Some(at), Some(observed)));
                         ReusedHealth {
                             name,
                             confirmed_at,
                             confirmed_observed,
+                            fully_read,
                         }
                     })
                 })
@@ -1223,16 +1312,17 @@ impl SecretStore {
         for (provider_name, mut bound) in by_provider {
             bound.sort_unstable_by_key(|(name, _)| *name);
             let mut pending_failures = Vec::new();
-            for (name, binding) in bound {
+            for &(name, binding) in &bound {
                 match binding.provider.get_secret(&binding.reference).await {
                     Ok(value) => {
+                        let at = Utc::now();
                         let outcome = {
                             let _guard = self.gate.lock.lock().await;
                             if self.retired.load(AtomicOrdering::Acquire) {
                                 return report;
                             }
                             // A newer write to another binding cannot supersede this one.
-                            binding.cell.commit_if_current(ticket, value)
+                            binding.cell.commit_if_current(ticket, value, at)
                         };
                         if let Some(outcome) = outcome {
                             if outcome.changed {
@@ -1241,20 +1331,22 @@ impl SecretStore {
                                 report.unchanged += 1;
                             }
                             // No later await can cancel or transfer this committed diagnostic.
-                            if outcome.observer_panicked {
+                            if outcome.complete_notifications() {
                                 report_observer_panic(name);
                             }
                         }
                     },
                     Err(source) => {
-                        pending_failures.push((
-                            &binding.cell,
-                            SecretResolveError {
+                        let failure = ObservedFailure::new(source.to_string(), &self.gate);
+                        pending_failures.push(PendingFailure {
+                            cell: &binding.cell,
+                            error: SecretResolveError {
                                 secret: name.to_owned(),
                                 provider: provider_name.to_owned(),
                                 source,
                             },
-                        ));
+                            failure,
+                        });
                     },
                 }
             }
@@ -1273,27 +1365,32 @@ impl SecretStore {
             if ticket < provider_applied {
                 continue;
             }
-            pending_failures.retain(|(cell, _)| cell.observe_if_current(ticket));
+            pending_failures.retain(|pending| pending.cell.observe_if_current(ticket));
             let failure = pending_failures
-                .first()
-                .map(|(_, error)| error.source.to_string());
+                .iter()
+                .max_by_key(|pending| pending.failure.observed)
+                .map(|pending| pending.failure.clone());
             if let Some(slot) = self.provider_applied.get(provider_name) {
                 slot.store(ticket, AtomicOrdering::Release);
             }
-            self.record_refresh(provider_name, failure);
+            self.record_refresh(provider_name, failure, oldest_confirmation(&bound));
             report
                 .failed
-                .extend(pending_failures.into_iter().map(|(_, error)| error));
+                .extend(pending_failures.into_iter().map(|pending| pending.error));
         }
         report
     }
 
-    fn apply_staged_cells(&self, updates: Vec<StagedUpdate>) -> Vec<String> {
-        let mut panics = Vec::new();
+    fn apply_staged_cells(&self, updates: Vec<StagedUpdate>) -> PublishedNotifications {
+        let mut notifications = Vec::new();
         for update in updates {
             let outcome = update
                 .cell
                 .replace_if_changed(update.value, update.tracks_rotation);
+            update
+                .cell
+                .confirmed_at
+                .store(Some(Arc::new(update.confirmed_at)));
             if let Some(pending) = self
                 .values
                 .get(&update.name)
@@ -1301,11 +1398,11 @@ impl SecretStore {
             {
                 pending.state.store(None);
             }
-            if outcome.observer_panicked {
-                panics.push(update.name);
-            }
+            notifications.push((update.name, outcome));
         }
-        panics
+        PublishedNotifications {
+            updates: notifications,
+        }
     }
 
     /// Fold one provider's result into its health, keeping what the other
@@ -1316,20 +1413,28 @@ impl SecretStore {
     /// staleness alarm subtracts from now; clearing it would leave the host
     /// unable to tell a provider that failed a moment ago from one that has
     /// been failing since startup.
-    fn record_refresh(&self, provider: &str, failure: Option<String>) {
+    fn record_refresh(
+        &self,
+        provider: &str,
+        failure: Option<ObservedFailure>,
+        confirmed_at: Option<DateTime<Utc>>,
+    ) {
         let Some(slot) = self.health.get(provider) else {
             return;
         };
         let mut updated = (**slot.load()).clone();
-        let now = Utc::now();
         match failure {
             None => {
-                updated.health.last_success = Some(now);
+                if let Some(at) = confirmed_at {
+                    updated.health.last_success = Some(at);
+                }
                 updated.health.failing = false;
             },
-            Some(reason) => {
-                updated.failure_observed = self.gate.observe();
-                updated.health.last_failure = Some(ProviderFailure { at: now, reason });
+            Some(failure) => {
+                if failure.observed >= updated.failure_observed {
+                    updated.failure_observed = failure.observed;
+                    updated.health.last_failure = Some(failure.failure);
+                }
                 updated.health.failing = true;
             },
         }
@@ -1356,6 +1461,15 @@ fn dispose_observer_panic(payload: Box<dyn std::any::Any + Send>) {
         // Another destructor-panicking payload could repeat indefinitely.
         let _retained = std::mem::ManuallyDrop::new(secondary);
     }
+}
+
+fn oldest_confirmation(bindings: &[(&str, &Binding)]) -> Option<DateTime<Utc>> {
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for (_, binding) in bindings {
+        let at = *binding.cell.confirmed_at.load_full()?;
+        oldest = Some(oldest.map_or(at, |prior| prior.min(at)));
+    }
+    oldest
 }
 
 /// A store holding one value under one name, for tests elsewhere in the crate
@@ -2762,11 +2876,12 @@ values:
             if let Some(update) = publication.updates.get(applied) {
                 update
                     .cell
-                    .replace_if_changed(update.value.clone(), update.tracks_rotation);
+                    .replace_if_changed(update.value.clone(), update.tracks_rotation)
+                    .complete_notifications();
             }
         }
         assert!(
-            publication.apply_staged_cells().is_empty(),
+            publication.apply_staged_cells().finish().is_empty(),
             "no observer panicked"
         );
         assert_eq!(
@@ -2817,7 +2932,7 @@ values:
         let publication = staged.publish(Some(&first)).share();
         let store = publication.store();
         assert!(
-            publication.apply_staged_cells().is_empty(),
+            publication.apply_staged_cells().finish().is_empty(),
             "no observer panicked"
         );
         assert!(
@@ -3154,7 +3269,8 @@ values:
         let update = publication.updates.first().expect("first update");
         update
             .cell
-            .replace_if_changed(update.value.clone(), update.tracks_rotation);
+            .replace_if_changed(update.value.clone(), update.tracks_rotation)
+            .complete_notifications();
         for handle in [&first, &last] {
             let snapshot = handle.snapshot();
             assert_eq!(
@@ -3176,7 +3292,7 @@ values:
             "the old handle changes only when its cell publishes"
         );
         assert!(
-            publication.apply_staged_cells().is_empty(),
+            publication.apply_staged_cells().finish().is_empty(),
             "no observer panicked"
         );
         assert!(!old.tracks_rotation());
@@ -3200,7 +3316,14 @@ values:
                 .await
                 .expect("original bindings");
             if !outage_during_confirmation {
-                original.record_refresh("p", Some("r1 unavailable".to_owned()));
+                original.record_refresh(
+                    "p",
+                    Some(ObservedFailure::new(
+                        "r1 unavailable".to_owned(),
+                        &original.gate,
+                    )),
+                    None,
+                );
             }
             provider.pause.store(true, AtomicOrdering::Release);
             let replacement_config = confirmation_window_config(true);
@@ -3216,7 +3339,14 @@ values:
                 }
             }).await.expect("confirmation read entered");
             if outage_during_confirmation {
-                original.record_refresh("p", Some("r1 unavailable".to_owned()));
+                original.record_refresh(
+                    "p",
+                    Some(ObservedFailure::new(
+                        "r1 unavailable".to_owned(),
+                        &original.gate,
+                    )),
+                    None,
+                );
             }
             let failure = original
                 .provider_health("p")
@@ -3257,7 +3387,8 @@ values:
         let handle = store.secret("old_a").expect("first binding");
         handle
             .cell
-            .replace_if_changed(Zeroizing::new("outdated".to_owned()), true);
+            .replace_if_changed(Zeroizing::new("outdated".to_owned()), true)
+            .complete_notifications();
         let observer: Arc<dyn SecretRotationObserver> = Arc::new(PanickingRotationObserver);
         handle.observe_rotation(Arc::downgrade(&observer));
         let (events, _capture) = crate::trace_capture::capturing();
@@ -3314,7 +3445,8 @@ values:
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle
                 .cell
-                .replace_if_changed(Zeroizing::new("replacement".to_owned()), true);
+                .replace_if_changed(Zeroizing::new("replacement".to_owned()), true)
+                .complete_notifications();
         }));
         let interrupted = match result {
             Ok(()) => false,
@@ -3345,9 +3477,404 @@ values:
         );
     }
 
+    #[tokio::test]
+    async fn carried_bindings_cannot_advance_a_new_bindings_freshness() {
+        let provider = Scripted::new("confirmed");
+        let registry = scripted_registry(Arc::clone(&provider));
+        let original = SecretStore::resolve(
+            &scripted_config("  a: { provider: scripted, ref: r1 }\n"),
+            &registry,
+        )
+        .await
+        .expect("original store");
+        let config = scripted_config(
+            "  a: { provider: scripted, ref: r1 }\n  b: { provider: scripted, ref: r2 }\n  c: { provider: scripted, ref: r3 }\n",
+        );
+        let staged = SecretStore::resolve_replacing(&config, &registry, Some(&original))
+            .await
+            .expect("new bindings resolve");
+        let confirmed_before = Utc::now();
+        original.refresh().await;
+        let old_success = original
+            .provider_last_success("scripted")
+            .expect("old confirmation");
+        let guard = original.lock_refresh().await;
+        let replacement = staged.publish(Some(&original)).finish();
+        drop(guard);
+        let replacement_success = replacement
+            .provider_last_success("scripted")
+            .expect("conservative freshness");
+        assert!(
+            replacement_success <= confirmed_before,
+            "old reads of a cannot make b or c appear confirmed later than they were read"
+        );
+        assert!(
+            replacement_success < old_success,
+            "the regression requires the old store to have a later confirmation"
+        );
+        let before_refresh = Utc::now();
+        let outcome = replacement.refresh_with_status().await;
+        assert!(outcome.is_complete() && outcome.is_ok());
+        assert!(
+            replacement.provider_last_success("scripted") >= Some(before_refresh),
+            "a full refresh of the replacement can advance all bindings' freshness"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_order_is_captured_before_a_later_read_suspends_the_refresh() {
+        let provider = Arc::new(FailureObservationProvider {
+            entered: tokio::sync::Notify::new(),
+            next_first_fails: AtomicBool::new(false),
+            next_second_fails: AtomicBool::new(false),
+            pause_second: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(FailureObservationFactory(Arc::clone(&provider))));
+        let original_config = failure_observation_config(false);
+        let original = SecretStore::resolve(&original_config, &registry)
+            .await
+            .expect("original bindings");
+        provider
+            .next_first_fails
+            .store(true, AtomicOrdering::Release);
+        provider.pause_second.store(true, AtomicOrdering::Release);
+        let mut refreshing = Box::pin(original.refresh_with_status());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = provider.entered.notified() => {},
+                result = &mut refreshing => panic!("refresh must pause after its earlier failure: {result:?}"),
+            }
+        }).await.expect("second read entered");
+        let error_before = Utc::now();
+        provider.pause_second.store(false, AtomicOrdering::Release);
+        let staged = SecretStore::resolve_replacing(
+            &failure_observation_config(true),
+            &registry,
+            Some(&original),
+        )
+        .await
+        .expect("replacement confirms both references after the failure");
+        provider.release.notify_one();
+        let report = refreshing.await;
+        assert_eq!(report.report().failed.len(), 1);
+        let guard = original.lock_refresh().await;
+        let replacement = staged.publish(Some(&original)).finish();
+        drop(guard);
+        let health = replacement
+            .provider_health("p")
+            .expect("replacement health");
+        assert!(
+            !health.failing,
+            "reporting an earlier error after replacement reads must not reorder the outage"
+        );
+        assert!(
+            health.last_failure.expect("failure history").at <= error_before,
+            "failure history records the read failure's time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_during_replacement_reads_remains_visible() {
+        let provider = Arc::new(FailureObservationProvider {
+            entered: tokio::sync::Notify::new(),
+            next_first_fails: AtomicBool::new(false),
+            next_second_fails: AtomicBool::new(false),
+            pause_second: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(FailureObservationFactory(Arc::clone(&provider))));
+        let original = SecretStore::resolve(&failure_observation_config(false), &registry)
+            .await
+            .expect("original store");
+        provider.pause_second.store(true, AtomicOrdering::Release);
+        let config = failure_observation_config(true);
+        let mut resolving = Box::pin(SecretStore::resolve_replacing(
+            &config,
+            &registry,
+            Some(&original),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = provider.entered.notified() => {},
+                result = &mut resolving => panic!("replacement must pause after confirming the first binding: {result:?}"),
+            }
+        }).await.expect("replacement's second read entered");
+        provider.pause_second.store(false, AtomicOrdering::Release);
+        provider
+            .next_first_fails
+            .store(true, AtomicOrdering::Release);
+        let outage = original.refresh_with_status().await;
+        assert_eq!(outage.report().failed.len(), 1);
+        provider.release.notify_one();
+        let staged = resolving.await.expect("second replacement read completes");
+        let guard = original.lock_refresh().await;
+        let replacement = staged.publish(Some(&original)).finish();
+        drop(guard);
+        assert!(
+            replacement
+                .provider_health("p")
+                .expect("replacement health")
+                .failing,
+            "a later successful second read cannot clear a failure after the first replacement read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_refresh_uses_the_oldest_committed_confirmation() {
+        let provider = Arc::new(FailureObservationProvider {
+            entered: tokio::sync::Notify::new(),
+            next_first_fails: AtomicBool::new(false),
+            next_second_fails: AtomicBool::new(false),
+            pause_second: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(FailureObservationFactory(Arc::clone(&provider))));
+        let store = SecretStore::resolve(&failure_observation_config(false), &registry)
+            .await
+            .expect("bindings");
+        provider.pause_second.store(true, AtomicOrdering::Release);
+        let started_at = Utc::now();
+        let mut refreshing = Box::pin(store.refresh_with_status());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = provider.entered.notified() => {},
+                result = &mut refreshing => panic!("refresh must pause after its first confirmation: {result:?}"),
+            }
+        }).await.expect("second refresh read entered");
+        let first_confirmed_before = Utc::now();
+        provider.release.notify_one();
+        let outcome = refreshing.await;
+        assert!(outcome.is_complete() && outcome.is_ok());
+        let confirmed_at = store.provider_last_success("p").expect("freshness");
+        assert!(
+            confirmed_at >= started_at,
+            "the completed pass advances freshness"
+        );
+        assert!(
+            confirmed_at <= first_confirmed_before,
+            "finishing the second read cannot make the first binding appear fresher"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_failed_reads_keep_the_latest_observed_failure() {
+        let provider = Arc::new(FailureObservationProvider {
+            entered: tokio::sync::Notify::new(),
+            next_first_fails: AtomicBool::new(false),
+            next_second_fails: AtomicBool::new(false),
+            pause_second: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(FailureObservationFactory(Arc::clone(&provider))));
+        let store = SecretStore::resolve(&failure_observation_config(false), &registry)
+            .await
+            .expect("bindings");
+        provider
+            .next_first_fails
+            .store(true, AtomicOrdering::Release);
+        provider
+            .next_second_fails
+            .store(true, AtomicOrdering::Release);
+        let outcome = store.refresh_with_status().await;
+        assert_eq!(outcome.report().failed.len(), 2);
+        assert!(
+            store
+                .provider_health("p")
+                .expect("health")
+                .last_failure
+                .expect("failure")
+                .reason
+                .contains("r2 unavailable"),
+            "provider history records the later failed read while the report preserves both failures"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_and_last_observer_drop_panics_do_not_abort_publication() {
+        if std::env::var_os("PR291_OBSERVER_DROP_CHILD").is_none() {
+            for case in [
+                "refresh:panic",
+                "refresh:return",
+                "reload:panic",
+                "reload:return",
+            ] {
+                let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "secrets::store::tests::callback_and_last_observer_drop_panics_do_not_abort_publication", "--nocapture"])
+                .env("PR291_OBSERVER_DROP_CHILD", case)
+                .output().expect("run isolated observer regression");
+                assert!(
+                    output.status.success(),
+                    "callback and destructor panics must be contained without aborting: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        let case = std::env::var("PR291_OBSERVER_DROP_CHILD").expect("child case");
+        let provider = Scripted::new("original");
+        let registry = scripted_registry(Arc::clone(&provider));
+        let config = scripted_config("  api_key: { provider: scripted, ref: ignored }\n");
+        let store = Arc::new(
+            SecretStore::resolve(&config, &registry)
+                .await
+                .expect("original store"),
+        );
+        let handle = store.secret("api_key").expect("binding");
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        let drops = Arc::new(AtomicU64::new(0));
+        let locks_held = Arc::new(AtomicBool::new(false));
+        let observer: Arc<dyn SecretRotationObserver> = Arc::new(LastOwnerPanickingObserver {
+            callback_panics: case.ends_with(":panic"),
+            drops: Arc::clone(&drops),
+            handle: handle.clone(),
+            holder: Arc::downgrade(&holder),
+            locks_held: Arc::clone(&locks_held),
+            store: Arc::clone(&store),
+        });
+        *holder.lock().expect("host owner") = Some(Arc::clone(&observer));
+        handle.observe_rotation(Arc::downgrade(&observer));
+        drop(observer);
+        let watching = watch(&handle);
+        provider.set("replacement");
+        let (events, _capture) = crate::trace_capture::capturing();
+        if case.starts_with("reload:") {
+            let config = scripted_config_with_tag(
+                "rebuilt",
+                "  api_key: { provider: scripted, ref: ignored }\n",
+            );
+            let staged = SecretStore::resolve_replacing(&config, &registry, Some(&store))
+                .await
+                .expect("replacement");
+            let guard = store.lock_refresh().await;
+            let notifications = staged.publish(Some(&store)).share().apply_staged_cells();
+            drop(guard);
+            for name in notifications.finish() {
+                report_observer_panic(&name);
+            }
+        } else {
+            let outcome = store.refresh_with_status().await;
+            assert!(outcome.is_complete() && outcome.is_ok());
+        }
+        assert_eq!(handle.get().as_str(), "replacement");
+        assert_eq!(
+            *watching.saw.lock().expect("notifications"),
+            vec![(1, 0, "original".to_owned())],
+            "later observers still run before the value changes"
+        );
+        assert_eq!(
+            drops.load(AtomicOrdering::Acquire),
+            1,
+            "the store releases its observer owner after publication"
+        );
+        assert!(
+            !locks_held.load(AtomicOrdering::Acquire),
+            "host destructors run outside observer and publication locks"
+        );
+        assert_eq!(
+            events.matching("secret rotation observer panicked").len(),
+            1,
+            "callback and disposal failures produce one committed binding diagnostic"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct FailureObservationFactory(Arc<FailureObservationProvider>);
+
+    impl SecretProviderFactory for FailureObservationFactory {
+        fn build(&self, _: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+            Ok(self.0.clone())
+        }
+
+        fn kind(&self) -> &str {
+            "failure-observation"
+        }
+    }
+
+    struct FailureObservationProvider {
+        entered: tokio::sync::Notify,
+        next_first_fails: AtomicBool,
+        next_second_fails: AtomicBool,
+        pause_second: AtomicBool,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SecretProvider for FailureObservationProvider {
+        async fn get_secret(&self, reference: &str) -> Result<Zeroizing<String>, SecretError> {
+            if reference == "r1" && self.next_first_fails.swap(false, AtomicOrdering::AcqRel) {
+                return Err(SecretError::backend("r1 unavailable"));
+            }
+            if reference == "r2" && self.pause_second.load(AtomicOrdering::Acquire) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if reference == "r2" && self.next_second_fails.swap(false, AtomicOrdering::AcqRel) {
+                return Err(SecretError::backend("r2 unavailable"));
+            }
+            Ok(Zeroizing::new(reference.to_owned()))
+        }
+    }
+
+    fn failure_observation_config(renamed: bool) -> SecretsConfig {
+        let (first, second) = if renamed {
+            ("new_a", "new_b")
+        } else {
+            ("old_a", "old_b")
+        };
+        serde_yaml::from_str(&format!(
+            "
+providers:
+  p: {{ kind: failure-observation }}
+values:
+  {first}: {{ provider: p, ref: r1 }}
+  {second}: {{ provider: p, ref: r2 }}
+"
+        ))
+        .expect("failure observation config")
+    }
+
+    struct LastOwnerPanickingObserver {
+        callback_panics: bool,
+        drops: Arc<AtomicU64>,
+        handle: SecretRef,
+        holder: Weak<std::sync::Mutex<Option<Arc<dyn SecretRotationObserver>>>>,
+        locks_held: Arc<AtomicBool>,
+        store: Arc<SecretStore>,
+    }
+
+    impl SecretRotationObserver for LastOwnerPanickingObserver {
+        fn rotating(&self, _: u64) {
+            self.holder
+                .upgrade()
+                .expect("host holder")
+                .lock()
+                .expect("host owner")
+                .take();
+            assert!(!self.callback_panics, "observer callback failure fixture");
+        }
+    }
+
+    impl Drop for LastOwnerPanickingObserver {
+        fn drop(&mut self) {
+            if self.handle.cell.observers.try_lock().is_err()
+                || self.store.gate.lock.try_lock().is_err()
+            {
+                self.locks_held.store(true, AtomicOrdering::Release);
+            } else {
+                self.handle.observe_rotation(Weak::<Self>::new());
+            }
+            self.drops.fetch_add(1, AtomicOrdering::Release);
+            panic!("observer destructor failure fixture");
+        }
+    }
 
     struct ConfirmationWindowFactory(Arc<ConfirmationWindowProvider>);
 

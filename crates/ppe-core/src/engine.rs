@@ -2388,12 +2388,14 @@ impl PolicyEngine {
         self.secrets_revision.fetch_add(1, Ordering::Release);
         drop(writer);
         // The refresh gate orders cell writes while observers may mutate runtime.
-        let panics = published.map_or_else(
-            Vec::new,
-            crate::secrets::store::SharedPublication::apply_staged_cells,
-        );
+        let notifications =
+            published.map(crate::secrets::store::SharedPublication::apply_staged_cells);
         drop(refresh_guard);
         drop(original);
+        let panics = notifications.map_or_else(
+            Vec::new,
+            crate::secrets::store::PublishedNotifications::finish,
+        );
         for name in panics {
             crate::secrets::store::report_observer_panic(&name);
         }
@@ -2911,7 +2913,7 @@ impl PolicyEngine {
         installed
     }
 
-    /// When `provider` last re-read all of its values without a failure.
+    /// A conservative confirmation time for `provider`'s current bindings.
     ///
     /// Kept across a failure, so the gap between this and now is how long the
     /// credentials in memory have gone unconfirmed against the backend. That is
@@ -9055,7 +9057,7 @@ secrets:
             "old bindings remain unchanged before shared-cell writes"
         );
         assert!(
-            publication.apply_staged_cells().is_empty(),
+            publication.apply_staged_cells().finish().is_empty(),
             "no observer panicked"
         );
         assert_eq!(
