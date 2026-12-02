@@ -204,6 +204,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking for `audit/ocsf` record consumers:** records declare OCSF
+  `1.10.0`, and a signed record carries its signature at
+  `attestation_list[0].signatures[0].value` instead of
+  `unmapped.signature_b64`. The key id stays at `unmapped.signature_key_id`.
+  The signed bytes are unchanged, and `sign::signature_value` reads either
+  location, so earlier records still verify.
+  ([#400](https://github.com/praxis-proxy/policy/issues/400))
+
 - **`identity/jwt` algorithm checks.** For every key source (`jwks_url`, `oidc_discovery` and static keys), a token whose `alg` belongs to another key family than the key its `kid` selects (for example an ES256 token naming an RSA key) now denies with `auth.algorithm_mismatch` instead of `auth.token_invalid`. The token was denied before too. An issuer whose `algorithms` list spans key families (for example `[RS256, ES256]`) now accepts a valid token of each family, where every token was previously denied. ([#290](https://github.com/praxis-proxy/policy/issues/290))
 
 - **Breaking for Rust callers:** `DecodingKeySource` adds the `OidcDiscovery`

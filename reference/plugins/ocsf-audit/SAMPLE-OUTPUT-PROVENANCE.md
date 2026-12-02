@@ -102,7 +102,7 @@ carry.
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-10-01T18:00:00.000Z",
@@ -183,7 +183,7 @@ carry.
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-10-01T18:00:01.000Z",
@@ -264,7 +264,7 @@ carry.
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-10-01T18:00:02.000Z",
@@ -345,7 +345,7 @@ carry.
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-10-01T18:00:03.000Z",

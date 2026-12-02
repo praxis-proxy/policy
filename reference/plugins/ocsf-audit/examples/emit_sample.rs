@@ -253,7 +253,9 @@ fn main() {
     {
         use base64::Engine as _;
         use p256::ecdsa::signature::Verifier as _;
-        use praxis_policy_plugin_ocsf_audit::sign::{dsse_pae, fingerprint_value, signing_input};
+        use praxis_policy_plugin_ocsf_audit::sign::{
+            dsse_pae, fingerprint_value, signature_value, signing_input,
+        };
 
         let vk = *p256::ecdsa::SigningKey::from_slice(&[0x42_u8; 32])
             .unwrap()
@@ -265,7 +267,7 @@ fn main() {
                     .as_str()
                     .unwrap();
             let der = base64::engine::general_purpose::STANDARD
-                .decode(ev["unmapped"]["signature_b64"].as_str().unwrap())
+                .decode(signature_value(ev).unwrap())
                 .unwrap();
             let sig_ok = p256::ecdsa::Signature::from_der(&der)
                 .map(|sig| vk.verify(&dsse_pae(&bytes), &sig).is_ok())

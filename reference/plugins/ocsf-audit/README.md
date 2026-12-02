@@ -11,7 +11,7 @@ The record shape is the difference:
 |---|---|---|
 | Output | free-form JSON line | OCSF API Activity event |
 | Verifiability | none | hash chain (`fingerprint` to `prev_event`), DSSE-signed (ECDSA P-256) |
-| Schema | ad hoc | OCSF API Activity shape, with the [deviations from 1.9.0](#known-deviations-from-ocsf-190) listed below |
+| Schema | ad hoc | OCSF 1.10.0 API Activity shape, with the [deviations](#known-deviations-from-ocsf-1100) listed below |
 
 The engine produces the decision; this sink makes it portable and verifiable
 offline, without the engine having to own a schema. The record format is
@@ -51,10 +51,9 @@ conformance vectors.
   `authority_uid`, `prev_event` (the predecessor's uid, `type_uid` and
   fingerprint), `fingerprint` (SHA-256 over the JCS canonical bytes of the
   whole event minus `fingerprint` and `signatures`) and, with a key,
-  `signatures`. The signature bytes and the key id ride at
-  `unmapped.signature_b64` / `unmapped.signature_key_id` until
-  [ocsf-schema#1709](https://github.com/ocsf/ocsf-schema/pull/1709) gives
-  them a schema home.
+  `signatures` (a `digital_signature` carrying the signature bytes in
+  `value`). The key id rides at `unmapped.signature_key_id`, since
+  `digital_signature` has no key-id member.
 
 ## Wiring
 
@@ -190,7 +189,8 @@ A verifier needs the emitted JSON, the authority's public key, and this
 rule, which [`src/sign.rs`](src/sign.rs) implements as `signing_input`:
 
 1. Remove `attestation_list[0].fingerprint` and `.signatures`.
-2. Remove `unmapped.signature_b64` and `unmapped.signature_key_id`, and
+2. Remove `unmapped.signature_key_id`, `unmapped.signature_b64` (where
+   records emitted under OCSF 1.9.0 carry the signature bytes), and
    `unmapped` itself if that leaves it empty.
 3. Serialize per RFC 8785: keys in UTF-16 code-unit order, compact,
    floats in the ES6 `Number::toString` form (`1.0` is `1`, `1e21` is
@@ -204,9 +204,9 @@ rule, which [`src/sign.rs`](src/sign.rs) implements as `signing_input`:
    that will not match. Python, JavaScript and Go round correctly; a Rust
    verifier needs `serde_json`'s `float_roundtrip` feature, which this
    workspace enables.
-4. SHA-256 of those bytes is `fingerprint.value`; the DSSE signature
-   verifies over `"DSSEv1" SP 31 SP application/vnd.ocsf.event+json SP
-   LEN(bytes) SP bytes`.
+4. SHA-256 of those bytes is `fingerprint.value`; the DSSE signature in
+   `signatures[0].value` verifies over `"DSSEv1" SP 31 SP
+   application/vnd.ocsf.event+json SP LEN(bytes) SP bytes`.
 
 Because `prev_event` and the attestation's own identity are inside the
 hashed bytes, a spliced, reordered or renumbered record changes its own
@@ -241,9 +241,9 @@ The `emits_required_ocsf_base_fields` test checks structural conformance
 only; validation against the published OCSF schema is not part of this
 crate.
 
-## Known deviations from OCSF 1.9.0
+## Known deviations from OCSF 1.10.0
 
-Checked against the OCSF 1.9.0 `api_activity` event, `actor`, `user`,
+Checked against the OCSF 1.10.0 `api_activity` event, `actor`, `user`,
 `ai_agent`, `ai_model`, `message_context`, `delegation`, `api`, and
 `dictionary`. The emitted records have these deviations:
 
