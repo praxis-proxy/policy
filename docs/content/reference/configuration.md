@@ -486,14 +486,16 @@ indirection and the timestamped directory behind it are relative symlinks within
 the mount. An absolute link is refused even when its target is inside the
 directory; make it relative. `base_dir` may itself be a symlink.
 
-Two notes apply wherever the walk replaces `openat2`: every platform but Linux,
-and a Linux kernel without `openat2`. The walk holds one descriptor per
-component of the reference until the file is open, so a very deep reference
-needs that many free descriptors under `RLIMIT_NOFILE`. On platforms other than
-Linux each directory on the way is also opened for reading, so it needs read
-permission and not only search (execute) permission; a search-only directory
-(mode `0111`) fails with a backend error there. On Linux the intermediate
-directories are opened as `O_PATH` handles and need only search permission.
+Two notes apply wherever the walk is used: on platforms with no confined open of
+their own, such as macOS and Windows; on a Linux kernel without `openat2`; and
+on Linux under a seccomp filter that refuses `openat2` with `EPERM`, as some
+container sandboxes do. The walk holds one descriptor per component of the
+reference until the file is open, so a very deep reference needs that many free
+descriptors under `RLIMIT_NOFILE`. On Linux the directories on the way are
+opened as `O_PATH` handles and need only search (execute) permission. Where
+there is no `O_PATH`, as on macOS, each is opened for reading instead, so it
+needs read permission too; a search-only directory (mode `0111`) fails with a
+backend error there.
 
 `file` covers Kubernetes Secret volumes, CSI-projected secrets, container
 secret mounts, and a Vault Agent sidecar templating to disk, so a
