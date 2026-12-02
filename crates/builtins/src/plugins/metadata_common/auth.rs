@@ -128,7 +128,7 @@ impl SharedSecretAuth {
     pub(crate) fn generation(&self, snapshot: &SecretSnapshot) -> Option<u64> {
         self.secret
             .get()
-            .filter(|secret| secret.tracks_rotation())
+            .filter(|secret| snapshot.tracks_rotation() && secret.tracks_rotation())
             .map(|_| snapshot.generation())
     }
 
@@ -228,9 +228,39 @@ const fn auth_failed() -> CalloutFailure {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
+    use std::sync::Arc;
+
+    use praxis_policy_core::secrets::{
+        SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
+        SecretProviderRegistry, SecretStore,
+    };
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_untracked_snapshot_cannot_borrow_a_current_rotation_guarantee() {
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(AliasedFactory));
+        let config = serde_yaml::from_str(
+            "providers:\n  p: { kind: aliased }\nvalues:\n  v: { provider: p, ref: r }\n",
+        )
+        .expect("aliased configuration");
+        let store = SecretStore::resolve(&config, &registry)
+            .await
+            .expect("aliased store");
+        let snapshot = store.secret("v").expect("aliased value").snapshot();
+        let current = resolved(bearer(), "alias");
+        assert_eq!(
+            current.generation(&current.snapshot().expect("tracked snapshot")),
+            Some(0)
+        );
+        assert_eq!(
+            current.generation(&snapshot),
+            None,
+            "a captured untracked value remains uncacheable after a provider upgrade"
+        );
+    }
 
     #[test]
     fn each_scheme_attaches_its_credential() {
@@ -419,6 +449,31 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct AliasedFactory;
+
+    impl SecretProviderFactory for AliasedFactory {
+        fn kind(&self) -> &str {
+            "aliased"
+        }
+
+        fn build(&self, _: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+            Ok(Arc::new(Aliased))
+        }
+    }
+
+    struct Aliased;
+
+    #[async_trait::async_trait]
+    impl SecretProvider for Aliased {
+        async fn get_secret(&self, _: &str) -> Result<Zeroizing<String>, SecretError> {
+            Ok(Zeroizing::new("alias".to_owned()))
+        }
+
+        fn tracks_rotation(&self) -> bool {
+            false
+        }
+    }
 
     impl SharedSecretAuth {
         fn attach(&self, url: &str) -> Result<HttpRequest, CalloutFailure> {

@@ -140,6 +140,23 @@ const SAFE_HEADERS: &[&str] = &[
     "x-request-id",
 ];
 
+/// Whether [`HttpRequest`]'s `Debug` output prints the value of `header`.
+///
+/// A caller that writes a credential under an operator-chosen header name
+/// checks it here, at config load, so the value is never printed.
+///
+/// ```
+/// use praxis_policy_core::http::header_shown_in_debug;
+///
+/// assert!(header_shown_in_debug("X-Request-Id"));
+/// assert!(!header_shown_in_debug("authorization"));
+/// ```
+pub fn header_shown_in_debug(header: &str) -> bool {
+    SAFE_HEADERS
+        .iter()
+        .any(|safe| safe.eq_ignore_ascii_case(header))
+}
+
 impl std::fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct RedactedHeaders<'a>(&'a HeaderMap);
@@ -156,7 +173,7 @@ impl std::fmt::Debug for HttpRequest {
 
         impl fmt::Debug for RedactedEntry<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if SAFE_HEADERS.contains(&self.0.as_str()) {
+                if header_shown_in_debug(self.0.as_str()) {
                     let val = self
                         .1
                         .get(self.0)

@@ -561,10 +561,10 @@ rather than a last-one-wins.
 Shape is checked at load: a value naming an undeclared provider fails
 against the document, without contacting a backend.
 
-Every declared value is read during `PolicyEngine::initialize()`, before
-any plugin initializes. A value that cannot be read stops startup. A
-credential that has never resolved once has no last-good to serve, so
-there is no degraded state to start in.
+`PolicyEngine::initialize()` resolves declarations that have not already been
+read by `reload_secrets_with_key`, before any plugin initializes. A value that
+cannot be read stops startup. A credential that has never resolved has no
+last-good value to serve.
 
 After startup the host decides when to re-read, by calling
 `refresh_secrets()`. Nothing in the engine spawns a ticker: a task binds
@@ -574,15 +574,27 @@ process that never rotates a credential and never says so.
 
 A value that fails to re-read keeps its last-good bytes, so a backend
 outage after startup degrades to a possibly-stale credential rather than
-to none. The returned report names every failure. The interval a host
-picks is therefore the upper bound on how long a revoked credential
-stays in use.
+to none. The report omits pending failures superseded by a newer outcome
+for the same binding. Failures that remain current are reported and keep
+the provider unhealthy. Use `refresh_secrets_with_status()` when completeness
+is required: its outcome carries the expected binding count from the same
+store that produced the report. Require both `outcome.is_complete()` and
+`outcome.is_ok()` to confirm successful reads for every selected binding.
+When no store has been resolved, `expected_bindings()` is `None` and the
+outcome is incomplete. The report-only `refresh_secrets()` API remains
+available; its `is_ok()` means that no failures were reported.
+
+The interval sets the time between refresh attempts. Failed or missing reads
+retain the last-good credential for as long as those failures continue. A host
+requiring a staleness limit must enforce one using provider health.
 
 `PolicyEngine::secrets_last_success(provider)` is the staleness signal to
 alarm on: the gap between it and now is how long the credentials in memory
 have gone unconfirmed against the backend. It is kept across a failure, so a
 provider that has been failing for an hour still reports the success from
-before it started failing.
+before it started failing. Freshness uses the oldest confirmation supplying the
+current bindings. An old-store refresh cannot advance a new binding's
+confirmation, and a later full refresh can advance the replacement set.
 
 `PolicyEngine::secrets_health(provider)` answers the other questions, as three
 variants: `Uninitialized` (no store resolved, so nothing is being refreshed),
@@ -593,26 +605,83 @@ flag is the fourth condition: it separates a provider failing right now from one
 that is healthy. The last failure is kept after recovery, so a flapping provider
 stays visible as one.
 
-A consumer that has to act on rotation rather than just read the new bytes
-reads `SecretRef::snapshot()`, which returns the value and its generation from
-one load, and rebuilds whatever it built when a later snapshot reports a higher
-generation. Reading `get()` and `generation()` separately can straddle a
-refresh and pair old bytes with the new generation, and nothing moves the
-generation again until the value changes once more.
+During reload, a later confirmation of one binding cannot clear an outage that
+occurred while another replacement binding was being read. A complete set of
+reads started after the outage can establish recovery.
+
+A consumer that has to act on rotation reads `SecretRef::snapshot()`, which
+returns the value, generation, and rotation guarantee together. Reuse derived
+state only when `SecretSnapshot::tracks_rotation()` is true, and rebuild it
+when a later snapshot's generation changes. When false, the value may name a
+credential held elsewhere that changes without changing the stored bytes, so
+its generation cannot identify reusable state. Reading value and generation
+separately can straddle a refresh and pair old bytes with the new generation.
+
+Reload can change a retained binding's rotation guarantee when its provider
+changes. The generation advances and rotation observers run when either the
+value or its guarantee changes, including a provider change that returns the
+same bytes. Read the current guarantee rather than keeping its startup value.
+
+Observer panics do not interrupt publication or later notifications. The store
+reports them after committed writes and outside publication locks, so a later
+cancelled refresh cannot lose diagnostics for values it already published.
 
 ### Secrets and reload
 
-Secrets are resolved once, during `initialize()`. A reload whose `secrets:`
-block differs from the resolved one is refused, naming the declaration that
-changed, and the running configuration and its credentials keep serving.
-Adding, removing, or repointing a declaration therefore takes a restart.
+Synchronous `load_config` refuses a changed `secrets:` block once a store has
+been resolved — including after `reload_secrets_with_key` installs one before
+`initialize()`. The running document and credentials remain installed. The
+block can still change while the engine is uninitialized *and* no store has
+been resolved, because `initialize()` reads whatever document is loaded.
 
-Rotating the bytes behind an existing reference is unaffected: that is what
-`refresh_secrets()` is for, and the reference does not change.
+Use `PolicyEngine::reload_secrets(SecretsConfig)` to apply secret declarations
+without replacing policy or plugins. New and changed bindings resolve before
+publication; a failed read leaves the whole replacement unapplied. Provider
+settings changes rebuild that provider. The store and its capture settings
+publish together: a completed refresh of the replacement store cannot precede
+publication of those settings. Unchanged bindings retain their cells,
+so existing `SecretRef` handles see later refreshes without resetting their
+generations. Handles for a removed or repointed binding stay on their old
+binding. Plugins acquire handles during `initialize_with`, which secret reload
+does not rerun. Initialize a new engine with the replacement declarations to
+start its plugins with replacement handles. Assertions evaluated with the
+replacement store use its resolved values as soon as it is published, including
+while retained handles are being updated.
 
-A host that reloads by constructing a new engine, loading the document into it,
-and calling `initialize()` sees none of this, since nothing is resolved yet at
-load time.
+```rust
+use praxis_policy::SecretsConfig;
+
+let replacement: SecretsConfig = serde_yaml::from_str(r"
+providers:
+  local: { kind: file, base_dir: /etc/ppe }
+values:
+  service_key: { provider: local, ref: service.key }
+")?;
+engine.reload_secrets(replacement).await?;
+```
+
+The provenance-key selection is retained. To add and select a new key in one
+operation, call `reload_secrets_with_key` with the replacement block and
+`ContentKeySource::Secret("new_key")`. Selecting a key leaves
+`capture_content_provenance` unchanged. With capture enabled, named
+keys require a RustCrypto build: FIPS rejects them even when the secret is
+declared and at least 32 bytes long. That FIPS refusal does not apply with
+capture disabled. `ContentKeySource::Unkeyed` explicitly selects plain
+SHA-256; `Secret("unkeyed")` is refused because that name is reserved. Capture
+mode remains unchanged. See [content provenance](auditing.md#content-provenance).
+
+Secret reload requires a loaded document. Before initialization, ordinary
+`reload_secrets` defers reads if no store has been resolved.
+`reload_secrets_with_key`
+always resolves and validates the replacement, including before initialization.
+Cancellation, invalid key material or a concurrent configuration change refuse
+the replacement. Policy annotations, plugin identities and state, rate-limit
+overrides, factory context and audit counters survive the operation. Policy or
+plugin changes require the host's configuration-loading workflow; this API
+accepts secret material and key selection only.
+
+Rotating bytes behind an existing reference still uses `refresh_secrets()`.
+No declaration changes on that path.
 
 ### Reading a secret from a plugin
 
