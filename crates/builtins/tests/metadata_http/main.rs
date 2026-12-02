@@ -556,6 +556,84 @@ async fn a_rotated_secret_is_used_at_once_and_its_old_answers_are_not() {
 }
 
 #[tokio::test]
+async fn changing_provider_kind_updates_cache_rotation_guarantees() {
+    for active in [true, false] {
+        let secrets = SecretDir::new("alias");
+        let policy = secrets.policy_from(CACHE_POLICY);
+        let body = if active {
+            r#"{"active":true}"#
+        } else {
+            r#"{"active":false}"#
+        };
+        let http = upstream("application/json", body);
+        let engine = engine(&policy, &http).await;
+        for _ in 0..2 {
+            let result = evaluate(&engine, subject("alice")).await;
+            assert_eq!(
+                result.continue_processing, active,
+                "the upstream result controls authorization"
+            );
+        }
+        assert_eq!(
+            http.call_count(),
+            1,
+            "a tracking provider permits cache reuse"
+        );
+        let aliased = policy.replace(
+            &format!("local: {{ kind: file, base_dir: {} }}", secrets.0.display()),
+            "local: { kind: aliased }",
+        );
+        let changed: praxis_policy_core::config::PolicyConfig =
+            serde_yaml::from_str(&aliased).expect("replacement config");
+        engine
+            .reload_secrets(changed.secrets)
+            .await
+            .expect("provider downgrade");
+        for calls in 2..=3 {
+            let result = evaluate(&engine, subject("alice")).await;
+            assert_eq!(result.continue_processing, active);
+            if active {
+                assert_eq!(
+                    disposition(&result),
+                    MetadataCacheDisposition::Disabled,
+                    "an alias cannot identify a credential generation"
+                );
+            }
+            assert_eq!(
+                http.call_count(),
+                calls,
+                "a downgrade bypasses cached answers despite unchanged bytes"
+            );
+        }
+        let restored: praxis_policy_core::config::PolicyConfig =
+            serde_yaml::from_str(&policy).expect("restored config");
+        engine
+            .reload_secrets(restored.secrets)
+            .await
+            .expect("provider upgrade");
+        let result = evaluate(&engine, subject("alice")).await;
+        assert_eq!(result.continue_processing, active);
+        if active {
+            assert_eq!(
+                disposition(&result),
+                MetadataCacheDisposition::Miss,
+                "an upgrade cannot revive the old generation's cache entries"
+            );
+        }
+        let result = evaluate(&engine, subject("alice")).await;
+        assert_eq!(result.continue_processing, active);
+        if active {
+            assert_eq!(disposition(&result), MetadataCacheDisposition::Hit);
+        }
+        assert_eq!(
+            http.call_count(),
+            4,
+            "the new tracked generation may be cached"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_refused_credential_drops_what_it_fetched() {
     let secrets = SecretDir::new("token");
     let http = Arc::new(
