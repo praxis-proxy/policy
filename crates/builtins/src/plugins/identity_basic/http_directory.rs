@@ -110,8 +110,11 @@ pub struct HttpUserConfig {
     #[serde(default, deserialize_with = "present", skip_serializing)]
     client_key: Option<IgnoredAny>,
 
-    /// Bound on connection establishment alone. Left to the transport when
-    /// omitted.
+    /// Bound on connection establishment alone, passed to the host transport
+    /// as a hint it must honor. Left to the transport when omitted.
+    ///
+    /// The bundled `HyperTransport` does not read the per-request value; set
+    /// its bound with `HyperTransport::with_connect_timeout` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout_secs: Option<u64>,
 
@@ -435,7 +438,9 @@ impl HttpUserDirectory {
         // malformed expiry is a failure rather than a cacheable refusal.
         let expires_at = match object.remove(&self.config.expires_at_field) {
             None => None,
-            Some(Value::String(text)) => Some(
+            // RFC 3339 is ASCII throughout, but the parser alone also takes a
+            // U+2212 offset sign; anything else falls to the arm below.
+            Some(Value::String(text)) if text.is_ascii() => Some(
                 DateTime::parse_from_rfc3339(&text)
                     .map(|at| at.with_timezone(&Utc))
                     .map_err(|_unparsed| {
@@ -445,8 +450,8 @@ impl HttpUserDirectory {
                         ))
                     })?,
             ),
-            // Null included: an expiry that is present and unreadable must not
-            // read as "never expires".
+            // Null and non-ASCII text included: an expiry that is present and
+            // unreadable must not read as "never expires".
             Some(_) => {
                 return Err(DirectoryError::Malformed(format!(
                     "`{}` is not an RFC 3339 timestamp",

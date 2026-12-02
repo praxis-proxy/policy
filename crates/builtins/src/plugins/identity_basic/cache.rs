@@ -189,13 +189,13 @@ impl CredentialDirectory for CachingDirectory {
         services: &dyn HostServices,
     ) -> Result<Option<UserRecord>, DirectoryError> {
         let key = self.key_of(credential)?;
-        let now = self.now_ms();
+        let began = self.now_ms();
 
-        if let Some(entry) = get(&self.hits, &key, now) {
+        if let Some(entry) = get(&self.hits, &key, || self.now_ms()) {
             return Ok(entry.record);
         }
         if self.config.negative_ttl_secs > 0
-            && let Some(entry) = get(&self.misses, &key, now)
+            && let Some(entry) = get(&self.misses, &key, || self.now_ms())
         {
             return Ok(entry.record);
         }
@@ -207,7 +207,7 @@ impl CredentialDirectory for CachingDirectory {
         // a lookup slower than its TTL would be stored already expired.
         let stored_at = self.now_ms();
 
-        let (map, capacity, lifetime_ms) = match &answer {
+        match &answer {
             Some(record) => {
                 let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
                 let Some(lifetime_ms) = lifetime_within_expiry(ttl_ms, record) else {
@@ -216,23 +216,36 @@ impl CredentialDirectory for CachingDirectory {
                     // renewed it.
                     return Ok(answer);
                 };
-                (&self.hits, self.config.max_entries, lifetime_ms)
+                // Held across the store, so a refusal cannot land between the
+                // check and the put. A refusal stored since this lookup began
+                // is the newer answer; storing the acceptance over it would
+                // serve a disabled credential past `ttl_secs`.
+                let Ok(misses) = self.misses.read() else {
+                    return Ok(answer);
+                };
+                if refused_since(&misses, &key, began) {
+                    tracing::debug!("acceptance not cached: a newer refusal is held");
+                    return Ok(answer);
+                }
+                put(
+                    &self.hits,
+                    self.config.max_entries,
+                    key,
+                    stored_at.saturating_add(lifetime_ms),
+                    Some(record),
+                    stored_at,
+                );
             },
-            None if self.config.negative_ttl_secs > 0 => (
+            None if self.config.negative_ttl_secs > 0 => put(
                 &self.misses,
                 self.config.max_negative_entries,
-                self.config.negative_ttl_secs.saturating_mul(1000),
+                key,
+                stored_at.saturating_add(self.config.negative_ttl_secs.saturating_mul(1000)),
+                None,
+                stored_at,
             ),
-            None => return Ok(answer),
-        };
-        put(
-            map,
-            capacity,
-            key,
-            stored_at.saturating_add(lifetime_ms),
-            answer.as_ref(),
-            stored_at,
-        );
+            None => {},
+        }
         Ok(answer)
     }
 
@@ -304,6 +317,8 @@ struct Entry {
     expires_at_ms: u64,
     /// `None` for a credential the directory refused.
     record: Option<UserRecord>,
+    /// Milliseconds since the cache was built, when this was stored.
+    stored_at_ms: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -338,9 +353,12 @@ fn lifetime_within_expiry(ttl_ms: u64, record: &UserRecord) -> Option<u64> {
 /// Expired entries are left for `put` to clear, so a read never takes the
 /// write lock. The record's own expiry is checked against the wall clock as
 /// well as the monotonic deadline: a forward clock step can pass it first,
-/// and the next request must then ask the service again.
-fn get(map: &RwLock<Shelf>, key: &[u8; 32], now: u64) -> Option<Entry> {
+/// and the next request must then ask the service again. `now_ms` is read
+/// only once the guard is held, so a wait for the lock cannot serve an entry
+/// past its deadline.
+fn get(map: &RwLock<Shelf>, key: &[u8; 32], now_ms: impl Fn() -> u64) -> Option<Entry> {
     let guard = map.read().ok()?;
+    let now = now_ms();
     let entry = guard.entries.get(key)?;
     let record_live = entry
         .record
@@ -387,8 +405,17 @@ fn put(
         Entry {
             expires_at_ms,
             record: record.cloned(),
+            stored_at_ms: now,
         },
     );
+}
+
+/// Whether `misses` holds a refusal for `key` stored at or after `since_ms`.
+fn refused_since(misses: &Shelf, key: &[u8; 32], since_ms: u64) -> bool {
+    misses
+        .entries
+        .get(key)
+        .is_some_and(|entry| entry.stored_at_ms >= since_ms)
 }
 
 #[cfg(test)]
@@ -398,7 +425,7 @@ mod tests {
 
     use chrono::{TimeDelta, Utc};
 
-    use super::{Entry, Shelf, get, put};
+    use super::{Entry, Shelf, get, put, refused_since};
     use crate::plugins::identity_basic::directory::{StoredVerifier, UserRecord};
 
     #[test]
@@ -412,8 +439,42 @@ mod tests {
         put(&shelf, 4, [1; 32], 60_000, Some(&expired), 0);
 
         assert!(
-            get(&shelf, &[1; 32], 10).is_none(),
+            get(&shelf, &[1; 32], || 10).is_none(),
             "a record past its own expiry must miss while its monotonic deadline is ahead"
+        );
+    }
+
+    #[test]
+    fn a_read_takes_its_clock_after_the_guard() {
+        let shelf = RwLock::new(Shelf::default());
+        put(&shelf, 4, [1; 32], 100, None, 0);
+
+        assert!(
+            get(&shelf, &[1; 32], || 99).is_some(),
+            "an entry before its deadline is live"
+        );
+        assert!(
+            get(&shelf, &[1; 32], || 100).is_none(),
+            "the deadline is judged on the clock read under the guard"
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_stored_since_the_lookup_began_counts() {
+        let shelf = RwLock::new(Shelf::default());
+        put(&shelf, 4, [1; 32], 1_000, None, 50);
+        let held = shelf.read().map(|guard| {
+            (
+                refused_since(&guard, &[1; 32], 50),
+                refused_since(&guard, &[1; 32], 51),
+                refused_since(&guard, &[2; 32], 0),
+            )
+        });
+
+        assert!(
+            matches!(held, Ok((true, false, false))),
+            "a refusal stored at or after the start is newer, one before it is not, and \
+             another key's refusal never counts, got {held:?}"
         );
     }
 
