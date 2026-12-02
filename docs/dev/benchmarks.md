@@ -35,6 +35,7 @@ never inside Criterion iters. Compile cost matters at load, not per request.
 | `memory` | Memory | Session taint; policy-size decision sweep; optional dhat |
 | `heap_profile` | Memory (bytes) | Per-decision alloc + policy-size footprint (`dhat-heap`) |
 | `dpop` | Time — `DPoP` proof check | What `DPoP` adds to a request: the proof check, and recording its `jti` in the in-memory replay store |
+| `basic_verify` | Time — `identity/basic` per request | Credential decode, the `.htpasswd` index probe at two directory sizes, and the password verify per hashing scheme, for a known user and an unknown one |
 
 Criterion’s console/HTML report mean / median / slope. It does **not** print
 p95/p99 by default. Benches use `SamplingMode::Flat` so each sample runs the
@@ -203,6 +204,37 @@ access token (praxis-proxy/policy#204). Captured 2026-10-17 with
 The ES256 signature check dominates. The cost applies only to issuers with
 `dpop.mode` set to `optional` or `required`, and only to bound tokens; with the
 default `off` there is none.
+
+### Basic credential check
+
+What `identity/basic` costs on every request. Basic has no session, so the
+password is verified on each one. Captured 2026-12-01 with
+`cargo bench -p ppe-benches --bench basic_verify` on an Apple M5 Max (18 cores,
+64 GiB, macOS 27.2.1), `rustc` 1.96.0, against the `.htpasswd` backend.
+
+| Benchmark | Median | What it measures |
+|---|---|---|
+| `basic/decode` | 0.12 µs | Base64 decode, split, and NFC normalisation of one header payload |
+| `basic/lookup/hit/100` | 0.09 µs | Index probe and record clone, 100 users |
+| `basic/lookup/hit/100000` | 0.09 µs | The same, 100,000 users |
+| `basic/lookup/miss/100000` | 0.08 µs | Probe for an unknown user, 100,000 users |
+| `basic/verify/sha512crypt_rounds_5000/hit` | 0.69 ms | sha512crypt at the glibc default |
+| `basic/verify/argon2id_m19456_t2/hit` | 9.7 ms | argon2id at the OWASP minimum (19 MiB, 2 passes) |
+| `basic/verify/sha512crypt_rounds_100000/hit` | 13.7 ms | sha512crypt at a hardened round count |
+| `basic/verify/bcrypt_cost_10/hit` | 40.5 ms | bcrypt at cost 10 |
+| `basic/verify/bcrypt_cost_12/hit` | 161.6 ms | bcrypt at cost 12, the common recommendation |
+
+Each `verify` row runs on the blocking pool under the directory's concurrency
+cap, as a request does. Its `miss` twin, an unknown user verified against the
+dummy, came within 2% of the hit for every scheme (argon2id 9.8 ms, bcrypt 12
+161.7 ms). That is the property the single-cost-profile rule exists for: a miss
+is not observably cheaper than a hit. The probe is flat across directory sizes,
+so the work factor is the entire per-request cost: decode and lookup together
+are about 0.2 µs, and the slowest verify is roughly 800,000 times that.
+
+Size `max_concurrent_verifications` and the work factor together. At bcrypt
+cost 12 one core verifies about six requests a second, so the default cap of 32
+holds about 5 seconds of CPU work when every slot is busy.
 
 ### CPU profile findings (captured flamegraph)
 
