@@ -129,7 +129,7 @@ auth:
             .json(
                 "/data/app",
                 200,
-                r#"{"data":{"data":{"password":"hunter2"}}}"#,
+                r#"{"data":{"data":{"password":"EXAMPLE_PASSWORD"}}}"#,
             );
         let registry = registry_with_vault(Arc::new(http));
         let config: SecretsConfig = serde_yaml::from_str(
@@ -156,7 +156,7 @@ values:
             .expect("resolve");
         assert_eq!(
             store.value("session_password").expect("bound").as_str(),
-            "hunter2"
+            "EXAMPLE_PASSWORD"
         );
     }
 }

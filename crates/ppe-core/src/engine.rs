@@ -968,6 +968,12 @@ struct RuntimeSnapshot {
 
     /// Whether any named route uses a glob selector.
     declares_glob_named_routes: bool,
+
+    /// The secret store published with this snapshot.
+    ///
+    /// In-flight assertions retain their bindings after a reload. Refreshes
+    /// still update values whose provider and reference are unchanged.
+    secrets: Option<Arc<crate::secrets::SecretStore>>,
 }
 
 impl RuntimeSnapshot {
@@ -1099,13 +1105,23 @@ pub struct PolicyEngine {
     initializations_in_flight: AtomicUsize,
 
     /// Monotonic config-generation counter. Bumped every time the runtime
-    /// snapshot is swapped (factory mutation, config (re)load, plugin
-    /// register/unregister). External orchestrators (praxis-policy-apl-runtime's dispatch
-    /// plan cache) pair their cached values with the generation seen at
-    /// build time; a generation mismatch on lookup signals "evict + rebuild."
-    /// Starts at 0; first snapshot publish (empty registry) leaves it at 0,
-    /// so callers can use 0 as a "never observed" sentinel.
+    /// snapshot is swapped for registry, policy, or plugin changes. External
+    /// orchestrators (praxis-policy-apl-runtime's dispatch plan cache) pair
+    /// their cached values with the generation seen at build time; a
+    /// generation mismatch on lookup signals "evict + rebuild." Starts at 0;
+    /// first snapshot publish (empty registry) leaves it at 0, so callers can
+    /// use 0 as a "never observed" sentinel.
+    ///
+    /// Secret-only reloads bump [`Self::secrets_revision`] instead, so APL
+    /// route override instances keep their accumulated state.
     generation: AtomicU64,
+
+    /// Monotonic secret-publication counter. Bumped by
+    /// [`Self::reload_secrets`] / [`Self::reload_secrets_with_key`] when a
+    /// replacement store is installed. Concurrent secret reloads compare this
+    /// (with the published store pointer) without invalidating
+    /// `config_generation`-keyed caches.
+    secrets_revision: AtomicU64,
 
     /// Serialises writers on `runtime`. Every mutation is a load, clone,
     /// store, so the lock has to span the whole sequence: a writer that clones
@@ -1159,13 +1175,6 @@ pub struct PolicyEngine {
     /// reason: which backends exist is a property of how the binary was built,
     /// not of the document it loaded.
     secret_providers: std::sync::OnceLock<crate::secrets::SecretProviderRegistry>,
-
-    /// Every declared value, resolved.
-    ///
-    /// Populated by `initialize()` before any plugin initializes, so a plugin
-    /// that reads a secret finds one. Empty when the document declares none,
-    /// which costs nothing and keeps every read site free of an `Option`.
-    secrets: std::sync::OnceLock<Arc<crate::secrets::SecretStore>>,
 
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
@@ -1243,8 +1252,8 @@ fn warn_on_inactive_settings(cfg: &PolicyConfig) {
 /// Refuse a reload whose `secrets:` block is not the one the resolved values
 /// came from.
 ///
-/// Values are read once, during `initialize`, so a document declaring anything
-/// else describes bindings the process does not have: a value it never read, a
+/// Synchronous loading does not resolve changed secret declarations. A
+/// different block can describe a value the process never read, a
 /// reference it is not refreshing, a provider it never built. Applying the rest
 /// of such a document would leave the engine serving policy from one document
 /// against credentials from another, and `refresh_secrets` re-reading the
@@ -1260,16 +1269,20 @@ fn warn_on_inactive_settings(cfg: &PolicyConfig) {
 fn refuse_changed_secrets(
     resolved: Option<&crate::secrets::SecretStore>,
     incoming: &PolicyConfig,
+    document_installed: bool,
 ) -> Result<(), Box<PluginError>> {
     let empty = crate::secrets::SecretsConfig::default();
     let baseline = resolved.map_or(&empty, crate::secrets::SecretStore::declared);
     let Some(change) = baseline.first_difference(&incoming.secrets) else {
         return Ok(());
     };
-    let message = format!(
-        "the `secrets:` block changed after secret resolution: {change}. Secrets are resolved \
-         once, during initialize(), so applying this takes a restart"
-    );
+    let guidance = if document_installed {
+        "Apply the change with reload_secrets(), or restart the process"
+    } else {
+        "Restart with the document loaded before initialize()"
+    };
+    let message =
+        format!("the `secrets:` block changed after secret resolution: {change}. {guidance}");
     // Logged as well as returned: a host that reports a failed reload as one
     // line loses which declaration caused it.
     warn!("{message}");
@@ -1285,17 +1298,74 @@ fn config_load_during_initialization() -> Box<PluginError> {
     })
 }
 
+/// A retryable reload conflict after the installed configuration changed.
+fn config_changed_during_secret_resolution() -> Box<PluginError> {
+    Box::new(PluginError::Config {
+        message: "config changed while secrets were being resolved; retry the reload".to_owned(),
+    })
+}
+
+// Identical declarations can still belong to different publications. Reload
+// must detect a replaced baseline even when its configuration is unchanged.
+fn same_published_store(
+    left: Option<&Arc<crate::secrets::SecretStore>>,
+    right: Option<&Arc<crate::secrets::SecretStore>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
+/// Prepare the selected key from the replacement's validated binding.
+fn reloaded_content_key(
+    source: Option<crate::config::ContentKeySource<'_>>,
+    resolved: Option<&crate::secrets::store::ReloadedSecrets>,
+) -> Result<Option<crate::hooks::payload::ContentKey>, Box<PluginError>> {
+    use crate::config::ContentKeySource;
+    use crate::hooks::payload::{ContentKey, MIN_CONTENT_KEY_BYTES};
+
+    let name = match source {
+        None => return Ok(None),
+        Some(ContentKeySource::Unkeyed) => return Ok(Some(ContentKey::Unkeyed)),
+        Some(ContentKeySource::Secret(name)) => name,
+    };
+    let resolved = resolved.ok_or_else(|| missing_reloaded_content_key(name))?;
+    let len = resolved
+        .len_after_publish(name)
+        .ok_or_else(|| missing_reloaded_content_key(name))?;
+    if len < MIN_CONTENT_KEY_BYTES {
+        return Err(config_error(format!(
+            "engine_settings.content_provenance_key `{name}`: the content provenance key \
+             is {len} bytes; it needs at least {MIN_CONTENT_KEY_BYTES}",
+        )));
+    }
+    let secret = resolved
+        .secret_with_staged(name)
+        .ok_or_else(|| missing_reloaded_content_key(name))?;
+    // Staged bytes are visible through the handle immediately; the shared cell
+    // catches up after `apply_staged_cells` without exposing them to the old
+    // runtime first.
+    Ok(Some(ContentKey::Keyed(secret)))
+}
+
+fn missing_reloaded_content_key(name: &str) -> Box<PluginError> {
+    Box::new(PluginError::Config {
+        message: format!(
+            "engine_settings.content_provenance_key names `{name}`, which the reloaded \
+             `secrets:` block does not resolve"
+        ),
+    })
+}
+
 /// The content provenance key a config calls for, from the secrets resolved
 /// so far.
 ///
-/// `store` is `None` before the first `initialize`, and a named key then waits
-/// for `initialize` to attach it.
+/// Without a resolved store, a named key waits for initialization.
 ///
-/// The refusal for a key the store does not hold is a backstop. Validation
-/// rejects a key naming a value `secrets.values` does not declare, and
-/// [`refuse_changed_secrets`] keeps the block from changing after startup, so
-/// reaching it means those two checks disagree. Erroring rather than asserting
-/// keeps a future edit to either one from digesting nothing with no sign.
+/// A named key missing from the resolved store is an error even if config
+/// validation accepted its declaration.
 fn content_key_for(
     cfg: &PolicyConfig,
     store: Option<&crate::secrets::SecretStore>,
@@ -1314,9 +1384,9 @@ fn content_key_for(
     let Some(secret) = store.secret(name) else {
         return Err(Box::new(PluginError::Config {
             message: format!(
-                "engine_settings.content_provenance_key names `{name}`, which was not resolved \
-                 when the engine started. Secrets are read once, at startup, so adding or \
-                 renaming one takes a restart"
+                "engine_settings.content_provenance_key names `{name}`, which is not in the \
+                 installed secret store. Declare it under `secrets.values` and call \
+                 reload_secrets(), or restart the process"
             ),
         }));
     };
@@ -1569,6 +1639,7 @@ fn snapshot_from_config(
     content_key: Option<crate::hooks::payload::ContentKey>,
     factory_context: &crate::factory::FactoryContext,
     step_overrides: StepOverrides,
+    secrets: Option<Arc<crate::secrets::SecretStore>>,
 ) -> RuntimeSnapshot {
     let mut executor = Executor::new(ExecutorConfig {
         timeout_seconds: policy_config.engine_settings.plugin_timeout,
@@ -1676,6 +1747,7 @@ fn snapshot_from_config(
         declares_assertions,
         http_routes_declaring_assertions,
         declares_glob_named_routes,
+        secrets,
     }
 }
 
@@ -1711,6 +1783,7 @@ impl PolicyEngine {
             declares_assertions: false,
             http_routes_declaring_assertions: Arc::from(Vec::new()),
             declares_glob_named_routes: false,
+            secrets: None,
         };
         Self {
             runtime: arc_swap::ArcSwap::from_pointee(snapshot),
@@ -1729,12 +1802,12 @@ impl PolicyEngine {
             initialized: AtomicBool::new(false),
             initializations_in_flight: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
+            secrets_revision: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
             task_tracker: tokio_util::task::TaskTracker::new(),
             visitors: RwLock::new(Vec::new()),
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
-            secrets: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
         }
     }
@@ -1816,6 +1889,23 @@ impl PolicyEngine {
         self.runtime.load_full()
     }
 
+    fn capture_invocation_runtime(
+        &self,
+        capture: impl Fn(&RuntimeSnapshot) -> crate::executor::InvocationProvenance,
+    ) -> (Arc<RuntimeSnapshot>, crate::executor::InvocationProvenance) {
+        loop {
+            let revision = self.secrets_revision.load(Ordering::Acquire);
+            let snapshot = self.load_runtime();
+            let provenance = capture(&snapshot);
+            // A reload may rewrite an old runtime's retained key after its
+            // snapshot was loaded. Retry that capture against the replacement;
+            // discarded failures must not emit diagnostics.
+            if self.secrets_revision.load(Ordering::Acquire) == revision {
+                return (snapshot, provenance);
+            }
+        }
+    }
+
     /// Take the runtime writer lock, ignoring poisoning. A panic inside a
     /// mutation closure leaves the `ArcSwap` holding whatever was last
     /// published, which is a complete snapshot either way, so there is no
@@ -1891,6 +1981,16 @@ impl PolicyEngine {
     /// a higher generation guarantees visibility of the new snapshot.
     pub fn config_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter used to detect concurrent secret publications.
+    ///
+    /// Distinct from [`Self::config_generation`]: secret-only reloads must not
+    /// evict APL dispatch plans or rebuild route override instances. A higher
+    /// value means another publication was installed; it does not guarantee
+    /// every carried cell already holds its replacement bytes.
+    pub fn secrets_revision(&self) -> u64 {
+        self.secrets_revision.load(Ordering::Acquire)
     }
 
     /// Whether any identity-resolve plugin is configured for a route.
@@ -1985,12 +2085,80 @@ impl PolicyEngine {
     /// Returns `PluginError::Config` when the config fails validation, when a
     /// plugin's `kind` has no registered factory, when a factory rejects the
     /// plugin's config, when initialization is in progress, when the `secrets:`
-    /// block changes after secrets have resolved (which requires a restart), or
+    /// block changes after secrets have resolved (use [`Self::reload_secrets`];
+    /// this path refuses it), or
     /// when a registration conflicts with one already present. The existing
     /// snapshot is left in place, so a failed load does not disturb in-flight
     /// requests.
     pub fn load_config(&self, policy_config: PolicyConfig) -> Result<(), Box<PluginError>> {
         self.load_config_with(policy_config, &crate::factory::FactoryContext::default())
+    }
+
+    /// Replace the loaded document's secret declarations.
+    ///
+    /// Existing policy, plugins and their state remain installed. Bindings
+    /// whose provider and reference are unchanged retain their handles;
+    /// provider settings changes refresh those handles. Changed bindings leave
+    /// existing handles on their previous values. Plugins holding removed or
+    /// repointed handles require a new engine initialized with the replacement
+    /// declarations to receive replacement handles.
+    ///
+    /// Before initialization, reads are deferred to [`Self::initialize`] if
+    /// no store has been resolved. Otherwise, every required read must succeed
+    /// before the replacement takes effect. The current provenance-key
+    /// selection and capture mode are retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Config`] if no document is loaded, declarations
+    /// or the selected key are invalid, a read fails, initialization is in
+    /// progress, or the running configuration changes during resolution.
+    /// Failure and cancellation leave the installed bindings unchanged.
+    ///
+    /// [`PluginError::Config`]: crate::error::PluginError::Config
+    pub async fn reload_secrets(
+        &self,
+        secrets: crate::secrets::SecretsConfig,
+    ) -> Result<(), Box<PluginError>> {
+        self.reload_secrets_with(secrets, None).await
+    }
+
+    /// Replace secret declarations and select their content-provenance key.
+    ///
+    /// A named key must be declared in the replacement block and resolve to at
+    /// least 32 bytes. [`ContentKeySource::Unkeyed`] selects plain SHA-256
+    /// explicitly. The reserved name `unkeyed` cannot be selected as a secret.
+    /// Capture mode and all other configuration remain unchanged. This method
+    /// resolves the replacement before returning, even before initialization.
+    ///
+    /// ```rust
+    /// use praxis_policy_core::config::ContentKeySource;
+    /// use praxis_policy_core::engine::PolicyEngine;
+    /// use praxis_policy_core::secrets::SecretsConfig;
+    ///
+    /// # async fn rotate(engine: &PolicyEngine, replacement: SecretsConfig)
+    /// #     -> Result<(), Box<praxis_policy_core::error::PluginError>> {
+    /// engine.reload_secrets_with_key(
+    ///     replacement,
+    ///     ContentKeySource::Secret("new_key"),
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors from [`Self::reload_secrets`], including a missing or
+    /// undersized selected key. Key selection and secret replacement take
+    /// effect together; neither changes when resolution fails or is cancelled.
+    ///
+    /// [`ContentKeySource::Unkeyed`]: crate::config::ContentKeySource::Unkeyed
+    pub async fn reload_secrets_with_key(
+        &self,
+        secrets: crate::secrets::SecretsConfig,
+        key: crate::config::ContentKeySource<'_>,
+    ) -> Result<(), Box<PluginError>> {
+        self.reload_secrets_with(secrets, Some(key)).await
     }
 
     fn load_config_with(
@@ -2013,8 +2181,13 @@ impl PolicyEngine {
         if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
             return Err(config_load_during_initialization());
         }
-        if self.initialized.load(Ordering::Acquire) || self.secrets.get().is_some() {
-            refuse_changed_secrets(self.secrets.get().map(Arc::as_ref), &policy_config)?;
+        if self.initialized.load(Ordering::Acquire) || self.installed_secrets().is_some() {
+            let document_installed = self.load_runtime().policy_config.is_some();
+            refuse_changed_secrets(
+                self.installed_secrets().as_deref(),
+                &policy_config,
+                document_installed,
+            )?;
         }
         warn_on_dropped_inherited_authentication(&policy_config);
         warn_on_dropped_inherited_rate_limits(&policy_config);
@@ -2055,15 +2228,21 @@ impl PolicyEngine {
         // with initialize() entering or completing while those factories ran.
         let lifecycle = if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
             Err(config_load_during_initialization())
-        } else if self.initialized.load(Ordering::Acquire) || self.secrets.get().is_some() {
-            refuse_changed_secrets(self.secrets.get().map(Arc::as_ref), &policy_config)
+        } else if self.initialized.load(Ordering::Acquire) || self.installed_secrets().is_some() {
+            let document_installed = current.policy_config.is_some();
+            refuse_changed_secrets(
+                self.installed_secrets().as_deref(),
+                &policy_config,
+                document_installed,
+            )
         } else {
             Ok(())
         };
         let registered = lifecycle.and_then(|()| {
             let content_key = if self.initialized.load(Ordering::Acquire) {
                 let empty = crate::secrets::SecretStore::empty();
-                let store = self.secrets.get().map_or(&empty, |s| s.as_ref());
+                let installed = self.installed_secrets();
+                let store = installed.as_deref().unwrap_or(&empty);
                 content_key_for(&policy_config, Some(store))?
             } else {
                 content_key_for(&policy_config, None)?
@@ -2076,6 +2255,7 @@ impl PolicyEngine {
                 content_key,
                 context,
                 Arc::clone(&step_overrides),
+                self.installed_secrets(),
             )));
             // Same generation bump as mutate_runtime — load_config doesn't
             // go through that helper because it has to swap registry + executor
@@ -2098,6 +2278,164 @@ impl PolicyEngine {
         self.clear_routing_cache();
 
         Ok(())
+    }
+
+    async fn reload_secrets_with(
+        &self,
+        secrets: crate::secrets::SecretsConfig,
+        key: Option<crate::config::ContentKeySource<'_>>,
+    ) -> Result<(), Box<PluginError>> {
+        use crate::config::{ContentKeySource, UNKEYED_CONTENT_PROVENANCE};
+
+        if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
+            return Err(config_load_during_initialization());
+        }
+        let seen_generation = self.generation.load(Ordering::Acquire);
+        let seen_secrets_revision = self.secrets_revision.load(Ordering::Acquire);
+        let original = self.load_runtime();
+        let baseline = original.secrets.clone();
+        let mut policy_config = original.policy_config.clone().ok_or_else(|| {
+            config_error("cannot reload secrets before loading a configuration".to_owned())
+        })?;
+        policy_config.secrets = secrets;
+        if let Some(source) = key {
+            policy_config.engine_settings.content_provenance_key = Some(match source {
+                ContentKeySource::Unkeyed => UNKEYED_CONTENT_PROVENANCE.to_owned(),
+                ContentKeySource::Secret(UNKEYED_CONTENT_PROVENANCE) => {
+                    return Err(config_error(
+                        "`unkeyed` is reserved; select ContentKeySource::Unkeyed explicitly"
+                            .to_owned(),
+                    ));
+                },
+                ContentKeySource::Secret(name) => name.to_owned(),
+            });
+        }
+        crate::config::validate_config(&policy_config)?;
+        let defer_reads =
+            key.is_none() && !self.initialized.load(Ordering::Acquire) && baseline.is_none();
+        let mut resolved = if defer_reads {
+            None
+        } else {
+            self.resolve_for_reload(&policy_config, baseline.as_deref())
+                .await?
+        };
+        let mut replacement = (*original).clone();
+        let refresh_guard = if let Some(store) = baseline.as_ref() {
+            Some(store.lock_refresh().await)
+        } else {
+            None
+        };
+        let writer = self.lock_runtime_writer();
+        let validated = (|| {
+            if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
+                return Err(config_load_during_initialization());
+            }
+            let current_store = self.installed_secrets();
+            if self.generation.load(Ordering::Acquire) != seen_generation
+                || self.secrets_revision.load(Ordering::Acquire) != seen_secrets_revision
+                || !same_published_store(baseline.as_ref(), current_store.as_ref())
+                || (defer_reads && self.initialized.load(Ordering::Acquire))
+            {
+                return Err(config_changed_during_secret_resolution());
+            }
+            if defer_reads {
+                Ok(None)
+            } else {
+                reloaded_content_key(
+                    key.or_else(|| policy_config.engine_settings.content_key_source()),
+                    resolved.as_ref(),
+                )
+            }
+        })();
+        let prepared_key = match validated {
+            Ok(key) => key,
+            Err(error) => {
+                drop(writer);
+                drop(refresh_guard);
+                return Err(error);
+            },
+        };
+        // Health merges here; staged cell writes wait until after the runtime
+        // swap so an old snapshot cannot capture replacement bytes first.
+        let published = if defer_reads {
+            None
+        } else {
+            resolved
+                .take()
+                .map(|value| value.publish(baseline.as_deref()).share())
+        };
+        let installed = published
+            .as_ref()
+            .map(crate::secrets::store::SharedPublication::store);
+        if policy_config.engine_settings.capture_content_provenance
+            && let Some(key) = prepared_key
+        {
+            replacement.executor.set_content_key(key);
+        }
+        // Decide before `policy_config` moves into the replacement. Emit only
+        // after the write locks drop so a rejected reload never warns and a
+        // concurrent reader is not blocked on logging.
+        let warn_unkeyed = policy_config.engine_settings.capture_content_provenance
+            && policy_config.engine_settings.content_key_source()
+                == Some(ContentKeySource::Unkeyed);
+        let warning_config = warn_unkeyed.then(|| policy_config.clone());
+        replacement.policy_config = Some(policy_config);
+        replacement.secrets = installed.clone();
+        if let Some(store) = baseline.as_ref() {
+            store.retire();
+        }
+        self.runtime.store(Arc::new(replacement));
+        self.secrets_revision.fetch_add(1, Ordering::Release);
+        drop(writer);
+        // The refresh gate orders cell writes while observers may mutate runtime.
+        let notifications =
+            published.map(crate::secrets::store::SharedPublication::apply_staged_cells);
+        drop(refresh_guard);
+        drop(original);
+        let panics = notifications.map_or_else(
+            Vec::new,
+            crate::secrets::store::PublishedNotifications::finish,
+        );
+        for name in panics {
+            crate::secrets::store::report_observer_panic(&name);
+        }
+        if let Some(cfg) = warning_config {
+            warn_on_inactive_settings(&cfg);
+        }
+        Ok(())
+    }
+
+    /// Resolve the incoming block against `baseline`, or `None` when the new
+    /// document declares no secrets.
+    ///
+    /// A failure leaves `baseline` untouched. Pending cell writes stay inside
+    /// the returned value until publication.
+    async fn resolve_for_reload(
+        &self,
+        policy_config: &PolicyConfig,
+        baseline: Option<&crate::secrets::SecretStore>,
+    ) -> Result<Option<crate::secrets::store::ReloadedSecrets>, Box<PluginError>> {
+        let config = &policy_config.secrets;
+        if config.is_empty() && config.providers.is_empty() {
+            return Ok(None);
+        }
+
+        let empty = crate::secrets::SecretProviderRegistry::new();
+        let registry = self.secret_providers.get().unwrap_or(&empty);
+        let reloaded = crate::secrets::SecretStore::resolve_replacing(config, registry, baseline)
+            .await
+            .map_err(|e| {
+                Box::new(PluginError::Config {
+                    message: format!("{e}"),
+                })
+            })?;
+        info!(
+            "Resolved {} secret(s) for reload ({} carried, {} re-read)",
+            reloaded.value_count(),
+            reloaded.carried(),
+            reloaded.reread()
+        );
+        Ok(Some(reloaded))
     }
 
     /// The dispatch mode the installed configuration selected.
@@ -2390,6 +2728,7 @@ impl PolicyEngine {
             content_key,
             &crate::factory::FactoryContext::default(),
             step_overrides,
+            None,
         )));
 
         Ok(engine)
@@ -2574,7 +2913,7 @@ impl PolicyEngine {
         installed
     }
 
-    /// When `provider` last re-read all of its values without a failure.
+    /// A conservative confirmation time for `provider`'s current bindings.
     ///
     /// Kept across a failure, so the gap between this and now is how long the
     /// credentials in memory have gone unconfirmed against the backend. That is
@@ -2585,7 +2924,12 @@ impl PolicyEngine {
     /// declares, which [`Self::secrets_health`] tells apart.
     #[must_use]
     pub fn secrets_last_success(&self, provider: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.secrets.get()?.provider_last_success(provider)
+        self.installed_secrets()?.provider_last_success(provider)
+    }
+
+    /// The store currently published, if one has been resolved.
+    fn installed_secrets(&self) -> Option<Arc<crate::secrets::SecretStore>> {
+        self.load_runtime().secrets.clone()
     }
 
     /// How `provider` is doing, distinguishing a failing provider from one
@@ -2597,7 +2941,7 @@ impl PolicyEngine {
     pub fn secrets_health(&self, provider: &str) -> crate::secrets::SecretsHealth {
         use crate::secrets::SecretsHealth;
 
-        let Some(store) = self.secrets.get() else {
+        let Some(store) = self.installed_secrets() else {
             return SecretsHealth::Uninitialized;
         };
         store
@@ -2605,21 +2949,38 @@ impl PolicyEngine {
             .map_or(SecretsHealth::Undeclared, SecretsHealth::Resolved)
     }
 
-    /// Re-read every declared secret, returning what changed and what failed.
+    /// Re-read declared secrets, returning committed updates and failures.
     ///
-    /// The host decides when. Nothing here spawns a ticker: a task binds to
-    /// whichever runtime started it, and a host that initializes on a
-    /// short-lived runtime would lose it before it ticked once, leaving a
-    /// process that never rotates a credential and never says so.
+    /// The host decides when. A failed read keeps the last-good value. A
+    /// retired or superseded pass may omit outcomes; use
+    /// [`Self::refresh_secrets_with_status`] when completeness is required.
     ///
-    /// A value that fails to re-read keeps its last-good bytes, so a backend
-    /// outage after startup degrades to a possibly-stale credential rather than
-    /// to none. The report names every failure for the host to log and alarm
-    /// on.
+    /// [`Self::refresh_secrets_with_status`]: Self::refresh_secrets_with_status
     pub async fn refresh_secrets(&self) -> crate::secrets::RefreshReport {
-        match self.secrets.get() {
-            Some(store) => store.refresh().await,
-            None => crate::secrets::RefreshReport::default(),
+        self.refresh_secrets_with_status().await.into_report()
+    }
+
+    /// Re-read the selected store and return its expected count with its report.
+    ///
+    /// The count belongs to the store selected for this pass, even when a
+    /// concurrent reload changes the declarations. No resolved store produces
+    /// an incomplete outcome with no expected count. Failed reads keep their
+    /// last-good values; the host decides when to attempt another refresh.
+    ///
+    /// ```
+    /// use praxis_policy_core::engine::PolicyEngine;
+    ///
+    /// # async fn refresh(engine: &PolicyEngine) {
+    /// let outcome = engine.refresh_secrets_with_status().await;
+    /// if outcome.is_complete() && outcome.is_ok() {
+    ///     assert!(outcome.report().failed.is_empty());
+    /// }
+    /// # }
+    /// ```
+    pub async fn refresh_secrets_with_status(&self) -> crate::secrets::RefreshOutcome {
+        match self.installed_secrets() {
+            Some(store) => store.refresh_with_status().await,
+            None => crate::secrets::RefreshOutcome::default(),
         }
     }
 
@@ -2637,10 +2998,10 @@ impl PolicyEngine {
         let config = policy_config.secrets.clone();
         // A later initialization attempt can arrive here after an earlier one
         // resolved secrets and then failed while attaching the content key or
-        // initializing a plugin. The OnceLock already fixes the active
+        // initializing a plugin. The published store already fixes the active
         // bindings in that case, even though `initialized` is still false.
-        if let Some(store) = self.secrets.get() {
-            refuse_changed_secrets(Some(store), policy_config)?;
+        if let Some(store) = self.installed_secrets() {
+            refuse_changed_secrets(Some(store.as_ref()), policy_config, true)?;
             return Ok(());
         }
         if config.is_empty() && config.providers.is_empty() {
@@ -2663,11 +3024,26 @@ impl PolicyEngine {
             })?;
 
         info!("Resolved {} secret(s)", store.names().len());
-        if self.secrets.set(Arc::new(store)).is_err() {
-            // Another initialize call won the race. Identical declarations are
-            // harmless; different ones must not be hidden behind OnceLock's
-            // rejected second write.
-            refuse_changed_secrets(self.secrets.get().map(Arc::as_ref), policy_config)?;
+        let store = Arc::new(store);
+        // Concurrent initialization must keep the first published bindings.
+        // Each runtime snapshot needs its own store for in-flight assertions.
+        let conflict = {
+            let writer = self.lock_runtime_writer();
+            if let Some(existing) = self.installed_secrets() {
+                drop(writer);
+                Some(existing)
+            } else {
+                let current = self.runtime.load_full();
+                let mut next = (*current).clone();
+                next.secrets = Some(store);
+                self.runtime.store(Arc::new(next));
+                drop(writer);
+                drop(current);
+                None
+            }
+        };
+        if let Some(existing) = conflict {
+            refuse_changed_secrets(Some(existing.as_ref()), policy_config, true)?;
         }
         Ok(())
     }
@@ -2682,7 +3058,7 @@ impl PolicyEngine {
             return Ok(());
         };
         let empty = crate::secrets::SecretStore::empty();
-        let store = self.secrets.get().map_or(&empty, |s| s.as_ref());
+        let store = snapshot.secrets.as_deref().unwrap_or(&empty);
         if let Some(key) = content_key_for(cfg, Some(store))? {
             self.mutate_runtime(|snap| snap.executor.set_content_key(key));
         }
@@ -2711,12 +3087,12 @@ impl PolicyEngine {
             },
         };
 
-        let store = self.secrets.get();
+        let store = self.installed_secrets();
         let granted = capabilities
             .iter()
             .filter_map(|cap| cap.strip_prefix(crate::host::SECRET_CAPABILITY_PREFIX));
         for name in granted {
-            ext = match store.and_then(|s| s.secret(name)) {
+            ext = match store.as_ref().and_then(|s| s.secret(name)) {
                 Some(secret) => ext.with_secret(name, secret),
                 None => ext.with_undeclared_secret(name),
             };
@@ -2999,8 +3375,12 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
-            &self.load_runtime(),
+            &snapshot,
+            &executor,
             hook_name,
             payload,
             extensions,
@@ -3027,6 +3407,7 @@ impl PolicyEngine {
     async fn dispatch(
         &self,
         snapshot: &RuntimeSnapshot,
+        executor: &crate::executor::Invocation<'_>,
         hook_name: &str,
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
@@ -3048,7 +3429,7 @@ impl PolicyEngine {
         let refused_before = match check_before {
             Some(check_point) => {
                 let (violation, table) = self
-                    .check_revocation(snapshot, &extensions, check_point, context_table)
+                    .check_revocation(snapshot, executor, &extensions, check_point, context_table)
                     .await;
                 context_table = table;
                 violation
@@ -3060,6 +3441,7 @@ impl PolicyEngine {
             return (
                 self.finish(
                     snapshot,
+                    executor,
                     Some(hook_name),
                     matched.as_ref(),
                     Some(payload),
@@ -3080,7 +3462,14 @@ impl PolicyEngine {
             matched,
             mut refused,
         } = self
-            .route_and_execute(snapshot, hook_name, payload, extensions, context_table)
+            .route_and_execute(
+                snapshot,
+                executor,
+                hook_name,
+                payload,
+                extensions,
+                context_table,
+            )
             .await;
 
         // On the extensions the pipeline finished with, so a check after a
@@ -3091,7 +3480,7 @@ impl PolicyEngine {
         {
             let table = std::mem::take(&mut result.context_table);
             let (violation, table) = self
-                .check_revocation(snapshot, extensions, check_point, Some(table))
+                .check_revocation(snapshot, executor, extensions, check_point, Some(table))
                 .await;
             result.context_table = table.unwrap_or_default();
             if let Some(violation) = violation {
@@ -3101,8 +3490,15 @@ impl PolicyEngine {
         }
 
         (
-            self.finish(snapshot, Some(hook_name), matched.as_ref(), refused, result)
-                .await,
+            self.finish(
+                snapshot,
+                executor,
+                Some(hook_name),
+                matched.as_ref(),
+                refused,
+                result,
+            )
+            .await,
             tasks,
         )
     }
@@ -3124,6 +3520,7 @@ impl PolicyEngine {
     async fn check_revocation(
         &self,
         snapshot: &RuntimeSnapshot,
+        executor: &crate::executor::Invocation<'_>,
         extensions: &Extensions,
         check_point: crate::revocation::CheckPoint,
         context_table: Option<PluginContextTable>,
@@ -3137,6 +3534,7 @@ impl PolicyEngine {
         // Boxed because the dispatch this enters is the one that called here.
         let (mut result, _background) = Box::pin(self.dispatch(
             snapshot,
+            executor,
             crate::revocation::HOOK_REVOCATION_CHECK,
             Box::new(asked.clone()),
             extensions.clone(),
@@ -3156,6 +3554,7 @@ impl PolicyEngine {
     async fn route_and_execute<'snapshot>(
         &self,
         snapshot: &'snapshot RuntimeSnapshot,
+        executor: &crate::executor::Invocation<'_>,
         hook_name: &str,
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
@@ -3225,6 +3624,7 @@ impl PolicyEngine {
             snapshot
                 .executor
                 .execute_audited(
+                    executor,
                     &entries,
                     payload,
                     // Make the host's transport reachable; `filter_extensions`
@@ -3282,8 +3682,12 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
-            &self.load_runtime(),
+            &snapshot,
+            &executor,
             H::NAME,
             Box::new(payload),
             extensions,
@@ -3326,8 +3730,12 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.dispatch(
-            &self.load_runtime(),
+            &snapshot,
+            &executor,
             hook_name,
             Box::new(payload),
             extensions,
@@ -3381,7 +3789,9 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
-        let snapshot = self.load_runtime();
+        let (snapshot, provenance) =
+            self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+        let executor = snapshot.executor.for_captured_invocation(provenance);
         self.warn_if_dispatch_has_no_boundary(&snapshot);
         if entries.is_empty() {
             let boxed: Box<dyn PluginPayload> = Box::new(payload);
@@ -3392,6 +3802,7 @@ impl PolicyEngine {
                 // boundary this call runs inside.
                 self.finish(
                     &snapshot,
+                    &executor,
                     None,
                     None,
                     None,
@@ -3411,6 +3822,7 @@ impl PolicyEngine {
             snapshot
                 .executor
                 .execute_audited(
+                    &executor,
                     entries,
                     boxed,
                     // Make the host's transport reachable; `filter_extensions`
@@ -3422,7 +3834,8 @@ impl PolicyEngine {
                 .await
         };
         (
-            self.finish(&snapshot, None, None, refused, result).await,
+            self.finish(&snapshot, &executor, None, None, refused, result)
+                .await,
             tasks,
         )
     }
@@ -3530,6 +3943,7 @@ impl PolicyEngine {
     async fn finish(
         &self,
         snapshot: &RuntimeSnapshot,
+        executor: &crate::executor::Invocation<'_>,
         hook_name: Option<&str>,
         matched: Option<&config::MatchedRoute<'_>>,
         fallback_payload: Option<Box<dyn PluginPayload>>,
@@ -3544,7 +3958,7 @@ impl PolicyEngine {
             Some(v) => crate::decision::Verdict::Deny(v.clone()),
             None => crate::decision::Verdict::Allow,
         };
-        if snapshot.executor.has_audit_handlers()
+        if executor.has_audit_handlers()
             && let Some(payload) = carried
                 .as_deref()
                 .or(refused.as_deref())
@@ -3561,13 +3975,12 @@ impl PolicyEngine {
             // the final labels against.
             if result.decision_log.verdict().is_none() {
                 let warnings = result.decision_log.warnings().to_vec();
-                result.decision_log = snapshot.executor.entry_decisions(payload, &extensions);
+                result.decision_log = executor.entry_decisions(payload, &extensions);
                 for warning in warnings {
                     result.decision_log.record_warning(warning);
                 }
             }
-            snapshot
-                .executor
+            executor
                 .emit_decision(payload, &extensions, &mut result.decision_log, verdict)
                 .await;
             result.modified_extensions = Some(extensions);
@@ -3663,11 +4076,9 @@ impl PolicyEngine {
             return (result, None);
         }
 
-        // Resolved at startup, so this is a synchronous load of what is already
-        // in memory. `None` is a host whose document declared no secrets; a
-        // contract reaching one cannot name a secret, because config load
-        // refuses a `secret.<name>` no `secrets.values` entry declares.
-        let secrets = self.secrets.get().map(std::convert::AsRef::as_ref);
+        // In-flight assertions must retain the snapshot's secret bindings
+        // when a reload changes a reference.
+        let secrets = snapshot.secrets.as_deref();
         let rendered = match result.modified_extensions.as_ref() {
             Some(extensions) => crate::assertions::render(&contract, extensions, secrets),
             None => return (result, None),
@@ -5013,6 +5424,34 @@ mod tests {
         }
     }
 
+    /// Pauses inside the pipeline so a reload can publish before assertions run.
+    struct BoundaryPause {
+        cfg: PluginConfig,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl_inert_plugin!(BoundaryPause);
+
+    #[async_trait]
+    impl AnyHookHandler for BoundaryPause {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let result: PluginResult<TestPayload> = PluginResult::allow();
+            Ok(crate::executor::erase_result(result))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
+        }
+    }
+
     /// Plugin that denies everything.
     struct DenyPlugin {
         cfg: PluginConfig,
@@ -5220,7 +5659,7 @@ mod tests {
             assert!(!engine.is_initialized());
             assert_eq!(engine.initializations_in_flight.load(Ordering::Acquire), 0);
             assert!(
-                engine.secrets.get().is_none(),
+                engine.installed_secrets().is_none(),
                 "crypto fails before secret resolution"
             );
             assert_eq!(plugin.initializations.load(Ordering::Acquire), 0);
@@ -8048,6 +8487,9 @@ plugins:
     struct PausingSecretProviderFactory {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
+        answer: Arc<std::sync::Mutex<String>>,
+        /// Pause once this many reads have reached the provider instance.
+        pause_from_read: u64,
     }
 
     impl crate::secrets::SecretProviderFactory for PausingSecretProviderFactory {
@@ -8062,6 +8504,9 @@ plugins:
             Ok(Arc::new(PausingSecretProvider {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),
+                answer: Arc::clone(&self.answer),
+                pause_from_read: self.pause_from_read,
+                reads: std::sync::atomic::AtomicU64::new(0),
             }))
         }
     }
@@ -8069,6 +8514,9 @@ plugins:
     struct PausingSecretProvider {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
+        answer: Arc<std::sync::Mutex<String>>,
+        pause_from_read: u64,
+        reads: std::sync::atomic::AtomicU64,
     }
 
     #[async_trait]
@@ -8077,9 +8525,19 @@ plugins:
             &self,
             _reference: &str,
         ) -> Result<zeroize::Zeroizing<String>, crate::secrets::SecretError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(zeroize::Zeroizing::new("resolved".to_owned()))
+            let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            // Captured before the pause. A refresh that is already in flight
+            // must return this credential, not whatever a later reload stored.
+            let value = self
+                .answer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if read == self.pause_from_read {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(zeroize::Zeroizing::new(value))
         }
     }
 
@@ -8109,10 +8567,9 @@ secrets:
     /// declared value cannot re-check anything, so the only callers are the
     /// ones that read a single value they were pointed at.
     fn resolved_secrets(engine: &PolicyEngine) -> Arc<crate::secrets::SecretStore> {
-        engine.secrets.get().map_or_else(
-            || Arc::new(crate::secrets::SecretStore::empty()),
-            Arc::clone,
-        )
+        engine
+            .installed_secrets()
+            .unwrap_or_else(|| Arc::new(crate::secrets::SecretStore::empty()))
     }
 
     fn engine_reading_secrets(yaml: &str) -> PolicyEngine {
@@ -8167,18 +8624,21 @@ secrets:
         );
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(std::sync::Mutex::new("resolved".to_owned()));
         let mut providers = crate::secrets::SecretProviderRegistry::new();
         providers.register(Box::new(PausingSecretProviderFactory {
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
+            answer: Arc::clone(&answer),
+            pause_from_read: 1,
         }));
         assert!(engine.set_secret_providers(providers));
 
-        let initializing = {
+        let mut initializing = {
             let engine = Arc::clone(&engine);
             tokio::spawn(async move { engine.initialize().await })
         };
-        entered.notified().await;
+        wait_for_secret_read(&entered, &mut initializing).await;
 
         let changed = yaml.replace("ref: upstream.key", "ref: replacement.key");
         let err = engine
@@ -8198,6 +8658,736 @@ secrets:
                 .as_str(),
             "resolved"
         );
+        let _ = answer;
+    }
+
+    #[tokio::test]
+    async fn a_provider_changing_reload_keeps_the_reload_value_after_an_old_refresh() {
+        let yaml = "
+engine_settings:
+  dispatch: hooks
+secrets:
+  providers:
+    local: { kind: pausing, tag: first }
+  values:
+    upstream_key: { provider: local, ref: key }
+";
+        let engine = Arc::new(
+            PolicyEngine::from_config(
+                parse_fixture_config(yaml).expect("config parses"),
+                &allow_factories(),
+            )
+            .expect("engine builds"),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(std::sync::Mutex::new("v1".to_owned()));
+        let mut providers = crate::secrets::SecretProviderRegistry::new();
+        providers.register(Box::new(PausingSecretProviderFactory {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            answer: Arc::clone(&answer),
+            pause_from_read: 2,
+        }));
+        assert!(engine.set_secret_providers(providers));
+
+        engine.initialize().await.expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+        assert_eq!(handle.get().as_str(), "v1");
+
+        *answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = "old-backend".to_owned();
+        let mut refreshing = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.refresh_secrets().await })
+        };
+        wait_for_secret_read(&entered, &mut refreshing).await;
+
+        *answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = "new-backend".to_owned();
+        let changed = yaml.replace("tag: first", "tag: second");
+        let mut reloading = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine
+                    .reload_secrets(parse_fixture_config(&changed).unwrap().secrets)
+                    .await
+            })
+        };
+
+        let reload_result = if let Ok(joined) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut reloading).await
+        {
+            joined.expect("the reload task does not panic")
+        } else {
+            reloading.abort();
+            release.notify_one();
+            let _ = refreshing.await;
+            let _ = reloading.await;
+            panic!(
+                "reload stayed blocked behind the paused refresh; release the refresh gate \
+                 before awaiting publication"
+            );
+        };
+        reload_result.expect("the provider is rebuilt and the value re-read");
+
+        release.notify_one();
+        refreshing.await.expect("the refresh task does not panic");
+
+        assert_eq!(
+            handle.get().as_str(),
+            "new-backend",
+            "the shared cell keeps the reload value after the old refresh finishes"
+        );
+        assert_eq!(handle.generation(), 1, "the late refresh must not write");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("declared")
+                .as_str(),
+            "new-backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_selects_the_store_in_the_published_runtime_snapshot() {
+        let (directory, yaml) = secret_fixture("published\n");
+        let engine = engine_reading_secrets(&yaml);
+        let config = parse_fixture_config(&yaml).expect("config");
+        let registry = crate::secrets::SecretProviderRegistry::with_builtin_backends();
+        let store = Arc::new(
+            crate::secrets::SecretStore::resolve(&config.secrets, &registry)
+                .await
+                .expect("replacement store"),
+        );
+        engine.mutate_runtime(|runtime| runtime.secrets = Some(Arc::clone(&store)));
+        let selected = engine
+            .installed_secrets()
+            .expect("the runtime publishes the store");
+        assert!(
+            Arc::ptr_eq(&selected, &store),
+            "refresh and invocation must select the same publication"
+        );
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(outcome.expected_bindings(), Some(1));
+        assert!(outcome.is_complete() && outcome.is_ok());
+        engine.mutate_runtime(|runtime| runtime.secrets = None);
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(
+            outcome.expected_bindings(),
+            None,
+            "removing the runtime's store also removes it from refresh selection"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn refresh_status_counts_the_store_selected_after_a_reload() {
+        let (directory, mut yaml) = secret_fixture("initial\n");
+        std::fs::write(directory.join("second.key"), "additional\n").expect("second binding");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let old_count = parse_fixture_config(&yaml)
+            .expect("initial config")
+            .secrets
+            .values
+            .len();
+        assert_eq!(old_count, 1);
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        engine
+            .reload_secrets(
+                parse_fixture_config(&yaml)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload");
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(
+            outcome.expected_bindings(),
+            Some(2),
+            "the count must come from the selected store"
+        );
+        assert!(outcome.is_complete() && outcome.is_ok());
+        assert_eq!(outcome.report().unchanged, 2);
+        assert!(
+            !outcome.report().is_complete(old_count),
+            "a caller's previous configuration count is stale"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn refresh_status_without_a_store_is_incomplete() {
+        let outcome = PolicyEngine::default().refresh_secrets_with_status().await;
+        assert_eq!(outcome.expected_bindings(), None);
+        assert!(
+            !outcome.is_complete(),
+            "no selected store has confirmed its bindings"
+        );
+        assert!(outcome.is_ok(), "no read failure was reported");
+    }
+
+    #[tokio::test]
+    async fn observer_panics_do_not_leave_secret_reload_partly_applied() {
+        let (directory, mut yaml) = secret_fixture("original\n");
+        std::fs::write(directory.join("second.key"), "other-original\n").expect("second binding");
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        let replacement_directory = directory.join("replacement");
+        std::fs::create_dir_all(&replacement_directory).expect("replacement directory");
+        std::fs::write(replacement_directory.join("upstream.key"), "replacement\n")
+            .expect("replacement binding");
+        std::fs::write(
+            replacement_directory.join("second.key"),
+            "other-replacement\n",
+        )
+        .expect("second replacement");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let store = resolved_secrets(&engine);
+        let first = store.secret("second_key").expect("first carried update");
+        let remaining = store.secret("upstream_key").expect("remaining update");
+        let panicking: Arc<dyn crate::secrets::SecretRotationObserver> =
+            Arc::new(PanickingRotationObserver);
+        first.observe_rotation(Arc::downgrade(&panicking));
+        let watching = Arc::new(RuntimeMutatingRotationObserver {
+            engine: Arc::downgrade(&engine),
+            handle: first.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+            writer_held: AtomicBool::new(false),
+        });
+        let erased: Arc<dyn crate::secrets::SecretRotationObserver> = watching.clone();
+        first.observe_rotation(Arc::downgrade(&erased));
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        let (events, _capture) = crate::trace_capture::capturing();
+        engine
+            .reload_secrets(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload contains observer failure");
+        assert_eq!(
+            *watching.seen.lock().expect("observer result"),
+            vec![(1, 0, "other-original".to_owned())],
+            "later observers must run before the first cell changes"
+        );
+        assert!(!watching.writer_held.load(Ordering::Acquire));
+        assert_eq!(first.get().as_str(), "other-replacement");
+        assert_eq!(
+            remaining.get().as_str(),
+            "replacement",
+            "later staged cells must also publish"
+        );
+        let current = resolved_secrets(&engine);
+        assert_eq!(
+            current.value("second_key").expect("installed binding"),
+            first.get(),
+            "pending views and existing handles must agree after publication"
+        );
+        assert_eq!(
+            current.value("upstream_key").expect("installed binding"),
+            remaining.get()
+        );
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert!(outcome.is_complete() && outcome.is_ok());
+        assert_eq!(
+            outcome.report().unchanged,
+            2,
+            "a later refresh must not be needed to repair publication"
+        );
+        assert_eq!(
+            events.matching("secret rotation observer panicked").len(),
+            1,
+            "reload reports its own committed observer failure exactly once"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn secret_rotation_observers_can_mutate_runtime_before_cell_publication() {
+        let (directory, mut yaml) = secret_fixture("original\n");
+        std::fs::write(directory.join("second.key"), "other-original\n").expect("second binding");
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        let replacement_directory = directory.join("replacement");
+        std::fs::create_dir_all(&replacement_directory).expect("replacement directory");
+        std::fs::write(replacement_directory.join("upstream.key"), "replacement\n")
+            .expect("replacement binding");
+        std::fs::write(
+            replacement_directory.join("second.key"),
+            "other-replacement\n",
+        )
+        .expect("second replacement");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let original_generation = engine.config_generation();
+        let store = resolved_secrets(&engine);
+        let handle = store.secret("second_key").expect("first carried update");
+        let observer = Arc::new(RuntimeMutatingRotationObserver {
+            engine: Arc::downgrade(&engine),
+            handle: handle.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+            writer_held: AtomicBool::new(false),
+        });
+        let erased: Arc<dyn crate::secrets::SecretRotationObserver> = observer.clone();
+        handle.observe_rotation(Arc::downgrade(&erased));
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        engine
+            .reload_secrets(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload");
+        assert!(
+            !observer.writer_held.load(Ordering::Acquire),
+            "rotation observers must run after releasing the runtime writer"
+        );
+        assert_eq!(
+            *observer.seen.lock().expect("observer result"),
+            vec![(1, 0, "other-original".to_owned())],
+            "the observer must still see the previous cell before publication"
+        );
+        assert_eq!(
+            engine.config_generation(),
+            original_generation + 1,
+            "the observer's runtime mutation must survive the reload"
+        );
+        assert_eq!(handle.get().as_str(), "other-replacement");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("remaining update")
+                .as_str(),
+            "replacement",
+            "remaining carried updates must finish after the observer callback"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn replacement_assertions_use_new_credentials_before_shared_cell_writes() {
+        register_hook_metadata(
+            "publication_assertion_boundary",
+            HookMetadata {
+                entity_type: None,
+                family: None,
+                phase: crate::hooks::metadata::HookPhase::Pre,
+            },
+        );
+        let (dir, yaml) = secret_fixture("old-credential\n");
+        let yaml = format!(
+            "{}\nglobal:\n  assertions:\n    request:\n      headers:\n        - name: X-API-Key\n          from: secret.upstream_key\nroutes:\n  - tool: search\n",
+            yaml.replace("dispatch: hooks", "dispatch: policy")
+        );
+        let replacement_dir = dir.join("replacement");
+        std::fs::create_dir_all(&replacement_dir).expect("replacement directory");
+        std::fs::write(replacement_dir.join("upstream.key"), "new-credential\n")
+            .expect("replacement credential");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let baseline = resolved_secrets(&engine);
+        let old = baseline.secret("upstream_key").expect("old binding");
+        let replacement = parse_fixture_config(&yaml.replace(
+            &dir.display().to_string(),
+            &replacement_dir.display().to_string(),
+        ))
+        .expect("replacement config");
+        let registry = crate::secrets::SecretProviderRegistry::with_builtin_backends();
+        let staged = crate::secrets::SecretStore::resolve_replacing(
+            &replacement.secrets,
+            &registry,
+            Some(&baseline),
+        )
+        .await
+        .expect("staged replacement");
+        let guard = baseline.lock_refresh().await;
+        let publication = staged.publish(Some(&baseline)).share();
+        let installed = publication.store();
+        engine.mutate_runtime(|snapshot| snapshot.secrets = Some(Arc::clone(&installed)));
+        drop(guard);
+        let (result, _) = engine
+            .invoke_by_name(
+                "publication_assertion_boundary",
+                Box::new(TestPayload {
+                    value: "request".to_owned(),
+                }),
+                Extensions {
+                    http: Some(Arc::new(crate::extensions::HttpExtension::default())),
+                    meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                        entity_name: Some("search".to_owned()),
+                        entity_type: Some("tool".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "the assertion must allow a valid staged credential"
+        );
+        let headers = &result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.http.as_deref())
+            .expect("HTTP result")
+            .request_headers;
+        assert_eq!(
+            headers.get("X-API-Key").map(String::as_str),
+            Some("new-credential"),
+            "the replacement runtime must assert its staged credential"
+        );
+        assert_eq!(
+            old.get().as_str(),
+            "old-credential",
+            "old bindings remain unchanged before shared-cell writes"
+        );
+        assert!(
+            publication.apply_staged_cells().finish().is_empty(),
+            "no observer panicked"
+        );
+        assert_eq!(
+            old.get().as_str(),
+            "new-credential",
+            "retained bindings follow the completed publication"
+        );
+        std::fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_invocation_keeps_its_snapshot_assertion_secret() {
+        register_hook_metadata(
+            "assertion_boundary",
+            HookMetadata {
+                family: None,
+                entity_type: None,
+                phase: crate::hooks::metadata::HookPhase::Pre,
+            },
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "ppe-engine-assertion-secret-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("first.key"), "original-secret\n").expect("write");
+        std::fs::write(dir.join("second.key"), "replaced-secret\n").expect("write");
+        let yaml = format!(
+            "
+engine_settings:
+  dispatch: policy
+secrets:
+  providers:
+    local: {{ kind: file, base_dir: {} }}
+  values:
+    api_key: {{ provider: local, ref: first.key }}
+global:
+  assertions:
+    request:
+      headers:
+        - name: X-API-Key
+          from: secret.api_key
+routes:
+  - tool: search
+",
+            dir.display()
+        );
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        engine.initialize().await.expect("initializes");
+        engine.annotate_route(
+            "tool",
+            "search",
+            None,
+            "assertion_boundary",
+            Arc::new(BoundaryPause {
+                cfg: make_config("pause", 0, PluginMode::Sequential),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            make_config("pause", 0, PluginMode::Sequential),
+        );
+
+        let mut invoking = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+                engine
+                    .invoke_by_name(
+                        "assertion_boundary",
+                        payload,
+                        Extensions {
+                            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                                entity_type: Some("tool".into()),
+                                entity_name: Some("search".into()),
+                                ..Default::default()
+                            })),
+                            http: Some(Arc::new(crate::extensions::HttpExtension::default())),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+            })
+        };
+        wait_for_secret_read(&entered, &mut invoking).await;
+
+        let changed = yaml.replace("ref: first.key", "ref: second.key");
+        engine
+            .reload_secrets(parse_fixture_config(&changed).unwrap().secrets)
+            .await
+            .expect("the changed reference resolves");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("api_key")
+                .expect("declared")
+                .as_str(),
+            "replaced-secret"
+        );
+
+        release.notify_one();
+        let (result, _tasks) = invoking.await.expect("the invocation does not panic");
+        let headers = &result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.http.as_deref())
+            .expect("the request has headers")
+            .request_headers;
+        assert_eq!(
+            headers.get("X-API-Key").map(String::as_str),
+            Some("original-secret"),
+            "the invocation renders the secret from the snapshot it started with: {headers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_reload_leaves_the_baseline_able_to_refresh() {
+        let yaml = "
+engine_settings:
+  dispatch: hooks
+secrets:
+  providers:
+    local: { kind: pausing, tag: first }
+  values:
+    upstream_key: { provider: local, ref: key }
+";
+        let engine = Arc::new(
+            PolicyEngine::from_config(
+                parse_fixture_config(yaml).expect("config parses"),
+                &allow_factories(),
+            )
+            .expect("engine builds"),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(std::sync::Mutex::new("v1".to_owned()));
+        let mut providers = crate::secrets::SecretProviderRegistry::new();
+        providers.register(Box::new(PausingSecretProviderFactory {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            answer: Arc::clone(&answer),
+            pause_from_read: 1,
+        }));
+        assert!(engine.set_secret_providers(providers));
+
+        let mut initializing = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.initialize().await })
+        };
+        wait_for_secret_read(&entered, &mut initializing).await;
+        release.notify_one();
+        initializing
+            .await
+            .expect("the initialization task does not panic")
+            .expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+
+        let changed = yaml.replace("tag: first", "tag: second");
+        let mut reloading = {
+            let engine = Arc::clone(&engine);
+            let changed = changed.clone();
+            tokio::spawn(async move {
+                engine
+                    .reload_secrets(parse_fixture_config(&changed).unwrap().secrets)
+                    .await
+            })
+        };
+        wait_for_secret_read(&entered, &mut reloading).await;
+        engine.mutate_runtime(|_snap| ());
+        release.notify_one();
+        let err = reloading
+            .await
+            .expect("the reload task does not panic")
+            .expect_err("the document moved while secrets were being read");
+        assert!(format!("{err}").contains("config changed"), "{err}");
+
+        *answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = "refreshed".to_owned();
+        engine.refresh_secrets().await;
+        assert_eq!(
+            handle.get().as_str(),
+            "refreshed",
+            "a rejected publication leaves the installed store able to refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_preserves_a_failure_recorded_during_provider_resolution() {
+        let (dir, yaml) = secret_fixture("last-good\n");
+        let engine = Arc::new(
+            PolicyEngine::from_config(parse_fixture_config(&yaml).unwrap(), &allow_factories())
+                .unwrap(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut providers = crate::secrets::SecretProviderRegistry::with_builtin_backends();
+        providers.register(Box::new(PausingSecretProviderFactory {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            answer: Arc::new(std::sync::Mutex::new("additional-value".to_owned())),
+            pause_from_read: 1,
+        }));
+        assert!(engine.set_secret_providers(providers));
+        engine.initialize().await.expect("initializes");
+        let old_store = resolved_secrets(&engine);
+        let handle = old_store.secret("upstream_key").expect("declared");
+        let mut replacement = parse_fixture_config(&yaml).unwrap().secrets;
+        let additional: crate::secrets::SecretsConfig = serde_yaml::from_str(
+            "providers:\n  delayed: { kind: pausing }\nvalues:\n  extra: { provider: delayed, ref: key }\n",
+        ).unwrap();
+        replacement.providers.extend(additional.providers);
+        replacement.values.extend(additional.values);
+        let mut reloading = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.reload_secrets(replacement).await })
+        };
+        wait_for_secret_read(&entered, &mut reloading).await;
+        std::fs::remove_file(dir.join("upstream.key")).expect("remove secret");
+        let failed = engine.refresh_secrets().await;
+        assert_eq!(failed.failed.len(), 1, "{failed:?}");
+        let failure = old_store.provider_health("local").expect("declared");
+        assert!(failure.failing, "the published store records the outage");
+        release.notify_one();
+        reloading
+            .await
+            .expect("reload completes")
+            .expect("reload publishes");
+
+        let new_store = resolved_secrets(&engine);
+        assert_eq!(
+            new_store.provider_health("local"),
+            Some(failure),
+            "a reused provider has no successful read to confirm recovery"
+        );
+        assert_eq!(handle.get().as_str(), "last-good");
+        assert_eq!(handle.generation(), 0);
+
+        std::fs::write(dir.join("upstream.key"), "recovered\n").expect("restore secret");
+        let recovered = engine.refresh_secrets().await;
+        assert_eq!(recovered.updated.len(), 1, "{recovered:?}");
+        assert!(
+            !new_store
+                .provider_health("local")
+                .expect("declared")
+                .failing
+        );
+        assert!(
+            old_store
+                .provider_health("local")
+                .expect("declared")
+                .failing
+        );
+        assert_eq!(handle.get().as_str(), "recovered");
+        std::fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn cancelling_secret_resolution_keeps_the_published_store_refreshable() {
+        let yaml = "
+engine_settings:
+  dispatch: hooks
+secrets:
+  providers:
+    local: { kind: pausing, tag: first }
+  values:
+    upstream_key: { provider: local, ref: key }
+";
+        let engine = Arc::new(
+            PolicyEngine::from_config(
+                parse_fixture_config(yaml).expect("config parses"),
+                &allow_factories(),
+            )
+            .expect("engine builds"),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(std::sync::Mutex::new("initial".to_owned()));
+        let mut providers = crate::secrets::SecretProviderRegistry::new();
+        providers.register(Box::new(PausingSecretProviderFactory {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            answer: Arc::clone(&answer),
+            pause_from_read: 1,
+        }));
+        assert!(engine.set_secret_providers(providers));
+        release.notify_one();
+        let mut initializing = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.initialize().await })
+        };
+        wait_for_secret_read(&entered, &mut initializing).await;
+        initializing
+            .await
+            .expect("initialization worker")
+            .expect("initializes");
+        let original = resolved_secrets(&engine);
+        let health = original.provider_health("local");
+        let handle = original.secret("upstream_key").expect("declared");
+        let changed = yaml.replace("tag: first", "tag: second");
+        let mut reloading = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine
+                    .reload_secrets(parse_fixture_config(&changed).unwrap().secrets)
+                    .await
+            })
+        };
+        wait_for_secret_read(&entered, &mut reloading).await;
+        reloading.abort();
+        assert!(
+            reloading
+                .await
+                .expect_err("reload cancelled")
+                .is_cancelled()
+        );
+        assert!(Arc::ptr_eq(&original, &resolved_secrets(&engine)));
+        assert_eq!(original.provider_health("local"), health);
+        assert_eq!(handle.get().as_str(), "initial");
+        assert_eq!(handle.generation(), 0);
+
+        *answer.lock().expect("not poisoned") = "refreshed".to_owned();
+        let refreshed = engine.refresh_secrets().await;
+        assert_eq!(refreshed.updated.len(), 1, "{refreshed:?}");
+        assert_eq!(handle.get().as_str(), "refreshed");
+        assert_eq!(handle.generation(), 1);
     }
 
     #[tokio::test]
@@ -8232,8 +9422,6 @@ secrets:
         (dir, yaml)
     }
 
-    /// The executor is built at load, before any secret is read, so the key
-    /// reaches it at `initialize`.
     #[cfg(feature = "crypto-rustcrypto")]
     #[tokio::test]
     async fn initialize_hands_the_executor_its_content_key() {
@@ -8415,8 +9603,181 @@ secrets:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Before `initialize`, nothing is resolved, so there is no baseline to
-    /// diverge from and the normal load path is untouched.
+    #[tokio::test]
+    async fn an_async_reload_resolves_an_added_secret_and_keeps_the_old_cell() {
+        let (dir, yaml) = secret_fixture("hunter2\n");
+        std::fs::write(dir.join("second.key"), "second\n").expect("write");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+
+        std::fs::write(dir.join("upstream.key"), "not-yet\n").expect("rewrite");
+        let added = yaml.replace(
+            "upstream_key: { provider: local, ref: upstream.key }",
+            "upstream_key: { provider: local, ref: upstream.key }\n    \
+             second_key: { provider: local, ref: second.key }",
+        );
+        engine
+            .reload_secrets(parse_fixture_config(&added).unwrap().secrets)
+            .await
+            .expect("the added value resolves");
+
+        assert_eq!(
+            handle.get().as_str(),
+            "hunter2",
+            "an unchanged value is not re-read just because the block gained a name"
+        );
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("second_key")
+                .expect("added")
+                .as_str(),
+            "second"
+        );
+
+        let report = engine.refresh_secrets().await;
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(handle.get().as_str(), "not-yet");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("still declared")
+                .as_str(),
+            "not-yet",
+            "the handle and the published store share the cell"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_async_reload_refuses_when_a_new_secret_cannot_be_read() {
+        let (dir, yaml) = secret_fixture("hunter2\n");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+
+        std::fs::write(dir.join("upstream.key"), "mutated\n").expect("rewrite");
+        let added = yaml.replace(
+            "upstream_key: { provider: local, ref: upstream.key }",
+            "upstream_key: { provider: local, ref: upstream.key }\n    \
+             second_key: { provider: local, ref: missing.key }",
+        );
+        let err = engine
+            .reload_secrets(parse_fixture_config(&added).unwrap().secrets)
+            .await
+            .expect_err("the new value was never read");
+        let msg = format!("{err}");
+        assert!(msg.contains("second_key"), "{msg}");
+        assert_eq!(handle.get().as_str(), "hunter2");
+        assert!(resolved_secrets(&engine).secret("second_key").is_none());
+        assert_eq!(
+            engine
+                .load_runtime()
+                .policy_config
+                .as_ref()
+                .expect("a document is installed")
+                .secrets
+                .values
+                .len(),
+            1,
+            "the running document is the one whose secrets resolved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_async_reload_rebuilds_a_provider_whose_settings_changed() {
+        let (dir, yaml) = secret_fixture("hunter2\n");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+
+        let dir2 =
+            std::env::temp_dir().join(format!("ppe-engine-secrets-moved-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir2).expect("temp dir");
+        std::fs::write(dir2.join("upstream.key"), "from-the-new-dir\n").expect("write");
+        let moved = yaml.replace(&dir.display().to_string(), &dir2.display().to_string());
+        engine
+            .reload_secrets(parse_fixture_config(&moved).unwrap().secrets)
+            .await
+            .expect("the provider is rebuilt and the value re-read");
+
+        assert_eq!(handle.get().as_str(), "from-the-new-dir");
+        assert_eq!(handle.generation(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn an_async_reload_gives_a_changed_reference_a_new_cell() {
+        let (dir, yaml) = secret_fixture("hunter2\n");
+        std::fs::write(dir.join("other.key"), "other\n").expect("write");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("declared");
+
+        let moved = yaml.replace("ref: upstream.key", "ref: other.key");
+        engine
+            .reload_secrets(parse_fixture_config(&moved).unwrap().secrets)
+            .await
+            .expect("the new reference resolves");
+        assert_eq!(handle.get().as_str(), "hunter2");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("declared")
+                .as_str(),
+            "other"
+        );
+
+        std::fs::write(dir.join("other.key"), "third\n").expect("rewrite");
+        engine.refresh_secrets().await;
+        assert_eq!(handle.get().as_str(), "hunter2");
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .expect("declared")
+                .as_str(),
+            "third"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_async_reload_before_initialize_is_resolved_by_initialize() {
+        let (dir, yaml) = secret_fixture("hunter2\n");
+        std::fs::write(dir.join("second.key"), "second\n").expect("write");
+        let engine = engine_reading_secrets(&yaml);
+        let added = yaml.replace(
+            "upstream_key: { provider: local, ref: upstream.key }",
+            "upstream_key: { provider: local, ref: upstream.key }\n    \
+             second_key: { provider: local, ref: second.key }",
+        );
+        engine
+            .reload_secrets(parse_fixture_config(&added).unwrap().secrets)
+            .await
+            .expect("nothing is resolved yet, so the load is the ordinary one");
+        assert!(
+            resolved_secrets(&engine).is_empty(),
+            "initialize is what resolves a document loaded before it"
+        );
+
+        engine.initialize().await.expect("initializes");
+        assert_eq!(
+            resolved_secrets(&engine).names(),
+            vec!["second_key", "upstream_key"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_secrets_change_before_initialize_is_not_refused() {
         let (dir, yaml) = secret_fixture("hunter2\n");
@@ -8440,8 +9801,6 @@ secrets:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An engine initialized with no document at all. Loading one that
-    /// declares secrets afterwards would leave them unresolved forever.
     #[tokio::test]
     async fn secrets_arriving_after_an_empty_initialize_are_refused() {
         let engine = PolicyEngine::default();
@@ -8457,9 +9816,11 @@ secrets:
             .load_config(parse_fixture_config(&yaml).unwrap())
             .expect_err("nothing would ever resolve these");
         let msg = format!("{err}");
-        // Providers are compared before values, so the provider is the first
-        // difference even though the values are the point.
-        assert!(msg.contains("local") && msg.contains("restart"), "{msg}");
+        assert!(
+            msg.contains("local")
+                && msg.contains("Restart with the document loaded before initialize()"),
+            "{msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12810,9 +14171,813 @@ routes:
         );
     }
 
+    #[tokio::test]
+    async fn secret_reload_retains_configured_plugins_annotations_and_audit_counters() {
+        let (dir, yaml) = secret_fixture("first\n");
+        std::fs::write(dir.join("next.key"), "second\n").unwrap();
+        register_hook_metadata(
+            "reload.guard",
+            HookMetadata {
+                family: Some("reload.guard"),
+                ..HookMetadata::permissive()
+            },
+        );
+        let engine = Arc::new(PolicyEngine::default());
+        assert!(
+            engine.set_secret_providers(
+                crate::secrets::SecretProviderRegistry::with_builtin_backends()
+            )
+        );
+        let counts = Arc::new(ReloadLifecycleCounts::default());
+        engine.register_factory(
+            "test/reload-guard",
+            Box::new(ReloadGuardFactory {
+                counts: Arc::clone(&counts),
+                engine: Arc::downgrade(&engine),
+            }),
+        );
+        let yaml = format!(
+            "{yaml}\nplugins:\n  - name: gate\n    kind: test/reload-guard\n    hooks: [reload.guard]\n"
+        );
+        engine
+            .load_config(parse_fixture_config(&yaml).unwrap())
+            .unwrap();
+        let sink_cfg = make_config("audit", 1, PluginMode::Sequential);
+        engine
+            .register_handler::<TestHook, _>(
+                Arc::new(SinkPlugin {
+                    cfg: sink_cfg.clone(),
+                    seen: Arc::new(AtomicUsize::new(0)),
+                }),
+                sink_cfg,
+            )
+            .unwrap();
+        engine.initialize().await.unwrap();
+        let annotation_cfg = make_config("annotation", 0, PluginMode::Sequential);
+        engine.annotate_route(
+            "tool",
+            "guarded",
+            None,
+            "test_hook",
+            Arc::new(BoundaryPause {
+                cfg: annotation_cfg.clone(),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            }),
+            annotation_cfg,
+        );
+        let before = engine.load_runtime();
+        let gate_id = before.registry.get("gate").unwrap().id();
+        let companion_id = before.registry.get("gate_companion").unwrap().id();
+        let annotation_id = before
+            .route_annotations
+            .values()
+            .next()
+            .unwrap()
+            .plugin_ref
+            .id();
+        let (first, _) = engine
+            .invoke_by_name(
+                "reload.guard",
+                Box::new(TestPayload {
+                    value: "x".to_owned(),
+                }),
+                Extensions::default(),
+                None,
+            )
+            .await;
+        assert_eq!(first.decision_log.stream_seq(), Some(0));
+        let replacement = parse_fixture_config(&yaml.replace("ref: upstream.key", "ref: next.key"))
+            .unwrap()
+            .secrets;
+        engine.reload_secrets(replacement).await.unwrap();
+        let after = engine.load_runtime();
+        assert_eq!(after.registry.get("gate").unwrap().id(), gate_id);
+        assert_eq!(
+            after.registry.get("gate_companion").unwrap().id(),
+            companion_id
+        );
+        assert_eq!(
+            after
+                .route_annotations
+                .values()
+                .next()
+                .unwrap()
+                .plugin_ref
+                .id(),
+            annotation_id
+        );
+        assert!(Arc::ptr_eq(&before.step_overrides, &after.step_overrides));
+        assert_eq!(after.executor.epoch(), before.executor.epoch());
+        assert_eq!(counts.built.load(Ordering::Acquire), 1);
+        assert_eq!(counts.family_calls.load(Ordering::Acquire), 1);
+        assert_eq!(counts.inits.load(Ordering::Acquire), 1);
+        assert_eq!(counts.shutdowns.load(Ordering::Acquire), 0);
+        let (second, _) = engine
+            .invoke_by_name(
+                "reload.guard",
+                Box::new(TestPayload {
+                    value: "x".to_owned(),
+                }),
+                Extensions::default(),
+                None,
+            )
+            .await;
+        assert_eq!(
+            second.decision_log.stream_seq(),
+            Some(1),
+            "secret reload keeps the audit stream continuous"
+        );
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .unwrap()
+                .as_str(),
+            "second"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn secret_reload_adds_and_selects_a_provenance_key_atomically() {
+        use crate::config::ContentKeySource;
+
+        let (dir, yaml) = secret_fixture(&"a".repeat(40));
+        std::fs::write(dir.join("new.key"), "b".repeat(40)).unwrap();
+        let yaml = yaml.replace("dispatch: hooks", "dispatch: hooks\n  capture_content_provenance: true\n  content_provenance_key: upstream_key");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.unwrap();
+        let old_snapshot = engine.load_runtime();
+        let old_digest = old_snapshot
+            .executor
+            .provenance_key()
+            .unwrap()
+            .digest(b"payload");
+        let changed = yaml.replace("upstream_key: { provider: local, ref: upstream.key }", "upstream_key: { provider: local, ref: upstream.key }\n    new_key: { provider: local, ref: new.key }");
+        let incoming = parse_fixture_config(&changed).unwrap().secrets;
+        engine
+            .reload_secrets_with_key(incoming, ContentKeySource::Secret("new_key"))
+            .await
+            .unwrap();
+        let current = engine.load_runtime();
+        assert_eq!(
+            current
+                .policy_config
+                .as_ref()
+                .unwrap()
+                .engine_settings
+                .content_provenance_key
+                .as_deref(),
+            Some("new_key")
+        );
+        assert_ne!(
+            current
+                .executor
+                .provenance_key()
+                .unwrap()
+                .digest(b"payload"),
+            old_digest
+        );
+        assert_eq!(
+            old_snapshot
+                .executor
+                .provenance_key()
+                .unwrap()
+                .digest(b"payload"),
+            old_digest
+        );
+        assert!(
+            current
+                .policy_config
+                .as_ref()
+                .unwrap()
+                .engine_settings
+                .capture_content_provenance
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn invalid_selected_keys_leave_staged_values_and_selection_unchanged() {
+        use crate::config::ContentKeySource;
+
+        let (dir, yaml) = secret_fixture(&"a".repeat(40));
+        let (replacement_dir, _) = secret_fixture(&"b".repeat(40));
+        std::fs::write(replacement_dir.join("weak.key"), "x").unwrap();
+        let yaml = yaml.replace("dispatch: hooks", "dispatch: hooks\n  capture_content_provenance: true\n  content_provenance_key: upstream_key");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.unwrap();
+        let original = resolved_secrets(&engine);
+        let handle = original.secret("upstream_key").unwrap();
+        let generation = engine.config_generation();
+        let moved = yaml.replace(&dir.display().to_string(), &replacement_dir.display().to_string()).replace("upstream_key: { provider: local, ref: upstream.key }", "upstream_key: { provider: local, ref: upstream.key }\n    weak_key: { provider: local, ref: weak.key }");
+        let incoming = parse_fixture_config(&moved).unwrap().secrets;
+        for source in [
+            ContentKeySource::Secret("missing"),
+            ContentKeySource::Secret("weak_key"),
+            ContentKeySource::Secret("unkeyed"),
+        ] {
+            let error = engine
+                .reload_secrets_with_key(incoming.clone(), source)
+                .await
+                .unwrap_err();
+            assert!(matches!(*error, PluginError::Config { .. }), "{error}");
+            assert!(Arc::ptr_eq(&resolved_secrets(&engine), &original));
+            assert_eq!(handle.get().as_str(), "a".repeat(40));
+            assert_eq!(handle.generation(), 0);
+            assert_eq!(engine.config_generation(), generation);
+            assert_eq!(
+                engine
+                    .load_runtime()
+                    .policy_config
+                    .as_ref()
+                    .unwrap()
+                    .engine_settings
+                    .content_provenance_key
+                    .as_deref(),
+                Some("upstream_key")
+            );
+        }
+        let secrets_revision = engine.secrets_revision();
+        engine
+            .reload_secrets_with_key(incoming, ContentKeySource::Unkeyed)
+            .await
+            .unwrap();
+        assert_eq!(handle.get().as_str(), "b".repeat(40));
+        assert_eq!(
+            engine.config_generation(),
+            generation,
+            "a secret-only reload must not bump config_generation"
+        );
+        assert!(
+            engine.secrets_revision() > secrets_revision,
+            "a secret-only reload must advance secrets_revision"
+        );
+        assert!(
+            engine
+                .load_runtime()
+                .executor
+                .provenance_key()
+                .unwrap()
+                .digest(b"payload")
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(replacement_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn secret_reload_requires_a_document_and_keeps_capture_disabled() {
+        use crate::config::ContentKeySource;
+
+        let empty = PolicyEngine::default();
+        let error = empty
+            .reload_secrets(crate::secrets::SecretsConfig::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, PluginError::Config { .. }), "{error}");
+        let (dir, yaml) = secret_fixture(&"a".repeat(40));
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.unwrap();
+        engine
+            .reload_secrets_with_key(
+                parse_fixture_config(&yaml).unwrap().secrets,
+                ContentKeySource::Secret("upstream_key"),
+            )
+            .await
+            .unwrap();
+        let current = engine.load_runtime();
+        assert!(
+            !current
+                .policy_config
+                .as_ref()
+                .unwrap()
+                .engine_settings
+                .capture_content_provenance
+        );
+        assert!(current.executor.provenance_key().is_none());
+        assert_eq!(
+            current
+                .policy_config
+                .as_ref()
+                .unwrap()
+                .engine_settings
+                .content_provenance_key
+                .as_deref(),
+            Some("upstream_key")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn selecting_a_key_before_initialization_validates_disabled_capture() {
+        use crate::config::ContentKeySource;
+
+        let (dir, yaml) = secret_fixture("x");
+        let engine = engine_reading_secrets(&yaml);
+        let original = engine.load_runtime();
+        let error = engine
+            .reload_secrets_with_key(
+                parse_fixture_config(&yaml).unwrap().secrets,
+                ContentKeySource::Secret("upstream_key"),
+            )
+            .await
+            .expect_err("an explicit selection must validate its bytes even with capture disabled");
+        assert!(matches!(*error, PluginError::Config { .. }), "{error}");
+        assert!(Arc::ptr_eq(&original, &engine.load_runtime()));
+        assert!(engine.installed_secrets().is_none());
+        assert!(!engine.is_initialized());
+        std::fs::write(dir.join("upstream.key"), "a".repeat(40)).unwrap();
+        engine
+            .reload_secrets_with_key(
+                parse_fixture_config(&yaml).unwrap().secrets,
+                ContentKeySource::Secret("upstream_key"),
+            )
+            .await
+            .unwrap();
+        assert!(!engine.is_initialized());
+        let current = engine.load_runtime();
+        assert!(
+            !current
+                .policy_config
+                .as_ref()
+                .unwrap()
+                .engine_settings
+                .capture_content_provenance
+        );
+        assert!(current.executor.provenance_key().is_none());
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .unwrap()
+                .len(),
+            40
+        );
+        engine.initialize().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn secret_reload_stages_after_a_resolved_initialization_failure() {
+        let (dir, yaml) = secret_fixture("original\n");
+        std::fs::write(dir.join("next.key"), "replacement\n").unwrap();
+        let engine = Arc::new(PolicyEngine::default());
+        assert!(
+            engine.set_secret_providers(
+                crate::secrets::SecretProviderRegistry::with_builtin_backends()
+            )
+        );
+        let counts = Arc::new(ReloadLifecycleCounts::default());
+        engine.register_factory(
+            "test/reload-guard",
+            Box::new(ReloadGuardFactory {
+                counts: Arc::clone(&counts),
+                engine: Arc::downgrade(&engine),
+            }),
+        );
+        let yaml = format!(
+            "{yaml}\nplugins:\n  - name: gate\n    kind: test/reload-guard\n    hooks: [test_hook]\n    config: {{ fail_init: true }}\n"
+        );
+        engine
+            .load_config(parse_fixture_config(&yaml).unwrap())
+            .unwrap();
+        engine
+            .initialize()
+            .await
+            .expect_err("plugin initialization fails after secret resolution");
+        assert!(!engine.is_initialized());
+        let replacement = parse_fixture_config(&yaml.replace("ref: upstream.key", "ref: next.key"))
+            .unwrap()
+            .secrets;
+        engine.reload_secrets(replacement).await.unwrap();
+        assert_eq!(
+            resolved_secrets(&engine)
+                .value("upstream_key")
+                .unwrap()
+                .as_str(),
+            "replacement"
+        );
+        assert_eq!(counts.built.load(Ordering::Acquire), 1);
+        assert_eq!(counts.inits.load(Ordering::Acquire), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn invocation_key_capture_retries_a_superseded_runtime() {
+        let replacement_key = PROVENANCE_KEY.repeat(2);
+        let (directory, mut yaml) = provenance_fixture(PROVENANCE_KEY);
+        std::fs::write(directory.join("replacement.key"), &replacement_key)
+            .expect("replacement key");
+        yaml.push_str("    replacement_key: { provider: local, ref: replacement.key }\n");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("initializes");
+        let config = make_config("provenance_probe", 10, PluginMode::Sequential);
+        engine
+            .register_handler_for_names::<crate::cmf::CmfHook, _>(
+                Arc::new(ProvenanceProbe {
+                    calls: AtomicUsize::new(1),
+                    cfg: config.clone(),
+                    denied: false,
+                    entered: Arc::default(),
+                    release: Arc::default(),
+                }),
+                config,
+                &["cmf", "cmf.tool_pre_invoke"],
+            )
+            .expect("audit probe");
+        let old_handle = resolved_secrets(&engine)
+            .secret("upstream_key")
+            .expect("old key");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, resume) = std::sync::mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let discarded_failure = Arc::new(AtomicBool::new(false));
+        let mut pending = {
+            let engine = Arc::clone(&engine);
+            let entered = Arc::clone(&entered);
+            let attempts = Arc::clone(&attempts);
+            let discarded_failure = Arc::clone(&discarded_failure);
+            tokio::task::spawn_blocking(move || {
+                let (snapshot, provenance) = engine.capture_invocation_runtime(|snapshot| {
+                    if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                        entered.notify_one();
+                        resume
+                            .recv_timeout(std::time::Duration::from_secs(20))
+                            .expect("capture resumes after publication");
+                    }
+                    let provenance = snapshot.executor.capture_provenance();
+                    if matches!(
+                        provenance,
+                        crate::executor::InvocationProvenance::Suppressed { .. }
+                    ) {
+                        discarded_failure.store(true, Ordering::Release);
+                    }
+                    provenance
+                });
+                snapshot
+                    .executor
+                    .for_captured_invocation(provenance)
+                    .entry_decisions(&provenance_payload(), &Extensions::default())
+                    .input_hash()
+                    .map(str::to_owned)
+            })
+        };
+        wait_for_secret_read(&entered, &mut pending).await;
+        let (replacement_directory, _) = secret_fixture("x");
+        std::fs::write(
+            replacement_directory.join("replacement.key"),
+            &replacement_key,
+        )
+        .expect("valid replacement key");
+        let changed = yaml.replace(
+            &directory.display().to_string(),
+            &replacement_directory.display().to_string(),
+        );
+        engine
+            .reload_secrets_with_key(
+                parse_fixture_config(&changed)
+                    .expect("replacement config")
+                    .secrets,
+                crate::config::ContentKeySource::Secret("replacement_key"),
+            )
+            .await
+            .expect("reload selects a valid replacement key");
+        assert_eq!(
+            old_handle.get().as_str(),
+            "x",
+            "the old runtime's retained key became invalid"
+        );
+        release.send(()).expect("resume capture");
+        let hash = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("capture finishes")
+            .expect("capture worker");
+        let next = invoke_provenance(&engine, ProvenanceInvocation::Named).await;
+        assert!(
+            hash.is_some(),
+            "runtime/key selection must not lose both published valid keys"
+        );
+        assert_eq!(
+            hash.as_deref(),
+            next.decision_log.input_hash(),
+            "the retried capture must use the replacement runtime's key"
+        );
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            2,
+            "only the superseded capture retries"
+        );
+        assert!(
+            discarded_failure.load(Ordering::Acquire),
+            "the regression must exercise a failed capture from the old runtime"
+        );
+        assert!(
+            old_handle.record_key_capture_failure(old_handle.generation()),
+            "a discarded capture must not consume the diagnostic marker"
+        );
+        std::fs::remove_dir_all(directory).expect("remove original fixture");
+        std::fs::remove_dir_all(replacement_directory).expect("remove replacement fixture");
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn content_provenance_retains_a_valid_key_across_secret_reload() {
+        for invocation in ProvenanceInvocation::all() {
+            for denied in [false, true] {
+                let (old, next) = provenance_rotation(invocation, denied, true).await;
+                assert_eq!(old.continue_processing, !denied);
+                assert_eq!(next.continue_processing, !denied);
+                assert_eq!(
+                    old.decision_log.input_hash(),
+                    old.decision_log.output_hash(),
+                    "{invocation:?}: an in-flight invocation must retain its validated key"
+                );
+                assert_eq!(
+                    next.decision_log.input_hash(),
+                    next.decision_log.output_hash(),
+                    "{invocation:?}: the next invocation uses one key too"
+                );
+                assert_ne!(
+                    old.decision_log.input_hash(),
+                    next.decision_log.input_hash(),
+                    "{invocation:?}: the next invocation must see the valid rotation"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn content_provenance_retains_one_key_across_secret_refresh() {
+        for invocation in ProvenanceInvocation::all() {
+            let (old, next) = provenance_refresh(invocation).await;
+            assert_eq!(
+                old.decision_log.input_hash(),
+                old.decision_log.output_hash(),
+                "{invocation:?}: refresh must not change the key within a record"
+            );
+            assert_eq!(
+                next.decision_log.input_hash(),
+                next.decision_log.output_hash()
+            );
+            assert_ne!(
+                old.decision_log.input_hash(),
+                next.decision_log.input_hash()
+            );
+            assert_eq!(
+                old.decision_log.epoch(),
+                next.decision_log.epoch(),
+                "refresh must retain the audit stream"
+            );
+            assert_ne!(
+                old.decision_log.stream_seq(),
+                next.decision_log.stream_seq(),
+                "captured executors must share sequence counters"
+            );
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn short_refreshed_keys_omit_provenance_on_empty_and_denied_invocations() {
+        for has_handler in [false, true] {
+            let (directory, yaml) = provenance_fixture(PROVENANCE_KEY);
+            let engine = Arc::new(engine_reading_secrets(&yaml));
+            engine.initialize().await.expect("engine initializes");
+            let names = if has_handler {
+                vec!["cmf", "cmf.tool_pre_invoke"]
+            } else {
+                vec!["cmf.llm_output"]
+            };
+            let config = make_config("provenance_probe", 10, PluginMode::Sequential);
+            engine
+                .register_handler_for_names::<crate::cmf::CmfHook, _>(
+                    Arc::new(ProvenanceProbe {
+                        calls: AtomicUsize::new(1),
+                        cfg: config.clone(),
+                        denied: has_handler,
+                        entered: Arc::default(),
+                        release: Arc::default(),
+                    }),
+                    config,
+                    &names,
+                )
+                .expect("audit sink registers");
+            std::fs::write(directory.join("upstream.key"), "x").expect("short rotation fixture");
+            let refreshed = engine.refresh_secrets().await;
+            assert_eq!(refreshed.updated.len(), 1);
+            for invocation in ProvenanceInvocation::all() {
+                let result = invoke_provenance(&engine, invocation).await;
+                assert_eq!(result.continue_processing, !has_handler);
+                assert!(
+                    result.decision_log.span().is_some(),
+                    "the audit record must still be captured"
+                );
+                assert_eq!(
+                    result.decision_log.input_hash(),
+                    None,
+                    "{invocation:?}: a weak key must not produce an input digest"
+                );
+                assert_eq!(
+                    result.decision_log.output_hash(),
+                    None,
+                    "{invocation:?}: a weak key must not produce an output digest or an unkeyed fallback"
+                );
+            }
+            std::fs::write(directory.join("upstream.key"), PROVENANCE_KEY)
+                .expect("restore a valid key");
+            let recovered = engine.refresh_secrets().await;
+            assert_eq!(recovered.updated.len(), 1);
+            let result = invoke_provenance(&engine, ProvenanceInvocation::Named).await;
+            assert!(
+                result.decision_log.input_hash().is_some(),
+                "the next invocation must recover after a valid rotation"
+            );
+            assert_eq!(
+                result.decision_log.input_hash(),
+                result.decision_log.output_hash()
+            );
+            std::fs::remove_dir_all(directory).expect("remove fixture");
+        }
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct ReloadLifecycleCounts {
+        built: AtomicUsize,
+        family_calls: AtomicUsize,
+        inits: AtomicUsize,
+        shutdowns: AtomicUsize,
+    }
+
+    struct ReloadGuardFactory {
+        counts: Arc<ReloadLifecycleCounts>,
+        engine: std::sync::Weak<PolicyEngine>,
+    }
+
+    impl crate::factory::PluginFactory for ReloadGuardFactory {
+        fn create(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
+            self.counts.built.fetch_add(1, Ordering::AcqRel);
+            let companion = make_config(
+                &format!("{}_companion", config.name),
+                1,
+                PluginMode::Sequential,
+            );
+            self.engine
+                .upgrade()
+                .unwrap()
+                .register_handler::<TestHook, _>(
+                    Arc::new(AllowPlugin {
+                        cfg: companion.clone(),
+                    }),
+                    companion,
+                )
+                .unwrap();
+            let plugin = Arc::new(ReloadGuardPlugin {
+                cfg: config.clone(),
+                counts: Arc::clone(&self.counts),
+            });
+            Ok(crate::factory::PluginInstance {
+                plugin: plugin.clone(),
+                handlers: vec![(
+                    if config.hooks.iter().any(|hook| hook == "reload.guard") {
+                        "reload.guard"
+                    } else {
+                        "test_hook"
+                    },
+                    plugin,
+                )],
+            })
+        }
+    }
+
+    struct ReloadGuardPlugin {
+        cfg: PluginConfig,
+        counts: Arc<ReloadLifecycleCounts>,
+    }
+
+    #[async_trait]
+    impl Plugin for ReloadGuardPlugin {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+        async fn initialize_with(
+            &self,
+            _extensions: &crate::host::InitExtensions,
+        ) -> Result<(), Box<PluginError>> {
+            self.counts.inits.fetch_add(1, Ordering::AcqRel);
+            if self
+                .cfg
+                .config
+                .as_ref()
+                .and_then(|config| config.get("fail_init"))
+                .is_some_and(|value| value == &serde_json::Value::Bool(true))
+            {
+                return Err(config_error("fixture initialization failure".to_owned()));
+            }
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+            self.counts.shutdowns.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for ReloadGuardPlugin {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _context: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            Ok(crate::executor::erase_result(
+                PluginResult::<TestPayload>::allow(),
+            ))
+        }
+        fn hook_type_name(&self) -> &'static str {
+            self.counts.family_calls.fetch_add(1, Ordering::AcqRel);
+            "reload.guard"
+        }
+    }
+
+    struct PanickingRotationObserver;
+
+    impl crate::secrets::SecretRotationObserver for PanickingRotationObserver {
+        fn rotating(&self, _next: u64) {
+            std::panic::panic_any(ObserverPanicPayload);
+        }
+    }
+
+    struct ObserverPanicPayload;
+
+    impl Drop for ObserverPanicPayload {
+        fn drop(&mut self) {
+            panic!("observer payload disposal fixture");
+        }
+    }
+
+    struct RuntimeMutatingRotationObserver {
+        engine: std::sync::Weak<PolicyEngine>,
+        handle: crate::secrets::SecretRef,
+        seen: std::sync::Mutex<Vec<(u64, u64, String)>>,
+        writer_held: AtomicBool,
+    }
+
+    impl crate::secrets::SecretRotationObserver for RuntimeMutatingRotationObserver {
+        fn rotating(&self, next: u64) {
+            let Some(engine) = self.engine.upgrade() else {
+                return;
+            };
+            if let Ok(writer) = engine.runtime_write.try_lock() {
+                drop(writer);
+            } else {
+                self.writer_held.store(true, Ordering::Release);
+                return;
+            }
+            let snapshot = self.handle.snapshot();
+            engine.remove_route_annotation("tool", "search", None, "observer_boundary");
+            self.seen.lock().expect("observer result").push((
+                next,
+                snapshot.generation(),
+                snapshot.value().to_owned(),
+            ));
+        }
+    }
+
+    async fn wait_for_secret_read<T: std::fmt::Debug>(
+        entered: &tokio::sync::Notify,
+        worker: &mut tokio::task::JoinHandle<T>,
+    ) {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                () = entered.notified() => None,
+                result = &mut *worker => Some(result),
+            }
+        })
+        .await;
+        match result {
+            Ok(None) => {},
+            Ok(Some(result)) => panic!("worker exited before the provider read: {result:?}"),
+            Err(error) => {
+                worker.abort();
+                let cleanup =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), &mut *worker).await;
+                panic!("provider read did not start: {error}; worker cleanup: {cleanup:?}");
+            },
+        }
+    }
 
     #[cfg(feature = "fips")]
     struct StartupProbe {
@@ -12849,6 +15014,319 @@ routes:
         ) -> PluginResult<TestPayload> {
             PluginResult::allow()
         }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[derive(Clone, Copy, Debug)]
+    enum ProvenanceInvocation {
+        Erased,
+        Typed,
+        Named,
+        Entries,
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    impl ProvenanceInvocation {
+        fn all() -> [Self; 4] {
+            [Self::Erased, Self::Typed, Self::Named, Self::Entries]
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    struct ProvenanceProbe {
+        calls: AtomicUsize,
+        cfg: PluginConfig,
+        denied: bool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[async_trait]
+    impl Plugin for ProvenanceProbe {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+        fn as_audit_handler(self: Arc<Self>) -> Option<Arc<dyn crate::audit::AuditHandler>> {
+            Some(self)
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    impl HookHandler<crate::cmf::CmfHook> for ProvenanceProbe {
+        async fn handle(
+            &self,
+            _payload: &crate::cmf::MessagePayload,
+            _extensions: &Extensions,
+            _context: &mut PluginContext,
+        ) -> PluginResult<crate::cmf::MessagePayload> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if self.denied {
+                PluginResult::deny(PluginViolation::new("test.deny", "fixture denial"))
+            } else {
+                PluginResult::allow()
+            }
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[async_trait]
+    impl crate::audit::AuditHandler for ProvenanceProbe {
+        async fn handle(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _decisions: &crate::decision::DecisionLog,
+        ) {
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    fn provenance_payload() -> crate::cmf::MessagePayload {
+        crate::cmf::MessagePayload {
+            message: crate::cmf::Message::text(crate::cmf::Role::User, "unchanged content"),
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    async fn invoke_provenance(
+        engine: &PolicyEngine,
+        invocation: ProvenanceInvocation,
+    ) -> PipelineResult {
+        use crate::cmf::CmfHook;
+        let payload = provenance_payload();
+        match invocation {
+            ProvenanceInvocation::Erased => {
+                engine
+                    .invoke_by_name(
+                        "cmf.tool_pre_invoke",
+                        Box::new(payload),
+                        Extensions::default(),
+                        None,
+                    )
+                    .await
+                    .0
+            },
+            ProvenanceInvocation::Typed => {
+                engine
+                    .invoke::<CmfHook>(payload, Extensions::default(), None)
+                    .await
+                    .0
+            },
+            ProvenanceInvocation::Named => {
+                engine
+                    .invoke_named::<CmfHook>(
+                        "cmf.tool_pre_invoke",
+                        payload,
+                        Extensions::default(),
+                        None,
+                    )
+                    .await
+                    .0
+            },
+            ProvenanceInvocation::Entries => {
+                let entries: Vec<crate::registry::HookEntry> = engine
+                    .find_plugin_entries("provenance_probe")
+                    .into_iter()
+                    .filter(|(name, _)| name == "cmf.tool_pre_invoke")
+                    .map(|(_, entry)| entry)
+                    .collect();
+                engine
+                    .invoke_entries::<CmfHook>(&entries, payload, Extensions::default(), None)
+                    .await
+                    .0
+            },
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    async fn provenance_refresh(
+        invocation: ProvenanceInvocation,
+    ) -> (PipelineResult, PipelineResult) {
+        use crate::hooks::payload::ContentKey;
+        let replacement_key = PROVENANCE_KEY.repeat(2);
+        let (directory, yaml) = provenance_fixture(PROVENANCE_KEY);
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("engine initializes");
+        let live_key = ContentKey::keyed(
+            resolved_secrets(&engine)
+                .secret("upstream_key")
+                .expect("key is declared"),
+        )
+        .expect("original key is valid");
+        let bytes = provenance_payload().audit_bytes().expect("CMF audit bytes");
+        let expected_old = live_key.digest(&bytes).expect("original digest");
+        let expected_new = ContentKey::keyed(crate::secrets::SecretRef::fixed(&replacement_key))
+            .expect("replacement key is valid")
+            .digest(&bytes)
+            .expect("replacement digest");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let config = make_config("provenance_probe", 10, PluginMode::Sequential);
+        engine
+            .register_handler_for_names::<crate::cmf::CmfHook, _>(
+                Arc::new(ProvenanceProbe {
+                    calls: AtomicUsize::new(0),
+                    cfg: config.clone(),
+                    denied: false,
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+                config,
+                &["cmf", "cmf.tool_pre_invoke"],
+            )
+            .expect("probe registers");
+        let pending = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { invoke_provenance(&engine, invocation).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("invocation reaches the handler");
+        std::fs::write(directory.join("upstream.key"), &replacement_key)
+            .expect("valid refresh fixture");
+        let refreshed = engine.refresh_secrets().await;
+        assert_eq!(refreshed.updated.len(), 1);
+        assert_eq!(
+            live_key.digest(&bytes).as_deref(),
+            Some(expected_new.as_str()),
+            "direct ContentKey::digest must retain live SecretRef rotation"
+        );
+        let next = invoke_provenance(&engine, invocation).await;
+        assert_eq!(
+            next.decision_log.input_hash(),
+            Some(expected_new.as_str()),
+            "the next invocation must select the valid replacement key"
+        );
+        release.notify_one();
+        let old = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("paused invocation finishes")
+            .expect("invocation does not panic");
+        assert_eq!(
+            old.decision_log.input_hash(),
+            Some(expected_old.as_str()),
+            "{invocation:?}: input is taken under the original key"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+        (old, next)
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    async fn provenance_rotation(
+        invocation: ProvenanceInvocation,
+        denied: bool,
+        reload: bool,
+    ) -> (PipelineResult, PipelineResult) {
+        use crate::hooks::payload::ContentKey;
+        let replacement_key = PROVENANCE_KEY.repeat(2);
+        let (directory, mut yaml) = provenance_fixture(PROVENANCE_KEY);
+        std::fs::write(directory.join("replacement.key"), &replacement_key)
+            .expect("replacement key");
+        yaml.push_str("    replacement_key: { provider: local, ref: replacement.key }\n");
+        let engine = Arc::new(engine_reading_secrets(&yaml));
+        engine.initialize().await.expect("engine initializes");
+        let live_key = ContentKey::keyed(
+            resolved_secrets(&engine)
+                .secret("upstream_key")
+                .expect("key is declared"),
+        )
+        .expect("original key is valid");
+        let expected_old = live_key
+            .digest(&provenance_payload().audit_bytes().expect("CMF audit bytes"))
+            .expect("original digest");
+        let expected_new = ContentKey::keyed(crate::secrets::SecretRef::fixed(&replacement_key))
+            .expect("replacement key is valid")
+            .digest(&provenance_payload().audit_bytes().expect("CMF audit bytes"))
+            .expect("replacement digest");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let config = make_config("provenance_probe", 10, PluginMode::Sequential);
+        engine
+            .register_handler_for_names::<crate::cmf::CmfHook, _>(
+                Arc::new(ProvenanceProbe {
+                    calls: AtomicUsize::new(0),
+                    cfg: config.clone(),
+                    denied,
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+                config,
+                &["cmf", "cmf.tool_pre_invoke"],
+            )
+            .expect("probe registers");
+        let pending = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { invoke_provenance(&engine, invocation).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("invocation reaches the handler");
+        let replacement_directory = if reload {
+            let (other, _) = secret_fixture("x");
+            std::fs::write(other.join("replacement.key"), &replacement_key)
+                .expect("valid new selection");
+            let changed = yaml
+                .replace(
+                    &directory.display().to_string(),
+                    &other.display().to_string(),
+                )
+                .replace(
+                    "content_provenance_key: upstream_key",
+                    "content_provenance_key: replacement_key",
+                );
+            engine
+                .reload_secrets_with_key(
+                    parse_fixture_config(&changed)
+                        .expect("reload config parses")
+                        .secrets,
+                    crate::config::ContentKeySource::Secret("replacement_key"),
+                )
+                .await
+                .expect("valid new selection reloads");
+            Some(other)
+        } else {
+            std::fs::write(directory.join("upstream.key"), &replacement_key)
+                .expect("valid refresh fixture");
+            let refreshed = engine.refresh_secrets().await;
+            assert_eq!(refreshed.updated.len(), 1);
+            assert_ne!(
+                live_key
+                    .digest(&provenance_payload().audit_bytes().expect("CMF audit bytes"))
+                    .as_deref(),
+                Some(expected_old.as_str()),
+                "direct ContentKey::digest must retain live SecretRef rotation"
+            );
+            None
+        };
+        let next = invoke_provenance(&engine, invocation).await;
+        assert_eq!(
+            next.decision_log.input_hash(),
+            Some(expected_new.as_str()),
+            "the next invocation must select the valid replacement key"
+        );
+        release.notify_one();
+        let old = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("paused invocation finishes")
+            .expect("invocation does not panic");
+        assert_eq!(
+            old.decision_log.input_hash(),
+            Some(expected_old.as_str()),
+            "{invocation:?}: input is taken under the original key"
+        );
+        assert!(
+            next.decision_log.input_hash().is_some(),
+            "the valid replacement produces a digest"
+        );
+        std::fs::remove_dir_all(directory).expect("remove original fixture");
+        if let Some(other) = replacement_directory {
+            std::fs::remove_dir_all(other).expect("remove replacement fixture");
+        }
+        (old, next)
     }
 }
 
@@ -13069,6 +15547,64 @@ mod rate_limit_dispatch_tests {
     // -----------------------------------------------------------------------------
     // Tests
     // -----------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn secret_reload_retains_initialized_rate_limit_override_state() {
+        let dir =
+            std::env::temp_dir().join(format!("ppe-reload-override-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("first.key"), "first").unwrap();
+        std::fs::write(dir.join("second.key"), "second").unwrap();
+        let (engine, probe) = limiter_engine_unloaded();
+        assert!(
+            engine.set_secret_providers(
+                crate::secrets::SecretProviderRegistry::with_builtin_backends()
+            )
+        );
+        let yaml = format!(
+            "{LIMITERS}secrets:\n  providers:\n    local: {{kind: file, base_dir: {}}}\n  values:\n    key: {{provider: local, ref: first.key}}\nglobal:\n  rate_limits:\n    - name: edge-a\n      config: {{ tag: overridden }}\nroutes:\n  - tool: t\n",
+            dir.display()
+        );
+        engine
+            .load_config(crate::config::parse_config(&yaml).unwrap())
+            .unwrap();
+        engine.initialize().await.unwrap();
+        dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, named("tool", "t")).await;
+        let before = engine.load_runtime();
+        let original_id = before
+            .step_overrides
+            .values()
+            .next()
+            .unwrap()
+            .plugin_ref
+            .id();
+        engine
+            .reload_secrets(
+                crate::config::parse_config(&yaml.replace("ref: first.key", "ref: second.key"))
+                    .unwrap()
+                    .secrets,
+            )
+            .await
+            .unwrap();
+        dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, named("tool", "t")).await;
+        let after = engine.load_runtime();
+        assert!(Arc::ptr_eq(&before.step_overrides, &after.step_overrides));
+        assert_eq!(
+            after
+                .step_overrides
+                .values()
+                .next()
+                .unwrap()
+                .plugin_ref
+                .id(),
+            original_id
+        );
+        assert_eq!(probe.hits().last().unwrap().2, 2);
+        assert_eq!(probe.built.load(Ordering::Acquire), 5);
+        assert_eq!(probe.inits.load(Ordering::Acquire), 5);
+        assert_eq!(probe.shutdowns.load(Ordering::Acquire), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn each_rate_limit_hook_runs_only_its_own_plugins_in_list_order() {

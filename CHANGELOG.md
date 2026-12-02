@@ -292,6 +292,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Secret declaration reloads.** `PolicyEngine::reload_secrets` applies changed
+  declarations while preserving the running policy and plugin state.
+  `reload_secrets_with_key` replaces declarations and selects their provenance
+  key together. Failed reads or validation leave the current bindings in place.
+  In-flight calls keep one validated key for both audit hashes. Refresh reports
+  and provider health preserve committed results and outage history.
+  ([#155](https://github.com/praxis-proxy/policy/issues/155),
+  [#291](https://github.com/praxis-proxy/policy/pull/291))
 - **Revocation unavailability has a consistent status.** Engine-generated
   unavailable denials carry HTTP and protocol status 503, including failed
   and skipped checkers and identities left uncovered.
