@@ -409,27 +409,29 @@ transport uses, or a spelling rejected as parser-dependent. A URL that
 checks as contained under one grammar and fetches elsewhere under another
 is a boundary bypass, not a spelling difference.
 
-**Paths — normal form.** Segment-prefix matching operates on the decoded
-path, and refuses anything normalization can move: each segment is
-percent-decoded, and a decoded segment that is `.` or `..` — or that
-contains `/` or `\`, which decoding would turn into a segment boundary —
-makes the entry a load error and the reference a violation. A decoded
-segment that still contains `%` — evidence of a further encoding layer —
-is refused on either side: `/api/%252e%252e/admin` decodes once to
-`/api/%2e%2e/admin`, which would match the `/api` prefix, and a
-downstream component that decodes again reaches `/admin`; refusing any
-`%` that survives the single decode closes every deeper layer at once (a
-path whose decoded form needs a literal `%` is out of scope for boundary
-references — the cost of the rule, stated). Containment then compares
-decoded segments on boundaries: a `https://host/api` entry does not admit
-`https://host/api/%2e%2e/admin`; the decoded path contains `..`, so the
-reference is refused outright rather than matched. Neither `url::Url`
-nor `http::Uri` resolves encoded dot segments, so the checker computes
-this normal form itself, identically on both sides — extending the
-no-differential contract from *which host the request reaches* to *which
-path the destination resolves*: a server that decodes and normalizes can
-only ever handle a path the boundary has already checked in decoded
-form.
+**Paths — normal form.** Segment-prefix matching operates on the path **as
+written and decoded**, and refuses anything normalization can move. The
+check inspects the path before any parser can rewrite it, because the
+parsers do not preserve the evidence: `url::Url` 2.5.9 (WHATWG semantics;
+the repo's lockfile) *resolves* encoded dot segments during parsing —
+`/api/foo/%2e%2e/admin` parses to `/api/admin` — while the transport's
+`http::Uri` sends the spelling as written; a checker that read the parsed
+path would approve what the wire still carries. A segment, on either
+side, is therefore a load error (entry) or a violation (reference) when
+it is — or percent-decodes to — `.` or `..`; when it contains, literally
+or after decoding, `/` or `\` (a decoding would change segmentation);
+when it contains `;` (path parameters: servlet-style containers strip
+them before resolving dot segments, so `/api/..;x/admin` reaches
+`/admin` there); or when it still contains `%` after the single decode
+(a further encoding layer: `/api/%252e%252e/admin` decodes once to
+`/api/%2e%2e/admin`, which would match the prefix while a downstream
+second decode traverses). The stated cost: boundary paths cannot carry a
+literal `%` or `;` after decoding. Containment then compares decoded
+segments on boundaries — a `https://host/api` entry does not admit
+`https://host/apiary` — and the no-differential contract above is
+thereby extended from *which host the request reaches* to *which path
+the destination resolves*: every spelling a decoding, parameter-
+stripping, normalizing destination could move has already been refused.
 
 **Authorities.** An authority-shaped reference (Valkey endpoints) is
 contained only by an exact authority-shaped entry — never by a URL entry's
@@ -1180,9 +1182,10 @@ transcribed.
 - **Cold load** (default test pass; no network, no `initialize()`): the
   loader test runs the fixture through the real config walk — document
   parse, plugin construction, session-store build, boundary validation,
-  including the matching rules' negative cases (an encoded-traversal
-  reference — `/api/%2e%2e/admin` and its double-encoded spelling
-  `/api/%252e%252e/admin` — fails the load).
+  including the matching rules' negative cases (encoded-traversal
+  references — `/api/%2e%2e/admin` and its double-encoded spelling
+  `/api/%252e%252e/admin` — and the path-parameter spelling
+  `/api/..;x/admin` — fail the load).
   The cold tier needs the two path-bearing files present in-repo; the
   test setting the two environment variables the fixture names
   (`PPE_TAINT_VALKEY_PASSWORD` — the store password resolves during the
