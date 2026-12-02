@@ -413,16 +413,23 @@ is a boundary bypass, not a spelling difference.
 path, and refuses anything normalization can move: each segment is
 percent-decoded, and a decoded segment that is `.` or `..` — or that
 contains `/` or `\`, which decoding would turn into a segment boundary —
-makes the entry a load error and the reference a violation. Containment
-then compares decoded segments on boundaries: a `https://host/api` entry
-does not admit `https://host/api/%2e%2e/admin`; the decoded path contains
-`..`, so the reference is refused outright rather than matched. Neither
-`url::Url` nor `http::Uri` resolves encoded dot segments, so the checker
-computes this normal form itself, identically on both sides — extending
-the no-differential contract from *which host the request reaches* to
-*which path the destination resolves*: a server that decodes and
-normalizes can only ever handle a path the boundary has already checked
-in decoded form.
+makes the entry a load error and the reference a violation. A decoded
+segment that still contains `%` — evidence of a further encoding layer —
+is refused on either side: `/api/%252e%252e/admin` decodes once to
+`/api/%2e%2e/admin`, which would match the `/api` prefix, and a
+downstream component that decodes again reaches `/admin`; refusing any
+`%` that survives the single decode closes every deeper layer at once (a
+path whose decoded form needs a literal `%` is out of scope for boundary
+references — the cost of the rule, stated). Containment then compares
+decoded segments on boundaries: a `https://host/api` entry does not admit
+`https://host/api/%2e%2e/admin`; the decoded path contains `..`, so the
+reference is refused outright rather than matched. Neither `url::Url`
+nor `http::Uri` resolves encoded dot segments, so the checker computes
+this normal form itself, identically on both sides — extending the
+no-differential contract from *which host the request reaches* to *which
+path the destination resolves*: a server that decodes and normalizes can
+only ever handle a path the boundary has already checked in decoded
+form.
 
 **Authorities.** An authority-shaped reference (Valkey endpoints) is
 contained only by an exact authority-shaped entry — never by a URL entry's
@@ -1172,7 +1179,10 @@ transcribed.
 
 - **Cold load** (default test pass; no network, no `initialize()`): the
   loader test runs the fixture through the real config walk — document
-  parse, plugin construction, session-store build, boundary validation.
+  parse, plugin construction, session-store build, boundary validation,
+  including the matching rules' negative cases (an encoded-traversal
+  reference — `/api/%2e%2e/admin` and its double-encoded spelling
+  `/api/%252e%252e/admin` — fails the load).
   The cold tier needs the two path-bearing files present in-repo; the
   test setting the two environment variables the fixture names
   (`PPE_TAINT_VALKEY_PASSWORD` — the store password resolves during the
@@ -1253,9 +1263,20 @@ reference inventory.
    of group-bearing claims on the ceiling entry would close the residual
    — the mapping and exposure rules would key on the declared claims
    instead of preset knowledge — at the cost of moving IdP claim
-   knowledge into the boundary section. v1 requires curated mappers
-   instead; revisit when a real issuer's group claims sit outside preset
-   coverage.
+   knowledge into the boundary section. The conservative alternative,
+   designed here rather than chosen: block all non-pinned raw-claim
+   exposure for ceilinged issuers — policy would see only the curated
+   mapper's surfaces plus claims whose values other boundary checks
+   already pin (the verified `iss`, exact-matched against
+   `trusted.issuers`; the binding claim, exact-matched against
+   `tenant.id`) — closing the residual without any declaration, at the
+   cost of claim-based policy gating beyond the mapped surfaces for
+   those issuers. It is recorded rather than adopted because it trades
+   real functionality for coverage of a case whose only author is the
+   operator's own exposure list, and no input has shown it exploitable
+   beyond that; the choice between declaration and conservative blocking
+   belongs to the maintainers. v1 requires curated mappers; revisit when
+   a real issuer's group claims sit outside preset coverage.
 
 ## Verified repository foundations
 
