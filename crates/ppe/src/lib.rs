@@ -212,7 +212,7 @@ pub use praxis_policy_core::factory::{FactoryContext, PluginFactory, PluginInsta
 /// [`PolicyEngine::reload_secrets_with_key`]: crate::PolicyEngine::reload_secrets_with_key
 /// [`PolicyEngine::load_config`]: crate::PolicyEngine::load_config
 pub use praxis_policy_core::secrets::{
-    ProviderFailure, ProviderHealth, RefreshReport, SecretError, SecretProvider,
+    ProviderFailure, ProviderHealth, RefreshOutcome, RefreshReport, SecretError, SecretProvider,
     SecretProviderFactory, SecretProviderRegistry, SecretRef, SecretSnapshot, SecretsConfig,
     SecretsHealth,
 };

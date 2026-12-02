@@ -562,10 +562,13 @@ A value that fails to re-read keeps its last-good bytes, so a backend
 outage after startup degrades to a possibly-stale credential rather than
 to none. The report omits pending failures superseded by a newer outcome
 for the same binding. Failures that remain current are reported and keep
-the provider unhealthy. `RefreshReport::is_ok()` means that the report contains
-no failures; a retired or superseded pass may still be incomplete. Check
-`is_complete(expected_bindings)` with the number of values declared by the
-configuration of the store refreshed when every outcome is required.
+the provider unhealthy. Use `refresh_secrets_with_status()` when completeness
+is required: its outcome carries the expected binding count from the same
+store that produced the report. Require both `outcome.is_complete()` and
+`outcome.is_ok()` to confirm successful reads for every selected binding.
+When no store has been resolved, `expected_bindings()` is `None` and the
+outcome is incomplete. The report-only `refresh_secrets()` API remains
+available; its `is_ok()` means that no failures were reported.
 
 The interval sets the time between refresh attempts. Failed or missing reads
 retain the last-good credential for as long as those failures continue. A host

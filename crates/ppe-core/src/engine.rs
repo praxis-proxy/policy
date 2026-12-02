@@ -2951,26 +2951,38 @@ impl PolicyEngine {
             .map_or(SecretsHealth::Undeclared, SecretsHealth::Resolved)
     }
 
-    /// Re-read every declared secret, returning what changed and what failed.
+    /// Re-read declared secrets, returning committed updates and failures.
     ///
-    /// The host decides when. Nothing here spawns a ticker: a task binds to
-    /// whichever runtime started it, and a host that initializes on a
-    /// short-lived runtime would lose it before it ticked once, leaving a
-    /// process that never rotates a credential and never says so.
+    /// The host decides when. A failed read keeps the last-good value. A
+    /// retired or superseded pass may omit outcomes; use
+    /// [`Self::refresh_secrets_with_status`] when completeness is required.
     ///
-    /// A value that fails to re-read keeps its last-good bytes, so a backend
-    /// outage after startup degrades to a possibly-stale credential rather than
-    /// to none. The report names current failures for the host to log and
-    /// alarm on. Retired or superseded passes may omit outcomes. Require
-    /// [`RefreshReport::is_complete`] alongside [`RefreshReport::is_ok`] with
-    /// the refreshed configuration's binding count when every outcome is needed.
-    ///
-    /// [`RefreshReport::is_complete`]: crate::secrets::RefreshReport::is_complete
-    /// [`RefreshReport::is_ok`]: crate::secrets::RefreshReport::is_ok
+    /// [`Self::refresh_secrets_with_status`]: Self::refresh_secrets_with_status
     pub async fn refresh_secrets(&self) -> crate::secrets::RefreshReport {
+        self.refresh_secrets_with_status().await.into_report()
+    }
+
+    /// Re-read the selected store and return its expected count with its report.
+    ///
+    /// The count belongs to the store selected for this pass, even when a
+    /// concurrent reload changes the declarations. No resolved store produces
+    /// an incomplete outcome with no expected count. Failed reads keep their
+    /// last-good values; the host decides when to attempt another refresh.
+    ///
+    /// ```
+    /// use praxis_policy_core::engine::PolicyEngine;
+    ///
+    /// # async fn refresh(engine: &PolicyEngine) {
+    /// let outcome = engine.refresh_secrets_with_status().await;
+    /// if outcome.is_complete() && outcome.is_ok() {
+    ///     assert!(outcome.report().failed.is_empty());
+    /// }
+    /// # }
+    /// ```
+    pub async fn refresh_secrets_with_status(&self) -> crate::secrets::RefreshOutcome {
         match self.installed_secrets() {
-            Some(store) => store.refresh().await,
-            None => crate::secrets::RefreshReport::default(),
+            Some(store) => store.refresh_with_status().await,
+            None => crate::secrets::RefreshOutcome::default(),
         }
     }
 
@@ -8743,6 +8755,53 @@ secrets:
                 .as_str(),
             "new-backend"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_status_counts_the_store_selected_after_a_reload() {
+        let (directory, mut yaml) = secret_fixture("initial\n");
+        std::fs::write(directory.join("second.key"), "additional\n").expect("second binding");
+        let engine = engine_reading_secrets(&yaml);
+        engine.initialize().await.expect("initializes");
+        let old_count = parse_fixture_config(&yaml)
+            .expect("initial config")
+            .secrets
+            .values
+            .len();
+        assert_eq!(old_count, 1);
+        yaml.push_str("    second_key: { provider: local, ref: second.key }\n");
+        engine
+            .reload_secrets(
+                parse_fixture_config(&yaml)
+                    .expect("replacement config")
+                    .secrets,
+            )
+            .await
+            .expect("reload");
+        let outcome = engine.refresh_secrets_with_status().await;
+        assert_eq!(
+            outcome.expected_bindings(),
+            Some(2),
+            "the count must come from the selected store"
+        );
+        assert!(outcome.is_complete() && outcome.is_ok());
+        assert_eq!(outcome.report().unchanged, 2);
+        assert!(
+            !outcome.report().is_complete(old_count),
+            "a caller's previous configuration count is stale"
+        );
+        std::fs::remove_dir_all(directory).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn refresh_status_without_a_store_is_incomplete() {
+        let outcome = PolicyEngine::default().refresh_secrets_with_status().await;
+        assert_eq!(outcome.expected_bindings(), None);
+        assert!(
+            !outcome.is_complete(),
+            "no selected store has confirmed its bindings"
+        );
+        assert!(outcome.is_ok(), "no read failure was reported");
     }
 
     #[tokio::test]

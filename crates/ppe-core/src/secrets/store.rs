@@ -434,7 +434,9 @@ impl RefreshReport {
     /// Whether this report contains an outcome for every expected binding.
     ///
     /// Pass the number of values declared by the configuration of the store
-    /// refreshed. A retired or superseded pass can omit outcomes; an empty
+    /// refreshed. Engine hosts should use [refresh with status]
+    /// to receive the selected store's count with its report. A retired or
+    /// superseded pass can omit outcomes; an empty
     /// report is complete only for an empty store.
     ///
     /// A complete report may contain failures. Combine with [`Self::is_ok`]
@@ -455,6 +457,7 @@ impl RefreshReport {
     /// ```
     ///
     /// [`Self::is_ok`]: Self::is_ok
+    /// [refresh with status]: crate::engine::PolicyEngine::refresh_secrets_with_status
     #[must_use]
     pub fn is_complete(&self, expected_bindings: usize) -> bool {
         self.updated
@@ -473,6 +476,60 @@ impl RefreshReport {
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.failed.is_empty()
+    }
+}
+
+/// A refresh report with the binding count of the store selected for that pass.
+///
+/// Hosts use this to check completeness without racing a configuration reload.
+/// A default outcome represents a pass with no resolved store selected.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RefreshOutcome {
+    expected_bindings: Option<usize>,
+    report: RefreshReport,
+}
+
+impl RefreshOutcome {
+    /// The number of bindings in the store selected for this refresh.
+    ///
+    /// `None` when the engine has no resolved store to refresh.
+    #[must_use]
+    pub fn expected_bindings(&self) -> Option<usize> {
+        self.expected_bindings
+    }
+
+    /// Take the report without its completeness context.
+    #[must_use]
+    pub fn into_report(self) -> RefreshReport {
+        self.report
+    }
+
+    /// Whether every binding of the selected store has a reported outcome.
+    ///
+    /// False when no resolved store was selected. A complete pass can contain
+    /// failures; combine with [`Self::is_ok`] to require successful reads.
+    ///
+    /// [`Self::is_ok`]: Self::is_ok
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.expected_bindings
+            .is_some_and(|expected| self.report.is_complete(expected))
+    }
+
+    /// Whether this pass reports no failed reads.
+    ///
+    /// This does not imply completeness; check [`Self::is_complete`] as well.
+    ///
+    /// [`Self::is_complete`]: Self::is_complete
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.report.is_ok()
+    }
+
+    /// The updates, unchanged reads, and failures committed by this pass.
+    #[must_use]
+    pub fn report(&self) -> &RefreshReport {
+        &self.report
     }
 }
 
@@ -1042,6 +1099,25 @@ impl SecretStore {
     /// Values are re-read a provider at a time, so one backend's reads stay
     /// together and a host can reason about the load it puts on each.
     pub async fn refresh(&self) -> RefreshReport {
+        self.refresh_with_status().await.into_report()
+    }
+
+    /// Re-read declared values and retain this store's expected binding count.
+    ///
+    /// Reported outcomes have the same contract as [`Self::refresh`]. The
+    /// expected count belongs to this store, including when it is retired or
+    /// a newer refresh supersedes part of the pass.
+    ///
+    /// [`Self::refresh`]: Self::refresh
+    pub async fn refresh_with_status(&self) -> RefreshOutcome {
+        let report = self.refresh_inner().await;
+        RefreshOutcome {
+            expected_bindings: Some(self.values.len()),
+            report,
+        }
+    }
+
+    async fn refresh_inner(&self) -> RefreshReport {
         let ticket = {
             let _guard = self.gate.lock.lock().await;
             if self.retired.load(AtomicOrdering::Acquire) {
@@ -2743,11 +2819,69 @@ values:
         );
     }
 
+    #[tokio::test]
+    async fn partial_refresh_outcomes_keep_the_selected_stores_binding_count() {
+        let outcome = suspended_refresh_outcome(false).await;
+        assert_eq!(outcome.expected_bindings(), Some(2));
+        assert_eq!(
+            outcome.report().updated,
+            vec!["api_key"],
+            "committed outcomes remain visible"
+        );
+        assert!(outcome.is_ok(), "the partial pass contains no failed reads");
+        assert!(
+            !outcome.is_complete(),
+            "one outcome cannot confirm the selected store's two bindings"
+        );
+        assert!(
+            outcome.report().is_complete(1),
+            "the regression must exercise the incorrect external-count result"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_outcomes_distinguish_completeness_from_success() {
+        let provider = Scripted::new("initial");
+        let store = store_over(Arc::clone(&provider));
+        provider.fail();
+        let outcome = store.refresh_with_status().await;
+        assert_eq!(outcome.expected_bindings(), Some(1));
+        assert!(
+            outcome.is_complete(),
+            "all selected bindings have reported outcomes"
+        );
+        assert!(
+            !outcome.is_ok(),
+            "a reported failure is not a successful refresh"
+        );
+        assert_eq!(outcome.report().failed.len(), 1);
+        assert_eq!(outcome.clone().into_report(), *outcome.report());
+        store.retire();
+        let skipped = store.refresh_with_status().await;
+        assert_eq!(
+            skipped.expected_bindings(),
+            Some(1),
+            "a retired store retains its declaration count"
+        );
+        assert!(!skipped.is_complete(), "a retired pass reports no outcomes");
+        assert!(skipped.is_ok(), "a skipped pass reports no failed reads");
+        let empty = SecretStore::empty().refresh_with_status().await;
+        assert_eq!(empty.expected_bindings(), Some(0));
+        assert!(
+            empty.is_complete() && empty.is_ok(),
+            "an empty resolved store is a complete empty pass"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
 
     async fn suspended_refresh_report(fails: bool) -> RefreshReport {
+        suspended_refresh_outcome(fails).await.into_report()
+    }
+
+    async fn suspended_refresh_outcome(fails: bool) -> RefreshOutcome {
         let a = Scripted::new("committed-a");
         if fails {
             a.fail();
@@ -2794,7 +2928,7 @@ values:
         );
         let store = Arc::new(store);
         let old_store = Arc::clone(&store);
-        let older = tokio::spawn(async move { old_store.refresh().await });
+        let older = tokio::spawn(async move { old_store.refresh_with_status().await });
         tokio::time::timeout(std::time::Duration::from_secs(5), b.entered.notified())
             .await
             .expect("second provider pauses after first committed");
