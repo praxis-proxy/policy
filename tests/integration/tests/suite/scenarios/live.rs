@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use praxis_policy_test_utils::fixtures::{Fixture, SECRET_HEADER, SECRET_NAME};
+use praxis_policy_test_utils::fixtures::{self, Fixture, SECRET_HEADER, SECRET_NAME};
 use praxis_policy_test_utils::host::{Call, RefHost, Stage};
 use praxis_policy_test_utils::idp::{Persona, claims_of};
 use praxis_policy_test_utils::live::{self, Realm, Targets};
@@ -268,6 +268,54 @@ async fn live_keycloak_the_upstream_sees_asserted_identity() {
         }
     })
     .await;
+}
+
+// -----------------------------------------------------------------------------
+// Keycloak: revocation through introspection
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs PPE_KEYCLOAK_URL"]
+async fn live_keycloak_a_revoked_agent_token_is_refused_on_its_next_call() {
+    let Some(realm) = live::keycloak("live_keycloak revocation") else {
+        return;
+    };
+    let targets = Targets {
+        realm: Some(&realm),
+        ..Targets::default()
+    };
+    let host = RefHost::builder()
+        .live(targets.bases())
+        .start(&targets.rewrite(&fixtures::revocation(0)))
+        .await
+        .expect("the revocation fixture starts against the realm");
+    let agent_token = realm.token(Persona::HrCopilot).await;
+    let call = Call::with_tokens(
+        "get_directory",
+        &realm.token(Persona::Bob).await,
+        &agent_token,
+    )
+    .args(json!({ "department": "hr" }))
+    .session("live-revocation-session");
+    let planted = planted(&call);
+
+    let permitted = host.call(call.clone()).await;
+
+    assert!(permitted.allowed(), "{:?}", permitted.violation);
+    assert_eq!(upstream_calls(&host), 1, "the first call reached the tool");
+
+    realm.revoke(&agent_token).await;
+    let refused = host.call(call).await;
+
+    assert_eq!(
+        refused.denied_at,
+        Some(Stage::Request),
+        "{:?}",
+        refused.violation
+    );
+    assert_eq!(refused.violation_code(), Some("auth.revoked"));
+    assert_eq!(upstream_calls(&host), 1, "the tool received one call");
+    refused.assert_no_leaks(&planted);
 }
 
 // -----------------------------------------------------------------------------
