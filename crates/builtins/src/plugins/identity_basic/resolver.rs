@@ -21,10 +21,12 @@ use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::extensions::raw_credentials::TokenRole;
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
+use praxis_policy_core::host::InitExtensions;
 use praxis_policy_core::identity::mapping::{ClaimMapper as _, ConfiguredClaimMap};
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
 
+use crate::plugins::identity_basic::cache::CachingDirectory;
 use crate::plugins::identity_basic::config::{BasicResolverConfig, ProviderConfig};
 use crate::plugins::identity_basic::credential::{
     CredentialLocation, DecodeError, ExtractionError, decode_basic,
@@ -32,6 +34,7 @@ use crate::plugins::identity_basic::credential::{
 use crate::plugins::identity_basic::directory::{CredentialDirectory, DirectoryError};
 use crate::plugins::identity_basic::failure_limit::{FailureLimiter, Refusal};
 use crate::plugins::identity_basic::htpasswd::HtpasswdDirectory;
+use crate::plugins::identity_basic::http_directory::HttpUserDirectory;
 use crate::plugins::identity_basic::record_map::USER_ID_FIELD;
 use crate::plugins::identity_basic::user_file::UserFileDirectory;
 
@@ -124,6 +127,9 @@ pub struct BasicIdentityResolver {
     ///
     /// [`LOG_COUNT_BITS`]: LOG_COUNT_BITS
     log_budget: AtomicU64,
+    /// `log_budget`'s shape, spent only by directory outages, so a flood of
+    /// wrong passwords cannot silence the outage an operator is paged for.
+    outage_log_budget: AtomicU64,
     started: std::time::Instant,
 }
 
@@ -167,6 +173,7 @@ impl BasicIdentityResolver {
         let verification_capacity = match &settings.provider {
             ProviderConfig::Htpasswd(htpasswd) => htpasswd.max_concurrent_verifications,
             ProviderConfig::UserFile(users) => users.max_concurrent_verifications,
+            ProviderConfig::Http(service) => service.max_concurrent_verifications,
         };
 
         let directory: Arc<dyn CredentialDirectory> = match &settings.provider {
@@ -198,6 +205,19 @@ impl BasicIdentityResolver {
                 })?;
                 Arc::new(loaded)
             },
+            ProviderConfig::Http(service) => {
+                let config_error = |e: String| PluginError::Config {
+                    message: format!("{}: `provider`: {e}", config.name),
+                };
+                let delegated: Arc<dyn CredentialDirectory> =
+                    Arc::new(HttpUserDirectory::new(service.clone()).map_err(config_error)?);
+                match &service.cache {
+                    Some(cache) => Arc::new(
+                        CachingDirectory::new(delegated, cache.clone()).map_err(config_error)?,
+                    ),
+                    None => delegated,
+                }
+            },
         };
 
         Ok(Self {
@@ -209,6 +229,7 @@ impl BasicIdentityResolver {
             directory,
             mapper,
             log_budget: AtomicU64::new(0),
+            outage_log_budget: AtomicU64::new(0),
             started: std::time::Instant::now(),
         })
     }
@@ -272,9 +293,14 @@ impl BasicIdentityResolver {
     ///
     /// [`deny_directory`]: BasicIdentityResolver::deny_directory
     fn may_log_failure(&self) -> bool {
+        self.may_log(&self.log_budget)
+    }
+
+    /// Whether `budget` admits one more warn line in its current window.
+    fn may_log(&self, budget: &AtomicU64) -> bool {
         let now = self.now_ms();
         loop {
-            let packed = self.log_budget.load(Ordering::Relaxed);
+            let packed = budget.load(Ordering::Relaxed);
             let window_start = packed >> LOG_COUNT_BITS;
             let count = packed & LOG_COUNT_MASK;
             let elapsed = now.saturating_sub(window_start);
@@ -289,8 +315,7 @@ impl BasicIdentityResolver {
             // bounds the count far below `LOG_COUNT_MASK`, so neither half can
             // overflow into the other.
             let next = (next_start << LOG_COUNT_BITS) | next_count;
-            if self
-                .log_budget
+            if budget
                 .compare_exchange_weak(packed, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
@@ -314,6 +339,16 @@ impl BasicIdentityResolver {
 impl Plugin for BasicIdentityResolver {
     fn config(&self) -> &PluginConfig {
         &self.config
+    }
+
+    /// Hand the directory what it needs from the host, such as the secret a
+    /// delegating backend presents to its service.
+    async fn initialize_with(&self, ext: &InitExtensions) -> Result<(), Box<PluginError>> {
+        self.directory.initialize(ext).map_err(|e| {
+            Box::new(PluginError::Config {
+                message: format!("{}: {e}", self.config.name),
+            })
+        })
     }
 }
 
@@ -443,7 +478,7 @@ impl HookHandler<IdentityHook> for BasicIdentityResolver {
         };
         let unproven = admission.is_unproven();
 
-        let record = match self.directory.lookup(user_id, ext).await {
+        let record = match self.directory.lookup(&credential, ext).await {
             Ok(found) => found,
             Err(error) => return self.deny_directory(&error),
         };
@@ -498,10 +533,10 @@ impl HookHandler<IdentityHook> for BasicIdentityResolver {
             return self.deny_invalid();
         };
 
-        // Reachable only through a backend with a native expiry field, which
-        // is the YAML one: `.htpasswd` has nowhere to put a date, so a
-        // directory on that format never sets `expires_at` and this branch
-        // never fires for it. Enforced here rather than in each backend
+        // Reachable only through a backend with an expiry field: the YAML one,
+        // or a service that answers with one. `.htpasswd` has nowhere to put
+        // a date, so this branch never fires for it. A cached delegated answer
+        // reaches it on every reuse. Enforced here rather than in each backend
         // because R25 admits no mode that delegates expiry to the directory,
         // and one check is one place for that to be true.
         if let Some(expires_at) = record.expires_at
@@ -589,12 +624,18 @@ impl BasicIdentityResolver {
         // request for as long as the index is past its ceiling. Both would
         // evict the records an operator needs to diagnose them.
         //
-        // `Unavailable` and `Malformed` are not rate-limited: they report a
-        // broken file or backend rather than a caller's traffic, they do not
-        // repeat per attacker request the way the other two do, and silently
-        // dropping them would hide the outage an operator is paged for.
-        let budgeted = matches!(error, DirectoryError::Saturated | DirectoryError::Stale);
-        if !budgeted || self.may_log_failure() {
+        // `Unavailable` and `Malformed` report a broken file or backend rather
+        // than a caller's traffic, but a delegating backend meets them on
+        // every request for as long as its service is down. They spend a
+        // budget of their own: shared, a flood of wrong passwords would
+        // silence the outage an operator is paged for.
+        let budget = match error {
+            DirectoryError::Saturated | DirectoryError::Stale => &self.log_budget,
+            DirectoryError::Unavailable(_) | DirectoryError::Malformed(_) => {
+                &self.outage_log_budget
+            },
+        };
+        if self.may_log(budget) {
             tracing::warn!(
                 directory = self.directory.kind(),
                 %error,
