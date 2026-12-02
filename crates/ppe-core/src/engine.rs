@@ -982,14 +982,9 @@ struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
-    /// Whether the configuration has nothing to run at `hook_name`, so the
-    /// request can pass without route resolution.
-    fn has_nothing_to_dispatch(
-        &self,
-        hook_name: &str,
-        entries: &[crate::registry::HookEntry],
-    ) -> bool {
-        let lists_steps = match StructuralList::for_hook(hook_name) {
+    /// Whether configured rate limits or revocation require dispatch at `hook_name`.
+    fn declares_structural_steps(&self, hook_name: &str) -> bool {
+        match StructuralList::for_hook(hook_name) {
             Some(StructuralList::RateLimits(RateLimitStage::PreIdentity)) => {
                 self.declares_pre_identity_rate_limits
             },
@@ -1001,8 +996,19 @@ impl RuntimeSnapshot {
             },
             Some(StructuralList::Revocation) => self.declares_revocation,
             _ => false,
-        };
-        entries.is_empty() && self.route_annotations.is_empty() && !lists_steps
+        }
+    }
+
+    /// Whether the configuration has nothing to run at `hook_name`, so the
+    /// request can pass without route resolution.
+    fn has_nothing_to_dispatch(
+        &self,
+        hook_name: &str,
+        entries: &[crate::registry::HookEntry],
+    ) -> bool {
+        entries.is_empty()
+            && self.route_annotations.is_empty()
+            && !self.declares_structural_steps(hook_name)
     }
 }
 
@@ -5270,8 +5276,11 @@ impl PolicyEngine {
             .len()
     }
 
-    /// Whether anything would run for the given hook name — either a
-    /// registered plugin handler OR a route annotation targeting that hook.
+    /// Whether a registered handler, route annotation, rate limit, or revocation
+    /// check requires dispatch for the given hook name.
+    ///
+    /// A configured rate limit requires dispatch even if its handler is
+    /// unregistered, so the invocation can deny instead of being skipped.
     ///
     /// Route annotations (installed by APL from a route's `policy:` /
     /// `args:` / `result:` blocks) must be counted here: a route whose only
@@ -5288,6 +5297,7 @@ impl PolicyEngine {
     pub fn has_hooks_for(&self, hook_name: &str) -> bool {
         let snapshot = self.load_runtime();
         snapshot.registry.has_hooks_for(&HookType::new(hook_name))
+            || snapshot.declares_structural_steps(hook_name)
             || snapshot
                 .route_annotations
                 .keys()
@@ -16289,6 +16299,91 @@ mod rate_limit_dispatch_tests {
         );
     }
 
+    #[tokio::test]
+    async fn configured_rate_limits_keep_the_host_gate_open_after_unregistration() {
+        for (hook, ext) in rate_limit_requests() {
+            let (engine, _) = limiter_engine(&rate_limit_gate_config(hook, "[limiter]")).await;
+            assert!(
+                engine.has_hooks_for(hook),
+                "the registered limiter is present"
+            );
+
+            engine.unregister("limiter");
+
+            let result = host_dispatch(&engine, hook, ext)
+                .await
+                .expect("a configured limiter must not be skipped after unregistration");
+            assert_unavailable(&result);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_override_keeps_the_host_gate_open_after_base_unregistration() {
+        for (hook, ext) in rate_limit_requests() {
+            let (engine, probe) = limiter_engine(&rate_limit_gate_config(
+                hook,
+                "[{ name: limiter, config: { tag: override } }]",
+            ))
+            .await;
+            engine.unregister("limiter");
+
+            for _ in 0..2 {
+                let result = host_dispatch(&engine, hook, ext.clone())
+                    .await
+                    .expect("the configured override must still reach the host dispatch");
+                assert!(result.continue_processing, "the surviving override allows");
+            }
+
+            assert_eq!(
+                probe.hits(),
+                vec![
+                    ("limiter".to_owned(), "override".to_owned(), 1),
+                    ("limiter".to_owned(), "override".to_owned(), 2),
+                ],
+                "the host reaches the same override instance on both calls"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_rate_limit_steps_and_plugins_closes_the_host_gate() {
+        for (hook, ext) in rate_limit_requests() {
+            let (engine, _) = limiter_engine(&rate_limit_gate_config(hook, "[limiter]")).await;
+            engine.unregister("limiter");
+            assert!(
+                engine.has_hooks_for(hook),
+                "the old policy still requires dispatch"
+            );
+
+            engine
+                .load_config(
+                    crate::config::parse_config(
+                        "routes:\n  - http: { path_prefix: /v1 }\n  - llm: m\n",
+                    )
+                    .expect("the replacement policy parses"),
+                )
+                .expect("the replacement policy removes the limiter and its steps");
+
+            assert!(
+                host_dispatch(&engine, hook, ext).await.is_none(),
+                "the host may skip a stage the replacement policy no longer requires"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_rate_limit_plugin_without_steps_does_not_keep_the_host_gate_open() {
+        for (hook, ext) in rate_limit_requests() {
+            let (engine, _) = limiter_engine(&rate_limit_gate_config(hook, "[]")).await;
+            engine.unregister("limiter");
+
+            assert!(
+                host_dispatch(&engine, hook, ext).await.is_none(),
+                "declaring a plugin without any rate_limits step must not keep the gate open"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
@@ -16615,8 +16710,25 @@ mod rate_limit_dispatch_tests {
     }
 
     async fn dispatch(engine: &PolicyEngine, hook: &str, ext: Extensions) -> PipelineResult {
-        let payload: Box<dyn PluginPayload> = Box::new(HttpPayload);
+        let payload: Box<dyn PluginPayload> = if hook == HOOK_RATELIMIT_LLM_INPUT {
+            Box::new(crate::cmf::MessagePayload {
+                message: crate::cmf::Message::text(crate::cmf::Role::User, ""),
+            })
+        } else {
+            Box::new(HttpPayload)
+        };
         engine.invoke_by_name(hook, payload, ext, None).await.0
+    }
+
+    async fn host_dispatch(
+        engine: &PolicyEngine,
+        hook: &str,
+        ext: Extensions,
+    ) -> Option<PipelineResult> {
+        if !engine.has_hooks_for(hook) {
+            return None;
+        }
+        Some(dispatch(engine, hook, ext).await)
     }
 
     fn http(path: &str) -> Extensions {
@@ -16650,6 +16762,27 @@ mod rate_limit_dispatch_tests {
 
     fn llm(entity_name: &str) -> Extensions {
         named(crate::cmf::constants::ENTITY_LLM, entity_name)
+    }
+
+    fn rate_limit_gate_config(hook: &str, steps: &str) -> String {
+        format!(
+            "plugins:
+  - {{ name: limiter, kind: {KIND}, hooks: [{hook}] }}
+global:
+  rate_limits: {steps}
+routes:
+  - http: {{ path_prefix: /v1 }}
+  - llm: m
+"
+        )
+    }
+
+    fn rate_limit_requests() -> [(&'static str, Extensions); 3] {
+        [
+            (HOOK_RATELIMIT_PRE_IDENTITY, http("/v1")),
+            (HOOK_RATELIMIT_POST_IDENTITY, http("/v1")),
+            (HOOK_RATELIMIT_LLM_INPUT, llm("m")),
+        ]
     }
 
     // -------------------------------------------------------------------------
