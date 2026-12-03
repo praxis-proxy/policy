@@ -25,6 +25,7 @@
 use praxis_policy_apl_runtime::visitor::hook_pair_for_entity;
 use praxis_policy_core::hooks::builtin_hook_types;
 use praxis_policy_core::hooks::{HookPhase, lookup_hook_metadata};
+use praxis_policy_core::ratelimit_hook::RATELIMIT_HOOK_METADATA;
 
 /// Every entity type the metadata table names, taken from the table
 /// rather than written out, so a new entity-typed hook joins this test on
@@ -75,6 +76,9 @@ fn every_entity_typed_hook_is_one_half_of_its_types_pair() {
     // dispatcher.
     for hook in builtin_hook_types() {
         let name = hook.as_str();
+        if RATELIMIT_HOOK_METADATA.iter().any(|(n, _)| *n == name) {
+            continue; // rate-limit hooks are not visitor-installed pairs
+        }
         let Some(entity_type) = lookup_hook_metadata(name).expect("registered").entity_type else {
             continue;
         };

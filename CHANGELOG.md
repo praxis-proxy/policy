@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **`ratelimit.llm_input` hook for model-keyed rate limiting.**
+  `ratelimit/limitador` now accepts `hooks: [ratelimit.llm_input]`, which
+  runs after `cmf.llm_input` returns allow, before the upstream LLM call.
+  Bindings may read `llm.model.id` and `llm.input.*`, so counters can be
+  keyed on the resolved model. The hook may be listed on `llm:` routes or
+  under `global`; listing it on a `tool:`, `http:`, `resource:`, or
+  `prompt:` route is a load error. A limiter declaring `cmf.llm_input` or
+  `cmf.llm_output` is rejected at load.
+  ([#292](https://github.com/praxis-proxy/policy/issues/292))
+
 - **OIDC Discovery for `identity/jwt`.** A trusted issuer can set `decoding_key: { kind: oidc_discovery }` and configure only its issuer URL. PPE reads `<issuer>/.well-known/openid-configuration` (or an explicit `discovery_url`), requires the document's `issuer` to match exactly, fetches the JWKS its `jwks_uri` names, and derives the accepted algorithms from `id_token_signing_alg_values_supported`, which must be an array when present — an explicit `null` is a malformed document, not an omission. The issuer, `discovery_url`, `discovery_issuer` and the document's `jwks_uri` must be ASCII (percent-encode, punycode the host) and carry a well-formed authority, so a non-numeric port is refused — at load for the configured URLs, at fetch time for the document's `jwks_uri`. Symmetric algorithms, `none` and `oct` keys are never accepted, and an optional `algorithms` list can only narrow what the provider advertises. Discovery and keys refresh on the verify path every `refresh_secs` (default 600), at most once per `min_refresh_interval_secs` (default 30), with no background task. An unreachable or invalid document keeps the last good configuration, and an outage at startup soft-fails like `jwks_url`. The resolver needs the `perform_http` capability. New public type: `identity_jwt::OidcDiscoveryConfig`. ([#290](https://github.com/praxis-proxy/policy/issues/290))
 
 - **Kubernetes SubjectAccessReview decision point.** The `kubernetes-sar`
