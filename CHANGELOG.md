@@ -182,8 +182,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   is not supported alongside `fips`. Nothing refuses the combination at
   compile time, so a FIPS host must require
   `CryptoCapabilityReport::fips_profile_is_safe()` at startup, which `basic`
-  makes return `false`. See [What Basic asks of the host] before enabling it.
-  ([#313](https://github.com/praxis-proxy/policy/pull/313),
+  makes return `false`. See [What Basic asks of the host] before enabling it,
+  and [Recipe 14] for a worked deployment.
+  ([#189](https://github.com/praxis-proxy/policy/issues/189),
+  [#313](https://github.com/praxis-proxy/policy/pull/313),
   [#340](https://github.com/praxis-proxy/policy/pull/340))
 
 - **Delegated Basic verification.** `identity/basic` gains an `http`
@@ -202,6 +204,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 [RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
 [What Basic asks of the host]: docs/content/reference/builtins.md#what-basic-asks-of-the-host
+[Recipe 14]: docs/content/guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory
 
 - **Plugin-facing secret reads.** A plugin whose entry declares
   `read_secret:<name>` can exchange that name for a `SecretRef` during
