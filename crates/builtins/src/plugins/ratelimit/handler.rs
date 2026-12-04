@@ -29,8 +29,8 @@ use tokio::sync::Mutex;
 
 use super::cel::Variables;
 use super::config::{
-    AccountingUnit, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, is_caller_controlled,
-    is_identity_derived, is_llm_input_derived,
+    Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, is_caller_controlled,
+    is_identity_derived, is_llm_input_derived, is_response_derived,
 };
 
 // -----------------------------------------------------------------------------
@@ -98,7 +98,7 @@ pub(super) struct RateLimit {
     has_limit_conditions: bool,
     limiter: RateLimiter,
     macro_locals: BTreeSet<String>,
-    missing_usage_charge: Option<NonZeroU64>,
+    accounting: Accounting,
     missing_usage_log: IntervalLog,
     mode: Mode,
     namespace: Namespace,
@@ -130,8 +130,8 @@ impl RateLimit {
             .map_err(|message| config_error(name, message))?;
         let mode = Mode::select(&config.hooks, typed.unit)
             .map_err(|message| config_error(name, message))?;
-        typed
-            .validate_accounting()
+        let accounting = typed
+            .accounting()
             .map_err(|message| config_error(name, message))?;
 
         let namespace: Namespace = typed.namespace.into();
@@ -266,7 +266,7 @@ impl RateLimit {
             has_limit_conditions,
             limiter,
             macro_locals,
-            missing_usage_charge: typed.missing_usage_charge,
+            accounting,
             missing_usage_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             mode,
             namespace,
@@ -491,14 +491,12 @@ impl RateLimit {
             .with_proto_error_code(STATUS_TOO_MANY_REQUESTS)
     }
 
-    /// Resolve the request's bound attributes, evaluate every condition and
-    /// computed counter key, and build the Limitador context. Returns the
-    /// flat variable map too when `keep_values` is set.
-    fn preflight(
+    /// Resolve every bound attribute, plus the macro-local placeholders, into
+    /// the flat variable map Limitador's context is built from.
+    fn resolve_values(
         &self,
         extensions: &Extensions,
-        keep_values: bool,
-    ) -> Result<(Context<'_>, Option<HashMap<String, String>>), Box<PluginViolation>> {
+    ) -> Result<HashMap<String, String>, Box<PluginViolation>> {
         // Limitador's Context takes only flat string variables, so each CEL
         // name is bound to one bag attribute.
         let bag = match BagBuilder::new().with_extensions(extensions) {
@@ -531,8 +529,16 @@ impl RateLimit {
         for local in &self.macro_locals {
             values.entry(local.clone()).or_default();
         }
+        Ok(values)
+    }
+
+    /// Evaluate every condition and computed counter key against `values`,
+    /// and build the Limitador context from them.
+    fn check_context(
+        &self,
+        values: HashMap<String, String>,
+    ) -> Result<Context<'_>, Box<PluginViolation>> {
         let cel_values = self.has_limit_conditions.then(|| values.clone());
-        let kept = keep_values.then(|| values.clone());
         let context: Context<'_> = values.into();
         let matching_conditions = match self.matching_conditions(&context, cel_values.as_ref()) {
             Ok(matched) => matched,
@@ -555,7 +561,7 @@ impl RateLimit {
                 },
             }
         }
-        Ok((context, kept))
+        Ok(context)
     }
 
     /// Where the instance dispatches and what it counts.
@@ -563,9 +569,9 @@ impl RateLimit {
         self.mode
     }
 
-    /// The token fallback; set whenever `unit: tokens`.
-    pub(super) const fn missing_usage_charge(&self) -> Option<NonZeroU64> {
-        self.missing_usage_charge
+    /// What the instance charges, with the token fallback resolved.
+    pub(super) const fn accounting(&self) -> Accounting {
+        self.accounting
     }
 
     /// Log a charge that could not be applied, at most once per interval.
@@ -584,8 +590,9 @@ impl RateLimit {
     }
 
     async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
-        let (context, _) = self
-            .preflight(extensions, false)
+        let context = self
+            .resolve_values(extensions)
+            .and_then(|values| self.check_context(values))
             .map_err(|violation| *violation)?;
         // Limitador's in-memory check and update are separate operations. Serialize them
         // across this plugin instance so concurrent requests cannot exceed the limit.
@@ -667,8 +674,18 @@ impl HookHandler<CmfHook> for CheckHandler {
         ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
         let core = &self.core;
-        let (context, values) = match core.preflight(extensions, true) {
-            Ok(resolved) => resolved,
+        let values = match core.resolve_values(extensions) {
+            Ok(values) => values,
+            Err(violation) => return PluginResult::deny(*violation),
+        };
+        let stored = serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                .collect(),
+        );
+        let context = match core.check_context(values) {
+            Ok(context) => context,
             Err(violation) => return PluginResult::deny(*violation),
         };
         // A read-only test: the charge happens at `ratelimit.llm_output`.
@@ -679,12 +696,9 @@ impl HookHandler<CmfHook> for CheckHandler {
             Ok(Ok(result)) if result.limited => PluginResult::deny(
                 core.deny_exceeded(&result.counters, result.limit_name.as_deref()),
             ),
-            Ok(Ok(_)) => match serde_json::to_value(values.unwrap_or_default()) {
-                Ok(stored) => {
-                    ctx.set_local(CONTEXT_KEY, stored);
-                    PluginResult::allow()
-                },
-                Err(error) => PluginResult::deny(core.deny_check_failed(&error)),
+            Ok(Ok(_)) => {
+                ctx.set_local(CONTEXT_KEY, stored);
+                PluginResult::allow()
             },
             Ok(Err(error)) => PluginResult::deny(core.deny_check_failed(&error)),
             Err(_) => PluginResult::deny(
@@ -871,14 +885,14 @@ fn check_stage_bindings(
 ) -> Result<(), Box<PluginError>> {
     let stage = mode.stage();
     for (variable, attribute) in bindings {
-        if mode.unit() == AccountingUnit::Tokens && attribute.starts_with("llm.output.") {
+        if is_response_derived(attribute) {
             return Err(config_error(
                 name,
                 format!(
                     "binding '{variable}' reads `{attribute}`, which is only present after the \
-                     model responds; `unit: tokens` resolves bindings at `{}`, before the \
-                     response. Bind an input-time attribute instead",
-                    Stage::Llm.hook()
+                     model responds; bindings resolve at `{}`, before the response. Bind an \
+                     input-time attribute instead",
+                    stage.hook()
                 ),
             ));
         }

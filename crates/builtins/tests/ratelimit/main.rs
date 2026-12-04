@@ -2332,13 +2332,13 @@ fn invalid_token_accounting_configs_fail_to_load() {
             "output alone",
             &["ratelimit.llm_output"][..],
             tokens(serde_json::json!({})),
-            "`unit: tokens` requires both",
+            "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
         ),
         (
             "output alone without tokens",
             &["ratelimit.llm_output"][..],
             minimal_config(),
-            "both LLM hooks require `unit: tokens`",
+            "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
         ),
         (
             "a cmf hook beside the LLM hooks",
@@ -2379,6 +2379,15 @@ fn invalid_token_accounting_configs_fail_to_load() {
             "`missing_usage_charge` requires `unit: tokens`",
         ),
         (
+            "a legacy alias resolved after the response",
+            &both[..],
+            tokens(serde_json::json!({
+                "bindings": {"used": "completion.tokens.total"},
+                "limits": [{"max": 100, "seconds": 60, "variables": ["used"]}],
+            })),
+            "completion.tokens.total",
+        ),
+        (
             "a binding resolved after the response",
             &both[..],
             tokens(serde_json::json!({
@@ -2390,6 +2399,29 @@ fn invalid_token_accounting_configs_fail_to_load() {
     ] {
         let error = construction_error(&plugin_config(hooks, config));
         assert!(error.contains(expected), "{label}: {error}");
+    }
+}
+
+#[test]
+fn request_counting_refuses_a_binding_the_response_sets() {
+    for hook in [
+        "ratelimit.pre_identity",
+        "ratelimit.post_identity",
+        "ratelimit.llm_input",
+    ] {
+        for attribute in ["llm.output.tokens.total", "completion.model"] {
+            let config = serde_json::json!({
+                "namespace": "t",
+                "bindings": {"used": attribute},
+                "limits": [{"max": 100, "seconds": 60, "variables": ["used"]}],
+            });
+            let error = construction_error(&plugin_config(&[hook], config));
+            assert!(
+                error.contains(attribute)
+                    && error.contains("only present after the model responds"),
+                "{hook} must refuse `{attribute}` at load: {error}"
+            );
+        }
     }
 }
 

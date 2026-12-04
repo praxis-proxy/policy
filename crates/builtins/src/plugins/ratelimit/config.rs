@@ -39,6 +39,11 @@ const IDENTITY_DERIVED_ATTRIBUTES: &[&str] = &[
 /// it runs. An entry ending in `.` matches every key under it.
 const LLM_INPUT_DERIVED_ATTRIBUTES: &[&str] = &["llm.input.", BAG_LLM_MODEL_ID];
 
+/// Bag attributes that exist only once the model has responded, under the
+/// canonical name and its legacy alias. A binding resolves before the response,
+/// so none is ever present. An entry ending in `.` matches every key under it.
+const RESPONSE_DERIVED_ATTRIBUTES: &[&str] = &["llm.output.", "completion."];
+
 /// The default `counter_capacity`, and the floor below which a counter keyed
 /// on an unbounded attribute warns at load.
 pub(super) const DEFAULT_COUNTER_CAPACITY: u64 = 10_000; // qualified counters
@@ -150,6 +155,16 @@ pub(super) enum AccountingUnit {
     Tokens,
 }
 
+/// What an instance charges per dispatch, with `unit:` and its fallback
+/// resolved together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Accounting {
+    /// One request.
+    Requests,
+    /// The completion's `total_tokens`, or this many when none is reported.
+    Tokens(NonZeroU64),
+}
+
 /// The accounting mode: where the plugin dispatches and what it counts.
 ///
 /// `hooks:` declares dispatch points only. `unit:` decides what the counter
@@ -158,7 +173,6 @@ pub(super) enum AccountingUnit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Mode {
     stage: Stage,
-    unit: AccountingUnit,
 }
 
 impl Mode {
@@ -168,6 +182,12 @@ impl Mode {
         let llm_input = hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT);
         let llm_output = hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_OUTPUT);
 
+        if llm_output && !llm_input {
+            return Err(format!(
+                "`{HOOK_RATELIMIT_LLM_OUTPUT}` requires `{HOOK_RATELIMIT_LLM_INPUT}` and \
+                 `unit: tokens`; declare both hooks with `unit: tokens`"
+            ));
+        }
         if unit == AccountingUnit::Requests && llm_output {
             return Err("both LLM hooks require `unit: tokens`".to_owned());
         }
@@ -177,17 +197,12 @@ impl Mode {
                  `{HOOK_RATELIMIT_LLM_OUTPUT}`"
             ));
         }
-        Ok(Self { stage, unit })
+        Ok(Self { stage })
     }
 
     /// The stage the plugin dispatches at.
     pub(super) const fn stage(self) -> Stage {
         self.stage
-    }
-
-    /// What the plugin counts.
-    pub(super) const fn unit(self) -> AccountingUnit {
-        self.unit
     }
 }
 
@@ -199,6 +214,11 @@ pub(super) fn is_identity_derived(attribute: &str) -> bool {
 /// Whether llm input resolution writes `attribute`.
 pub(super) fn is_llm_input_derived(attribute: &str) -> bool {
     matches_any(attribute, LLM_INPUT_DERIVED_ATTRIBUTES)
+}
+
+/// Whether the model's response writes `attribute`.
+pub(super) fn is_response_derived(attribute: &str) -> bool {
+    matches_any(attribute, RESPONSE_DERIVED_ATTRIBUTES)
 }
 
 /// Whether the caller chooses `attribute` freely.
@@ -293,17 +313,19 @@ impl RateLimitConfig {
         Ok(())
     }
 
-    /// The fallback `unit: tokens` needs, and the `unit: requests` config that
+    /// What the instance charges, with the token fallback resolved. A
+    /// `unit: tokens` config needs the fallback, and a `unit: requests` config
     /// has no use for it.
-    pub(super) fn validate_accounting(&self) -> Result<(), String> {
+    pub(super) fn accounting(&self) -> Result<Accounting, String> {
         match (self.unit, self.missing_usage_charge) {
+            (AccountingUnit::Tokens, Some(charge)) => Ok(Accounting::Tokens(charge)),
             (AccountingUnit::Tokens, None) => {
                 Err("`missing_usage_charge` is required when `unit: tokens`".to_owned())
             },
+            (AccountingUnit::Requests, None) => Ok(Accounting::Requests),
             (AccountingUnit::Requests, Some(_)) => {
                 Err("`missing_usage_charge` requires `unit: tokens`".to_owned())
             },
-            _ => Ok(()),
         }
     }
 }
@@ -331,8 +353,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{
-        AccountingUnit, MAX_WINDOW_SECONDS, Mode, RateLimitConfig, Stage, is_caller_controlled,
-        is_identity_derived, is_llm_input_derived,
+        Accounting, AccountingUnit, MAX_WINDOW_SECONDS, Mode, RateLimitConfig, Stage,
+        is_caller_controlled, is_identity_derived, is_llm_input_derived,
     };
 
     #[test]
@@ -522,30 +544,26 @@ mod tests {
 
     #[test]
     fn mode_selects_every_valid_combination() {
-        for (hooks, unit, expected_stage, expected_unit) in [
+        for (hooks, unit, expected_stage) in [
             (
                 &["ratelimit.pre_identity"][..],
                 AccountingUnit::Requests,
                 Stage::PreIdentity,
-                AccountingUnit::Requests,
             ),
             (
                 &["ratelimit.post_identity"][..],
                 AccountingUnit::Requests,
                 Stage::PostIdentity,
-                AccountingUnit::Requests,
             ),
             (
                 &["ratelimit.llm_input"][..],
                 AccountingUnit::Requests,
                 Stage::Llm,
-                AccountingUnit::Requests,
             ),
             (
                 &["ratelimit.llm_input", "ratelimit.llm_output"][..],
                 AccountingUnit::Tokens,
                 Stage::Llm,
-                AccountingUnit::Tokens,
             ),
         ] {
             let hooks: Vec<String> = hooks.iter().map(|hook| (*hook).to_owned()).collect();
@@ -556,7 +574,6 @@ mod tests {
             );
             let Ok(mode) = mode else { continue };
             assert_eq!(mode.stage(), expected_stage, "{hooks:?} stage");
-            assert_eq!(mode.unit(), expected_unit, "{hooks:?} unit");
         }
     }
 
@@ -570,11 +587,6 @@ mod tests {
         );
         let Ok(mode) = mode else { return };
         assert_eq!(mode.stage(), Stage::Llm, "it runs at the LLM stage");
-        assert_eq!(
-            mode.unit(),
-            AccountingUnit::Requests,
-            "it charges one request per dispatch"
-        );
     }
 
     #[test]
@@ -608,13 +620,13 @@ mod tests {
                 "output alone with tokens",
                 &["ratelimit.llm_output"][..],
                 AccountingUnit::Tokens,
-                "`unit: tokens` requires both",
+                "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
             ),
             (
                 "output alone with requests",
                 &["ratelimit.llm_output"][..],
                 AccountingUnit::Requests,
-                "both LLM hooks require `unit: tokens`",
+                "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
             ),
         ] {
             let hooks: Vec<String> = hooks.iter().map(|hook| (*hook).to_owned()).collect();
@@ -627,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_accounting_accepts_each_valid_pair() -> Result<(), serde_json::Error> {
+    fn accounting_resolves_each_valid_pair() -> Result<(), serde_json::Error> {
         for raw in [
             serde_json::json!({"namespace": "n", "limits": [{"max": 1, "seconds": 1}]}),
             serde_json::json!({
@@ -638,17 +650,21 @@ mod tests {
             }),
         ] {
             let config: RateLimitConfig = serde_json::from_value(raw)?;
+            let expected = match config.unit {
+                AccountingUnit::Requests => Accounting::Requests,
+                AccountingUnit::Tokens => Accounting::Tokens(NonZeroU64::MIN),
+            };
             assert_eq!(
-                config.validate_accounting(),
-                Ok(()),
-                "a requests config has no fallback and a tokens config has one"
+                config.accounting(),
+                Ok(expected),
+                "a requests config has no fallback and a tokens config carries its own"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn validate_accounting_rejects_each_mismatch() -> Result<(), serde_json::Error> {
+    fn accounting_rejects_each_mismatch() -> Result<(), serde_json::Error> {
         for (label, raw, expected) in [
             (
                 "tokens without the fallback",
@@ -670,7 +686,7 @@ mod tests {
             ),
         ] {
             let config: RateLimitConfig = serde_json::from_value(raw)?;
-            let result = config.validate_accounting();
+            let result = config.accounting();
             assert!(
                 matches!(&result, Err(error) if error.contains(expected)),
                 "{label}: {result:?}"

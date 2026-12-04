@@ -12,7 +12,7 @@ use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use praxis_policy_core::ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT};
 use praxis_policy_core::registry::AnyHookHandler;
 
-use super::config::{AccountingUnit, Stage};
+use super::config::{Accounting, Stage};
 use super::handler::{CheckHandler, RateLimit, ReportHandler, config_error};
 
 /// The `kind:` value for the embedded request limiter.
@@ -31,22 +31,16 @@ impl PluginFactory for RateLimitFactory {
         let core = Arc::new(RateLimit::new(config.clone())?);
         let mode = core.mode();
         let handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> =
-            match (mode.stage(), mode.unit()) {
+            match (mode.stage(), core.accounting()) {
                 (Stage::PreIdentity | Stage::PostIdentity, _) => vec![(
                     mode.stage().hook(),
                     Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core))),
                 )],
-                (Stage::Llm, AccountingUnit::Requests) => vec![(
+                (Stage::Llm, Accounting::Requests) => vec![(
                     HOOK_RATELIMIT_LLM_INPUT,
                     Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
                 )],
-                (Stage::Llm, AccountingUnit::Tokens) => {
-                    let charge = core.missing_usage_charge().ok_or_else(|| {
-                        config_error(
-                            &config.name,
-                            "`missing_usage_charge` is required when `unit: tokens`",
-                        )
-                    })?;
+                (Stage::Llm, Accounting::Tokens(charge)) => {
                     vec![
                         (
                             HOOK_RATELIMIT_LLM_INPUT,
