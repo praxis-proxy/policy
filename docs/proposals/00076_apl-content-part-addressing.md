@@ -14,7 +14,8 @@ graduation_criteria:
     from, never appending a new text part.
   - A route without `match:` behaves identically to today (backward
     compatible).
-  - `iter_views()` has at least one production caller.
+  - A deny in a match entry halts the whole message before route-level
+    approval or delegation runs.
   - View attributes (`view.kind`, `view.name`, `view.action`,
     `view.role`, `view.index`) are present in the bag during match
     evaluation, and `args.*` / `result.*` in that bag come from the
@@ -55,18 +56,24 @@ Today, APL cannot address any of those parts individually.
 - Changing how routes select entities (LLM, tool, resource, prompt).
 - Addressing messages nested inside `PromptResult`. That needs a
   nested address and an evaluation model this proposal does not
-  define. Issue #76 stays open for that case until a follow-up
-  specifies both. This proposal does not resolve it.
+  define. [Issue #419] tracks that design and implementation. Issue
+  #76 stays open until its implementation criteria are met.
+- Per-part approval. `require_approval()` remains route-level in v1;
+  a follow-up must define ordered resume behavior and how different
+  approvers and scopes combine before it is allowed in a match entry.
+
+[Issue #419]: https://github.com/praxis-proxy/policy/issues/419
 
 ## Why?
 
 ### Motivation
 
 `message_projection.rs` extracts one `args` value and one `result`
-value per message by taking the **first** tool call, prompt request,
-or tool result it finds, and falling back to concatenated text for
-everything else. Anything past the first match is invisible to the
-policy.
+value per message. Tool projection takes the **first** tool call or
+tool result and otherwise falls back to concatenated text. Since
+#305, resource and prompt routes project their selected envelopes
+and retain their identity for write-back. Neither path inspects
+each part of a multi-part message individually.
 
 That means:
 
@@ -98,24 +105,6 @@ production caller.
   govern a part and not only rewrite it.
 
 ## How?
-
-### Design principles
-
-This proposal applies five ideas from Ousterhout's
-*A Philosophy of Software Design*:
-
-- **Deep module**: `match:` is a shallow config surface (a few
-  optional fields). The runtime hides view iteration, projection,
-  and write-back internally.
-- **Define errors out of existence**: no `match:` = current
-  behavior. No match = no-op. Overlapping matches = all run in
-  order.
-- **Pull complexity downward**: config author writes `kind: text`,
-  runtime does the rest.
-- **Different layer, different abstraction**: three layers — Route
-  (entity), Match (content part), Pipeline (field).
-- **Information hiding**: config author never sees `MessageView`,
-  `ContentPart`, or projection internals.
 
 ### The two-level model
 
@@ -172,7 +161,7 @@ What lives at each level:
 |---------|-------|-----|
 | `authorization:` (`require` / `deny` / `when`, and PDP steps `cedar` / `cel` / `opa`) | Route and match | The route decision sees the message bag. A match entry's block sees the per-view bag, so `view.name`, `view.kind`, and that part's own `args.*` or `result.*` are in scope. Deny-overrides across both levels. |
 | `taint(label, scope)` | Route and match | Legal inside a match entry. Taints accumulate on the message, not on the part. |
-| `require_approval()` / elicitation | Route and match | The protocol carries one elicitation id per request. Every part that asks is covered by that one elicitation. v1 does not mint a separate id per part. |
+| `require_approval()` / elicitation | Route only | A match entry that contains it is a load error in v1. Route approval keeps its existing dispatch and resume behavior. |
 | `delegate()` | Route only | Mints one credential per request. A match entry that contains it is a load error. |
 | `restrict()` | Route only | The backend constraint applies to the whole request. A match entry that contains it is a load error. |
 | `run()` | Route and match | A match entry's call is the per-part dispatch. It does not see sibling parts. A route-level call keeps the whole payload. |
@@ -209,10 +198,10 @@ same pieces itself, with the match loop between the field rules and
 the route authorization.
 
 The runtime owns merging the per-view results into one phase
-decision: any deny denies the message, a pending elicitation
-suspends it when nothing denied, taints accumulate, and
+decision: any deny denies the message, taints accumulate, and
 `args_modified` / `result_modified` are set if any view's field
-rules changed a value.
+rules wrote a value. Match entries cannot request approval in v1.
+A route-level pending elicitation suspends the phase as it does today.
 
 ### Execution order
 
@@ -228,34 +217,39 @@ Stated once. The post side uses `result` and `post_invocation`
 where the pre side uses `args` and `pre_invocation`.
 
 ```
-1. Route-level field rules (once, v0 first-match projection)
+1. Route-level field rules (once, existing entity projection)
    └─ evaluate_field_rules on route.args (pre) or route.result (post)
+   └─ replay the recorded route writes into the shared payload
+      using apply_written_paths and the existing identity checks
+      deny or EnvelopeReplaced? → halt the message
 2. Match entries, in layer order then declaration order
-   └─ for each entry, enumerate message.content, then filter
+   └─ for each entry, enumerate the current shared message.content, then filter
       for each matching view:
         a. Build the per-view bag and the per-view RoutePayload
         b. evaluate_field_rules on this part
            (args rules or result rules; see below)
-        c. This entry's authorization, decision only
+           accumulate taints and flags; deny? → halt the message
+           replay this part's recorded writes into the shared payload
+           EnvelopeReplaced? → halt the message
+        c. Refresh the per-view projection and bag from that payload
+           then run this entry's authorization
            (pre_invocation on the pre side, post_invocation on the post side)
            against the per-view bag
         d. deny? → halt the message
-           approval requested? → record the part; do not dispatch yet
-   After the entries, nothing has been minted or dispatched.
-3. Route-level authorization, decision only (once, shared bag)
+   Match entries cannot request approval, delegate, or restrict.
+3. Route-level authorization (once, shared bag)
    └─ this is route.pre_invocation (pre) or route.post_invocation (post)
-   └─ no credential is minted and no elicitation is dispatched
-   └─ deny? → halt the message immediately
-4. If the route asked for approval, add that to the parts recorded
-   in step 2. One elicitation covers the route and every recorded
-   part. Pending suspends the phase. delegate() mints only when
-   the phase allows and nothing is pending.
+   └─ use the existing ordered evaluate_effects behavior, including
+      inline delegate() and first-arrival require_approval() dispatch
+   └─ deny or pending? → halt or suspend as today
 ```
 
 Step 3 is the only route-level authorization pass. It is not also
-step 1. It is a decision, not the side effect: a match denial or a
-route denial both happen before `delegate()` mints a credential and
-before any elicitation is sent.
+step 1. Every match denial happens before route-level `delegate()`
+mints a credential or `require_approval()` dispatches an elicitation.
+There is no new decision-only mode, commit step, or second effect
+evaluation. Route effects retain their current order, including a
+later deny after an earlier route effect has already run.
 
 Which rule block a matched part uses follows the part's content
 type, not the hook phase:
@@ -265,17 +259,19 @@ type, not the hook phase:
   `tool_call`, so it runs `args:` even though the message is a
   response.
 - A `tool_result` runs the entry's `result:` rules.
+- A `resource_ref` runs `args:` and a `resource` or top-level
+  `prompt_result` runs `result:`, using the envelopes from #305.
 - Text and thinking are not tool parts. On the pre side they run
   the entry's `args:` rules. On the post side they run `result:`.
 
-Match entries read the original part. They do not see route-level
-rewrites. `route_payload` stays the v0 projection. The per-view
-baseline is taken from the message before either pass changes it.
-The route-level fold runs first, then the per-index merge. Both are
-path diffs from that original baseline, so a change is applied once.
-When a route rule and a match entry change the same field, the
-match entry's value wins. A route edit to a field the match entry
-left alone is kept.
+Match entries read the current shared payload after route-level
+plugin stages and route write replay. A route redaction of `ssn`
+therefore becomes the input to a match transform of `ssn`; the
+match never starts from the original plaintext. Replay each entry's
+writes after its field evaluation so its authorization and later
+entries also see those edits. Drain each write batch once, including
+omissions and writes whose output equals their input. No baseline
+diff or separate rule for conflicting route and match values is needed.
 
 ### Match semantics
 
@@ -390,16 +386,18 @@ becomes syntactic sugar over bag-based predicates.
 A text or thinking part projects to a JSON object, `{"text":
 "..."}`, not to a bare string. The field path is `text`. The same
 shape is what Praxis already uses for a non-JSON tool result, and
-it matches the object projection planned for resources and prompt
-results (#305). Every projection the field expander sees is then
-an object, so `text` resolves on every text-like kind.
+it follows #305's use of object envelopes for resources and prompt
+results. `text` addresses text and thinking parts; resource and
+prompt envelopes retain their existing `content` field and
+read-only metadata.
 
 An empty field path (`""`) does not run. `segment_get`
 (`route.rs`) returns nothing for any segment of a non-object, so
 today the expander emits no path and the pipeline is skipped. The
-loader accepts that key on a route-level `args:` or `result:`
-pipeline and keeps the skip. A `match` entry is new config, and an
-empty path there is a load error. The route-level skip stays.
+legacy tool-route loader accepts that key on an `args:` or
+`result:` pipeline and keeps the skip. A `match` entry is new config,
+and an empty path there is a load error. Existing route-level
+behavior stays, including #305's fixed-envelope validation.
 
 <!-- validate: fragment -->
 ```yaml
@@ -427,16 +425,19 @@ modified.clone()` in `cmf_invoker.rs`).
 Match-entry field stages use a per-part dispatch mode. The plugin
 itself does not change: same hook, same `MessagePayload`.
 
-1. Take the part at the view's content index out of the shared
-   message.
+1. Copy the part at the view's content index from the current shared
+   message, retaining its target identity. The shared list stays intact.
 2. Wrap it as a one-part message with the same role.
 3. Invoke the plugin with that message. The plugin does not see
    sibling parts. That isolation is what the redaction stories
    want. A plugin that needs the whole turn is a route-level stage
    and keeps today's whole-payload dispatch.
-4. Splice the returned part back at the same index. The check is
-   the one in "Write-back": the part's stable id when it has one,
-   and a refusal of a shifted list when it does not.
+4. Require exactly one returned part with the same kind, name, and
+   envelope identity, then splice it back at the same index. The
+   checks in "Write-back" apply before accepting the payload.
+   Inserts, removals, and reordering of the shared content list are
+   forbidden during match dispatch, including changes with the same
+   list length. A failure produces an `EnvelopeReplaced` denial.
 5. Read the field back through the per-view projection, not
    through the first-match projection.
 
@@ -452,33 +453,63 @@ sibling. `run()` inside a match entry uses the same per-part dispatch
 as a field stage, and `PluginInvocation::Step` carries the content
 index for that call. A route-level `run()` leaves the index unset.
 
-The proposal's runtime work and the host work are the same change
-#305 depends on. The Praxis adapter folds a tool response's text
-blocks into one, and builds response parts only for `tools/call`.
-Per-part write-back needs that adapter to preserve content-part
-identity. Plan that Praxis change once for both proposals.
+The envelope projection and write-back in #305 have merged. The
+Praxis adapter work in [praxis#1583] implements the corresponding
+resource and prompt response paths and rejects unsupported
+multi-entry responses. Build on that host contract: preserve part
+boundaries and serialize only the policy-evaluated values. Top-level
+matching alone does not justify relaxing those rejection paths.
+
+[praxis#1583]: https://github.com/praxis-proxy/praxis/pull/1583
 
 ### Write-back
 
-Write-back is not an assignment inside the match loop. The handler
-takes a baseline projection of each matched view before that view's
-field rules run. Plugins may then mutate the message, including the
-spliced part above. After evaluation, the handler folds only the
-paths the pipeline changed into the plugin-mutated part with
-`apply_changed_paths` (`route_handler.rs`), the same merge the
-route-level path uses so a plugin edit to a different key is not
-clobbered. The merge is per content index, at the end of the phase.
+Use #305's write replay mechanism. `record_field_write` records each
+successful concrete leaf write, its replacement value (or omission),
+and its parent shapes. Extend the invoker's write storage with the
+matched content index and projection side. After field evaluation,
+replay the batch onto that part's current projection with
+`apply_written_paths` (`message_projection.rs`). A plugin's edit to
+an unrelated key survives. Route writes to `rows.0.ssn` and match
+writes to `rows.0.name` remain separate leaf writes; neither replaces
+the array. A changed parent shape, including an array length change,
+produces `EnvelopeReplaced` and denies the message.
 
-Before writing, compare the part at that index with the identity
-captured when the view was matched. A tool call, tool result,
-resource, or prompt carries an id (`tool_call_id`,
-`resource_request_id`, or `prompt_request_id`). The part at the
-index must still carry that same id. Text, thinking, and media
-parts have no such id. `MessageView` does not add one, and this
-proposal does not add one to CMF. For those parts, an insert or
-removal that changes `message.content.len()` fails closed and the
-write is not applied. Kind and name stay as a check, but they are
-not enough: two text parts share both.
+Replay route writes before the match loop, then replay each matched
+part's writes before its authorization and the next entry. The
+handler publishes each validated replay to the shared payload and
+drains that write batch. It never replays an already applied batch
+at the end of the phase or replaces a part with a stale projection.
+Route authorization then uses the existing route-effect behavior
+against that updated payload.
+
+Reuse and extend `ResultIdentity` in `message_projection.rs` to
+capture a selected part at an arbitrary content index; today's
+constructors select the first part. Keep the same uniqueness and
+envelope checks for field readback, plugin splice, and write replay:
+
+- A resource or resource reference is addressed by URI, which must
+  be unique in both the selected and current message. Its resource
+  request ID must also remain unchanged. `resource_request_id`
+  alone is a correlation ID shared by entries of one response, not
+  a per-entry identity. No new resource ID is required from the host.
+- A prompt result keeps its request ID and prompt name. A prompt
+  request also keeps its source metadata, as #305 requires. This
+  identifies only the top-level part, not its nested messages.
+- Tool calls and results retain their `tool_call_id` and applicable
+  name and namespace. A missing or ambiguous target is refused.
+- Text, thinking, and media have no distinct protocol ID. Their
+  index is valid only while the content list's structure is fixed.
+  Per-part dispatch can replace exactly one part in place; it cannot
+  insert, remove, or reorder parts. Kind and name checks and a list
+  length comparison alone cannot distinguish identical siblings.
+
+Validate the captured identity and read-only envelope fields before
+each splice or replay. A missing, ambiguous, or replaced target
+produces `EnvelopeReplaced` with `policy.envelope_replaced`, using
+#305's structured diagnostics. Retain the match entry, content index,
+side, and field-pipeline source in the diagnostic so the host can
+attribute the failure. Reject the write without forwarding the message.
 
 The per-view projection functions:
 
@@ -487,10 +518,12 @@ extract_args_from_view(view)    → Value   // object, {"text": ...} for text-li
 extract_result_from_view(view)  → Value
 ```
 
-The write lands through the per-index merge, not through
-`write_args_back_to_message` / `write_result_back_to_message`. Those
-still target the first matching part and remain the v0 path.
-Routes without `match:` keep calling them.
+Per-view write-back selects the matched index and uses the existing
+envelope writers where applicable. It never reselects the first
+matching part. Routes without `match:` keep their existing
+projection, identity-aware write-back, and effect ordering; the
+earlier replay boundaries apply only to routes with effective
+match entries.
 
 The current v0 code appends a new `ContentPart::Text` when no text
 part exists. The per-view path never does this. It writes to the
@@ -507,13 +540,26 @@ exact bug this feature exists to fix.
   `post_invocation` effect lists compiled from the entry's
   `authorization:` block.
 - The loader rejects `delegate()` and `restrict()` inside a match
-  entry, and rejects an empty field path inside a match entry. A
-  route-level empty path stays a runtime skip, as it is today.
+  entry, also rejects `require_approval()` there in v1, and rejects
+  an empty field path inside a match entry. A route-level empty path
+  retains its current load and runtime behavior.
+- Apply #305's `reject_unknown_field_paths` and
+  `reject_writes_to_read_only_fields` to match-entry field rules and
+  authorization field uses at load, including inherited entries.
+  Validate against the applicable resource or prompt envelope for
+  the selected view kind and side, rather than treating a match as
+  an unconstrained tool map. `result.ssn` on a resource match and
+  a rewrite of `result.uri` are load errors, just as on a resource
+  route. Broad matchers must pass the checks for every fixed envelope
+  they can select. Dynamic tool and prompt argument maps stay open.
 - `CompiledRoute::declared_phases()` counts a match entry's `args`
   and `result` rules, and also its `pre_invocation` and
   `post_invocation` effects. `visitor.rs` installs the handler that
   owns the match loop for those phases even when the entry has no
-  field rules and the route has no route-level rules.
+  field rules and the route has no route-level rules. For field
+  rules, account for content type as well as hook phase: a tool-call
+  match's `args:` must register the LLM Post handler that receives
+  generated calls.
 - `evaluate_field_rules` is public in `ppe-apl-core`.
   `evaluate_pre` / `evaluate_post` call it for the route-level
   field rules. They do not grow a view loop.
@@ -531,6 +577,10 @@ exact bug this feature exists to fix.
   `compile_policy_block_value`, which does not recognize it. The
   same key is legal on `global`, `default`, and tag blocks.
 - Per-view projection functions in `message_projection.rs`.
+- Reuse `record_field_write` / `apply_written_paths` per index and
+  extend `ResultIdentity` to select that index. Publish route writes
+  before matching and each part's writes before its authorization;
+  report identity and shape failures through `EnvelopeReplaced`.
 
 ### Design
 
@@ -557,7 +607,7 @@ pub struct MatchEntry {
     pub args: Vec<FieldRule>,
     pub result: Vec<FieldRule>,
     /// Compiled from the entry's `authorization:` block.
-    /// `delegate` and `restrict` are rejected at load.
+    /// `delegate`, `restrict`, and `require_approval` are rejected at load.
     pub pre_invocation: Vec<Effect>,
     pub post_invocation: Vec<Effect>,
     pub source: String,
@@ -602,101 +652,107 @@ building the bag; an out-of-range index fails closed.
 
 Match loop pseudocode. This runs in `AplRouteHandler`, not in
 `evaluate_pre` / `evaluate_post`. `phase` selects the route-level
-side. The part's content type selects the entry's rule block.
+side. The part's content type selects the entry's rule block. This
+composition applies when the effective match list is nonempty;
+the no-match path retains the existing evaluation and write-back.
 
 ```
 // 1. Route-level field rules.
-route_payload = project_message_v0(message, phase)
-route_baseline = clone(route_payload)
-route_fields = evaluate_field_rules(route.field_rules(phase), route_payload, bag)
+route_payload = project_message_v0(shared_payload.message, phase)
+route_fields = evaluate_field_rules(route.field_rules(phase), route_payload, bag, invoker)
 merge(route_fields)                          // taints, modified flags
 if route_fields.deny: halt
+// Existing #305 identity-aware route write-back, moved before matching.
+replay_route_writes(shared_payload, drain_route_writes(phase))
+    or deny(EnvelopeReplaced)
 
 // 2. Match entries. Enumerate content index before filtering.
-content_len = message.content.len()          // length before any splice
+// Snapshots avoid holding borrowed views or a payload lock across await.
+// Every per-part plugin return preserves the shared list's structure.
 for entry in route.matches:                  // global, default, tag, route
-    for (index, view) in enumerate(iter_views(message, hook, extensions)):
-        # iter_views does not put the position on the view. The content
-        # index is the enumerate counter, and MatchEntry.index compares
-        # against it.
+    snapshot = clone(shared_payload.message)
+    for (index, view) in enumerate(iter_views(snapshot, hook, extensions)):
         if not entry.matcher.accepts(view, index): continue
-        if index not in identity:
-            identity[index] = stable_id(view)   # None for text, thinking, media
-        // First entry to touch this index keeps the pre-evaluation baseline.
-        // A later entry starts from the previous entry's projection, so it
-        // sees that entry's field edits.
-        // Original content only. route_payload is not copied onto the view.
-        // The first baseline stays the pre-evaluation part, so the final
-        // per-index merge does not apply a route edit and a match edit twice.
-        if index not in baseline:
-            baseline[index] = project_view(view)   // text-like → {"text": ...}
-        projection = evaluated[index] if index in evaluated else baseline[index]
-        view_bag = bag_with_view(bag, view, checked_i64(index), projection, side_for(view))
-        part_payload = RoutePayload::from(projection, side_for(view))
-        fields = evaluate_field_rules(entry.field_rules(side_for(view)), part_payload, view_bag)
+        side = side_for(view, phase)
+        identity = capture_target_identity(snapshot, index)
+            or deny(EnvelopeReplaced)        // ResultIdentity rules for fixed envelopes
+        projection = project_view(view)      // text-like → {"text": ...}
+        view_bag = bag_with_view(bag, view, checked_i64(index), projection, side)
+        part_payload = RoutePayload::from(projection, side)
+        // Both Field and Step dispatch use this selected part.
+        part_invoker = invoker.for_part(index, identity, side)
+        fields = evaluate_field_rules(entry.field_rules(side), part_payload, view_bag, part_invoker)
         merge(fields)
         if fields.deny: halt                 // taints survive
-        auth = evaluate_effects(entry.authorization(phase), view_bag, part_payload, decision_only=true)
+        current = project_checked_target(shared_payload.message, index, identity)
+            or deny(EnvelopeReplaced)
+        writes = part_invoker.drain_field_writes(index, side)
+        apply_written_paths(current, writes, projection_kind(view), side == Args)
+            or deny(EnvelopeReplaced)
+        write_checked_target(shared_payload, index, identity, current)
+            or deny(EnvelopeReplaced)
+        // Authorization plugins and predicates see the field-rule output.
+        refreshed_view = snapshot_view(shared_payload.message, index)
+        projection = project_view(refreshed_view)
+        part_payload = RoutePayload::from(projection, side)
+        view_bag = bag_with_view(bag, refreshed_view, checked_i64(index), projection, side)
+        auth = evaluate_effects(entry.authorization(phase), view_bag, part_payload, part_invoker)
         merge(auth)
         if auth.deny: halt
-        if auth.pending: record(index)      // no dispatch; one elicitation after every entry
-        evaluated[index] = part_payload
 
-// 3. Route authorization, decision only. No mint, no dispatch.
-auth = evaluate_effects(route.authorization(phase), bag, route_payload, decision_only=true)
+// 3. Route authorization runs once with the existing effect semantics.
+// No match entry can request approval, delegate, or restrict in v1.
+route_payload = project_message_v0(shared_payload.message, phase)
+bag = refresh_route_projection(bag, route_payload, phase)
+auth = evaluate_effects(route.authorization(phase), bag, route_payload, invoker)
 merge(auth)
-if auth.deny: halt                       // nothing has been minted or sent
-if auth.pending: record_route()
-
-// One elicitation for the route and every part that asked. Then suspend.
-// delegate() mints only when nothing denied and nothing is pending.
-if recorded:
-    dispatch one elicitation covering the route request and every recorded part
-    suspend the phase
-else:
-    commit route side effects              // delegate() may mint now
-
-// Route-level field edits still fold through the existing
-// apply_changed_paths(route_baseline → route_payload) path.
-// That fold uses the original route baseline. The per-index merge
-// below uses baseline[index], also taken from the original part.
-// Same field changed by both: the match value wins. Route-only
-// fields are kept. Each path is applied once.
-// apply_changed_paths recurses only into objects. An array is
-// replaced whole, so a later fold of rows.name puts the original
-// rows.ssn back. The per-index merge walks an array by index and
-// applies each concrete path once. A length change fails closed.
-
-// After the phase: per-index merge. Not inside the loop.
-for index in evaluated:
-    if identity[index] is Some(id):
-        if stable_id(message.content[index]) != Some(id): fail closed
-    else if message.content.len() != content_len: fail closed
-    else if message.content[index] is not still that view's kind/name: fail closed
-    current = project_part(message.content[index])
-    merged = apply_changed_paths(current, baseline[index], evaluated[index])
-    write merged onto message.content[index]
+if auth.deny or auth.pending: halt_or_suspend
+// Any writes made within route authorization use existing #305 write-back.
+// Previously drained route and match batches are not applied again.
+replay_route_writes(shared_payload, drain_route_writes(phase))
+    or deny(EnvelopeReplaced)
 ```
 
 A field plugin invoked from `evaluate_field_rules` for a match entry
 uses the per-part dispatch mode. It splices that one part back during
-the call. The end merge then folds only the pipeline's changed paths
-onto whatever the plugin left at that index.
+the call. Write replay then applies only the recorded leaf writes
+onto whatever the plugin left at that index. The same dispatch mode
+isolates `run()` calls in match authorization. The pseudocode's
+replay and target helpers compose #305's existing mechanisms; they
+are not a new diff algorithm or an effect commit API.
 
 ### Migration and backward compatibility
 
 | Scenario | Behavior |
 |----------|----------|
-| Existing route, no `match:` | Exactly the same as today. v0 projection, first-match. `evaluate_pre` / `evaluate_post` call `evaluate_field_rules` and then the route authorization. |
+| Existing route, no `match:` | Exactly the same as today. Existing entity projection and identity-aware write-back. `evaluate_pre` / `evaluate_post` call `evaluate_field_rules` and then the route authorization. |
 | New route with `match:` only | The handler runs match entries after the empty route-level field rules and before route authorization. |
-| New route with both `authorization:` and `match:` | Route-level field rules, then match entries. Route authorization is then decision-only. A deny halts before any mint or dispatch. Route and match approvals become one elicitation. |
-| `args:` / `result:` at route level alongside `match:` | Route-level pipelines use the v0 projection. Match entries read the original part, not `route_payload`. The route fold runs first; the per-index merge runs second. The match value wins on a field both changed. |
+| New route with both `authorization:` and `match:` | Route-level field rules and write replay, then match entries. Route authorization runs once with its existing dispatch and resume behavior. A match deny halts before route approval or delegation. |
+| `args:` / `result:` at route level alongside `match:` | Route-level pipelines use the existing entity projection. Their writes are replayed before matching. Entries read the current shared payload, including route redactions and earlier entries' edits. Each write batch is applied once. |
 | `match:` on `global` / `default` / tag | Entries append ahead of the route's own entries. |
+| Host rejects multi-entry resource or multi-message prompt responses | Keep that rejection in v1. Top-level `match:` is not a signal that every returned part or nested message has been inspected. |
 
-No existing config breaks. `delegate()`, `restrict()`, or an empty
-field path inside a match entry fails at load. A route-level empty
-field path still loads and still skips at runtime. No new flags or
+No existing config breaks. `delegate()`, `restrict()`,
+`require_approval()`, or an empty field path inside a match entry
+fails at load, including when nested in a conditional effect. A
+route-level empty field path keeps its existing behavior; the
+fixed-envelope checks from #305 still apply. No new flags or
 migration steps.
+
+Hosts build response parts before policy evaluation and cannot infer
+coverage from the presence of `match:`. Kind, name, index, and
+conditional rules can select only a subset of a particular response;
+routes without matches still inspect their first projection. PPE
+exposes no complete-coverage capability in this proposal. Praxis
+must keep the multi-entry resource and multi-message prompt rejection
+from #1583 until a follow-up defines an inspection and host signaling
+contract. Hosts already evaluating entries separately can retain
+that behavior. Nested prompt addressing is tracked in [Issue #419].
+Every emitted byte must come from the inspected output, including
+decoded blobs and mapped-back prompt text, as the
+[host integration guide] requires.
+
+[host integration guide]: ../content/guides/host-integration-guide.md
 
 ### Testing strategy
 
@@ -707,20 +763,34 @@ Unit tests:
 - `view.index` is the content position when a non-matching part
   comes first. Enumerate, then filter.
 - Match-only routes install Pre and/or Post handlers for their
-  declared field pipelines.
+  declared field pipelines, including Post for generated tool-call
+  `args:` rules.
 - Per-view projection: extract round-trips for each content-part
   variant. Text and thinking project as `{"text": ...}`, and a
   `text` pipeline runs on both.
 - An empty field path inside a match entry is a load error. The
-  same path on a route still loads and skips at runtime.
+  same path on a legacy tool route still loads and skips at runtime;
+  existing resource and prompt envelope validation is retained.
 - A match entry with only `authorization:` and no field rules still
   installs the phase handler.
-- `delegate()` and `restrict()` inside a match entry are load
-  errors.
+- `delegate()`, `restrict()`, and `require_approval()` inside a
+  match entry are load errors, including conditional and inherited
+  effects. Route-level approval remains valid.
+- Load-time envelope checks reject unknown resource and prompt
+  paths and writes to read-only fields in match entries, including
+  inherited entries and broad matchers. Valid envelope field rules
+  load; dynamic argument maps retain their existing behavior.
+- Per-index identity selection follows `ResultIdentity`: resource
+  URIs must be unique before and after plugins, and correlation IDs
+  cannot identify entries. Missing or ambiguous targets report
+  `EnvelopeReplaced` with the match entry and field source.
 - Bag: two tool calls with different amounts, and a field present
   only on the first. The second view's predicate reads the second
   amount and does not see the first call's extra field.
 - `apply_layer` appends match entries, global first.
+- A complete YAML route with `match:` loads and stores its entries
+  in `CompiledRoute.matches`; the visitor removes `match:` before
+  compiling the remaining policy block.
 
 Integration tests:
 
@@ -732,26 +802,37 @@ Integration tests:
 - Field-level rewrite lands on the correct content part (not the
   first one, not an appended one). The second part changes and the
   first is untouched.
-- The rewrite is an `apply_changed_paths` merge after evaluation.
+- The rewrite uses `record_field_write` / `apply_written_paths`
+  after field evaluation.
   A plugin edit to a different key on that part survives. A route
   redaction of `rows.ssn` and a match redaction of `rows.name` both
-  survive. An array whose length changed between the two folds fails
-  closed.
+  survive as separate indexed leaf writes. A changed parent shape
+  or array length reports `EnvelopeReplaced`. Equal-value writes and
+  omissions are replayed once.
+- A route redacts `ssn`, then a match plugin normalizes that field.
+  The plugin receives the redacted value and the final output never
+  restores the original plaintext. Match authorization and later
+  entries see the updated value too.
 - `run(check)` on the second tool call does not read or edit the
   first.
 - A plugin stage on `kind: text` does not read or rewrite the
   thinking part or a sibling tool call. The returned part is
-  spliced at the same index. A returned part whose kind or name
-  differs fails closed.
+  spliced at the same index. Changed kind, name, URI, or request
+  identity, and a return with zero or multiple parts, produce
+  `EnvelopeReplaced`. A resource A removed before resource B with
+  the same correlation ID never receives A's writes.
 - Multi-part message: assistant turn with thinking + text + two
   tool calls.
 - A `tool_call` inside an LLM response runs the entry's `args:`
   rules.
 - Overlapping match entries both run in order. A global entry runs
   before a route entry.
-- Several parts asking for approval, and a route-level approval,
-  produce one elicitation. A route deny sends nothing and mints
-  nothing.
+- Route-level approval and delegation retain their existing ordered
+  dispatch and resume behavior when all matches allow.
+- Host rejection of unsupported multi-entry resource and
+  multi-message prompt responses stays in place, even on a route
+  with `match:`. Supported host responses serialize only the
+  inspected values.
 
 Backward compatibility tests:
 
@@ -769,22 +850,26 @@ Backward compatibility tests:
 | 4 | Glob syntax for `name` — same as route selectors? | Yes, validate the pattern at load and use the same glob syntax. | Proposed |
 | 5 | Should `index` be 0-based or 1-based? | 0-based, matching Rust/JSON convention. It is the position in `message.content`. | Decided |
 | 6 | How does `args:` target a tool call produced in an LLM output? | By content type. A `tool_call` runs `args:` wherever it appears, including in an LLM response. A `tool_result` runs `result:`. | Decided |
-| 7 | Does v1 address messages inside `PromptResult.messages`? | No. This proposal does not resolve it. #76 stays open until a follow-up specifies the nested address and the evaluation model. | Deferred |
+| 7 | Does v1 address messages inside `PromptResult.messages`? | No. [Issue #419] tracks the nested address, evaluation model, implementation, and host serialization contract. #76 stays open for its implementation criteria. | Deferred |
 | 8 | May a match entry drop one disallowed, not-yet-executed tool call instead of denying the whole message? | Half a message cannot be forwarded for most parts. An unexecuted tool call is the case where removing the part is meaningful. v1 denies the message. | Open |
+| 9 | May a match entry request approval? | No in v1. Reject `require_approval()` at load. A follow-up needs a user story and rules for effect ordering, resume, approvers, and scopes. Route approval is unchanged. | Deferred |
+| 10 | Does `match:` let a host accept previously rejected multi-entry responses? | No in v1. A follow-up must define complete inspection and how the host learns it is supported. | Deferred |
 
 ### Suggested PR breakdown
 
 1. **PR 1 — Data structures**: `MatchEntry`, `CompiledRoute.matches`,
    `apply_layer` append, `declared_phases()`, `ViewMatcher` logic,
    `evaluate_field_rules`, load errors for a match-entry `""` /
-   `delegate` / `restrict`, unit tests.
+   `delegate` / `restrict` / `require_approval`, envelope checks,
+   unit tests.
 2. **PR 2 — Runtime**: per-view projection, the match loop in
    `AplRouteHandler`, per-view bag, per-part plugin dispatch for
-   field stages and for match-entry `run()`, per-index merge that
-   walks arrays by index. `iter_views` gains
-   production callers. The Praxis host adapter must preserve
-   content-part identity instead of folding tool-response text into
-   one block. That host change also serves #305; plan it once.
+   field stages and for match-entry `run()`, per-index write storage
+   and replay using #305's `apply_written_paths`, and arbitrary-index
+   selection using `ResultIdentity`. `iter_views` gains production
+   callers. Build on #1583's host contract, preserving part identity,
+   policy-evaluated serialization, and unsupported multi-entry
+   rejection. Do not introduce a separate diff or approval commit API.
 3. **PR 3 — Config parsing**: `visitor.rs` reads `match:` from YAML
    on route, global, default, and tag blocks, validation,
    config-level tests.
