@@ -25,12 +25,12 @@ pub struct RateLimitFactory;
 impl PluginFactory for RateLimitFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
         let stage = check_dispatch(config)?;
-        let core = Arc::new(RateLimit::new(config.clone(), stage)?);
+        let core = Arc::new(RateLimit::new(config.clone())?);
         let handler: Arc<dyn AnyHookHandler> = match stage {
             Stage::PreIdentity | Stage::PostIdentity => {
                 Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)))
             },
-            Stage::LLMInput => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
+            Stage::Llm => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
         };
         Ok(PluginInstance {
             plugin: core,

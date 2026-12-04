@@ -27,8 +27,8 @@ use tokio::sync::Mutex;
 
 use super::cel::Variables;
 use super::config::{
-    DEFAULT_COUNTER_CAPACITY, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
-    is_llm_input_derived,
+    AccountingUnit, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, is_caller_controlled,
+    is_identity_derived, is_llm_input_derived,
 };
 
 // -----------------------------------------------------------------------------
@@ -107,7 +107,7 @@ struct ConditionCheck {
 }
 
 impl RateLimit {
-    pub(super) fn new(config: PluginConfig, stage: Stage) -> Result<Self, Box<PluginError>> {
+    pub(super) fn new(config: PluginConfig) -> Result<Self, Box<PluginError>> {
         let name = config.name.as_str();
         let raw = config
             .config
@@ -117,6 +117,11 @@ impl RateLimit {
             .map_err(|error| config_error(name, format!("invalid ratelimit config: {error}")))?;
         typed
             .validate()
+            .map_err(|message| config_error(name, message))?;
+        let mode = Mode::select(&config.hooks, typed.unit)
+            .map_err(|message| config_error(name, message))?;
+        typed
+            .validate_accounting()
             .map_err(|message| config_error(name, message))?;
 
         let namespace: Namespace = typed.namespace.into();
@@ -236,7 +241,7 @@ impl RateLimit {
         typed
             .bindings
             .retain(|variable, _| referenced.contains(variable));
-        check_stage_bindings(name, stage, &typed.bindings, &counter_keys)?;
+        check_stage_bindings(name, mode, &typed.bindings, &counter_keys)?;
         warn_on_small_capacity(name, typed.counter_capacity, &typed.bindings, &counter_keys);
 
         Ok(Self {
@@ -662,11 +667,24 @@ fn warn_on_small_capacity(
 /// could reset by changing a value it controls.
 fn check_stage_bindings(
     name: &str,
-    stage: Stage,
+    mode: Mode,
     bindings: &BTreeMap<String, String>,
     counter_keys: &BTreeSet<String>,
 ) -> Result<(), Box<PluginError>> {
+    let stage = mode.stage();
     for (variable, attribute) in bindings {
+        if mode.unit() == AccountingUnit::Tokens && attribute.starts_with("llm.output.") {
+            return Err(config_error(
+                name,
+                format!(
+                    "binding '{variable}' reads `{attribute}`, which is only present after the \
+                     model responds; `unit: tokens` resolves bindings at `{}`, before the \
+                     response. Bind an input-time attribute instead",
+                    Stage::Llm.hook()
+                ),
+            ));
+        }
+
         if stage == Stage::PreIdentity && is_identity_derived(attribute) {
             return Err(config_error(
                 name,
@@ -680,7 +698,7 @@ fn check_stage_bindings(
             ));
         }
 
-        if stage != Stage::LLMInput && is_llm_input_derived(attribute) {
+        if stage != Stage::Llm && is_llm_input_derived(attribute) {
             return Err(config_error(
                 name,
                 format!(
@@ -688,7 +706,7 @@ fn check_stage_bindings(
                      so it is never present at `{}` or `{}`; declare `hooks: [{}]`",
                     Stage::PreIdentity.hook(),
                     Stage::PostIdentity.hook(),
-                    Stage::LLMInput.hook(),
+                    Stage::Llm.hook(),
                 ),
             ));
         }
@@ -723,4 +741,127 @@ pub(super) fn config_error(name: &str, message: impl Display) -> Box<PluginError
         message: format!("plugin '{name}': {message}"),
     }
     .boxed()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use praxis_policy_core::plugin::PluginConfig;
+
+    use super::{RateLimit, check_stage_bindings};
+    use crate::plugins::ratelimit::config::{AccountingUnit, Mode};
+
+    fn new_error(hooks: &[&str], extra: serde_json::Value) -> String {
+        let mut config = serde_json::json!({
+            "namespace": "n",
+            "limits": [{"max": 1, "seconds": 1}],
+        });
+        if let (Some(base), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
+        let plugin = PluginConfig {
+            name: "rl".to_owned(),
+            hooks: hooks.iter().map(|hook| (*hook).to_owned()).collect(),
+            config: Some(config),
+            ..Default::default()
+        };
+        RateLimit::new(plugin)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hook_mismatch_is_reported_before_a_missing_fallback() {
+        let both = &["ratelimit.llm_input", "ratelimit.llm_output"];
+        let error = new_error(both, serde_json::json!({}));
+        assert!(
+            error.contains("both LLM hooks require `unit: tokens`"),
+            "the hook mismatch wins over the fallback rule: {error}"
+        );
+
+        let error = new_error(
+            &["ratelimit.llm_input"],
+            serde_json::json!({"unit": "tokens"}),
+        );
+        assert!(
+            error.contains("`unit: tokens` requires both"),
+            "the hook mismatch wins over the missing fallback: {error}"
+        );
+
+        let error = new_error(both, serde_json::json!({"unit": "tokens"}));
+        assert!(
+            error.contains("`missing_usage_charge` is required"),
+            "valid hooks then report the missing fallback: {error}"
+        );
+
+        let error = new_error(
+            &["ratelimit.llm_input"],
+            serde_json::json!({"missing_usage_charge": 1}),
+        );
+        assert!(
+            error.contains("`missing_usage_charge` requires `unit: tokens`"),
+            "a request-counting config refuses the fallback: {error}"
+        );
+    }
+
+    #[test]
+    fn token_mode_binding_after_the_response_fails_the_load() {
+        let error = new_error(
+            &["ratelimit.llm_input", "ratelimit.llm_output"],
+            serde_json::json!({
+                "unit": "tokens",
+                "missing_usage_charge": 1,
+                "bindings": {"used": "llm.output.tokens"},
+                "limits": [{"max": 1, "seconds": 1, "variables": ["used"]}],
+            }),
+        );
+        assert!(
+            error.contains("llm.output.tokens"),
+            "the load must refuse the response-time binding: {error}"
+        );
+    }
+
+    fn token_mode() -> Mode {
+        Mode::select(
+            &[
+                "ratelimit.llm_input".to_owned(),
+                "ratelimit.llm_output".to_owned(),
+            ],
+            AccountingUnit::Tokens,
+        )
+        .expect("the token mode is valid")
+    }
+
+    #[test]
+    fn token_mode_rejects_a_binding_resolved_after_the_response() {
+        let bindings = BTreeMap::from([("tokens".to_owned(), "llm.output.tokens".to_owned())]);
+
+        let error = check_stage_bindings("rl", token_mode(), &bindings, &BTreeSet::new())
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+
+        assert!(
+            error.contains("llm.output.tokens") && error.contains("ratelimit.llm_input"),
+            "a response-time binding must be refused before the model runs: {error}"
+        );
+    }
+
+    #[test]
+    fn token_mode_allows_an_input_time_binding() {
+        let bindings = BTreeMap::from([("model".to_owned(), "llm.model.id".to_owned())]);
+
+        assert!(
+            check_stage_bindings("rl", token_mode(), &bindings, &BTreeSet::new()).is_ok(),
+            "an input-time binding is available at the check"
+        );
+    }
 }
