@@ -898,8 +898,16 @@ covers the Vault login re-reads and any provider without its own
 `base_dir` discipline, and mounts arriving after load: what matters is
 where the opened descriptor actually lives. Output files —
 `effect_log_path` and the other declared writes (#36) — are checked at
-load as declared paths (they need not exist yet) and at create/open
-with the same descriptor binding.
+load as declared paths (they need not exist yet), and at create/open
+**containment holds before any create or truncate side effect**: an
+open-then-check is sufficient for reads, where the open mutates
+nothing, but a write open fires its `create`/`truncate` at open time —
+the effect-log compaction is the in-tree case, opening its recovery
+temp with `create+truncate` — so the write open is performed relative
+to an allowed directory descriptor (or component-wise with symlink
+refusal), and a file is only ever created or truncated at a path
+already verified inside the boundary. The regression test: swap a path
+component and verify that no outside file is created or truncated.
 
 **The PIP's rendered paths.** The choke-point check applies the path
 normal form to the rendered path, and an interpolated segment value that
@@ -1386,8 +1394,10 @@ global:
                                             # rules at once
     username: ppe-taint                     # the tenant-isolated ACL shape (elicitation docs)
     password: { env: PPE_TAINT_VALKEY_PASSWORD }   # env name ⊆ secrets.allowed (D4)
-    key_prefix: taint:team-alpha:v1         # NEW rule (load time): tenant-unique prefix — the default
-                                              # is a load error; contains tenant.id, so a
+    key_prefix: taint:team-alpha:v1         # NEW rule (load time): the canonical engine-derived
+                                              # prefix — a differing explicit prefix and the
+                                              # default are load errors; the ':' delimiter is
+                                              # unambiguous (the id charset excludes it), so a
                                               # shared Valkey's key spaces stay disjoint
                                               # across tenants by construction
   attribute_files:
@@ -1553,7 +1563,9 @@ directory). One file, loaded, never transcribed.
   prefixes `taint:{id}:v1`; a differing explicit prefix and the default
   are refused);
   **engine refusal vs `on_error`** (direct and nested plugin calls
-  denied with the `tenant.*` code under `on_error: ignore`).
+  denied with the `tenant.*` code under `on_error: ignore`);
+  **output containment** (a swapped path component creates or truncates
+  no file outside `trusted.files`).
 - **Live-gated** (`#[ignore]` + env vars, the Valkey/Keycloak/Vault suite
   convention): `initialize()` and request-path exercises against real
   backends (`VALKEY_TEST_URL`, `PPE_KEYCLOAK_URL`, `VAULT_*`), including
