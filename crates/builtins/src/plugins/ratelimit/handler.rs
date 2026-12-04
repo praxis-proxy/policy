@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
+use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::Duration;
 
 use limitador::RateLimiter;
@@ -27,8 +29,8 @@ use tokio::sync::Mutex;
 
 use super::cel::Variables;
 use super::config::{
-    DEFAULT_COUNTER_CAPACITY, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
-    is_llm_input_derived,
+    Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, is_caller_controlled,
+    is_identity_derived, is_llm_input_derived, is_response_derived,
 };
 
 // -----------------------------------------------------------------------------
@@ -75,12 +77,17 @@ const STATUS_UNAUTHORIZED: i64 = 401;
 
 const STATUS_BAD_REQUEST: i64 = 400;
 
+/// Local-state key carrying the resolved counter context from the input check
+/// to the output report.
+const CONTEXT_KEY: &str = "ratelimit.context";
+
 /// A failing Limitador, or a host that never sets a bound attribute, fails
 /// every request, so each is logged at most once per interval with a count of
 /// the ones held back.
 const FAILURE_LOG_INTERVAL_SECS: u64 = 60; // 1 minute
 
 pub(super) struct RateLimit {
+    accounting_log: IntervalLog,
     bindings: BTreeMap<String, String>,
     check_failure_log: IntervalLog,
     check_lock: Mutex<()>,
@@ -91,6 +98,9 @@ pub(super) struct RateLimit {
     has_limit_conditions: bool,
     limiter: RateLimiter,
     macro_locals: BTreeSet<String>,
+    accounting: Accounting,
+    missing_usage_log: IntervalLog,
+    mode: Mode,
     namespace: Namespace,
     unbound_log: IntervalLog,
 }
@@ -107,7 +117,7 @@ struct ConditionCheck {
 }
 
 impl RateLimit {
-    pub(super) fn new(config: PluginConfig, stage: Stage) -> Result<Self, Box<PluginError>> {
+    pub(super) fn new(config: PluginConfig) -> Result<Self, Box<PluginError>> {
         let name = config.name.as_str();
         let raw = config
             .config
@@ -117,6 +127,11 @@ impl RateLimit {
             .map_err(|error| config_error(name, format!("invalid ratelimit config: {error}")))?;
         typed
             .validate()
+            .map_err(|message| config_error(name, message))?;
+        let mode = Mode::select(&config.hooks, typed.unit)
+            .map_err(|message| config_error(name, message))?;
+        let accounting = typed
+            .accounting()
             .map_err(|message| config_error(name, message))?;
 
         let namespace: Namespace = typed.namespace.into();
@@ -236,10 +251,11 @@ impl RateLimit {
         typed
             .bindings
             .retain(|variable, _| referenced.contains(variable));
-        check_stage_bindings(name, stage, &typed.bindings, &counter_keys)?;
+        check_stage_bindings(name, mode, &typed.bindings, &counter_keys)?;
         warn_on_small_capacity(name, typed.counter_capacity, &typed.bindings, &counter_keys);
 
         Ok(Self {
+            accounting_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             bindings: typed.bindings,
             check_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             check_lock: Mutex::new(()),
@@ -250,6 +266,9 @@ impl RateLimit {
             has_limit_conditions,
             limiter,
             macro_locals,
+            accounting,
+            missing_usage_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
+            mode,
             namespace,
             unbound_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
         })
@@ -472,19 +491,28 @@ impl RateLimit {
             .with_proto_error_code(STATUS_TOO_MANY_REQUESTS)
     }
 
-    async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
+    /// Resolve every bound attribute, plus the macro-local placeholders, into
+    /// the flat variable map Limitador's context is built from.
+    fn resolve_values(
+        &self,
+        extensions: &Extensions,
+    ) -> Result<HashMap<String, String>, Box<PluginViolation>> {
         // Limitador's Context takes only flat string variables, so each CEL
         // name is bound to one bag attribute.
         let bag = match BagBuilder::new().with_extensions(extensions) {
             Ok(builder) => builder.build(),
             Err(error) => {
-                return Err(self.deny_crypto_failed(&error));
+                return Err(Box::new(self.deny_crypto_failed(&error)));
             },
         };
         let mut values = HashMap::with_capacity(self.bindings.len());
         for (variable, attribute) in &self.bindings {
             let Some(value) = bag.get_string(attribute) else {
-                return Err(self.deny_unbound(bag.contains(attribute), variable, attribute));
+                return Err(Box::new(self.deny_unbound(
+                    bag.contains(attribute),
+                    variable,
+                    attribute,
+                )));
             };
             // HTTP methods are case-sensitive, but limits are written in the
             // canonical uppercase form, and a lowercase method must not skip them.
@@ -501,11 +529,20 @@ impl RateLimit {
         for local in &self.macro_locals {
             values.entry(local.clone()).or_default();
         }
+        Ok(values)
+    }
+
+    /// Evaluate every condition and computed counter key against `values`,
+    /// and build the Limitador context from them.
+    fn check_context(
+        &self,
+        values: HashMap<String, String>,
+    ) -> Result<Context<'_>, Box<PluginViolation>> {
         let cel_values = self.has_limit_conditions.then(|| values.clone());
         let context: Context<'_> = values.into();
         let matching_conditions = match self.matching_conditions(&context, cel_values.as_ref()) {
             Ok(matched) => matched,
-            Err(error) => return Err(self.deny_check_failed(&error)),
+            Err(error) => return Err(Box::new(self.deny_check_failed(&error))),
         };
         // Limitador treats a missing key inside a counter expression as no
         // counter, even when the rule's conditions match. Deny before any
@@ -516,12 +553,47 @@ impl RateLimit {
             }));
             match resolved {
                 Ok(Ok(())) => {},
-                Ok(Err(error)) => return Err(self.deny_check_failed(&error)),
+                Ok(Err(error)) => return Err(Box::new(self.deny_check_failed(&error))),
                 Err(_) => {
-                    return Err(self.deny_check_failed(&"Limitador condition evaluation panicked"));
+                    return Err(Box::new(
+                        self.deny_check_failed(&"Limitador condition evaluation panicked"),
+                    ));
                 },
             }
         }
+        Ok(context)
+    }
+
+    /// Where the instance dispatches and what it counts.
+    pub(super) const fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// What the instance charges, with the token fallback resolved.
+    pub(super) const fn accounting(&self) -> Accounting {
+        self.accounting
+    }
+
+    /// Log a charge that could not be applied, at most once per interval.
+    fn accounting_error(&self, cause: &dyn Display) {
+        if let Some(suppressed) = self.accounting_log.admit() {
+            tracing::error!(
+                plugin = %self.config.name,
+                namespace = self.namespace.as_ref(),
+                cause = %cause,
+                suppressed,
+                interval_seconds = FAILURE_LOG_INTERVAL_SECS,
+                "ratelimit accounting error; repeats are counted in `suppressed` and logged once \
+                 per interval",
+            );
+        }
+    }
+
+    async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
+        let context = self
+            .resolve_values(extensions)
+            .and_then(|values| self.check_context(values))
+            .map_err(|violation| *violation)?;
         // Limitador's in-memory check and update are separate operations. Serialize them
         // across this plugin instance so concurrent requests cannot exceed the limit.
         let _guard = self.check_lock.lock().await;
@@ -573,6 +645,151 @@ impl HookHandler<CmfHook> for RateLimit {
         self.internal_handle(extensions)
             .await
             .map_or_else(PluginResult::deny, |()| PluginResult::allow())
+    }
+}
+
+/// Token mode, at `ratelimit.llm_input`: refuses a request whose budget is
+/// exhausted and hands the resolved counter context to the report handler.
+pub(super) struct CheckHandler {
+    core: Arc<RateLimit>,
+}
+
+impl CheckHandler {
+    pub(super) const fn new(core: Arc<RateLimit>) -> Self {
+        Self { core }
+    }
+}
+
+impl Plugin for CheckHandler {
+    fn config(&self) -> &PluginConfig {
+        self.core.config()
+    }
+}
+
+impl HookHandler<CmfHook> for CheckHandler {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let core = &self.core;
+        let values = match core.resolve_values(extensions) {
+            Ok(values) => values,
+            Err(violation) => return PluginResult::deny(*violation),
+        };
+        let stored = serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                .collect(),
+        );
+        let context = match core.check_context(values) {
+            Ok(context) => context,
+            Err(violation) => return PluginResult::deny(*violation),
+        };
+        // A read-only test: the charge happens at `ratelimit.llm_output`.
+        let checked = catch_unwind(AssertUnwindSafe(|| {
+            core.limiter.is_rate_limited(&core.namespace, &context, 1)
+        }));
+        match checked {
+            Ok(Ok(result)) if result.limited => PluginResult::deny(
+                core.deny_exceeded(&result.counters, result.limit_name.as_deref()),
+            ),
+            Ok(Ok(_)) => {
+                ctx.set_local(CONTEXT_KEY, stored);
+                PluginResult::allow()
+            },
+            Ok(Err(error)) => PluginResult::deny(core.deny_check_failed(&error)),
+            Err(_) => PluginResult::deny(
+                core.deny_check_failed(&"Limitador condition evaluation panicked"),
+            ),
+        }
+    }
+}
+
+/// Token mode, at `ratelimit.llm_output`: charges the completion's tokens to
+/// the counters the check resolved. It always allows, because the model has
+/// already run and a denial would not undo its cost.
+pub(super) struct ReportHandler {
+    core: Arc<RateLimit>,
+    missing_usage_charge: NonZeroU64,
+}
+
+impl ReportHandler {
+    pub(super) const fn new(core: Arc<RateLimit>, missing_usage_charge: NonZeroU64) -> Self {
+        Self {
+            core,
+            missing_usage_charge,
+        }
+    }
+
+    /// The tokens to charge: the completion's total, or the configured
+    /// fallback when usage is absent or zero.
+    fn delta(&self, extensions: &Extensions) -> u64 {
+        let reported = extensions
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.tokens.as_ref())
+            .map(|tokens| u64::from(tokens.total_tokens))
+            .filter(|total| *total > 0);
+        reported.unwrap_or_else(|| {
+            let charge = self.missing_usage_charge.get();
+            if let Some(suppressed) = self.core.missing_usage_log.admit() {
+                tracing::warn!(
+                    plugin = %self.core.config.name,
+                    missing_usage_charge = charge,
+                    suppressed,
+                    interval_seconds = FAILURE_LOG_INTERVAL_SECS,
+                    "ratelimit: the completion reported no token usage, so `missing_usage_charge` \
+                     is charged instead; repeats are counted in `suppressed` and logged once per \
+                     interval",
+                );
+            }
+            charge
+        })
+    }
+}
+
+impl Plugin for ReportHandler {
+    fn config(&self) -> &PluginConfig {
+        self.core.config()
+    }
+}
+
+impl HookHandler<CmfHook> for ReportHandler {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let core = &self.core;
+        // Taking the context first means a repeated dispatch finds none and
+        // cannot charge twice.
+        let Some(stored) = ctx.local_state.remove(CONTEXT_KEY) else {
+            core.accounting_error(&"no counter context from the input check");
+            return PluginResult::allow();
+        };
+        let values = match serde_json::from_value::<HashMap<String, String>>(stored) {
+            Ok(values) => values,
+            Err(error) => {
+                core.accounting_error(&format!("stored counter context is malformed: {error}"));
+                return PluginResult::allow();
+            },
+        };
+        let context: Context<'_> = values.into();
+        let delta = self.delta(extensions);
+        let charged = catch_unwind(AssertUnwindSafe(|| {
+            core.limiter
+                .update_counters(&core.namespace, &context, delta)
+        }));
+        match charged {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => core.accounting_error(&error),
+            Err(_) => core.accounting_error(&"Limitador condition evaluation panicked"),
+        }
+        PluginResult::allow()
     }
 }
 
@@ -662,11 +879,24 @@ fn warn_on_small_capacity(
 /// could reset by changing a value it controls.
 fn check_stage_bindings(
     name: &str,
-    stage: Stage,
+    mode: Mode,
     bindings: &BTreeMap<String, String>,
     counter_keys: &BTreeSet<String>,
 ) -> Result<(), Box<PluginError>> {
+    let stage = mode.stage();
     for (variable, attribute) in bindings {
+        if is_response_derived(attribute) {
+            return Err(config_error(
+                name,
+                format!(
+                    "binding '{variable}' reads `{attribute}`, which is only present after the \
+                     model responds; bindings resolve at `{}`, before the response. Bind an \
+                     input-time attribute instead",
+                    stage.hook()
+                ),
+            ));
+        }
+
         if stage == Stage::PreIdentity && is_identity_derived(attribute) {
             return Err(config_error(
                 name,
@@ -680,7 +910,7 @@ fn check_stage_bindings(
             ));
         }
 
-        if stage != Stage::LLMInput && is_llm_input_derived(attribute) {
+        if stage != Stage::Llm && is_llm_input_derived(attribute) {
             return Err(config_error(
                 name,
                 format!(
@@ -688,7 +918,7 @@ fn check_stage_bindings(
                      so it is never present at `{}` or `{}`; declare `hooks: [{}]`",
                     Stage::PreIdentity.hook(),
                     Stage::PostIdentity.hook(),
-                    Stage::LLMInput.hook(),
+                    Stage::Llm.hook(),
                 ),
             ));
         }
@@ -723,4 +953,127 @@ pub(super) fn config_error(name: &str, message: impl Display) -> Box<PluginError
         message: format!("plugin '{name}': {message}"),
     }
     .boxed()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use praxis_policy_core::plugin::PluginConfig;
+
+    use super::{RateLimit, check_stage_bindings};
+    use crate::plugins::ratelimit::config::{AccountingUnit, Mode};
+
+    fn new_error(hooks: &[&str], extra: serde_json::Value) -> String {
+        let mut config = serde_json::json!({
+            "namespace": "n",
+            "limits": [{"max": 1, "seconds": 1}],
+        });
+        if let (Some(base), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
+        let plugin = PluginConfig {
+            name: "rl".to_owned(),
+            hooks: hooks.iter().map(|hook| (*hook).to_owned()).collect(),
+            config: Some(config),
+            ..Default::default()
+        };
+        RateLimit::new(plugin)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hook_mismatch_is_reported_before_a_missing_fallback() {
+        let both = &["ratelimit.llm_input", "ratelimit.llm_output"];
+        let error = new_error(both, serde_json::json!({}));
+        assert!(
+            error.contains("both LLM hooks require `unit: tokens`"),
+            "the hook mismatch wins over the fallback rule: {error}"
+        );
+
+        let error = new_error(
+            &["ratelimit.llm_input"],
+            serde_json::json!({"unit": "tokens"}),
+        );
+        assert!(
+            error.contains("`unit: tokens` requires both"),
+            "the hook mismatch wins over the missing fallback: {error}"
+        );
+
+        let error = new_error(both, serde_json::json!({"unit": "tokens"}));
+        assert!(
+            error.contains("`missing_usage_charge` is required"),
+            "valid hooks then report the missing fallback: {error}"
+        );
+
+        let error = new_error(
+            &["ratelimit.llm_input"],
+            serde_json::json!({"missing_usage_charge": 1}),
+        );
+        assert!(
+            error.contains("`missing_usage_charge` requires `unit: tokens`"),
+            "a request-counting config refuses the fallback: {error}"
+        );
+    }
+
+    #[test]
+    fn token_mode_binding_after_the_response_fails_the_load() {
+        let error = new_error(
+            &["ratelimit.llm_input", "ratelimit.llm_output"],
+            serde_json::json!({
+                "unit": "tokens",
+                "missing_usage_charge": 1,
+                "bindings": {"used": "llm.output.tokens"},
+                "limits": [{"max": 1, "seconds": 1, "variables": ["used"]}],
+            }),
+        );
+        assert!(
+            error.contains("llm.output.tokens"),
+            "the load must refuse the response-time binding: {error}"
+        );
+    }
+
+    fn token_mode() -> Mode {
+        Mode::select(
+            &[
+                "ratelimit.llm_input".to_owned(),
+                "ratelimit.llm_output".to_owned(),
+            ],
+            AccountingUnit::Tokens,
+        )
+        .expect("the token mode is valid")
+    }
+
+    #[test]
+    fn token_mode_rejects_a_binding_resolved_after_the_response() {
+        let bindings = BTreeMap::from([("tokens".to_owned(), "llm.output.tokens".to_owned())]);
+
+        let error = check_stage_bindings("rl", token_mode(), &bindings, &BTreeSet::new())
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+
+        assert!(
+            error.contains("llm.output.tokens") && error.contains("ratelimit.llm_input"),
+            "a response-time binding must be refused before the model runs: {error}"
+        );
+    }
+
+    #[test]
+    fn token_mode_allows_an_input_time_binding() {
+        let bindings = BTreeMap::from([("model".to_owned(), "llm.model.id".to_owned())]);
+
+        assert!(
+            check_stage_bindings("rl", token_mode(), &bindings, &BTreeSet::new()).is_ok(),
+            "an input-time binding is available at the check"
+        );
+    }
 }

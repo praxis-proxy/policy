@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use praxis_policy_apl_cmf::constants::{
     BAG_AGENT_PREFIX, BAG_ARGS_PREFIX, BAG_AUTHENTICATED, BAG_CALLER_WORKLOAD_PREFIX,
@@ -10,7 +11,8 @@ use praxis_policy_apl_cmf::constants::{
     BAG_LLM_MODEL_ID, BAG_PERM_PREFIX, BAG_ROLE_PREFIX, BAG_TEAM_PREFIX,
 };
 use praxis_policy_core::ratelimit_hook::{
-    HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+    HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+    HOOK_RATELIMIT_PRE_IDENTITY,
 };
 use serde::Deserialize;
 
@@ -36,6 +38,11 @@ const IDENTITY_DERIVED_ATTRIBUTES: &[&str] = &[
 /// Bag attributes that llm input resolution writes, so none is present before
 /// it runs. An entry ending in `.` matches every key under it.
 const LLM_INPUT_DERIVED_ATTRIBUTES: &[&str] = &["llm.input.", BAG_LLM_MODEL_ID];
+
+/// Bag attributes that exist only once the model has responded, under the
+/// canonical name and its legacy alias. A binding resolves before the response,
+/// so none is ever present. An entry ending in `.` matches every key under it.
+const RESPONSE_DERIVED_ATTRIBUTES: &[&str] = &["llm.output.", "completion."];
 
 /// The default `counter_capacity`, and the floor below which a counter keyed
 /// on an unbounded attribute warns at load.
@@ -66,23 +73,28 @@ const CALLER_CONTROLLED_ATTRIBUTES: &[&str] = &[
 // Stage
 // -----------------------------------------------------------------------------
 
-/// The side of identity resolution an instance runs on, from its `hooks:`.
+/// Where an instance runs, from its `hooks:`.
+///
+/// Both LLM rate-limit hooks share `Llm`: `unit:` decides whether the instance
+/// counts requests or tokens, and the factory registers one or two handlers
+/// for it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage {
     PreIdentity,
     PostIdentity,
-    LLMInput,
+    Llm,
 }
 
 impl Stage {
-    /// The one stage `hooks` declares.
+    /// The one dispatch stage `hooks` declares. Both LLM hooks map to the same
+    /// stage; `unit:` decides whether they account for requests or tokens.
     pub(super) fn from_hooks(hooks: &[String]) -> Result<Self, String> {
         let mut stages = Vec::new();
         for hook in hooks {
-            match hook.as_str() {
-                HOOK_RATELIMIT_PRE_IDENTITY => stages.push(Self::PreIdentity),
-                HOOK_RATELIMIT_POST_IDENTITY => stages.push(Self::PostIdentity),
-                HOOK_RATELIMIT_LLM_INPUT => stages.push(Self::LLMInput),
+            let stage = match hook.as_str() {
+                HOOK_RATELIMIT_PRE_IDENTITY => Self::PreIdentity,
+                HOOK_RATELIMIT_POST_IDENTITY => Self::PostIdentity,
+                HOOK_RATELIMIT_LLM_INPUT | HOOK_RATELIMIT_LLM_OUTPUT => Self::Llm,
                 other if other.starts_with("cmf.") => {
                     return Err(format!(
                         "hook `{other}` is not served by this kind; to key on model, \
@@ -92,21 +104,26 @@ impl Stage {
                 other => {
                     return Err(format!(
                         "hook `{other}` is not served by this kind; declare only \
-                         `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]` or \
-                         `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` or \
-                         `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]` and list the plugin under \
-                         `rate_limits:`"
+                         `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]`, \
+                         `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]`, \
+                         `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]` for request counting, or \
+                         `hooks: [{HOOK_RATELIMIT_LLM_INPUT}, {HOOK_RATELIMIT_LLM_OUTPUT}]` for \
+                         token counting, and list the plugin under `rate_limits:`"
                     ));
                 },
+            };
+            if !stages.contains(&stage) {
+                stages.push(stage);
             }
         }
-        stages.dedup();
         match stages.as_slice() {
             [stage] => Ok(*stage),
             [] => Err(format!(
-                "no rate-limit hook is declared; set `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]` or \
-                 `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]` or \
-                 `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]`"
+                "no rate-limit hook is declared; set `hooks: [{HOOK_RATELIMIT_PRE_IDENTITY}]`, \
+                 `hooks: [{HOOK_RATELIMIT_POST_IDENTITY}]`, \
+                 `hooks: [{HOOK_RATELIMIT_LLM_INPUT}]` for request counting, or \
+                 `hooks: [{HOOK_RATELIMIT_LLM_INPUT}, {HOOK_RATELIMIT_LLM_OUTPUT}]` for token \
+                 counting"
             )),
             _ => Err(
                 "multiple ratelimit hooks are declared, but an instance runs at one stage; \
@@ -116,13 +133,76 @@ impl Stage {
         }
     }
 
-    /// The hook this stage's handler registers on.
+    /// The primary hook this stage's handler registers on. `Llm` in request
+    /// mode registers on the input hook; token mode registers on both.
     pub(super) const fn hook(self) -> &'static str {
         match self {
             Self::PreIdentity => HOOK_RATELIMIT_PRE_IDENTITY,
             Self::PostIdentity => HOOK_RATELIMIT_POST_IDENTITY,
-            Self::LLMInput => HOOK_RATELIMIT_LLM_INPUT,
+            Self::Llm => HOOK_RATELIMIT_LLM_INPUT,
         }
+    }
+}
+
+/// What a plugin charges a limit, from its `unit:`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AccountingUnit {
+    /// One request per dispatch, the default.
+    #[default]
+    Requests,
+    /// The completion's `total_tokens`, reported at `ratelimit.llm_output`.
+    Tokens,
+}
+
+/// What an instance charges per dispatch, with `unit:` and its fallback
+/// resolved together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Accounting {
+    /// One request.
+    Requests,
+    /// The completion's `total_tokens`, or this many when none is reported.
+    Tokens(NonZeroU64),
+}
+
+/// The accounting mode: where the plugin dispatches and what it counts.
+///
+/// `hooks:` declares dispatch points only. `unit:` decides what the counter
+/// charges, so adding or dropping an LLM hook cannot change the accounting
+/// silently.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Mode {
+    stage: Stage,
+}
+
+impl Mode {
+    /// The only mode `hooks` and `unit:` can mean together.
+    pub(super) fn select(hooks: &[String], unit: AccountingUnit) -> Result<Self, String> {
+        let stage = Stage::from_hooks(hooks)?;
+        let llm_input = hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT);
+        let llm_output = hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_OUTPUT);
+
+        if llm_output && !llm_input {
+            return Err(format!(
+                "`{HOOK_RATELIMIT_LLM_OUTPUT}` requires `{HOOK_RATELIMIT_LLM_INPUT}` and \
+                 `unit: tokens`; declare both hooks with `unit: tokens`"
+            ));
+        }
+        if unit == AccountingUnit::Requests && llm_output {
+            return Err("both LLM hooks require `unit: tokens`".to_owned());
+        }
+        if unit == AccountingUnit::Tokens && !(llm_input && llm_output) {
+            return Err(format!(
+                "`unit: tokens` requires both `{HOOK_RATELIMIT_LLM_INPUT}` and \
+                 `{HOOK_RATELIMIT_LLM_OUTPUT}`"
+            ));
+        }
+        Ok(Self { stage })
+    }
+
+    /// The stage the plugin dispatches at.
+    pub(super) const fn stage(self) -> Stage {
+        self.stage
     }
 }
 
@@ -134,6 +214,11 @@ pub(super) fn is_identity_derived(attribute: &str) -> bool {
 /// Whether llm input resolution writes `attribute`.
 pub(super) fn is_llm_input_derived(attribute: &str) -> bool {
     matches_any(attribute, LLM_INPUT_DERIVED_ATTRIBUTES)
+}
+
+/// Whether the model's response writes `attribute`.
+pub(super) fn is_response_derived(attribute: &str) -> bool {
+    matches_any(attribute, RESPONSE_DERIVED_ATTRIBUTES)
 }
 
 /// Whether the caller chooses `attribute` freely.
@@ -153,7 +238,11 @@ pub(super) struct RateLimitConfig {
     #[serde(default = "default_counter_capacity")]
     pub counter_capacity: u64,
     pub limits: Vec<LimitConfig>,
+    #[serde(default)]
+    pub missing_usage_charge: Option<NonZeroU64>,
     pub namespace: String,
+    #[serde(default)]
+    pub unit: AccountingUnit,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +312,22 @@ impl RateLimitConfig {
         }
         Ok(())
     }
+
+    /// What the instance charges, with the token fallback resolved. A
+    /// `unit: tokens` config needs the fallback, and a `unit: requests` config
+    /// has no use for it.
+    pub(super) fn accounting(&self) -> Result<Accounting, String> {
+        match (self.unit, self.missing_usage_charge) {
+            (AccountingUnit::Tokens, Some(charge)) => Ok(Accounting::Tokens(charge)),
+            (AccountingUnit::Tokens, None) => {
+                Err("`missing_usage_charge` is required when `unit: tokens`".to_owned())
+            },
+            (AccountingUnit::Requests, None) => Ok(Accounting::Requests),
+            (AccountingUnit::Requests, Some(_)) => {
+                Err("`missing_usage_charge` requires `unit: tokens`".to_owned())
+            },
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -245,9 +350,11 @@ fn matches_any(attribute: &str, entries: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::{
-        MAX_WINDOW_SECONDS, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
-        is_llm_input_derived,
+        Accounting, AccountingUnit, MAX_WINDOW_SECONDS, Mode, RateLimitConfig, Stage,
+        is_caller_controlled, is_identity_derived, is_llm_input_derived,
     };
 
     #[test]
@@ -387,11 +494,16 @@ mod tests {
                 vec!["ratelimit.post_identity", "ratelimit.post_identity"],
                 Stage::PostIdentity,
             ),
-            (vec!["ratelimit.llm_input"], Stage::LLMInput),
+            (vec!["ratelimit.llm_input"], Stage::Llm),
+            (vec!["ratelimit.llm_output"], Stage::Llm),
+            (
+                vec!["ratelimit.llm_input", "ratelimit.llm_output"],
+                Stage::Llm,
+            ),
             // test dedup
             (
                 vec!["ratelimit.llm_input", "ratelimit.llm_input"],
-                Stage::LLMInput,
+                Stage::Llm,
             ),
         ] {
             let hooks: Vec<String> = hooks.into_iter().map(str::to_owned).collect();
@@ -400,12 +512,187 @@ mod tests {
                 Ok(expected),
                 "{hooks:?} must select {expected:?}"
             );
-            assert_eq!(
-                Some(expected.hook()),
-                hooks.first().map(String::as_str),
-                "the stage registers on the hook it was read from"
+        }
+    }
+
+    #[test]
+    fn accounting_fields_parse_from_the_config() -> Result<(), serde_json::Error> {
+        let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+            "namespace": "n",
+            "limits": [{"max": 1, "seconds": 1}],
+        }))?;
+        assert_eq!(
+            config.unit,
+            AccountingUnit::Requests,
+            "unit defaults to requests"
+        );
+        assert_eq!(
+            config.missing_usage_charge, None,
+            "a request-counting config needs no fallback"
+        );
+
+        let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+            "namespace": "n",
+            "unit": "tokens",
+            "missing_usage_charge": 7,
+            "limits": [{"max": 1, "seconds": 1}],
+        }))?;
+        assert_eq!(config.unit, AccountingUnit::Tokens);
+        assert_eq!(config.missing_usage_charge, NonZeroU64::new(7));
+        Ok(())
+    }
+
+    #[test]
+    fn mode_selects_every_valid_combination() {
+        for (hooks, unit, expected_stage) in [
+            (
+                &["ratelimit.pre_identity"][..],
+                AccountingUnit::Requests,
+                Stage::PreIdentity,
+            ),
+            (
+                &["ratelimit.post_identity"][..],
+                AccountingUnit::Requests,
+                Stage::PostIdentity,
+            ),
+            (
+                &["ratelimit.llm_input"][..],
+                AccountingUnit::Requests,
+                Stage::Llm,
+            ),
+            (
+                &["ratelimit.llm_input", "ratelimit.llm_output"][..],
+                AccountingUnit::Tokens,
+                Stage::Llm,
+            ),
+        ] {
+            let hooks: Vec<String> = hooks.iter().map(|hook| (*hook).to_owned()).collect();
+            let mode = Mode::select(&hooks, unit);
+            assert!(
+                mode.is_ok(),
+                "{hooks:?} with {unit:?} must select: {mode:?}"
+            );
+            let Ok(mode) = mode else { continue };
+            assert_eq!(mode.stage(), expected_stage, "{hooks:?} stage");
+        }
+    }
+
+    #[test]
+    fn llm_input_alone_counts_requests() {
+        let hooks = vec!["ratelimit.llm_input".to_owned()];
+        let mode = Mode::select(&hooks, AccountingUnit::Requests);
+        assert!(
+            mode.is_ok(),
+            "a single llm_input hook is the request-counting form: {mode:?}"
+        );
+        let Ok(mode) = mode else { return };
+        assert_eq!(mode.stage(), Stage::Llm, "it runs at the LLM stage");
+    }
+
+    #[test]
+    fn mode_rejects_each_inconsistent_combination() {
+        for (label, hooks, unit, expected) in [
+            (
+                "both hooks with the default unit",
+                &["ratelimit.llm_input", "ratelimit.llm_output"][..],
+                AccountingUnit::Requests,
+                "both LLM hooks require `unit: tokens`",
+            ),
+            (
+                "tokens with one hook",
+                &["ratelimit.llm_input"][..],
+                AccountingUnit::Tokens,
+                "`unit: tokens` requires both",
+            ),
+            (
+                "tokens at pre-identity",
+                &["ratelimit.pre_identity"][..],
+                AccountingUnit::Tokens,
+                "`unit: tokens` requires both",
+            ),
+            (
+                "tokens at post-identity",
+                &["ratelimit.post_identity"][..],
+                AccountingUnit::Tokens,
+                "`unit: tokens` requires both",
+            ),
+            (
+                "output alone with tokens",
+                &["ratelimit.llm_output"][..],
+                AccountingUnit::Tokens,
+                "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
+            ),
+            (
+                "output alone with requests",
+                &["ratelimit.llm_output"][..],
+                AccountingUnit::Requests,
+                "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
+            ),
+        ] {
+            let hooks: Vec<String> = hooks.iter().map(|hook| (*hook).to_owned()).collect();
+            let result = Mode::select(&hooks, unit);
+            assert!(
+                matches!(&result, Err(error) if error.contains(expected)),
+                "{label}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn accounting_resolves_each_valid_pair() -> Result<(), serde_json::Error> {
+        for raw in [
+            serde_json::json!({"namespace": "n", "limits": [{"max": 1, "seconds": 1}]}),
+            serde_json::json!({
+                "namespace": "n",
+                "unit": "tokens",
+                "missing_usage_charge": 1,
+                "limits": [{"max": 1, "seconds": 1}],
+            }),
+        ] {
+            let config: RateLimitConfig = serde_json::from_value(raw)?;
+            let expected = match config.unit {
+                AccountingUnit::Requests => Accounting::Requests,
+                AccountingUnit::Tokens => Accounting::Tokens(NonZeroU64::MIN),
+            };
+            assert_eq!(
+                config.accounting(),
+                Ok(expected),
+                "a requests config has no fallback and a tokens config carries its own"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accounting_rejects_each_mismatch() -> Result<(), serde_json::Error> {
+        for (label, raw, expected) in [
+            (
+                "tokens without the fallback",
+                serde_json::json!({
+                    "namespace": "n",
+                    "unit": "tokens",
+                    "limits": [{"max": 1, "seconds": 1}],
+                }),
+                "`missing_usage_charge` is required when `unit: tokens`",
+            ),
+            (
+                "requests with a fallback",
+                serde_json::json!({
+                    "namespace": "n",
+                    "missing_usage_charge": 1,
+                    "limits": [{"max": 1, "seconds": 1}],
+                }),
+                "`missing_usage_charge` requires `unit: tokens`",
+            ),
+        ] {
+            let config: RateLimitConfig = serde_json::from_value(raw)?;
+            let result = config.accounting();
+            assert!(
+                matches!(&result, Err(error) if error.contains(expected)),
+                "{label}: {result:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -414,6 +701,14 @@ mod tests {
             (vec![], "no rate-limit hook is declared"),
             (
                 vec!["ratelimit.pre_identity", "ratelimit.post_identity"],
+                "an instance runs at one stage",
+            ),
+            (
+                vec![
+                    "ratelimit.llm_input",
+                    "ratelimit.llm_output",
+                    "ratelimit.pre_identity",
+                ],
                 "an instance runs at one stage",
             ),
             (

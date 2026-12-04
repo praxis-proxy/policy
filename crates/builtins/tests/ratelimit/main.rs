@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! The embedded Limitador plugin, dispatched from `rate_limits:` on the
-//! pre-identity, post-identity, and llm-input rate-limit hooks.
+//! pre-identity, post-identity, llm-input, and llm-output rate-limit hooks.
 
 #![allow(
     missing_docs,
@@ -26,6 +26,7 @@ use praxis_policy_core::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, ENTITY_TOOL,
 };
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload, Role};
+use praxis_policy_core::context::PluginContextTable;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
 #[cfg(feature = "fips")]
@@ -33,13 +34,15 @@ use praxis_policy_core::extensions::llm::{
     LlmInstruction, LlmInstructionRole, LlmRequest, LlmRequestParts,
 };
 use praxis_policy_core::extensions::{
-    Extensions, HttpExtension, LLMExtension, MetaExtension, SecurityExtension, SubjectExtension,
+    CompletionExtension, Extensions, HttpExtension, LLMExtension, MetaExtension, SecurityExtension,
+    SubjectExtension, TokenUsage,
 };
 use praxis_policy_core::factory::PluginFactory as _;
 use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::ratelimit_hook::{
-    HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+    HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+    HOOK_RATELIMIT_PRE_IDENTITY,
 };
 
 // -----------------------------------------------------------------------------
@@ -1892,6 +1895,564 @@ fn run_step_naming_a_ratelimit_llm_input_plugin_fails_to_load() {
     assert!(
         error.contains("model-limit") && error.contains("rate_limits:"),
         "run(model-limit) must be refused, pointing at rate_limits:: {error}"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Token Accounting Tests
+// -----------------------------------------------------------------------------
+
+const TOKEN_POLICY: &str = r#"
+plugins:
+  - name: token-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-tokens
+      unit: tokens
+      missing_usage_charge: 10
+      bindings: { subject_id: subject.id }
+      limits:
+        - { max: 100, seconds: 60, variables: [subject_id] }
+routes:
+  - llm: "*"
+    rate_limits: [token-limit]
+"#;
+
+const CONTEXT_KEY: &str = "ratelimit.context";
+
+struct TokenStep {
+    allowed: bool,
+    violation: Option<PluginViolation>,
+    table: PluginContextTable,
+}
+
+async fn token_check(
+    manager: &PolicyEngine,
+    subject: &str,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    token_check_for(manager, subject, "gpt-4o", table).await
+}
+
+async fn token_check_for(
+    manager: &PolicyEngine,
+    subject: &str,
+    model: &str,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    token_dispatch(
+        manager,
+        HOOK_RATELIMIT_LLM_INPUT,
+        llm_request(subject, model),
+        table,
+    )
+    .await
+}
+
+async fn token_report(
+    manager: &PolicyEngine,
+    subject: &str,
+    tokens: Option<u32>,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    token_report_for(manager, subject, "gpt-4o", tokens, table).await
+}
+
+async fn token_report_for(
+    manager: &PolicyEngine,
+    subject: &str,
+    model: &str,
+    tokens: Option<u32>,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    let mut extensions = llm_request(subject, model);
+    extensions.completion = Some(Arc::new(CompletionExtension {
+        tokens: tokens.map(|total| TokenUsage {
+            total_tokens: total,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    token_dispatch(manager, HOOK_RATELIMIT_LLM_OUTPUT, extensions, table).await
+}
+
+async fn token_dispatch(
+    manager: &PolicyEngine,
+    hook: &str,
+    extensions: Extensions,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    let (result, _background) = manager
+        .invoke_named::<CmfHook>(
+            hook,
+            MessagePayload {
+                message: Message::text(Role::User, ""),
+            },
+            extensions,
+            table,
+        )
+        .await;
+    TokenStep {
+        allowed: result.continue_processing,
+        violation: result.violation,
+        table: result.context_table,
+    }
+}
+
+/// One full request: check, then report `tokens`. Returns whether the check allowed it.
+async fn spend(manager: &PolicyEngine, subject: &str, tokens: Option<u32>) -> bool {
+    let check = token_check(manager, subject, None).await;
+    if check.allowed {
+        token_report(manager, subject, tokens, Some(check.table)).await;
+    }
+    check.allowed
+}
+
+fn stored_context(table: &PluginContextTable) -> Option<&serde_json::Value> {
+    table
+        .local_states
+        .values()
+        .find_map(|state| state.get(CONTEXT_KEY))
+}
+
+#[tokio::test]
+async fn an_exhausted_token_budget_denies_the_check_with_a_429() {
+    let manager = engine_with(TOKEN_POLICY).await;
+    assert!(
+        spend(&manager, "alice", Some(100)).await,
+        "the first request is within budget"
+    );
+
+    let check = token_check(&manager, "alice", None).await;
+
+    assert!(!check.allowed, "a spent budget denies the next check");
+    let violation = check.violation.expect("the denial carries a violation");
+    assert_eq!(
+        violation.code, CODE_EXCEEDED,
+        "the denial is a rate-limit denial"
+    );
+    assert_eq!(violation.proto_error_code, Some(429), "the denial is a 429");
+    let retry_after = violation
+        .details
+        .get(DETAIL_RETRY_AFTER_SECONDS)
+        .and_then(serde_json::Value::as_u64);
+    assert!(
+        retry_after.is_some_and(|seconds| (1..=60).contains(&seconds)),
+        "the denial tells the client when to retry: {retry_after:?}"
+    );
+    assert!(
+        stored_context(&check.table).is_none(),
+        "a denied check leaves no context behind"
+    );
+}
+
+#[tokio::test]
+async fn the_report_charges_the_actual_total_tokens() {
+    let manager = engine_with(TOKEN_POLICY).await;
+
+    assert!(spend(&manager, "alice", Some(60)).await);
+    assert!(
+        spend(&manager, "alice", Some(39)).await,
+        "99 of 100 tokens spent leaves the check open"
+    );
+    assert!(
+        spend(&manager, "alice", Some(1)).await,
+        "the check passes while one token remains"
+    );
+    assert!(
+        !token_check(&manager, "alice", None).await.allowed,
+        "60 + 39 + 1 tokens exhaust the budget exactly"
+    );
+    assert!(
+        token_check(&manager, "bob", None).await.allowed,
+        "another subject has its own counter"
+    );
+}
+
+#[tokio::test]
+async fn the_check_hands_its_context_to_the_report() {
+    let manager = engine_with(TOKEN_POLICY).await;
+
+    let check = token_check(&manager, "alice", None).await;
+    assert!(check.allowed);
+    assert_eq!(
+        stored_context(&check.table),
+        Some(&serde_json::json!({"subject_id": "alice"})),
+        "the allowed check stores the resolved counter keys"
+    );
+
+    let report = token_report(&manager, "alice", Some(100), Some(check.table)).await;
+
+    assert!(report.allowed, "the report always allows");
+    assert!(
+        stored_context(&report.table).is_none(),
+        "the report consumes the context"
+    );
+    assert!(
+        !token_check(&manager, "alice", None).await.allowed,
+        "the tokens landed on the counter the check resolved"
+    );
+}
+
+#[tokio::test]
+async fn missing_or_zero_usage_charges_the_fallback_and_warns() {
+    for (label, tokens) in [("absent", None), ("zero", Some(0))] {
+        let manager = engine_with(TOKEN_POLICY).await;
+
+        start_capture();
+        for _ in 0..9 {
+            assert!(
+                spend(&manager, "alice", tokens).await,
+                "{label}: 10 per request, 9 requests stay within 100"
+            );
+        }
+        let warnings = finish_capture(tracing::Level::WARN);
+
+        assert!(
+            spend(&manager, "alice", tokens).await,
+            "{label}: the tenth request still passes the check at 90 of 100"
+        );
+        assert!(
+            !token_check(&manager, "alice", None).await.allowed,
+            "{label}: ten fallback charges of 10 exhaust the budget"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|event| event.contains("missing_usage_charge")),
+            "{label}: the fallback is logged: {warnings:?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|event| event.contains("missing_usage_charge"))
+                .count(),
+            1,
+            "{label}: the warning is logged once per interval"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_report_without_a_check_context_is_an_accounting_error_and_charges_nothing() {
+    let manager = engine_with(TOKEN_POLICY).await;
+
+    start_capture();
+    let report = token_report(&manager, "alice", Some(100), None).await;
+    let errors = finish_capture(tracing::Level::ERROR);
+
+    assert!(
+        report.allowed,
+        "the model already ran, so the report allows"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|event| event.contains("ratelimit accounting error")),
+        "the lost charge is logged: {errors:?}"
+    );
+    assert!(
+        token_check(&manager, "alice", None).await.allowed,
+        "the counter is unchanged"
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_report_does_not_charge_twice() {
+    let manager = engine_with(TOKEN_POLICY).await;
+    let check = token_check(&manager, "alice", None).await;
+    let first = token_report(&manager, "alice", Some(60), Some(check.table)).await;
+
+    start_capture();
+    let second = token_report(&manager, "alice", Some(60), Some(first.table)).await;
+    let errors = finish_capture(tracing::Level::ERROR);
+
+    assert!(second.allowed, "the duplicate is allowed");
+    assert!(
+        errors
+            .iter()
+            .any(|event| event.contains("ratelimit accounting error")),
+        "the duplicate is logged as an accounting error: {errors:?}"
+    );
+    assert!(
+        spend(&manager, "alice", Some(40)).await,
+        "60 tokens were charged once, so the check passes"
+    );
+    assert!(
+        !token_check(&manager, "alice", None).await.allowed,
+        "60 + 40 exhaust the budget, so the duplicate added nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_model_never_served_is_not_charged() {
+    let manager = engine_with(TOKEN_POLICY).await;
+
+    for _ in 0..5 {
+        let check = token_check(&manager, "alice", None).await;
+        assert!(
+            check.allowed,
+            "an upstream failure after the check never reports"
+        );
+    }
+
+    assert!(
+        token_check(&manager, "alice", None).await.allowed,
+        "no report was dispatched, so the counter is unchanged"
+    );
+}
+
+#[tokio::test]
+async fn a_report_dispatched_after_generation_charges_whatever_ended_the_response() {
+    // A response-policy deny, a stream end, and a cancel all reach the plugin as
+    // the same dispatch: the host sends the report once the response phase ran.
+    for label in ["response-policy deny", "stream end", "cancel"] {
+        let manager = engine_with(TOKEN_POLICY).await;
+        let check = token_check(&manager, "alice", None).await;
+
+        let report = token_report(&manager, "alice", Some(100), Some(check.table)).await;
+
+        assert!(report.allowed, "{label}: the report allows");
+        assert!(
+            !token_check(&manager, "alice", None).await.allowed,
+            "{label}: the generated tokens are charged"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_token_check_without_a_subject_denies_as_no_identity() {
+    let manager = engine_with(TOKEN_POLICY).await;
+    let mut extensions = llm_request("alice", "gpt-4o");
+    extensions.security = None;
+
+    let check = token_dispatch(&manager, HOOK_RATELIMIT_LLM_INPUT, extensions, None).await;
+
+    assert!(!check.allowed, "a limit keyed on the subject needs one");
+    let violation = check.violation.expect("the denial carries a violation");
+    assert_eq!(
+        violation.code, CODE_NO_IDENTITY,
+        "the denial names the missing identity"
+    );
+    assert_eq!(violation.proto_error_code, Some(401), "the denial is a 401");
+    assert!(
+        stored_context(&check.table).is_none(),
+        "a denied check leaves no context behind"
+    );
+    assert!(
+        token_check(&manager, "alice", None).await.allowed,
+        "the denial charged nothing"
+    );
+}
+
+#[tokio::test]
+async fn condition_values_and_macro_locals_survive_to_the_report() {
+    let policy = r#"
+plugins:
+  - name: token-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-token-context
+      unit: tokens
+      missing_usage_charge: 10
+      bindings: { model: llm.model.id, subject_id: subject.id }
+      limits:
+        - max: 100
+          seconds: 60
+          conditions: ["model == 'gpt-4o'"]
+          variables: ["['alice', 'bob'].filter(id, id == subject_id).map(id, id)[0]"]
+        - max: 100
+          seconds: 60
+          conditions: ["model == 'mini'"]
+          variables: [subject_id]
+routes:
+  - llm: "*"
+    rate_limits: [token-limit]
+"#;
+    let manager = engine_with(policy).await;
+
+    let check = token_check_for(&manager, "alice", "gpt-4o", None).await;
+    assert!(check.allowed);
+    let stored = stored_context(&check.table).cloned().unwrap_or_default();
+    assert_eq!(
+        stored.get("model").and_then(serde_json::Value::as_str),
+        Some("gpt-4o"),
+        "the condition-only value is stored: {stored}"
+    );
+    assert_eq!(
+        stored.get("id").and_then(serde_json::Value::as_str),
+        Some(""),
+        "the macro-local placeholder is stored: {stored}"
+    );
+
+    token_report_for(&manager, "alice", "gpt-4o", Some(100), Some(check.table)).await;
+
+    assert!(
+        !token_check_for(&manager, "alice", "gpt-4o", None)
+            .await
+            .allowed,
+        "the report charged the gpt-4o limit through the macro counter key"
+    );
+    assert!(
+        token_check_for(&manager, "alice", "mini", None)
+            .await
+            .allowed,
+        "the mini limit does not apply to the gpt-4o charge"
+    );
+    assert!(
+        token_check_for(&manager, "bob", "gpt-4o", None)
+            .await
+            .allowed,
+        "the macro key partitions the counter by subject"
+    );
+}
+
+#[test]
+fn invalid_token_accounting_configs_fail_to_load() {
+    let both = ["ratelimit.llm_input", "ratelimit.llm_output"];
+    let tokens = |extra: serde_json::Value| {
+        let mut config = serde_json::json!({
+            "namespace": "t",
+            "unit": "tokens",
+            "missing_usage_charge": 10,
+            "limits": [{"max": 100, "seconds": 60}],
+        });
+        config
+            .as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        config
+    };
+    for (label, hooks, config, expected) in [
+        (
+            "output alone",
+            &["ratelimit.llm_output"][..],
+            tokens(serde_json::json!({})),
+            "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
+        ),
+        (
+            "output alone without tokens",
+            &["ratelimit.llm_output"][..],
+            minimal_config(),
+            "`ratelimit.llm_output` requires `ratelimit.llm_input` and `unit: tokens`",
+        ),
+        (
+            "a cmf hook beside the LLM hooks",
+            &[
+                "ratelimit.llm_input",
+                "ratelimit.llm_output",
+                "cmf.llm_output",
+            ][..],
+            tokens(serde_json::json!({})),
+            "is not served by this kind",
+        ),
+        (
+            "both hooks without a unit",
+            &both[..],
+            minimal_config(),
+            "both LLM hooks require `unit: tokens`",
+        ),
+        (
+            "tokens with one hook",
+            &["ratelimit.llm_input"][..],
+            tokens(serde_json::json!({})),
+            "`unit: tokens` requires both",
+        ),
+        (
+            "tokens without a fallback",
+            &both[..],
+            tokens(serde_json::json!({"missing_usage_charge": null})),
+            "`missing_usage_charge` is required when `unit: tokens`",
+        ),
+        (
+            "requests with a fallback",
+            &["ratelimit.llm_input"][..],
+            {
+                let mut config = minimal_config();
+                config["missing_usage_charge"] = serde_json::json!(10);
+                config
+            },
+            "`missing_usage_charge` requires `unit: tokens`",
+        ),
+        (
+            "a legacy alias resolved after the response",
+            &both[..],
+            tokens(serde_json::json!({
+                "bindings": {"used": "completion.tokens.total"},
+                "limits": [{"max": 100, "seconds": 60, "variables": ["used"]}],
+            })),
+            "completion.tokens.total",
+        ),
+        (
+            "a binding resolved after the response",
+            &both[..],
+            tokens(serde_json::json!({
+                "bindings": {"used": "llm.output.tokens"},
+                "limits": [{"max": 100, "seconds": 60, "variables": ["used"]}],
+            })),
+            "llm.output.tokens",
+        ),
+    ] {
+        let error = construction_error(&plugin_config(hooks, config));
+        assert!(error.contains(expected), "{label}: {error}");
+    }
+}
+
+#[test]
+fn request_counting_refuses_a_binding_the_response_sets() {
+    for hook in [
+        "ratelimit.pre_identity",
+        "ratelimit.post_identity",
+        "ratelimit.llm_input",
+    ] {
+        for attribute in ["llm.output.tokens.total", "completion.model"] {
+            let config = serde_json::json!({
+                "namespace": "t",
+                "bindings": {"used": attribute},
+                "limits": [{"max": 100, "seconds": 60, "variables": ["used"]}],
+            });
+            let error = construction_error(&plugin_config(&[hook], config));
+            assert!(
+                error.contains(attribute)
+                    && error.contains("only present after the model responds"),
+                "{hook} must refuse `{attribute}` at load: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_step_override_cannot_change_the_unit_the_hooks_declare() {
+    let error = load_error(
+        r#"
+plugins:
+  - name: token-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-tokens
+      unit: tokens
+      missing_usage_charge: 10
+      bindings: { subject_id: subject.id }
+      limits:
+        - { max: 100, seconds: 60, variables: [subject_id] }
+routes:
+  - llm: "*"
+    rate_limits:
+      steps:
+        - name: token-limit
+          config:
+            unit: requests
+"#,
+    );
+    assert!(
+        error.contains("token-limit") && error.contains("both LLM hooks require `unit: tokens`"),
+        "an override that drops the unit must fail the load: {error}"
     );
 }
 

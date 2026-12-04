@@ -109,7 +109,7 @@ pub mod metadata_callout;
 pub mod plugin;
 /// Curated re-exports for plugin authors.
 pub mod prelude;
-/// The two rate-limit hook names, called before and after identity resolution.
+/// The four rate-limit hook names: two for identity stage and two for LLM token accounting.
 pub mod ratelimit_hook;
 /// Plugin instance and hook registries.
 pub mod registry;

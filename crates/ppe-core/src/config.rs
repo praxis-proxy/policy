@@ -2846,7 +2846,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
 /// Check every `rate_limits:` step: it names a declared plugin, that plugin
 /// declares a rate-limit hook, a pre-identity plugin sits only where an HTTP
-/// request can reach it, and an llm-input plugin sits only where an LLM
+/// request can reach it, and an LLM rate-limit plugin sits only where an LLM
 /// request can reach it.
 fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     let plugins: HashMap<&str, &crate::plugin::PluginConfig> = config
@@ -2870,12 +2870,14 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
             let pre_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY);
             let post_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY);
             let llm_input = declares(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT);
+            let llm_output = declares(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_OUTPUT);
 
-            if !pre_identity && !post_identity && !llm_input {
+            if !pre_identity && !post_identity && !llm_input && !llm_output {
                 return Err(config_error(format!(
                     "{context} rate_limits lists plugin '{}', which declares no rate-limit hook, \
-                     so nothing dispatches it from there; add `ratelimit.pre_identity` or \
-                     `ratelimit.post_identity` or `ratelimit.llm_input` to its `hooks:`",
+                     so nothing dispatches it from there; add `ratelimit.pre_identity`, \
+                     `ratelimit.post_identity`, `ratelimit.llm_input` or `ratelimit.llm_output` \
+                     to its `hooks:`",
                     step.name
                 )));
             }
@@ -2888,12 +2890,18 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                     step.name
                 )));
             }
-            if llm_input && let Some(entity_type) = non_llm_entity {
+            let llm_hook = if llm_input {
+                Some(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT)
+            } else if llm_output {
+                Some(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_OUTPUT)
+            } else {
+                None
+            };
+            if let (Some(hook), Some(entity_type)) = (llm_hook, non_llm_entity) {
                 return Err(config_error(format!(
-                    "{context} rate_limits lists plugin '{}', which declares \
-                     `ratelimit.llm_input`. That hook never reaches a {entity_type} route; \
-                     list the plugin under `global`, `global.defaults.llm` or an `llm:` \
-                     route instead",
+                    "{context} rate_limits lists plugin '{}', which declares `{hook}`. That \
+                     hook never reaches a {entity_type} route; list the plugin under `global`, \
+                     `global.defaults.llm` or an `llm:` route instead",
                     step.name
                 )));
             }
@@ -5046,6 +5054,24 @@ plugins:
             err.contains("did you mean 'ratelimit.pre_identity'?"),
             "the suggestion must land on the dispatched name: {err}",
         );
+
+        let yaml = r#"
+plugins:
+  - name: token-limit
+    kind: builtin
+    hooks: [ratelimit.llmoutput]
+"#;
+        let err = parse_config(yaml)
+            .expect_err("a misspelled hook must not load")
+            .to_string();
+        assert!(
+            err.contains("unknown hook 'ratelimit.llmoutput'"),
+            "the error must name the misspelling: {err}",
+        );
+        assert!(
+            err.contains("did you mean 'ratelimit.llm_output'?"),
+            "the suggestion must land on the dispatched name: {err}",
+        );
     }
 
     #[test]
@@ -6069,6 +6095,8 @@ plugins:
   - { name: per-plan, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: per-tool, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: model-limit, kind: builtin, hooks: [ratelimit.llm_input] }
+  - { name: token-limit, kind: builtin, hooks: [ratelimit.llm_input, ratelimit.llm_output] }
+  - { name: model-output, kind: builtin, hooks: [ratelimit.llm_output] }
   - { name: plain, kind: builtin, hooks: [http.request] }
 "#;
 
@@ -6236,7 +6264,8 @@ routes:
             err.contains("plugin 'plain'")
                 && err.contains("ratelimit.pre_identity")
                 && err.contains("ratelimit.post_identity")
-                && err.contains("ratelimit.llm_input"),
+                && err.contains("ratelimit.llm_input")
+                && err.contains("ratelimit.llm_output"),
             "the error must name the plugin and all hooks it could declare: {err}"
         );
     }
@@ -6335,6 +6364,69 @@ routes:
                 "an llm-input plugin at `{scope}` can never run there: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_token_limit_plugin_loads_wherever_an_llm_request_reaches_it() {
+        for body in [
+            "global:\n  rate_limits: [token-limit]\n",
+            "global:\n  defaults:\n    llm:\n      rate_limits: [token-limit]\n",
+            "routes:\n  - llm: gpt\n    rate_limits: [token-limit]\n",
+            "groups:\n  llm-only:\n    rate_limits: [token-limit]\nroutes:\n  - llm: gpt\n    \
+             groups: llm-only\n",
+        ] {
+            rate_limit_config(body).unwrap_or_else(|e| {
+                panic!("`{body}` places token mode where an llm request reaches it: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn a_token_limit_plugin_under_a_non_llm_scope_is_rejected() {
+        for (scope, body) in [
+            (
+                "route 0",
+                "routes:\n  - tool: t\n    rate_limits: [token-limit]\n",
+            ),
+            (
+                "route 0",
+                "routes:\n  - resource: hr://employees/1\n    rate_limits: [token-limit]\n",
+            ),
+            (
+                "global.defaults.http",
+                "global:\n  defaults:\n    http:\n      rate_limits: [token-limit]\n",
+            ),
+        ] {
+            let err = rate_limit_error(body);
+            assert!(
+                err.contains(&format!("{scope} rate_limits lists plugin 'token-limit'"))
+                    && err.contains("llm:"),
+                "a token-mode plugin at `{scope}` can never run there: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_llm_output_plugin_alone_passes_placement_validation() {
+        for body in [
+            "global:\n  rate_limits: [model-output]\n",
+            "routes:\n  - llm: gpt\n    rate_limits: [model-output]\n",
+        ] {
+            rate_limit_config(body).unwrap_or_else(|e| {
+                panic!("`{body}` passes placement; the plugin factory rejects output alone: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn an_llm_output_plugin_under_a_non_llm_scope_is_rejected() {
+        let err = rate_limit_error("routes:\n  - tool: t\n    rate_limits: [model-output]\n");
+        assert!(
+            err.contains("route 0 rate_limits lists plugin 'model-output'")
+                && err.contains("ratelimit.llm_output")
+                && err.contains("llm:"),
+            "an output-only plugin at a tool route can never run there: {err}"
+        );
     }
 
     #[test]
