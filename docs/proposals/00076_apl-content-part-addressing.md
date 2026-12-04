@@ -20,6 +20,9 @@ graduation_criteria:
     `view.role`, `view.index`) are present in the bag during match
     evaluation, and `args.*` / `result.*` in that bag come from the
     matched part.
+  - Implementation regression tests prove projection isolation,
+    structured PDP input, part-side authorization field operations,
+    authorization write replay, and HTTP handling.
 stakeholders:
   - araujof
   - terylt
@@ -236,6 +239,9 @@ where the pre side uses `args` and `pre_invocation`.
            (pre_invocation on the pre side, post_invocation on the post side)
            against the per-view bag
         d. deny? → halt the message
+           replay and drain any writes made by this authorization
+           EnvelopeReplaced? → halt the message
+           refresh the selected part before the next entry
    Match entries cannot request approval, delegate, or restrict.
 3. Route-level authorization (once, shared bag)
    └─ this is route.pre_invocation (pre) or route.post_invocation (post)
@@ -268,10 +274,23 @@ Match entries read the current shared payload after route-level
 plugin stages and route write replay. A route redaction of `ssn`
 therefore becomes the input to a match transform of `ssn`; the
 match never starts from the original plaintext. Replay each entry's
-writes after its field evaluation so its authorization and later
-entries also see those edits. Drain each write batch once, including
-omissions and writes whose output equals their input. No baseline
-diff or separate rule for conflicting route and match values is needed.
+writes after its field evaluation and again after its authorization
+so later entries see both sets of edits. Drain each write batch once,
+including omissions and writes whose output equals their input.
+No baseline diff or separate rule for conflicting route and match
+values is needed.
+
+Authorization still selects `pre_invocation` or `post_invocation`
+by the hook phase. Its `Effect::FieldOp` dispatch instead uses an
+explicit selected-part side. On an LLM Post hook, a `tool_call`
+match can therefore run `args.ssn | redact` from `post_invocation`.
+The existing `dispatch_field_op` would skip it because it requires
+Pre for `args.*`; the per-part path must pass the side independently
+through the recursive effect evaluator. This applies inside `when`,
+sequential groups, and PDP reactions too. Plugin hook selection
+keeps the actual hook phase, while field readback and write recording
+use the selected side. Routes without matches keep today's phase
+gating. Write replay cannot compensate for an operation that never ran.
 
 ### Match semantics
 
@@ -318,6 +337,14 @@ There is nothing to replace: every matching entry runs. Each layer
 is applied least-specific first, so the effective list is global,
 then default, then tag, then route.
 
+HTTP routes have an `HttpPayload` and no CMF message. Skip inherited
+global, default, and tag match entries for HTTP, without letting
+them contribute handlers or capabilities; retain the existing HTTP
+route evaluation. An explicit `match:` on an `http:` route is a
+load error. Guard the payload family before accessing a message or
+entering the match loop, so a global content policy does not break
+HTTP requests.
+
 ### Interaction with entity routes
 
 A route selects an **entity** (`llm`, `tool`, `resource`, `prompt`,
@@ -358,9 +385,11 @@ The handler flattens the v0 first-match projection into the bag
 before evaluation (`extract_args` / `extract_result` in
 `route_handler.rs`). A match entry must not inherit that
 projection. `bag_with_view` clones the message bag, removes every
-`args` / `args.*` key or every `result` / `result.*` key for the
-side this part uses, writes the view's own projection in their
-place, and then adds `view.*`.
+`args` / `args.*` and `result` / `result.*` key, writes only the
+view's own projection under its selected side, and then adds
+`view.*`. Clear both namespaces even when only one is populated for
+this view: a text match in a response must not retain a sibling
+tool call's `args.salary`.
 
 A predicate such as `redact when args.amount > 1000` on the second
 tool call then reads that call's amount. A field present only on
@@ -380,6 +409,41 @@ The bag mechanism already supports arbitrary keys and the predicate
 evaluator already handles dotted paths. `view.index` must be an
 integer so numeric predicates work. The `match:` config block
 becomes syntactic sugar over bag-based predicates.
+
+### Structured input for match PDPs
+
+Each per-view `RoutePayload` also carries `StructuredInput`.
+Build it with `StructuredInput::new` and the existing metadata
+projection, using only the selected part's argument map when that
+part is a tool call or prompt request. Select arguments by content
+kind, including a generated tool call in an LLM response, rather
+than the parent route's entity type. A text or result part has no
+structured arguments; do not reuse the route's first tool call or
+default an absent value to an empty object.
+
+Retain the applicable host-parsed LLM request from the handler's
+capability-filtered `LlmRequestExtension`, and acquired metadata
+from the current filtered extensions. These are request context,
+not another response part's projection. Preserve the existing
+depth limit, missing-request denial, metadata provenance, and PDP
+input-option filtering. Never construct the input from flattened
+bag keys, which discard nested JSON structure.
+
+Build this input when constructing the selected part's payload and
+rebuild it with the refreshed projection before authorization, so
+the PDP's arguments and per-view bag describe the same part at
+that evaluation boundary. The snapshot stays immutable while that
+effect list runs. Existing no-match routes retain their current
+pre-pipeline structured-input snapshot.
+
+The visitor's PDP detection and input validation must walk match
+authorization too, including nested effects and PDP reactions.
+A match-only PDP must enable structured-input construction even
+when the route has no PDP. Validate each match with the structured
+values its view kind and enclosing hook can supply. Capability and
+dispatch-plan collection must also include the effective match
+effects, respecting the same read permissions as route-level PDPs
+and plugins. HTTP ignores inherited matches before this collection.
 
 ### Scalar parts
 
@@ -444,6 +508,11 @@ itself does not change: same hook, same `MessagePayload`.
 `PluginInvocation::Field` (`ppe-apl-core/src/step.rs`) carries the
 content index so the invoker knows which part it took out. Route-level
 field stages leave the index unset and keep the current behavior.
+Per-part dispatch also carries the selected field side independently
+of `DispatchPhase`: the phase chooses the plugin's hook, while the
+side chooses its field projection and write batch. An `args:` field
+stage on a generated tool call uses the LLM Post hook and that call's
+argument map, rather than being dispatched as a Pre hook.
 
 A match entry's `authorization:` can also call `run(check)`. That
 dispatches `PluginInvocation::Step`, not `Field`. `Step` carries no
@@ -476,8 +545,9 @@ the array. A changed parent shape, including an array length change,
 produces `EnvelopeReplaced` and denies the message.
 
 Replay route writes before the match loop, then replay each matched
-part's writes before its authorization and the next entry. The
-handler publishes each validated replay to the shared payload and
+part's field writes before its authorization and its authorization
+writes before the next entry. The handler publishes each validated
+replay to the shared payload and
 drains that write batch. It never replays an already applied batch
 at the end of the phase or replaces a part with a stale projection.
 Route authorization then uses the existing route-effect behavior
@@ -568,7 +638,16 @@ exact bug this feature exists to fix.
   `evaluate_field_rules`, runs the entry's authorization against
   the per-view bag, and merges the decisions.
 - `bag_with_view` replaces `args.*` or `result.*` with the view's
-  projection and adds `view.*`.
+  projection after clearing both namespaces, and adds `view.*`.
+- Build `StructuredInput` per view with its own argument map and
+  applicable filtered LLM request and metadata. Include match PDPs
+  in detection, input validation, and capability collection, even
+  when no route-level PDP exists.
+- Per-part effect evaluation takes the selected field side
+  separately from the hook phase. Thread that side through nested
+  `Effect::FieldOp` dispatch, plugin readback, and write recording;
+  keep the actual phase for authorization-list and plugin-hook
+  selection. No-match routes keep their current phase gating.
 - `CmfPluginInvoker` grows the per-part dispatch mode.
   `PluginInvocation::Field` carries the content index, and so does
   `PluginInvocation::Step` when `run()` comes from a match entry.
@@ -579,8 +658,11 @@ exact bug this feature exists to fix.
 - Per-view projection functions in `message_projection.rs`.
 - Reuse `record_field_write` / `apply_written_paths` per index and
   extend `ResultIdentity` to select that index. Publish route writes
-  before matching and each part's writes before its authorization;
-  report identity and shape failures through `EnvelopeReplaced`.
+  before matching, each part's field writes before its authorization,
+  and its authorization writes before the next entry. Report
+  identity and shape failures through `EnvelopeReplaced`.
+- Reject explicit HTTP route matches and skip inherited matches
+  for HTTP before message access or handler/capability collection.
 
 ### Design
 
@@ -620,7 +702,7 @@ as `ViewKind`. The runtime maps `MessageView::kind()` to it, keeping
 `name` as an exact name or glob when loading config.
 
 The CMF bridge builds the per-view bag. `clear_prefix` removes the
-message-level `args` / `args.*` or `result` / `result.*` keys before
+message-level `args` / `args.*` and `result` / `result.*` keys before
 the view's own projection is written, so a field that exists only on
 another part does not survive:
 
@@ -633,7 +715,8 @@ fn bag_with_view(
     side: Side,
 ) -> AttributeBag {
     let mut bag = base.clone();
-    bag.clear_prefix(side.prefix());          // "args" or "result"
+    bag.clear_prefix("args");
+    bag.clear_prefix("result");
     project_into_bag(side, projection, &mut bag);
     bag.set("view.kind", kind_name(view.kind()));
     if let Some(name) = view.name() {
@@ -657,6 +740,13 @@ composition applies when the effective match list is nonempty;
 the no-match path retains the existing evaluation and write-back.
 
 ```
+// HTTP has no message; inherited matches are ignored for this family.
+if payload_family == Http:
+    return evaluate_existing_http_route(shared_payload)
+if route.matches.is_empty():
+    return evaluate_existing_message_route(shared_payload)
+needs_pdp = route_or_match_has_pdp(route, phase)  // includes nested effects
+
 // 1. Route-level field rules.
 route_payload = project_message_v0(shared_payload.message, phase)
 route_fields = evaluate_field_rules(route.field_rules(phase), route_payload, bag, invoker)
@@ -678,9 +768,10 @@ for entry in route.matches:                  // global, default, tag, route
             or deny(EnvelopeReplaced)        // ResultIdentity rules for fixed envelopes
         projection = project_view(view)      // text-like → {"text": ...}
         view_bag = bag_with_view(bag, view, checked_i64(index), projection, side)
-        part_payload = RoutePayload::from(projection, side)
+        structured = structured_for_view(view, projection, filtered_extensions, needs_pdp)
+        part_payload = RoutePayload::from(projection, side).with_structured(structured)
         // Both Field and Step dispatch use this selected part.
-        part_invoker = invoker.for_part(index, identity, side)
+        part_invoker = invoker.for_part(index, identity, hook_phase=phase, field_side=side)
         fields = evaluate_field_rules(entry.field_rules(side), part_payload, view_bag, part_invoker)
         merge(fields)
         if fields.deny: halt                 // taints survive
@@ -694,11 +785,21 @@ for entry in route.matches:                  // global, default, tag, route
         // Authorization plugins and predicates see the field-rule output.
         refreshed_view = snapshot_view(shared_payload.message, index)
         projection = project_view(refreshed_view)
-        part_payload = RoutePayload::from(projection, side)
+        structured = structured_for_view(refreshed_view, projection, filtered_extensions, needs_pdp)
+        part_payload = RoutePayload::from(projection, side).with_structured(structured)
         view_bag = bag_with_view(bag, refreshed_view, checked_i64(index), projection, side)
-        auth = evaluate_effects(entry.authorization(phase), view_bag, part_payload, part_invoker)
+        // One traversal with part-side FieldOp dispatch; hook phase stays unchanged.
+        auth = evaluate_part_effects(entry.authorization(phase), view_bag, part_payload,
+                                     part_invoker, hook_phase=phase, field_side=side)
         merge(auth)
         if auth.deny: halt
+        current = project_checked_target(shared_payload.message, index, identity)
+            or deny(EnvelopeReplaced)
+        writes = part_invoker.drain_field_writes(index, side)
+        apply_written_paths(current, writes, projection_kind(view), side == Args)
+            or deny(EnvelopeReplaced)
+        write_checked_target(shared_payload, index, identity, current)
+            or deny(EnvelopeReplaced)
 
 // 3. Route authorization runs once with the existing effect semantics.
 // No match entry can request approval, delegate, or restrict in v1.
@@ -720,6 +821,10 @@ onto whatever the plugin left at that index. The same dispatch mode
 isolates `run()` calls in match authorization. The pseudocode's
 replay and target helpers compose #305's existing mechanisms; they
 are not a new diff algorithm or an effect commit API.
+`evaluate_part_effects` is the proposed part-context adapter to the
+core effect evaluator: it traverses the list once and passes the
+explicit field side into recursive dispatch. Calling today's
+`evaluate_effects` unchanged would still skip Post-side `args.*`.
 
 ### Migration and backward compatibility
 
@@ -730,6 +835,7 @@ are not a new diff algorithm or an effect commit API.
 | New route with both `authorization:` and `match:` | Route-level field rules and write replay, then match entries. Route authorization runs once with its existing dispatch and resume behavior. A match deny halts before route approval or delegation. |
 | `args:` / `result:` at route level alongside `match:` | Route-level pipelines use the existing entity projection. Their writes are replayed before matching. Entries read the current shared payload, including route redactions and earlier entries' edits. Each write batch is applied once. |
 | `match:` on `global` / `default` / tag | Entries append ahead of the route's own entries. |
+| Inherited `match:` on HTTP | Skip those entries and use existing HTTP evaluation; explicit `match:` on an HTTP route is a load error. |
 | Host rejects multi-entry resource or multi-message prompt responses | Keep that rejection in v1. Top-level `match:` is not a signal that every returned part or nested message has been inspected. |
 
 No existing config breaks. `delegate()`, `restrict()`,
@@ -787,6 +893,11 @@ Unit tests:
 - Bag: two tool calls with different amounts, and a field present
   only on the first. The second view's predicate reads the second
   amount and does not see the first call's extra field.
+- A text match in a Post message clears both projection namespaces:
+  no `args.salary` from a sibling tool call survives in its bag.
+- Per-part `Effect::FieldOp` uses the selected side inside nested
+  conditions and PDP reactions. A generated tool call's `args.*`
+  can be changed on Post, while no-match phase gating is unchanged.
 - `apply_layer` appends match entries, global first.
 - A complete YAML route with `match:` loads and stores its entries
   in `CompiledRoute.matches`; the visitor removes `match:` before
@@ -815,6 +926,15 @@ Integration tests:
   entries see the updated value too.
 - `run(check)` on the second tool call does not read or edit the
   first.
+- Match-only PDPs receive the selected part's nested arguments,
+  applicable host LLM request, and permitted acquired metadata.
+  Cover a generated tool call on Post and a text match with no
+  structured arguments. Missing request and excessive depth retain
+  their existing denials; forbidden metadata remains unavailable.
+- A match's Post authorization redacts `args.ssn` on a generated
+  tool call. The operation runs and its recorded write reaches the
+  forwarded part. A subsequent match and route authorization see
+  the redacted value; a sibling's arguments remain unchanged.
 - A plugin stage on `kind: text` does not read or rewrite the
   thinking part or a sibling tool call. The returned part is
   spliced at the same index. Changed kind, name, URI, or request
@@ -833,6 +953,9 @@ Integration tests:
   multi-message prompt responses stays in place, even on a route
   with `match:`. Supported host responses serialize only the
   inspected values.
+- A global match policy coexists with an HTTP route: the HTTP
+  request keeps its existing allow/deny behavior and no match loop
+  reads a message. An explicit HTTP route match fails at load.
 
 Backward compatibility tests:
 
@@ -866,8 +989,10 @@ Backward compatibility tests:
    `AplRouteHandler`, per-view bag, per-part plugin dispatch for
    field stages and for match-entry `run()`, per-index write storage
    and replay using #305's `apply_written_paths`, and arbitrary-index
-   selection using `ResultIdentity`. `iter_views` gains production
-   callers. Build on #1583's host contract, preserving part identity,
+   selection using `ResultIdentity`. Include per-view structured
+   input, part-side effect dispatch, authorization write replay, and
+   the HTTP guard. `iter_views` gains production callers. Build on
+   #1583's host contract, preserving part identity,
    policy-evaluated serialization, and unsupported multi-entry
    rejection. Do not introduce a separate diff or approval commit API.
 3. **PR 3 — Config parsing**: `visitor.rs` reads `match:` from YAML
