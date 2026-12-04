@@ -17,355 +17,222 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
 ### Added
 
-- **`ratelimit.llm_input` hook for model-keyed rate limiting.**
-  `ratelimit/limitador` now accepts `hooks: [ratelimit.llm_input]`, which
-  runs after `cmf.llm_input` returns allow, before the upstream LLM call.
-  Bindings may read `llm.model.id` and `llm.input.*`, so counters can be
-  keyed on the resolved model. The hook may be listed on `llm:` routes or
-  under `global`; listing it on a `tool:`, `http:`, `resource:`, or
-  `prompt:` route is a load error. A limiter declaring `cmf.llm_input` or
-  `cmf.llm_output` is rejected at load.
-  ([#292](https://github.com/praxis-proxy/policy/issues/292))
-
-- **OIDC Discovery for `identity/jwt`.** A trusted issuer can set `decoding_key: { kind: oidc_discovery }` and configure only its issuer URL. PPE reads `<issuer>/.well-known/openid-configuration` (or an explicit `discovery_url`), requires the document's `issuer` to match exactly, fetches the JWKS its `jwks_uri` names, and derives the accepted algorithms from `id_token_signing_alg_values_supported`, which must be an array when present — an explicit `null` is a malformed document, not an omission. The issuer, `discovery_url`, `discovery_issuer` and the document's `jwks_uri` must be ASCII (percent-encode, punycode the host) and carry a well-formed authority, so a non-numeric port is refused — at load for the configured URLs, at fetch time for the document's `jwks_uri`. Symmetric algorithms, `none` and `oct` keys are never accepted, and an optional `algorithms` list can only narrow what the provider advertises. Discovery and keys refresh on the verify path every `refresh_secs` (default 600), at most once per `min_refresh_interval_secs` (default 30), with no background task. An unreachable or invalid document keeps the last good configuration, and an outage at startup soft-fails like `jwks_url`. The resolver needs the `perform_http` capability. New public type: `identity_jwt::OidcDiscoveryConfig`. ([#290](https://github.com/praxis-proxy/policy/issues/290))
-
-- **Kubernetes SubjectAccessReview decision point.** The `kubernetes-sar`
-  feature adds a `kind: kubernetes-sar` PDP. A `pdp(kubernetes-sar):` step
-  sends a SubjectAccessReview to the API server, and the cluster's
-  authorizer chain decides. Both resource and non-resource reviews are
-  supported, and every field, including the subject, is a CEL expression over
-  the attribute bag. A failed expression always denies. When the API server
-  gives no answer, `on_error` decides: `deny` by default, or `allow` as an
-  advisory fallback. It shares the API server
-  and reviewer token configuration with `identity/kubernetes-token-review`,
-  and needs the host HTTP transport.
-  ([#214](https://github.com/praxis-proxy/policy/issues/214))
-
-- **Named private destinations.** `HyperTransport::with_private_destinations`
-  permits listed hosts, ports, and networks while every other private address
-  stays refused. `PrivateDestinations` is available to hosts that inject their
-  own transport.
-  ([#209](https://github.com/praxis-proxy/policy/issues/209))
-
-- **Secret rotation observers.** `SecretRef::observe_rotation` announces a
-  rotation before the new value is readable, and
-  `SecretProvider::tracks_rotation` lets a provider say that its values do not
-  identify a credential.
-  ([#253](https://github.com/praxis-proxy/policy/issues/253))
-
-- **HTTP metadata source.** The `metadata-http` feature registers
-  `kind: metadata/http`, which builds static-authority GET and POST requests
-  from capability-filtered policy context through the host HTTP transport.
-  Context-specific encoding, method-safe retries within a total budget, strict
-  status and media checks, duplicate-aware JSON parsing, and hard byte and
-  structural ceilings keep acquired facts bounded and atomic. Bearer,
-  custom-header, and Basic authentication attach a granted top-level secret and
-  follow its rotation. An optional bounded cache partitions responses by
-  principal, tenant, and credential. Callout audit events report
-  `cache_key_exemptions`, and `AcquiredFacts::with_cache` stamps how an
-  evaluation obtained a record.
-  ([#248](https://github.com/praxis-proxy/policy/issues/248),
-  [#249](https://github.com/praxis-proxy/policy/issues/249),
-  [#250](https://github.com/praxis-proxy/policy/issues/250),
-  [#251](https://github.com/praxis-proxy/policy/issues/251),
-  [#252](https://github.com/praxis-proxy/policy/issues/252),
-  [#372](https://github.com/praxis-proxy/policy/issues/372))
-
-- **Revocation checks.** A new `revocation:` list names plugins on the
-  `revocation.check` hook that check whether a caller's credentials have
-  been revoked. It can be set at `global:`, `global.defaults.<entity>:`,
-  `groups.<name>:` and on routes, and combines the same way as
-  `rate_limits:`. The engine runs the checks on every `Pre` and `Post` hook,
-  before and after the request's policy pipeline and before the response
-  goes back, so hosts call nothing new. A checker denies with `auth.revoked`
-  or `auth.revocation_unavailable`, or vouches for the identities it
-  confirmed with the issuer. A request is denied if any of its identities
-  was not vouched for. Checkers must use `mode: sequential` and
-  `on_error: fail`. Configurations without a `revocation:` block behave as
-  before. Setting `engine_settings.require_revocation` makes a route that
-  authenticates callers but has no checker fail the load, instead of only
-  raising `revocation_partial_coverage`.
-  ([#205](https://github.com/praxis-proxy/policy/issues/205))
-- **`oauth/introspection` checker.** The `oauth-introspection`
-  feature, part of `builtins`, asks the issuer through RFC 7662
-  introspection whether a JWT from the configured `issuer` is still active.
-  Answers can be cached with `cache_ttl_seconds`, which defaults to `0`, so
-  every check is a live call. A cached answer never outlives the response's
-  `exp`. The cache key is the token's SHA-256 from
-  Policy's shared hashing, so the feature works under `fips`. It
-  authenticates with `client_secret_basic`, form-encoding the client ID and
-  secret first as RFC 6749 section 2.3.1 requires.
-- **`oauth/introspection` identity resolver.** With an `identity:` block
-  and the `identity.resolve` hook, the same plugin authenticates a bearer
-  token, typically an opaque one, by introspecting it. An active answer is
-  checked against `exp`, `nbf`, `iss` and, when configured, `audiences`,
-  then mapped onto the slot `identity.role` names through the shared claim
-  mapper, by default with `identity/jwt`'s `standard` map. The token is kept
-  with its issuer recorded, so the same plugin under `revocation:` covers
-  it, and both hooks share one cache. A JWT naming another issuer is
-  declined without being sent. New denial codes: `auth.token_inactive` and
-  `auth.introspection_unavailable`. A route cannot yet combine it with
-  `identity/jwt` on one header; see
-  [#379](https://github.com/praxis-proxy/policy/issues/379).
-  ([#378](https://github.com/praxis-proxy/policy/issues/378))
-- **`form_urlencode_component`.** `praxis_policy_core::http` exposes the
-  per-value encoder `form_urlencode` already used, for callers building an
-  RFC 6749 Basic credential.
-- **`RawInboundToken::issuer`.** A resolver can record the issuer that
-  vouched for a token with `RawInboundToken::with_issuer`. It is serialized
-  and shown in `Debug`; the token still is not. The introspection checker
-  sends a token to its endpoint when the recorded issuer is its own, so an
-  opaque token can be checked, and never when the recorded issuer is
-  another, whatever a JWT's `iss` says.
-
-- **Bounded metadata callout contracts.** `HostServices::remaining_invocation_time`
-  and `Extensions::with_invocation_deadline` let the embedding propagate the
-  gateway invocation budget through nested metadata dispatch. Stable metadata
-  callout error classes and codes, plus the versioned value-free
-  `MetadataCalloutAuditEvent` and `CalloutObserver`, provide bounded operational
-  reporting without exposing request or response values.
-  ([#246](https://github.com/praxis-proxy/policy/issues/246),
-  [#247](https://github.com/praxis-proxy/policy/issues/247),
-  [#365](https://github.com/praxis-proxy/policy/pull/365))
-
-- **Resource and prompt payload projection.** APL fields can read resource
-  references, fetched resources and rendered prompt content. Edits are
-  written back to the selected content part; missing or ambiguous
-  targets deny the request. Fixed-envelope paths and read-only fields are
-  validated at load, including recursive paths. The host integration guide
-  includes tested deny and redaction examples and documents the remaining
-  multi-part and gateway adapter limits.
+- **Model-keyed rate limiting.** `ratelimit.llm_input` runs after
+  `cmf.llm_input` allows and before the upstream LLM call. Limitador bindings
+  can use `llm.model.id` and `llm.input.*`; the hook is valid only on `llm:`
+  routes or under `global`.
+  ([#405](https://github.com/praxis-proxy/policy/pull/405))
+- **OIDC Discovery for `identity/jwt`.**
+  `decoding_key: { kind: oidc_discovery }` discovers JWKS and asymmetric
+  algorithms from a trusted issuer, validates issuer and URL authority, and
+  refreshes on verification with bounded frequency. Explicit algorithms can
+  only narrow the provider's list; failed refreshes retain the last good
+  configuration. Requires `perform_http`.
+  ([#391](https://github.com/praxis-proxy/policy/pull/391))
+- **Kubernetes identity and authorization.** `identity/kubernetes-token-review`
+  authenticates bearer tokens through TokenReview, checks audiences, and caps
+  cached answers at token expiry. The `kubernetes-sar` PDP evaluates resource
+  and non-resource SubjectAccessReviews with CEL fields; expression failures
+  deny, and API outages follow `on_error` (default `deny`). Both use the host
+  HTTP transport and support rotating reviewer tokens.
+  ([#361](https://github.com/praxis-proxy/policy/pull/361),
+  [#389](https://github.com/praxis-proxy/policy/pull/389))
+- **HTTP Basic identity.** `identity/basic` verifies RFC 7617 credentials
+  against `.htpasswd` or YAML user directories, with bounded bcrypt, argon2,
+  sha256crypt and sha512crypt costs, concurrency, refresh and failure limits.
+  This is a non-FIPS feature; FIPS hosts must enforce
+  `CryptoCapabilityReport::fips_profile_is_safe()` at startup.
+  ([#340](https://github.com/praxis-proxy/policy/pull/340))
+- **Delegated Basic verification.** An `http` directory sends separate user-id
+  and password JSON fields to a verification service. HTTPS is required unless
+  `allow_cleartext` is explicit; redirects are refused. Service credentials
+  use declared secrets, and bounded positive/negative caches use credential
+  MACs. The positive TTL is the revocation window; service expiry is enforced.
+  ([#399](https://github.com/praxis-proxy/policy/pull/399))
+- **Revocation checks.** `revocation:` lists select sequential, fail-closed
+  `revocation.check` plugins at global, default, group and route scopes. Checks
+  run before and after `Pre` pipelines and after `Post` pipelines; every
+  resolved identity must be vouched for. `engine_settings.require_revocation`
+  rejects uncovered authentication routes at load.
+  ([#354](https://github.com/praxis-proxy/policy/pull/354))
+- **OAuth introspection identity and revocation.** `oauth/introspection` uses
+  RFC 7662 to authenticate opaque bearer tokens or check revocation, sharing
+  one cache. TTL defaults to zero and never outlives `exp`; active identity
+  answers validate `exp`, `nbf`, issuer and configured audiences. Tokens are
+  sent only to their recorded issuer. Combining this resolver with
+  `identity/jwt` on one header remains unsupported
+  ([#379](https://github.com/praxis-proxy/policy/issues/379)).
+  ([#354](https://github.com/praxis-proxy/policy/pull/354))
+- **Credential helpers.** `RawInboundToken::with_issuer` records the validating
+  issuer without exposing the token in serialization or `Debug`.
+  `praxis_policy_core::http::form_urlencode_component` supports RFC 6749 Basic
+  credentials.
+  ([#354](https://github.com/praxis-proxy/policy/pull/354))
+- **HTTP metadata source.** `metadata/http` acquires bounded, atomic JSON facts
+  through static-authority GET/POST callouts, with context-aware encoding,
+  method-safe retries, strict status/media checks and duplicate detection.
+  Granted bearer, custom-header or Basic secrets follow rotation. Optional
+  caches partition by principal, tenant and credential; callout audits report
+  cache-key exemptions and `AcquiredFacts::with_cache` stamps cache provenance.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385),
+  [#387](https://github.com/praxis-proxy/policy/pull/387))
+- **Named private destinations and rotation observers.**
+  `HyperTransport::with_private_destinations` permits explicitly listed private
+  hosts, ports and networks; `PrivateDestinations` supports custom transports.
+  `SecretRef::observe_rotation` announces changes before publication, while
+  `SecretProvider::tracks_rotation` declares whether unchanged bytes guarantee
+  unchanged credentials.
+  ([#387](https://github.com/praxis-proxy/policy/pull/387))
+- **Metadata callout contracts.** `HostServices::remaining_invocation_time` and
+  `Extensions::with_invocation_deadline` propagate invocation budgets. Stable
+  error codes, `MetadataCalloutAuditEvent` and `CalloutObserver` provide
+  bounded, value-free reporting.
+  ([#365](https://github.com/praxis-proxy/policy/pull/365))
+- **Acquired-metadata projections and assertions.** CEL and OPA receive lossless
+  JSON facts; Cedar receives value and provenance records, with empty top-level
+  objects present for absence checks. Assertions project validated
+  `metadata.<instance>.<path>` values after a reachable `fetch(instance)`.
+  Credential targets require explicit opt-in and emit structured
+  `DecisionWarning` entries, serialized by JSON and OCSF audit sinks.
+  ([#350](https://github.com/praxis-proxy/policy/pull/350))
+- **Resource and prompt payload projection.** APL reads and edits resource
+  references, fetched resources and rendered prompt content, denying missing
+  or ambiguous write-back targets. Fixed-envelope and read-only paths are
+  validated at load. Only the first resource part and flat prompt content are
+  projected; multi-part and gateway adapter limits remain documented.
   ([#305](https://github.com/praxis-proxy/policy/pull/305))
-
-- **Acquired-metadata policy projections.** CEL and OPA receive lossless JSON
-  metadata, while Cedar receives its documented value and provenance records.
-  Empty top-level metadata objects are always present for absence checks.
-  ([#243](https://github.com/praxis-proxy/policy/issues/243))
-- **Metadata-backed assertions.** Request and response assertions can project
-  exact `metadata.<instance>.<path>` values with scalar, CSV, JSON, and member
-  encodings. Load validation requires a reachable earlier `fetch(instance)`;
-  credential-bearing targets require explicit opt-in and produce structured
-  load and decision-audit warnings.
-  ([#245](https://github.com/praxis-proxy/policy/issues/245))
-- **Framework decision warnings.** `DecisionLog` can carry structured
-  `DecisionWarning` entries. The reference JSON and OCSF audit sinks serialize
-  them in the decision record.
-  ([#245](https://github.com/praxis-proxy/policy/issues/245))
-
-- **Kubernetes `TokenReview` identity.** `identity/kubernetes-token-review`,
-  behind the `kubernetes-token-review` feature, resolves a bearer token by
-  submitting it to the API server's `TokenReview` API and maps `status.user`
-  onto the identity slots. It serves tokens that cannot be verified locally,
-  such as legacy Secret-based ServiceAccount tokens. PPE authenticates with
-  its own token from a file, re-read so a projected token rotates, or from an
-  environment variable. `audiences` are sent and checked in the answer, a
-  cached answer never outlives a JWT's `exp`, and a `401` or `403` denies as
-  `auth.directory_unavailable` rather than as a bad caller.
-  ([#213](https://github.com/praxis-proxy/policy/issues/213))
-
-- **HTTP Basic identity.** The `basic` feature adds `identity/basic`, which
-  decodes an [RFC 7617] credential, verifies it against an on-disk directory
-  and projects the record onto the identity slots through `record_map`. Two
-  providers ship: `htpasswd`, for Apache `.htpasswd` files, and `user_file`,
-  a YAML file whose records carry projectable fields and an optional
-  `expires_at`. Both admit bcrypt, argon2, sha256crypt and sha512crypt with
-  one cost profile per file, and take `path`, `refresh_secs`,
-  `max_staleness_secs`, `limits` and `max_concurrent_verifications`. The
-  resolver adds `realm`, `credential`, `limits.max_password_bytes`,
-  `limits.max_user_id_bytes`, `failure_limit` (`max_failures`,
-  `window_secs`, `capacity`), `expiry`, `claims`, `role` and
-  `advertise_utf8_charset`. The failure limit keys on the user-id scoped to
-  the host-supplied client host, falling back to the user-id alone, and
-  defaults to 100 failures per 5-minute window. The feature is non-FIPS and
-  is not supported alongside `fips`. Nothing refuses the combination at
-  compile time, so a FIPS host must require
-  `CryptoCapabilityReport::fips_profile_is_safe()` at startup, which `basic`
-  makes return `false`. See [What Basic asks of the host] before enabling it,
-  and [Recipe 14] for a worked deployment.
-  ([#189](https://github.com/praxis-proxy/policy/issues/189),
-  [#313](https://github.com/praxis-proxy/policy/pull/313),
-  [#340](https://github.com/praxis-proxy/policy/pull/340))
-
-- **Delegated Basic verification.** `identity/basic` gains an `http`
-  provider that sends the user-id and password as separate JSON fields to a
-  verification service and projects its answer. The URL must be HTTPS unless
-  `allow_cleartext` is set, redirects are not followed, and `ca_bundle`,
-  `client_cert` and `client_key` are refused because the host transport owns
-  TLS. `service_auth` presents a declared secret to the service, read through
-  `read_secret:<name>`; startup fails without the grant, and a missing or
-  empty value sends nothing. An optional `cache` reuses answers under a keyed
-  MAC of the credential, with separate positive and negative TTLs and
-  ceilings; the positive TTL is the revocation window. A service `expires_at`
-  is enforced, and a malformed one denies as `auth.directory_unavailable`.
-  `CredentialDirectory::lookup` now takes the decoded `BasicCredential`
-  rather than the user-id, and the trait gains a defaulted `initialize`.
-
-[RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
-[What Basic asks of the host]: docs/content/reference/builtins.md#what-basic-asks-of-the-host
-[Recipe 14]: docs/content/guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory
-
-- **Plugin-facing secret reads.** A plugin whose entry declares
-  `read_secret:<name>` can exchange that name for a `SecretRef` during
-  `initialize_with`, through the new `InitExtensions::resolve_secret`. One grant
-  covers one declared value. A missing grant and a grant naming nothing in
-  `secrets.values` fail as distinct `SecretAccessError` variants, each naming
-  its fix. `SecretRef::fixed` is now public under the `test-util` feature, so
-  plugin tests can grant a secret without a provider behind it.
+- **Plugin-facing secret reads.** `InitExtensions::resolve_secret` resolves a
+  declared value granted by `read_secret:<name>` during initialization; absent
+  grants and undeclared values fail distinctly. `SecretRef::fixed` is public
+  under `test-util`.
   ([#384](https://github.com/praxis-proxy/policy/pull/384))
 
 ### Changed
 
-- **`identity/jwt` algorithm checks.** For every key source (`jwks_url`, `oidc_discovery` and static keys), a token whose `alg` belongs to another key family than the key its `kid` selects (for example an ES256 token naming an RSA key) now denies with `auth.algorithm_mismatch` instead of `auth.token_invalid`. The token was denied before too. An issuer whose `algorithms` list spans key families (for example `[RS256, ES256]`) now accepts a valid token of each family, where every token was previously denied. ([#290](https://github.com/praxis-proxy/policy/issues/290))
-
-- **Breaking for Rust callers:** `DecodingKeySource` adds the `OidcDiscovery`
-  variant. The enum stays exhaustive, so a `match` over every key source must
-  add an arm for it; the addition is treated as compatible at 0.x.
-  ([#290](https://github.com/praxis-proxy/policy/issues/290))
-
-- **Per-result PDP cacheability.** `PdpDecision` adds `cacheable`; Rust
-  callers constructing a decision must set it explicitly. A configured
-  decision cache stores only results marked cacheable. Kubernetes
-  SubjectAccessReview outage fallback allows apply to the current request
-  without suppressing subsequent reviews after recovery. Valid Kubernetes
-  Allow and Deny answers remain cacheable.
-
-- **Route capability overrides on delegation and elicitation plugins.** A
-  route's `plugins.<name>.capabilities` now applies to `delegate(...)` and
-  elicitation steps, which ignored it. An override that drops a `read_secret:`
-  grant from an identity or rate-limit plugin is refused at load.
-  Plugin instances built for route overrides are now shut down, with the engine
-  or once a rebuilt route stops using them. ([#384](https://github.com/praxis-proxy/policy/pull/384))
-
-- **Deadline-aware HTTP retries.** Public `execute_with_retry` now bounds each
-  attempt, shrinks later attempt budgets, and returns
-  `HttpTransportError::Timeout` when an attempt or retry budget expires.
-  Request-time host services also cap retries at the invocation deadline;
-  direct calls to `execute_with_retry` have no invocation deadline.
-  ([#246](https://github.com/praxis-proxy/policy/issues/246))
-
-- **Documentation navigation.** Organize published pages into Getting started,
-  Guides, Concepts, APL, and Reference sections. Add section landing pages
-  and a gateway integration guide, and update links and documentation test
-  fixtures to use the new page paths.
-  ([#362](https://github.com/praxis-proxy/policy/pull/362))
-
-- **Breaking for Rust callers:** `EngineSettings` adds `require_revocation`,
-  and `GlobalConfig`, `PolicyGroup` and `RouteEntry` each add `revocation`;
-  exhaustive struct literals must initialize them or use
-  `..Default::default()`, and exhaustive destructuring must name the fields
-  or use `..`. `ConfigScope` adds `Revocation` and `RevocationStep`, and
-  `RouteResolutionError` adds `RevocationUnavailable`; downstream exhaustive
-  matches must handle the new variants. `RawInboundToken` adds `issuer`;
-  build it with `RawInboundToken::new`, or initialize the field in an
-  exhaustive literal. All of these are also reachable
-  through the `praxis_policy` facade's crate re-exports.
-  ([#205](https://github.com/praxis-proxy/policy/issues/205))
-
-- **Breaking for Rust callers:** `MetadataFetchOutcome` adds `metadata`,
-  `cedar_metadata`, and `metadata_provenance`; `HeaderEntry` and
-  `ResolvedHeader` add `allow_credential_target`. Struct literals and
-  exhaustive destructuring must include the new fields. `SourceRejection` adds
-  metadata-specific variants and is now non-exhaustive. Cedar schemas for
-  metadata-reading policies must declare `context.metadata` and
-  `context.metadata_provenance`. Every existing assertion targeting
-  `Authorization`, `Proxy-Authorization`, `Cookie`, or `Set-Cookie` must now
-  set `allow_credential_target: true`, including assertions sourced from
-  subjects, claims, clients, or declared secrets rather than metadata.
-  `SourcePath::Metadata` now contains a validated `MetadataPath` wrapper;
-  callers matching the old public `instance` and `path` fields must use
-  `MetadataPath::instance()` and `MetadataPath::segments()`.
-  ([#243](https://github.com/praxis-proxy/policy/issues/243),
-  [#245](https://github.com/praxis-proxy/policy/issues/245))
-
-- **Breaking for route capability grants:** ordinary `run()` and field-pipeline
-  plugin capabilities now contribute only to the request or response handler
-  half where that plugin runs. Delegation, elicitation, and metadata-fetch
-  plugins still contribute their declared capabilities to both halves.
-  Predicates on the other half that read `client.*`, `caller.workload.*`, or
-  `this.workload.*` need `read_client` or `read_workload` in the host baseline.
-  ([#242](https://github.com/praxis-proxy/policy/issues/242))
-
-- **Breaking for file secrets:** with `base_dir` set, an absolute symlink
-  beneath the directory is refused with a reference error even when its target
-  is inside; make the link relative. Kubernetes Secret volumes and
-  CSI-projected secrets already use relative links.
+- **Breaking Rust API additions.** Exhaustive literals and matches must account
+  for `DecodingKeySource::OidcDiscovery`; `EngineSettings::require_revocation`;
+  `GlobalConfig::revocation`, `PolicyGroup::revocation`,
+  `RouteEntry::revocation`;
+  `ConfigScope::{Revocation, RevocationStep}`;
+  `RouteResolutionError::RevocationUnavailable`; and `RawInboundToken::issuer`.
+  Prefer defaults or constructors where available.
+  ([#391](https://github.com/praxis-proxy/policy/pull/391),
+  [#354](https://github.com/praxis-proxy/policy/pull/354))
+- **Breaking metadata and assertion APIs.** `MetadataFetchOutcome` adds
+  `metadata`, `cedar_metadata` and `metadata_provenance`; `HeaderEntry` and
+  `ResolvedHeader` add `allow_credential_target`. `SourceRejection` gains
+  variants and becomes non-exhaustive. `SourcePath::Metadata` contains a
+  validated `MetadataPath`; use `instance()` and `segments()`. Cedar schemas
+  must declare `context.metadata` and `context.metadata_provenance`. All
+  assertions targeting `Authorization`, `Proxy-Authorization`, `Cookie` or
+  `Set-Cookie` now require `allow_credential_target: true`.
+  ([#350](https://github.com/praxis-proxy/policy/pull/350))
+- **Breaking PDP factory and decision APIs.** `PdpFactory` moves to
+  `praxis_policy_apl_runtime` (the facade path stays the same); `build` takes
+  `&PdpHostServices`. Install the HTTP transport before loading HTTP-backed
+  PDPs. `PolicyEngine::http_transport` exposes it. `PdpDecision` literals must
+  set the new `cacheable` field; outage fallback allows are not cached. The
+  `cedar`, `cel` and `opa` features now require a selected crypto backend.
+  ([#389](https://github.com/praxis-proxy/policy/pull/389))
+- **Breaking route capability scoping.** Ordinary `run()` and field-pipeline
+  plugin capabilities apply only to the request or response half where they
+  run. Opposite-half predicates reading client or workload attributes need
+  host baseline grants. Delegation, elicitation and metadata-fetch grants
+  remain route-wide. Metadata access is inferred independently per half from
+  route expressions and PDP dependencies; custom resolvers can implement
+  `PdpResolver::requires_metadata`.
+  ([#335](https://github.com/praxis-proxy/policy/pull/335))
+- **Breaking OCSF audit construction.** `OcsfAuditConfig` replaces `destination`
+  and `exporters` with `output: OutputSelection` and removes `Default`; use
+  `OcsfAuditConfig::new`. YAML shape is preserved, but missing, conflicting or
+  empty outputs now fail parsing.
+  ([#280](https://github.com/praxis-proxy/policy/pull/280))
+- **Breaking Basic directory lookup.** `CredentialDirectory::lookup` takes a
+  decoded `BasicCredential` instead of a user-id, and the trait gains a
+  defaulted `initialize` method.
+  ([#399](https://github.com/praxis-proxy/policy/pull/399))
+- **Breaking file-secret symlink handling.** With `base_dir` set, absolute
+  symlinks are refused even when their target is inside; use relative links,
+  as Kubernetes projected Secret volumes do.
   ([#338](https://github.com/praxis-proxy/policy/pull/338))
-
-- **Breaking for PDP factory implementors:** `PdpFactory` moves from
-  `praxis_policy_apl_core::step` to `praxis_policy_apl_runtime`, and `build`
-  takes a second argument, `&PdpHostServices`, carrying the host's HTTP
-  transport when one is installed. A factory that needs no host service
-  ignores it. The `praxis_policy::PdpFactory` facade path is unchanged. A
-  decision point that calls out over HTTP takes the transport when its
-  `global.pdp` entry is built, so hosts call `set_http_transport` before
-  `load_config_yaml`. `PolicyEngine::http_transport` returns the installed
-  transport. The `cedar`, `cel` and `opa` builtin features now compile
-  `praxis-policy-apl-runtime` and so need a crypto backend selected, like the
-  other engine-backed features.
-  ([#214](https://github.com/praxis-proxy/policy/issues/214))
+- **Deadline-aware HTTP retries.** `execute_with_retry` bounds attempts and
+  shrinks retry budgets, returning `HttpTransportError::Timeout` on expiry.
+  Request-time host services also enforce the invocation deadline.
+  ([#365](https://github.com/praxis-proxy/policy/pull/365))
+- **Dependency updates.** Upgrade `jsonwebtoken` to 12.0.0, CEL to 0.16.0 and
+  Regorus to 0.15.0; update hashbrown to 0.17.2 and Redis to 1.8.3.
+  ([#390](https://github.com/praxis-proxy/policy/pull/390),
+  [#396](https://github.com/praxis-proxy/policy/pull/396),
+  [#395](https://github.com/praxis-proxy/policy/pull/395),
+  [#394](https://github.com/praxis-proxy/policy/pull/394))
 
 ### Fixed
 
-- **Secret declaration reloads.** `PolicyEngine::reload_secrets` applies changed
-  declarations while preserving the running policy and plugin state.
-  `reload_secrets_with_key` replaces declarations and selects their provenance
-  key together. Failed reads or validation leave the current bindings in place.
-  In-flight calls keep one validated key for both audit hashes. Refresh reports
-  and provider health preserve committed results and outage history.
-  ([#155](https://github.com/praxis-proxy/policy/issues/155),
-  [#291](https://github.com/praxis-proxy/policy/pull/291))
-- **Revocation unavailability has a consistent status.** Engine-generated
-  unavailable denials carry HTTP and protocol status 503, including failed
-  and skipped checkers and identities left uncovered.
-
-- **Selected revocation checkers cannot be silently skipped.** If a host
-  disables a checker between route selection and executor dispatch, an
-  otherwise allowed request is denied with `auth.revocation_unavailable`.
-  This holds even when another checker vouched for every identity.
-
-- **Introspection cache expiry follows the wall clock.** Cached answers are
-  checked against their absolute `exp` on every use, so a suspend or clock
-  adjustment cannot extend their validity. Expired answers are refreshed,
-  concurrent lookups share the refresh, and failed refreshes are not cached.
-
-- **A replaced identity no longer keeps the previous identity's token.**
-  When a later `identity.resolve` plugin replaced a slot without storing a
-  token of its own, such as an API-key resolver after a JWT one, the earlier
-  identity's raw token stayed under that slot's role. A delegator exchanging
-  the user's token, or a revocation checker, then acted on the first
-  caller's credential for the second. A token now belongs to the identity
-  its slot held when the token was stored. When a later resolver changes
-  that slot in any way, the token is dropped unless the resolver stores it
-  again with the new `IdentityPayload::supply_inbound_token`, or stores a
-  different one. The whole slot is compared, so the same ID from two
-  authorities, such as a JWT `sub` and an API key's subject, counts as a
-  change. `identity/jwt` stores its token through `supply_inbound_token`, so
-  a second JWT resolver that maps the same token to a new subject keeps it.
-  A resolver outside this repository that edits a slot after `identity/jwt`
-  and still needs the token must store it again the same way.
-  `IdentityPayload::merge` applies the same rule. `SubjectExtension`,
-  `ClientExtension` and `WorkloadIdentity` now implement `PartialEq` and
-  `Eq`.
+- **Secret declaration reloads.** `reload_secrets` preserves running policy and
+  plugin state; `reload_secrets_with_key` replaces declarations and provenance
+  key together. Failed reads or validation preserve active bindings. In-flight
+  calls keep one validated key for both audit hashes; refresh reports and
+  provider health preserve committed results and outage history.
+  ([#291](https://github.com/praxis-proxy/policy/pull/291))
+- **Route plugin overrides.** Capability overrides now apply to delegation and
+  elicitation. Dropping required identity/rate-limit secret grants fails load;
+  override instances shut down with the engine or when retired by a rebuild.
+  ([#384](https://github.com/praxis-proxy/policy/pull/384))
+- **JWT algorithm checks.** Mixed-family issuer algorithm lists accept valid
+  tokens of each family. A token naming a key from another family denies as
+  `auth.algorithm_mismatch`; empty HMAC secrets fail configuration.
+  ([#391](https://github.com/praxis-proxy/policy/pull/391),
+  [#390](https://github.com/praxis-proxy/policy/pull/390))
+- **Revocation and identity consistency.** Unavailable or disabled checkers
+  deny with status 503. Introspection cache expiry follows absolute wall-clock
+  `exp`; failed refreshes are not cached. Replacing an identity drops its old
+  raw token unless supplied again with `IdentityPayload::supply_inbound_token`.
+  Identity slots now implement `PartialEq` and `Eq`.
+  ([#354](https://github.com/praxis-proxy/policy/pull/354))
 
 ### Security
 
-- **`file` secret provider: `base_dir` containment can no longer be raced.** With `base_dir` set, the file is now opened beneath the directory in one step, so a writer inside it cannot swap a symlink between the containment check and the read and have a file outside the directory accepted. The same confinement applies on Windows, where it is not yet tested. A link that leaves the directory is refused with a reference error on every read; links that stay inside, including the relative `..data` links of a Kubernetes projected mount, still read. Without `base_dir`, behaviour is unchanged. ([#302](https://github.com/praxis-proxy/policy/issues/302))
+- **File-secret containment.** Files open beneath `base_dir` without a later
+  path lookup, preventing symlink-swap races on initial and refresh reads.
+  Escaping links are refused; relative internal links remain supported.
+  Windows confinement remains untested.
+  ([#338](https://github.com/praxis-proxy/policy/pull/338))
+- **JWT diagnostics.** Malformed JWKS bodies are never logged; key diagnostics
+  are bounded and escaped. PPE enforces the 256 KiB body ceiling independently
+  of the host transport. JWKS and discovery URL queries are redacted in logs
+  and `Debug`.
+  ([#391](https://github.com/praxis-proxy/policy/pull/391))
+- **Callout and metadata redaction.** `HttpRequest::Debug` exposes only scheme
+  and host. CEL metadata diagnostics omit acquired values, provenance and
+  normalized source errors from audit records.
+  ([#385](https://github.com/praxis-proxy/policy/pull/385),
+  [#350](https://github.com/praxis-proxy/policy/pull/350))
 
-- **`identity/jwt` JWKS responses no longer reach logs.** A JWKS that fails to parse is reported by error category, line and column, without quoting the body. Unusable keys are named by at most 16 `kid`s, each clipped, with control characters escaped so a hostile key set cannot write log lines of its own. The 256 KiB JWKS ceiling is also checked by PPE on the returned body, so a host transport that ignores `max_response_bytes` cannot hand a larger body to the parser. ([#290](https://github.com/praxis-proxy/policy/issues/290))
+### Internal
 
-- **`identity/jwt` log lines never carry a URL query.** Fetch and refresh diagnostics name a URL with everything from the `?` on replaced by `[REDACTED]`, for `jwks_url` and `oidc_discovery` alike, so a credential an operator or an `IdP` put in a query parameter cannot reach a log line or a `Debug` render. The full URL is still the one fetched. ([#290](https://github.com/praxis-proxy/policy/issues/290))
-
-- **Outbound request URLs are redacted in `Debug`.** `HttpRequest` debug output
-  shows only the URL scheme and host. User-info, paths, and queries can carry
-  interpolated credentials.
-  ([#385](https://github.com/praxis-proxy/policy/pull/385))
-
-- **CEL acquired-metadata diagnostics are redacted.** Denials retain useful
-  expression and type information without serializing metadata values,
-  provenance, or normalized source errors into downstream audit records.
-  ([#244](https://github.com/praxis-proxy/policy/issues/244))
+- Fix standalone PDP differential package verification with a default crypto
+  feature that the facade disables for FIPS; replace yanked `pin-project-lite`
+  versions with 0.2.19 in both lockfiles.
+- Reorganize documentation into Getting started, Guides, Concepts, APL and
+  Reference, with landing pages and a gateway integration guide. Add a tested
+  Basic-auth recipe covering file and HTTP directories and host obligations.
+  ([#362](https://github.com/praxis-proxy/policy/pull/362),
+  [#403](https://github.com/praxis-proxy/policy/pull/403))
+- Add Basic-auth decoding, directory lookup and password-verification
+  benchmarks for known and unknown users, with recorded baselines.
+  ([#402](https://github.com/praxis-proxy/policy/pull/402))
+- Exercise issuer revocation, introspection outages, timeouts and recovery
+  through the reference host; add an opt-in live Keycloak revocation test.
+  ([#407](https://github.com/praxis-proxy/policy/pull/407))
+- Document a proposal for selecting individual CMF content parts with APL
+  `match:` entries. Runtime implementation remains pending.
+  ([#201](https://github.com/praxis-proxy/policy/pull/201))
+- Update `actions/create-github-app-token` to 3.4.0.
+  ([#393](https://github.com/praxis-proxy/policy/pull/393))
 
 ## [0.7.0] - 2026-11-20
 
@@ -574,14 +441,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   [#184](https://github.com/praxis-proxy/policy/issues/184).
 - APL attribute paths accept one leading `$` on a segment after the first,
   so policies read provenance leaves such as `metadata.account.$outcome`.
-  The synthetic APL handler infers `read_metadata` independently for the
-  request and response halves from predicates, elicitation recipients and
-  scopes, field pipelines, restrictions, fetches, and PDP policy dependencies.
-  Custom PDP resolvers can report opaque policy dependencies through
-  `PdpResolver::requires_metadata`.
-  `source_references_metadata` and `source_references_metadata_under` are
-  available to resolver implementations that need conservative source scans.
-  ([#242](https://github.com/praxis-proxy/policy/issues/242))
+  Route predicates read `metadata.*` without a host grant: the synthetic APL
+  handler holds `read_metadata` intrinsically.
 
 - **Typed credential locations for the `identity/jwt` plugin.** The plugin can
   now extract bearer JWTs from HTTP headers, cookies, or query parameters — one
@@ -737,12 +598,6 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   the load with the options listed, so an incomplete audit configuration no
   longer looks like a working one. `stderr` is still available and has to be
   named. ([#237](https://github.com/praxis-proxy/policy/issues/237))
-- **Breaking for Rust callers of `praxis-policy-plugin-ocsf-audit`:**
-  `OcsfAuditConfig.destination` and `.exporters` become one
-  `output: OutputSelection`, and the struct no longer implements `Default`;
-  build one with `OcsfAuditConfig::new`. YAML keys and serialized shape are
-  unchanged; a block that names no output, both, or an empty list now fails at
-  parse. ([#264](https://github.com/praxis-proxy/policy/issues/264))
 - **Breaking: CIBA config rejects unknown fields.** A misspelled key such as
   `stroe` now fails at load and names the field.
   ([#236](https://github.com/praxis-proxy/policy/issues/236))
@@ -1554,7 +1409,8 @@ First release. The engine was extracted from another project rather than written
 
 - **191 lint rules configured across rustc, clippy and rustdoc,** every one at an explicit level. Anything that could silently change an enforcement decision is denied; [`docs/dev/lints.md`](docs/dev/lints.md) explains each group that is not.
 
-[Unreleased]: https://github.com/praxis-proxy/policy/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/praxis-proxy/policy/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/praxis-proxy/policy/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/praxis-proxy/policy/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/praxis-proxy/policy/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/praxis-proxy/policy/compare/v0.4.1...v0.5.0

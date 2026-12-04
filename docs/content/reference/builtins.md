@@ -56,13 +56,13 @@ stderr. Register them the way you would any host plugin.
 
 ```toml
 # engine only, the default
-praxis-policy = "0.7.0"
+praxis-policy = "0.8.0"
 
 # every bundled extension
-praxis-policy = { version = "0.7.0", features = ["builtins"] }
+praxis-policy = { version = "0.8.0", features = ["builtins"] }
 
 # a granular subset
-praxis-policy = { version = "0.7.0", features = ["jwt", "cedar"] }
+praxis-policy = { version = "0.8.0", features = ["jwt", "cedar"] }
 ```
 
 | Feature | Pulls in |
@@ -136,10 +136,10 @@ later identity handler in the same chain can still read the credential
 header through `IdentityPayload::headers()`. Order the chain accordingly, and
 treat any handler placed after Basic as holding the password.
 
-[Recipe 14](../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory) walks through a
-deployment, including the limits of this version and the cost of each hash
-scheme.
+[Recipe 14] walks through a deployment, including the limits of this version
+and the cost of each hash scheme.
 
+[Recipe 14]: ../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory
 [RFC 7617 Section 4]: https://datatracker.ietf.org/doc/html/rfc7617#section-4
 
 ### Choosing a Basic directory
@@ -361,13 +361,13 @@ also apply its own failure limit, since `failure_limit` here is per process.
 or a user disabled at the service keeps working here until the entry
 expires. An entry never outlives the `expires_at` the service sent with it,
 and an answer already past its expiry is not cached, so a credential the
-service renews is accepted on the next request. `negative_ttl_secs` (default 0, off) remembers a refusal, and only
-absorbs repeats of one identical guess, since every new password is a new
-key. `max_entries` and `max_negative_entries` (default 10,000 each) bound the
-two maps separately, and a full map stops caching rather than evicting a
-live entry. Entries are keyed by HMAC-SHA-256 under a per-process random
-key, so the cache holds no digest of a password that could be cracked
-offline.
+service renews is accepted on the next request. `negative_ttl_secs` (default
+0, off) remembers a refusal, and only absorbs repeats of one identical guess,
+since every new password is a new key. `max_entries` and `max_negative_entries`
+(default 10,000 each) bound the two maps separately, and a full map stops
+caching rather than evicting a live entry. Entries are keyed by HMAC-SHA-256
+under a per-process random key, so the cache holds no digest of a password
+that could be cracked offline.
 
 ### Advertising `charset="UTF-8"`
 
