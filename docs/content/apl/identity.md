@@ -40,10 +40,43 @@ The token is verified against the issuer's JWKS. Only after verification do its
 claims become attributes. An unverified or expired token resolves to no subject,
 and `require(authenticated)` denies.
 
+### Letting the issuer describe itself
+
+When the identity provider publishes an OpenID Connect discovery document, name
+only the issuer. PPE reads `<issuer>/.well-known/openid-configuration`, follows
+its `jwks_uri` to the signing keys, takes the accepted algorithms from the
+provider, and refreshes all of it on a configurable TTL:
+
+```yaml
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    capabilities: [read_headers, perform_http]
+    config:
+      trusted_issuers:
+        - issuer: "https://idp.example.com/realms/agents"
+          audiences: ["ppe-gateway"]
+          decoding_key:
+            kind: oidc_discovery
+```
+
+A key rotation at the provider reaches PPE without a restart or a policy edit.
+The options (`refresh_secs`, `algorithms`, `discovery_url` and others), the
+security rules and what happens when the provider is down are in
+[Builtins — OIDC Discovery](../reference/builtins.md#oidc-discovery-identityjwt),
+which also has a section for
+[migrating from Kuadrant's AuthPolicy `jwt.issuerUrl`](../reference/builtins.md#migrating-from-kuadrant-authpolicy-jwtissuerurl).
+
 `identity/api-key` looks up an opaque key in a file or HTTP directory and maps
 its record into the same attributes. Policies such as `require(role.hr)` work
-with either resolver. See [Recipe 7](../identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory)
+with either resolver. See [Recipe 7](../guides/identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory)
 for configuration and revocation timing.
+
+`identity/basic` verifies an HTTP Basic username and password against an
+`.htpasswd` file, a YAML user file or a verification service, and maps the
+user into the same attributes. See [Recipe 14](../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory)
+for the configuration and what the host must do around it.
 
 ## What lands in the bag
 
@@ -158,7 +191,7 @@ plugins:
 Cookie and query-string values are parsed by PPE, not by the host's HTTP
 framework, so the same request resolves identically regardless of which
 proxy sits in front of it. See
-[Configuration — Credential location](../configuration.md#credential-location)
+[Configuration — Credential location](../reference/configuration.md#credential-location)
 for the full reference and security notes.
 
 ## Pipeline integration
@@ -166,8 +199,8 @@ for the full reference and security notes.
 Identity resolution is a hook (`identity.resolve`) that runs ahead of the
 route's policy phase. The resolved subject is filtered by each downstream
 plugin's declared capabilities (see [Extensions &
-Capability-Gating](../extensions.md)): a plugin only sees the identity fields it
-is entitled to. APL predicates read the same bag, gated the same way.
+Capability-Gating](../concepts/extensions.md)): a plugin only sees the identity
+fields it is entitled to. APL predicates read the same bag, gated the same way.
 
 Once identity is resolved, policy can authorize ([APL](index.md)), delegate
 downstream ([Delegation](delegation.md)), or hand a relationship decision to a
@@ -175,7 +208,7 @@ PDP ([PDP Integration](pdp.md)).
 
 ## Next
 
-- [Identity Claim Mapping](../identity-claim-mapping.md): add and test a
+- [Claim mapper presets](../guides/identity-claim-mapping.md): add and test a
   provider-specific JWT claim mapper preset.
 - [Static Attributes](attributes.md): combine verified identity with
   operator-maintained facts.

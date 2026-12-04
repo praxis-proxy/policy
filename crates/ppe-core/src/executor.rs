@@ -454,6 +454,150 @@ pub struct Executor {
     in_flight: Arc<crate::effect::InFlightEffects>,
 }
 
+/// How this invocation digests content for audit.
+pub(crate) enum InvocationProvenance {
+    /// No keyed capture; digest with the executor's live key when configured.
+    Live,
+    /// Keyed capture failed; never digest and never fall back to the live key.
+    Suppressed {
+        binding: crate::secrets::SecretRef,
+        error: crate::hooks::payload::InvalidContentKey,
+    },
+    /// Digest with this snapshot of the key.
+    Captured(crate::hooks::payload::CapturedContentKey),
+}
+
+/// Borrowed executor plus the provenance key captured for one audited call.
+///
+/// Sequence counters stay on the shared executor. A failed capture suppresses
+/// digests for the whole invocation instead of falling back to the live key.
+pub(crate) struct Invocation<'a> {
+    executor: &'a Executor,
+    provenance: InvocationProvenance,
+}
+
+impl<'a> std::ops::Deref for Invocation<'a> {
+    type Target = Executor;
+
+    fn deref(&self) -> &Executor {
+        self.executor
+    }
+}
+
+impl Invocation<'_> {
+    fn content_hash(&self, payload: &dyn PluginPayload) -> Option<String> {
+        match &self.provenance {
+            InvocationProvenance::Captured(key) => {
+                payload.audit_bytes().and_then(|bytes| key.digest(&bytes))
+            },
+            InvocationProvenance::Suppressed { .. } => None,
+            InvocationProvenance::Live => self.executor.content_hash(payload),
+        }
+    }
+
+    fn digests_content(&self) -> bool {
+        match &self.provenance {
+            InvocationProvenance::Captured(_) => true,
+            InvocationProvenance::Suppressed { .. } => false,
+            InvocationProvenance::Live => self.executor.provenance_key().is_some(),
+        }
+    }
+
+    /// Entry provenance under the key captured for this invocation.
+    pub(crate) fn entry_decisions(
+        &self,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+    ) -> DecisionLog {
+        let mut decisions = DecisionLog::new();
+        self.capture_entry_provenance(&mut decisions, payload, extensions);
+        decisions
+    }
+
+    fn capture_entry_provenance(
+        &self,
+        decisions: &mut DecisionLog,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+    ) {
+        if self.audit_handlers.is_empty() {
+            return;
+        }
+        self.report_key_capture_failure();
+        let request = extensions.request.as_ref();
+        decisions.set_span(crate::decision::Span::for_request(
+            request.and_then(|r| r.trace_id.as_deref()),
+            request.and_then(|r| r.span_id.as_deref()),
+        ));
+        if let Some(sec) = extensions.security.as_ref() {
+            let mut labels: Vec<String> = sec.labels.iter().cloned().collect();
+            labels.sort_unstable();
+            decisions.set_input_labels(labels);
+        }
+        if self.digests_content() {
+            decisions.set_input_hash(self.content_hash(payload));
+        }
+    }
+
+    fn report_key_capture_failure(&self) {
+        if let InvocationProvenance::Suppressed { binding, error } = &self.provenance
+            && binding.record_key_capture_failure(error.generation)
+        {
+            tracing::error!(
+                error = %error.reason,
+                generation = error.generation,
+                "content provenance key capture failed",
+            );
+        }
+    }
+
+    /// Finalize and emit under the key captured for this invocation.
+    pub(crate) async fn emit_decision(
+        &self,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+        decisions: &mut DecisionLog,
+        verdict: Verdict,
+    ) {
+        decisions.finalize(verdict);
+        if self.audit_handlers.is_empty() {
+            return;
+        }
+        self.report_key_capture_failure();
+        if self.digests_content() {
+            decisions.set_output_hash(self.content_hash(payload));
+        }
+        self.stamp_decision_stream(decisions);
+        self.emit_audit(payload, extensions, decisions).await;
+    }
+
+    /// [`Executor::execute_audited`] using this invocation's captured key for
+    /// entry hashing.
+    pub(crate) async fn execute_audited(
+        &self,
+        entries: &[HookEntry],
+        payload: Box<dyn PluginPayload>,
+        extensions: Extensions,
+        context_table: Option<PluginContextTable>,
+        task_tracker: &tokio_util::task::TaskTracker,
+    ) -> (
+        PipelineResult,
+        BackgroundTasks,
+        Option<Box<dyn PluginPayload>>,
+    ) {
+        self.executor
+            .execute_audited(
+                self,
+                entries,
+                payload,
+                extensions,
+                context_table,
+                task_tracker,
+            )
+            .await
+    }
+}
+
 /// Compose a stream id from an optional namespace and the per-type label.
 fn compose_stream_id(namespace: Option<&str>, kind: &str) -> String {
     match namespace {
@@ -515,6 +659,44 @@ impl Executor {
     /// engine's path once secrets are resolved.
     pub fn set_content_key(&mut self, key: crate::hooks::payload::ContentKey) {
         self.content_key = Some(key);
+    }
+
+    pub(crate) fn capture_provenance(&self) -> InvocationProvenance {
+        match self.provenance_key() {
+            Some(key @ crate::hooks::payload::ContentKey::Keyed(binding))
+                if !self.audit_handlers.is_empty() =>
+            {
+                match key.capture() {
+                    Ok(captured) => InvocationProvenance::Captured(captured),
+                    Err(error) => InvocationProvenance::Suppressed {
+                        binding: binding.clone(),
+                        error,
+                    },
+                }
+            },
+            _ => InvocationProvenance::Live,
+        }
+    }
+
+    pub(crate) fn for_captured_invocation(
+        &self,
+        provenance: InvocationProvenance,
+    ) -> Invocation<'_> {
+        Invocation {
+            executor: self,
+            provenance,
+        }
+    }
+
+    /// Capture a keyed provenance secret for one audited invocation, or borrow
+    /// the executor when no capture is required.
+    pub(crate) fn for_invocation(&self) -> Invocation<'_> {
+        self.for_captured_invocation(self.capture_provenance())
+    }
+
+    fn content_hash(&self, payload: &dyn PluginPayload) -> Option<String> {
+        let key = self.provenance_key()?;
+        payload.audit_bytes().and_then(|bytes| key.digest(&bytes))
     }
 
     /// The key to digest under, when provenance is on and a key is installed.
@@ -648,85 +830,6 @@ impl Executor {
     /// short-circuits, which return before reaching `execute`, and at the
     /// route-resolution denial, which has no pipeline to build one.
     ///
-    /// The verdict is not set here. Nothing between this and the emit can
-    /// change what a zero-plugin invocation rules, but the contract is that
-    /// only [`Self::emit_decision`] finalizes, so there is one place where a
-    /// record's verdict is decided rather than two that have to agree.
-    pub(crate) fn entry_decisions(
-        &self,
-        payload: &dyn PluginPayload,
-        extensions: &Extensions,
-    ) -> DecisionLog {
-        let mut decisions = DecisionLog::new();
-        self.capture_entry_provenance(&mut decisions, payload, extensions);
-        decisions
-    }
-
-    /// Finalize a decision log with the verdict the caller is actually
-    /// returning, stamp it into the audit stream, and hand it to every sink.
-    ///
-    /// The engine calls this after its assertion contract establishes the
-    /// final verdict. Route-resolution denials must also reach this point,
-    /// even though no pipeline ran.
-    ///
-    /// Without a sink, this still finalizes the caller-visible decision log.
-    pub(crate) async fn emit_decision(
-        &self,
-        payload: &dyn PluginPayload,
-        extensions: &Extensions,
-        decisions: &mut DecisionLog,
-        verdict: Verdict,
-    ) {
-        decisions.finalize(verdict);
-        if self.audit_handlers.is_empty() {
-            return;
-        }
-        // Taken here rather than by a sink, so the key stays with the executor.
-        if let Some(key) = self.provenance_key() {
-            decisions.set_output_hash(payload.audit_bytes().and_then(|b| key.digest(&b)));
-        }
-        self.stamp_decision_stream(decisions);
-        self.emit_audit(payload, extensions, decisions).await;
-    }
-
-    /// Record what this invocation started from: its place in the trace, the
-    /// taint it arrived with, and optionally a hash of its content.
-    ///
-    /// The input side of a node's provenance has to be captured before any
-    /// plugin runs, because a sink comparing it against the final state is
-    /// what shows the pipeline's effect on the request.
-    ///
-    /// A no-op when no sink is attached, so provenance costs an unaudited host
-    /// nothing.
-    fn capture_entry_provenance(
-        &self,
-        decisions: &mut DecisionLog,
-        payload: &dyn PluginPayload,
-        extensions: &Extensions,
-    ) {
-        // Nothing will read it, so do not build it. Deriving a span means two
-        // fresh UUIDs and two allocations, which is not a price an unaudited
-        // host should pay on every request. The steps and the verdict are
-        // recorded either way, because the phases record them as they run.
-        if self.audit_handlers.is_empty() {
-            return;
-        }
-        let request = extensions.request.as_ref();
-        decisions.set_span(crate::decision::Span::for_request(
-            request.and_then(|r| r.trace_id.as_deref()),
-            request.and_then(|r| r.span_id.as_deref()),
-        ));
-        if let Some(sec) = extensions.security.as_ref() {
-            let mut labels: Vec<String> = sec.labels.iter().cloned().collect();
-            // Sorted so two records of the same labels compare equal.
-            labels.sort_unstable();
-            decisions.set_input_labels(labels);
-        }
-        if let Some(key) = self.provenance_key() {
-            decisions.set_input_hash(payload.audit_bytes().and_then(|b| key.digest(&b)));
-        }
-    }
-
     /// Hand the finalized decision to every audit sink, once per pipeline run.
     async fn emit_audit(
         &self,
@@ -811,7 +914,8 @@ impl Executor {
         context_table: Option<PluginContextTable>,
         task_tracker: &tokio_util::task::TaskTracker,
     ) -> (PipelineResult, BackgroundTasks) {
-        let (result, tasks, _refused) = self
+        let invocation = self.for_invocation();
+        let (result, tasks, _refused) = invocation
             .execute_audited(entries, payload, extensions, context_table, task_tracker)
             .await;
         (result, tasks)
@@ -826,8 +930,12 @@ impl Executor {
     /// what was denied is most of the way to useless. So the payload comes
     /// back beside the result rather than inside it, and only the engine's
     /// emit sees it. `None` on an allow, where the result carries it already.
+    ///
+    /// Entry hashing uses `invocation`'s captured key so a failed capture
+    /// cannot fall back to the live handle mid-pipeline.
     pub(crate) async fn execute_audited(
         &self,
+        invocation: &Invocation<'_>,
         entries: &[HookEntry],
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
@@ -844,7 +952,7 @@ impl Executor {
             // A hook resolving to zero plugins is normal (nothing configured
             // for this entity). The engine short-circuits these before
             // reaching here; this covers a direct `execute(&[], ..)`.
-            let mut decisions = self.entry_decisions(&*payload, &extensions);
+            let mut decisions = invocation.entry_decisions(&*payload, &extensions);
             decisions.finalize(Verdict::Allow);
             return (
                 PipelineResult::allowed_with(payload, extensions, ctx_table)
@@ -879,7 +987,7 @@ impl Executor {
         // What each plugin did and how the pipeline ruled. Threaded through
         // the phases, finalized at each return point, and attached to the
         // result for audit sinks.
-        let mut decisions = self.entry_decisions(&*current_payload, &current_extensions);
+        let mut decisions = invocation.entry_decisions(&*current_payload, &current_extensions);
 
         if let Some(v) = self
             .run_serial_phase(
@@ -1153,12 +1261,18 @@ impl Executor {
 
                         // Accept modifications
                         if can_modify && !deny_ignored {
-                            if let Some(mp) = erased.modified_payload {
-                                if let Some(identity) = mp
-                                    .as_any()
-                                    .downcast_ref::<crate::identity::IdentityPayload>()
+                            if let Some(mut mp) = erased.modified_payload {
+                                if let Some(identity) =
+                                    mp.as_any_mut()
+                                        .downcast_mut::<crate::identity::IdentityPayload>()
                                 {
                                     *credential_declined |= identity.credential_declined();
+                                    if let Some(before) = payload
+                                        .as_any()
+                                        .downcast_ref::<crate::identity::IdentityPayload>(
+                                    ) {
+                                        identity.settle_tokens_after(before);
+                                    }
                                 }
                                 *payload = mp;
                                 action = PluginAction::ModifiedPayload;
@@ -2760,6 +2874,7 @@ mod audit_seam_tests {
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
     ) -> PipelineResult {
+        let executor = executor.for_invocation();
         let tracker = tokio_util::task::TaskTracker::new();
         let (mut result, _bg, refused) = executor
             .execute_audited(entries, payload, extensions, None, &tracker)

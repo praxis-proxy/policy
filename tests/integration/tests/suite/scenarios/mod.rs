@@ -25,6 +25,7 @@ mod pii;
 #[cfg(feature = "experimental-ratelimit")]
 mod rate_limit;
 mod repo_access;
+mod revocation;
 mod taint;
 
 /// The value `_lib.sh` sends as `args.ssn`, so a redact is visible upstream.

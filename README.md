@@ -35,7 +35,7 @@ go next.
 Add one dependency to get the engine and all stable bundled extensions:
 
 ```toml
-praxis-policy = { version = "0.6.0", features = ["builtins"] }
+praxis-policy = { version = "0.7.0", features = ["builtins"] }
 ```
 
 Without `builtins`, you get the engine alone and no extensions compiled in.
@@ -49,9 +49,9 @@ For the FIPS profile, disable defaults and select `fips`, optionally with
 `PolicyEngine::initialize()` checks that the shared SHA-256 backend works.
 This profile rejects keyed content provenance, which requires HMAC;
 unkeyed content provenance remains available through SHA-256. See
-[FIPS](docs/content/fips.md).
+[FIPS](docs/content/guides/fips.md).
 
-The crates are versioned together and released together, so a single `0.6.0`
+The crates are versioned together and released together, so a single `0.7.0`
 requirement covers the set. Requires Rust 1.92 or newer.
 
 ## Documentation

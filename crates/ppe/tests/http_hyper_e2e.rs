@@ -24,6 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use praxis_policy::HyperTransport;
 use praxis_policy_core::http::{HttpRequest, HttpTransport as _, HttpTransportError};
+use praxis_policy_core::http_destination::{PrivateDestination, PrivateDestinations};
 
 /// Mockito binds loopback, which the default egress table refuses.
 fn local_transport() -> HyperTransport {
@@ -291,4 +292,169 @@ async fn a_transport_built_on_a_dropped_runtime_still_works() {
         .await
         .expect("the pool must be built on the runtime that serves the request");
     assert_eq!(resp.status, 200);
+}
+
+#[tokio::test]
+async fn a_permitted_private_destination_is_reached_and_nothing_else_is() {
+    let mut server = mockito::Server::new_async().await;
+    let jwks = server
+        .mock("GET", "/jwks")
+        .with_body(r#"{"keys":[]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let port = server.socket_address().port();
+    let transport = permitting("localhost", port, &["127.0.0.0/8", "::1"]);
+
+    let response = transport
+        .execute(HttpRequest::get(format!("http://localhost:{port}/jwks")))
+        .await
+        .expect("the listed host answers");
+    assert_eq!(response.status, 200);
+
+    for url in [
+        format!("http://127.0.0.1:{port}/jwks"),
+        format!("http://[::ffff:127.0.0.1]:{port}/jwks"),
+        format!("http://localhost:{}/jwks", port.wrapping_add(1)),
+        "http://localhost/jwks".to_owned(),
+        "http://169.254.169.254/latest/meta-data/".to_owned(),
+        "http://10.0.0.1/jwks".to_owned(),
+    ] {
+        assert_rejected(&transport, &url).await;
+    }
+    jwks.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_listed_name_resolving_outside_its_networks_is_refused() {
+    let server = mockito::Server::new_async().await;
+    let port = server.socket_address().port();
+    let transport = permitting("localhost", port, &["10.0.0.0/8"]);
+
+    assert_rejected(&transport, &format!("http://localhost:{port}/jwks")).await;
+}
+
+#[tokio::test]
+async fn the_later_private_destination_setting_applies() {
+    let mut server = mockito::Server::new_async().await;
+    server.mock("GET", "/").expect(2).create_async().await;
+    let port = server.socket_address().port();
+    let url = format!("http://localhost:{port}/");
+    let list = |networks| {
+        let entry = PrivateDestination::new("localhost", &[port], networks).expect("entry");
+        PrivateDestinations::new([entry]).expect("list")
+    };
+
+    let narrowed = local_transport().with_private_destinations(list(&["10.0.0.0/8"]));
+    assert_rejected(&narrowed, &url).await;
+    let reopened = narrowed.with_allow_private_destinations();
+    reopened
+        .execute(HttpRequest::get(&url))
+        .await
+        .expect("the global opt-out is the later setting");
+    let replaced = reopened.with_private_destinations(list(&["127.0.0.0/8", "::1"]));
+    replaced
+        .execute(HttpRequest::get(&url))
+        .await
+        .expect("a new list applies after the pool was built");
+    let emptied = replaced.with_private_destinations(PrivateDestinations::default());
+    assert_rejected(&emptied, &url).await;
+}
+
+#[tokio::test]
+async fn a_redirect_from_a_permitted_destination_is_not_followed() {
+    let mut other = mockito::Server::new_async().await;
+    let target = other.mock("GET", "/").expect(0).create_async().await;
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", "/jwks")
+        .with_status(302)
+        .with_header("location", &other.url())
+        .create_async()
+        .await;
+    let port = server.socket_address().port();
+    let transport = permitting("localhost", port, &["127.0.0.0/8", "::1"]);
+
+    let response = transport
+        .execute(HttpRequest::get(format!("http://localhost:{port}/jwks")))
+        .await
+        .expect("a redirect is an answer");
+    assert_eq!(response.status, 302);
+    target.assert_async().await;
+}
+
+#[cfg(feature = "secrets-vault")]
+#[tokio::test]
+async fn vault_is_reached_only_when_its_destination_is_permitted() {
+    use std::sync::Arc;
+
+    use praxis_policy::{SecretProviderFactory as _, VaultSecretProviderFactory};
+    use praxis_policy_core::secrets::SecretProviderConfig;
+
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/v1/auth/approle/login")
+        .with_body(r#"{"auth":{"client_token":"t","lease_duration":3600,"renewable":false}}"#)
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/v1/secret/data/app")
+        .with_body(r#"{"data":{"data":{"key":"value"}}}"#)
+        .create_async()
+        .await;
+    let port = server.socket_address().port();
+    let settings: serde_yaml::Value = serde_yaml::from_str(&format!(
+        "address: http://localhost:{port}\ninsecure_http: true\nauth:\n  method: approle\n  \
+         role_id: r\n  secret_id:\n    literal: s\nallow_insecure_literal: true\n"
+    ))
+    .expect("settings");
+    let provider = |transport: HyperTransport| {
+        VaultSecretProviderFactory::new(Arc::new(transport))
+            .build(&SecretProviderConfig {
+                kind: "vault".to_owned(),
+                settings: settings.clone(),
+            })
+            .expect("provider")
+    };
+
+    let permitted = provider(permitting("localhost", port, &["127.0.0.0/8", "::1"]));
+    assert_eq!(
+        permitted
+            .get_secret("secret/app#key")
+            .await
+            .expect("the listed Vault answers")
+            .as_str(),
+        "value"
+    );
+    for refused in [
+        HyperTransport::new(),
+        permitting("vault.internal", port, &["127.0.0.0/8", "::1"]),
+    ] {
+        provider(refused)
+            .get_secret("secret/app#key")
+            .await
+            .expect_err("an unlisted private Vault stays refused");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+fn permitting(host: &str, port: u16, networks: &[&str]) -> HyperTransport {
+    let entry = PrivateDestination::new(host, &[port], networks).expect("entry");
+    HyperTransport::new()
+        .with_private_destinations(PrivateDestinations::new([entry]).expect("list"))
+}
+
+async fn assert_rejected(transport: &HyperTransport, url: &str) {
+    let error = transport
+        .execute(HttpRequest::get(url))
+        .await
+        .expect_err("the destination is not permitted");
+    assert!(
+        matches!(error, HttpTransportError::Rejected(_)),
+        "{url}: {error:?}"
+    );
+    assert!(!error.may_have_reached_peer(), "{url}");
 }

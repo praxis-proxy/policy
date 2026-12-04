@@ -152,6 +152,13 @@ impl PdpResolver for PdpRouter {
         PdpDialect::Custom("router".to_owned())
     }
 
+    fn requires_metadata(&self, call: &PdpCall) -> bool {
+        self.resolver(&call.dialect).map_or_else(
+            || call.references_metadata(),
+            |resolver| resolver.requires_metadata(call),
+        )
+    }
+
     async fn evaluate(&self, call: &PdpCall, bag: &AttributeBag) -> Result<PdpDecision, PdpError> {
         let resolver = self
             .resolver(&call.dialect)
@@ -225,6 +232,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: self.decision.clone(),
                 diagnostics: Vec::new(),
             })
@@ -289,6 +297,7 @@ mod tests {
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
