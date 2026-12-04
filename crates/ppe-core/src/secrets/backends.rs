@@ -526,27 +526,70 @@ mod tests {
             assert!(matches!(err, SecretError::Reference { .. }), "{err}");
         }
 
-        // The link replaced by a file and restored, the swap the open-then-check
-        // sequence was exposed to: the outside file is still never returned.
         std::fs::remove_file(base.join("escape.key")).expect("remove link");
         std::fs::write(base.join("escape.key"), "inside\n").expect("regular file");
         assert_eq!(
             provider
                 .get_secret("escape.key")
                 .await
-                .expect("reads")
+                .expect("the swapped-in regular file reads")
                 .as_str(),
-            "inside"
+            "inside",
+            "a regular file swapped in for the link reads its own bytes"
         );
         std::fs::remove_file(base.join("escape.key")).expect("remove file");
         std::os::unix::fs::symlink("../outside.key", base.join("escape.key")).expect("restore");
         let err = provider
             .get_secret("escape.key")
             .await
-            .expect_err("the restored link still leaves base_dir");
+            .expect_err("the restored link still leaves base_dir, never the outside file");
         assert!(matches!(err, SecretError::Reference { .. }), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A link may use `..` as long as it lands inside `base_dir`; only the
+    /// reference as written must be `..`-free.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relative_symlink_climbing_but_staying_inside_reads() {
+        let base = temp_dir();
+        std::fs::create_dir_all(base.join("sub")).expect("sub dir");
+        std::fs::write(base.join("real.key"), "hunter2\n").expect("write");
+        std::os::unix::fs::symlink("../real.key", base.join("sub").join("link.key")).expect("link");
+
+        let value = provider_at(&base)
+            .get_secret("sub/link.key")
+            .await
+            .expect("a link that climbs but stays inside reads");
+        assert_eq!(value.as_str(), "hunter2");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file the process may not read is a backend failure, never mistaken
+    /// for a link that left `base_dir`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_beneath_base_dir_is_a_backend_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = temp_dir();
+        let key = base.join("locked.key");
+        std::fs::write(&key, "hunter2\n").expect("write");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        if std::fs::File::open(&key).is_ok() {
+            tracing::info!("running with permission overrides; skipping");
+        } else {
+            let err = provider_at(&base)
+                .get_secret("locked.key")
+                .await
+                .expect_err("the file is unreadable");
+            assert!(matches!(err, SecretError::Backend { .. }), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A `base_dir` that does not exist is a backend failure, not a missing
