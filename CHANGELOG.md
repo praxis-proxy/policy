@@ -287,6 +287,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `this.workload.*` need `read_client` or `read_workload` in the host baseline.
   ([#242](https://github.com/praxis-proxy/policy/issues/242))
 
+- **Breaking for file secrets:** with `base_dir` set, an absolute symlink
+  beneath the directory is refused with a reference error even when its target
+  is inside; make the link relative. Kubernetes Secret volumes and
+  CSI-projected secrets already use relative links.
+  ([#338](https://github.com/praxis-proxy/policy/pull/338))
+
 - **Breaking for PDP factory implementors:** `PdpFactory` moves from
   `praxis_policy_apl_core::step` to `praxis_policy_apl_runtime`, and `build`
   takes a second argument, `&PdpHostServices`, carrying the host's HTTP
@@ -344,6 +350,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `Eq`.
 
 ### Security
+
+- **`file` secret provider: `base_dir` containment can no longer be raced.** With `base_dir` set, the file is now opened beneath the directory in one step, so a writer inside it cannot swap a symlink between the containment check and the read and have a file outside the directory accepted. The same confinement applies on Windows, where it is not yet tested. A link that leaves the directory is refused with a reference error on every read; links that stay inside, including the relative `..data` links of a Kubernetes projected mount, still read. Without `base_dir`, behaviour is unchanged. ([#302](https://github.com/praxis-proxy/policy/issues/302))
 
 - **`identity/jwt` JWKS responses no longer reach logs.** A JWKS that fails to parse is reported by error category, line and column, without quoting the body. Unusable keys are named by at most 16 `kid`s, each clipped, with control characters escaped so a hostile key set cannot write log lines of its own. The 256 KiB JWKS ceiling is also checked by PPE on the returned body, so a host transport that ignores `max_response_bytes` cannot hand a larger body to the parser. ([#290](https://github.com/praxis-proxy/policy/issues/290))
 
