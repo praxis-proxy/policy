@@ -7,16 +7,17 @@
 //! Personas carry the claims the `policy-demo` realm issues through the
 //! `hr-copilot` client. Two responders stand in for the token endpoint
 //! (RFC 8693 exchange) and for CIBA, each on its own host so their traffic
-//! never mixes.
+//! never mixes. [`Introspection`] answers RFC 7662 introspection from a
+//! state the test advances.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use base64::Engine as _;
 use bytes::Bytes;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use praxis_policy_core::http::{HttpRequest, HttpResponse};
+use praxis_policy_core::http::{HttpRequest, HttpResponse, HttpTransportError};
 use praxis_policy_core::http_testing::FakeTransport;
 use rand::SeedableRng as _;
 use rsa::pkcs8::{EncodePrivateKey as _, LineEnding};
@@ -46,6 +47,10 @@ pub const CIBA_BACKCHANNEL_URL: &str =
 /// CIBA token endpoint polled for the approval.
 pub const CIBA_TOKEN_URL: &str =
     "https://ciba.idp.test/realms/policy-demo/protocol/openid-connect/token";
+
+/// RFC 7662 introspection endpoint of the realm.
+pub const INTROSPECTION_URL: &str =
+    "https://idp.test/realms/policy-demo/protocol/openid-connect/token/introspect";
 
 /// `kid` the signing key is published under.
 const KID: &str = "policy-demo-rs256";
@@ -618,5 +623,81 @@ impl Ciba {
                     },
                 })
             })
+    }
+}
+
+/// A scripted RFC 7662 introspection endpoint for the realm's tokens.
+///
+/// A token is active while it is unexpired and its persona has not been
+/// revoked. The endpoint can also be taken down and restored, so a test can
+/// move the issuer between states between two calls.
+#[derive(Clone, Debug, Default)]
+pub struct Introspection {
+    revoked: Arc<Mutex<HashSet<String>>>,
+    outage: Arc<Mutex<Option<HttpTransportError>>>,
+}
+
+impl Introspection {
+    /// An endpoint that reports every unexpired realm token as active.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Withdraw `persona`'s credentials: every token naming its `sub` is
+    /// reported `active: false` from now on.
+    pub fn revoke(&self, persona: Persona) {
+        self.revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(persona.sub().to_owned());
+    }
+
+    /// Fail every later request with `error` until [`Introspection::restore`].
+    pub fn fail(&self, error: HttpTransportError) {
+        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    /// Answer again after [`Introspection::fail`].
+    pub fn restore(&self) {
+        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Answer [`INTROSPECTION_URL`] on `transport`.
+    #[must_use]
+    pub fn install(&self, transport: FakeTransport) -> FakeTransport {
+        let revoked = Arc::clone(&self.revoked);
+        let outage = Arc::clone(&self.outage);
+        transport.respond_with(INTROSPECTION_URL, move |req| {
+            let outage = outage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(error) = outage {
+                return Err(error);
+            }
+            if !authenticated(req) {
+                return Ok(reply(401, &json!({ "error": "invalid_client" })));
+            }
+            let claims = form_field(req, "token").and_then(|token| claims_of(&token));
+            let active = claims.as_ref().is_some_and(|claims| {
+                claims["exp"].as_i64().is_some_and(|exp| exp > now())
+                    && claims["sub"].as_str().is_some_and(|sub| {
+                        !revoked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .contains(sub)
+                    })
+            });
+            // RFC 7662 section 2.2: an inactive answer carries nothing else.
+            let body = match claims {
+                Some(mut claims) if active => {
+                    merge(&mut claims, json!({ "active": true }));
+                    claims
+                },
+                _ => json!({ "active": false }),
+            };
+            Ok(reply(200, &body))
+        })
     }
 }
