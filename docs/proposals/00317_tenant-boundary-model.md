@@ -46,10 +46,10 @@ the groups they may assert, the permitted outbound endpoints, the permitted
 file-path prefixes, the permitted secret names, the identity-binding claim,
 and required compliance profiles. A typed context extension bridged into
 the attribute bag as `tenant.id`, engine-written and immutable, carrying
-the designated tenant on every invocation of a tenant-bound document. An
-`engine_settings.tenant_source_minimum` switch, with a host-side
-expected-tenant pin, for hosts that refuse unbound or wrong-tenant
-documents. And a 45-row reference inventory — every reference kind a PPE
+the designated tenant on every invocation of a tenant-bound document. A
+host-side minimum source and expected-tenant pin, for hosts that refuse
+unbound or wrong-tenant documents. And a 45-row reference inventory —
+every reference kind a PPE
 document can make today, each row naming the layer that checks it: the
 admission scan and structural checks at load, the run-time choke points
 and resolve-time checks in use — the contract [admission
@@ -416,19 +416,27 @@ document, fail closed, report; refresh failure → keep serving until
 gateway at runtime, the shared-gateway era — fits later without a format
 change; it is referenced, not designed.
 
-The host-side floor is `engine_settings.tenant_source_minimum`: an enum,
-default `none`, of `none` | `embedded`. A tenant source weaker than the
-minimum fails the load — with `embedded`, a document without a `tenant:`
-section fails, naming the setting, the direct analogue of
-`require_revocation` failing routes that authenticate without a checker.
-v1 accepts only these two values; `signed` and `authority` are reserved
-for the later phases — a document naming them fails the load naming the
-valid values and the phase that will add them, fail-closed rather than
-silently accepted. Migration: `require_tenant: true` is exactly
-`tenant_source_minimum: embedded` — the boolean is replaced by the enum;
-AI-Gateway-style hosts set `embedded`, general-purpose embedders leave
-`none`. The pin is the stronger per-deployment form: a pinned host
-refuses both unbound and wrong-tenant documents, whatever the minimum.
+The host-side floor is the **minimum source**: an enum, default `none`,
+of `none` | `embedded`. A tenant source weaker than the minimum fails
+the load — with `embedded`, a document without a `tenant:` section
+fails, naming the setting, the direct analogue of `require_revocation`
+failing routes that authenticate without a checker. v1 accepts only
+these two values; `signed` and `authority` are reserved for the later
+phases — a document naming them fails the load naming the valid values
+and the phase that will add them, fail-closed rather than silently
+accepted. AI-Gateway-style hosts set `embedded`, general-purpose
+embedders leave `none`. The pin is the stronger per-deployment form: a
+pinned host refuses both unbound and wrong-tenant documents, whatever
+the minimum.
+
+The minimum is **host-controlled, never a document key**: it is supplied
+and enforced by the host, through the same channel as the pin. A
+document-side setting would be self-assertion — an unbound replacement
+document could omit it and default to `none`, weakening a host that
+relies on `embedded`. A document cannot set, remove, or weaken the
+host's minimum; `tenant_source_minimum` is not a document key at all,
+and a key of that name under `engine_settings:` is a load error naming
+the setting as host-controlled.
 
 ### D8 — Non-declared runtime resources: the hard honesty limit
 
@@ -540,7 +548,6 @@ tenant:                                # NEW (issue #317) — top-level, optiona
 | `…binding.issuers[].claim` | string | — | REQUIRED (per entry) | this issuer's claim name |
 | `…binding.issuers[].on_absent` | `deny`\|`allow` | `deny` | optional | per-issuer absence behaviour |
 | `tenant.compliance.profiles` | list[enum] | `[]` | optional | required profiles; v1: `fips` |
-| `engine_settings.tenant_source_minimum` | enum | `none` | optional | NEW — minimum provenance strength for the tenant source (`none` \| `embedded`); a weaker source fails the load; `signed`/`authority` reserved and named-and-refused; replaces `require_tenant` (`true` ≡ `embedded`) |
 
 ### Matching rules
 
@@ -633,10 +640,10 @@ enforces.
   `global:`) does not reject it.
 - The assertions source grammar gains `tenant.id`; the attribute bag gains
   the `tenant.*` namespace.
-- `engine_settings.tenant_source_minimum` follows `require_revocation`:
-  enum, default `none`; with `embedded`, loading a document with no
-  `tenant:` section fails, naming the setting (D7 carries the full rule,
-  the pin, and the reserved values).
+- The minimum source is host-side, following the pin's channel: it is
+  not a document key, and `engine_settings:` does not gain one — a key
+  of that name is a load error naming the setting as host-controlled
+  (D7 carries the full rule, the pin, and the reserved values).
 
 ## Reference inventory
 
@@ -776,10 +783,18 @@ visibility when `identity_binding` is present, the ceiling rules when a
 `groups:` declaration is set (D3/D5); profile attestation (D6).
 
 **The session-store key prefix.** A tenant-bound engine with a session
-store MUST NOT use the default key prefix: the prefix must be unique to
-the tenant — derived from `tenant.id` or validated to contain it — and
-the default (`taint:v1`) is a load error. Cross-tenant key collision on a
-shared Valkey becomes unrepresentable rather than deployment-disciplined.
+store uses the **canonical engine-derived prefix**
+`taint:{tenant.id}:v1` — the engine composes it from the tenant id, and
+the `:` delimiter is unambiguous because the tenant-id charset (the RFC
+1123 subdomain, D9) excludes it: tenants `a` and `b` get `taint:a:v1`
+and `taint:b:v1`, distinct by construction, with no
+substring-containment reading. An explicitly configured `key_prefix`
+on a tenant-bound engine MUST equal the canonical form — a differing
+explicit prefix is a load error, so operators can assert and predict
+the keys but not choose them — and the default (`taint:v1`) is a load
+error. Unbound engines are unchanged: configured prefix or default.
+Cross-tenant key collision on a shared Valkey becomes unrepresentable
+rather than deployment-disciplined.
 Gateway-vs-gateway collision *within* one tenant is deliberately not
 prevented — same tenant, same key space, and shared session state across
 a tenant's gateways may be wanted; it reads as a decision, not an
@@ -808,10 +823,12 @@ before any plugin initializes: the check applies from the moment a
 tenant-bound document is loaded. The allowlist lives in the document, and
 a secrets-only reload MUST NOT widen the boundary. A replacement
 *document* presented to `load_config()` is bound by the same rules plus
-one: **the tenant is fixed for the engine's lifetime** — a replacement
-that changes `tenant.id`, or drops the `tenant:` section where the pin or
-the minimum demands one, is refused; a tenant change requires a new
-engine. This closes the authenticate-under-A-continue-under-B reload
+one: **the engine's tenant is fixed at first load** — a replacement
+that changes `tenant.id`, that drops the `tenant:` section of a bound
+engine, or that adds one to an engine that started unbound, is refused;
+bound stays bound to the same tenant, unbound stays unbound, and any
+change requires a new engine — regardless of whether a pin or minimum
+is set. This closes the authenticate-under-A-continue-under-B reload
 window the same way the secrets rules close theirs: a secrets-only reload
 cannot widen the boundary; a config reload cannot move it.
 
@@ -867,16 +884,22 @@ that can be redirected to an attacker's host) — or surface each hop to
 the service layer, where the same URL check applies. V1 takes the
 registration refusal: `execute()` does not expose hops.
 
-**Read-time file re-verification.** Every later read or open of a
-governed file re-resolves the path (symlinks followed again) and
-re-checks it against the same allowed set — a symlink swapped to point
-outside after load is a violation at the read, refused, not a silent
-escape. This covers the Vault login re-reads and any provider without
-its own `base_dir` discipline, and mounts arriving after load: what
-matters is where the path resolves *now*, and each read re-establishes
-it. Output files — `effect_log_path` and the other declared writes
-(#36) — are checked at load as declared paths (they need not exist yet)
-and re-checked at open/create with the same resolution.
+**Read-time file re-verification, descriptor-bound.** The check and the
+open are one operation, bound to the descriptor: the engine opens the
+path, resolves the descriptor's actual location (the opened file's real
+path), checks that against the allowed set, and reads only from the
+verified descriptor — a symlink swapped after the open cannot redirect
+the read, because the descriptor is pinned to the inode that was opened
+and checked. The equivalent component-wise form — opening from an
+allowed root with symlink refusal per component — satisfies the same
+requirement. The mechanism belongs to runtime enforcement (#367); the
+requirement here is the binding, with no check-then-open window. This
+covers the Vault login re-reads and any provider without its own
+`base_dir` discipline, and mounts arriving after load: what matters is
+where the opened descriptor actually lives. Output files —
+`effect_log_path` and the other declared writes (#36) — are checked at
+load as declared paths (they need not exist yet) and at create/open
+with the same descriptor binding.
 
 **The PIP's rendered paths.** The choke-point check applies the path
 normal form to the rendered path, and an interpolated segment value that
@@ -1130,8 +1153,8 @@ mis-generated lowering — is inherited for free. On the session store:
 PPE owns the key prefix (tenant-unique, the default refused, load time);
 the store's own access rules remain the store's layer, and
 shared-store-with-prefixes vs separate stores is this plane's deployment
-decision — the controller lowers a per-tenant prefix (for example
-`taint:<tenant-id>:v1`) alongside the store endpoint, and the store's
+decision — the controller predicts the canonical prefix
+`taint:<tenant-id>:v1` alongside the store endpoint, and the store's
 ACLs are configured to match: PPE owns what the engine addresses; the
 store owns access control.
 
@@ -1139,9 +1162,8 @@ store owns access control.
 
 - The `tenant:` section is optional. Existing documents keep loading
   byte-for-byte; with no section there are no `tenant.*` bag keys, the
-  validator is inert, and the only new behaviour is opt-in via
-  `engine_settings.tenant_source_minimum` (formerly `require_tenant`;
-  `true` ≡ `embedded`).
+  validator is inert, and the only new behaviour is opt-in via the
+  host-side minimum source or the expected-tenant pin.
 - When present, the document is tenant-bound and the load-time checks
   apply.
 - Honest caveat, per D7: optionality means the boundary holds only as
@@ -1206,9 +1228,9 @@ is the [validation plan](#validation-plan).
 # deployment lowers the same entries onto its own tree (e.g. /etc/ppe/team-alpha)
 # — only the prefix differs, not the arithmetic.
 engine_settings:
-  dispatch: policy
-  tenant_source_minimum: embedded    # NEW (D7, replaces require_tenant) — this host
-                                      # refuses unbound documents; `true` ≡ `embedded`
+  dispatch: policy                   # the minimum source and the expected-tenant pin are
+                                      # host-side (D7), never document keys: the test host
+                                      # sets tenant_source_minimum: embedded
 
 tenant:                           # NEW (issue #317) — the boundary (D1–D4)
   id: team-alpha
@@ -1527,8 +1549,9 @@ directory). One file, loaded, never transcribed.
   matching rules: **never-read** (a variant with an out-of-boundary
   OAuth client-secret path fails the load with the file never opened —
   asserted via a marker file or a counting provider); **key prefix**
-  (the same store endpoint under two tenants: both prefixes must contain
-  their tenant id and differ, and the default prefix is refused);
+  (the same store endpoint under two tenants yields the two canonical
+  prefixes `taint:{id}:v1`; a differing explicit prefix and the default
+  are refused);
   **engine refusal vs `on_error`** (direct and nested plugin calls
   denied with the `tenant.*` code under `on_error: ignore`).
 - **Live-gated** (`#[ignore]` + env vars, the Valkey/Keycloak/Vault suite
