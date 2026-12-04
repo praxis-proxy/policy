@@ -505,8 +505,8 @@ repo-specific rule win over a shared one.
   - the summary is at most 72 characters;
   - the type is one of `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
     `refactor` or `test`.
-- **Sign-off.** Create every commit with `git commit -s`. The sign-off belongs
-  to the responsible human contributor. The praxis and praxis-ai repos also
+- **Sign-off and signing.** Create every commit with `git commit -s -S`. The
+  sign-off belongs to the responsible human contributor. All three repos
   require a cryptographic signature (GPG or SSH).
 - **No AI attribution.** Never list an AI tool as author, co-author or
   signatory, and add no AI trailers (`Co-authored-by`, "Generated with", and
@@ -695,8 +695,13 @@ plus APL `restrict` credential sets.
 
 **Approach:**
 - The reference is a tagged value with one variant, `kubernetes_secret`
-  `{name, namespace, key}`. Fields are bounded at 256 bytes, follow the DNS-1123
-  rules, and are validated at load.
+  `{name, namespace, key}`. Retain the 256-byte input cap and validate each
+  field at load using its respective Kubernetes rules and stricter limits:
+  - `name`: a DNS-1123 subdomain, at most 253 bytes;
+  - `namespace`: a DNS-1123 label, at most 63 bytes;
+  - `key`: a nonempty Secret data key, at most 253 bytes, using ASCII letters,
+    digits, `-`, `_` and `.`. Uppercase letters are allowed. Reject `.`, `..`
+    and keys starting with `..`, following Kubernetes [IsConfigMapKey].
 - Every `select[].secret` must name a declared `secrets.values` entry.
   Duplicate references or duplicate secrets in a table are refused.
 - The first level that declares `credential.select` owns the table. Declaring
@@ -715,11 +720,15 @@ plus APL `restrict` credential sets.
 - `reject_bundle_assertion_conflicts`
 - the candidate-constraint `restrict` fold
 
+[IsConfigMapKey]: https://github.com/kubernetes/apimachinery/blob/master/pkg/util/validation/validation.go
+
 **Test scenarios:**
 - Happy path: global `select` with two entries, and a route `allow:
   [anthropic_provider]`. The route's effective set holds only Anthropic.
 - Happy path: a route with no `allow:` under a global table produces no plan
   and no credential strip, so a management or discovery path is unaffected.
+- Happy path: Secret data keys `API_KEY`, `api-key`, `token.v2` and
+  `.dockerconfigjson` load successfully.
 - Edge case: `strip:` omitted, one bearer and one `api_key` entry. A
   caller's `Authorization` and `x-api-key` are both stripped on an opted-in
   route.
@@ -728,8 +737,12 @@ plus APL `restrict` credential sets.
 - Error path: a route redefining `select` under an inherited block fails to
   load. So does `replace_inherited` on the credential block.
 - Error path: `select[].secret` is undeclared, or the reference has an empty or
-  oversized field, or a non-DNS-1123 name. Each fails to load with the level
-  and entry.
+  oversized field, an invalid Secret name or namespace, or an invalid data
+  key. Each fails to load with the level and entry.
+- Edge case: 253-byte names and keys and 63-byte namespaces are accepted when
+  otherwise valid; one byte beyond each field's limit is refused, even below
+  the general 256-byte cap. Keys containing `/`, whitespace or non-ASCII
+  characters, and `.`, `..` or `..data`, are refused.
 - Error path: two table rows with the same reference fail to load.
 - Integration: `reload_secrets` with a block that drops `anthropic_provider`
   is refused, and the old policy keeps serving.
@@ -1116,6 +1129,10 @@ from that fix, U7 needs only APIs that exist in 0.7.0.
   provider's `base_dir`, the containment #302 enforces.
 - On failure, the last good value is kept and the failure is reported through
   `secrets_health` (PPE semantics).
+- A file swap or watcher event does not synchronize binds with refresh. The
+  rotation guarantee starts when the affected secret has been successfully
+  refreshed; binds before then may use the last good value. Already-bound
+  requests retain their bytes. Bounded staleness remains out of scope (#375).
 
 **Patterns to follow:**
 - `praxis: crates/tls/src/watcher.rs` (`CertWatcher`)
@@ -1123,7 +1140,12 @@ from that fix, U7 needs only APIs that exist in 0.7.0.
 
 **Test scenarios:**
 - Integration, Covers AE9: an atomic `..data` symlink swap on a projected
-  mount makes the next request use the new bytes, without a restart.
+  mount is followed by a successful refresh of that secret; subsequent binds
+  use the new bytes without a restart. Wait for the refresh outcome rather
+  than assuming the file event makes the next request current.
+- Resilience, Covers AE9: pause refresh after a file swap and bind using the
+  last good value; complete refresh and bind using the new bytes. A request
+  already bound retains its bytes, and binds perform no request-time I/O.
 - Happy path: with the watcher disabled, the interval tick alone adopts a
   change.
 - Error path: deleting the file keeps the last good value and reports health
@@ -1231,8 +1253,8 @@ migration note.
 - Error path: a chain containing both `credential_inject` and a policy filter
   that binds credentials fails to build.
 - Integration, Covers AE9 composed: under the `provider-route` example chain,
-  swapping a mounted credential file makes the next request carry the new
-  header bytes, without a restart.
+  swap a mounted credential file and wait for that secret's successful refresh.
+  A subsequent bind carries the new header bytes, without a restart.
 
 **Verification:** No example chain uses `credential_inject`. The #380
 acceptance criteria hold end to end.

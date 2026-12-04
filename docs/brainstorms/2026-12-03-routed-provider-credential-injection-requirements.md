@@ -12,9 +12,9 @@ PPE becomes the single place that selects, presents and audits the provider
 credential for a routed call. Praxis core gains a typed, write-once routing
 decision that the praxis-ai routers publish and the `policy` filter reads. PPE
 authorizes once in the body pre-read, then binds the credential the router chose
-against a finite declared set. Rotated mounted-file secrets reach the wire on
-the next request without a restart, and praxis-ai's `credential_inject` is
-retired behind a migration note.
+against a finite declared set. Rotated mounted-file secrets reach the wire for
+requests binding after that secret is successfully refreshed, without a
+restart, and praxis-ai's `credential_inject` is retired behind a migration note.
 
 ---
 
@@ -113,8 +113,10 @@ gateway that makes the final provider hop.
 - F3. Rotation
   - **Trigger:** the kubelet swaps a projected secret file.
   - **Steps:** the Praxis host observes the change (file watch) or its refresh
-    interval fires, calls `refresh_secrets()` off the request path; the next
-    bind reads the new bytes. A request already bound keeps its bytes.
+    interval fires, calls `refresh_secrets()` off the request path. Binds after
+    that secret is successfully refreshed read the new bytes. Before that
+    refresh, binds may use the last good value; already-bound requests keep
+    their bytes.
   - **Covered by:** R15, R19
 
 ```text
@@ -152,7 +154,9 @@ gateway that makes the final provider hop.
   credential" from "no routing decision exists".
 - R4. The credential reference is a typed value whose only variant today is a
   Kubernetes secret locator (name, namespace, key). The publisher validates it
-  once (bounded lengths, Kubernetes name rules).
+  once, with bounded lengths and the respective Kubernetes rules for Secret
+  names, namespaces and Secret data keys. Valid keys such as `API_KEY` must be
+  accepted.
 - R5. Pipeline validation refuses, at config load, a chain with more than one
   routing-decision publisher, or a chain whose credential bind point runs
   before its publisher. When the chain also uses upstream binding, the same
@@ -208,10 +212,12 @@ gateway that makes the final provider hop.
   records or the effective-policy artifact. The decision log records the
   declared secret name and the bind outcome. The artifact shows the selectable
   set and each presentation.
-- R19. With the Praxis host, a rotated mounted-file credential is used on the
-  next request without restart and without disrupting in-flight requests: the
-  host registers the `file` provider and calls `refresh_secrets()` on an
-  interval and on file change, off the request path.
+- R19. With the Praxis host, a rotated mounted-file credential is used by
+  requests binding after a successful refresh of that secret, without restart
+  or disruption of already-bound requests. Binds between the file swap and
+  that refresh may use the last good value. The host registers the `file`
+  provider and calls `refresh_secrets()` on an interval and on file change,
+  off the request path.
 - R20. A migration note maps every `credential_inject` field to its PPE and
   Praxis equivalent or records why it is not carried over. `credential_inject`
   is removed from the example chains.
@@ -246,8 +252,9 @@ gateway that makes the final provider hop.
 - AE8. **Covers R11.** Given a policy deny, caller credentials are still
   stripped and no provider credential is injected.
 - AE9. **Covers R15, R19.** Given a projected file swapped mid-flight, a
-  request bound before the refresh keeps the old bytes, and the next request
-  after the refresh uses the new bytes, with no restart.
+  request already bound keeps its bytes. A bind before that secret's successful
+  refresh may use the old bytes; binds after it use the new bytes, with no
+  restart.
 - AE10. **Covers R12.** Given a static route naming `openai_provider` with
   bearer presentation and no router, the upstream receives the bearer header
   from the decision alone.
