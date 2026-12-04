@@ -206,7 +206,8 @@ an Auth0 issuer has no ceiling unless the tenant adds a custom claim,
 which the declaration then names. Honest residual, stated: the author
 could declare the wrong claims — the same trust level as the ceiling
 list itself (D7); the declaration makes the ceiling's coverage explicit
-and checkable, not author-proof.
+and checkable, not author-proof. A per-source group ceiling for
+directories joins the open questions — v1 directories have none.
 
 Rejected: re-declaring the trusted set in two places (the copies drift,
 and an issuer list that falls back is not a boundary); replacing the
@@ -1257,7 +1258,7 @@ secrets:
       auth:
         method: kubernetes                                     # bootstrap carve-out (D4): the
         role: ppe                                              # provider's own auth stays direct
-        token_path: tests/fixtures/team-alpha/sa-token          # NEW (load time): the default is the
+        token_path: tests/fixtures/team-alpha/sa-token          # NEW rule (load time): the default is the
                                                                # projected SA path — outside the
                                                                # allowed prefix — so the effective
                                                                # value is set explicitly; checked at
@@ -1363,7 +1364,7 @@ global:
                                             # rules at once
     username: ppe-taint                     # the tenant-isolated ACL shape (elicitation docs)
     password: { env: PPE_TAINT_VALKEY_PASSWORD }   # env name ⊆ secrets.allowed (D4)
-    key_prefix: taint:team-alpha:v1         # NEW (load time): tenant-unique prefix — the default
+    key_prefix: taint:team-alpha:v1         # NEW rule (load time): tenant-unique prefix — the default
                                               # is a load error; contains tenant.id, so a
                                               # shared Valkey's key spaces stay disjoint
                                               # across tenants by construction
