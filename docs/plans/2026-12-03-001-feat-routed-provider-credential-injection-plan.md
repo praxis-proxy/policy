@@ -21,9 +21,11 @@ The work lands in three ordered phases.
    holds live secret handles, and a synchronous bind turns it into header
    changes or a coded denial. This phase ships as a PPE release.
 2. **Praxis core.** It adds a typed, write-once `RouteDecision`, with pipeline
-   checks modelled on upstream binding. The `policy` filter binds in its own
-   `on_request`. Separately, the filter registers the `file` provider and
-   drives `refresh_secrets()`.
+   checks integrated with upstream binding. In pipelines using both records,
+   one core API publishes the decision and `BoundUpstream` for the same
+   cluster, then the executor freezes the binding. The `policy` filter checks
+   cluster agreement and binds in its own `on_request`. Separately, the filter
+   registers the `file` provider and drives `refresh_secrets()`.
 3. **praxis-ai.** The routers publish the typed decision. The Anthropic
    translator moves off the string keys. `credential_inject` is deprecated
    and refused alongside a binding policy; its source is deleted one release
@@ -49,7 +51,7 @@ Requirements are carried from the origin. The IDs match the origin's.
 - R1-R6. The typed routing decision contract: a narrow record, write-once,
   explicit "no credential", a typed Kubernetes reference, single publisher with
   ordering checked at load, routers publishing with a dual write of the legacy
-  keys.
+  keys, and shared publication with `BoundUpstream` when the pipeline uses it.
 - R7-R12. The PPE credential entry: an explicit mapping table, PPE-owned
   presentation with header refusal, a checked strategy claim, narrowing only,
   strip with exactly one header, and static mode.
@@ -68,7 +70,7 @@ Requirements are carried from the origin. The IDs match the origin's.
 
 **Origin flows:** F1 (routed credential), F2 (static credential), F3 (rotation).
 
-**Origin acceptance examples:** AE1-AE10. Each one is covered by the unit test
+**Origin acceptance examples:** AE1-AE11. Each one is covered by the unit test
 scenarios below.
 
 ---
@@ -153,9 +155,11 @@ These are carried from the origin:
   - consumer after publisher: `check_bound_upstream_requires_binding`
   - reachability: `binding_router_index` / `reachable_from`
   - these live in `praxis: crates/filter/src/pipeline/checks/binding.rs`
-- **Write-once runtime model**: `publish_bound_upstream` / `freeze_bound_upstream`
-  in `praxis: crates/filter/src/context.rs`. They are `pub(crate)`, so
-  `RouteDecision` needs a public API.
+- **Protected publication and freeze**: `publish_bound_upstream` /
+  `freeze_bound_upstream` in `praxis: crates/filter/src/context.rs`. Publication
+  can replace an unfrozen binding; the executor freezes it after the first
+  publisher. These methods are `pub(crate)`, so external routing filters need
+  a core API for shared publication.
 - **Capability-style filter trait methods**: `selects_cluster` and
   `binds_upstream` in `praxis: crates/filter/src/filter.rs`, with checks run
   from `praxis: crates/filter/src/pipeline/build.rs`.
@@ -261,6 +265,8 @@ These are carried from the origin:
   | `credential.secret_unavailable` | 503 | PPE bind |
   | `credential.cluster_mismatch` | 503 | Praxis policy filter |
 
+- The cluster-mismatch check covers `RouteDecision`, `ctx.cluster` and any
+  `BoundUpstream`; it runs before PPE bind and before credential injection.
 - **Strip happens twice, by design.**
   - At decision time, the strip set is applied whatever the verdict, as
     `strip:` is today. The strip set is the union of the configured `strip:`
@@ -310,11 +316,25 @@ These are carried from the origin:
     new private field on `HttpFilterContext` is not an option: the protocol
     crate builds the context as a struct literal.
   - It is published through a public, write-once API that also sets
-    `ctx.cluster`. A public getter reads it.
+    `ctx.cluster`. A public getter reads it. In a pipeline using upstream
+    binding, the same API also publishes `BoundUpstream` for the chosen cluster
+    with application metadata from the pipeline's cluster catalog. Check for a
+    duplicate decision or a conflicting existing binding before changing any
+    state; failed publication leaves both records and `ctx.cluster` untouched.
+  - A publisher in such a pipeline participates in the existing
+    `enable_upstream_binding` and `binds_upstream` capabilities. The executor
+    freezes the binding immediately after publication, before branches or
+    bound-body consumers run. An existing matching frozen binding is preserved;
+    a conflicting one is refused. A second `RouteDecision` publication is
+    always refused, even when its cluster matches.
+  - The policy filter checks the decision's cluster against `ctx.cluster` and
+    any `BoundUpstream` before calling PPE bind. Any disagreement is
+    `credential.cluster_mismatch` (503), with no injection or forwarding.
   - Each filter declares its role through new trait capability methods: the
     publisher, and the credential binder.
   - Pipeline checks, in a chain with a binder:
     - exactly one publisher;
+    - when upstream binding is used, that same filter is its sole publisher;
     - the binder is reachable only after the publisher;
     - no non-publishing `selects_cluster` filter is reachable before the
       publisher. That case would make `intelligent_route` keep the cluster and
@@ -322,7 +342,9 @@ These are carried from the origin:
     - no `selects_cluster` filter, and no ReEnter edge back to the publisher,
       is reachable after the binder. That case could repoint a request that
       already carries the credential.
-  - These mirror the upstream-binding checks. Whether they share the
+  - Reuse upstream-binding reachability, freeze and no-rebind checks when both
+    mechanisms are active. Credential-only pipelines do not require a logical
+    binding or enable its body phase. Whether the new API shares the
     `upstream-binding` feature gate is settled in U5.
 - **The refresh driver lives in the policy filter.** It uses an owned watcher
   thread, following `CertWatcher` / `WatchRegistry`, which is joined on drop.
@@ -359,7 +381,10 @@ These are carried from the origin:
   violation carries no `proto_error_code`.
 - **Does Praxis core depend on `notify`?** Yes, it is a workspace dependency.
 - **How are the publisher and ordering declared?** Through trait capability
-  methods plus build checks, mirroring upstream binding.
+  methods plus build checks. When upstream binding is used, the same publisher
+  declares `binds_upstream`, publishes both records through one core API, and
+  reuses the executor freeze. The policy filter checks all cluster views before
+  bind.
 - **Who else reads the legacy credential keys?** The Anthropic translator
   (migrated in U9). `token_quota` reads only non-credential keys (deferred).
 - **How does plain HTTP bind?** Like `llm:`: the plan is kept in
@@ -402,8 +427,9 @@ sequenceDiagram
     PF->>PF: strip caller credentials, keep plan in filter_state
     Note over R,PF: request phase, chain order
     R->>R: select candidate
-    R->>PF: publish RouteDecision (write-once, sets cluster)
-    PF->>PF: check ctx.cluster == decision.cluster
+    R->>R: publish RouteDecision, cluster and optional BoundUpstream
+    Note over R,PF: executor freezes any published upstream binding
+    PF->>PF: check decision, cluster and any binding agree
     PF->>PPE: bind(plan, selector from decision)
     PPE-->>PF: header changes + audit record, or coded denial
     PF->>U: exactly one provider credential header
@@ -869,8 +895,8 @@ has `Added` entries.
 
 - U5. **Typed `RouteDecision` and pipeline checks**
 
-**Goal:** Add the write-once routing decision record, the trait capabilities,
-and the build-time ordering checks.
+**Goal:** Add the write-once routing decision record, shared upstream-binding
+publication, the trait capabilities, and the build-time ordering checks.
 
 **Requirements:** R1, R2, R3, R4, R5
 
@@ -884,7 +910,10 @@ and the build-time ordering checks.
   - `praxis: crates/filter/src/filter.rs` (`publishes_route_decision`,
     `binds_route_credential` capabilities)
   - `praxis: crates/filter/src/pipeline/build.rs`
+  - `praxis: crates/filter/src/pipeline/checks/binding.rs`
+  - `praxis: crates/filter/src/pipeline/http.rs` (freeze integration, if needed)
   - `praxis: crates/filter/src/lib.rs`
+  - `praxis: docs/architecture/upstream-binding.md`
 - Test:
   - `praxis: crates/filter/src/pipeline/tests.rs`
   - inline tests in `route_decision.rs`
@@ -901,14 +930,26 @@ and the build-time ordering checks.
   It is `#[non_exhaustive]` and built through constructors that validate the
   reference.
 - The public publish API fails if a decision already exists, and it sets
-  `ctx.cluster`. There is also a public getter. The record is stored in
+  `ctx.cluster`. When upstream binding is enabled for the publisher, it also
+  publishes `BoundUpstream` using the same cluster and catalog-resolved
+  metadata. Validate every input and any existing binding before committing
+  any of these writes; an error leaves all state untouched. A matching frozen
+  binding retains its existing metadata. There is also a public getter. The
+  record is stored in
   `ctx.extensions` under a praxis-filter-private wrapper type, as
   `BoundUpstream` is, so it survives the copies between phases and cannot be
   forged from another crate. It is never written to `filter_metadata`.
+- Integrate external routing publishers with `enable_upstream_binding` and
+  `binds_upstream`, so the existing executor freezes a jointly published
+  binding before branches and bound-body consumers run. The cluster catalog
+  stays configuration; it is never supplied through caller-controlled metadata.
+  Credential-only pipelines publish no `BoundUpstream` and require no freeze.
 - At build time, in a chain with a binder:
   - at most one filter declares itself a publisher;
   - a binder must be reachable only after a publisher;
   - a binder with no publisher in the chain is refused;
+  - when upstream binding is active, its publisher must be the same filter;
+    a separate binding router is refused;
   - a non-publishing `selects_cluster` filter reachable before the publisher
     is refused;
   - a `selects_cluster` filter, or a ReEnter edge back to the publisher,
@@ -920,12 +961,21 @@ and the build-time ordering checks.
 
 **Test scenarios:**
 - Happy path: publishing sets `ctx.cluster` and the getter returns the record.
-- Error path: a second publish returns an error and the first record stays.
+- Happy path, Covers AE11: in a pipeline using upstream binding, the same
+  publication sets both records to the selected cluster with catalog metadata;
+  the executor freezes the binding before any branch or bound-body consumer.
+- Edge case: a pipeline using only credential binding publishes no
+  `BoundUpstream`, and a matching existing frozen binding retains its metadata.
+- Error path: a second publish or conflicting existing binding returns an
+  error without changing either record or `ctx.cluster`.
 - Edge case: "required: none" and "no decision" are distinguishable to a
   reader.
 - Error path, Covers AE7: a chain with two publishers, a binder placed before
   the publisher, or a binder without a publisher each fails to build with a
   named error.
+- Error path, Covers AE11: a separate upstream-binding publisher, a branch or
+  IRR-step publisher, or a ReEnter path over the shared publisher is refused by
+  the existing upstream-binding checks.
 - Error path: `router`, then `intelligent_route`, then `policy` (binder) fails
   to build, because a non-publishing cluster selector runs before the
   publisher.
@@ -975,7 +1025,8 @@ denial.
   or `on_request`), the plan is stored in `filter_state`. In `on_request`,
   before the "admission complete" early return, the filter:
   1. reads `RouteDecision`;
-  2. checks the cluster, raising `credential.cluster_mismatch` on a mismatch;
+  2. checks that `RouteDecision`, `ctx.cluster` and any `BoundUpstream` agree,
+     raising `credential.cluster_mismatch` before bind on a mismatch;
   3. builds the selector;
   4. calls bind;
   5. applies the removals, then the set, through `request_headers`;
@@ -1001,6 +1052,12 @@ denial.
   with `credential.decision_missing`.
 - Error path: the decision's cluster differs from `ctx.cluster` (changed by a
   later filter), so it is rejected with `credential.cluster_mismatch`.
+- Error path, Covers AE11: `ctx.cluster` matches the decision but an existing
+  `BoundUpstream` differs; reject with `credential.cluster_mismatch` (503)
+  before bind, and assert no credential is injected or request forwarded.
+- Integration, Covers AE11: shared publication, freeze and policy bind produce
+  one provider credential for the cluster seen by a bound-consuming load
+  balancer. A credential-only chain still binds without `BoundUpstream`.
 - Error path, Covers AE2 and AE3: bind denials map to 503 and 403 with their
   codes.
 - Covers AE6: a `json_body` filter writing `intelligent_route.credential.name`
@@ -1103,6 +1160,10 @@ keep the legacy keys as a dual write.
 **Approach:**
 - `CandidateCredential` maps onto the core typed reference and strategy claim.
 - Both routers declare `publishes_route_decision`.
+- Both implement `enable_upstream_binding` and declare `binds_upstream` when
+  given a cluster catalog. They use the shared core publication API for the
+  decision, `ctx.cluster` and optional `BoundUpstream`, before writing legacy
+  metadata. A publication failure leaves all routing state unchanged.
 - When the cluster is already set, `intelligent_route` keeps its
   "preserved, publish nothing" behaviour. A chain that binds credentials must
   therefore not pre-set the cluster. U5's "no non-publishing cluster selector
@@ -1117,6 +1178,9 @@ keep the legacy keys as a dual write.
 - Edge case: an overlay-mode decision carries the serving overlay revision.
 - Integration: the existing router examples pass unchanged, because the legacy
   keys are still written.
+- Integration, Covers AE11: each router in a pipeline using upstream binding
+  publishes matching records, is frozen before branches run, and supplies the
+  same cluster to policy bind and the bound-consuming load balancer.
 
 **Verification:** Both routers publish the record. Their behaviour is otherwise
 unchanged.

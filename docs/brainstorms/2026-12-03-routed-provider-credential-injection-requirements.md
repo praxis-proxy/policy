@@ -89,9 +89,12 @@ gateway that makes the final provider hop.
        bind, their presentation, the strip set).
     2. Request phase: the router selects a candidate and publishes the routing
        decision (cluster, candidate, credential requirement, decided by,
-       overlay revision).
-    3. `policy.on_request` reads the decision, hands its credential reference
-       and the plan to PPE bind.
+       overlay revision). In a pipeline using upstream binding, the same
+       publication also creates `BoundUpstream` for that cluster; the executor
+       freezes it before branches or later filters run.
+    3. `policy.on_request` checks that the decision, `ctx.cluster` and any
+       `BoundUpstream` name the same cluster, then hands the credential
+       reference and the plan to PPE bind. A mismatch rejects before injection.
     4. PPE matches the reference against the plan, checks the router's
        strategy claim, reads the current secret bytes and returns the header
        changes, or a denial.
@@ -120,8 +123,8 @@ gateway that makes the final provider hop.
  policy              router                         policy.on_request
    PPE decide  --->    select candidate      --->     read RouteDecision
    = allow + plan      publish RouteDecision          PPE bind(plan, ref)
-   (sealed, in         (write-once, sets              -> strip + 1 header
-    ctx.extensions)     cluster too)                  -> or deny
+   (single-use, in     (write-once, sets              -> strip + 1 header
+    filter_state)      cluster and optional binding) -> or deny
 ```
 
 ---
@@ -137,7 +140,14 @@ gateway that makes the final provider hop.
 - R2. The record is write-once per request, and publishing it also sets the
   selected cluster, so the upstream and its credential come from one record.
   It is not addressable by name through generic filter metadata, so no
-  config-driven filter can write or overwrite it.
+  config-driven filter can write or overwrite it. In a pipeline using upstream
+  binding, one core publication API also publishes `BoundUpstream` for the
+  same cluster with catalog-resolved application metadata. All validation
+  precedes mutation: a duplicate decision or conflicting existing binding
+  rejects without changing either record or `ctx.cluster`. The executor
+  freezes the binding immediately after publication, before branches or later
+  filters. Before credential injection, Praxis verifies that the decision,
+  `ctx.cluster` and any `BoundUpstream` agree; a mismatch rejects.
 - R3. The credential requirement distinguishes "this route needs no
   credential" from "no routing decision exists".
 - R4. The credential reference is a typed value whose only variant today is a
@@ -145,7 +155,10 @@ gateway that makes the final provider hop.
   once (bounded lengths, Kubernetes name rules).
 - R5. Pipeline validation refuses, at config load, a chain with more than one
   routing-decision publisher, or a chain whose credential bind point runs
-  before its publisher.
+  before its publisher. When the chain also uses upstream binding, the same
+  router must publish both records and participate in the existing freeze and
+  no-rebind checks; a separate upstream-binding publisher is refused. Pipelines
+  that do not use upstream binding require only `RouteDecision`.
 - R6. `intelligent_route` and `provider_route` publish the record. Until
   `credential_inject` is removed they also keep writing the legacy string
   keys; afterwards the keys become a read-only projection for logs (locators
@@ -238,6 +251,12 @@ gateway that makes the final provider hop.
 - AE10. **Covers R12.** Given a static route naming `openai_provider` with
   bearer presentation and no router, the upstream receives the bearer header
   from the decision alone.
+- AE11. **Covers R2, R5, R14.** Given a routed credential chain that also uses
+  upstream binding, publication sets `RouteDecision`, `ctx.cluster` and
+  `BoundUpstream` to the same cluster, and freezes the binding before branches
+  run. A conflicting publication leaves all three unchanged. Any later
+  disagreement is rejected with `credential.cluster_mismatch` before PPE bind
+  or credential injection; nothing is forwarded.
 
 ---
 
@@ -303,6 +322,13 @@ gateway that makes the final provider hop.
   Ranking, admission, session and attribution data stay in praxis-ai, which
   owns AI routing semantics. Starting narrow keeps the core type stable and
   adding fields later is non-breaking.
+- **One publication for both routing records.** `RouteDecision` carries the
+  selected candidate and credential requirement; `BoundUpstream` carries the
+  logical cluster and its configured application metadata. When a pipeline
+  uses both, one core API publishes them from the same routing event and
+  reuses the executor's existing binding freeze. The policy filter checks
+  agreement before calling PPE bind. This preserves the existing binding
+  lifecycle while adding credential-specific routing facts.
 - **Kubernetes triple as the only reference variant (A4).** No producer or
   overlay change, keeps the namespace dimension for tenancy, and PPE sees a
   generic kind plus fields. An explicit mapping table beats matching against
