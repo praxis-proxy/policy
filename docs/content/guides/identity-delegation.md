@@ -76,6 +76,7 @@ delegator uses:
 | record both the user *and* the calling agent in the token | `subject: user`, `actor: caller_workload` | RFC 8693 `actor_token` |
 | forward a token the caller already obtained | no `delegate`, pass the header through | — |
 | authenticate a caller holding an opaque API key | `identity/api-key` → directory lookup | — |
+| authenticate a username and password | `identity/basic`, [Recipe 14](#recipe-14-a-username-and-password-verified-against-a-directory) | RFC 7617 |
 | authenticate an OAuth token PPE cannot verify itself, such as an opaque one | `oauth/introspection` with an `identity:` block, [Recipe 13](#recipe-13-an-opaque-oauth-token-authenticated-by-introspection) | RFC 7662 |
 | require the agent to prove it holds the key its token is bound to | `dpop` on the trusted issuer, then [Recipe 11](#recipe-11-an-agent-with-a-dpop-bound-token) | RFC 9449 |
 
@@ -1248,6 +1249,256 @@ prefix to the API server.
 
 Tested: unit tests against a fake transport only. The recipe has not been run
 against a live IdP.
+
+---
+
+### Recipe 14: A username and password, verified against a directory
+
+Use `identity/basic` when a caller sends `Authorization: Basic` ([RFC 7617]).
+The resolver decodes the user-id and password, looks the user-id up, verifies
+the password against a stored hash, and projects the record into the same
+identity attributes as `identity/jwt`. It needs the `basic` feature.
+
+Basic sends the password itself on every request, and base64 is not
+encryption ([RFC 7617 Section 4]). Serve every route that accepts it over
+TLS. There is no session, so with a file directory every request pays a
+full password verify.
+
+**`.htpasswd` file:** the minimal case. It needs no `record_map`, because the
+verified user-id becomes `subject.id`:
+
+<!-- evaluate: basic-htpasswd -->
+```yaml
+plugins:
+  - name: ops-basic
+    kind: identity/basic
+    hooks: [identity.resolve]
+    config:
+      realm: "ops"
+      credential:
+        kind: header
+        name: Authorization
+      provider:
+        kind: htpasswd
+        path: /etc/ppe/htpasswd
+        refresh_secs: 30
+        max_staleness_secs: 300
+
+global:
+  authentication: [ops-basic]
+```
+
+Create the file with Apache's `htpasswd`, which prompts for the password
+without echoing it, then make it readable only by the PPE user:
+
+```console
+htpasswd -c -B -C 12 /etc/ppe/htpasswd alice
+htpasswd -B -C 12 /etc/ppe/htpasswd bob
+chmod 0600 /etc/ppe/htpasswd
+```
+
+Use the same scheme and cost for every line. A file whose records differ in
+cost fails at load, because a cheaper record would verify faster than an
+unknown user and so reveal that the user-id exists. bcrypt, argon2,
+sha256crypt (`$5$`) and sha512crypt (`$6$`) are accepted. apr1 (`$apr1$`)
+and `{SHA}` are refused at load, with a message naming the schemes to
+re-hash to. DES-crypt and plaintext are refused at load too.
+
+`realm` is required. It names the protection space in the challenge, and a
+client's saved credentials are keyed on it.
+
+**YAML user file:** when a policy needs roles, teams or an expiry date,
+which an `.htpasswd` line cannot carry:
+
+```yaml
+plugins:
+  - name: ops-basic
+    kind: identity/basic
+    hooks: [identity.resolve]
+    config:
+      realm: "ops"
+      credential:
+        kind: header
+        name: Authorization
+      provider:
+        kind: user_file
+        path: /etc/ppe/users.yaml
+        refresh_secs: 30
+        max_staleness_secs: 300
+      record_map:
+        subject:
+          id: user_id
+          roles: roles
+
+global:
+  authentication: [ops-basic]
+```
+
+The file format, and what fails at load, is in
+[Choosing a Basic directory](../reference/builtins.md#choosing-a-basic-directory).
+
+**HTTP verification service:** when the passwords live in a service, not in
+a file. PPE posts the user-id and password as two JSON fields and takes the
+service's answer as the record:
+
+```yaml
+plugins:
+  - name: ops-basic
+    kind: identity/basic
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      realm: "ops"
+      credential:
+        kind: header
+        name: Authorization
+      provider:
+        kind: http
+        url: https://verify.internal/v1/basic
+        cache:
+          ttl_secs: 30
+      record_map:
+        subject:
+          id: user_id
+          roles: roles
+
+global:
+  authentication: [ops-basic]
+```
+
+The request and response contract, `service_auth` for a service that wants a
+credential of its own, and the cache keys are in
+[Delegating verification over HTTP](../reference/builtins.md#delegating-verification-over-http).
+
+#### TLS, and the one exception
+
+The `http` provider's URL must be `https://`. `allow_cleartext: true` admits
+`http://`, and it is meant only for a loopback link or one a service mesh
+already encrypts. Elsewhere it has two costs. Every password crosses the
+network in the clear, so anything on the path can read every credential the
+link carries. The answer crosses the same unprotected path too, so anything
+that can rewrite it can send back `valid: true` for a password the service
+never checked. That is a full authentication bypass, not only a disclosure.
+
+#### What the host must do
+
+The resolver verifies the credential and stops there. The embedding host
+owns four things that keep the password from leaking:
+
+- **Render the challenge.** A denial from this resolver carries
+  `proto_error_code` 401 and a `WWW-Authenticate: Basic realm="ops"` value
+  in the violation's details, under `http.headers`. Nothing in Policy writes
+  either to the wire, so a client gets no 401 or prompt until the host does.
+- **Remove the credential header before forwarding.** A successful resolve
+  leaves `Authorization` on the request, because the identity hook cannot
+  change the request. Strip it before the request reaches an upstream, or
+  that upstream receives a password it can replay.
+- **Redact it** from access logs, traces and request dumps. If the
+  credential is configured on a header other than `Authorization`, redact
+  that header.
+- **Authenticate the link to the verification service.** For the `http`
+  provider, the host's transport must authenticate both ends of the
+  connection and pin the trust roots that verify the service. The plugin
+  cannot do this: its config has no TLS field, because the transport belongs
+  to the host. Restrict who can reach the service as well. Any other client
+  that can call it can test user-ids and passwords directly, where this
+  resolver's failure limit never sees the attempts.
+
+[What Basic asks of the host](../reference/builtins.md#what-basic-asks-of-the-host)
+covers these duties in more detail, including the client host the failure
+limit is scoped to.
+
+#### What it costs
+
+With `htpasswd` or `user_file`, each request pays one password verify, and
+so does an unknown user-id: a miss runs a full dummy verify, so it costs the
+same as a wrong password. The `http` provider does the verify at the service
+instead, and a cached answer skips the service call. Measured
+with `make bench` (`basic_verify`) on an Apple M5 Max laptop on 2026-12-01:
+
+| Stored hash | One verify |
+|---|---|
+| sha512crypt, 5,000 rounds (the format's default) | 0.7 ms |
+| argon2id, 19,456 KiB, 2 passes | 10 ms |
+| sha512crypt, 100,000 rounds | 14 ms |
+| bcrypt, cost 10 | 40 ms |
+| bcrypt, cost 12 | 160 ms |
+
+Decoding the header and probing the index take about 0.2 µs together, at
+100 records or at 100,000. The hash is the whole cost. Run the bench on your
+own hardware before choosing a cost.
+
+Verification runs off the async worker. At most
+`max_concurrent_verifications` (default 32) verifications run at once, and
+a request beyond that denies as `auth.directory_unavailable` instead of
+queueing. Parameters above the provider's `limits` ceilings fail at load, so
+an extreme cost factor in a file cannot slow every login.
+
+#### Repeated failures
+
+`failure_limit` counts failures per user-id, scoped to the client host when
+the host supplies one, and denies as `auth.too_many_failures` once the
+budget is spent (default 100 failures per 300 seconds). The counters live in
+process memory. With several replicas, each keeps its own budget, and one
+password tried across many user-ids never fills any single counter. Put a
+shared or edge rate limit in front for both. See
+[Repeated failures](../reference/builtins.md#repeated-failures).
+
+The `http` provider's service has two jobs of its own. It must spend the
+same work on an unknown user as on a wrong password, or its response time
+reveals which user-ids exist. It must also apply its own failure limit.
+
+#### The revocation window
+
+A password changed or a user removed in a file keeps working until the next
+successful reload (`refresh_secs`). If reloads keep failing, the previous
+index serves until `max_staleness_secs`, and then every lookup denies as
+`auth.directory_unavailable`. With the `http` provider, `cache.ttl_secs` is
+the window: a password changed at the service keeps working here until its
+cached entry expires.
+
+The file holds hashes, not passwords, but a copy can still be cracked
+offline. Do not make it world-readable.
+
+#### Limits of this version
+
+- **One Basic resolver per route.** Basic has no sub-scheme to tell two
+  directories apart, so two `identity/basic` resolvers on one route would try
+  each directory in turn, and the result would depend on their order. The
+  configuration loads, but it is not supported.
+- **Not on MCP routes.** The 401 travels in `proto_error_code`, which an MCP
+  host reads as a JSON-RPC error code.
+- **A route's `response:` block does not apply.** The block decorates
+  authorization denials. An identity denial keeps this resolver's 401 and
+  challenge.
+- **A credential under another scheme gets no challenge.** A `Bearer` token
+  sent to a route with only a Basic resolver is declined rather than denied,
+  so that a Basic and a Bearer resolver can share one `Authorization`
+  header. When every resolver declines, the engine denies as
+  `auth.unrecognized_credential` itself. That denial carries no
+  `WWW-Authenticate`.
+
+#### Basic denial codes
+
+| Code | Means |
+|---|---|
+| `auth.missing_credential` | nothing at the configured header |
+| `auth.empty_credential` | the header held `Basic` and nothing after it, or an empty user-id or password |
+| `auth.ambiguous_credential` | the header appeared more than once |
+| `auth.malformed_credential` | not base64, not UTF-8, no colon, a control character, or over a length ceiling |
+| `auth.invalid_credentials` | the user-id is unknown or the password is wrong; one code for both, so a client cannot tell which |
+| `auth.credential_expired` | a record matched and its `expires_at` has passed |
+| `auth.too_many_failures` | the failure limit for this user-id is spent |
+| `auth.directory_unavailable` | the directory could not answer, the index is past `max_staleness_secs`, or verification is at capacity |
+| `auth.mapping_failed` | a record resolved and the map could not project it |
+
+Tested: the minimal `.htpasswd` block above is loaded and sent a Basic
+credential by the documentation tests. The `http` provider is tested against
+a fake transport only. Whether the 401 and the challenge reach a client
+depends on the host, and no host in this repository renders them.
+
+[RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
+[RFC 7617 Section 4]: https://datatracker.ietf.org/doc/html/rfc7617#section-4
 
 ## Reading claims the way your IdP writes them
 

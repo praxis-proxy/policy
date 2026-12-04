@@ -15,6 +15,7 @@ use praxis_policy_apl_cmf::constants::{
 };
 use praxis_policy_apl_cmf::{BagBuilder, capability_namespaces, known_read_capabilities};
 use praxis_policy_core::CryptoError;
+use praxis_policy_core::cmf::{CmfHook, MessagePayload};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::crypto::IntervalLog;
 use praxis_policy_core::error::{PluginError, PluginViolation};
@@ -27,6 +28,7 @@ use tokio::sync::Mutex;
 use super::cel::Variables;
 use super::config::{
     DEFAULT_COUNTER_CAPACITY, RateLimitConfig, Stage, is_caller_controlled, is_identity_derived,
+    is_llm_input_derived,
 };
 
 // -----------------------------------------------------------------------------
@@ -345,12 +347,7 @@ impl RateLimit {
 
     /// Deny a request lacking a bound attribute, telling the operator which
     /// binding failed and what would supply it at most once per interval.
-    fn deny_unbound(
-        &self,
-        bag_has_it: bool,
-        variable: &str,
-        attribute: &str,
-    ) -> PluginResult<HttpPayload> {
+    fn deny_unbound(&self, bag_has_it: bool, variable: &str, attribute: &str) -> PluginViolation {
         let (code, status, reason) = if bag_has_it {
             (
                 CODE_UNSUPPORTED_ATTRIBUTE,
@@ -402,12 +399,12 @@ impl RateLimit {
                  are counted in `suppressed` and logged once per interval",
             );
         }
-        PluginResult::deny(with_status(PluginViolation::new(code, reason), status))
+        with_status(PluginViolation::new(code, reason), status)
     }
 
     /// Deny a request whose rate limit could not be checked, logging the
     /// cause at most once per interval.
-    fn deny_check_failed(&self, cause: &dyn Display) -> PluginResult<HttpPayload> {
+    fn deny_check_failed(&self, cause: &dyn Display) -> PluginViolation {
         if let Some(suppressed) = self.check_failure_log.admit() {
             tracing::error!(
                 plugin = %self.config.name,
@@ -421,7 +418,7 @@ impl RateLimit {
         check_failed_denial()
     }
 
-    fn deny_crypto_failed(&self, error: &CryptoError) -> PluginResult<HttpPayload> {
+    fn deny_crypto_failed(&self, error: &CryptoError) -> PluginViolation {
         if let Some(suppressed) = self.crypto_failure_log.admit() {
             tracing::error!(
                 alarm = "policy_crypto_failure",
@@ -439,11 +436,7 @@ impl RateLimit {
 
     /// Deny an over-limit request with the client-safe view of its most
     /// restrictive counter, keeping the limit's identity in the log.
-    fn deny_exceeded(
-        &self,
-        counters: &[Counter],
-        limit_name: Option<&str>,
-    ) -> PluginResult<HttpPayload> {
+    fn deny_exceeded(&self, counters: &[Counter], limit_name: Option<&str>) -> PluginViolation {
         let mut details = HashMap::from([(
             DETAIL_HTTP_STATUS.to_owned(),
             serde_json::json!(STATUS_TOO_MANY_REQUESTS),
@@ -474,39 +467,24 @@ impl RateLimit {
             limit_name,
             "ratelimit: request exceeded a limit",
         );
-        PluginResult::deny(
-            PluginViolation::new(CODE_EXCEEDED, "request rate limit exceeded")
-                .with_details(details)
-                .with_proto_error_code(STATUS_TOO_MANY_REQUESTS),
-        )
+        PluginViolation::new(CODE_EXCEEDED, "request rate limit exceeded")
+            .with_details(details)
+            .with_proto_error_code(STATUS_TOO_MANY_REQUESTS)
     }
-}
 
-impl Plugin for RateLimit {
-    fn config(&self) -> &PluginConfig {
-        &self.config
-    }
-}
-
-impl HookHandler<HttpHook> for RateLimit {
-    async fn handle(
-        &self,
-        _payload: &HttpPayload,
-        extensions: &Extensions,
-        _ctx: &mut PluginContext,
-    ) -> PluginResult<HttpPayload> {
+    async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
         // Limitador's Context takes only flat string variables, so each CEL
         // name is bound to one bag attribute.
         let bag = match BagBuilder::new().with_extensions(extensions) {
             Ok(builder) => builder.build(),
             Err(error) => {
-                return self.deny_crypto_failed(&error);
+                return Err(self.deny_crypto_failed(&error));
             },
         };
         let mut values = HashMap::with_capacity(self.bindings.len());
         for (variable, attribute) in &self.bindings {
             let Some(value) = bag.get_string(attribute) else {
-                return self.deny_unbound(bag.contains(attribute), variable, attribute);
+                return Err(self.deny_unbound(bag.contains(attribute), variable, attribute));
             };
             // HTTP methods are case-sensitive, but limits are written in the
             // canonical uppercase form, and a lowercase method must not skip them.
@@ -527,7 +505,7 @@ impl HookHandler<HttpHook> for RateLimit {
         let context: Context<'_> = values.into();
         let matching_conditions = match self.matching_conditions(&context, cel_values.as_ref()) {
             Ok(matched) => matched,
-            Err(error) => return self.deny_check_failed(&error),
+            Err(error) => return Err(self.deny_check_failed(&error)),
         };
         // Limitador treats a missing key inside a counter expression as no
         // counter, even when the rule's conditions match. Deny before any
@@ -538,9 +516,9 @@ impl HookHandler<HttpHook> for RateLimit {
             }));
             match resolved {
                 Ok(Ok(())) => {},
-                Ok(Err(error)) => return self.deny_check_failed(&error),
+                Ok(Err(error)) => return Err(self.deny_check_failed(&error)),
                 Err(_) => {
-                    return self.deny_check_failed(&"Limitador condition evaluation panicked");
+                    return Err(self.deny_check_failed(&"Limitador condition evaluation panicked"));
                 },
             }
         }
@@ -557,12 +535,44 @@ impl HookHandler<HttpHook> for RateLimit {
         }));
         match checked {
             Ok(Ok(result)) if result.limited => {
-                self.deny_exceeded(&result.counters, result.limit_name.as_deref())
+                Err(self.deny_exceeded(&result.counters, result.limit_name.as_deref()))
             },
-            Ok(Ok(_)) => PluginResult::allow(),
-            Ok(Err(error)) => self.deny_check_failed(&error),
-            Err(_) => self.deny_check_failed(&"Limitador condition evaluation panicked"),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(self.deny_check_failed(&error)),
+            Err(_) => Err(self.deny_check_failed(&"Limitador condition evaluation panicked")),
         }
+    }
+}
+
+impl Plugin for RateLimit {
+    fn config(&self) -> &PluginConfig {
+        &self.config
+    }
+}
+
+impl HookHandler<HttpHook> for RateLimit {
+    async fn handle(
+        &self,
+        _payload: &HttpPayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<HttpPayload> {
+        self.internal_handle(extensions)
+            .await
+            .map_or_else(PluginResult::deny, |()| PluginResult::allow())
+    }
+}
+
+impl HookHandler<CmfHook> for RateLimit {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        self.internal_handle(extensions)
+            .await
+            .map_or_else(PluginResult::deny, |()| PluginResult::allow())
     }
 }
 
@@ -570,11 +580,11 @@ impl HookHandler<HttpHook> for RateLimit {
 // Private Utilities
 // -----------------------------------------------------------------------------
 
-fn check_failed_denial() -> PluginResult<HttpPayload> {
-    PluginResult::deny(with_status(
+fn check_failed_denial() -> PluginViolation {
+    with_status(
         PluginViolation::new(CODE_CHECK_FAILED, "request rate limit check failed"),
         STATUS_SERVICE_UNAVAILABLE,
-    ))
+    )
 }
 
 fn with_status(violation: PluginViolation, status: i64) -> PluginViolation {
@@ -669,6 +679,20 @@ fn check_stage_bindings(
                 ),
             ));
         }
+
+        if stage != Stage::LLMInput && is_llm_input_derived(attribute) {
+            return Err(config_error(
+                name,
+                format!(
+                    "binding '{variable}' reads `{attribute}`, which llm input resolution sets, \
+                     so it is never present at `{}` or `{}`; declare `hooks: [{}]`",
+                    Stage::PreIdentity.hook(),
+                    Stage::PostIdentity.hook(),
+                    Stage::LLMInput.hook(),
+                ),
+            ));
+        }
+
         if !counter_keys.contains(variable) || !is_caller_controlled(attribute) {
             continue;
         }
