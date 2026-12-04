@@ -23,7 +23,7 @@ The hook names a plugin declares in `hooks:` come from a fixed table:
 | CMF | `cmf.tool_pre_invoke`, `cmf.tool_post_invoke`, `cmf.llm_input`, `cmf.llm_output`, `cmf.prompt_pre_invoke`, `cmf.prompt_post_invoke`, `cmf.resource_pre_fetch`, `cmf.resource_post_fetch` |
 | HTTP | `http.request`, `http.response` |
 | Identity | `identity.resolve` |
-| Rate limit | `ratelimit.pre_identity`, `ratelimit.post_identity` |
+| Rate limit | `ratelimit.pre_identity`, `ratelimit.post_identity`, `ratelimit.llm_input` |
 | Delegation | `token.delegate` |
 | Elicitation | `elicit` |
 | Metadata | `metadata.fetch` |
@@ -65,13 +65,16 @@ and the host fires it explicitly. Before doing so, review global post
 steps: previously inert HTTP steps become active, and `result.*` is
 absent for a request carrying no entity.
 
-The two rate-limit hooks carry no entity and no phase, like
-`identity.resolve`. The host calls each once per request:
-`ratelimit.pre_identity` before the first `identity.resolve`, and
-`ratelimit.post_identity` after the last. Under `dispatch: policy` they run
-the plugins a route's `rate_limits:` list names, not `run(name)` steps, and
-each plugin runs at the one hook its `hooks:` declares. See
-[Configuration](../reference/configuration.md#rate-limits),
+The three rate-limit hooks carry no phase. `ratelimit.pre_identity` and
+`ratelimit.post_identity` carry no entity, like `identity.resolve`.
+`ratelimit.llm_input` carries the LLM entity and runs only on `llm:` routes.
+The host calls each once per applicable request:
+`ratelimit.pre_identity` before the first `identity.resolve`,
+`ratelimit.post_identity` after the last, and `ratelimit.llm_input` after
+`cmf.llm_input` returns allow, before the upstream LLM call. Under
+`dispatch: policy` they run the plugins a route's `rate_limits:` list names,
+not `run(name)` steps, and each plugin runs at the one hook its `hooks:`
+declares. See [Configuration](../reference/configuration.md#rate-limits),
 [Rate Limiting](../guides/rate-limiting.md), and
 [HTTP Routing](../guides/http-routing.md#rate-limit-hooks).
 

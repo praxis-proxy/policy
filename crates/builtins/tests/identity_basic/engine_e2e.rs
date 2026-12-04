@@ -265,16 +265,20 @@ async fn invoke_delegated_through_engine(
     use praxis_policy_core::engine::PolicyEngine;
     use praxis_policy_core::secrets::SecretProviderRegistry;
 
-    let dir = std::env::temp_dir().join(format!("ppe-basic-http-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("verifier.token"), "s3rvice\n").map_err(|e| e.to_string())?;
+    let dir = crate::support::TempDir::create("ppe-basic-http").map_err(|e| e.to_string())?;
+    std::fs::write(dir.path().join("verifier.token"), "s3rvice\n").map_err(|e| e.to_string())?;
+    let base_dir = dir
+        .path()
+        .to_str()
+        .ok_or("the temp path is not UTF-8")
+        .and_then(|path| serde_json::to_string(path).map_err(|_unserialized| "unserializable"))?;
     let yaml = format!(
         "
 engine_settings:
   dispatch: hooks
 secrets:
   providers:
-    local: {{ kind: file, base_dir: {dir} }}
+    local: {{ kind: file, base_dir: {base_dir} }}
   values:
     verifier_token: {{ provider: local, ref: verifier.token }}
 plugins:
@@ -291,7 +295,6 @@ plugins:
         url: {url}
         service_auth: {{ secret: verifier_token, prefix: 'Bearer ' }}
 ",
-        dir = dir.display(),
         url = crate::support::VERIFY_URL,
     );
 
@@ -302,9 +305,8 @@ plugins:
     engine
         .load_config(parse_config(&yaml).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let initialized = engine.initialize().await.map_err(|e| e.to_string());
-    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-    initialized?;
+    engine.initialize().await.map_err(|e| e.to_string())?;
+    drop(dir);
 
     let payload = IdentityPayload::new("", TokenSource::Basic).with_headers(
         std::collections::HashMap::from([("authorization".to_owned(), header.to_owned())]),

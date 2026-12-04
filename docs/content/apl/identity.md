@@ -73,6 +73,11 @@ its record into the same attributes. Policies such as `require(role.hr)` work
 with either resolver. See [Recipe 7](../guides/identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory)
 for configuration and revocation timing.
 
+`identity/basic` verifies an HTTP Basic username and password against an
+`.htpasswd` file, a YAML user file or a verification service, and maps the
+user into the same attributes. See [Recipe 14](../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory)
+for the configuration and what the host must do around it.
+
 ## What lands in the bag
 
 A resolved identity populates a flat attribute namespace that predicates read

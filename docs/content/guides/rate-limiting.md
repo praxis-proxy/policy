@@ -8,18 +8,22 @@ excluded from the `builtins` feature, so enable it by name even if you use
 
 Each instance runs at one hook. Use `ratelimit.pre_identity` for an edge
 limit that runs before token verification. Use `ratelimit.post_identity` for
-limits keyed on a resolved subject or claim. A route's `rate_limits:` list
-selects the plugins; the plugin's `hooks:` selects its stage.
+limits keyed on a resolved subject or claim. Use `ratelimit.llm_input` for
+limits keyed on the resolved model identifier, placed only on `llm:` routes
+or under `global`. A route's `rate_limits:` list selects the plugins; the
+plugin's `hooks:` selects its stage.
 
 | Hook | Common inputs |
 | --- | --- |
 | Pre-identity | request line, client address, request headers |
 | Post-identity | those plus resolved identity attributes |
+| LLM input | those plus `llm.model.id` and other LLM-input attributes |
 
-The post-identity attributes include `subject.*`, `claim.*`, `role.*`,
-`perm.*`, `team.*`, `client.*`, `caller_workload.*`, `delegation.*`, and
-`delegated`. A pre-identity rule may read caller headers in its conditions,
-but cannot use them as counter keys.
+The post-identity and LLM-input attributes include `subject.*`, `claim.*`,
+`role.*`, `perm.*`, `team.*`, `client.*`, `caller_workload.*`,
+`delegation.*`, and `delegated`. The LLM-input hook also provides
+`llm.model.id` and `llm.input.*`. A pre-identity rule may read caller
+headers in its conditions, but cannot use them as counter keys.
 
 ## Limit requests before identity
 
@@ -107,6 +111,60 @@ that route with
 `rate_limit_without_authentication` until you resolve identity or remove
 the limiter.
 
+## Limit requests per model
+
+Use `ratelimit.llm_input` to key a counter on `llm.model.id`. The hook
+runs after `cmf.llm_input` returns allow, so a request the policy denies
+is never counted.
+
+```yaml
+plugins:
+  - name: model-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-requests
+      bindings:
+        model: llm.model.id
+        subject_id: subject.id
+      limits:
+        - max: 2
+          seconds: 60
+          conditions: ["model == 'gpt-4o'"]
+          variables: [subject_id, model]
+        - max: 10
+          seconds: 60
+          conditions: ["model == 'mini'"]
+          variables: [subject_id, model]
+routes:
+  - llm: "*"
+    rate_limits: [model-limit]
+```
+
+Each `(subject_id, model)` pair gets its own counter. Alice's third
+`gpt-4o` request in a minute is denied with 429; her `mini` requests
+are unaffected because they fall under the second limit. A request for a
+model that matches no condition passes without consuming any counter.
+
+Prefer naming models on the route instead of `llm: "*"` to keep the
+counter key space bounded:
+
+<!-- validate: fragment -->
+```yaml
+routes:
+  - llm: "gpt-4o"
+    rate_limits: [model-limit]
+  - llm: "mini"
+    rate_limits: [model-limit]
+```
+
+`ratelimit.llm_input` may be placed on `llm:` routes or under `global`
+(where it reaches every LLM route). It cannot be listed on `tool:`,
+`http:`, `resource:`, or `prompt:` routes. The plugin may not declare
+`cmf.llm_input`, `cmf.llm_output`, or any other non-rate-limit hook; a
+limiter on `cmf.*` hooks is rejected at load.
+
 ## Conditions, bindings, and counter keys
 
 `bindings` maps flat CEL names to string-valued PPE attributes. If omitted,
@@ -153,15 +211,17 @@ base limiter and the override run. Listing the same base limiter twice
 without an override still runs it once per request; the load raises
 `rate_limit_listed_twice`.
 
-The plugin accepts only one of the two rate-limit hooks, `mode: sequential`,
-and `on_error: fail`. Those last two values are defaults and need not be
-written. A pre-identity instance cannot bind identity-derived attributes.
-It also cannot key a counter on caller-controlled attributes such as
-`http.request_headers.*`, `http.query`, `http.path`, `http.host`, `args.*`,
-or `custom.*`: changing a value would start a fresh counter. Those
-attributes may appear in conditions. A post-identity counter keyed on one
-loads with a warning. A pre-identity plugin cannot be listed on a non-HTTP
-route, and the plugin cannot run from an APL `run(name)` step.
+The plugin accepts exactly one of the three rate-limit hooks,
+`mode: sequential`, and `on_error: fail`. Those last two values are
+defaults and need not be written. A pre-identity instance cannot bind
+identity-derived attributes. It also cannot key a counter on
+caller-controlled attributes such as `http.request_headers.*`,
+`http.query`, `http.path`, `http.host`, `args.*`, or `custom.*`:
+changing a value would start a fresh counter. Those attributes may appear
+in conditions. A post-identity or LLM-input counter keyed on one loads
+with a warning. A pre-identity plugin cannot be listed on a non-HTTP
+route. An LLM-input plugin cannot be listed on a non-LLM route. The
+plugin cannot run from an APL `run(name)` step.
 
 `max` and `seconds` must be positive. `seconds` cannot exceed
 9,223,372,036,854; a larger window fails at load because Limitador stores
@@ -172,8 +232,11 @@ fail the load.
 
 The host calls `ratelimit.pre_identity` once per inbound request before the
 first `identity.resolve`, and `ratelimit.post_identity` once after the last.
-It supplies the request line and entity metadata at both hooks and passes
-the returned context table to the next hook. A host may skip a hook when
+For an LLM request, it calls `ratelimit.llm_input` once after
+`cmf.llm_input` returns allow, before the upstream call. The host supplies
+the request line and entity metadata at all hooks. At `ratelimit.llm_input`
+it also passes the `LLMExtension` with `model_id` populated, the same
+extensions as at `cmf.llm_input`. A host may skip a hook when
 `PolicyEngine::has_hooks_for` reports no plugins on it. If identity runs
 without a required pre-identity call, the engine raises
 `rate_limit_stage_skipped` once per cycle.

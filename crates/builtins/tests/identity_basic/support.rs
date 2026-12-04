@@ -243,6 +243,31 @@ impl Drop for UserYamlFile {
     }
 }
 
+/// A temporary directory removed, with its contents, when its guard drops.
+pub struct TempDir {
+    path: std::path::PathBuf,
+}
+
+impl TempDir {
+    /// Create a uniquely named directory whose name starts with `prefix`.
+    pub fn create(prefix: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    /// The directory's path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// A YAML backend config over a fixture path, with a coherent refresh and
 /// ceiling.
 pub fn user_file_config_for(

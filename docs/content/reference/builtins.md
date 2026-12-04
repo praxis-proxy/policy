@@ -11,6 +11,7 @@ name it by `kind`.
 |---|---|---|---|
 | `identity/jwt` | identity | `jwt` | Resolve a subject from a verified JWT, with configurable claim mapping. See [Identity](../apl/identity.md). |
 | `identity/api-key` | identity | `api-key` | Resolve an API key against a file or HTTP directory. See [Recipe 7](../guides/identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory). |
+| `identity/basic` | identity | `basic` | Verify an HTTP Basic username and password against an `.htpasswd` file, a YAML user file, or an HTTP verification service. See [Recipe 14](../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory). |
 | `metadata/http` | metadata source | `metadata-http` | Fetch bounded JSON or text policy facts through the host HTTP transport. See [Fetched Metadata](../apl/metadata.md#builtin-http-source). |
 | `delegator/oauth` | delegator | `oauth` | RFC 8693 token exchange, with optional caching. See [Delegation](../apl/delegation.md). |
 | `delegator/vault` | delegator | `delegator-vault` | Resolve caller-scoped or workload-owned downstream credentials from Vault KV v2. See [Vault delegation recipes](../guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential). |
@@ -23,7 +24,7 @@ name it by `kind`.
 | `valkey` | session store | `valkey` | Persist Session Taint labels across processes. CIBA can use the same server for approvals. See [Session Taint](../apl/tainting.md). |
 | `vault` | secret provider | `secrets-vault` | Resolve `secret:` references from Vault KV v2. Not auto-registered: it needs an `HttpTransport` the host supplies. |
 | `quota` | policy plugin | `experimental-quota` | Enforce a per-principal token budget through Limitador. Experimental and excluded from `builtins`. |
-| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` | Count requests against in-process Limitador limits at `ratelimit.pre_identity` or `ratelimit.post_identity`, listed under `rate_limits:`, and deny with 429. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
+| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` | Count requests against in-process Limitador limits at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, listed under `rate_limits:`, and deny with 429. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
 
 The default session store is in-process memory. It needs no feature and
 no `kind`, but labels in it do not survive a reload or reach a second
@@ -135,8 +136,9 @@ later identity handler in the same chain can still read the credential
 header through `IdentityPayload::headers()`. Order the chain accordingly, and
 treat any handler placed after Basic as holding the password.
 
-A fuller operator recipe is planned; these are the warnings that cannot wait
-for it.
+[Recipe 14](../guides/identity-delegation.md#recipe-14-a-username-and-password-verified-against-a-directory) walks through a
+deployment, including the limits of this version and the cost of each hash
+scheme.
 
 [RFC 7617 Section 4]: https://datatracker.ietf.org/doc/html/rfc7617#section-4
 

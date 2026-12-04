@@ -34,6 +34,7 @@ than named directly. See [Builtins](builtins.md).
 |---|---|---|
 | `jwt` | `plugins::identity_jwt` | `identity/jwt` |
 | `api-key` | `plugins::identity_api_key` | `identity/api-key` |
+| `basic` | `plugins::identity_basic` | `identity/basic` |
 | `kubernetes-token-review` | `plugins::identity_kubernetes` | `identity/kubernetes-token-review` |
 | `metadata-http` | `plugins::metadata_http` | `metadata/http` |
 | `oauth` | `plugins::delegator_oauth` | `delegator/oauth` |
