@@ -31,20 +31,18 @@ Notes on fidelity:
   over the JCS-style canonical bytes of the whole event with
   `attestation_list[0]` present and carrying `uid` / `chain_uid` /
   `authority_uid` / `prev_event`, and only `fingerprint` / `signatures`
-  excluded (plus the two post-hash signature extras under `unmapped`; the rule
-  is running code, `sign::signing_input`). So a verifier does not need to know
+  excluded (plus the post-hash `unmapped.signature_key_id`; the rule is
+  running code, `sign::signing_input`). So a verifier does not need to know
   anything about this crate: strip those members, canonicalize per RFC 8785,
   recompute.
 - **Signed, and independently verifiable.** `signing: dsse` produces
   ECDSA-P256-SHA256 over the DSSE PAE of the same canonical bytes the
   fingerprint covers (deterministic per RFC 6979, which is why this output is
   byte-identical across runs). `signatures[]` carries the `digital_signature`
-  descriptor (`algorithm_id` 3 = ECDSA, `serialization_id` 5 = DSSE) and the
-  raw bytes and JWKS `kid` ride in `unmapped.signature_b64` /
-  `unmapped.signature_key_id` pending
-  [ocsf-schema#1709](https://github.com/ocsf/ocsf-schema/pull/1709). The demo
-  key is generated at runtime from a fixed scalar (no key material in the
-  repo).
+  (`algorithm_id` 3 = ECDSA, `serialization_id` 5 = DSSE, and the raw bytes
+  as base64 in `value`). The JWKS `kid` rides in `unmapped.signature_key_id`,
+  since `digital_signature` has no key-id member. The demo key is generated
+  at runtime from a fixed scalar (no key material in the repo).
 - **`attestation.authority_uid` names the party the signing credential belongs
   to** (`org-f3576cf6`, a demo org). It sits inside the hashed bytes, so the
   claimed authority cannot be swapped after the fact without breaking the
@@ -105,14 +103,15 @@ Notes on fidelity:
         "encoding_id": 1,
         "serialization": "JCS",
         "serialization_id": 2,
-        "value": "254332470b92c69fc387bbe71f5233a76fd6065631a86c41fb1de335156a8bce"
+        "value": "2dcf427591f117982012c6944a96194934fba18d3d57724b545355cd392aa0da"
       },
       "signatures": [
         {
           "algorithm": "ECDSA",
           "algorithm_id": 3,
           "serialization": "DSSE",
-          "serialization_id": 5
+          "serialization_id": 5,
+          "value": "MEYCIQDAaoMCrZLEiE+7wEWNcJLBRUpV6N5WxxPmMbO/uwxyqAIhAN8qiJdlHMS3tY6xS/1TyL7oyVVEWCrqvit15RyM9WEv"
         }
       ],
       "uid": "demo-chain-org-f3576cf6-att-000000"
@@ -150,7 +149,7 @@ Notes on fidelity:
       "record_integrity"
     ],
     "uid": "demo-chain-org-f3576cf6-000000",
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-06-30T12:00:00.000Z",
@@ -185,7 +184,6 @@ Notes on fidelity:
       "spiffe_id": "spiffe://corp/agent/hr-bot",
       "trust_domain": "corp"
     },
-    "signature_b64": "MEYCIQCZaHnA2NwS9ohiCxdS/GfMUhZtXSRMFNEohhxgSEcdzAIhANxl7QJlfHm5bVYtorrd0LGKR5iBmgZJsNqgKbih1Yu6",
     "signature_key_id": "demo-key-2026-07"
   }
 }
@@ -217,7 +215,7 @@ Notes on fidelity:
         "encoding_id": 1,
         "serialization": "JCS",
         "serialization_id": 2,
-        "value": "fed4e10805848335c3e9a5dd053a164094ac5594f0ec776aad83b4c86d239662"
+        "value": "11dea9504789dae21d2f3882a75975b2e2778c50b068cdb741a6d648fb8e7734"
       },
       "prev_event": {
         "fingerprint": {
@@ -227,7 +225,7 @@ Notes on fidelity:
           "encoding_id": 1,
           "serialization": "JCS",
           "serialization_id": 2,
-          "value": "254332470b92c69fc387bbe71f5233a76fd6065631a86c41fb1de335156a8bce"
+          "value": "2dcf427591f117982012c6944a96194934fba18d3d57724b545355cd392aa0da"
         },
         "type_uid": 600399,
         "uid": "demo-chain-org-f3576cf6-000000"
@@ -237,7 +235,8 @@ Notes on fidelity:
           "algorithm": "ECDSA",
           "algorithm_id": 3,
           "serialization": "DSSE",
-          "serialization_id": 5
+          "serialization_id": 5,
+          "value": "MEYCIQCWASK2ujxLuaOZiEE3bgnEwAG8mIUy5idIeTs2CnqPrQIhAP2fJoJ02iemnluLqBOi57W1cZYpWmwqbPalQdM604ck"
         }
       ],
       "uid": "demo-chain-org-f3576cf6-att-000001"
@@ -265,14 +264,13 @@ Notes on fidelity:
       "record_integrity"
     ],
     "uid": "demo-chain-org-f3576cf6-000001",
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-06-30T12:00:01.000Z",
   "type_uid": 600399,
   "unmapped": {
     "cmf.completion.stop_reason": "End",
-    "signature_b64": "MEQCIBIqfsYhCX7eo8eddXEtfqtSYqsr0GJBry0OQzo0i+FSAiBt8SL7du7Ive2gWVthmcDQ3qGqvtVEuPBm8iRev8QYdQ==",
     "signature_key_id": "demo-key-2026-07"
   }
 }

@@ -30,7 +30,7 @@ use praxis_policy_core::hooks::payload::Extensions;
 use crate::config::OcsfAuditConfig;
 
 // --- OCSF identifiers ---
-const SCHEMA_VERSION: &str = "1.9.0";
+const SCHEMA_VERSION: &str = "1.10.0";
 const CATEGORY_UID_APPLICATION: u32 = 6;
 /// API Activity, the Application-category class hosting the
 /// `ai_operation` profile.
@@ -181,7 +181,7 @@ pub fn build_event(
         json!(CLASS_UID_API_ACTIVITY * 100 + activity.id()),
     );
     ev.insert("severity_id".into(), json!(SEVERITY_INFORMATIONAL));
-    // Known deviation from OCSF 1.9.0, listed in the README: `time` is
+    // Known deviation from OCSF 1.10.0, listed in the README: `time` is
     // `timestamp_t` (millisecond epoch integer) in the schema, and the
     // RFC 3339 form belongs in `time_dt` under the `datetime` profile.
     // Inside the hashed bytes, so it moves with the next AID-EMIT-1
@@ -202,7 +202,6 @@ pub fn build_event(
     // metadata + product (field map: `meta`/`request` -> base metadata)
     let mut profiles = vec!["ai_operation", "security_control"];
     if cfg.chain {
-        // `attestation_list` is the record_integrity profile, in 1.9.
         profiles.push("record_integrity");
     }
     let mut metadata = json!({
@@ -238,7 +237,7 @@ pub fn build_event(
         groups.sort_unstable();
         let mut roles: Vec<&String> = s.roles.iter().collect();
         roles.sort_unstable();
-        // Known deviations from OCSF 1.9.0, listed in the README: `actor`
+        // Known deviations from OCSF 1.10.0, listed in the README: `actor`
         // has no `roles` member, and `user.groups` is an array of `group`
         // objects, not strings. Hashed, so they move with the next spec
         // revision and regenerated vectors.
@@ -632,7 +631,7 @@ fn first_tool_error(payload: &MessagePayload) -> Option<bool> {
     None
 }
 
-// Known deviation from OCSF 1.9.0, listed in the README: API Activity has
+// Known deviation from OCSF 1.10.0, listed in the README: API Activity has
 // no top-level `tool` or `resource`; the class carries `resources`
 // (`resource_details[]`). Hashed, so it moves with the next spec revision
 // and regenerated vectors.

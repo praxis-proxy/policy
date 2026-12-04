@@ -369,27 +369,24 @@ impl OcsfAuditEmitter {
         {
             att.insert("fingerprint".into(), fingerprint_obj(&this_fp));
             if let Some(signed) = &signed {
-                att.insert("signatures".into(), json!([signed.digital_signature]));
+                let mut signature = signed.digital_signature.clone();
+                if let Some(sig) = signature.as_object_mut() {
+                    sig.insert("value".into(), json!(signed.signature));
+                }
+                att.insert("signatures".into(), json!([signature]));
             }
         }
-        if let Some(signed) = signed {
-            // The signature bytes (and the JWKS kid that resolves the
-            // public key) have no home on `digital_signature`; that gap
-            // is filed as ocsf-schema#1709. Until it lands they ride in
-            // `unmapped`, merged into any existing `unmapped`: the gap
-            // fields from ocsf.rs already live there, and those are
-            // inside the hashed bytes; only these two post-hash keys are
-            // excluded by a verifier (see sign::signing_input).
-            if let Value::Object(m) = &mut out {
-                let un = m
-                    .entry("unmapped")
-                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                if let Some(un) = un.as_object_mut() {
-                    un.insert("signature_b64".into(), json!(signed.signature));
-                    if let Some(kid) = &signed.key_id {
-                        un.insert("signature_key_id".into(), json!(kid));
-                    }
-                }
+        // `digital_signature` has no key-id member, so the JWKS kid rides in
+        // `unmapped`, merged with the gap fields there. It is added after
+        // hashing, and a verifier removes it (see sign::signing_input).
+        if let Some(kid) = signed.and_then(|signed| signed.key_id)
+            && let Value::Object(m) = &mut out
+        {
+            let un = m
+                .entry("unmapped")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(un) = un.as_object_mut() {
+                un.insert("signature_key_id".into(), json!(kid));
             }
         }
 
@@ -947,8 +944,18 @@ mod tests {
         assert_eq!(att["signatures"][0]["algorithm"], "ECDSA");
         assert_eq!(att["signatures"][0]["serialization_id"], 5);
         assert_eq!(att["signatures"][0]["serialization"], "DSSE");
-        // kid rides beside the bytes so a verifier can resolve the key.
-        assert_eq!(ev["unmapped"]["signature_key_id"], "test-key-1");
+        assert!(
+            att["signatures"][0]["value"].is_string(),
+            "signature bytes ride at digital_signature.value"
+        );
+        assert!(
+            ev["unmapped"].get("signature_b64").is_none(),
+            "signature bytes must not ride in unmapped"
+        );
+        assert_eq!(
+            ev["unmapped"]["signature_key_id"], "test-key-1",
+            "kid rides in unmapped so a verifier can resolve the key"
+        );
 
         // Independent reconstruction: fingerprint matches...
         let bytes = signing_input(&ev);
@@ -958,7 +965,7 @@ mod tests {
         );
         // ...and the signature verifies over the PAE of the same bytes.
         let der = base64::engine::general_purpose::STANDARD
-            .decode(ev["unmapped"]["signature_b64"].as_str().unwrap())
+            .decode(crate::sign::signature_value(&ev).unwrap())
             .unwrap();
         let sig = p256::ecdsa::Signature::from_der(&der).unwrap();
         let vk = *p256::ecdsa::SigningKey::from_slice(&[0x11_u8; 32])
@@ -966,6 +973,33 @@ mod tests {
             .verifying_key();
         vk.verify(&dsse_pae(&bytes), &sig)
             .expect("emitted signature must verify offline");
+    }
+
+    #[test]
+    fn signature_value_falls_back_to_unmapped_signature_b64() {
+        use crate::sign::{signature_value, signing_input};
+
+        let e = OcsfAuditEmitter::new(signed_cfg()).unwrap();
+        let ev = e.build(&tool_payload(), &full_ext(), "2026-07-31T12:00:00.000Z");
+        let value = signature_value(&ev).unwrap().to_owned();
+
+        let mut legacy = ev.clone();
+        legacy["attestation_list"][0]["signatures"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("value");
+        legacy["unmapped"]["signature_b64"] = json!(value);
+
+        assert_eq!(
+            signature_value(&legacy),
+            Some(value.as_str()),
+            "a verifier reads the signature from unmapped.signature_b64"
+        );
+        assert_eq!(
+            signing_input(&legacy),
+            signing_input(&ev),
+            "both signature locations reduce to the same signed bytes"
+        );
     }
 
     /// Without a configured `chain_uid`, two emitters (two processes, in
@@ -1026,7 +1060,10 @@ mod tests {
         );
         // The signer still signs after the inline key is cleared.
         let ev = e.build(&tool_payload(), &subject_ext(), "2026-07-31T12:00:00.000Z");
-        assert!(ev["unmapped"]["signature_b64"].is_string());
+        assert!(
+            ev["attestation_list"][0]["signatures"][0]["value"].is_string(),
+            "signer still signs after the inline key is cleared"
+        );
     }
 
     #[test]
@@ -1079,7 +1116,10 @@ mod tests {
         }
         // Signing is off, so the record chains unsigned.
         let ev = e.build(&tool_payload(), &subject_ext(), "2026-07-31T12:00:00.000Z");
-        assert!(ev["unmapped"]["signature_b64"].is_null());
+        assert!(
+            ev["attestation_list"][0]["signatures"].is_null(),
+            "signing off emits no signatures"
+        );
         assert!(ev["attestation_list"][0]["fingerprint"]["value"].is_string());
     }
 
@@ -1179,7 +1219,7 @@ mod tests {
                 .unwrap()
         );
         let der = base64::engine::general_purpose::STANDARD
-            .decode(ev["unmapped"]["signature_b64"].as_str().unwrap())
+            .decode(crate::sign::signature_value(&ev).unwrap())
             .unwrap();
         let sig = p256::ecdsa::Signature::from_der(&der).unwrap();
         let vk = *p256::ecdsa::SigningKey::from_slice(&[0x11_u8; 32])
@@ -1221,7 +1261,10 @@ mod tests {
         let ev = e.build(&tool_payload(), &full_ext(), "2026-07-31T12:00:00.000Z");
 
         let un = ev["unmapped"].as_object().unwrap();
-        assert!(un.contains_key("signature_b64"));
+        assert!(
+            un.contains_key("signature_key_id"),
+            "kid merges into unmapped"
+        );
         assert!(un.contains_key("cmf.completion.stop_reason"));
         assert!(un.contains_key("cmf.mcp"));
         assert!(un.contains_key("cmf.security.labels"));
@@ -2132,7 +2175,7 @@ mod tests {
                 prev_fp,
             );
             let der = base64::engine::general_purpose::STANDARD
-                .decode(ev["unmapped"]["signature_b64"].as_str().unwrap())
+                .decode(crate::sign::signature_value(&ev).unwrap())
                 .unwrap();
             let sig = p256::ecdsa::Signature::from_der(&der).unwrap();
             vk.verify(&dsse_pae(&bytes), &sig)
