@@ -5046,6 +5046,24 @@ plugins:
             err.contains("did you mean 'ratelimit.pre_identity'?"),
             "the suggestion must land on the dispatched name: {err}",
         );
+
+        let yaml = r#"
+plugins:
+  - name: token-limit
+    kind: builtin
+    hooks: [ratelimit.llmoutput]
+"#;
+        let err = parse_config(yaml)
+            .expect_err("a misspelled hook must not load")
+            .to_string();
+        assert!(
+            err.contains("unknown hook 'ratelimit.llmoutput'"),
+            "the error must name the misspelling: {err}",
+        );
+        assert!(
+            err.contains("did you mean 'ratelimit.llm_output'?"),
+            "the suggestion must land on the dispatched name: {err}",
+        );
     }
 
     #[test]
