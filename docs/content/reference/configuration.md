@@ -495,9 +495,9 @@ container sandboxes do. The walk holds one descriptor per component of the
 reference until the file is open, so a very deep reference needs that many free
 descriptors under `RLIMIT_NOFILE`. On Linux the directories on the way are
 opened as `O_PATH` handles and need only search (execute) permission. Where
-there is no `O_PATH`, as on macOS, each is opened for reading instead, so it
-needs read permission too; a search-only directory (mode `0111`) fails with a
-backend error there.
+there is no `O_PATH`, as on macOS, each is opened for reading instead,
+`base_dir` included, so it needs read permission too; a search-only directory
+(mode `0111`) fails with a backend error there.
 
 `file` covers Kubernetes Secret volumes, CSI-projected secrets, container
 secret mounts, and a Vault Agent sidecar templating to disk, so a

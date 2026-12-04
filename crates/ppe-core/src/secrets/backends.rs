@@ -156,10 +156,11 @@ impl FileSecretProvider {
     /// The component-by-component walk, used where there is no confined open
     /// or a seccomp filter refuses `openat2` with `EPERM`, holds one descriptor
     /// per component of the reference until the file is open. Where there is
-    /// no `O_PATH`, as on macOS, it also opens each directory for reading, so a
-    /// search-only directory (mode `0111`) fails with a backend error there; on
-    /// Linux the directories are opened as `O_PATH` handles and need only
-    /// search permission. `openat2` has neither requirement.
+    /// no `O_PATH`, as on macOS, it also opens each directory for reading,
+    /// `base_dir` included, so a search-only directory (mode `0111`) fails with
+    /// a backend error there; on Linux the directories are opened as `O_PATH`
+    /// handles and need only search permission. `openat2` has neither
+    /// requirement.
     ///
     /// The directory is opened per read rather than at build time because a
     /// projected mount may not exist yet when the factory runs, and so that a
