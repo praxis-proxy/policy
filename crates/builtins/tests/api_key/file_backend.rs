@@ -10,6 +10,22 @@ use praxis_policy_builtins::plugins::identity_api_key::{
     DirectoryError, FileDirectory, FileDirectoryConfig, KeyDirectory as _, PresentedKey,
 };
 
+/// How long a held task is watched for, to show it is waiting rather than done.
+///
+/// Bounded observation, not a deadline the work races: the task cannot finish
+/// until the test releases what it is held on, so the probe need only be long
+/// enough for the other tasks to run, and every passing run waits it out.
+const PENDING_PROBE: std::time::Duration = std::time::Duration::from_millis(200); // 200 ms
+
+/// The longest a request-path lookup may wait on a reload: the file backend's
+/// `RELOAD_WAIT`, which is private to it.
+const REQUEST_PATH_RELOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2); // 2 s
+
+/// Scheduling slack allowed on top of [`REQUEST_PATH_RELOAD_WAIT`].
+///
+/// Large enough for a loaded CI host, and well short of a wait that doubled.
+const RELOAD_WAIT_SLACK: std::time::Duration = std::time::Duration::from_millis(1_500); // 1.5 s
+
 /// The file backend reads no host services, so an empty carrier is honest
 /// about what it needs: nothing here should make a deployment declare
 /// `perform_http`.
@@ -449,4 +465,289 @@ fn the_backend_names_itself() {
     let directory = FileDirectory::new(config_for(file.path())).expect("the file loads");
 
     assert_eq!(directory.kind(), "file");
+}
+
+#[test]
+fn a_due_reload_runs_on_the_blocking_pool_not_the_async_worker() {
+    let runtime = single_blocking_thread_runtime();
+
+    runtime.block_on(async {
+        let file = RecordFile::write(&format!(
+            "keys:\n  - hash: \"{}\"\n    user: alice\n",
+            hash("sk-oai-secret")
+        ));
+        let directory = FileDirectory::new(
+            serde_yaml::from_str(&format!("path: {}\nrefresh_secs: 0", file.path()))
+                .expect("the backend config parses"),
+        )
+        .expect("the file loads");
+        let presented = PresentedKey::new(&b"sk-oai-secret"[..]);
+        let services = no_services();
+
+        let (squatter, release) = occupy_the_blocking_pool();
+
+        let mut due = Box::pin(directory.lookup(&presented, &services));
+        let first_poll = futures::poll!(&mut due);
+        assert!(
+            first_poll.is_pending(),
+            "the lookup that claims the due refresh must suspend on a queued blocking task. \
+             Reading and parsing the file inline would let this first poll run to completion \
+             on the async worker, stalling every other task on it for the whole read"
+        );
+
+        drop(release);
+        squatter.await.expect("the squatting task completes");
+
+        let found = due.await.expect("the lookup answers");
+        assert!(
+            found.is_some(),
+            "moving the reload off the worker must not change the answer"
+        );
+        assert_eq!(
+            directory.reload_attempts(),
+            1,
+            "the slot claim stays on the async side, so a due lookup records one reload attempt"
+        );
+    });
+}
+
+#[test]
+fn a_burst_after_an_idle_period_past_the_ceiling_waits_for_the_reload() {
+    let runtime = single_blocking_thread_runtime();
+
+    runtime.block_on(async {
+        let file = RecordFile::write(&format!(
+            "keys:\n  - hash: \"{}\"\n    user: alice\n",
+            hash("sk-oai-alice")
+        ));
+        let directory = std::sync::Arc::new(
+            FileDirectory::new(
+                serde_yaml::from_str(&format!(
+                    "path: {}\nrefresh_secs: 1\nmax_staleness_secs: 2",
+                    file.path()
+                ))
+                .expect("the backend config parses"),
+            )
+            .expect("the file loads"),
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+        file.rewrite(&format!(
+            "keys:\n  - hash: \"{}\"\n    user: alice\n  - hash: \"{}\"\n    user: bob\n",
+            hash("sk-oai-alice"),
+            hash("sk-oai-bob")
+        ));
+
+        let (squatter, release) = occupy_the_blocking_pool();
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..16_u32 {
+            let directory = std::sync::Arc::clone(&directory);
+            set.spawn(async move {
+                directory
+                    .lookup(&PresentedKey::new(&b"sk-oai-bob"[..]), &no_services())
+                    .await
+                    .map(|found| found.is_some())
+            });
+        }
+
+        let while_held = tokio::time::timeout(PENDING_PROBE, set.join_next()).await;
+        let reloads_while_held = directory.reload_attempts();
+
+        drop(release);
+        squatter.await.expect("the squatting task completes");
+
+        assert!(
+            matches!(while_held, Err(tokio::time::error::Elapsed { .. })),
+            "with the reload held off the blocking pool, no lookup in the burst may answer: past \
+             the ceiling each one waits for the in-flight reload rather than denying against the \
+             old records, got {while_held:?}"
+        );
+        assert_eq!(
+            reloads_while_held, 1,
+            "the first lookup claims the slot and queues the one reload, and the rest wait on it \
+             rather than start their own"
+        );
+
+        let mut outcomes = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            outcomes.push(joined.expect("the lookup task completes"));
+        }
+        assert!(
+            outcomes.len() == 16 && outcomes.iter().all(|outcome| matches!(outcome, Ok(true))),
+            "once the reload publishes, every waiting lookup must answer from it: bob exists only \
+             in the rewritten file, so a lookup answering from the old records would miss, and \
+             one that denied would be a directory failure: {outcomes:?}"
+        );
+        assert_eq!(
+            directory.reload_attempts(),
+            1,
+            "the waiting lookups must share the one reload rather than each run their own"
+        );
+    });
+}
+
+#[test]
+fn a_stalled_reload_past_the_ceiling_denies_rather_than_hanging() {
+    let runtime = single_blocking_thread_runtime();
+
+    runtime.block_on(async {
+        let file = RecordFile::write(&format!(
+            "keys:\n  - hash: \"{}\"\n    user: alice\n",
+            hash("sk-oai-alice")
+        ));
+        let directory = std::sync::Arc::new(
+            FileDirectory::new(
+                serde_yaml::from_str(&format!(
+                    "path: {}\nrefresh_secs: 1\nmax_staleness_secs: 1",
+                    file.path()
+                ))
+                .expect("the backend config parses"),
+            )
+            .expect("the file loads"),
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+        let (squatter, release) = occupy_the_blocking_pool();
+
+        let started = std::time::Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4_u32 {
+            let directory = std::sync::Arc::clone(&directory);
+            set.spawn(async move {
+                directory
+                    .lookup(&PresentedKey::new(&b"sk-oai-alice"[..]), &no_services())
+                    .await
+                    .map(|found| found.is_some())
+            });
+        }
+        let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut outcomes = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                outcomes.push(joined.expect("the lookup task completes"));
+            }
+            outcomes
+        })
+        .await;
+        let waited = started.elapsed();
+        let reloads_while_held = directory.reload_attempts();
+
+        drop(release);
+        squatter.await.expect("the squatting task completes");
+
+        let outcomes = outcomes
+            .expect("every lookup must answer within its bound rather than queue on the reload");
+        assert!(
+            waited <= REQUEST_PATH_RELOAD_WAIT.saturating_add(RELOAD_WAIT_SLACK),
+            "a lookup waits at most {REQUEST_PATH_RELOAD_WAIT:?} on a stalled reload, so all four \
+             answer within it plus scheduling slack: {waited:?}"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, Err(DirectoryError::Unavailable(_)))),
+            "past the ceiling with no replacement published, each lookup reports a directory \
+             failure: {outcomes:?}"
+        );
+        assert_eq!(
+            reloads_while_held, 1,
+            "the stalled reload keeps the refresh slot, so the lookups that gave up started no \
+             duplicate read"
+        );
+
+        let mut served = false;
+        for _ in 0..50_u32 {
+            if matches!(
+                directory
+                    .lookup(&PresentedKey::new(&b"sk-oai-alice"[..]), &no_services())
+                    .await,
+                Ok(Some(_))
+            ) {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            served,
+            "once the stalled reload runs, its records publish and lookups answer from them"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_reloads_read_parse_and_publish_one_at_a_time() {
+    let records: String = (0..2_000_u32)
+        .map(|n| {
+            format!(
+                "  - hash: \"{}\"\n    user: user-{n}\n",
+                hash(&format!("sk-oai-{n}"))
+            )
+        })
+        .collect();
+    let file = RecordFile::write(&format!("keys:\n{records}"));
+    let directory =
+        std::sync::Arc::new(FileDirectory::new(config_for(file.path())).expect("the file loads"));
+
+    let reloads: Vec<_> = std::iter::repeat_with(|| {
+        let directory = std::sync::Arc::clone(&directory);
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..5_u32 {
+                directory.reload().expect("the records stay valid");
+            }
+        })
+    })
+    .take(8)
+    .collect();
+    for reload in reloads {
+        reload.await.expect("the reload task completes");
+    }
+
+    assert_eq!(
+        directory.peak_concurrent_reloads(),
+        1,
+        "reloads must read, parse and publish one at a time: two that overlap can read opposite \
+         sides of a file replacement and publish in reverse order, restoring a revoked record \
+         and stamping it fresh"
+    );
+    assert_eq!(
+        directory.len(),
+        2_000,
+        "every reload published the whole file"
+    );
+}
+
+/// A current-thread runtime with exactly one blocking thread, so a test can
+/// occupy it and prove a reload waits for it rather than running inline.
+fn single_blocking_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .expect("the test runtime builds")
+}
+
+/// Hold the runtime's only blocking thread until the returned sender drops.
+///
+/// Returns once the thread is occupied, so a `spawn_blocking` queued after
+/// this call is provably unstarted rather than merely unfinished.
+///
+/// The release is a channel rather than a barrier because a failing assertion
+/// unwinds out of `block_on`, and dropping the runtime then waits for the
+/// blocking pool to drain. Unwinding drops the sender, which ends the `recv`
+/// and lets the thread go instead of hanging the test.
+fn occupy_the_blocking_pool() -> (tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let occupied = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let squatter = {
+        let occupied = std::sync::Arc::clone(&occupied);
+        tokio::task::spawn_blocking(move || {
+            occupied.wait();
+            let _ = released.recv();
+        })
+    };
+    occupied.wait();
+
+    (squatter, release)
 }
