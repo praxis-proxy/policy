@@ -46,8 +46,9 @@ async fn a_per_user_limit_allows_its_limit_and_then_denies_with_429() {
     for number in 1..=USER_LIMIT {
         let out = host.call(call(Persona::Alice, ALICE_ADDRESS)).await;
         assert!(
-            out.allowed(),
-            "Alice's call #{number} is within her limit: {:?}",
+            out.allowed() && out.violation.is_none(),
+            "Alice's call #{number} is within her limit and carries no rate-limit headers: \
+             {:?}",
             out.violation
         );
     }
@@ -60,27 +61,7 @@ async fn a_per_user_limit_allows_its_limit_and_then_denies_with_429() {
         Some(&json!(USER_LIMIT)),
         "the 429 reports the per-user limit"
     );
-    assert_eq!(
-        upstream_calls(&host),
-        usize::try_from(USER_LIMIT).expect("fits usize"),
-        "the upstream saw exactly the calls within the limit"
-    );
-    out.assert_no_leaks(&planted);
-}
-
-#[tokio::test]
-async fn a_429_carries_the_rate_limit_headers_and_an_allowed_call_none() {
-    let host = start(&fixtures::rate_limit()).await;
-    for number in 1..=USER_LIMIT {
-        let out = host.call(call(Persona::Alice, ALICE_ADDRESS)).await;
-        assert!(
-            out.violation.is_none(),
-            "allowed call #{number} carries no denial, so no rate-limit headers: {:?}",
-            out.violation
-        );
-    }
-    let out = host.call(call(Persona::Alice, ALICE_ADDRESS)).await;
-    assert_exceeded(&out, Stage::PostIdentityRateLimit);
+    // The engine's side of the contract only: the host renders these.
     let headers = out
         .detail(DETAIL_HTTP_HEADERS)
         .and_then(serde_json::Value::as_object)
@@ -110,6 +91,12 @@ async fn a_429_carries_the_rate_limit_headers_and_an_allowed_call_none() {
          {retry_after}"
     );
     assert_eq!(headers.len(), 3, "only the rate-limit headers: {headers:?}");
+    assert_eq!(
+        upstream_calls(&host),
+        usize::try_from(USER_LIMIT).expect("fits usize"),
+        "the upstream saw exactly the calls within the limit"
+    );
+    out.assert_no_leaks(&planted);
 }
 
 #[tokio::test]
