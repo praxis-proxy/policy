@@ -17,6 +17,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **API key file reloads.** The `identity/api-key` `file` provider now reads,
+  parses and publishes a reload under one lock, so two reloads straddling a
+  file replacement can no longer publish in reverse order and restore a revoked
+  key. The request-path reload runs on the blocking pool instead of the async
+  worker. After an idle period past `max_staleness_secs`, a burst of lookups
+  waits for the one in-flight reload, at most two seconds, rather than denying
+  as `auth.directory_unavailable` against the records it is about to replace.
+  ([#347](https://github.com/praxis-proxy/policy/issues/347))
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
