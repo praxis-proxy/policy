@@ -5,7 +5,7 @@
 //! the edge limit runs before identity, the per-user limit after it, and
 //! each counts once per call.
 
-use praxis_policy::praxis_policy_apl_cmf::constants::DETAIL_HTTP_STATUS;
+use praxis_policy::praxis_policy_apl_cmf::constants::{DETAIL_HTTP_HEADERS, DETAIL_HTTP_STATUS};
 use praxis_policy_builtins::plugins::ratelimit::{CODE_EXCEEDED, CODE_MISSING_ATTRIBUTE};
 use praxis_policy_test_utils::fixtures::{
     self, DIRECTORY_LIMIT, EDGE_LIMIT, USER_LIMIT, rate_limit_with,
@@ -69,6 +69,50 @@ async fn a_per_user_limit_allows_its_limit_and_then_denies_with_429() {
 }
 
 #[tokio::test]
+async fn a_429_carries_the_rate_limit_headers_and_an_allowed_call_none() {
+    let host = start(&fixtures::rate_limit()).await;
+    for number in 1..=USER_LIMIT {
+        let out = host.call(call(Persona::Alice, ALICE_ADDRESS)).await;
+        assert!(
+            out.violation.is_none(),
+            "allowed call #{number} carries no denial, so no rate-limit headers: {:?}",
+            out.violation
+        );
+    }
+    let out = host.call(call(Persona::Alice, ALICE_ADDRESS)).await;
+    assert_exceeded(&out, Stage::PostIdentityRateLimit);
+    let headers = out
+        .detail(DETAIL_HTTP_HEADERS)
+        .and_then(serde_json::Value::as_object)
+        .expect("the 429 carries headers for the host to render");
+    assert_eq!(
+        headers.get("X-RateLimit-Limit"),
+        Some(&json!(format!("{USER_LIMIT}, {USER_LIMIT};w=60"))),
+        "the limit is the per-user quota policy"
+    );
+    assert_eq!(
+        headers.get("X-RateLimit-Remaining"),
+        Some(&json!("0")),
+        "nothing remains on denial"
+    );
+    let reset: u64 = headers
+        .get("X-RateLimit-Reset")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| value.parse().ok())
+        .expect("the reset is whole seconds");
+    let retry_after = out
+        .detail("retry_after_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .expect("Retry-After's source is kept");
+    assert!(
+        reset <= retry_after && retry_after <= 60,
+        "the reset is the counter's expiry, at most the rounded-up retry: {reset} vs \
+         {retry_after}"
+    );
+    assert_eq!(headers.len(), 3, "only the rate-limit headers: {headers:?}");
+}
+
+#[tokio::test]
 async fn one_subject_exhausting_its_limit_leaves_another_untouched() {
     let host = start(&fixtures::rate_limit()).await;
     for _ in 0..USER_LIMIT {
@@ -109,6 +153,12 @@ async fn the_edge_limit_runs_before_identity() {
     let planted = planted(&call);
     let out = host.call(call).await;
     assert_exceeded(&out, Stage::PreIdentityRateLimit);
+    assert_eq!(
+        out.detail(DETAIL_HTTP_HEADERS)
+            .and_then(|headers| headers.get("X-RateLimit-Limit")),
+        Some(&json!(format!("{EDGE_LIMIT}, {EDGE_LIMIT};w=60"))),
+        "a pre-identity 429 carries the edge limit's headers"
+    );
     assert_eq!(
         upstream_calls(&host),
         0,
