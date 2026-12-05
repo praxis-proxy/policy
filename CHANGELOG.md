@@ -44,6 +44,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
   so a caller can still retire the refused credential. Neither is retried.
 
+### Fixed
+
+- **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
+  declares a `kid` now verifies tokens whose header names that `kid`; they
+  were denied as `auth.unknown_kid`. Tokens without a `kid` still verify, and
+  any other `kid` is still refused.
+  ([#190](https://github.com/praxis-proxy/policy/issues/190))
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

@@ -331,6 +331,10 @@ pub enum DecodingKeySource {
     },
 
     /// Inline JWK (JSON Web Key) — full JWK structure as JSON.
+    ///
+    /// Verifies tokens whose header carries no `kid`. When the JWK declares a
+    /// `kid`, tokens naming that `kid` verify too; any other `kid` is refused
+    /// as `auth.unknown_kid`.
     Jwk {
         /// The key as an inline JWK.
         jwk: serde_json::Value,
@@ -487,11 +491,11 @@ impl DecodingKeySource {
     /// [`build_async`] for those. Returns a string error so callers
     /// can wrap into `PluginError::Config` with context.
     ///
-    /// Inline sources have no `kid` context, so the resulting store
+    /// Inline sources have no JWKS context, so the resulting store
     /// has a single `fallback` entry usable for any token whose
-    /// header omits `kid`. Tokens that DO carry a `kid` against an
-    /// inline source resolve to `auth.unknown_kid` at verify time —
-    /// the JWKS spec is the source of truth for which kids exist.
+    /// header omits `kid`. An inline JWK that declares its own `kid`
+    /// also serves tokens carrying that `kid`. Any other `kid`
+    /// resolves to `auth.unknown_kid` at verify time.
     ///
     /// [`build_async`]: Self::build_async
     /// # Errors
@@ -503,13 +507,14 @@ impl DecodingKeySource {
     ///
     /// [`build_async`]: Self::build_async
     pub fn build(&self) -> Result<KeyStore, String> {
-        let key = match self {
-            Self::Pem { pem } => build_from_pem_bytes(pem.as_bytes(), "inline PEM")?,
+        let (key, kid) = match self {
+            Self::Pem { pem } => (build_from_pem_bytes(pem.as_bytes(), "inline PEM")?, None),
             Self::PemFile { path } => {
                 let bytes = std::fs::read(path).map_err(|e| {
                     format!("decoding-key file '{}' unreadable: {e}", path.display())
                 })?;
-                build_from_pem_bytes(&bytes, &format!("file '{}'", path.display()))?
+                let key = build_from_pem_bytes(&bytes, &format!("file '{}'", path.display()))?;
+                (key, None)
             },
             Self::Jwk { jwk } => build_from_jwk_value(jwk)?,
             Self::JwksUrl { url, .. } => {
@@ -518,11 +523,18 @@ impl DecodingKeySource {
                 ));
             },
             Self::OidcDiscovery(_) => return Err(OIDC_DISCOVERY_NEEDS_ISSUER.to_owned()),
-            Self::Secret { secret } => DecodingKey::from_secret(secret.as_bytes())
-                .map_err(|e| format!("shared secret not usable: {e}"))?,
+            Self::Secret { secret } => {
+                let key = DecodingKey::from_secret(secret.as_bytes())
+                    .map_err(|e| format!("shared secret not usable: {e}"))?;
+                (key, None)
+            },
         };
         check_key(&key)?;
-        Ok(KeyStore::single_fallback(key))
+        let store = KeyStore::single_fallback(key);
+        Ok(match kid {
+            Some(kid) => store.with_fallback_kid(kid),
+            None => store,
+        })
     }
 
     /// Asynchronously resolve the source into a [`KeyStore`] —
@@ -1029,10 +1041,16 @@ fn check_key(key: &DecodingKey) -> Result<(), String> {
     Ok(())
 }
 
-fn build_from_jwk_value(jwk: &serde_json::Value) -> Result<DecodingKey, String> {
+/// The key an inline JWK describes, and the `kid` it declares for itself.
+///
+/// An empty `kid` is treated as absent, as the JWKS path treats it: no token
+/// should select a key by naming the empty string.
+fn build_from_jwk_value(jwk: &serde_json::Value) -> Result<(DecodingKey, Option<String>), String> {
     let parsed: jsonwebtoken::jwk::Jwk =
         serde_json::from_value(jwk.clone()).map_err(|e| format!("JWK is not well-formed: {e}"))?;
-    DecodingKey::from_jwk(&parsed).map_err(|e| format!("JWK not usable: {e}"))
+    let key = DecodingKey::from_jwk(&parsed).map_err(|e| format!("JWK not usable: {e}"))?;
+    let kid = parsed.common.key_id.filter(|kid| !kid.is_empty());
+    Ok((key, kid))
 }
 
 /// What a JWKS fetch came back with.
@@ -1761,6 +1779,49 @@ mod tests {
             jwk: json!({ "kty": "RSA", "n": "!!!", "e": "AQAB" }),
         };
         assert!(src.build().is_err(), "a malformed JWK must not build");
+    }
+
+    #[test]
+    fn an_inline_jwk_serves_its_own_kid_and_tokens_without_one() {
+        let store = DecodingKeySource::Jwk { jwk: rsa_jwk() }.build().unwrap();
+
+        assert!(
+            store.select(Some("k1")).is_some(),
+            "a token naming the JWK's own kid must select it"
+        );
+        assert!(
+            store.select(None).is_some(),
+            "a token without a kid keeps selecting the inline key"
+        );
+        assert!(
+            store.select(Some("k2")).is_none(),
+            "any other kid must miss rather than fall back"
+        );
+        assert_eq!(store.len(), 1, "one inline key is still one key");
+    }
+
+    #[test]
+    fn an_inline_jwk_without_a_usable_kid_serves_only_tokens_without_one() {
+        let mut without = rsa_jwk();
+        without.as_object_mut().unwrap().remove("kid");
+        let mut empty = rsa_jwk();
+        empty["kid"] = json!("");
+
+        for jwk in [without, empty] {
+            let store = DecodingKeySource::Jwk { jwk }.build().unwrap();
+            assert!(
+                store.select(None).is_some(),
+                "a token without a kid selects the inline key"
+            );
+            assert!(
+                store.select(Some("k1")).is_none(),
+                "a key that names no kid serves no kid"
+            );
+            assert!(
+                store.select(Some("")).is_none(),
+                "an empty kid names no key"
+            );
+        }
     }
 
     /// Only `JwksUrl` refreshes. A non-zero interval on any other source would
