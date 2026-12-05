@@ -830,12 +830,11 @@ Omitting `scheme_prefix` deliberately produces the bare `X-API-Key` value.
 | `cache.max_entries` | Maximum entries when enabled; default `10000`. |
 
 > **Praxis host compatibility:** `RawDelegatedToken` carries the exact
-> `outbound_prefix`, and this repository's reference host honors it. The
-> separately maintained Praxis proxy filter currently hard-codes `Bearer`
-> followed by a space when attaching delegated tokens. Bare values and prefixes
-> such as `token` followed by a space are therefore deferred until that consumer
-> reads `outbound_prefix`; do not deploy those configurations through the
-> Praxis filter yet.
+> `outbound_prefix`, set from `scheme_prefix` by both `delegator/vault` and
+> `delegator/oauth`. This repository's reference host and the Praxis policy
+> filter from Praxis v0.8.0 write it in front of the token. Earlier Praxis
+> releases always write `Bearer` followed by a space, so bare values and other
+> schemes such as `token` need Praxis v0.8.0 or later.
 
 #### Vault delegation denial codes
 
