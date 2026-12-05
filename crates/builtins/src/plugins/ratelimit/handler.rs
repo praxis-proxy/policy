@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use limitador::RateLimiter;
-use limitador::counter::Counter;
 use limitador::limit::{Context, Expression, Limit, Namespace, Predicate};
+use limitador::{CheckResult, RateLimiter};
 use limitador_cel::{Context as CelContext, ExecutionError, Value};
 use praxis_policy_apl_cmf::constants::{
-    BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_METHOD, BAG_SUBJECT_ID, DETAIL_HTTP_STATUS,
+    BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_METHOD, BAG_SUBJECT_ID, DETAIL_HTTP_HEADERS,
+    DETAIL_HTTP_STATUS,
 };
 use praxis_policy_apl_cmf::{BagBuilder, capability_namespaces, known_read_capabilities};
 use praxis_policy_core::CryptoError;
@@ -36,7 +37,9 @@ use super::config::{
 // -----------------------------------------------------------------------------
 
 /// The request exceeded a limit. HTTP 429, with `retry_after_seconds`,
-/// `limit`, `remaining` and `window_seconds` in `details`.
+/// `limit`, `remaining` and `window_seconds` in `details`, and
+/// `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
+/// under `http.headers`.
 pub const CODE_EXCEEDED: &str = "ratelimit.exceeded";
 
 /// The limiter could not check the request. HTTP 503.
@@ -436,35 +439,12 @@ impl RateLimit {
 
     /// Deny an over-limit request with the client-safe view of its most
     /// restrictive counter, keeping the limit's identity in the log.
-    fn deny_exceeded(&self, counters: &[Counter], limit_name: Option<&str>) -> PluginViolation {
-        let mut details = HashMap::from([(
-            DETAIL_HTTP_STATUS.to_owned(),
-            serde_json::json!(STATUS_TOO_MANY_REQUESTS),
-        )]);
-        if let Some(counter) = most_restrictive(counters) {
-            let window = counter.limit().seconds();
-            let remaining = counter.remaining().unwrap_or_else(|| counter.max_value());
-            let retry_after = counter
-                .expires_in()
-                .map_or(window, ceil_seconds)
-                .clamp(1, window.max(1));
-            details.extend([
-                (
-                    DETAIL_RETRY_AFTER_SECONDS.to_owned(),
-                    serde_json::json!(retry_after),
-                ),
-                (
-                    DETAIL_LIMIT.to_owned(),
-                    serde_json::json!(counter.max_value()),
-                ),
-                (DETAIL_REMAINING.to_owned(), serde_json::json!(remaining)),
-                (DETAIL_WINDOW_SECONDS.to_owned(), serde_json::json!(window)),
-            ]);
-        }
+    fn deny_exceeded(&self, result: &mut CheckResult) -> PluginViolation {
+        let details = exceeded_details(result);
         tracing::debug!(
             plugin = %self.config.name,
             namespace = self.namespace.as_ref(),
-            limit_name,
+            limit_name = result.limit_name.as_deref(),
             "ratelimit: request exceeded a limit",
         );
         PluginViolation::new(CODE_EXCEEDED, "request rate limit exceeded")
@@ -524,19 +504,21 @@ impl RateLimit {
         }
         // Limitador's in-memory check and update are separate operations. Serialize them
         // across this plugin instance so concurrent requests cannot exceed the limit.
-        let _guard = self.check_lock.lock().await;
-        // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
-        // here so it denies instead of reaching the executor, where `on_error:
-        // ignore` would admit the request. The limiter's locks are released
-        // before conditions run, so no state is left poisoned.
-        let checked = catch_unwind(AssertUnwindSafe(|| {
-            self.limiter
-                .check_rate_limited_and_update(&self.namespace, &context, 1)
-        }));
+        // The result owns its counters, so the lock is released before a denial is
+        // built.
+        let checked = {
+            let _guard = self.check_lock.lock().await;
+            // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
+            // here so it denies instead of reaching the executor, where `on_error:
+            // ignore` would admit the request. The limiter's locks are released
+            // before conditions run, so no state is left poisoned.
+            catch_unwind(AssertUnwindSafe(|| {
+                self.limiter
+                    .check_rate_limited_and_update(&self.namespace, &context, 1)
+            }))
+        };
         match checked {
-            Ok(Ok(result)) if result.limited => {
-                Err(self.deny_exceeded(&result.counters, result.limit_name.as_deref()))
-            },
+            Ok(Ok(mut result)) if result.limited => Err(self.deny_exceeded(&mut result)),
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => Err(self.deny_check_failed(&error)),
             Err(_) => Err(self.deny_check_failed(&"Limitador condition evaluation panicked")),
@@ -596,15 +578,47 @@ fn with_status(violation: PluginViolation, status: i64) -> PluginViolation {
         .with_proto_error_code(status)
 }
 
-/// The counter a client waits longest on: least remaining, then latest reset,
-/// so `retry_after_seconds` is when every exhausted counter allows again.
-fn most_restrictive(counters: &[Counter]) -> Option<&Counter> {
-    counters.iter().min_by_key(|counter| {
+/// The client-safe `details` of a 429, all describing the counter a client
+/// waits longest on: least remaining, then latest reset, so
+/// `retry_after_seconds` is when every exhausted counter allows again.
+///
+/// The `http.headers` are Limitador's draft-03 `X-RateLimit-*` set, forwarded
+/// as built. Limitador picks the counter with a stable sort on remaining
+/// alone, so ordering by latest reset first makes its pick the same counter
+/// as the other fields. It omits `X-RateLimit-Reset` for a counter without a
+/// TTL rather than inventing one.
+fn exceeded_details(result: &mut CheckResult) -> HashMap<String, serde_json::Value> {
+    result
+        .counters
+        .sort_by_key(|counter| Reverse(counter.expires_in().unwrap_or_else(|| counter.window())));
+    let headers = result.response_header();
+    let mut details = HashMap::from([(
+        DETAIL_HTTP_STATUS.to_owned(),
+        serde_json::json!(STATUS_TOO_MANY_REQUESTS),
+    )]);
+    let Some(counter) = result.counters.first() else {
+        return details;
+    };
+    let window = counter.limit().seconds();
+    let remaining = counter.remaining().unwrap_or_else(|| counter.max_value());
+    let retry_after = counter
+        .expires_in()
+        .map_or(window, ceil_seconds)
+        .clamp(1, window.max(1));
+    details.extend([
         (
-            counter.remaining().unwrap_or_else(|| counter.max_value()),
-            std::cmp::Reverse(counter.expires_in().unwrap_or_else(|| counter.window())),
-        )
-    })
+            DETAIL_RETRY_AFTER_SECONDS.to_owned(),
+            serde_json::json!(retry_after),
+        ),
+        (
+            DETAIL_LIMIT.to_owned(),
+            serde_json::json!(counter.max_value()),
+        ),
+        (DETAIL_REMAINING.to_owned(), serde_json::json!(remaining)),
+        (DETAIL_WINDOW_SECONDS.to_owned(), serde_json::json!(window)),
+        (DETAIL_HTTP_HEADERS.to_owned(), serde_json::json!(headers)),
+    ]);
+    details
 }
 
 fn ceil_seconds(duration: Duration) -> u64 {
@@ -723,4 +737,102 @@ pub(super) fn config_error(name: &str, message: impl Display) -> Box<PluginError
         message: format!("plugin '{name}': {message}"),
     }
     .boxed()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests inspect the denial details"
+)]
+mod tests {
+    use std::time::Duration;
+
+    use limitador::CheckResult;
+    use limitador::counter::Counter;
+    use limitador::limit::{Context, Limit};
+    use praxis_policy_apl_cmf::constants::DETAIL_HTTP_HEADERS;
+
+    use super::{DETAIL_LIMIT, DETAIL_REMAINING, DETAIL_RETRY_AFTER_SECONDS, exceeded_details};
+
+    fn exhausted(max: u64, seconds: u64, expires_in: Option<Duration>) -> Counter {
+        let limit = Limit::new("unit", max, seconds, Vec::new(), Vec::new());
+        let mut counter = Counter::new(limit, &Context::default())
+            .expect("a limit without variables resolves")
+            .expect("a limit without variables has a counter");
+        counter.set_remaining(0);
+        if let Some(duration) = expires_in {
+            counter.set_expires_in(duration);
+        }
+        counter
+    }
+
+    fn limited(counters: Vec<Counter>) -> CheckResult {
+        CheckResult {
+            limited: true,
+            counters,
+            limit_name: None,
+        }
+    }
+
+    #[test]
+    fn a_denial_with_a_ttl_carries_all_three_headers() {
+        let details = exceeded_details(&mut limited(vec![exhausted(
+            10,
+            60,
+            Some(Duration::from_millis(42_500)),
+        )]));
+
+        assert_eq!(
+            details[DETAIL_HTTP_HEADERS],
+            serde_json::json!({
+                "X-RateLimit-Limit": "10, 10;w=60",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "42",
+            }),
+            "the reset is the counter's expiry, not its 60-second window"
+        );
+        assert_eq!(
+            details[DETAIL_RETRY_AFTER_SECONDS],
+            serde_json::json!(43),
+            "`Retry-After` still rounds the expiry up"
+        );
+    }
+
+    #[test]
+    fn a_denial_without_a_ttl_omits_the_reset_header() {
+        let details = exceeded_details(&mut limited(vec![exhausted(10, 60, None)]));
+
+        assert_eq!(
+            details[DETAIL_HTTP_HEADERS],
+            serde_json::json!({
+                "X-RateLimit-Limit": "10, 10;w=60",
+                "X-RateLimit-Remaining": "0",
+            }),
+            "a counter with no TTL has no reset, and none is invented"
+        );
+        assert_eq!(details[DETAIL_LIMIT], serde_json::json!(10));
+        assert_eq!(details[DETAIL_REMAINING], serde_json::json!(0));
+        assert_eq!(
+            details[DETAIL_RETRY_AFTER_SECONDS],
+            serde_json::json!(60),
+            "`Retry-After` keeps its window fallback"
+        );
+    }
+
+    #[test]
+    fn tied_counters_report_the_one_that_resets_last() {
+        let details = exceeded_details(&mut limited(vec![
+            exhausted(5, 1, Some(Duration::from_millis(400))),
+            exhausted(1, 3600, Some(Duration::from_secs(1800))),
+        ]));
+
+        assert_eq!(
+            details[DETAIL_HTTP_HEADERS]["X-RateLimit-Reset"],
+            serde_json::json!("1800"),
+            "the headers and `Retry-After` describe the same counter: {details:?}"
+        );
+        assert_eq!(details[DETAIL_RETRY_AFTER_SECONDS], serde_json::json!(1800));
+        assert_eq!(details[DETAIL_LIMIT], serde_json::json!(1));
+    }
 }
