@@ -504,15 +504,19 @@ impl RateLimit {
         }
         // Limitador's in-memory check and update are separate operations. Serialize them
         // across this plugin instance so concurrent requests cannot exceed the limit.
-        let _guard = self.check_lock.lock().await;
-        // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
-        // here so it denies instead of reaching the executor, where `on_error:
-        // ignore` would admit the request. The limiter's locks are released
-        // before conditions run, so no state is left poisoned.
-        let checked = catch_unwind(AssertUnwindSafe(|| {
-            self.limiter
-                .check_rate_limited_and_update(&self.namespace, &context, 1)
-        }));
+        // The result owns its counters, so the lock is released before a denial is
+        // built.
+        let checked = {
+            let _guard = self.check_lock.lock().await;
+            // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
+            // here so it denies instead of reaching the executor, where `on_error:
+            // ignore` would admit the request. The limiter's locks are released
+            // before conditions run, so no state is left poisoned.
+            catch_unwind(AssertUnwindSafe(|| {
+                self.limiter
+                    .check_rate_limited_and_update(&self.namespace, &context, 1)
+            }))
+        };
         match checked {
             Ok(Ok(mut result)) if result.limited => Err(self.deny_exceeded(&mut result)),
             Ok(Ok(_)) => Ok(()),
