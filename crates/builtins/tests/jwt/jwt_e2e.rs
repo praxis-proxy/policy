@@ -90,6 +90,53 @@ fn resolver_plugin_config_for_query_param(name: &str) -> PluginConfig {
     cfg
 }
 
+/// The test key as an inline `decoding_key: { kind: jwk }` declaring `kid`.
+fn inline_jwk_plugin_config(kid: &str) -> PluginConfig {
+    use base64::Engine as _;
+    use rsa::pkcs8::DecodePublicKey as _;
+    use rsa::traits::PublicKeyParts as _;
+
+    let public = rsa::RsaPublicKey::from_public_key_pem(&common::keypair().public_pem)
+        .expect("the test public PEM parses");
+    let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    plugin_config(json!({
+        "claim_mapper": "standard",
+        "trusted_issuers": [{
+            "issuer": TEST_ISSUER,
+            "audiences": [TEST_AUDIENCE],
+            "algorithms": ["RS256"],
+            "decoding_key": {
+                "kind": "jwk",
+                "jwk": {
+                    "kty": "RSA",
+                    "kid": kid,
+                    "n": b64(public.n().to_bytes_be()),
+                    "e": b64(public.e().to_bytes_be()),
+                },
+            },
+            "leeway_seconds": 60,
+        }],
+    }))
+}
+
+/// A valid token for alice, signed by the test key, with `kid` in its header.
+fn mint_with_kid(kid: Option<&str>) -> String {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = kid.map(ToOwned::to_owned);
+    let key = EncodingKey::from_rsa_pem(common::keypair().private_pem.as_bytes())
+        .expect("build EncodingKey from the test private PEM");
+    let claims = json!({
+        "sub": "alice",
+        "iss": TEST_ISSUER,
+        "aud": TEST_AUDIENCE,
+        "exp": now_unix() + 300,
+        "iat": now_unix(),
+    });
+    encode(&header, &claims, &key).expect("sign JWT")
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -472,6 +519,37 @@ async fn missing_iss_rejects() {
     assert!(!result.continue_processing);
     let v = result.violation.expect("rejection should surface");
     assert_eq!(v.code, "auth.malformed_credential");
+}
+
+#[tokio::test]
+async fn an_inline_jwk_accepts_its_own_kid_and_no_kid_but_no_other_kid() {
+    let cfg = inline_jwk_plugin_config("k1");
+
+    for kid in [Some("k1"), None] {
+        let result = invoke(cfg.clone(), mint_with_kid(kid), TokenSource::Bearer).await;
+        assert!(
+            result.continue_processing,
+            "token kid {kid:?} must resolve: violation = {:?}",
+            result.violation,
+        );
+        let identity =
+            IdentityPayload::from_pipeline_result(&result).expect("payload should be present");
+        assert_eq!(
+            identity.subject.as_ref().and_then(|s| s.id.as_deref()),
+            Some("alice"),
+            "token kid {kid:?}"
+        );
+    }
+
+    let result = invoke(cfg, mint_with_kid(Some("k2")), TokenSource::Bearer).await;
+    assert!(
+        !result.continue_processing,
+        "a kid the JWK does not declare must not resolve"
+    );
+    assert_eq!(
+        result.violation.expect("rejection should surface").code,
+        "auth.unknown_kid"
+    );
 }
 
 #[tokio::test]
