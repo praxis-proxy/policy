@@ -61,6 +61,16 @@ pub struct OAuthDelegatorConfig {
     #[serde(default = "default_outbound_header")]
     pub default_outbound_header: String,
 
+    /// Exact text the consuming host writes before the minted token in
+    /// `default_outbound_header`. The default, `"Bearer "`, is the
+    /// [RFC 6750 Section 2.1] presentation. Set `""` for a downstream that
+    /// expects the bare token, such as an `X-Api-Key` header, or another
+    /// scheme followed by its space, such as `"token "`.
+    ///
+    /// [RFC 6750 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc6750#section-2.1
+    #[serde(default = "default_scheme_prefix")]
+    pub scheme_prefix: String,
+
     /// Explicitly allow `http://` for `token_endpoint`. By default,
     /// the constructor rejects non-https URLs because the
     /// token-exchange POST sends `client_id:client_secret` and the
@@ -177,6 +187,10 @@ fn default_outbound_header() -> String {
     "Authorization".to_owned()
 }
 
+fn default_scheme_prefix() -> String {
+    "Bearer ".to_owned()
+}
+
 impl OAuthDelegatorConfig {
     /// Helper used by the constructor — exposed for tests.
     pub fn timeout(&self) -> Duration {
@@ -246,6 +260,10 @@ mod tests {
         assert_eq!(cfg.client_id, "gateway");
         assert_eq!(cfg.timeout_seconds, 5);
         assert_eq!(cfg.default_outbound_header, "Authorization");
+        assert_eq!(
+            cfg.scheme_prefix, "Bearer ",
+            "an unset prefix keeps the RFC 6750 presentation"
+        );
         // actor_token_type defaults to the JWT token-type URN (the
         // actor is almost always a JWT-SVID); only used when the
         // payload carries a non-empty actor_token.
@@ -256,6 +274,21 @@ mod tests {
             cfg.workload_assertion_type,
             "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe"
         );
+    }
+
+    #[test]
+    fn scheme_prefix_accepts_a_bare_token_and_other_schemes() {
+        for prefix in ["", "token ", "Bearer "] {
+            let raw = json!({
+                "token_endpoint": "https://auth.example.com/oauth/token",
+                "client_id": "gateway",
+                "client_secret_source": { "kind": "literal", "secret": "dev-only" },
+                "default_outbound_header": "X-Api-Key",
+                "scheme_prefix": prefix,
+            });
+            let cfg: OAuthDelegatorConfig = serde_json::from_value(raw).unwrap();
+            assert_eq!(cfg.scheme_prefix, prefix, "the prefix is kept exactly");
+        }
     }
 
     #[test]
