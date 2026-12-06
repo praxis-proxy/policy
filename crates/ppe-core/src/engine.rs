@@ -1215,10 +1215,20 @@ pub struct PolicyEngine {
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
 
-    /// `shutdown` calls in flight. Each closes background admission, and
+    /// Where `shutdown` stands. Each call closes background admission, and
     /// the lock makes the last one out the one that decides whether it
     /// reopens.
-    shutdowns_in_flight: Mutex<usize>,
+    shutdown_state: Mutex<ShutdownState>,
+}
+
+/// What the `shutdown` calls on one engine have done since it was last
+/// initialized.
+#[derive(Default)]
+struct ShutdownState {
+    /// Calls in flight.
+    in_flight: usize,
+    /// One of them got as far as shutting plugins down.
+    teardown_begun: bool,
 }
 
 /// Fold top-level `groups:` into the internal bundle store and validate, the
@@ -1833,33 +1843,40 @@ fn refuse_fire_and_forget<'a>(
 /// Background admission closed for one [`PolicyEngine::shutdown`] call.
 ///
 /// A shutdown that completes leaves the engine uninitialized, and the next
-/// successful `initialize` reopens admission. One dropped part-way leaves the
-/// engine initialized, where `initialize` is a no-op, so admission has to
-/// reopen here or fire-and-forget work would be refused for good. It waits for
-/// the last shutdown in flight, so it never reopens under another's drain.
+/// successful `initialize` reopens admission. One dropped while it drains
+/// leaves the engine initialized and untouched, where `initialize` is a no-op,
+/// so admission has to reopen here or fire-and-forget work would be refused
+/// for good. It waits for the last shutdown in flight, so it never reopens
+/// under another's drain.
+///
+/// One dropped after [`Self::begin_teardown`] leaves admission closed: a
+/// callback admitted then could run against a plugin already shut down.
 struct ShutdownAdmission<'a>(&'a PolicyEngine);
 
 impl<'a> ShutdownAdmission<'a> {
     fn close(engine: &'a PolicyEngine) -> Self {
-        let mut in_flight = engine
-            .shutdowns_in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *in_flight = in_flight.saturating_add(1);
+        let mut state = engine.lock_shutdown_state();
+        state.in_flight = state.in_flight.saturating_add(1);
+        drop(state);
         engine.task_tracker.close();
         Self(engine)
+    }
+
+    /// Record that plugins are about to be shut down, which only a completed
+    /// shutdown followed by a successful `initialize` undoes.
+    fn begin_teardown(&self) {
+        self.0.lock_shutdown_state().teardown_begun = true;
     }
 }
 
 impl Drop for ShutdownAdmission<'_> {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .0
-            .shutdowns_in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *in_flight = in_flight.saturating_sub(1);
-        if *in_flight == 0 && self.0.initialized.load(Ordering::Acquire) {
+        let mut state = self.0.lock_shutdown_state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0
+            && !state.teardown_begun
+            && self.0.initialized.load(Ordering::Acquire)
+        {
             self.0.task_tracker.reopen();
         }
     }
@@ -1925,7 +1942,7 @@ impl PolicyEngine {
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
-            shutdowns_in_flight: Mutex::new(0),
+            shutdown_state: Mutex::default(),
         }
     }
 
@@ -3450,6 +3467,7 @@ impl PolicyEngine {
             if !self.initialized.load(Ordering::Acquire) {
                 self.initialized_on_caller_thread
                     .store(on_caller_thread, Ordering::Release);
+                self.lock_shutdown_state().teardown_begun = false;
                 self.task_tracker.reopen();
                 self.initialized.store(true, Ordering::Release);
             }
@@ -3571,6 +3589,12 @@ impl PolicyEngine {
         }
     }
 
+    fn lock_shutdown_state(&self) -> std::sync::MutexGuard<'_, ShutdownState> {
+        self.shutdown_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Shutdown all registered plugins.
     ///
     /// Calls `plugin.shutdown()` on each registered plugin in reverse
@@ -3579,8 +3603,11 @@ impl PolicyEngine {
     /// Fire-and-forget work already accepted is drained before any plugin is
     /// torn down, and a concurrent dispatch admits no more of it from then
     /// on. Dropping this future before it completes leaves the engine
-    /// initialized and admitting fire-and-forget work again; plugins it had
-    /// already shut down stay shut down, so call it again to finish. When
+    /// initialized. Dropped while it was still draining, it has shut nothing
+    /// down and fire-and-forget work is admitted again. Dropped later, some
+    /// plugins are already shut down and stay so: fire-and-forget work stays
+    /// refused, and the engine is not usable until this is called again and
+    /// completes. When
     /// this returns the engine is uninitialized: call
     /// [`Self::initialize`] or [`Self::initialize_blocking`] on the same
     /// instance before invoking it again. That successful initialization
@@ -3597,8 +3624,9 @@ impl PolicyEngine {
         // plugin being alive (or the runtime being up) get cancelled
         // mid-flight. Admission closes first, so no dispatch racing this
         // call can start a callback against a plugin being torn down.
-        let _admission = ShutdownAdmission::close(self);
+        let admission = ShutdownAdmission::close(self);
         self.task_tracker.wait().await;
+        admission.begin_teardown();
 
         let snapshot = self.load_runtime();
         for name in snapshot.registry.plugin_names() {
@@ -8060,6 +8088,75 @@ plugins:
             "the callback dispatched after the cancelled shutdown must run"
         );
         assert!(!mgr.is_initialized(), "the second shutdown completes");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_shutdown_cancelled_after_a_plugin_shut_down_keeps_admission_closed() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let releases = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+        let mgr = PolicyEngine::default();
+        for (name, release) in ["stalling-a", "stalling-b"].into_iter().zip(&releases) {
+            let config = make_config(name, 10, PluginMode::FireAndForget);
+            let plugin = Arc::new(SecondShutdownStalls {
+                cfg: config.clone(),
+                shutdowns: Arc::clone(&shutdowns),
+                resume: Arc::clone(&resume),
+            });
+            let handler = Arc::new(HeldFafHandler {
+                calls: &CALLS,
+                release: Arc::clone(release),
+            });
+            mgr.register_raw::<TestHook>(plugin, config, handler)
+                .unwrap();
+        }
+        mgr.initialize().await.unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), mgr.shutdown())
+            .await
+            .is_err();
+        let shut_down_before_cancel = shutdowns.load(Ordering::SeqCst);
+        let still_initialized = mgr.is_initialized();
+
+        let reinitialized = mgr.initialize().await;
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let (_result, background) = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        let admitted = background.len();
+        mgr.shutdown().await;
+        let finished = !mgr.is_initialized();
+        mgr.initialize().await.unwrap();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let (_result, background) = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        let admitted_after_restart = background.len();
+        for release in &releases {
+            release.notify_one();
+        }
+        let errors = background.wait_for_background_tasks().await;
+
+        assert!(cancelled, "the second plugin holds the teardown open");
+        assert_eq!(
+            shut_down_before_cancel, 2,
+            "one plugin finished shutting down and the other had started"
+        );
+        assert!(still_initialized, "a cancelled shutdown does not finish");
+        assert!(reinitialized.is_ok(), "got {reinitialized:?}");
+        assert_eq!(
+            admitted, 0,
+            "no callback may be admitted against a plugin already shut down"
+        );
+        assert!(finished, "the second shutdown completes");
+        assert_eq!(
+            admitted_after_restart, 2,
+            "a completed shutdown and a fresh initialize admit callbacks again"
+        );
+        assert!(errors.is_empty(), "the callbacks ran cleanly: {errors:?}");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "only those two ran");
     }
 
     #[cfg(feature = "tokio")]
@@ -15949,6 +16046,31 @@ routes:
 
         async fn shutdown(&self) -> Result<(), Box<PluginError>> {
             self.pause.hold();
+            Ok(())
+        }
+    }
+
+    /// Plugins sharing one count of `shutdown` calls, where the second call
+    /// waits on `resume`: a shutdown pass over two of them stalls with one
+    /// already shut down, whichever the engine reaches first.
+    #[cfg(feature = "tokio")]
+    struct SecondShutdownStalls {
+        cfg: PluginConfig,
+        shutdowns: Arc<AtomicUsize>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(feature = "tokio")]
+    #[async_trait]
+    impl Plugin for SecondShutdownStalls {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+
+        async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+            if self.shutdowns.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.resume.notified().await;
+            }
             Ok(())
         }
     }

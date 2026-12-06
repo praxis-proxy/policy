@@ -147,8 +147,10 @@ there. A host with such a plugin awaits `shutdown()` instead.
 
 Once either shutdown has begun, a concurrent dispatch admits no new
 fire-and-forget work. A `shutdown()` future dropped before it completes
-leaves the engine initialized and admitting that work again; plugins it had
-already shut down stay shut down, so await `shutdown()` again to finish.
+leaves the engine initialized. Dropped while it was still draining, it has
+shut nothing down and that work is admitted again. Dropped later, some
+plugins are already shut down and stay so: fire-and-forget work stays
+refused, so await `shutdown()` again to finish before using the engine.
 Either shutdown, once complete, leaves the engine uninitialized. The
 same instance can then be initialized again with `initialize()` or
 `initialize_blocking()`, and that successful initialization admits
