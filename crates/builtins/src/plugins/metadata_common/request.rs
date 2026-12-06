@@ -486,6 +486,10 @@ impl CompiledRequest {
         self.retry_policy
     }
 
+    pub(crate) const fn method(&self) -> RequestMethod {
+        self.method
+    }
+
     pub(crate) const fn uses_credential_interpolation(&self) -> bool {
         self.credential_interpolation
     }

@@ -27,6 +27,21 @@ plugins:
         type: json
         max_depth: 8
         max_nodes: 256
+      max_concurrency: 16
+      breaker_minimum_calls: 20
+      breaker_failure_percentage: 50
+      breaker_window_seconds: 30
+      breaker_cooldown_seconds: 15
+      cache:
+        key: [meta.entity_name]
+        scope:
+          principal: { invariant: true, reason: tool metadata is public }
+          tenant: { invariant: true, reason: source is single-tenant }
+          credential: { invariant: true, reason: source is unauthenticated }
+        ttl_seconds: 60
+        max_stale_seconds: 30
+        max_entries: 1000
+        max_bytes: 67108864
 
 routes:
   - tool: check_account

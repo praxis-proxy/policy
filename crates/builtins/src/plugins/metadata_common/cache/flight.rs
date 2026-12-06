@@ -4,35 +4,44 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use futures::FutureExt as _;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use futures::future::{BoxFuture, Shared, WeakShared};
+use tokio::sync::Notify;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use tokio::time::Instant;
 
 use super::key::CacheKey;
 use crate::plugins::metadata_common::{CalloutFailure, Fetched};
 
 /// One upstream call, owned by whoever is waiting for it.
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 pub(crate) type Call = BoxFuture<'static, Result<Arc<Fetched>, CalloutFailure>>;
 
 /// Upstream calls in progress, so identical misses share one.
 ///
 /// A call runs while anyone waits for it. One waiter leaving, the one that
 /// started it included, does not cancel it for the rest.
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[derive(Default)]
 pub(crate) struct Flights(Arc<Mutex<Departed>>);
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[derive(Default)]
 struct Departed {
     calls: HashMap<CacheKey, Aloft>,
     next: u64,
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 struct Aloft {
     call: WeakShared<Call>,
     deadline: Option<Instant>,
     id: u64,
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 pub(crate) enum Boarding {
     /// Waiting for a call another evaluation started, with this one's unused.
     Joined {
@@ -46,6 +55,7 @@ pub(crate) enum Boarding {
     Started(Shared<Call>),
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 impl Flights {
     /// Join the call for `key`, or run `call`, which ends by `deadline`.
     ///
@@ -105,12 +115,14 @@ impl Flights {
 }
 
 /// Forgets a call when it completes or its last waiter leaves.
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 struct Arrival {
     departed: Arc<Mutex<Departed>>,
     id: u64,
     key: CacheKey,
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 impl Drop for Arrival {
     fn drop(&mut self) {
         let mut departed = lock(&self.departed);
@@ -124,6 +136,91 @@ impl Drop for Arrival {
     }
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 fn lock(departed: &Mutex<Departed>) -> MutexGuard<'_, Departed> {
     departed.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_value<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct ManualFlights(Arc<Mutex<HashMap<CacheKey, Arc<ManualFlight>>>>);
+
+impl Default for ManualFlights {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(HashMap::new())))
+    }
+}
+
+pub(crate) struct ManualFlight {
+    result: Mutex<Option<Result<Arc<Fetched>, CalloutFailure>>>,
+    notify: Notify,
+}
+
+pub(crate) enum FlightClaim {
+    Leader(FlightLeader),
+    Follower(Arc<ManualFlight>),
+}
+
+pub(crate) struct FlightLeader {
+    key: CacheKey,
+    flight: Arc<ManualFlight>,
+    flights: Arc<Mutex<HashMap<CacheKey, Arc<ManualFlight>>>>,
+    completed: bool,
+}
+
+impl ManualFlights {
+    pub(crate) fn claim(&self, key: CacheKey) -> FlightClaim {
+        let mut flights = lock_value(&self.0);
+        if let Some(flight) = flights.get(&key) {
+            return FlightClaim::Follower(Arc::clone(flight));
+        }
+        let flight = Arc::new(ManualFlight {
+            result: Mutex::new(None),
+            notify: Notify::new(),
+        });
+        flights.insert(key, Arc::clone(&flight));
+        FlightClaim::Leader(FlightLeader {
+            key,
+            flight,
+            flights: Arc::clone(&self.0),
+            completed: false,
+        })
+    }
+}
+
+impl ManualFlight {
+    pub(crate) async fn wait(&self) -> Result<Arc<Fetched>, CalloutFailure> {
+        loop {
+            let notified = self.notify.notified();
+            let result = lock_value(&self.result).clone();
+            if let Some(result) = result {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl FlightLeader {
+    pub(crate) fn complete(mut self, result: Result<Arc<Fetched>, CalloutFailure>) {
+        *lock_value(&self.flight.result) = Some(result);
+        self.flight.notify.notify_waiters();
+        lock_value(&self.flights).remove(&self.key);
+        self.completed = true;
+    }
+}
+
+impl Drop for FlightLeader {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        *lock_value(&self.flight.result) = Some(Err(CalloutFailure::new(
+            praxis_policy_core::metadata_callout::MetadataCalloutErrorCode::UpstreamError,
+        )));
+        self.flight.notify.notify_waiters();
+        lock_value(&self.flights).remove(&self.key);
+    }
 }

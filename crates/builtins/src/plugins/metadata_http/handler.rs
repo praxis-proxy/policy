@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-use std::sync::{Arc, Weak};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::time::{Duration, Instant as StdInstant};
 
 use async_trait::async_trait;
 use http::StatusCode;
@@ -11,18 +14,24 @@ use praxis_policy_core::error::PluginError;
 use praxis_policy_core::extensions::{Extensions, MetadataCacheDisposition};
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
 use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
-use praxis_policy_core::http::HttpTransportError;
+use praxis_policy_core::http::{HttpResponse, HttpTransportError, form_urlencode};
+use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
 use praxis_policy_core::metadata_callout::{
     CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorCode,
+    MetadataCircuitBreakerTransition,
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
-use praxis_policy_core::secrets::{SecretRotationObserver, SecretSnapshot};
+use praxis_policy_core::secrets::{SecretRef, SecretRotationObserver, SecretSnapshot};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
-use crate::plugins::metadata_common::auth::SharedSecretAuth;
-use crate::plugins::metadata_common::cache::{Call, MetadataCache};
-use crate::plugins::metadata_common::request::CompiledRequest;
+use crate::plugins::metadata_common::auth::{AuthConfig, SharedSecretAuth};
+use crate::plugins::metadata_common::cache::{
+    CacheKey, CacheLookup, FlightClaim, MetadataCache, RefreshCandidate,
+};
+use crate::plugins::metadata_common::request::{CompiledRequest, RequestMethod};
 use crate::plugins::metadata_common::{CalloutFailure, Fetched, TracingCalloutObserver};
 
 use super::config::CompiledConfig;
@@ -31,6 +40,202 @@ pub(super) struct MetadataHttp {
     config: PluginConfig,
     compiled: Arc<CompiledConfig>,
     observer: Arc<dyn CalloutObserver>,
+    oauth_secret: OnceLock<SecretRef>,
+    concurrency: Arc<Semaphore>,
+    breaker: Arc<StdMutex<Breaker>>,
+    oauth_token: Mutex<Option<CachedToken>>,
+    oauth_generation: AtomicU64,
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    value: Zeroizing<String>,
+    expires_at: StdInstant,
+    generation: u64,
+    secret_generation: u64,
+}
+
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CachedToken")
+            .field("value", &"<redacted>")
+            .field("generation", &self.generation)
+            .field("secret_generation", &self.secret_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Breaker {
+    calls: VecDeque<(StdInstant, bool)>,
+    opened_at: Option<StdInstant>,
+    probe_in_flight: bool,
+    minimum_calls: usize,
+    failure_percentage: u8,
+    window: Duration,
+    cooldown: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum BreakerPermit {
+    Closed,
+    Probe,
+}
+
+#[derive(Clone, Copy)]
+enum BreakerOutcome {
+    Success,
+    CountedFailure,
+    Ignored,
+}
+
+struct BreakerLease {
+    breaker: Arc<StdMutex<Breaker>>,
+    permit: BreakerPermit,
+    finished: bool,
+}
+
+impl Breaker {
+    fn new(
+        minimum_calls: usize,
+        failure_percentage: u8,
+        window: Duration,
+        cooldown: Duration,
+    ) -> Self {
+        Self {
+            calls: VecDeque::new(),
+            opened_at: None,
+            probe_in_flight: false,
+            minimum_calls,
+            failure_percentage,
+            window,
+            cooldown,
+        }
+    }
+
+    fn before(
+        &mut self,
+        now: StdInstant,
+    ) -> Option<(BreakerPermit, Option<MetadataCircuitBreakerTransition>)> {
+        let Some(opened_at) = self.opened_at else {
+            return Some((BreakerPermit::Closed, None));
+        };
+        if now.saturating_duration_since(opened_at) < self.cooldown || self.probe_in_flight {
+            return None;
+        }
+        self.probe_in_flight = true;
+        Some((
+            BreakerPermit::Probe,
+            Some(MetadataCircuitBreakerTransition::OpenToHalfOpen),
+        ))
+    }
+
+    fn after(
+        &mut self,
+        now: StdInstant,
+        outcome: BreakerOutcome,
+        permit: BreakerPermit,
+    ) -> Option<MetadataCircuitBreakerTransition> {
+        if matches!(permit, BreakerPermit::Probe) {
+            self.probe_in_flight = false;
+            return match outcome {
+                BreakerOutcome::Success => {
+                    self.opened_at = None;
+                    self.calls.clear();
+                    Some(MetadataCircuitBreakerTransition::HalfOpenToClosed)
+                },
+                BreakerOutcome::CountedFailure => {
+                    self.opened_at = Some(now);
+                    Some(MetadataCircuitBreakerTransition::HalfOpenToOpen)
+                },
+                BreakerOutcome::Ignored => None,
+            };
+        }
+        if matches!(outcome, BreakerOutcome::Ignored) {
+            return None;
+        }
+        while self
+            .calls
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > self.window)
+        {
+            self.calls.pop_front();
+        }
+        self.calls
+            .push_back((now, matches!(outcome, BreakerOutcome::CountedFailure)));
+        let failures = self.calls.iter().filter(|(_, failed)| *failed).count();
+        if self.calls.len() >= self.minimum_calls
+            && failures.saturating_mul(100)
+                >= self
+                    .calls
+                    .len()
+                    .saturating_mul(usize::from(self.failure_percentage))
+        {
+            self.opened_at = Some(now);
+            return Some(MetadataCircuitBreakerTransition::ClosedToOpen);
+        }
+        None
+    }
+}
+
+impl BreakerLease {
+    fn acquire(
+        breaker: &Arc<StdMutex<Breaker>>,
+        now: StdInstant,
+    ) -> Option<(Self, Option<MetadataCircuitBreakerTransition>)> {
+        let (permit, transition) = breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .before(now)?;
+        Some((
+            Self {
+                breaker: Arc::clone(breaker),
+                permit,
+                finished: false,
+            },
+            transition,
+        ))
+    }
+
+    fn finish(
+        mut self,
+        now: StdInstant,
+        outcome: BreakerOutcome,
+    ) -> Option<MetadataCircuitBreakerTransition> {
+        let transition = self
+            .breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .after(now, outcome, self.permit);
+        self.finished = true;
+        transition
+    }
+}
+
+impl Drop for BreakerLease {
+    fn drop(&mut self) {
+        if !self.finished && matches!(self.permit, BreakerPermit::Probe) {
+            self.breaker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .probe_in_flight = false;
+        }
+    }
+}
+
+fn breaker_outcome(result: &Result<Arc<Fetched>, CalloutFailure>) -> BreakerOutcome {
+    match result {
+        Ok(_) => BreakerOutcome::Success,
+        Err(failure)
+            if matches!(
+                failure.code(),
+                MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
+            ) =>
+        {
+            BreakerOutcome::CountedFailure
+        },
+        Err(_) => BreakerOutcome::Ignored,
+    }
 }
 
 /// One evaluation's result, and how the cache took part in it.
@@ -58,10 +263,22 @@ impl MetadataHttp {
         compiled: CompiledConfig,
         observer: Arc<dyn CalloutObserver>,
     ) -> Self {
+        let max_concurrency = compiled.max_concurrency;
+        let breaker = Breaker::new(
+            compiled.breaker_minimum_calls,
+            compiled.breaker_failure_percentage,
+            compiled.breaker_window,
+            compiled.breaker_cooldown,
+        );
         Self {
             config,
             compiled: Arc::new(compiled),
             observer,
+            oauth_secret: OnceLock::new(),
+            concurrency: Arc::new(Semaphore::new(max_concurrency)),
+            breaker: Arc::new(StdMutex::new(breaker)),
+            oauth_token: Mutex::new(None),
+            oauth_generation: AtomicU64::new(0),
         }
     }
 
@@ -78,30 +295,189 @@ impl MetadataHttp {
             Ok(inputs) => inputs,
             Err(failure) => return Evaluation::uncached(Err(failure)),
         };
-        let generation = match (&self.compiled.auth, &snapshot) {
-            (Some(auth), Some(snapshot)) => auth.generation(snapshot),
+        let oauth_snapshot = self.oauth_secret.get().map(SecretRef::snapshot);
+        let generation = match (&self.compiled.auth, &snapshot, &oauth_snapshot) {
+            (Some(auth), Some(snapshot), _) => auth.generation(snapshot),
+            (_, _, Some(snapshot)) if snapshot.tracks_rotation() => Some(snapshot.generation()),
             _ => None,
         };
         // Before any lookup: a retained answer must not reach an evaluation that
         // may no longer make the call, or whose request would not render.
-        let call = match self.start(&bag, snapshot.as_ref(), extensions) {
-            Ok(call) => call,
-            Err(failure) => return Evaluation::uncached(Err(failure)),
-        };
+        let authorization = self
+            .render_request(&bag, snapshot.as_ref(), extensions, None)
+            .and_then(|request| {
+                extensions
+                    .start_http_request(request, self.compiled.request.retry_policy())
+                    .map(drop)
+                    .map_err(map_transport_error)
+            });
+        if let Err(failure) = authorization {
+            return Evaluation::uncached(Err(failure));
+        }
         let cached = self
             .compiled
             .cache
             .as_ref()
             .and_then(|cache| Some((cache, cache.key(&bag, generation)?)));
         let Some((cache, key)) = cached else {
-            let result = call.await;
+            let result = self
+                .fetch_uncached(&bag, snapshot.as_ref(), extensions, None, None, generation)
+                .await;
             if let Some(cache) = &self.compiled.cache {
                 cache.observe(generation, &result);
             }
-            return Evaluation::uncached(result);
+            let disposition = result
+                .as_ref()
+                .map_or(MetadataCacheDisposition::Disabled, |fetched| fetched.cache);
+            return Evaluation {
+                cache: disposition,
+                result,
+            };
         };
-        let (cache, result) = cache.fetch(key, generation, deadline, call).await;
-        Evaluation { cache, result }
+        let candidate = match cache.lookup(&key) {
+            CacheLookup::Fresh(response) => {
+                return Evaluation {
+                    cache: MetadataCacheDisposition::Hit,
+                    result: Ok(response),
+                };
+            },
+            CacheLookup::NeedsRefresh(candidate) => Some(candidate),
+            CacheLookup::Miss => None,
+        };
+        let result = match cache.claim(key) {
+            FlightClaim::Follower(flight) => match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, flight.wait())
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
+                    }),
+                None => flight.wait().await,
+            },
+            FlightClaim::Leader(leader) => {
+                let result = self
+                    .fetch_uncached(
+                        &bag,
+                        snapshot.as_ref(),
+                        extensions,
+                        Some(key),
+                        candidate,
+                        generation,
+                    )
+                    .await;
+                leader.complete(result.clone());
+                result
+            },
+        };
+        let disposition = result
+            .as_ref()
+            .map_or(MetadataCacheDisposition::Miss, |fetched| fetched.cache);
+        Evaluation {
+            cache: disposition,
+            result,
+        }
+    }
+
+    fn render_request(
+        &self,
+        bag: &AttributeBag,
+        snapshot: Option<&SecretSnapshot>,
+        extensions: &Extensions,
+        etag: Option<&str>,
+    ) -> Result<praxis_policy_core::http::HttpRequest, CalloutFailure> {
+        let mut request = self.compiled.request.build(bag, extensions)?;
+        if let Some(etag) = etag {
+            request = request
+                .header("if-none-match", etag)
+                .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
+        }
+        if let (Some(auth), Some(snapshot)) = (&self.compiled.auth, snapshot) {
+            request = auth.apply(request, snapshot)?;
+        }
+        Ok(request)
+    }
+
+    async fn fetch_uncached(
+        &self,
+        bag: &AttributeBag,
+        snapshot: Option<&SecretSnapshot>,
+        extensions: &Extensions,
+        cache_key: Option<CacheKey>,
+        candidate: Option<RefreshCandidate>,
+        generation: Option<u64>,
+    ) -> Result<Arc<Fetched>, CalloutFailure> {
+        let Some((breaker, admission_transition)) =
+            BreakerLease::acquire(&self.breaker, StdInstant::now())
+        else {
+            if let Some(stale) = self.stale(candidate.as_ref()) {
+                return Ok(stale);
+            }
+            return Err(CalloutFailure::new(MetadataCalloutErrorCode::CircuitOpen));
+        };
+        let permit = match self.concurrency.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_error) => {
+                drop(breaker);
+                if let Some(stale) = self.stale(candidate.as_ref()) {
+                    return Ok(stale);
+                }
+                return Err(CalloutFailure::new(MetadataCalloutErrorCode::Overloaded));
+            },
+        };
+        let etag = candidate.as_ref().and_then(RefreshCandidate::etag);
+        let mut request = self.render_request(bag, snapshot, extensions, etag)?;
+        if self.is_oauth() {
+            let token = self.oauth_token(extensions, false).await?;
+            request = apply_bearer(request, &token.value)?;
+        }
+        let mut response = extensions
+            .http_request(request, self.compiled.request.retry_policy())
+            .await
+            .map_err(map_transport_error);
+        let mut attempts = response.as_ref().map_or(0, HttpResponse::attempts);
+        if response
+            .as_ref()
+            .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
+            && self.is_oauth()
+        {
+            if let Some(generation) = generation
+                && let Some(cache) = &self.compiled.cache
+            {
+                cache.invalidate_generation(generation);
+            }
+            let token = self.oauth_token(extensions, true).await?;
+            let retry = apply_bearer(
+                self.render_request(bag, snapshot, extensions, None)?,
+                &token.value,
+            )?;
+            response = extensions
+                .http_request(retry, self.compiled.request.retry_policy())
+                .await
+                .map_err(map_transport_error);
+            attempts = attempts.saturating_add(response.as_ref().map_or(0, HttpResponse::attempts));
+        }
+        let mut result = self.process_response(response, cache_key, candidate.as_ref(), generation);
+        if let Some(cache) = &self.compiled.cache {
+            cache.observe(generation, &result);
+        }
+        drop(permit);
+        let completion_transition = breaker.finish(StdInstant::now(), breaker_outcome(&result));
+        if let Ok(fetched) = &mut result {
+            let fetched = Arc::make_mut(fetched);
+            fetched.breaker_transition = completion_transition.or(admission_transition);
+            fetched.attempts = attempts;
+        } else if let Err(failure) = &mut result
+            && let Some(transition) = completion_transition.or(admission_transition)
+        {
+            *failure = failure.with_breaker_transition(transition);
+        }
+        if result.as_ref().is_err_and(stale_eligible)
+            && let Some(mut stale) = self.stale(candidate.as_ref())
+        {
+            Arc::make_mut(&mut stale).breaker_transition =
+                completion_transition.or(admission_transition);
+            return Ok(stale);
+        }
+        result
     }
 
     /// What this evaluation's request and cache key are both made from.
@@ -119,41 +495,143 @@ impl MetadataHttp {
         Ok((bag, snapshot))
     }
 
-    /// Authorize one upstream call, which is sent only when awaited. It borrows
-    /// nothing from this evaluation, so others may wait for it.
-    fn start(
+    fn process_response(
         &self,
-        bag: &AttributeBag,
-        snapshot: Option<&SecretSnapshot>,
-        extensions: &Extensions,
-    ) -> Result<Call, CalloutFailure> {
-        let mut request = self.compiled.request.build(bag, extensions)?;
-        if let (Some(auth), Some(snapshot)) = (&self.compiled.auth, snapshot) {
-            request = auth.apply(request, snapshot)?;
+        response: Result<HttpResponse, CalloutFailure>,
+        cache_key: Option<CacheKey>,
+        candidate: Option<&RefreshCandidate>,
+        generation: Option<u64>,
+    ) -> Result<Arc<Fetched>, CalloutFailure> {
+        let response = response?;
+        if response.is_not_modified() {
+            return match (self.compiled.cache.as_ref(), cache_key, candidate) {
+                (Some(cache), Some(key), Some(candidate)) => Ok(cache.revalidate(
+                    key,
+                    candidate,
+                    response.cache_max_age(),
+                    response.attempts(),
+                )),
+                _ => Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
+            };
         }
-        let response = extensions
-            .start_http_request(request, self.compiled.request.retry_policy())
-            .map_err(map_transport_error)?;
-        let compiled = Arc::clone(&self.compiled);
-        Ok(Box::pin(async move {
-            let response = response.await.map_err(map_transport_error)?;
-            if response.body.len() > compiled.request.max_response_bytes() {
-                return Err(
-                    CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge)
-                        .with_status(response.status),
-                );
-            }
-            let parsed = compiled.response.parse(&response)?;
-            let accepted_status = StatusCode::from_u16(response.status)
-                .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
-            Ok(Arc::new(Fetched {
-                accepted_status,
-                response: parsed,
-            }))
-        }))
+        if response.body.len() > self.compiled.request.max_response_bytes() {
+            return Err(
+                CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge)
+                    .with_status(response.status),
+            );
+        }
+        let parsed = self.compiled.response.parse(&response)?;
+        let accepted_status = StatusCode::from_u16(response.status)
+            .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
+        let fetched = Arc::new(Fetched {
+            accepted_status,
+            response: parsed,
+            etag: response.etag().map(str::to_owned),
+            max_age: response.cache_max_age(),
+            attempts: response.attempts(),
+            cache: if cache_key.is_some() {
+                MetadataCacheDisposition::Miss
+            } else {
+                MetadataCacheDisposition::Disabled
+            },
+            breaker_transition: None,
+        });
+        if let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key) {
+            cache.insert(key, Arc::clone(&fetched), generation);
+        }
+        Ok(fetched)
     }
 
-    fn audit_event(&self, evaluation: &Evaluation) -> MetadataCalloutAuditEvent {
+    fn stale(&self, candidate: Option<&RefreshCandidate>) -> Option<Arc<Fetched>> {
+        self.compiled
+            .cache
+            .as_ref()
+            .and_then(|cache| candidate.and_then(|candidate| cache.stale(candidate)))
+    }
+
+    fn is_oauth(&self) -> bool {
+        matches!(
+            self.compiled.auth_config,
+            Some(AuthConfig::OAuth2ClientCredentials(_))
+        )
+    }
+
+    async fn oauth_token(
+        &self,
+        extensions: &Extensions,
+        force_refresh: bool,
+    ) -> Result<CachedToken, CalloutFailure> {
+        let mut cached = self.oauth_token.lock().await;
+        let secret = self.oauth_secret.get().ok_or_else(auth_failed)?.snapshot();
+        if !force_refresh
+            && cached.as_ref().is_some_and(|token| {
+                token.expires_at > StdInstant::now()
+                    && token.secret_generation == secret.generation()
+            })
+            && let Some(token) = cached.as_ref()
+        {
+            return Ok(token.clone());
+        }
+        if let Some(previous) = cached.take()
+            && let Some(cache) = &self.compiled.cache
+        {
+            cache.invalidate_generation(previous.secret_generation);
+        }
+        let Some(AuthConfig::OAuth2ClientCredentials(oauth)) = self.compiled.auth_config.as_ref()
+        else {
+            return Err(auth_failed());
+        };
+        let scope = oauth.scopes.join(" ");
+        let body = form_urlencode(&[
+            ("grant_type", "client_credentials"),
+            ("scope", scope.as_str()),
+        ]);
+        use base64::Engine as _;
+        let pair = Zeroizing::new(format!("{}:{}", oauth.client_id, secret.value()));
+        let basic =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
+        let authorization = Zeroizing::new(["Basic ", basic.as_str()].concat());
+        let request = praxis_policy_core::http::HttpRequest::post(&oauth.token_endpoint, body)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .and_then(|request| request.header("authorization", authorization.as_str()))
+            .map_err(|_error| auth_failed())?;
+        let response = extensions
+            .http_request(request, RetryPolicy::undelivered_only())
+            .await
+            .map_err(|_error| auth_failed())?;
+        if !response.is_success() {
+            return Err(auth_failed());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_error| auth_failed())?;
+        let token = value
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(auth_failed)?;
+        let upstream_ttl = value
+            .get("expires_in")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(oauth.token_ttl_seconds);
+        let ttl = token_cache_ttl(upstream_ttl, oauth.token_ttl_seconds, 5);
+        let generation = self.oauth_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let result = CachedToken {
+            value: Zeroizing::new(token.to_owned()),
+            expires_at: StdInstant::now() + ttl.unwrap_or_default(),
+            generation,
+            secret_generation: secret.generation(),
+        };
+        if ttl.is_some() {
+            *cached = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    fn audit_event(
+        &self,
+        evaluation: &Evaluation,
+        latency_milliseconds: u64,
+    ) -> MetadataCalloutAuditEvent {
         let authority = self.compiled.request.authority();
         let (event, counts) = match &evaluation.result {
             Ok(fetched) => (
@@ -175,7 +653,20 @@ impl MetadataHttp {
                 failure.counts(),
             ),
         };
-        let mut event = event.with_response_counts(counts.nodes, counts.rejected_keys);
+        let (attempts, transition) = match &evaluation.result {
+            Ok(fetched) => (fetched.attempts, fetched.breaker_transition),
+            Err(failure) => (0, failure.breaker_transition()),
+        };
+        let method = match self.compiled.request.method() {
+            RequestMethod::Get => "GET",
+            RequestMethod::Post => "POST",
+        };
+        let mut event = event
+            .with_response_counts(counts.nodes, counts.rejected_keys)
+            .with_operation(method, latency_milliseconds, attempts.saturating_sub(1));
+        if let Some(transition) = transition {
+            event = event.with_breaker_transition(transition);
+        }
         if evaluation.cache != MetadataCacheDisposition::Disabled
             && let Some(cache) = &self.compiled.cache
         {
@@ -200,14 +691,23 @@ impl Plugin for MetadataHttp {
     }
 
     async fn initialize_with(&self, ext: &InitExtensions) -> Result<(), Box<PluginError>> {
-        let Some(auth) = &self.compiled.auth else {
-            return Ok(());
-        };
         let observer = self.compiled.cache.as_ref().map(|cache| {
             let observer: Weak<dyn SecretRotationObserver> = Arc::<MetadataCache>::downgrade(cache);
             observer
         });
-        auth.resolve(ext, observer).map_err(|error| {
+        let resolved = match (&self.compiled.auth, &self.compiled.auth_config) {
+            (Some(auth), _) => auth.resolve(ext, observer),
+            (_, Some(AuthConfig::OAuth2ClientCredentials(oauth))) => {
+                ext.resolve_secret(&oauth.client_secret).map(|secret| {
+                    if let Some(observer) = observer {
+                        secret.observe_rotation(observer);
+                    }
+                    let _ = self.oauth_secret.set(secret);
+                })
+            },
+            _ => Ok(()),
+        };
+        resolved.map_err(|error| {
             PluginError::Config {
                 message: format!("metadata/http plugin `{}` {error}", self.config.name),
             }
@@ -223,8 +723,26 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
         extensions: &Extensions,
         _context: &mut PluginContext,
     ) -> MetadataFetchResult {
+        let started = StdInstant::now();
         let evaluation = self.fetch(extensions).await;
-        self.observer.observe(&self.audit_event(&evaluation));
+        let latency = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let event = self.audit_event(&evaluation, latency);
+        let trace_id = extensions
+            .request
+            .as_ref()
+            .and_then(|request| request.trace_id.as_deref());
+        let span_id = extensions
+            .request
+            .as_ref()
+            .and_then(|request| request.span_id.as_deref());
+        tracing::trace!(
+            target: "praxis_policy::metadata_callout",
+            trace_id,
+            span_id,
+            instance = %self.config.name,
+            "metadata callout correlated"
+        );
+        self.observer.observe(&event);
         let facts = match evaluation.result {
             Ok(fetched) => Arc::unwrap_or_clone(fetched)
                 .response
@@ -242,6 +760,42 @@ fn has_subject(extensions: &Extensions) -> bool {
         .as_ref()
         .and_then(|security| security.subject.as_ref())
         .is_some_and(|subject| subject.id.is_some())
+}
+
+fn apply_bearer(
+    mut request: praxis_policy_core::http::HttpRequest,
+    token: &str,
+) -> Result<praxis_policy_core::http::HttpRequest, CalloutFailure> {
+    let credential = Zeroizing::new(["Bearer ", token].concat());
+    let mut value = http::HeaderValue::from_str(&credential).map_err(|_error| auth_failed())?;
+    value.set_sensitive(true);
+    request.headers.insert(http::header::AUTHORIZATION, value);
+    Ok(request)
+}
+
+fn token_cache_ttl(
+    upstream_seconds: u64,
+    configured_seconds: u64,
+    skew_seconds: u64,
+) -> Option<Duration> {
+    let seconds = upstream_seconds
+        .min(configured_seconds)
+        .checked_sub(skew_seconds)?;
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+fn stale_eligible(failure: &CalloutFailure) -> bool {
+    matches!(
+        failure.code(),
+        MetadataCalloutErrorCode::Timeout
+            | MetadataCalloutErrorCode::UpstreamError
+            | MetadataCalloutErrorCode::Overloaded
+            | MetadataCalloutErrorCode::CircuitOpen
+    )
+}
+
+const fn auth_failed() -> CalloutFailure {
+    CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed)
 }
 
 fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
@@ -271,8 +825,7 @@ fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicBool;
 
     use bytes::Bytes;
     use praxis_policy_core::engine::PolicyEngine;
@@ -280,15 +833,130 @@ mod tests {
         Credential, RawCredentialsExtension, RawInboundToken, TokenKind, TokenRole,
     };
     use praxis_policy_core::extensions::{MetadataOutcome, SecurityExtension, SubjectExtension};
-    use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
+    use praxis_policy_core::http::{HeaderMap, HttpTransport};
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
     use praxis_policy_core::plugin::PluginMode;
-    use praxis_policy_core::secrets::SecretRef;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::plugins::metadata_http::factory::KIND;
+
+    fn record_breaker(
+        breaker: &mut Breaker,
+        now: StdInstant,
+        outcome: BreakerOutcome,
+    ) -> Option<MetadataCircuitBreakerTransition> {
+        let (permit, _) = breaker.before(now).expect("closed breaker admits call");
+        breaker.after(now, outcome, permit)
+    }
+
+    #[test]
+    fn breaker_requires_minimum_volume_and_failure_rate() {
+        let start = StdInstant::now();
+        let mut breaker = Breaker::new(20, 50, Duration::from_secs(30), Duration::from_secs(15));
+        for index in 0..19 {
+            assert_eq!(
+                record_breaker(
+                    &mut breaker,
+                    start + Duration::from_millis(index),
+                    BreakerOutcome::CountedFailure,
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            record_breaker(
+                &mut breaker,
+                start + Duration::from_millis(19),
+                BreakerOutcome::Success,
+            ),
+            Some(MetadataCircuitBreakerTransition::ClosedToOpen)
+        );
+
+        let mut below_rate = Breaker::new(20, 50, Duration::from_secs(30), Duration::from_secs(15));
+        for index in 0..20 {
+            let outcome = if index < 9 {
+                BreakerOutcome::CountedFailure
+            } else {
+                BreakerOutcome::Success
+            };
+            assert_eq!(record_breaker(&mut below_rate, start, outcome), None);
+        }
+    }
+
+    #[test]
+    fn breaker_window_and_half_open_transitions_are_deterministic() {
+        let start = StdInstant::now();
+        let mut breaker = Breaker::new(2, 50, Duration::from_secs(30), Duration::from_secs(15));
+        assert_eq!(
+            record_breaker(&mut breaker, start, BreakerOutcome::CountedFailure),
+            None
+        );
+        assert_eq!(
+            record_breaker(
+                &mut breaker,
+                start + Duration::from_secs(31),
+                BreakerOutcome::Success,
+            ),
+            None
+        );
+        assert_eq!(
+            record_breaker(
+                &mut breaker,
+                start + Duration::from_secs(32),
+                BreakerOutcome::CountedFailure,
+            ),
+            Some(MetadataCircuitBreakerTransition::ClosedToOpen)
+        );
+        assert!(breaker.before(start + Duration::from_secs(46)).is_none());
+        let (probe, transition) = breaker
+            .before(start + Duration::from_secs(47))
+            .expect("cooldown admits one probe");
+        assert_eq!(
+            transition,
+            Some(MetadataCircuitBreakerTransition::OpenToHalfOpen)
+        );
+        assert!(breaker.before(start + Duration::from_secs(47)).is_none());
+        assert_eq!(
+            breaker.after(
+                start + Duration::from_secs(47),
+                BreakerOutcome::CountedFailure,
+                probe,
+            ),
+            Some(MetadataCircuitBreakerTransition::HalfOpenToOpen)
+        );
+        let (probe, _) = breaker
+            .before(start + Duration::from_secs(63))
+            .expect("second cooldown admits a probe");
+        assert_eq!(
+            breaker.after(
+                start + Duration::from_secs(63),
+                BreakerOutcome::Success,
+                probe,
+            ),
+            Some(MetadataCircuitBreakerTransition::HalfOpenToClosed)
+        );
+    }
+
+    #[test]
+    fn cached_token_debug_never_contains_token_material() {
+        let token = CachedToken {
+            value: Zeroizing::new("never-print-this-token".to_owned()),
+            expires_at: StdInstant::now(),
+            generation: 7,
+            secret_generation: 3,
+        };
+        assert!(!format!("{token:?}").contains("never-print-this-token"));
+    }
+
+    #[test]
+    fn oauth_cache_ttl_uses_the_smaller_lifetime_minus_skew() {
+        assert_eq!(token_cache_ttl(300, 60, 5), Some(Duration::from_secs(55)));
+        assert_eq!(token_cache_ttl(30, 300, 5), Some(Duration::from_secs(25)));
+        assert_eq!(token_cache_ttl(5, 300, 5), None);
+        assert_eq!(token_cache_ttl(3, 300, 5), None);
+    }
 
     #[derive(Default)]
     struct RecordingObserver {
@@ -778,15 +1446,13 @@ mod tests {
 
     #[cfg(feature = "crypto-rustcrypto")]
     mod cached {
+        use super::*;
+        use crate::plugins::metadata_common::cache::tests::fetched;
         use praxis_policy_core::extensions::MetaExtension;
         use praxis_policy_core::secrets::{
             SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
             SecretProviderRegistry, SecretStore,
         };
-        use zeroize::Zeroizing;
-
-        use super::*;
-        use crate::plugins::metadata_common::cache::tests::fetched;
 
         #[tokio::test]
         async fn audit_events_report_the_cache_and_its_exemptions() {
@@ -897,7 +1563,8 @@ mod tests {
             let key = cache
                 .key(&AttributeBag::new(), Some(0))
                 .expect("nothing varies");
-            let call: Call = Box::pin(std::future::ready(Ok(fetched(json!(1)))));
+            let call: crate::plugins::metadata_common::cache::Call =
+                Box::pin(std::future::ready(Ok(fetched(json!(1)))));
             cache.fetch(key, Some(0), None, call).await.1.expect("kept");
 
             store.refresh().await;

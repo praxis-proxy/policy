@@ -27,6 +27,12 @@ pub(crate) struct ResponseCounts {
 pub(crate) struct Fetched {
     pub(crate) accepted_status: http::StatusCode,
     pub(crate) response: response::ParsedResponse,
+    pub(crate) etag: Option<String>,
+    pub(crate) max_age: Option<std::time::Duration>,
+    pub(crate) attempts: u32,
+    pub(crate) cache: MetadataCacheDisposition,
+    pub(crate) breaker_transition:
+        Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
 }
 
 /// A normalized runtime failure with no source-controlled detail.
@@ -35,6 +41,8 @@ pub(crate) struct CalloutFailure {
     code: MetadataCalloutErrorCode,
     counts: ResponseCounts,
     credential_refused: bool,
+    breaker_transition:
+        Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
 }
 
 impl CalloutFailure {
@@ -46,6 +54,7 @@ impl CalloutFailure {
                 rejected_keys: 0,
             },
             credential_refused: false,
+            breaker_transition: None,
         }
     }
 
@@ -73,6 +82,20 @@ impl CalloutFailure {
 
     pub(crate) const fn counts(&self) -> ResponseCounts {
         self.counts
+    }
+
+    pub(crate) const fn with_breaker_transition(
+        mut self,
+        transition: praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition,
+    ) -> Self {
+        self.breaker_transition = Some(transition);
+        self
+    }
+
+    pub(crate) const fn breaker_transition(
+        &self,
+    ) -> Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition> {
+        self.breaker_transition
     }
 
     pub(crate) fn facts(self, cache: MetadataCacheDisposition) -> AcquiredFacts {

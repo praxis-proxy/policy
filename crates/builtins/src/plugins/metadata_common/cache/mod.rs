@@ -13,19 +13,27 @@ use std::time::Duration;
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::MetadataCacheDisposition;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use praxis_policy_core::http_retry::RetryPolicy;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use tokio::time::Instant;
 
 use self::config::CacheConfig;
+pub(crate) use self::flight::FlightClaim;
+use self::flight::ManualFlights;
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use self::flight::{Boarding, Flights};
 use self::key::KeySpec;
+pub(crate) use self::store::{CacheLookup, RefreshCandidate};
 use self::store::{InProcessStore, MetadataCacheStore};
 use super::request::CompiledRequest;
 use super::{CalloutFailure, Fetched};
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 pub(crate) use self::flight::Call;
 pub(crate) use self::key::CacheKey;
 
@@ -34,8 +42,11 @@ pub(crate) struct MetadataCache {
     /// How long before its deadline a call may give up, for want of time to
     /// back off. `None` when a timed-out call must not be made again, because it
     /// may have been delivered.
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     early: Option<Duration>,
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     flights: Flights,
+    manual_flights: ManualFlights,
     keys: KeySpec,
     store: Arc<dyn MetadataCacheStore>,
 }
@@ -58,11 +69,14 @@ impl MetadataCache {
             );
         }
         Ok(Self {
+            #[cfg(all(test, feature = "crypto-rustcrypto"))]
             early: request
                 .retry_policy()
                 .retry_delivered
                 .then(|| longest_backoff(request.retry_policy())),
+            #[cfg(all(test, feature = "crypto-rustcrypto"))]
             flights: Flights::default(),
+            manual_flights: ManualFlights::default(),
             keys,
             store: Arc::new(InProcessStore::new(config)),
         })
@@ -78,11 +92,55 @@ impl MetadataCache {
         u32::try_from(self.keys.exempt().len()).unwrap_or(u32::MAX)
     }
 
+    pub(crate) fn lookup(&self, key: &CacheKey) -> CacheLookup {
+        self.store.lookup(key)
+    }
+
+    pub(crate) fn claim(&self, key: CacheKey) -> FlightClaim {
+        self.manual_flights.claim(key)
+    }
+
+    pub(crate) fn insert(&self, key: CacheKey, response: Arc<Fetched>, generation: Option<u64>) {
+        let departure = self.store.depart(generation);
+        let mut canonical = Fetched::clone(&response);
+        canonical.cache = MetadataCacheDisposition::Disabled;
+        canonical.breaker_transition = None;
+        self.store.insert(key, Arc::new(canonical), departure);
+    }
+
+    pub(crate) fn revalidate(
+        &self,
+        key: CacheKey,
+        candidate: &RefreshCandidate,
+        max_age: Option<Duration>,
+        attempts: u32,
+    ) -> Arc<Fetched> {
+        self.store.revalidate(key, candidate, max_age);
+        let mut fetched = Fetched::clone(&candidate.response());
+        fetched.accepted_status = http::StatusCode::NOT_MODIFIED;
+        fetched.cache = MetadataCacheDisposition::Revalidated;
+        fetched.attempts = attempts;
+        Arc::new(fetched)
+    }
+
+    pub(crate) fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+        self.store.stale(candidate).map(|response| {
+            let mut fetched = Fetched::clone(&response);
+            fetched.cache = MetadataCacheDisposition::Stale;
+            Arc::new(fetched)
+        })
+    }
+
+    pub(crate) fn invalidate_generation(&self, generation: u64) {
+        self.store.refuse(generation);
+    }
+
     /// Serve `key`, or run `call` and keep what it returns.
     ///
     /// The caller has already authorized `call`, so a hit is served only to an
     /// evaluation that could have made it. Waits until `deadline` at the latest,
     /// whoever started the call.
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     pub(crate) async fn fetch(
         &self,
         key: CacheKey,
@@ -93,15 +151,20 @@ impl MetadataCache {
         MetadataCacheDisposition,
         Result<Arc<Fetched>, CalloutFailure>,
     ) {
-        if let Some(response) = self.store.get(&key) {
-            return (MetadataCacheDisposition::Hit, Ok(response));
-        }
+        let candidate = match self.store.lookup(&key) {
+            CacheLookup::Fresh(response) => {
+                return (MetadataCacheDisposition::Hit, Ok(response));
+            },
+            CacheLookup::NeedsRefresh(candidate) => Some(candidate),
+            CacheLookup::Miss => None,
+        };
         loop {
+            let candidate = candidate.clone();
             let boarding = self.flights.board(
                 key,
                 deadline,
                 || self.store.get(&key),
-                |call| self.keeping(key, generation, call),
+                |call| self.keeping(key, generation, candidate, call),
                 call,
             );
             let (flight, theirs) = match boarding {
@@ -136,7 +199,23 @@ impl MetadataCache {
                 {
                     call = unused;
                 },
-                _ => return (MetadataCacheDisposition::Miss, result),
+                _ => {
+                    let disposition =
+                        result
+                            .as_ref()
+                            .map_or(MetadataCacheDisposition::Miss, |fetched| {
+                                match fetched.cache {
+                                    MetadataCacheDisposition::Revalidated => {
+                                        MetadataCacheDisposition::Revalidated
+                                    },
+                                    MetadataCacheDisposition::Stale => {
+                                        MetadataCacheDisposition::Stale
+                                    },
+                                    _ => MetadataCacheDisposition::Miss,
+                                }
+                            });
+                    return (disposition, result);
+                },
             }
         }
     }
@@ -154,21 +233,61 @@ impl MetadataCache {
     }
 
     /// Keep a success before anyone sees it.
-    fn keeping(&self, key: CacheKey, generation: Option<u64>, call: Call) -> Call {
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
+    fn keeping(
+        &self,
+        key: CacheKey,
+        generation: Option<u64>,
+        candidate: Option<RefreshCandidate>,
+        call: Call,
+    ) -> Call {
         let store = Arc::clone(&self.store);
         let departure = store.depart(generation);
         Box::pin(async move {
-            let result = call.await;
+            let mut result = call.await;
+            if let Ok(fetched) = &result
+                && fetched.accepted_status == http::StatusCode::NOT_MODIFIED
+                && let Some(candidate) = &candidate
+            {
+                store.revalidate(key, candidate, fetched.max_age);
+                let mut revalidated = Fetched::clone(&candidate.response());
+                revalidated.accepted_status = http::StatusCode::NOT_MODIFIED;
+                revalidated.cache = MetadataCacheDisposition::Revalidated;
+                revalidated.attempts = fetched.attempts;
+                revalidated.breaker_transition = fetched.breaker_transition;
+                result = Ok(Arc::new(revalidated));
+            }
             if credential_refused(&result) {
                 if let Some(generation) = generation {
                     store.refuse(generation);
                 }
-            } else if let Ok(response) = &result {
+            } else if let Ok(response) = &result
+                && response.cache == MetadataCacheDisposition::Disabled
+            {
                 store.insert(key, Arc::clone(response), departure);
+            } else if result.as_ref().is_err_and(stale_eligible)
+                && let Some(stale) = candidate
+                    .as_ref()
+                    .and_then(|candidate| store.stale(candidate))
+            {
+                let mut stale = Fetched::clone(&stale);
+                stale.cache = MetadataCacheDisposition::Stale;
+                result = Ok(Arc::new(stale));
             }
             result
         })
     }
+}
+
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
+fn stale_eligible(failure: &CalloutFailure) -> bool {
+    matches!(
+        failure.code(),
+        MetadataCalloutErrorCode::Timeout
+            | MetadataCalloutErrorCode::UpstreamError
+            | MetadataCalloutErrorCode::Overloaded
+            | MetadataCalloutErrorCode::CircuitOpen
+    )
 }
 
 /// Whether the source refused the credential, answered or not.
@@ -179,6 +298,7 @@ fn credential_refused(result: &Result<Arc<Fetched>, CalloutFailure>) -> bool {
     }
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 fn longest_backoff(policy: RetryPolicy) -> Duration {
     let doublings = policy.max_attempts.saturating_sub(2).min(16);
     policy
@@ -187,6 +307,7 @@ fn longest_backoff(policy: RetryPolicy) -> Duration {
         .min(policy.max_backoff)
 }
 
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
 const fn timed_out() -> CalloutFailure {
     CalloutFailure::new(MetadataCalloutErrorCode::Timeout)
 }
@@ -643,6 +764,11 @@ pub(crate) mod tests {
                     MetadataCacheDisposition::Disabled,
                 ),
             },
+            etag: None,
+            max_age: None,
+            attempts: 1,
+            cache: MetadataCacheDisposition::Disabled,
+            breaker_transition: None,
         })
     }
 

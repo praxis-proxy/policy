@@ -303,7 +303,7 @@ pub(crate) async fn execute_with_retry_until(
             result = Err(HttpTransportError::Timeout);
         }
         let err = match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => return Ok(response.with_attempts(attempt)),
             Err(error) => error,
         };
 

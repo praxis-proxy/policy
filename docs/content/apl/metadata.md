@@ -162,6 +162,18 @@ value the scheme cannot carry makes no call and returns `metadata.auth_failed`:
 an empty one, or for `bearer` one outside RFC 6750's token grammar. A route that
 overrides the source's `capabilities` must repeat the grant, or its fetch fails.
 
+OAuth2 client credentials are configured with
+`auth.kind: oauth2_client_credentials`, an absolute HTTPS `token_endpoint`,
+`client_id`, secret-backed `client_secret`, optional `scopes`, and an optional
+`token_ttl_seconds` cap (default 300). Token acquisition is coalesced and the
+token is retained for the smaller of `expires_in` and the configured cap, minus
+five seconds of skew. A metadata response of `401` invalidates both the token
+and every response cached under that credential, then performs exactly one
+token refresh and source retry. A second `401`, malformed token response, or
+token-endpoint failure returns `metadata.auth_failed`. Tokens and client-secret
+material are sensitive headers and never enter facts, cache keys, debug output,
+or audit events.
+
 `cache` keeps successful responses in this process; without the block nothing is
 cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 
@@ -173,6 +185,15 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
   `auth` attaches, and `invariant: true` with a reason when there is no `auth`.
 - `ttl_seconds` defaults to 30. `volatile: true` caps it at 30, for a source
   that varies on something the request does not carry.
+- `respect_cache_control` defaults to true. An eligible `Cache-Control:
+  max-age` can shorten, but never extend, `ttl_seconds`. An `ETag` is retained
+  and sent as `If-None-Match`; `304 Not Modified` refreshes freshness without
+  replacing the canonical value and reports `$cache: revalidated`.
+- `max_stale_seconds` defaults to zero. A positive value permits a last-good
+  response only for that bounded interval after freshness expires, and only
+  for timeout, transport, upstream 5xx, overload, or open-circuit failures.
+  Stale use reports `$cache: stale` and `$stale: true`. Volatile sources cannot
+  enable stale serving.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
   used responses make room, and one larger than `max_bytes` is not kept. The bytes
   counted are the values and their spare capacity, without map or allocator
@@ -189,9 +210,18 @@ delivered. Errors are never kept.
 
 Rotating the secret drops everything fetched with the old one before the new one
 is used, and a `401` drops what the refused secret fetched. `$cache` reports
-`miss`, `hit`, or `disabled` for each evaluation. Keys are HMACs under a
+`miss`, `hit`, `revalidated`, `stale`, or `disabled` for each evaluation. Keys are HMACs under a
 per-process secret, so a build using the `fips` backend, which has no HMAC,
 refuses `cache` at load.
+
+`max_concurrency` defaults to 16 and is acquired only by the single-flight
+leader after cache lookup; saturation rejects a distinct-key miss immediately
+as `metadata.overloaded`. Cache hits and followers consume no permit. The
+per-instance rolling-window breaker defaults to 20 calls, 50 percent failures,
+a 30-second window, and a 15-second cooldown. Only timeout, transport, and 5xx
+failures count. Open circuits still serve fresh cache hits and may serve stale
+values within the explicit bound. After cooldown, one half-open probe either
+closes the breaker or reopens it.
 
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and
@@ -218,8 +248,10 @@ transport must not follow them either.
 `MetadataCalloutAuditEvent` is a versioned, value-free record consumed through
 `CalloutObserver`. It contains only the configured instance, parsed source
 authority, outcome and normalized code, accepted status, cache and stale state,
-credential-interpolation use, bounded response counts, and an optional breaker
-transition. Counts stop where validation stops, so a rejected response reports
+HTTP method, bounded latency, retry count, credential-interpolation use,
+bounded response counts, and an optional breaker transition. Trace and span IDs
+correlate the local structured log but are not copied into this audit record.
+Counts stop where validation stops, so a rejected response reports
 the nodes read and at most one rejected key. It has no fields for URL paths or
 queries, headers, bodies, secret identifiers or material, response values, or
 raw upstream error text. Schema version `1` is serialized in every event. The

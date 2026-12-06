@@ -25,13 +25,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "metadata-http")]
+use bytes::Bytes;
 use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
 use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpResolver};
 use praxis_policy_apl_runtime::{CachedPdpResolver, DecisionCacheConfig};
 use praxis_policy_builtins::pdps::cel::CelResolver;
+#[cfg(feature = "metadata-http")]
+use praxis_policy_builtins::plugins::metadata_http::{KIND, MetadataHttpFactory};
 use praxis_policy_core::engine::PolicyEngine;
+#[cfg(feature = "metadata-http")]
+use praxis_policy_core::extensions::{Extensions, SecurityExtension, SubjectExtension};
+#[cfg(feature = "metadata-http")]
+use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
+#[cfg(feature = "metadata-http")]
+use praxis_policy_core::http_testing::FakeTransport;
+#[cfg(feature = "metadata-http")]
+use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
 use tokio::runtime::Runtime;
 
 // A deny fixture would measure a different execution path.
@@ -134,5 +146,97 @@ fn bench_cache(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "metadata-http")]
+fn metadata_extensions(subject: impl Into<String>) -> Extensions {
+    Extensions {
+        security: Some(Arc::new(SecurityExtension {
+            subject: Some(SubjectExtension {
+                id: Some(subject.into()),
+                ..SubjectExtension::default()
+            }),
+            ..SecurityExtension::default()
+        })),
+        ..Extensions::default()
+    }
+}
+
+#[cfg(feature = "metadata-http")]
+fn metadata_cache(c: &mut Criterion) {
+    let rt = Runtime::new().expect("tokio runtime");
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    let http = Arc::new(FakeTransport::new().respond_with("metadata.example", |_| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/json".parse().expect("content type"),
+        );
+        Ok(HttpResponse::new(200, Bytes::from_static(br#"{"active":true}"#)).with_headers(headers))
+    }));
+    let transport: Arc<dyn HttpTransport> = http;
+    assert!(
+        engine.set_http_transport(transport),
+        "the benchmark engine starts without a transport"
+    );
+    engine
+        .load_config_yaml(
+            "
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 300
+        max_entries: 1000000
+        max_bytes: 67108864
+",
+        )
+        .expect("metadata benchmark config");
+    rt.block_on(engine.initialize())
+        .expect("engine initializes");
+    rt.block_on(engine.invoke_named::<MetadataFetchHook>(
+        "metadata.fetch",
+        MetadataFetchRequest::new(),
+        metadata_extensions("hit-subject"),
+        None,
+    ));
+
+    let mut group = c.benchmark_group("metadata_callout");
+    group.sampling_mode(SamplingMode::Flat).sample_size(100);
+    group.bench_function("cache_hit", |b| {
+        b.to_async(&rt).iter(|| {
+            engine.invoke_named::<MetadataFetchHook>(
+                "metadata.fetch",
+                MetadataFetchRequest::new(),
+                metadata_extensions("hit-subject"),
+                None,
+            )
+        });
+    });
+    let nonce = AtomicU64::new(0);
+    group.bench_function("cache_miss", |b| {
+        b.to_async(&rt).iter(|| {
+            engine.invoke_named::<MetadataFetchHook>(
+                "metadata.fetch",
+                MetadataFetchRequest::new(),
+                metadata_extensions(format!("miss-{}", nonce.fetch_add(1, Ordering::Relaxed))),
+                None,
+            )
+        });
+    });
+    group.finish();
+}
+
+#[cfg(feature = "metadata-http")]
+criterion_group!(benches, bench_cache, metadata_cache);
+#[cfg(not(feature = "metadata-http"))]
 criterion_group!(benches, bench_cache);
 criterion_main!(benches);

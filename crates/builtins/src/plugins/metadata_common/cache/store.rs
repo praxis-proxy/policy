@@ -36,7 +36,10 @@ impl Now {
 /// Where successful responses are kept.
 pub(crate) trait MetadataCacheStore: Send + Sync {
     /// The retained response, if it is still fresh.
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>>;
+
+    fn lookup(&self, key: &CacheKey) -> CacheLookup;
 
     /// What a call starting now is fetched under.
     fn depart(&self, generation: Option<u64>) -> Departure;
@@ -45,12 +48,42 @@ pub(crate) trait MetadataCacheStore: Send + Sync {
     /// refused since it departed.
     fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure);
 
+    fn revalidate(&self, key: CacheKey, candidate: &RefreshCandidate, max_age: Option<Duration>);
+
+    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>>;
+
     /// Drop every response fetched before credential `next`, and keep no more.
     fn retire_before(&self, next: u64);
 
     /// Drop every response fetched with credential `generation`, and keep none
     /// that departed before this.
     fn refuse(&self, generation: u64);
+}
+
+#[derive(Clone)]
+pub(crate) struct RefreshCandidate {
+    response: Arc<Fetched>,
+    etag: Option<String>,
+    generation: Option<u64>,
+    kept: Now,
+    ttl: Duration,
+    stale_for: Duration,
+}
+
+impl RefreshCandidate {
+    pub(crate) fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    pub(crate) fn response(&self) -> Arc<Fetched> {
+        Arc::clone(&self.response)
+    }
+}
+
+pub(crate) enum CacheLookup {
+    Fresh(Arc<Fetched>),
+    NeedsRefresh(RefreshCandidate),
+    Miss,
 }
 
 /// The credential a call carries, and which refusals it departed after.
@@ -67,6 +100,8 @@ pub(crate) struct InProcessStore {
     max_entries: usize,
     state: Mutex<State>,
     ttl: Duration,
+    max_stale: Duration,
+    respect_cache_control: bool,
 }
 
 #[derive(Default)]
@@ -85,6 +120,9 @@ struct Entry {
     generation: Option<u64>,
     kept: Now,
     response: Arc<Fetched>,
+    etag: Option<String>,
+    ttl: Duration,
+    stale_for: Duration,
     used: u64,
 }
 
@@ -96,6 +134,8 @@ impl InProcessStore {
             max_entries: config.max_entries,
             state: Mutex::default(),
             ttl: Duration::from_secs(config.ttl_seconds()),
+            max_stale: Duration::from_secs(config.max_stale_seconds),
+            respect_cache_control: config.respect_cache_control,
         }
     }
 
@@ -103,27 +143,51 @@ impl InProcessStore {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn is_fresh(&self, entry: &Entry, now: Now) -> bool {
+    fn age(entry: &Entry, now: Now) -> Duration {
         let wall = (now.wall - entry.kept.wall)
             .to_std()
             .unwrap_or(Duration::ZERO);
         now.monotonic
             .saturating_duration_since(entry.kept.monotonic)
-            < self.ttl
-            && wall < self.ttl
+            .max(wall)
     }
 }
 
 impl MetadataCacheStore for InProcessStore {
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
     fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>> {
-        let mut state = self.state();
-        // Read under the lock, so waiting for it cannot serve an expired entry.
-        let now = (self.clock)();
-        if !self.is_fresh(state.entries.get(key)?, now) {
-            state.remove(key);
-            return None;
+        match self.lookup(key) {
+            CacheLookup::Fresh(response) => Some(response),
+            CacheLookup::NeedsRefresh(_) | CacheLookup::Miss => None,
         }
-        state.touch(key)
+    }
+
+    fn lookup(&self, key: &CacheKey) -> CacheLookup {
+        let mut state = self.state();
+        let now = (self.clock)();
+        let Some(entry) = state.entries.get(key) else {
+            return CacheLookup::Miss;
+        };
+        let age = Self::age(entry, now);
+        if age < entry.ttl {
+            return state
+                .touch(key)
+                .map_or(CacheLookup::Miss, CacheLookup::Fresh);
+        }
+        if age >= entry.ttl.saturating_add(entry.stale_for) && entry.etag.is_none() {
+            state.remove(key);
+            return CacheLookup::Miss;
+        }
+        let candidate = RefreshCandidate {
+            response: Arc::clone(&entry.response),
+            etag: entry.etag.clone(),
+            generation: entry.generation,
+            kept: entry.kept,
+            ttl: entry.ttl,
+            stale_for: entry.stale_for,
+        };
+        let _ = state.touch(key);
+        CacheLookup::NeedsRefresh(candidate)
     }
 
     fn depart(&self, generation: Option<u64>) -> Departure {
@@ -151,6 +215,12 @@ impl MetadataCacheStore for InProcessStore {
         let used = state.clock;
         state.bytes = state.bytes.saturating_add(bytes);
         state.order.insert(used, key);
+        let ttl = if self.respect_cache_control {
+            response.max_age.map_or(self.ttl, |age| self.ttl.min(age))
+        } else {
+            self.ttl
+        };
+        let etag = response.etag.clone();
         state.entries.insert(
             key,
             Entry {
@@ -158,9 +228,26 @@ impl MetadataCacheStore for InProcessStore {
                 generation: departure.generation,
                 kept: (self.clock)(),
                 response,
+                etag,
+                ttl,
+                stale_for: self.max_stale,
                 used,
             },
         );
+    }
+
+    fn revalidate(&self, key: CacheKey, candidate: &RefreshCandidate, max_age: Option<Duration>) {
+        let departure = self.depart(candidate.generation);
+        let mut response = Fetched::clone(&candidate.response);
+        response.max_age = max_age.or(response.max_age);
+        response.etag.clone_from(&candidate.etag);
+        self.insert(key, Arc::new(response), departure);
+    }
+
+    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+        let age = Self::age_candidate(candidate, (self.clock)());
+        (age < candidate.ttl.saturating_add(candidate.stale_for) && !candidate.stale_for.is_zero())
+            .then(|| candidate.response())
     }
 
     fn retire_before(&self, next: u64) {
@@ -173,6 +260,18 @@ impl MetadataCacheStore for InProcessStore {
         let mut state = self.state();
         state.refusals = state.refusals.saturating_add(1);
         state.remove_where(|candidate| candidate == generation);
+    }
+}
+
+impl InProcessStore {
+    fn age_candidate(candidate: &RefreshCandidate, now: Now) -> Duration {
+        now.monotonic
+            .saturating_duration_since(candidate.kept.monotonic)
+            .max(
+                (now.wall - candidate.kept.wall)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO),
+            )
     }
 }
 
@@ -293,6 +392,51 @@ mod tests {
             assert_eq!(store.get(&key(1)).is_some(), fresh, "{monotonic} {wall}");
             assert_consistent(&store, usize::from(fresh));
         }
+    }
+
+    #[test]
+    fn revalidation_and_stale_serving_are_bounded_without_mutating_the_value() {
+        let (store, clock) = clocked(&json!({
+            "ttl_seconds": 60,
+            "max_stale_seconds": 10
+        }));
+        let mut response = fetched(json!({"version": 1}));
+        Arc::make_mut(&mut response).etag = Some("\"v1\"".to_owned());
+        Arc::make_mut(&mut response).max_age = Some(Duration::ZERO);
+        store.insert(key(1), response, sent(&store, Some(7)));
+
+        let first = store.lookup(&key(1));
+        assert!(matches!(first, CacheLookup::NeedsRefresh(_)));
+        let CacheLookup::NeedsRefresh(candidate) = first else {
+            return;
+        };
+        assert_eq!(candidate.etag(), Some("\"v1\""));
+        assert_eq!(
+            store
+                .stale(&candidate)
+                .and_then(|fetched| fetched.response.facts.value().cloned()),
+            Some(json!({"version": 1}))
+        );
+        store.revalidate(key(1), &candidate, Some(Duration::from_secs(2)));
+        assert!(matches!(store.lookup(&key(1)), CacheLookup::Fresh(_)));
+
+        let mut now = clock.lock().expect("clock");
+        now.monotonic += Duration::from_secs(3);
+        now.wall += chrono::Duration::seconds(3);
+        drop(now);
+        let expired = store.lookup(&key(1));
+        assert!(matches!(expired, CacheLookup::NeedsRefresh(_)));
+        let CacheLookup::NeedsRefresh(candidate) = expired else {
+            return;
+        };
+        let mut now = clock.lock().expect("clock");
+        now.monotonic += Duration::from_secs(10);
+        now.wall += chrono::Duration::seconds(10);
+        drop(now);
+        assert!(
+            store.stale(&candidate).is_none(),
+            "stale data is never served beyond the explicit bound"
+        );
     }
 
     #[test]

@@ -382,6 +382,8 @@ pub struct HttpResponse {
     /// Response body, already bounded by the request's
     /// `max_response_bytes`.
     pub body: Bytes,
+
+    attempts: u32,
 }
 
 impl HttpResponse {
@@ -394,6 +396,7 @@ impl HttpResponse {
             status,
             headers: HeaderMap::new(),
             body,
+            attempts: 1,
         }
     }
 
@@ -406,6 +409,17 @@ impl HttpResponse {
     #[must_use]
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Number of transport attempts used to obtain this response.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub(crate) const fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
         self
     }
 

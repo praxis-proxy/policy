@@ -34,6 +34,7 @@ use praxis_policy_core::http_testing::FakeTransport;
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
+use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::secrets::{
     SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
@@ -112,6 +113,212 @@ async fn inactive_account_response_is_denied() {
         result.violation.expect("a denial carries a violation").code,
         "routes.tool:check_account.pre_invocation[1]",
         "the predicate denies, not the fetch"
+    );
+}
+
+#[tokio::test]
+async fn oauth_401_refreshes_once_and_coalesces_followers() {
+    struct TempSecret(PathBuf);
+    impl Drop for TempSecret {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let secret_dir =
+        std::env::temp_dir().join(format!("ppe-metadata-oauth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&secret_dir).expect("secret fixture directory");
+    std::fs::write(
+        secret_dir.join("client-secret"),
+        "never-expose-client-secret",
+    )
+    .expect("secret fixture");
+    let _cleanup = TempSecret(secret_dir.clone());
+    let policy = format!(
+        r#"
+engine_settings:
+  dispatch: hooks
+secrets:
+  providers:
+    local: {{ kind: file, base_dir: {} }}
+  values:
+    oauth-client: {{ provider: local, ref: client-secret }}
+plugins:
+  - name: oauth_source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject, "read_secret:oauth-client"]
+    config:
+      request: {{ method: GET, url: https://metadata.example/resource }}
+      auth:
+        kind: oauth2_client_credentials
+        token_endpoint: https://idp.example/token
+        client_id: metadata-client
+        client_secret: oauth-client
+        scopes: [metadata.read]
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: {{ invariant: true, reason: single-tenant source }}
+          credential: secret.oauth-client
+"#,
+        secret_dir.display()
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"first-token","expires_in":300}"#,
+            )
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"second-token","expires_in":300}"#,
+            )
+            .respond("/resource", 401, "{}", headers.clone())
+            .respond("/resource", 200, r#"{"active":true}"#, headers)
+            .with_latency(std::time::Duration::from_millis(5)),
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+    let transport: Arc<dyn HttpTransport> = http.clone();
+    assert!(engine.set_http_transport(transport));
+    engine
+        .load_config_yaml(&policy)
+        .expect("OAuth policy loads");
+    engine.initialize().await.expect("OAuth source initializes");
+    let extensions = Extensions {
+        security: Some(Arc::new(SecurityExtension {
+            subject: Some(SubjectExtension {
+                id: Some("alice".to_owned()),
+                ..SubjectExtension::default()
+            }),
+            ..SecurityExtension::default()
+        })),
+        ..Extensions::default()
+    };
+
+    let first = engine.invoke_named::<MetadataFetchHook>(
+        "metadata.fetch",
+        MetadataFetchRequest::new(),
+        extensions.clone(),
+        None,
+    );
+    let second = engine.invoke_named::<MetadataFetchHook>(
+        "metadata.fetch",
+        MetadataFetchRequest::new(),
+        extensions,
+        None,
+    );
+    let ((result, _), (follower, _)) = tokio::join!(first, second);
+    for result in [&result, &follower] {
+        let facts = MetadataFetchRequest::from_pipeline_result(result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("OAuth facts");
+        assert_eq!(facts.value(), Some(&serde_json::json!({"active": true})));
+    }
+    assert_eq!(
+        http.call_count(),
+        4,
+        "token, source 401, one token refresh, and one source retry"
+    );
+    let facts = MetadataFetchRequest::from_pipeline_result(&result)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("leader facts");
+    let recorded = format!("{:?}", http.requests());
+    for secret in ["never-expose-client-secret", "first-token", "second-token"] {
+        assert!(!format!("{facts:?}").contains(secret));
+        assert!(!recorded.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn etag_revalidation_and_bounded_stale_preserve_last_good_value() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 5
+";
+    let mut initial_headers = HeaderMap::new();
+    initial_headers.insert("content-type", "application/json".parse().unwrap());
+    initial_headers.insert("etag", "\"v1\"".parse().unwrap());
+    initial_headers.insert("cache-control", "max-age=0".parse().unwrap());
+    let mut error_headers = HeaderMap::new();
+    error_headers.insert("content-type", "application/json".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"version":1}"#, initial_headers)
+            .respond("/resource", 304, "", HeaderMap::new())
+            .respond("/resource", 503, "{}", error_headers),
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    let transport: Arc<dyn HttpTransport> = http.clone();
+    assert!(engine.set_http_transport(transport));
+    engine.load_config_yaml(policy).expect("cache policy loads");
+    engine.initialize().await.expect("source initializes");
+    let extensions = Extensions {
+        security: Some(Arc::new(SecurityExtension {
+            subject: Some(SubjectExtension {
+                id: Some("alice".to_owned()),
+                ..SubjectExtension::default()
+            }),
+            ..SecurityExtension::default()
+        })),
+        ..Extensions::default()
+    };
+
+    let mut dispositions = Vec::new();
+    for _ in 0..3 {
+        let (result, _) = engine
+            .invoke_named::<MetadataFetchHook>(
+                "metadata.fetch",
+                MetadataFetchRequest::new(),
+                extensions.clone(),
+                None,
+            )
+            .await;
+        let facts = MetadataFetchRequest::from_pipeline_result(&result)
+            .and_then(MetadataFetchRequest::facts)
+            .expect("metadata facts");
+        assert_eq!(facts.value(), Some(&serde_json::json!({"version": 1})));
+        dispositions.push(facts.cache());
+    }
+    assert_eq!(
+        dispositions,
+        [
+            MetadataCacheDisposition::Miss,
+            MetadataCacheDisposition::Revalidated,
+            MetadataCacheDisposition::Stale,
+        ]
+    );
+    let requests = http.requests();
+    assert_eq!(
+        requests
+            .get(1)
+            .expect("revalidation request")
+            .headers
+            .get("if-none-match")
+            .unwrap(),
+        "\"v1\""
     );
 }
 
