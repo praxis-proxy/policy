@@ -25,7 +25,8 @@ The work lands in three ordered phases.
    one core API publishes the decision and `BoundUpstream` for the same
    cluster, then the executor freezes the binding. The `policy` filter checks
    cluster agreement and binds in its own `on_request`. Separately, the filter
-   registers the `file` provider and drives `refresh_secrets()`.
+   registers the `file` provider and drives `refresh_secrets()` (implemented
+   ahead of this plan by praxis#1737 and praxis#1738; see U7).
 3. **praxis-ai.** The routers publish the typed decision. The Anthropic
    translator moves off the string keys. `credential_inject` is deprecated
    and refused alongside a binding policy; its source is deleted one release
@@ -181,7 +182,7 @@ These are carried from the origin:
   `praxis-ai: apis/src/credential_source/watch.rs` (`WatchRegistry`, joined on
   drop).
 - **PPE dependency**: `ppe = { version = "0.7.0", package = "praxis-policy" }`
-  from crates.io (`praxis: Cargo.toml`).
+  from crates.io (`praxis: Cargo.toml`); 0.8.0 since praxis#1737.
 
 **praxis-ai** (latest main `3ad08d71`)
 - **Writers of the credential keys**:
@@ -346,12 +347,12 @@ These are carried from the origin:
     mechanisms are active. Credential-only pipelines do not require a logical
     binding or enable its body phase. Whether the new API shares the
     `upstream-binding` feature gate is settled in U5.
-- **The refresh driver lives in the policy filter.** It uses an owned watcher
-  thread, following `CertWatcher` / `WatchRegistry`, which is joined on drop.
-  The thread builds a current-thread Tokio runtime and blocks on the async
-  `refresh_secrets()`, as `CertWatcher` does. `notify` is already a workspace
-  dependency. It also refreshes on an interval. Refresh never runs on the
-  request path.
+- **The refresh driver lives in the policy filter.** One thread per filter
+  builds its own current-thread Tokio runtime and blocks on the async
+  `refresh_secrets()`, as `CertWatcher` does. The interval timer is the
+  guarantee; file watching (`notify`) is a best-effort fast path and requires
+  the timer. Dropping the filter signals the thread and returns without
+  joining. Refresh never runs on the request path. Implemented in U7.
 - **Cross-repo dependency.** Praxis takes PPE from crates.io. U6 and U7 land
   after a PPE release that contains U1-U4 and the #302 fix. During development
   a local `[patch.crates-io]` path override is used and never committed.
@@ -398,8 +399,9 @@ These are carried from the origin:
   while implementing U2-U3 against the existing builders.
 - **How the facade exposes the plan** so that only the host that received it
   can bind it (origin R13). Owned by U3.
-- **The default refresh interval** for U7, and a bound on the thread join so a
-  slow provider read cannot stall a reload.
+- ~~The default refresh interval for U7, and a bound on the thread join.~~
+  Resolved in U7: 60 s default; drop does not join, so a slow read cannot
+  stall a reload.
 - **How `RouteDecision` handles branch chains** in the reachability check, and
   whether the new checks share the `upstream-binding` feature gate. Settle
   when wiring U5 against the existing binding checks.
@@ -479,9 +481,6 @@ flowchart LR
   U6 --> U9
   U8 --> U9
   U7 --> U9
-  P302[#302 fixed] --> REL[PPE release]
-  U4 --> REL
-  REL --> U7
 ```
 
 ---
@@ -1095,66 +1094,58 @@ pass. The new example test passes under `cargo xtask lint-example-tests`.
 
 ---
 
-- U7. **File secret provider and refresh driver**
+- U7. **File secret provider and refresh driver** (implemented)
+
+**Status:** implemented ahead of the rest of this plan by praxis#1737 (provider
+registration and PPE 0.8.0) and praxis#1738 (background refresh). PPE 0.8.0
+carries the #302 fix, so the release dependency is met. This unit is kept as a
+record of what U6 and U9 can rely on.
 
 **Goal:** Register PPE's `file` provider and call `refresh_secrets()` off the
 request path, on an interval and when a watched file changes.
 
 **Requirements:** R19; F3
 
-**Dependencies:** a PPE release that contains the #302 fix. #302 is not fixed
-on PPE main, so this is a new release, the same one that carries U1-U4. Apart
-from that fix, U7 needs only APIs that exist in 0.7.0.
+**What shipped:**
+- The bundled `file` provider is registered on every engine the filter builds
+  and requires `base_dir` (`base_dir: /` is the explicit opt-in for any path).
+  `vault` and host-registered providers are registered too.
+- Config: `secrets.refresh_interval_secs` (default 60, 5 to 86400; `0` turns
+  refresh off) and `secrets.watch_files` (default `true`; refused with the
+  timer off).
+- One refresher thread per filter, on its own current-thread runtime, with a
+  per-engine timeout and its own HTTP connection pool. Refresh never waits for
+  a `subrequest_max_connections` slot.
+- Watching is non-recursive on each `file` provider's `base_dir` and each
+  value's own directory, re-attached by path after a remove, move or rescan.
+  That covers the Kubernetes `..data` swap. Other layouts are picked up by the
+  timer.
+- Dropping the filter (as on a reload) signals the thread and returns without
+  joining; the thread exits after any refresh in progress.
+- A failed read keeps the last good value. Health is published per provider
+  and `config_path`: `praxis_policy_secrets_healthy`,
+  `praxis_policy_secrets_refresh_failures_total`,
+  `praxis_policy_secrets_last_success_timestamp_seconds`.
 
-**Files:**
-- Create: `praxis: crates/filter/src/builtins/http/security/policy/secret_refresh.rs`
-- Modify:
-  - `praxis: crates/filter/src/builtins/http/security/policy/filter.rs`
-    (provider registration in both construction paths)
-  - `praxis: crates/filter/src/builtins/http/security/policy/config.rs`
-    (`secrets.refresh_interval_secs`, `secrets.watch`)
-  - `praxis: docs/filters/http/security/policy.md`, via
-    `cargo xtask generate-filter-docs`
-- Test:
-  - `praxis: crates/filter/src/builtins/http/security/policy/tests.rs`
-  - `praxis: tests/integration/tests/suite/examples/` (a rotation example)
-
-**Approach:**
-- The driver owns one thread with its own current-thread Tokio runtime, and
-  blocks on the async `refresh_secrets()`, as `CertWatcher` does. It refreshes
-  on each tick and on a debounced `notify` event for the parent directories
-  of the declared `file` refs. It stops and is joined, with a bounded wait,
-  when the filter drops.
-- Watching is confined to the directories of declared `file` refs under the
-  provider's `base_dir`, the containment #302 enforces.
-- On failure, the last good value is kept and the failure is reported through
-  `secrets_health` (PPE semantics).
+**Still true for U6 and U9:**
 - A file swap or watcher event does not synchronize binds with refresh. The
   rotation guarantee starts when the affected secret has been successfully
   refreshed; binds before then may use the last good value. Already-bound
   requests retain their bytes. Bounded staleness remains out of scope (#375).
+- PPE reads the live store per assertion (praxis-proxy/policy#425) and
+  refreshes providers one at a time (praxis-proxy/policy#426). A single
+  credential header per bind is not affected by the first.
+- A filter with inference response hooks owns two engines, each resolving and
+  refreshing its own secrets (praxis-proxy/policy#420).
 
-**Patterns to follow:**
-- `praxis: crates/tls/src/watcher.rs` (`CertWatcher`)
-- `praxis-ai: apis/src/credential_source/watch.rs`
+**Test scenarios still owed by this plan** (U9, once bind exists):
+- Integration, Covers AE9: after a `..data` swap and a successful refresh,
+  subsequent binds use the new bytes; a binding taken before keeps the old.
+- Resilience, Covers AE9: binds perform no request-time I/O during refresh.
 
-**Test scenarios:**
-- Integration, Covers AE9: an atomic `..data` symlink swap on a projected
-  mount is followed by a successful refresh of that secret; subsequent binds
-  use the new bytes without a restart. Wait for the refresh outcome rather
-  than assuming the file event makes the next request current.
-- Resilience, Covers AE9: pause refresh after a file swap and bind using the
-  last good value; complete refresh and bind using the new bytes. A request
-  already bound retains its bytes, and binds perform no request-time I/O.
-- Happy path: with the watcher disabled, the interval tick alone adopts a
-  change.
-- Error path: deleting the file keeps the last good value and reports health
-  as failed. No request-time I/O happens.
-- Edge case: dropping the filter, as on a config reload, stops and joins the
-  thread, with no leaked threads across reloads.
-
-**Verification:** Mounted-file rotation works with the Praxis host alone,
-before U6 lands. It covers praxis#1409 and praxis#1597.
+**Verification:** praxis#1738's end-to-end mount-swap test covers rotation
+with the Praxis host alone. Together the two PRs cover praxis#1409 and
+praxis#1597.
 
 ---
 
