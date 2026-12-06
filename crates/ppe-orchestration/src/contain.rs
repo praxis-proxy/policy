@@ -104,16 +104,23 @@ pub async fn timeout<F: Future>(
     if crate::drive::runtime().is_some() {
         let mut future = std::pin::pin!(future);
         loop {
-            let deadline = start + budget + extension();
-            match tokio::time::timeout_at(deadline, &mut future).await {
-                Ok(output) => return Ok(output),
-                Err(_) if start + budget + extension() <= deadline => return Err(Elapsed),
-                Err(_) => {},
+            // A budget too large for the clock to represent never expires.
+            let Some(deadline) = start.checked_add(budget.saturating_add(extension())) else {
+                return Ok(future.await);
+            };
+            if let Ok(output) = tokio::time::timeout_at(deadline, &mut future).await {
+                return Ok(output);
+            }
+            if start
+                .checked_add(budget.saturating_add(extension()))
+                .is_some_and(|extended| extended <= deadline)
+            {
+                return Err(Elapsed);
             }
         }
     }
     let output = future.await;
-    if start.elapsed() > budget + extension() {
+    if start.elapsed() > budget.saturating_add(extension()) {
         Err(Elapsed)
     } else {
         Ok(output)

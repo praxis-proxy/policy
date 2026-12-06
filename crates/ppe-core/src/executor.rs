@@ -3252,6 +3252,7 @@ mod audit_seam_tests {
     /// A sink slow enough to eat the plugin's whole budget between them must
     /// not turn an act that succeeded into a timeout. The sinks only observe
     /// the act, so their latency cannot be what decides its outcome.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn time_spent_in_effect_sinks_is_not_charged_to_the_plugin() {
         struct SlowSink;
@@ -3265,6 +3266,51 @@ mod audit_seam_tests {
             }
         }
 
+        let (acted, result) = mint_through_slow_sinks(Arc::new(SlowSink)).await;
+
+        assert!(acted);
+        assert!(
+            result.continue_processing,
+            "the act succeeded, so the request must too: {:?}",
+            result.violation
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    #[test]
+    fn time_spent_in_effect_sinks_is_not_charged_on_the_calling_thread() {
+        struct BlockingSink;
+
+        #[async_trait]
+        impl AuditHandler for BlockingSink {
+            async fn handle(&self, _p: &dyn PluginPayload, _e: &Extensions, _d: &DecisionLog) {}
+
+            async fn on_effect(&self, _effect: &crate::effect::EffectRecord, _e: &Extensions) {
+                praxis_policy_orchestration::sleep(Duration::from_millis(600)).await;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let (acted, result) =
+            praxis_policy_orchestration::block_on(mint_through_slow_sinks(Arc::new(BlockingSink)));
+
+        assert!(acted);
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "the sinks outlast the plugin's budget on the executor's own clock"
+        );
+        assert!(
+            result.continue_processing,
+            "the act succeeded, so the request must too: {:?}",
+            result.violation
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    /// Run one acting plugin with a one-second budget past `slow`, whose
+    /// intent and outcome callbacks each stay inside the sink's own
+    /// one-second allowance.
+    async fn mint_through_slow_sinks(slow: Arc<dyn AuditHandler>) -> (bool, PipelineResult) {
         let acted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cfg = PluginConfig {
@@ -3282,15 +3328,13 @@ mod audit_seam_tests {
             plugin_ref: Arc::new(PluginRef::new(Arc::new(plugin()), cfg.clone())),
             handler: Arc::new(plugin()),
         };
-        // One second for the plugin, and two 600 ms sink callbacks (intent and
-        // outcome), each inside the sink's own one-second allowance.
         let executor = Executor::new(ExecutorConfig {
             timeout_seconds: 1,
             audit_timeout_milliseconds: 1_000,
             short_circuit_on_deny: true,
             ..Default::default()
         })
-        .with_audit_handlers(vec![sink(Arc::new(SlowSink))]);
+        .with_audit_handlers(vec![sink(slow)]);
         let tracker = crate::executor::Background::default();
         let (result, _bg) = executor
             .execute(
@@ -3301,14 +3345,7 @@ mod audit_seam_tests {
                 &tracker,
             )
             .await;
-
-        assert!(acted.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(
-            result.continue_processing,
-            "the act succeeded, so the request must too: {:?}",
-            result.violation
-        );
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        (acted.load(std::sync::atomic::Ordering::SeqCst), result)
     }
 
     #[cfg(feature = "tokio")]
@@ -3360,12 +3397,14 @@ mod audit_seam_tests {
 
     /// Works for `before`, records an intent, then either acts at once or
     /// never finishes.
+    #[cfg(feature = "tokio")]
     struct PausingActor {
         cfg: PluginConfig,
         before: Duration,
         hang: bool,
     }
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl Plugin for PausingActor {
         fn config(&self) -> &PluginConfig {
@@ -3373,6 +3412,7 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl AnyHookHandler for PausingActor {
         async fn invoke(
@@ -3400,6 +3440,7 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     fn pausing_entry(before: Duration, hang: bool) -> HookEntry {
         let cfg = PluginConfig {
             name: "minter".into(),
@@ -3433,6 +3474,7 @@ mod audit_seam_tests {
     /// The deadline passes while a sink is still running. That time is the
     /// sink's, so it is credited as it accrues rather than once the sink
     /// returns, which would be after the plugin was already cancelled.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_deadline_inside_a_slow_sink_is_pushed_out() {
         struct SlowSink;

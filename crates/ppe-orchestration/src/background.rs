@@ -30,7 +30,8 @@ impl Background {
     /// # Errors
     ///
     /// Returns `work` unstarted when no runtime can run it detached, or once
-    /// [`Self::close_if_idle`] has closed admission.
+    /// [`Self::close_if_idle`] or [`Self::close_and_wait`] has closed
+    /// admission.
     pub fn spawn<F>(&self, work: F) -> Result<Task, F>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -96,10 +97,17 @@ impl Background {
         }
     }
 
-    /// Stop tracking new work and wait for tracked work to finish.
+    /// Stop admitting work and wait for tracked work to finish.
+    ///
+    /// Work admitted before this call still drains. From here on
+    /// [`Self::spawn`] hands work back unstarted, until [`Self::reopen`].
     pub async fn close_and_wait(&self) {
         #[cfg(feature = "tokio")]
         {
+            *self
+                .closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             self.tracker.close();
             self.tracker.wait().await;
         }

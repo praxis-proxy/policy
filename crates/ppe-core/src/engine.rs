@@ -1825,11 +1825,12 @@ fn refuse_fire_and_forget<'a>(
     }))
 }
 
-/// [`PolicyEngine::shutdown_blocking`] found fire-and-forget work still pending.
+/// [`PolicyEngine::shutdown_blocking`] found detached work still pending.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "shutdown_blocking cannot drain fire-and-forget work that is still pending, because it \
-     cannot know a thread is free to run it; await PolicyEngine::shutdown() instead"
+    "shutdown_blocking cannot drain detached work that is still pending, because it cannot \
+     know a thread is free to run it; await PolicyEngine::shutdown() on the runtime that \
+     started the work instead"
 )]
 #[non_exhaustive]
 pub struct BlockingShutdownRefused;
@@ -3447,9 +3448,12 @@ impl PolicyEngine {
 
     /// [`Self::invoke`], driven to completion on the calling thread.
     ///
-    /// Concurrent plugins and APL `parallel:` branches run one at a time in
-    /// declaration order, and nothing after a deny starts. There is no
-    /// `BackgroundTasks`: no work outlives the call.
+    /// Concurrent plugins and APL `parallel:` branches run one at a time.
+    /// `parallel:` branches run in declaration order; concurrent plugins run
+    /// in declaration order under policy dispatch and in priority order under
+    /// hooks dispatch. With `short_circuit_on_deny` set, nothing after a deny
+    /// starts; otherwise every entry runs. There is no `BackgroundTasks`: no
+    /// work outlives the call.
     pub fn invoke_blocking<H: HookTypeDef>(
         &self,
         payload: H::Payload,
@@ -3480,12 +3484,18 @@ impl PolicyEngine {
 
     /// [`Self::shutdown`], driven to completion on the calling thread.
     ///
+    /// Each plugin's `shutdown` runs on this thread, so one that awaits a
+    /// Tokio timer, socket or task cannot make progress here. A host with
+    /// such a plugin awaits [`Self::shutdown`] instead.
+    ///
     /// # Errors
     ///
-    /// [`BlockingShutdownRefused`] while fire-and-forget work an async call
-    /// started is still pending. Parking this thread to wait for it could
-    /// park the only thread able to run it. Nothing has been shut down and the
-    /// engine stays initialized; await [`Self::shutdown`] to drain the work.
+    /// [`BlockingShutdownRefused`] while detached work an async call started
+    /// is still pending: a fire-and-forget callback, or the shutdown of a
+    /// route override instance no route uses any more. Parking this thread to
+    /// wait for it could park the only thread able to run it. Nothing has
+    /// been shut down and the engine stays initialized; await
+    /// [`Self::shutdown`] on the runtime that work was started on to drain it.
     /// Once blocking shutdown has begun, a concurrent dispatch admits no new
     /// fire-and-forget work; it is skipped with a warning. Admission stays
     /// closed until the engine is next initialized successfully, as after
@@ -3525,7 +3535,8 @@ impl PolicyEngine {
     /// registration order. Errors are logged but do not halt the
     /// shutdown process — all plugins get a chance to clean up.
     /// Fire-and-forget work already accepted is drained before any plugin is
-    /// torn down. When this returns the engine is uninitialized: call
+    /// torn down, and a concurrent dispatch admits no more of it from then
+    /// on. When this returns the engine is uninitialized: call
     /// [`Self::initialize`] or [`Self::initialize_blocking`] on the same
     /// instance before invoking it again. That successful initialization
     /// admits fire-and-forget work again.
@@ -3539,9 +3550,8 @@ impl PolicyEngine {
         // Drain in-flight fire-and-forget tasks BEFORE tearing down
         // plugins — otherwise audit/telemetry tasks that depend on the
         // plugin being alive (or the runtime being up) get cancelled
-        // mid-flight. `close()` prevents new tasks from being tracked
-        // (existing in-flight ones still complete); `wait()` returns
-        // when the in-flight count drops to zero.
+        // mid-flight. Admission closes first, so no dispatch racing this
+        // call can start a callback against a plugin being torn down.
         self.task_tracker.close_and_wait().await;
 
         let snapshot = self.load_runtime();
@@ -5452,8 +5462,13 @@ impl PolicyEngine {
             retired
         };
         for instance in retired {
-            if let Err(unstarted) = self.task_tracker.spawn(shut_down_route_instance(instance)) {
-                unstarted.await;
+            let Err(unstarted) = self.task_tracker.spawn(shut_down_route_instance(instance)) else {
+                continue;
+            };
+            // A detached retirement cannot unwind into the request that
+            // triggered it, so the inline one must not either.
+            if let Err(escaped) = praxis_policy_orchestration::contain(unstarted).await {
+                error!(error = %escaped, "A retired route override instance did not shut down");
             }
         }
     }
@@ -7839,6 +7854,43 @@ plugins:
         assert!(
             FAF_COMPLETED.load(Ordering::SeqCst),
             "shutdown returned before fire-and-forget task finished — task was abandoned",
+        );
+    }
+
+    #[test]
+    fn a_panicking_inline_retirement_does_not_unwind_the_caller() {
+        struct PanickingShutdown(PluginConfig);
+
+        #[async_trait]
+        impl Plugin for PanickingShutdown {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                panic!("retired instance shutdown fixture");
+            }
+        }
+
+        let mgr = PolicyEngine::default();
+        let retired: Arc<dyn Plugin> = Arc::new(PanickingShutdown(make_config(
+            "retired",
+            10,
+            PluginMode::Sequential,
+        )));
+        let current: Arc<dyn Plugin> = Arc::new(AllowPlugin {
+            cfg: make_config("current", 10, PluginMode::Sequential),
+        });
+        praxis_policy_orchestration::block_on(mgr.track_route_instance(&retired));
+        drop(retired);
+
+        praxis_policy_orchestration::block_on(mgr.track_route_instance(&current));
+
+        let tracked = mgr.route_instances.lock().unwrap();
+        assert_eq!(tracked.len(), 1, "the retired instance is gone");
+        assert!(
+            Arc::ptr_eq(&tracked[0], &current),
+            "the current instance is still tracked"
         );
     }
 

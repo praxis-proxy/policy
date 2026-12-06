@@ -754,6 +754,51 @@ mod caller_thread_tests {
     }
 
     #[test]
+    fn an_unrepresentable_inline_budget_never_expires() {
+        let out = block_on(timeout(Duration::MAX, || Duration::from_secs(1), async {
+            "in time"
+        }));
+
+        assert!(matches!(out, Ok("in time")), "got {out:?}");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn an_unrepresentable_budget_never_expires_under_tokio() {
+        let out = timeout(Duration::MAX, || Duration::from_secs(1), async {
+            tokio::task::yield_now().await;
+            "in time"
+        })
+        .await;
+
+        assert!(matches!(out, Ok("in time")), "got {out:?}");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn an_async_close_refuses_later_work_until_reopened() {
+        let background = Background::default();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        let admitted = background.spawn(async move {
+            let _ = ran_tx.send(());
+        });
+
+        background.close_and_wait().await;
+
+        assert!(admitted.is_ok(), "work before the close is admitted");
+        assert!(ran_rx.try_recv().is_ok(), "admitted work drains");
+        assert!(
+            background.spawn(async {}).is_err(),
+            "work after the close comes back unstarted"
+        );
+        background.reopen();
+        assert!(
+            background.spawn(async {}).is_ok(),
+            "a reopened tracker admits work again"
+        );
+    }
+
+    #[test]
     fn nothing_is_detached_on_a_caller_driven_thread() {
         let background = Background::default();
 

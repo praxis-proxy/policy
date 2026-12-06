@@ -23,8 +23,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   apl-core, apl-runtime, orchestration and builtins each have it, and it is
   independent of the crypto backend. **A manifest with
   `default-features = false` that runs the engine on Tokio must add `tokio`.**
-  Without it, verdicts stay the same, but concurrent work runs one item at a
-  time and timeouts are checked only after each call returns.
+  Without it, the verdict rules and `on_error` policy stay the same, but
+  concurrent work runs one item at a time and timeouts are checked only after
+  each call returns. Both can change the outcome of a call: a result that
+  arrives past its budget is a timeout, and a plugin that never returns
+  blocks the plugins after it.
   `Executor::execute` takes `&praxis_policy_core::executor::Background` in place
   of a `tokio_util` `TaskTracker`. The invokers' shared extensions are
   `Arc<std::sync::Mutex<Extensions>>` instead of a Tokio mutex.
@@ -36,7 +39,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Synchronous engine without Tokio.** `PolicyEngine::initialize_blocking`,
   `invoke_blocking`, `invoke_named_blocking` and `shutdown_blocking` run the
   engine to completion on the calling thread. A build of `praxis-policy` with
-  `default-features = false` links no Tokio. The plugin, PDP, session store and
+  `default-features = false` links no Tokio. It also drops the default crypto
+  backend, so select one: `features = ["crypto-rustcrypto"]`, or `fips` for a
+  FIPS host. The plugin, PDP, session store and
   route interfaces are unchanged. On the calling thread, concurrent plugins and
   `parallel:` blocks run one at a time in order, timeouts are checked when a
   call returns, and `fire_and_forget` plugins are refused at `initialize` and
