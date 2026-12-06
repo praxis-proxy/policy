@@ -41,6 +41,8 @@ pub(crate) struct CalloutFailure {
     code: MetadataCalloutErrorCode,
     counts: ResponseCounts,
     credential_refused: bool,
+    status: Option<u16>,
+    transient_source_failure: bool,
     breaker_transition:
         Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
 }
@@ -54,6 +56,11 @@ impl CalloutFailure {
                 rejected_keys: 0,
             },
             credential_refused: false,
+            status: None,
+            transient_source_failure: matches!(
+                code,
+                MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
+            ),
             breaker_transition: None,
         }
     }
@@ -66,7 +73,21 @@ impl CalloutFailure {
     /// Note a status that refuses the credential attached to the call.
     pub(crate) fn with_status(mut self, status: u16) -> Self {
         self.credential_refused |= status == http::StatusCode::UNAUTHORIZED.as_u16();
+        self.status = Some(status);
         self
+    }
+
+    pub(crate) const fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    pub(crate) const fn non_transient(mut self) -> Self {
+        self.transient_source_failure = false;
+        self
+    }
+
+    pub(crate) const fn is_transient_source_failure(&self) -> bool {
+        self.transient_source_failure
     }
 
     #[cfg(all(test, feature = "crypto-rustcrypto"))]

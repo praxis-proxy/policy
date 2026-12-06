@@ -150,8 +150,11 @@ impl CompiledConfig {
 }
 
 fn validate_resilience(config: &MetadataHttpConfig) -> Result<(), String> {
-    if config.max_concurrency == 0 {
-        return Err("`max_concurrency` must be greater than zero".to_owned());
+    if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrency) {
+        return Err(format!(
+            "`max_concurrency` must be between 1 and {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        ));
     }
     if config.breaker_minimum_calls == 0
         || !(1..=100).contains(&config.breaker_failure_percentage)

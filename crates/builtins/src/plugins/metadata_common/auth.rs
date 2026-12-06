@@ -6,7 +6,9 @@ use std::sync::{OnceLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_NONE_MATCH, TRANSFER_ENCODING,
+};
 use http::{HeaderName, HeaderValue};
 use praxis_policy_core::host::{InitExtensions, SecretAccessError, secret_capability};
 use praxis_policy_core::http::HttpRequest;
@@ -23,7 +25,13 @@ use super::request::RequestConfig;
 // -----------------------------------------------------------------------------
 
 /// Headers the transport or the request builder owns.
-const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING];
+const RESERVED_HEADERS: [HeaderName; 5] = [
+    CONTENT_LENGTH,
+    CONTENT_TYPE,
+    HOST,
+    IF_NONE_MATCH,
+    TRANSFER_ENCODING,
+];
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -394,6 +402,10 @@ mod tests {
             (
                 json!({"scheme": "header", "header": "transfer-encoding"}),
                 "transfer-encoding",
+            ),
+            (
+                json!({"scheme": "header", "header": "if-none-match"}),
+                "if-none-match",
             ),
             (json!({"scheme": "basic", "username": ""}), "nonempty"),
             (json!({"scheme": "basic", "username": "a:b"}), "colon"),

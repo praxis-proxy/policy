@@ -179,7 +179,20 @@ plugins:
                 200,
                 r#"{"access_token":"second-token","expires_in":300}"#,
             )
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"third-token","expires_in":300}"#,
+            )
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"fourth-token","expires_in":300}"#,
+            )
             .respond("/resource", 401, "{}", headers.clone())
+            .respond("/resource", 200, r#"{"active":true}"#, headers.clone())
+            .respond("/resource", 401, "{}", HeaderMap::new())
+            .respond("/resource", 401, "{}", HeaderMap::new())
             .respond("/resource", 200, r#"{"active":true}"#, headers)
             .with_latency(std::time::Duration::from_millis(5)),
     );
@@ -227,6 +240,25 @@ plugins:
         4,
         "token, source 401, one token refresh, and one source retry"
     );
+    let requests = http.requests();
+    let source_authorization: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.ends_with("/resource"))
+        .filter_map(|request| request.headers.get("authorization"))
+        .collect();
+    assert_eq!(source_authorization.len(), 2);
+    assert!(
+        source_authorization
+            .first()
+            .is_some_and(|value| *value == "Bearer first-token"),
+        "initial token"
+    );
+    assert!(
+        source_authorization
+            .get(1)
+            .is_some_and(|value| *value == "Bearer second-token"),
+        "refreshed token"
+    );
     let facts = MetadataFetchRequest::from_pipeline_result(&result)
         .and_then(MetadataFetchRequest::facts)
         .expect("leader facts");
@@ -235,6 +267,48 @@ plugins:
         assert!(!format!("{facts:?}").contains(secret));
         assert!(!recorded.contains(secret));
     }
+
+    let (rejected, _) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            subject("bob"),
+            None,
+        )
+        .await;
+    let rejected = MetadataFetchRequest::from_pipeline_result(&rejected)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("second OAuth 401 facts");
+    assert_eq!(rejected.error_code(), Some("metadata.auth_failed"));
+    assert_eq!(
+        rejected.value(),
+        None,
+        "a configured 401 cannot become facts"
+    );
+    assert_eq!(http.call_count(), 7, "the second 401 causes no third retry");
+
+    let (recovered, _) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            subject("charlie"),
+            None,
+        )
+        .await;
+    let recovered = MetadataFetchRequest::from_pipeline_result(&recovered)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("recovery facts");
+    assert_eq!(
+        http.call_count(),
+        9,
+        "the rejected refreshed token is not reused"
+    );
+    assert_eq!(
+        recovered.value(),
+        Some(&serde_json::json!({"active": true})),
+        "recovery failed with {:?}",
+        recovered.error_code()
+    );
 }
 
 #[tokio::test]
@@ -320,6 +394,67 @@ plugins:
             .unwrap(),
         "\"v1\""
     );
+}
+
+/// RFC 9110 Section 13.1.2 and Section 15.4.5: a 304 answers a conditional
+/// request; it cannot validate a representation when no validator was sent.
+#[tokio::test]
+async fn an_unsolicited_304_cannot_renew_an_expired_entry_without_an_etag() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http]
+    config:
+      require_authenticated: false
+      request: { method: GET, url: https://metadata.example/resource }
+      cache:
+        key: []
+        scope:
+          principal: { invariant: true, reason: public source }
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+";
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    headers.insert("cache-control", "max-age=0".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"version":1}"#, headers)
+            .respond("/resource", 304, "", HeaderMap::new()),
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    let transport: Arc<dyn HttpTransport> = http;
+    assert!(engine.set_http_transport(transport));
+    engine.load_config_yaml(policy).expect("cache policy loads");
+    engine.initialize().await.expect("source initializes");
+
+    let mut observed = Vec::new();
+    for _ in 0..2 {
+        let (result, _) = engine
+            .invoke_named::<MetadataFetchHook>(
+                "metadata.fetch",
+                MetadataFetchRequest::new(),
+                Extensions::default(),
+                None,
+            )
+            .await;
+        observed.push(
+            MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("metadata facts")
+                .clone(),
+        );
+    }
+    let initial = observed.first().expect("initial facts");
+    let unsolicited = observed.get(1).expect("unsolicited 304 facts");
+    assert_eq!(initial.value(), Some(&serde_json::json!({"version": 1})));
+    assert_eq!(unsolicited.error_code(), Some("metadata.bad_response"));
+    assert_eq!(unsolicited.value(), None);
 }
 
 #[tokio::test]

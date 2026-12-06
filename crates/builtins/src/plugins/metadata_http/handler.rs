@@ -23,7 +23,7 @@ use praxis_policy_core::metadata_callout::{
 };
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::secrets::{SecretRef, SecretRotationObserver, SecretSnapshot};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -43,7 +43,7 @@ pub(super) struct MetadataHttp {
     oauth_secret: OnceLock<SecretRef>,
     concurrency: Arc<Semaphore>,
     breaker: Arc<StdMutex<Breaker>>,
-    oauth_token: Mutex<Option<CachedToken>>,
+    oauth: Arc<StdMutex<OAuthState>>,
     oauth_generation: AtomicU64,
 }
 
@@ -53,6 +53,29 @@ struct CachedToken {
     expires_at: StdInstant,
     generation: u64,
     secret_generation: u64,
+}
+
+#[derive(Default)]
+struct OAuthState {
+    token: Option<CachedToken>,
+    flight: Option<Arc<OAuthFlight>>,
+}
+
+struct OAuthFlight {
+    result: StdMutex<Option<Result<CachedToken, CalloutFailure>>>,
+    notify: Notify,
+}
+
+struct OAuthFlightLeader {
+    flight: Arc<OAuthFlight>,
+    state: Arc<StdMutex<OAuthState>>,
+    finished: bool,
+}
+
+enum OAuthTokenClaim {
+    Ready(CachedToken),
+    Follower(Arc<OAuthFlight>),
+    Leader(OAuthFlightLeader),
 }
 
 impl std::fmt::Debug for CachedToken {
@@ -66,8 +89,85 @@ impl std::fmt::Debug for CachedToken {
     }
 }
 
+impl OAuthFlight {
+    async fn wait(&self) -> Result<CachedToken, CalloutFailure> {
+        loop {
+            let notified = self.notify.notified();
+            let result = self
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(result) = result {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl OAuthFlightLeader {
+    fn complete(
+        mut self,
+        result: Result<CachedToken, CalloutFailure>,
+        cacheable: bool,
+    ) -> Result<CachedToken, CalloutFailure> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state
+                .flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            {
+                if cacheable && let Ok(token) = &result {
+                    state.token = Some(token.clone());
+                }
+                state.flight = None;
+            }
+        }
+        *self
+            .flight
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
+        self.flight.notify.notify_waiters();
+        self.finished = true;
+        result
+    }
+}
+
+impl Drop for OAuthFlightLeader {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let failure = Err(auth_failed());
+        *self
+            .flight
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure);
+        self.flight.notify.notify_waiters();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .flight
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            state.flight = None;
+        }
+    }
+}
+
 struct Breaker {
     calls: VecDeque<(StdInstant, bool)>,
+    epoch: u64,
     opened_at: Option<StdInstant>,
     probe_in_flight: bool,
     minimum_calls: usize,
@@ -78,8 +178,8 @@ struct Breaker {
 
 #[derive(Clone, Copy)]
 enum BreakerPermit {
-    Closed,
-    Probe,
+    Closed(u64),
+    Probe(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +204,7 @@ impl Breaker {
     ) -> Self {
         Self {
             calls: VecDeque::new(),
+            epoch: 0,
             opened_at: None,
             probe_in_flight: false,
             minimum_calls,
@@ -118,14 +219,14 @@ impl Breaker {
         now: StdInstant,
     ) -> Option<(BreakerPermit, Option<MetadataCircuitBreakerTransition>)> {
         let Some(opened_at) = self.opened_at else {
-            return Some((BreakerPermit::Closed, None));
+            return Some((BreakerPermit::Closed(self.epoch), None));
         };
         if now.saturating_duration_since(opened_at) < self.cooldown || self.probe_in_flight {
             return None;
         }
         self.probe_in_flight = true;
         Some((
-            BreakerPermit::Probe,
+            BreakerPermit::Probe(self.epoch),
             Some(MetadataCircuitBreakerTransition::OpenToHalfOpen),
         ))
     }
@@ -136,20 +237,31 @@ impl Breaker {
         outcome: BreakerOutcome,
         permit: BreakerPermit,
     ) -> Option<MetadataCircuitBreakerTransition> {
-        if matches!(permit, BreakerPermit::Probe) {
+        if let BreakerPermit::Probe(epoch) = permit {
+            if epoch != self.epoch || self.opened_at.is_none() {
+                return None;
+            }
             self.probe_in_flight = false;
             return match outcome {
                 BreakerOutcome::Success => {
                     self.opened_at = None;
                     self.calls.clear();
+                    self.epoch = self.epoch.wrapping_add(1);
                     Some(MetadataCircuitBreakerTransition::HalfOpenToClosed)
                 },
                 BreakerOutcome::CountedFailure => {
                     self.opened_at = Some(now);
+                    self.epoch = self.epoch.wrapping_add(1);
                     Some(MetadataCircuitBreakerTransition::HalfOpenToOpen)
                 },
                 BreakerOutcome::Ignored => None,
             };
+        }
+        let BreakerPermit::Closed(epoch) = permit else {
+            return None;
+        };
+        if epoch != self.epoch || self.opened_at.is_some() {
+            return None;
         }
         if matches!(outcome, BreakerOutcome::Ignored) {
             return None;
@@ -172,6 +284,7 @@ impl Breaker {
                     .saturating_mul(usize::from(self.failure_percentage))
         {
             self.opened_at = Some(now);
+            self.epoch = self.epoch.wrapping_add(1);
             return Some(MetadataCircuitBreakerTransition::ClosedToOpen);
         }
         None
@@ -214,23 +327,29 @@ impl BreakerLease {
 
 impl Drop for BreakerLease {
     fn drop(&mut self) {
-        if !self.finished && matches!(self.permit, BreakerPermit::Probe) {
-            self.breaker
+        if !self.finished
+            && let BreakerPermit::Probe(epoch) = self.permit
+        {
+            let mut breaker = self
+                .breaker
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .probe_in_flight = false;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if breaker.epoch == epoch {
+                breaker.probe_in_flight = false;
+            }
         }
     }
 }
 
 fn breaker_outcome(result: &Result<Arc<Fetched>, CalloutFailure>) -> BreakerOutcome {
     match result {
+        Ok(fetched) if fetched.accepted_status.is_server_error() => BreakerOutcome::CountedFailure,
         Ok(_) => BreakerOutcome::Success,
         Err(failure)
-            if matches!(
-                failure.code(),
-                MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
-            ) =>
+            if failure.is_transient_source_failure()
+                || failure
+                    .status()
+                    .is_some_and(|status| (500..=599).contains(&status)) =>
         {
             BreakerOutcome::CountedFailure
         },
@@ -277,7 +396,7 @@ impl MetadataHttp {
             oauth_secret: OnceLock::new(),
             concurrency: Arc::new(Semaphore::new(max_concurrency)),
             breaker: Arc::new(StdMutex::new(breaker)),
-            oauth_token: Mutex::new(None),
+            oauth: Arc::new(StdMutex::new(OAuthState::default())),
             oauth_generation: AtomicU64::new(0),
         }
     }
@@ -425,9 +544,11 @@ impl MetadataHttp {
         };
         let etag = candidate.as_ref().and_then(RefreshCandidate::etag);
         let mut request = self.render_request(bag, snapshot, extensions, etag)?;
+        let mut sent_token = None;
         if self.is_oauth() {
-            let token = self.oauth_token(extensions, false).await?;
+            let token = self.oauth_token(extensions, None).await?;
             request = apply_bearer(request, &token.value)?;
+            sent_token = Some(token);
         }
         let mut response = extensions
             .http_request(request, self.compiled.request.retry_policy())
@@ -437,16 +558,12 @@ impl MetadataHttp {
         if response
             .as_ref()
             .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
-            && self.is_oauth()
+            && sent_token.is_some()
         {
-            if let Some(generation) = generation
-                && let Some(cache) = &self.compiled.cache
-            {
-                cache.invalidate_generation(generation);
-            }
-            let token = self.oauth_token(extensions, true).await?;
+            let rejected = sent_token.as_ref().map(|token| token.generation);
+            let token = self.oauth_token(extensions, rejected).await?;
             let retry = apply_bearer(
-                self.render_request(bag, snapshot, extensions, None)?,
+                self.render_request(bag, snapshot, extensions, etag)?,
                 &token.value,
             )?;
             response = extensions
@@ -454,9 +571,24 @@ impl MetadataHttp {
                 .await
                 .map_err(map_transport_error);
             attempts = attempts.saturating_add(response.as_ref().map_or(0, HttpResponse::attempts));
+            if response
+                .as_ref()
+                .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
+            {
+                self.reject_oauth_token(token.generation);
+                response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
+            }
         }
-        let mut result = self.process_response(response, cache_key, candidate.as_ref(), generation);
-        if let Some(cache) = &self.compiled.cache {
+        let mut result = self.process_response(
+            response,
+            cache_key,
+            candidate.as_ref(),
+            generation,
+            etag.is_some(),
+        );
+        if !self.is_oauth()
+            && let Some(cache) = &self.compiled.cache
+        {
             cache.observe(generation, &result);
         }
         drop(permit);
@@ -501,9 +633,14 @@ impl MetadataHttp {
         cache_key: Option<CacheKey>,
         candidate: Option<&RefreshCandidate>,
         generation: Option<u64>,
+        validator_sent: bool,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let response = response?;
         if response.is_not_modified() {
+            if !validator_sent {
+                return Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)
+                    .with_status(response.status));
+            }
             return match (self.compiled.cache.as_ref(), cache_key, candidate) {
                 (Some(cache), Some(key), Some(candidate)) => Ok(cache.revalidate(
                     key,
@@ -559,24 +696,68 @@ impl MetadataHttp {
     async fn oauth_token(
         &self,
         extensions: &Extensions,
-        force_refresh: bool,
+        rejected_generation: Option<u64>,
     ) -> Result<CachedToken, CalloutFailure> {
-        let mut cached = self.oauth_token.lock().await;
         let secret = self.oauth_secret.get().ok_or_else(auth_failed)?.snapshot();
-        if !force_refresh
-            && cached.as_ref().is_some_and(|token| {
+        let mut invalidated = None;
+        let claim = {
+            let mut state = self
+                .oauth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let usable = state.token.as_ref().is_some_and(|token| {
                 token.expires_at > StdInstant::now()
                     && token.secret_generation == secret.generation()
-            })
-            && let Some(token) = cached.as_ref()
-        {
-            return Ok(token.clone());
-        }
-        if let Some(previous) = cached.take()
+            });
+            if usable
+                && state
+                    .token
+                    .as_ref()
+                    .is_some_and(|token| Some(token.generation) != rejected_generation)
+            {
+                OAuthTokenClaim::Ready(state.token.as_ref().cloned().ok_or_else(auth_failed)?)
+            } else {
+                if let Some(previous) = state.token.take() {
+                    invalidated = Some(previous.secret_generation);
+                }
+                if let Some(flight) = &state.flight {
+                    OAuthTokenClaim::Follower(Arc::clone(flight))
+                } else {
+                    let flight = Arc::new(OAuthFlight {
+                        result: StdMutex::new(None),
+                        notify: Notify::new(),
+                    });
+                    state.flight = Some(Arc::clone(&flight));
+                    OAuthTokenClaim::Leader(OAuthFlightLeader {
+                        flight,
+                        state: Arc::clone(&self.oauth),
+                        finished: false,
+                    })
+                }
+            }
+        };
+        if let Some(generation) = invalidated
             && let Some(cache) = &self.compiled.cache
         {
-            cache.invalidate_generation(previous.secret_generation);
+            cache.invalidate_generation(generation);
         }
+        match claim {
+            OAuthTokenClaim::Ready(token) => Ok(token),
+            OAuthTokenClaim::Follower(flight) => flight.wait().await,
+            OAuthTokenClaim::Leader(leader) => {
+                let acquired = self.acquire_oauth_token(extensions, &secret).await;
+                let cacheable = acquired.as_ref().is_ok_and(|(_, cacheable)| *cacheable);
+                let result = acquired.map(|(token, _cacheable)| token);
+                leader.complete(result, cacheable)
+            },
+        }
+    }
+
+    async fn acquire_oauth_token(
+        &self,
+        extensions: &Extensions,
+        secret: &SecretSnapshot,
+    ) -> Result<(CachedToken, bool), CalloutFailure> {
         let Some(AuthConfig::OAuth2ClientCredentials(oauth)) = self.compiled.auth_config.as_ref()
         else {
             return Err(auth_failed());
@@ -586,15 +767,13 @@ impl MetadataHttp {
             ("grant_type", "client_credentials"),
             ("scope", scope.as_str()),
         ]);
-        use base64::Engine as _;
-        let pair = Zeroizing::new(format!("{}:{}", oauth.client_id, secret.value()));
-        let basic =
-            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
-        let authorization = Zeroizing::new(["Basic ", basic.as_str()].concat());
-        let request = praxis_policy_core::http::HttpRequest::post(&oauth.token_endpoint, body)
+        let mut request = praxis_policy_core::http::HttpRequest::post(&oauth.token_endpoint, body)
             .header("content-type", "application/x-www-form-urlencoded")
-            .and_then(|request| request.header("authorization", authorization.as_str()))
             .map_err(|_error| auth_failed())?;
+        request.headers.insert(
+            http::header::AUTHORIZATION,
+            oauth_basic_authorization(&oauth.client_id, secret.value())?,
+        );
         let response = extensions
             .http_request(request, RetryPolicy::undelivered_only())
             .await
@@ -615,16 +794,29 @@ impl MetadataHttp {
             .unwrap_or(oauth.token_ttl_seconds);
         let ttl = token_cache_ttl(upstream_ttl, oauth.token_ttl_seconds, 5);
         let generation = self.oauth_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let expires_at = token_expiry(StdInstant::now(), ttl.unwrap_or_default())?;
         let result = CachedToken {
             value: Zeroizing::new(token.to_owned()),
-            expires_at: StdInstant::now() + ttl.unwrap_or_default(),
+            expires_at,
             generation,
             secret_generation: secret.generation(),
         };
-        if ttl.is_some() {
-            *cached = Some(result.clone());
+        Ok((result, ttl.is_some()))
+    }
+
+    fn reject_oauth_token(&self, rejected_generation: u64) {
+        let invalidated = self
+            .oauth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .token
+            .take_if(|token| token.generation == rejected_generation)
+            .map(|token| token.secret_generation);
+        if let Some(generation) = invalidated
+            && let Some(cache) = &self.compiled.cache
+        {
+            cache.invalidate_generation(generation);
         }
-        Ok(result)
     }
 
     fn audit_event(
@@ -784,14 +976,39 @@ fn token_cache_ttl(
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// RFC 6749 Section 2.3.1 requires each credential component to be
+/// form-encoded before the Basic-auth delimiter is introduced.
+fn oauth_basic_authorization(
+    client_id: &str,
+    client_secret: &str,
+) -> Result<http::HeaderValue, CalloutFailure> {
+    use base64::Engine as _;
+
+    let client_id = praxis_policy_core::http::form_urlencode_component(client_id);
+    let client_secret = Zeroizing::new(praxis_policy_core::http::form_urlencode_component(
+        client_secret,
+    ));
+    let pair = Zeroizing::new(format!("{client_id}:{}", client_secret.as_str()));
+    let basic = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
+    let authorization = Zeroizing::new(["Basic ", basic.as_str()].concat());
+    let mut value = http::HeaderValue::from_str(&authorization).map_err(|_error| auth_failed())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn token_expiry(now: StdInstant, ttl: Duration) -> Result<StdInstant, CalloutFailure> {
+    now.checked_add(ttl).ok_or_else(auth_failed)
+}
+
 fn stale_eligible(failure: &CalloutFailure) -> bool {
-    matches!(
-        failure.code(),
-        MetadataCalloutErrorCode::Timeout
-            | MetadataCalloutErrorCode::UpstreamError
-            | MetadataCalloutErrorCode::Overloaded
-            | MetadataCalloutErrorCode::CircuitOpen
-    )
+    failure.is_transient_source_failure()
+        || failure
+            .status()
+            .is_some_and(|status| (500..=599).contains(&status))
+        || matches!(
+            failure.code(),
+            MetadataCalloutErrorCode::Overloaded | MetadataCalloutErrorCode::CircuitOpen
+        )
 }
 
 const fn auth_failed() -> CalloutFailure {
@@ -799,26 +1016,31 @@ const fn auth_failed() -> CalloutFailure {
 }
 
 fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
-    let code = match error {
-        HttpRequestError::Unavailable(_) => MetadataCalloutErrorCode::UpstreamError,
+    let (code, transient) = match error {
+        HttpRequestError::Unavailable(_) => (MetadataCalloutErrorCode::UpstreamError, false),
         HttpRequestError::Transport(HttpTransportError::Timeout) => {
-            MetadataCalloutErrorCode::Timeout
+            (MetadataCalloutErrorCode::Timeout, true)
         },
         HttpRequestError::Transport(HttpTransportError::ResponseTooLarge { .. }) => {
-            MetadataCalloutErrorCode::ResponseTooLarge
+            (MetadataCalloutErrorCode::ResponseTooLarge, false)
         },
         HttpRequestError::Transport(HttpTransportError::Rejected(_)) => {
-            MetadataCalloutErrorCode::RejectedDestination
+            (MetadataCalloutErrorCode::RejectedDestination, false)
         },
         HttpRequestError::Transport(HttpTransportError::InvalidRequest(_)) => {
-            MetadataCalloutErrorCode::BadResponse
+            (MetadataCalloutErrorCode::BadResponse, false)
         },
         HttpRequestError::Transport(HttpTransportError::Connect(_) | HttpTransportError::Io(_)) => {
-            MetadataCalloutErrorCode::UpstreamError
+            (MetadataCalloutErrorCode::UpstreamError, true)
         },
-        HttpRequestError::Transport(_) => MetadataCalloutErrorCode::UpstreamError,
+        HttpRequestError::Transport(_) => (MetadataCalloutErrorCode::UpstreamError, true),
     };
-    CalloutFailure::new(code)
+    let failure = CalloutFailure::new(code);
+    if transient {
+        failure
+    } else {
+        failure.non_transient()
+    }
 }
 
 #[cfg(test)]
@@ -940,6 +1162,49 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_from_an_older_closed_epoch_cannot_reopen_a_recovered_breaker() {
+        let start = StdInstant::now();
+        let mut breaker = Breaker::new(1, 100, Duration::from_secs(30), Duration::from_secs(1));
+        let (late, _) = breaker.before(start).expect("late call is admitted");
+        let (opening, _) = breaker.before(start).expect("opening call is admitted");
+        assert_eq!(
+            breaker.after(start, BreakerOutcome::CountedFailure, opening),
+            Some(MetadataCircuitBreakerTransition::ClosedToOpen)
+        );
+        let (probe, _) = breaker
+            .before(start + Duration::from_secs(2))
+            .expect("probe is admitted after cooldown");
+        assert_eq!(
+            breaker.after(
+                start + Duration::from_secs(2),
+                BreakerOutcome::Success,
+                probe,
+            ),
+            Some(MetadataCircuitBreakerTransition::HalfOpenToClosed)
+        );
+        assert_eq!(
+            breaker.after(
+                start + Duration::from_secs(3),
+                BreakerOutcome::CountedFailure,
+                late,
+            ),
+            None
+        );
+        assert!(breaker.opened_at.is_none());
+        assert!(breaker.calls.is_empty());
+    }
+
+    #[test]
+    fn every_server_status_counts_as_a_breaker_failure_even_when_parsing_fails() {
+        let result: Result<Arc<Fetched>, CalloutFailure> =
+            Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse).with_status(503));
+        assert!(matches!(
+            breaker_outcome(&result),
+            BreakerOutcome::CountedFailure
+        ));
+    }
+
+    #[test]
     fn cached_token_debug_never_contains_token_material() {
         let token = CachedToken {
             value: Zeroizing::new("never-print-this-token".to_owned()),
@@ -956,6 +1221,59 @@ mod tests {
         assert_eq!(token_cache_ttl(30, 300, 5), Some(Duration::from_secs(25)));
         assert_eq!(token_cache_ttl(5, 300, 5), None);
         assert_eq!(token_cache_ttl(3, 300, 5), None);
+    }
+
+    /// RFC 6749 Section 2.3.1: encode each credential before joining with `:`.
+    #[test]
+    fn oauth_basic_auth_form_encodes_each_credential_component() {
+        use base64::Engine as _;
+
+        let header = oauth_basic_authorization("service:blue", "p@ss+word")
+            .expect("valid OAuth credentials");
+        assert!(header.is_sensitive());
+        let encoded = header
+            .to_str()
+            .expect("ASCII Basic header")
+            .strip_prefix("Basic ")
+            .expect("Basic scheme");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64 payload");
+        assert_eq!(decoded, b"service%3Ablue:p%40ss%2Bword");
+    }
+
+    #[test]
+    fn an_unrepresentable_token_expiry_fails_instead_of_panicking() {
+        let error = token_expiry(StdInstant::now(), Duration::from_secs(u64::MAX))
+            .expect_err("the instant cannot represent this duration");
+        assert_eq!(error.code(), MetadataCalloutErrorCode::AuthFailed);
+    }
+
+    #[test]
+    fn an_oversized_concurrency_limit_is_rejected_before_semaphore_construction() {
+        let mut plugin = config();
+        plugin
+            .config
+            .as_mut()
+            .expect("config")
+            .as_object_mut()
+            .expect("config object")
+            .insert("max_concurrency".to_owned(), json!(usize::MAX));
+        let error = CompiledConfig::compile(&plugin)
+            .err()
+            .expect("the semaphore cannot represent this many permits");
+        assert!(error.contains("max_concurrency"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_host_service_is_not_a_transient_source_failure() {
+        let failure = map_transport_error(HttpRequestError::Unavailable(
+            praxis_policy_core::host::ServiceError::NotInstalled { service: "http" },
+        ));
+        assert!(!failure.is_transient_source_failure());
+        assert!(!stale_eligible(&failure));
+        let result: Result<Arc<Fetched>, CalloutFailure> = Err(failure);
+        assert!(matches!(breaker_outcome(&result), BreakerOutcome::Ignored));
     }
 
     #[derive(Default)]

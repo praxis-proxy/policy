@@ -39,9 +39,9 @@ use praxis_policy_core::engine::PolicyEngine;
 #[cfg(feature = "metadata-http")]
 use praxis_policy_core::extensions::{Extensions, SecurityExtension, SubjectExtension};
 #[cfg(feature = "metadata-http")]
-use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport};
-#[cfg(feature = "metadata-http")]
-use praxis_policy_core::http_testing::FakeTransport;
+use praxis_policy_core::http::{
+    HeaderMap, HttpRequest, HttpResponse, HttpTransport, HttpTransportError,
+};
 #[cfg(feature = "metadata-http")]
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
 use tokio::runtime::Runtime;
@@ -161,19 +161,32 @@ fn metadata_extensions(subject: impl Into<String>) -> Extensions {
 }
 
 #[cfg(feature = "metadata-http")]
-fn metadata_cache(c: &mut Criterion) {
-    let rt = Runtime::new().expect("tokio runtime");
-    let engine = Arc::new(PolicyEngine::default());
-    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
-    let http = Arc::new(FakeTransport::new().respond_with("metadata.example", |_| {
+#[derive(Debug, Default)]
+struct BenchmarkTransport {
+    calls: AtomicU64,
+}
+
+#[cfg(feature = "metadata-http")]
+#[async_trait::async_trait]
+impl HttpTransport for BenchmarkTransport {
+    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let mut headers = HeaderMap::new();
         headers.insert(
             "content-type",
             "application/json".parse().expect("content type"),
         );
         Ok(HttpResponse::new(200, Bytes::from_static(br#"{"active":true}"#)).with_headers(headers))
-    }));
-    let transport: Arc<dyn HttpTransport> = http;
+    }
+}
+
+#[cfg(feature = "metadata-http")]
+fn metadata_cache(c: &mut Criterion) {
+    let rt = Runtime::new().expect("tokio runtime");
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    let http = Arc::new(BenchmarkTransport::default());
+    let transport: Arc<dyn HttpTransport> = http.clone();
     assert!(
         engine.set_http_transport(transport),
         "the benchmark engine starts without a transport"
@@ -202,12 +215,53 @@ plugins:
         .expect("metadata benchmark config");
     rt.block_on(engine.initialize())
         .expect("engine initializes");
-    rt.block_on(engine.invoke_named::<MetadataFetchHook>(
+    let (seed, _) = rt.block_on(engine.invoke_named::<MetadataFetchHook>(
         "metadata.fetch",
         MetadataFetchRequest::new(),
         metadata_extensions("hit-subject"),
         None,
     ));
+    assert!(
+        MetadataFetchRequest::from_pipeline_result(&seed)
+            .and_then(MetadataFetchRequest::facts)
+            .is_some_and(|facts| facts.value().is_some()),
+        "the seed call returns facts"
+    );
+    assert_eq!(http.calls.load(Ordering::Relaxed), 1, "the seed is a miss");
+    let (hit, _) = rt.block_on(engine.invoke_named::<MetadataFetchHook>(
+        "metadata.fetch",
+        MetadataFetchRequest::new(),
+        metadata_extensions("hit-subject"),
+        None,
+    ));
+    assert!(
+        MetadataFetchRequest::from_pipeline_result(&hit)
+            .and_then(MetadataFetchRequest::facts)
+            .is_some_and(|facts| facts.value().is_some()),
+        "the hit returns facts"
+    );
+    assert_eq!(
+        http.calls.load(Ordering::Relaxed),
+        1,
+        "the hit performs no transport call"
+    );
+    let (miss, _) = rt.block_on(engine.invoke_named::<MetadataFetchHook>(
+        "metadata.fetch",
+        MetadataFetchRequest::new(),
+        metadata_extensions("validation-miss"),
+        None,
+    ));
+    assert!(
+        MetadataFetchRequest::from_pipeline_result(&miss)
+            .and_then(MetadataFetchRequest::facts)
+            .is_some_and(|facts| facts.value().is_some()),
+        "the distinct miss returns facts"
+    );
+    assert_eq!(
+        http.calls.load(Ordering::Relaxed),
+        2,
+        "the distinct subject performs one transport call"
+    );
 
     let mut group = c.benchmark_group("metadata_callout");
     group.sampling_mode(SamplingMode::Flat).sample_size(100);
