@@ -87,10 +87,12 @@ time. `parallel:` branches run in declaration order. Concurrent plugins run
 in declaration order under `dispatch: policy` and in `priority:` order under
 `dispatch: hooks`.
 
-The first two points below hold with `short_circuit_on_deny` set, which is
-the default. With `short_circuit_on_deny: false` every branch runs in both
-modes, including the ones after a deny, and each has its effects. The
-verdict is still the deny.
+For concurrent plugins, the first two points below hold with
+`short_circuit_on_deny` set, which is the default. With
+`short_circuit_on_deny: false` every concurrent plugin runs in both modes,
+including the ones after a deny, and each has its effects. The verdict is
+still the deny. The setting does not reach `parallel:` blocks: they always
+stop after a deny, so both points hold for them whatever it is set to.
 
 - **Which branches start.** After a branch denies, no later branch starts,
   and each later position is reported as aborted. Under Tokio, later branches
@@ -144,7 +146,10 @@ A `shutdown` that awaits a Tokio timer, socket or task cannot make progress
 there. A host with such a plugin awaits `shutdown()` instead.
 
 Once either shutdown has begun, a concurrent dispatch admits no new
-fire-and-forget work. Either shutdown leaves the engine uninitialized. The
+fire-and-forget work. A `shutdown()` future dropped before it completes
+leaves the engine initialized and admitting that work again; plugins it had
+already shut down stay shut down, so await `shutdown()` again to finish.
+Either shutdown, once complete, leaves the engine uninitialized. The
 same instance can then be initialized again with `initialize()` or
 `initialize_blocking()`, and that successful initialization admits
 fire-and-forget work again.

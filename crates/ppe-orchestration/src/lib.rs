@@ -783,7 +783,8 @@ mod caller_thread_tests {
             let _ = ran_tx.send(());
         });
 
-        background.close_and_wait().await;
+        background.close();
+        background.wait().await;
 
         assert!(admitted.is_ok(), "work before the close is admitted");
         assert!(ran_rx.try_recv().is_ok(), "admitted work drains");

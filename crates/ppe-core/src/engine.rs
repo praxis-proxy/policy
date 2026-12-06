@@ -1214,6 +1214,11 @@ pub struct PolicyEngine {
 
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
+
+    /// `shutdown` calls in flight. Each closes background admission, and
+    /// the lock makes the last one out the one that decides whether it
+    /// reopens.
+    shutdowns_in_flight: Mutex<usize>,
 }
 
 /// Fold top-level `groups:` into the internal bundle store and validate, the
@@ -1825,6 +1830,41 @@ fn refuse_fire_and_forget<'a>(
     }))
 }
 
+/// Background admission closed for one [`PolicyEngine::shutdown`] call.
+///
+/// A shutdown that completes leaves the engine uninitialized, and the next
+/// successful `initialize` reopens admission. One dropped part-way leaves the
+/// engine initialized, where `initialize` is a no-op, so admission has to
+/// reopen here or fire-and-forget work would be refused for good. It waits for
+/// the last shutdown in flight, so it never reopens under another's drain.
+struct ShutdownAdmission<'a>(&'a PolicyEngine);
+
+impl<'a> ShutdownAdmission<'a> {
+    fn close(engine: &'a PolicyEngine) -> Self {
+        let mut in_flight = engine
+            .shutdowns_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *in_flight = in_flight.saturating_add(1);
+        engine.task_tracker.close();
+        Self(engine)
+    }
+}
+
+impl Drop for ShutdownAdmission<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .0
+            .shutdowns_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *in_flight = in_flight.saturating_sub(1);
+        if *in_flight == 0 && self.0.initialized.load(Ordering::Acquire) {
+            self.0.task_tracker.reopen();
+        }
+    }
+}
+
 /// [`PolicyEngine::shutdown_blocking`] found detached work still pending.
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -1885,6 +1925,7 @@ impl PolicyEngine {
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
+            shutdowns_in_flight: Mutex::new(0),
         }
     }
 
@@ -3451,9 +3492,10 @@ impl PolicyEngine {
     /// Concurrent plugins and APL `parallel:` branches run one at a time.
     /// `parallel:` branches run in declaration order; concurrent plugins run
     /// in declaration order under policy dispatch and in priority order under
-    /// hooks dispatch. With `short_circuit_on_deny` set, nothing after a deny
-    /// starts; otherwise every entry runs. There is no `BackgroundTasks`: no
-    /// work outlives the call.
+    /// hooks dispatch. No `parallel:` branch starts after a deny. No
+    /// concurrent plugin does either with `short_circuit_on_deny` set;
+    /// otherwise every concurrent plugin runs. There is no `BackgroundTasks`:
+    /// no work outlives the call.
     pub fn invoke_blocking<H: HookTypeDef>(
         &self,
         payload: H::Payload,
@@ -3536,7 +3578,10 @@ impl PolicyEngine {
     /// shutdown process — all plugins get a chance to clean up.
     /// Fire-and-forget work already accepted is drained before any plugin is
     /// torn down, and a concurrent dispatch admits no more of it from then
-    /// on. When this returns the engine is uninitialized: call
+    /// on. Dropping this future before it completes leaves the engine
+    /// initialized and admitting fire-and-forget work again; plugins it had
+    /// already shut down stay shut down, so call it again to finish. When
+    /// this returns the engine is uninitialized: call
     /// [`Self::initialize`] or [`Self::initialize_blocking`] on the same
     /// instance before invoking it again. That successful initialization
     /// admits fire-and-forget work again.
@@ -3552,7 +3597,8 @@ impl PolicyEngine {
         // plugin being alive (or the runtime being up) get cancelled
         // mid-flight. Admission closes first, so no dispatch racing this
         // call can start a callback against a plugin being torn down.
-        self.task_tracker.close_and_wait().await;
+        let _admission = ShutdownAdmission::close(self);
+        self.task_tracker.wait().await;
 
         let snapshot = self.load_runtime();
         for name in snapshot.registry.plugin_names() {
@@ -7981,6 +8027,67 @@ plugins:
             Ok((true, true, 1)),
             "no runtime drives the pending callback once block_on returns, so blocking \
              shutdown must refuse, and the awaited shutdown must run it exactly once"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_cancelled_shutdown_admits_fire_and_forget_work_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mgr = engine_with_pending_faf(&CALLS, Arc::clone(&release)).await;
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), mgr.shutdown())
+            .await
+            .is_err();
+        let still_initialized = mgr.is_initialized();
+
+        let reinitialized = mgr.initialize().await;
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let _ = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        release.notify_one();
+        release.notify_one();
+        mgr.shutdown().await;
+
+        assert!(cancelled, "the pending callback holds the drain open");
+        assert!(still_initialized, "a cancelled shutdown tears nothing down");
+        assert!(reinitialized.is_ok(), "got {reinitialized:?}");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "the callback dispatched after the cancelled shutdown must run"
+        );
+        assert!(!mgr.is_initialized(), "the second shutdown completes");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_cancelled_shutdown_does_not_reopen_under_another_drain() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mgr = Arc::new(engine_with_pending_faf(&CALLS, Arc::clone(&release)).await);
+        let draining = Arc::clone(&mgr);
+        let drain = tokio::spawn(async move { draining.shutdown().await });
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), mgr.shutdown())
+            .await
+            .is_err();
+
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+        let _ = mgr
+            .invoke_by_name("test_hook", payload, Extensions::default(), None)
+            .await;
+        release.notify_one();
+        release.notify_one();
+        drain.await.unwrap();
+
+        assert!(cancelled, "the pending callback holds both drains open");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "the surviving drain still refuses the later callback"
         );
     }
 
