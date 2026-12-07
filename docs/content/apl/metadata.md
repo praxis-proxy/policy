@@ -234,12 +234,15 @@ nodes, 128-byte keys, and 4 KiB strings; hard ceilings are 4 MiB, depth 16,
 `request.attempt_timeout_milliseconds` (default 1,500) bounds one attempt and
 `request.total_timeout_milliseconds` (default 5,000) bounds all attempts and the
 backoff between them. The total must be greater than the attempt. The
-invocation deadline caps both.
+invocation deadline caps both. For OAuth2, a source `401` permits one
+reauthenticated source callout; that callout has its own configured budget but
+remains capped by the invocation deadline.
 
-A source makes at most three attempts. GET retries timeouts, connection
-failures, and I/O failures. POST retries only a connection failure, where the
-request cannot have been delivered. A rejected destination, an oversized
-response, or any HTTP status is final. The source follows no redirects: a 3xx
+A source makes at most three attempts per credential. OAuth2 may perform one
+additional three-attempt callout after a source `401`. GET retries timeouts,
+connection failures, and I/O failures. POST retries only a connection failure,
+where the request cannot have been delivered. A rejected destination, an
+oversized response, or any HTTP status is final. The source follows no redirects: a 3xx
 status outside `accepted_statuses` is `metadata.bad_response`, and the host
 transport must not follow them either.
 

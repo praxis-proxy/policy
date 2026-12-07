@@ -532,6 +532,16 @@ pub enum HttpTransportError {
         limit: usize,
     },
 
+    /// The response body exceeded the ceiling while preserving its status.
+    ResponseTooLargeWithStatus {
+        /// Bytes seen before the read was abandoned.
+        actual: usize,
+        /// The configured body ceiling.
+        limit: usize,
+        /// The HTTP status received before buffering was stopped.
+        status: u16,
+    },
+
     /// The host declined to make the request at all.
     ///
     /// Egress policy, an SSRF guard, admission control, or an open
@@ -568,7 +578,7 @@ impl HttpTransportError {
             Self::Timeout | Self::Io(_) => true,
             // Definitely delivered and answered — we just refused to
             // buffer the answer.
-            Self::ResponseTooLarge { .. } => true,
+            Self::ResponseTooLarge { .. } | Self::ResponseTooLargeWithStatus { .. } => true,
         }
     }
 }
@@ -583,6 +593,14 @@ impl fmt::Display for HttpTransportError {
             Self::ResponseTooLarge { actual, limit } => write!(
                 f,
                 "response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
+            ),
+            Self::ResponseTooLargeWithStatus {
+                actual,
+                limit,
+                status,
+            } => write!(
+                f,
+                "response status {status} body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
             ),
             Self::Rejected(m) => write!(f, "request refused by the host: {m}"),
         }

@@ -48,7 +48,12 @@ pub(crate) trait MetadataCacheStore: Send + Sync {
     /// refused since it departed.
     fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure);
 
-    fn revalidate(&self, key: CacheKey, candidate: &RefreshCandidate, max_age: Option<Duration>);
+    fn revalidate(
+        &self,
+        key: CacheKey,
+        candidate: &RefreshCandidate,
+        max_age: Option<Duration>,
+    ) -> bool;
 
     fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>>;
 
@@ -238,12 +243,59 @@ impl MetadataCacheStore for InProcessStore {
         );
     }
 
-    fn revalidate(&self, key: CacheKey, candidate: &RefreshCandidate, max_age: Option<Duration>) {
-        let departure = self.depart(candidate.generation);
+    fn revalidate(
+        &self,
+        key: CacheKey,
+        candidate: &RefreshCandidate,
+        max_age: Option<Duration>,
+    ) -> bool {
+        let mut state = self.state();
+        let current = state.entries.get(&key).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.response, &candidate.response)
+                && state.refusals == candidate.refusals
+        });
+        if !current {
+            return false;
+        }
         let mut response = Fetched::clone(&candidate.response);
         response.max_age = max_age.or(response.max_age);
         response.etag.clone_from(&candidate.etag);
-        self.insert(key, Arc::new(response), departure);
+        let bytes = retained_bytes(&response);
+        state.remove(&key);
+        if bytes > self.max_bytes {
+            return false;
+        }
+        while state.entries.len() >= self.max_entries
+            || state.bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if !state.remove_oldest() {
+                return false;
+            }
+        }
+        state.clock = state.clock.saturating_add(1);
+        let used = state.clock;
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.order.insert(used, key);
+        let ttl = if self.respect_cache_control {
+            response.max_age.map_or(self.ttl, |age| self.ttl.min(age))
+        } else {
+            self.ttl
+        };
+        let etag = response.etag.clone();
+        state.entries.insert(
+            key,
+            Entry {
+                bytes,
+                generation: candidate.generation,
+                kept: (self.clock)(),
+                response: Arc::new(response),
+                etag,
+                ttl,
+                stale_for: self.max_stale,
+                used,
+            },
+        );
+        true
     }
 
     fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {

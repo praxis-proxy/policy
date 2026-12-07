@@ -172,22 +172,22 @@ plugins:
             .json(
                 "/token",
                 200,
-                r#"{"access_token":"first-token","expires_in":300}"#,
+                r#"{"access_token":"first-token","token_type":"Bearer","expires_in":300}"#,
             )
             .json(
                 "/token",
                 200,
-                r#"{"access_token":"second-token","expires_in":300}"#,
+                r#"{"access_token":"second-token","token_type":"Bearer","expires_in":300}"#,
             )
             .json(
                 "/token",
                 200,
-                r#"{"access_token":"third-token","expires_in":300}"#,
+                r#"{"access_token":"third-token","token_type":"Bearer","expires_in":300}"#,
             )
             .json(
                 "/token",
                 200,
-                r#"{"access_token":"fourth-token","expires_in":300}"#,
+                r#"{"access_token":"fourth-token","token_type":"Bearer","expires_in":300}"#,
             )
             .respond("/resource", 401, "{}", headers.clone())
             .respond("/resource", 200, r#"{"active":true}"#, headers.clone())

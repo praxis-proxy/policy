@@ -116,13 +116,15 @@ impl MetadataCache {
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
         attempts: u32,
-    ) -> Arc<Fetched> {
-        self.store.revalidate(key, candidate, max_age);
+    ) -> Option<Arc<Fetched>> {
+        if !self.store.revalidate(key, candidate, max_age) {
+            return None;
+        }
         let mut fetched = Fetched::clone(&candidate.response());
         fetched.accepted_status = http::StatusCode::NOT_MODIFIED;
         fetched.cache = MetadataCacheDisposition::Revalidated;
         fetched.attempts = attempts;
-        Arc::new(fetched)
+        Some(Arc::new(fetched))
     }
 
     pub(crate) fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {

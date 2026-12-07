@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -158,6 +159,7 @@ pub(crate) struct ManualFlight {
     result: Mutex<Option<Result<Arc<Fetched>, CalloutFailure>>>,
     notify: Notify,
     leader_deadline: Option<TokioInstant>,
+    cancelled: AtomicBool,
 }
 
 pub(crate) enum FlightClaim {
@@ -188,6 +190,7 @@ impl ManualFlights {
             result: Mutex::new(None),
             notify: Notify::new(),
             leader_deadline: deadline,
+            cancelled: AtomicBool::new(false),
         });
         flights.insert(key, Arc::clone(&flight));
         FlightClaim::Leader(FlightLeader {
@@ -210,6 +213,10 @@ impl ManualFlight {
             notified.await;
         }
     }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl FlightLeader {
@@ -226,6 +233,7 @@ impl Drop for FlightLeader {
         if self.completed {
             return;
         }
+        self.flight.cancelled.store(true, Ordering::Release);
         *lock_value(&self.flight.result) = Some(Err(CalloutFailure::new(
             praxis_policy_core::metadata_callout::MetadataCalloutErrorCode::UpstreamError,
         )));

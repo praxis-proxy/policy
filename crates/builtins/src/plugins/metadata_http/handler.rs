@@ -64,6 +64,7 @@ struct OAuthState {
 struct OAuthFlight {
     result: StdMutex<Option<Result<CachedToken, CalloutFailure>>>,
     notify: Notify,
+    secret_generation: u64,
 }
 
 struct OAuthFlightLeader {
@@ -476,12 +477,19 @@ impl MetadataHttp {
                         }),
                     None => flight.wait().await,
                 };
-                if leader_deadline.is_some_and(|bound| {
+                let can_repeat = self.compiled.request.method() == RequestMethod::Get
+                    || self.compiled.request.retry_policy().retry_delivered;
+                let leader_timed_out = leader_deadline.is_some_and(|bound| {
                     Instant::now() >= bound
                         && waited.as_ref().is_err_and(|failure| {
                             failure.code() == MetadataCalloutErrorCode::Timeout
                         })
-                }) {
+                });
+                let leader_cancelled = flight.cancelled();
+                if can_repeat
+                    && (leader_timed_out
+                        || (leader_cancelled && deadline.is_none_or(|d| Instant::now() < d)))
+                {
                     self.fetch_uncached(
                         &bag,
                         snapshot.as_ref(),
@@ -496,6 +504,14 @@ impl MetadataHttp {
                 }
             },
             FlightClaim::Leader(leader) => {
+                if let CacheLookup::Fresh(response) = cache.lookup(&key) {
+                    let result = Ok(response);
+                    leader.complete(result.clone());
+                    return Evaluation {
+                        cache: MetadataCacheDisposition::Hit,
+                        result,
+                    };
+                }
                 let result = self
                     .fetch_uncached(
                         &bag,
@@ -565,18 +581,28 @@ impl MetadataHttp {
                 return Err(CalloutFailure::new(MetadataCalloutErrorCode::Overloaded));
             },
         };
-        let etag = candidate
+        let mut etag = candidate
             .as_ref()
             .and_then(RefreshCandidate::etag)
             .map(str::to_owned);
-        let mut request = self.render_request(bag, snapshot, extensions, etag.as_deref())?;
+        let mut request = self.render_request(
+            bag,
+            snapshot,
+            extensions,
+            (self.compiled.request.method() == RequestMethod::Get)
+                .then_some(etag.as_deref())
+                .flatten(),
+        )?;
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
+            if self.compiled.request.scheme() != "https" {
+                return Err(auth_failed());
+            }
             request = apply_bearer(request, &token.value)?;
             sent_token = Some(token);
         }
-        let departure = self
+        let mut departure = self
             .compiled
             .cache
             .as_ref()
@@ -586,15 +612,26 @@ impl MetadataHttp {
             .await
             .map_err(map_transport_error);
         let mut attempts = response.as_ref().map_or(0, HttpResponse::attempts);
-        if response
-            .as_ref()
-            .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
-            && sent_token.is_some()
+        if sent_token.is_some()
+            && (response
+                .as_ref()
+                .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
+                || response.as_ref().is_err_and(|failure| {
+                    failure.code() == MetadataCalloutErrorCode::ResponseTooLarge
+                        && failure.status() == Some(StatusCode::UNAUTHORIZED.as_u16())
+                }))
         {
             let rejected = sent_token.as_ref().map(|token| token.generation);
             let token = self.oauth_token(extensions, rejected).await?;
+            candidate = None;
+            etag = None;
+            departure = self
+                .compiled
+                .cache
+                .as_ref()
+                .map(|cache| cache.departure(generation));
             let retry = apply_bearer(
-                self.render_request(bag, snapshot, extensions, etag.as_deref())?,
+                self.render_request(bag, snapshot, extensions, None)?,
                 &token.value,
             )?;
             response = extensions
@@ -674,12 +711,14 @@ impl MetadataHttp {
                     .with_status(response.status));
             }
             return match (self.compiled.cache.as_ref(), cache_key, candidate) {
-                (Some(cache), Some(key), Some(candidate)) => Ok(cache.revalidate(
-                    key,
-                    candidate,
-                    response.cache_max_age(),
-                    response.attempts(),
-                )),
+                (Some(cache), Some(key), Some(candidate)) => cache
+                    .revalidate(
+                        key,
+                        candidate,
+                        response.cache_max_age(),
+                        response.attempts(),
+                    )
+                    .ok_or_else(|| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
                 _ => Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
             };
         }
@@ -695,7 +734,10 @@ impl MetadataHttp {
         let fetched = Arc::new(Fetched {
             accepted_status,
             response: parsed,
-            etag: response.etag().map(str::to_owned),
+            etag: response
+                .etag()
+                .filter(|etag| *etag != "*")
+                .map(str::to_owned),
             max_age: response.cache_max_age(),
             attempts: response.attempts(),
             cache: if cache_key.is_some() {
@@ -705,8 +747,9 @@ impl MetadataHttp {
             },
             breaker_transition: None,
         });
-        if let (Some(cache), Some(key), Some(departure)) =
-            (&self.compiled.cache, cache_key, departure)
+        if accepted_status != StatusCode::UNAUTHORIZED
+            && let (Some(cache), Some(key), Some(departure)) =
+                (&self.compiled.cache, cache_key, departure)
         {
             cache.insert(key, Arc::clone(&fetched), departure);
         }
@@ -754,12 +797,15 @@ impl MetadataHttp {
                 if let Some(previous) = state.token.take() {
                     invalidated = Some(previous.secret_generation);
                 }
-                if let Some(flight) = &state.flight {
+                if let Some(flight) = &state.flight
+                    && flight.secret_generation == secret.generation()
+                {
                     OAuthTokenClaim::Follower(Arc::clone(flight))
                 } else {
                     let flight = Arc::new(OAuthFlight {
                         result: StdMutex::new(None),
                         notify: Notify::new(),
+                        secret_generation: secret.generation(),
                     });
                     state.flight = Some(Arc::clone(&flight));
                     OAuthTokenClaim::Leader(OAuthFlightLeader {
@@ -822,6 +868,13 @@ impl MetadataHttp {
             .and_then(serde_json::Value::as_str)
             .filter(|token| !token.is_empty())
             .ok_or_else(auth_failed)?;
+        if !value
+            .get("token_type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|token_type| token_type.eq_ignore_ascii_case("bearer"))
+        {
+            return Err(auth_failed());
+        }
         let upstream_ttl = value
             .get("expires_in")
             .and_then(serde_json::Value::as_u64)
@@ -1050,26 +1103,37 @@ const fn auth_failed() -> CalloutFailure {
 }
 
 fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
-    let (code, transient) = match error {
-        HttpRequestError::Unavailable(_) => (MetadataCalloutErrorCode::UpstreamError, false),
+    let (code, transient, status) = match error {
+        HttpRequestError::Unavailable(_) => (MetadataCalloutErrorCode::UpstreamError, false, None),
         HttpRequestError::Transport(HttpTransportError::Timeout) => {
-            (MetadataCalloutErrorCode::Timeout, true)
+            (MetadataCalloutErrorCode::Timeout, true, None)
         },
         HttpRequestError::Transport(HttpTransportError::ResponseTooLarge { .. }) => {
-            (MetadataCalloutErrorCode::ResponseTooLarge, false)
+            (MetadataCalloutErrorCode::ResponseTooLarge, false, None)
         },
+        HttpRequestError::Transport(HttpTransportError::ResponseTooLargeWithStatus {
+            status,
+            ..
+        }) => (
+            MetadataCalloutErrorCode::ResponseTooLarge,
+            false,
+            Some(status),
+        ),
         HttpRequestError::Transport(HttpTransportError::Rejected(_)) => {
-            (MetadataCalloutErrorCode::RejectedDestination, false)
+            (MetadataCalloutErrorCode::RejectedDestination, false, None)
         },
         HttpRequestError::Transport(HttpTransportError::InvalidRequest(_)) => {
-            (MetadataCalloutErrorCode::BadResponse, false)
+            (MetadataCalloutErrorCode::BadResponse, false, None)
         },
         HttpRequestError::Transport(HttpTransportError::Connect(_) | HttpTransportError::Io(_)) => {
-            (MetadataCalloutErrorCode::UpstreamError, true)
+            (MetadataCalloutErrorCode::UpstreamError, true, None)
         },
-        HttpRequestError::Transport(_) => (MetadataCalloutErrorCode::UpstreamError, true),
+        HttpRequestError::Transport(_) => (MetadataCalloutErrorCode::UpstreamError, true, None),
     };
-    let failure = CalloutFailure::new(code);
+    let failure = status.map_or_else(
+        || CalloutFailure::new(code),
+        |status| CalloutFailure::new(code).with_status(status),
+    );
     if transient {
         failure
     } else {

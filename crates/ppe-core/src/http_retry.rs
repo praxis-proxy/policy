@@ -162,7 +162,8 @@ impl RetryPolicy {
             HttpTransportError::InvalidRequest(_) => false,
             // The peer answered; we declined the answer. A repeat gets
             // the same oversized body.
-            HttpTransportError::ResponseTooLarge { .. } => false,
+            HttpTransportError::ResponseTooLarge { .. }
+            | HttpTransportError::ResponseTooLargeWithStatus { .. } => false,
             other => self.retry_delivered || !other.may_have_reached_peer(),
         }
     }
