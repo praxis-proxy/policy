@@ -68,6 +68,7 @@ pub(crate) struct RefreshCandidate {
     kept: Now,
     ttl: Duration,
     stale_for: Duration,
+    refusals: u64,
 }
 
 impl RefreshCandidate {
@@ -185,6 +186,7 @@ impl MetadataCacheStore for InProcessStore {
             kept: entry.kept,
             ttl: entry.ttl,
             stale_for: entry.stale_for,
+            refusals: state.refusals,
         };
         let _ = state.touch(key);
         CacheLookup::NeedsRefresh(candidate)
@@ -245,6 +247,13 @@ impl MetadataCacheStore for InProcessStore {
     }
 
     fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+        let state = self.state();
+        if state.has_outrun(Departure {
+            generation: candidate.generation,
+            refusals: candidate.refusals,
+        }) {
+            return None;
+        }
         let age = Self::age_candidate(candidate, (self.clock)());
         (age < candidate.ttl.saturating_add(candidate.stale_for) && !candidate.stale_for.is_zero())
             .then(|| candidate.response())
@@ -326,6 +335,12 @@ fn retained_bytes(response: &Fetched) -> usize {
     size_of::<Entry>()
         .saturating_add(size_of::<CacheKey>().saturating_mul(2))
         .saturating_add(size_of::<Fetched>())
+        .saturating_add(
+            response
+                .etag
+                .as_ref()
+                .map_or(0, |etag| etag.capacity().saturating_mul(2)),
+        )
         .saturating_add(response.response.facts.value().map_or(0, heap_bytes))
 }
 

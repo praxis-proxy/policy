@@ -463,14 +463,37 @@ impl MetadataHttp {
             CacheLookup::NeedsRefresh(candidate) => Some(candidate),
             CacheLookup::Miss => None,
         };
-        let result = match cache.claim(key) {
-            FlightClaim::Follower(flight) => match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, flight.wait())
+        let result = match cache.claim(key, deadline) {
+            FlightClaim::Follower {
+                flight,
+                leader_deadline,
+            } => {
+                let waited = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, flight.wait())
+                        .await
+                        .unwrap_or_else(|_elapsed| {
+                            Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
+                        }),
+                    None => flight.wait().await,
+                };
+                if leader_deadline.is_some_and(|bound| {
+                    Instant::now() >= bound
+                        && waited.as_ref().is_err_and(|failure| {
+                            failure.code() == MetadataCalloutErrorCode::Timeout
+                        })
+                }) {
+                    self.fetch_uncached(
+                        &bag,
+                        snapshot.as_ref(),
+                        extensions,
+                        Some(key),
+                        candidate.clone(),
+                        generation,
+                    )
                     .await
-                    .unwrap_or_else(|_elapsed| {
-                        Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
-                    }),
-                None => flight.wait().await,
+                } else {
+                    waited
+                }
             },
             FlightClaim::Leader(leader) => {
                 let result = self
@@ -521,7 +544,7 @@ impl MetadataHttp {
         snapshot: Option<&SecretSnapshot>,
         extensions: &Extensions,
         cache_key: Option<CacheKey>,
-        candidate: Option<RefreshCandidate>,
+        mut candidate: Option<RefreshCandidate>,
         generation: Option<u64>,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let Some((breaker, admission_transition)) =
@@ -542,14 +565,22 @@ impl MetadataHttp {
                 return Err(CalloutFailure::new(MetadataCalloutErrorCode::Overloaded));
             },
         };
-        let etag = candidate.as_ref().and_then(RefreshCandidate::etag);
-        let mut request = self.render_request(bag, snapshot, extensions, etag)?;
+        let etag = candidate
+            .as_ref()
+            .and_then(RefreshCandidate::etag)
+            .map(str::to_owned);
+        let mut request = self.render_request(bag, snapshot, extensions, etag.as_deref())?;
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
             request = apply_bearer(request, &token.value)?;
             sent_token = Some(token);
         }
+        let departure = self
+            .compiled
+            .cache
+            .as_ref()
+            .map(|cache| cache.departure(generation));
         let mut response = extensions
             .http_request(request, self.compiled.request.retry_policy())
             .await
@@ -563,7 +594,7 @@ impl MetadataHttp {
             let rejected = sent_token.as_ref().map(|token| token.generation);
             let token = self.oauth_token(extensions, rejected).await?;
             let retry = apply_bearer(
-                self.render_request(bag, snapshot, extensions, etag)?,
+                self.render_request(bag, snapshot, extensions, etag.as_deref())?,
                 &token.value,
             )?;
             response = extensions
@@ -576,6 +607,7 @@ impl MetadataHttp {
                 .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
             {
                 self.reject_oauth_token(token.generation);
+                candidate = None;
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
         }
@@ -583,7 +615,7 @@ impl MetadataHttp {
             response,
             cache_key,
             candidate.as_ref(),
-            generation,
+            departure,
             etag.is_some(),
         );
         if !self.is_oauth()
@@ -632,7 +664,7 @@ impl MetadataHttp {
         response: Result<HttpResponse, CalloutFailure>,
         cache_key: Option<CacheKey>,
         candidate: Option<&RefreshCandidate>,
-        generation: Option<u64>,
+        departure: Option<crate::plugins::metadata_common::cache::Departure>,
         validator_sent: bool,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let response = response?;
@@ -673,8 +705,10 @@ impl MetadataHttp {
             },
             breaker_transition: None,
         });
-        if let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key) {
-            cache.insert(key, Arc::clone(&fetched), generation);
+        if let (Some(cache), Some(key), Some(departure)) =
+            (&self.compiled.cache, cache_key, departure)
+        {
+            cache.insert(key, Arc::clone(&fetched), departure);
         }
         Ok(fetched)
     }

@@ -19,7 +19,6 @@ use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata_callout::MetadataCalloutErrorCode;
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
-#[cfg(all(test, feature = "crypto-rustcrypto"))]
 use tokio::time::Instant;
 
 use self::config::CacheConfig;
@@ -28,7 +27,7 @@ use self::flight::ManualFlights;
 #[cfg(all(test, feature = "crypto-rustcrypto"))]
 use self::flight::{Boarding, Flights};
 use self::key::KeySpec;
-pub(crate) use self::store::{CacheLookup, RefreshCandidate};
+pub(crate) use self::store::{CacheLookup, Departure, RefreshCandidate};
 use self::store::{InProcessStore, MetadataCacheStore};
 use super::request::CompiledRequest;
 use super::{CalloutFailure, Fetched};
@@ -96,12 +95,15 @@ impl MetadataCache {
         self.store.lookup(key)
     }
 
-    pub(crate) fn claim(&self, key: CacheKey) -> FlightClaim {
-        self.manual_flights.claim(key)
+    pub(crate) fn claim(&self, key: CacheKey, deadline: Option<Instant>) -> FlightClaim {
+        self.manual_flights.claim(key, deadline)
     }
 
-    pub(crate) fn insert(&self, key: CacheKey, response: Arc<Fetched>, generation: Option<u64>) {
-        let departure = self.store.depart(generation);
+    pub(crate) fn departure(&self, generation: Option<u64>) -> Departure {
+        self.store.depart(generation)
+    }
+
+    pub(crate) fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
         let mut canonical = Fetched::clone(&response);
         canonical.cache = MetadataCacheDisposition::Disabled;
         canonical.breaker_transition = None;

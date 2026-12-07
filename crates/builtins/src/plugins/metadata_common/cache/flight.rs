@@ -11,6 +11,7 @@ use futures::future::{BoxFuture, Shared, WeakShared};
 use tokio::sync::Notify;
 #[cfg(all(test, feature = "crypto-rustcrypto"))]
 use tokio::time::Instant;
+use tokio::time::Instant as TokioInstant;
 
 use super::key::CacheKey;
 use crate::plugins::metadata_common::{CalloutFailure, Fetched};
@@ -156,11 +157,15 @@ impl Default for ManualFlights {
 pub(crate) struct ManualFlight {
     result: Mutex<Option<Result<Arc<Fetched>, CalloutFailure>>>,
     notify: Notify,
+    leader_deadline: Option<TokioInstant>,
 }
 
 pub(crate) enum FlightClaim {
     Leader(FlightLeader),
-    Follower(Arc<ManualFlight>),
+    Follower {
+        flight: Arc<ManualFlight>,
+        leader_deadline: Option<TokioInstant>,
+    },
 }
 
 pub(crate) struct FlightLeader {
@@ -171,14 +176,18 @@ pub(crate) struct FlightLeader {
 }
 
 impl ManualFlights {
-    pub(crate) fn claim(&self, key: CacheKey) -> FlightClaim {
+    pub(crate) fn claim(&self, key: CacheKey, deadline: Option<TokioInstant>) -> FlightClaim {
         let mut flights = lock_value(&self.0);
         if let Some(flight) = flights.get(&key) {
-            return FlightClaim::Follower(Arc::clone(flight));
+            return FlightClaim::Follower {
+                flight: Arc::clone(flight),
+                leader_deadline: flight.leader_deadline,
+            };
         }
         let flight = Arc::new(ManualFlight {
             result: Mutex::new(None),
             notify: Notify::new(),
+            leader_deadline: deadline,
         });
         flights.insert(key, Arc::clone(&flight));
         FlightClaim::Leader(FlightLeader {
