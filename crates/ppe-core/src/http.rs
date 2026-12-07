@@ -519,6 +519,14 @@ pub enum HttpTransportError {
     /// The connection was established but the exchange failed.
     Io(String),
 
+    /// The response status was received before the body failed to read.
+    IoWithStatus {
+        /// The underlying read failure.
+        message: String,
+        /// The HTTP status received before the read failed.
+        status: u16,
+    },
+
     /// The request could not be formed — an unparseable URL, an illegal
     /// header. Always a bug or a configuration error, never transient.
     InvalidRequest(String),
@@ -575,7 +583,7 @@ impl HttpTransportError {
             // Nothing was ever sent.
             Self::Connect(_) | Self::InvalidRequest(_) | Self::Rejected(_) => false,
             // Sent, and the outcome is genuinely unknown.
-            Self::Timeout | Self::Io(_) => true,
+            Self::Timeout | Self::Io(_) | Self::IoWithStatus { .. } => true,
             // Definitely delivered and answered — we just refused to
             // buffer the answer.
             Self::ResponseTooLarge { .. } | Self::ResponseTooLargeWithStatus { .. } => true,
@@ -589,6 +597,12 @@ impl fmt::Display for HttpTransportError {
             Self::Timeout => write!(f, "request timed out"),
             Self::Connect(m) => write!(f, "connection failed: {m}"),
             Self::Io(m) => write!(f, "transport error: {m}"),
+            Self::IoWithStatus { message, status } => {
+                write!(
+                    f,
+                    "transport error after response status {status}: {message}"
+                )
+            },
             Self::InvalidRequest(m) => write!(f, "malformed request: {m}"),
             Self::ResponseTooLarge { actual, limit } => write!(
                 f,

@@ -250,10 +250,19 @@ impl MetadataCacheStore for InProcessStore {
         max_age: Option<Duration>,
     ) -> bool {
         let mut state = self.state();
-        let current = state.entries.get(&key).is_some_and(|entry| {
-            Arc::ptr_eq(&entry.response, &candidate.response)
-                && state.refusals == candidate.refusals
-        });
+        let current = state.entries.get(&key).map_or_else(
+            || {
+                state.refusals == candidate.refusals
+                    && !state.has_outrun(Departure {
+                        generation: candidate.generation,
+                        refusals: candidate.refusals,
+                    })
+            },
+            |entry| {
+                Arc::ptr_eq(&entry.response, &candidate.response)
+                    && state.refusals == candidate.refusals
+            },
+        );
         if !current {
             return false;
         }

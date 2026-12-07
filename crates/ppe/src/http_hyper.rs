@@ -510,7 +510,16 @@ impl HttpTransport for HyperTransport {
                         }
                     });
                 },
-                Err(e) => return Err(HttpTransportError::Io(e.to_string())),
+                Err(e) => {
+                    return Err(if parts.status.as_u16() == 401 {
+                        HttpTransportError::IoWithStatus {
+                            message: e.to_string(),
+                            status: 401,
+                        }
+                    } else {
+                        HttpTransportError::Io(e.to_string())
+                    });
+                },
             };
 
             Ok::<_, HttpTransportError>(

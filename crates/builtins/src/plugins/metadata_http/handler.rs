@@ -619,9 +619,16 @@ impl MetadataHttp {
                 || response.as_ref().is_err_and(|failure| {
                     failure.code() == MetadataCalloutErrorCode::ResponseTooLarge
                         && failure.status() == Some(StatusCode::UNAUTHORIZED.as_u16())
+                })
+                || response.as_ref().is_err_and(|failure| {
+                    failure.code() == MetadataCalloutErrorCode::UpstreamError
+                        && failure.status() == Some(StatusCode::UNAUTHORIZED.as_u16())
                 }))
         {
             let rejected = sent_token.as_ref().map(|token| token.generation);
+            if let Some(token) = sent_token.as_ref() {
+                self.reject_oauth_token(token);
+            }
             let token = self.oauth_token(extensions, rejected).await?;
             candidate = None;
             etag = None;
@@ -643,7 +650,7 @@ impl MetadataHttp {
                 .as_ref()
                 .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
             {
-                self.reject_oauth_token(token.generation);
+                self.reject_oauth_token(&token);
                 candidate = None;
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
@@ -891,18 +898,16 @@ impl MetadataHttp {
         Ok((result, ttl.is_some()))
     }
 
-    fn reject_oauth_token(&self, rejected_generation: u64) {
+    fn reject_oauth_token(&self, rejected: &CachedToken) {
         let invalidated = self
             .oauth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .token
-            .take_if(|token| token.generation == rejected_generation)
+            .take_if(|token| token.generation == rejected.generation)
             .map(|token| token.secret_generation);
-        if let Some(generation) = invalidated
-            && let Some(cache) = &self.compiled.cache
-        {
-            cache.invalidate_generation(generation);
+        if let Some(cache) = &self.compiled.cache {
+            cache.invalidate_generation(invalidated.unwrap_or(rejected.secret_generation));
         }
     }
 
@@ -1119,6 +1124,9 @@ fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
             false,
             Some(status),
         ),
+        HttpRequestError::Transport(HttpTransportError::IoWithStatus { status, .. }) => {
+            (MetadataCalloutErrorCode::UpstreamError, true, Some(status))
+        },
         HttpRequestError::Transport(HttpTransportError::Rejected(_)) => {
             (MetadataCalloutErrorCode::RejectedDestination, false, None)
         },
