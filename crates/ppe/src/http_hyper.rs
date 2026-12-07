@@ -497,10 +497,17 @@ impl HttpTransport for HyperTransport {
             let body = match Limited::new(body, limit).collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
-                    return Err(HttpTransportError::ResponseTooLargeWithStatus {
-                        actual: limit.saturating_add(1),
-                        limit,
-                        status: parts.status.as_u16(),
+                    return Err(if parts.status.as_u16() == 401 {
+                        HttpTransportError::ResponseTooLargeWithStatus {
+                            actual: limit.saturating_add(1),
+                            limit,
+                            status: 401,
+                        }
+                    } else {
+                        HttpTransportError::ResponseTooLarge {
+                            actual: limit.saturating_add(1),
+                            limit,
+                        }
                     });
                 },
                 Err(e) => return Err(HttpTransportError::Io(e.to_string())),
