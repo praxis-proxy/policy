@@ -17,6 +17,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
+  cache a Bearer token over HTTPS, and a source `401` retires the token and
+  every answer cached under it before one refreshed retry. Caches revalidate
+  with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
+  last-good value for `max_stale_seconds` after a transient failure. A
+  per-source concurrency limit and rolling-window circuit breaker bound
+  upstream load, and identical misses share one call. Callout audit events
+  report the method, latency and retry count.
+
+### Changed
+
+- **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
+  `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
+  and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
+  so a caller can still retire the refused credential. Neither is retried.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
