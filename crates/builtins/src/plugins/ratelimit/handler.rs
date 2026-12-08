@@ -9,9 +9,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cel::{Context as CelContext, ExecutionError, Value};
 use limitador::limit::{Context, Expression, Limit, Namespace, Predicate};
 use limitador::{CheckResult, RateLimiter};
-use limitador_cel::{Context as CelContext, ExecutionError, Value};
 use praxis_policy_apl_cmf::constants::{
     BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_METHOD, BAG_SUBJECT_ID, DETAIL_HTTP_HEADERS,
     DETAIL_HTTP_STATUS,
@@ -28,7 +28,6 @@ use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use serde::Deserialize as _;
 use tokio::sync::Mutex;
 
-use super::cel::Variables;
 use super::config::{
     Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, is_caller_controlled,
     is_identity_derived, is_llm_input_derived, is_response_derived,
@@ -100,7 +99,6 @@ pub(super) struct RateLimit {
     crypto_failure_log: IntervalLog,
     has_limit_conditions: bool,
     limiter: RateLimiter,
-    macro_locals: BTreeSet<String>,
     accounting: Accounting,
     missing_usage_log: IntervalLog,
     mode: Mode,
@@ -116,7 +114,7 @@ struct ComputedCounterRule {
 
 struct ConditionCheck {
     predicate: Predicate,
-    with_limit: Option<limitador_cel::IdedExpr>,
+    with_limit: Option<cel::IdedExpr>,
 }
 
 impl RateLimit {
@@ -142,21 +140,25 @@ impl RateLimit {
         let mut condition_rules = Vec::with_capacity(typed.limits.len());
         let mut computed_rules = Vec::new();
         let mut has_limit_conditions = false;
-        let mut macro_locals = BTreeSet::new();
         let mut referenced = BTreeSet::new();
         let mut counter_keys = BTreeSet::new();
         for (index, entry) in typed.limits.iter().enumerate() {
+            let mut conditions = Vec::with_capacity(entry.conditions.len());
+            let mut checks = BTreeMap::new();
             for (source, is_condition) in entry
                 .conditions
                 .iter()
                 .map(|source| (source, true))
                 .chain(entry.variables.iter().map(|source| (source, false)))
             {
-                let variables = Variables::parse(source).map_err(|error| {
+                let expression = cel::parser::Parser::new().parse(source).map_err(|error| {
                     config_error(name, format!("limits[{index}] invalid CEL: {error}"))
                 })?;
-                macro_locals.extend(variables.local);
-                for variable in variables.free {
+                let references = expression.references();
+                let mut variables = references.variables();
+                variables.sort_unstable();
+                let mut references_limit = false;
+                for variable in variables {
                     if variable == "limit" {
                         if !is_condition {
                             return Err(config_error(
@@ -167,51 +169,34 @@ impl RateLimit {
                                 ),
                             ));
                         }
+                        references_limit = true;
                         continue;
                     }
-                    if !typed.bindings.contains_key(&variable) {
+                    if !typed.bindings.contains_key(variable) {
                         return Err(config_error(
                             name,
                             format!("limits[{index}] references unbound CEL variable '{variable}'"),
                         ));
                     }
                     if !is_condition {
-                        counter_keys.insert(variable.clone());
+                        counter_keys.insert(variable.to_owned());
                     }
-                    referenced.insert(variable);
+                    referenced.insert(variable.to_owned());
                 }
-            }
-            let conditions: Vec<Predicate> = entry
-                .conditions
-                .iter()
-                .map(|condition| condition.as_str().try_into())
-                .collect::<Result<_, _>>()
-                .map_err(|error| {
-                    config_error(name, format!("limits[{index}] invalid condition: {error}"))
-                })?;
-            let mut checks = BTreeMap::new();
-            for (source, predicate) in entry.conditions.iter().zip(&conditions) {
-                let references_limit = Variables::parse(source)
-                    .map_err(|error| config_error(name, error.to_string()))?
-                    .free
-                    .contains("limit");
-                has_limit_conditions |= references_limit;
-                let with_limit = if references_limit {
-                    Some(
-                        limitador_cel::parser::Parser::new()
-                            .parse(source)
-                            .map_err(|error| config_error(name, error.to_string()))?,
-                    )
-                } else {
-                    None
-                };
-                checks.insert(
-                    source.as_str(),
-                    ConditionCheck {
-                        predicate: predicate.clone(),
-                        with_limit,
-                    },
-                );
+                if is_condition {
+                    let predicate = Predicate::try_from(source.as_str()).map_err(|error| {
+                        config_error(name, format!("limits[{index}] invalid condition: {error}"))
+                    })?;
+                    conditions.push(predicate.clone());
+                    has_limit_conditions |= references_limit;
+                    checks.insert(
+                        source.as_str(),
+                        ConditionCheck {
+                            predicate,
+                            with_limit: references_limit.then_some(expression),
+                        },
+                    );
+                }
             }
             condition_rules.push(checks.into_values().collect());
             let variables: Vec<Expression> = entry
@@ -268,7 +253,6 @@ impl RateLimit {
             crypto_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             has_limit_conditions,
             limiter,
-            macro_locals,
             accounting,
             missing_usage_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             mode,
@@ -299,7 +283,7 @@ impl RateLimit {
                         }
                         scoped.add_variable_from_value(
                             "limit",
-                            Value::Map(limitador_cel::objects::Map::from(HashMap::from([
+                            Value::Map(cel::objects::Map::from(HashMap::from([
                                 ("name", Value::Null),
                                 ("id", Value::Null),
                             ]))),
@@ -502,12 +486,6 @@ impl RateLimit {
                 value.to_owned()
             };
             values.insert(variable.clone(), value);
-        }
-        // Limitador's presence checks include macro locals. Validation above
-        // rejects unbound free names; these placeholders satisfy only those
-        // checks, while the CEL evaluator supplies the scoped local values.
-        for local in &self.macro_locals {
-            values.entry(local.clone()).or_default();
         }
         Ok(values)
     }
