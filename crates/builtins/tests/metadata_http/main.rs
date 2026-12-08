@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -24,12 +25,14 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::PluginError;
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    Extensions, MetaExtension, MetadataCacheDisposition, MetadataOutcome, SecurityExtension,
-    SubjectExtension,
+    AcquiredFacts, Extensions, MetaExtension, MetadataCacheDisposition, MetadataOutcome,
+    SecurityExtension, SubjectExtension,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
-use praxis_policy_core::http::{HeaderMap, HttpResponse, HttpTransport, HttpTransportError};
+use praxis_policy_core::http::{
+    HeaderMap, HttpRequest, HttpResponse, HttpTransport, HttpTransportError,
+};
 use praxis_policy_core::http_testing::FakeTransport;
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
@@ -40,6 +43,7 @@ use praxis_policy_core::secrets::{
     SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
     SecretProviderRegistry,
 };
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 const POLICY: &str = include_str!("../../../../docs/content/apl/metadata-http.example.yaml");
@@ -1130,9 +1134,238 @@ async fn a_key_that_misses_a_template_reference_stops_startup() {
     assert!(!error.contains("hunter2"), "{error}");
 }
 
+#[tokio::test]
+async fn a_refusal_during_a_call_keeps_its_answer_out_of_the_cache() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(GatedTransport::new(
+        "/alice?",
+        FakeTransport::new().respond_with("/v1/accounts/", |request| {
+            if request.url.contains("/mallory?") {
+                return Ok(HttpResponse::new(401, Bytes::new()));
+            }
+            Ok(json_response(r#"{"active":true}"#))
+        }),
+    ));
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let in_flight = evaluate(&engine, subject("alice"));
+    let refusal = async {
+        http.arrived.notified().await;
+        evaluate(&engine, subject("mallory")).await;
+        http.release.notify_one();
+    };
+    let (answered, ()) = tokio::join!(in_flight, refusal);
+    assert!(answered.continue_processing, "{:?}", answered.violation);
+
+    let repeat = evaluate(&engine, subject("alice")).await;
+    assert_eq!(
+        disposition(&repeat),
+        MetadataCacheDisposition::Miss,
+        "an answer fetched across a refusal must not be kept"
+    );
+    assert_eq!(
+        http.inner.call_count(),
+        3,
+        "alice's answer is fetched again"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_oauth_token_cannot_serve_its_stale_answer() {
+    let secrets = SecretDir::new("client-secret");
+    let policy = format!(
+        r#"
+engine_settings: {{ dispatch: hooks }}
+secrets:
+  providers:
+    local: {{ kind: file, base_dir: {} }}
+  values:
+    oauth-client: {{ provider: local, ref: account-api.token }}
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject, "read_secret:oauth-client"]
+    config:
+      request: {{ method: GET, url: https://metadata.example/resource }}
+      auth:
+        kind: oauth2_client_credentials
+        token_endpoint: https://idp.example/token
+        client_id: metadata-client
+        client_secret: oauth-client
+        scopes: [metadata.read]
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: {{ invariant: true, reason: single tenant }}
+          credential: secret.oauth-client
+        ttl_seconds: 60
+        max_stale_seconds: 60
+"#,
+        secrets.0.display()
+    );
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let mut plain = HeaderMap::new();
+    plain.insert("content-type", "application/json".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"first-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"second-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .respond("/resource", 200, r#"{"active":true}"#, expiring.clone())
+            .respond("/resource", 401, "{}", plain.clone())
+            .respond("/resource", 503, "{}", plain.clone())
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 503, "{}", plain),
+    );
+    let engine = engine(&policy, &http).await;
+
+    let cached = fetch(&engine, subject("alice")).await;
+    assert_eq!(cached.value(), Some(&serde_json::json!({"active": true})));
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        refused.value(),
+        None,
+        "a refused token's answer cannot be served stale"
+    );
+    assert_eq!(refused.error_code(), Some("metadata.upstream_error"));
+    assert_eq!(http.call_count_for("/token"), 2, "one token refresh");
+
+    fetch(&engine, subject("bob")).await;
+    let stale = fetch(&engine, subject("bob")).await;
+    assert_eq!(
+        stale.cache(),
+        MetadataCacheDisposition::Stale,
+        "an unrefused token's answer is still served stale"
+    );
+    assert_eq!(stale.value(), Some(&serde_json::json!({"active": true})));
+}
+
+#[tokio::test]
+async fn a_follower_outlives_a_leader_that_ran_out_of_time() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#)))
+            .with_latency(Duration::from_millis(100)),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let leader = evaluate(
+        &engine,
+        subject("alice").with_invocation_deadline(Duration::from_millis(30)),
+    );
+    let follower = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        evaluate(
+            &engine,
+            subject("alice").with_invocation_deadline(Duration::from_secs(5)),
+        )
+        .await
+    };
+    let (leader, follower) = tokio::join!(leader, follower);
+    assert_eq!(
+        leader.violation.expect("the leader ran out of time").code,
+        "metadata.timeout"
+    );
+    assert!(
+        follower.continue_processing,
+        "the follower had time left: {:?}",
+        follower.violation
+    );
+    assert_eq!(disposition(&follower), MetadataCacheDisposition::Miss);
+}
+
+#[tokio::test]
+async fn an_etag_counts_against_the_cache_byte_limit() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace("max_bytes: 67108864", "max_bytes: 4096");
+    for (length, kept) in [
+        (8, MetadataCacheDisposition::Hit),
+        (8192, MetadataCacheDisposition::Miss),
+    ] {
+        let etag = format!("\"{}\"", "e".repeat(length));
+        let http = Arc::new(
+            FakeTransport::new().respond_with("/v1/accounts/", move |_| {
+                let mut response = json_response(r#"{"active":true}"#);
+                response.headers.insert("etag", etag.parse().unwrap());
+                Ok(response)
+            }),
+        );
+        let engine = engine(&policy, &http).await;
+        evaluate(&engine, subject("alice")).await;
+        let repeat = evaluate(&engine, subject("alice")).await;
+        assert_eq!(
+            disposition(&repeat),
+            kept,
+            "a {length}-byte ETag under a 4 KiB limit"
+        );
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Holds the first call whose URL contains `fragment` until `release`.
+#[derive(Debug)]
+struct GatedTransport {
+    arrived: Notify,
+    fragment: &'static str,
+    held: AtomicBool,
+    inner: FakeTransport,
+    release: Notify,
+}
+
+impl GatedTransport {
+    fn new(fragment: &'static str, inner: FakeTransport) -> Self {
+        Self {
+            arrived: Notify::new(),
+            fragment,
+            held: AtomicBool::new(false),
+            inner,
+            release: Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpTransport for GatedTransport {
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        if req.url.contains(self.fragment) && !self.held.swap(true, Ordering::SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.execute(req).await
+    }
+}
+
+async fn fetch(engine: &PolicyEngine, extensions: Extensions) -> AcquiredFacts {
+    let (result, _background) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            extensions,
+            None,
+        )
+        .await;
+    MetadataFetchRequest::from_pipeline_result(&result)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("metadata facts")
+        .clone()
+}
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -1220,7 +1453,7 @@ fn upstream(content_type: &'static str, body: &'static str) -> Arc<FakeTransport
     )
 }
 
-async fn engine(policy: &str, http: &Arc<FakeTransport>) -> Arc<PolicyEngine> {
+async fn engine<T: HttpTransport + 'static>(policy: &str, http: &Arc<T>) -> Arc<PolicyEngine> {
     try_engine(policy, http).await.expect("policy loads")
 }
 
@@ -1232,7 +1465,10 @@ async fn load_error(policy: &str) -> String {
         .expect("the engine must not start")
 }
 
-async fn try_engine(policy: &str, http: &Arc<FakeTransport>) -> Result<Arc<PolicyEngine>, String> {
+async fn try_engine<T: HttpTransport + 'static>(
+    policy: &str,
+    http: &Arc<T>,
+) -> Result<Arc<PolicyEngine>, String> {
     let engine = Arc::new(PolicyEngine::default());
     let mut providers = SecretProviderRegistry::with_builtin_backends();
     providers.register(Box::new(AliasedFactory));
