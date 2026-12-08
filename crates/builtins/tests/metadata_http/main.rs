@@ -1544,6 +1544,48 @@ async fn followers_outlive_a_leader_that_ran_out_of_time_with_one_call() {
 }
 
 #[tokio::test]
+async fn followers_outlive_a_dropped_leader_with_one_call() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#)))
+            .with_latency(Duration::from_millis(100)),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let leader = tokio::time::timeout(
+        Duration::from_millis(30),
+        evaluate(
+            &engine,
+            subject("alice").with_invocation_deadline(Duration::from_secs(5)),
+        ),
+    );
+    let follower = || async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        evaluate(
+            &engine,
+            subject("alice").with_invocation_deadline(Duration::from_secs(5)),
+        )
+        .await
+    };
+    let (leader, first, second) = tokio::join!(leader, follower(), follower());
+    assert!(leader.is_err(), "the leader's caller dropped it mid-call");
+    for follower in [&first, &second] {
+        assert!(
+            follower.continue_processing,
+            "a follower outlived its dropped leader: {:?}",
+            follower.violation
+        );
+        assert_eq!(disposition(follower), MetadataCacheDisposition::Miss);
+    }
+    assert_eq!(
+        http.call_count(),
+        2,
+        "the dropped call and one retry the followers share"
+    );
+}
+
+#[tokio::test]
 async fn a_follower_waits_only_for_its_own_remaining_time() {
     let secrets = SecretDir::new("token");
     let http = Arc::new(
