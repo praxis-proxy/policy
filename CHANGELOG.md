@@ -28,6 +28,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   upstream load, and identical misses share one call. Callout audit events
   report the method, latency and retry count.
 
+- **Rate-limit headers on 429.** A `ratelimit/limitador` denial now carries
+  Limitador's draft-03 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+  `X-RateLimit-Reset` under `details["http.headers"]`, describing the same
+  counter as `retry_after_seconds`, at all three rate-limit hooks.
+  `X-RateLimit-Reset` is the seconds until that counter resets, and is absent
+  when it has no expiry. `Retry-After` and the other `details` keys are
+  unchanged; allowed requests carry no headers.
+  ([#414](https://github.com/praxis-proxy/policy/issues/414))
+
 ### Changed
 
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
