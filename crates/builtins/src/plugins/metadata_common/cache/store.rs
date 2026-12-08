@@ -77,6 +77,13 @@ pub(crate) struct RefreshCandidate {
 }
 
 impl RefreshCandidate {
+    fn departure(&self) -> Departure {
+        Departure {
+            generation: self.generation,
+            refusals: self.refusals,
+        }
+    }
+
     pub(crate) fn etag(&self) -> Option<&str> {
         self.etag.as_deref()
     }
@@ -205,42 +212,12 @@ impl MetadataCacheStore for InProcessStore {
     }
 
     fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
-        let bytes = retained_bytes(&response);
         let mut state = self.state();
-        state.remove(&key);
-        if bytes > self.max_bytes || state.has_outrun(departure) {
+        if state.has_outrun(departure) {
+            state.remove(&key);
             return;
         }
-        while state.entries.len() >= self.max_entries
-            || state.bytes.saturating_add(bytes) > self.max_bytes
-        {
-            if !state.remove_oldest() {
-                return;
-            }
-        }
-        state.clock = state.clock.saturating_add(1);
-        let used = state.clock;
-        state.bytes = state.bytes.saturating_add(bytes);
-        state.order.insert(used, key);
-        let ttl = if self.respect_cache_control {
-            response.max_age.map_or(self.ttl, |age| self.ttl.min(age))
-        } else {
-            self.ttl
-        };
-        let etag = response.etag.clone();
-        state.entries.insert(
-            key,
-            Entry {
-                bytes,
-                generation: departure.generation,
-                kept: (self.clock)(),
-                response,
-                etag,
-                ttl,
-                stale_for: self.max_stale,
-                used,
-            },
-        );
+        self.keep(&mut state, key, response, departure.generation);
     }
 
     fn revalidate(
@@ -251,13 +228,7 @@ impl MetadataCacheStore for InProcessStore {
     ) -> bool {
         let mut state = self.state();
         let current = state.entries.get(&key).map_or_else(
-            || {
-                state.refusals == candidate.refusals
-                    && !state.has_outrun(Departure {
-                        generation: candidate.generation,
-                        refusals: candidate.refusals,
-                    })
-            },
+            || state.refusals == candidate.refusals && !state.has_outrun(candidate.departure()),
             |entry| {
                 Arc::ptr_eq(&entry.response, &candidate.response)
                     && state.refusals == candidate.refusals
@@ -269,6 +240,41 @@ impl MetadataCacheStore for InProcessStore {
         let mut response = Fetched::clone(&candidate.response);
         response.max_age = max_age.or(response.max_age);
         response.etag.clone_from(&candidate.etag);
+        self.keep(&mut state, key, Arc::new(response), candidate.generation)
+    }
+
+    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+        if self.state().has_outrun(candidate.departure()) {
+            return None;
+        }
+        let age = Self::age_candidate(candidate, (self.clock)());
+        (age < candidate.ttl.saturating_add(candidate.stale_for) && !candidate.stale_for.is_zero())
+            .then(|| candidate.response())
+    }
+
+    fn retire_before(&self, next: u64) {
+        let mut state = self.state();
+        state.retired_before = state.retired_before.max(next);
+        state.remove_where(|generation| generation < next);
+    }
+
+    fn refuse(&self, generation: u64) {
+        let mut state = self.state();
+        state.refusals = state.refusals.saturating_add(1);
+        state.remove_where(|candidate| candidate == generation);
+    }
+}
+
+impl InProcessStore {
+    /// Replace whatever `key` holds with `response`, evicting the least
+    /// recently used entries to make room. Returns whether it was kept.
+    fn keep(
+        &self,
+        state: &mut State,
+        key: CacheKey,
+        response: Arc<Fetched>,
+        generation: Option<u64>,
+    ) -> bool {
         let bytes = retained_bytes(&response);
         state.remove(&key);
         if bytes > self.max_bytes {
@@ -295,9 +301,9 @@ impl MetadataCacheStore for InProcessStore {
             key,
             Entry {
                 bytes,
-                generation: candidate.generation,
+                generation,
                 kept: (self.clock)(),
-                response: Arc::new(response),
+                response,
                 etag,
                 ttl,
                 stale_for: self.max_stale,
@@ -307,33 +313,6 @@ impl MetadataCacheStore for InProcessStore {
         true
     }
 
-    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
-        let state = self.state();
-        if state.has_outrun(Departure {
-            generation: candidate.generation,
-            refusals: candidate.refusals,
-        }) {
-            return None;
-        }
-        let age = Self::age_candidate(candidate, (self.clock)());
-        (age < candidate.ttl.saturating_add(candidate.stale_for) && !candidate.stale_for.is_zero())
-            .then(|| candidate.response())
-    }
-
-    fn retire_before(&self, next: u64) {
-        let mut state = self.state();
-        state.retired_before = state.retired_before.max(next);
-        state.remove_where(|generation| generation < next);
-    }
-
-    fn refuse(&self, generation: u64) {
-        let mut state = self.state();
-        state.refusals = state.refusals.saturating_add(1);
-        state.remove_where(|candidate| candidate == generation);
-    }
-}
-
-impl InProcessStore {
     fn age_candidate(candidate: &RefreshCandidate, now: Now) -> Duration {
         now.monotonic
             .saturating_duration_since(candidate.kept.monotonic)
