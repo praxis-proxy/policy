@@ -609,19 +609,7 @@ impl MetadataHttp {
             .await
             .map_err(map_transport_error);
         let mut attempts = response.as_ref().map_or(0, HttpResponse::attempts);
-        if sent_token.is_some()
-            && (response
-                .as_ref()
-                .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
-                || response.as_ref().is_err_and(|failure| {
-                    failure.code() == MetadataCalloutErrorCode::ResponseTooLarge
-                        && failure.status() == Some(StatusCode::UNAUTHORIZED.as_u16())
-                })
-                || response.as_ref().is_err_and(|failure| {
-                    failure.code() == MetadataCalloutErrorCode::UpstreamError
-                        && failure.status() == Some(StatusCode::UNAUTHORIZED.as_u16())
-                }))
-        {
+        if sent_token.is_some() && is_unauthorized(&response) {
             let rejected = sent_token.as_ref().map(|token| token.generation);
             if let Some(token) = sent_token.as_ref() {
                 self.reject_oauth_token(token);
@@ -643,10 +631,7 @@ impl MetadataHttp {
                 .await
                 .map_err(map_transport_error);
             attempts = attempts.saturating_add(response.as_ref().map_or(0, HttpResponse::attempts));
-            if response
-                .as_ref()
-                .is_ok_and(|response| response.status == StatusCode::UNAUTHORIZED.as_u16())
-            {
+            if is_unauthorized(&response) {
                 self.reject_oauth_token(&token);
                 candidate = None;
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
@@ -1100,6 +1085,14 @@ fn stale_eligible(failure: &CalloutFailure) -> bool {
         )
 }
 
+fn is_unauthorized(response: &Result<HttpResponse, CalloutFailure>) -> bool {
+    let unauthorized = StatusCode::UNAUTHORIZED.as_u16();
+    match response {
+        Ok(response) => response.status == unauthorized,
+        Err(failure) => failure.status() == Some(unauthorized),
+    }
+}
+
 const fn auth_failed() -> CalloutFailure {
     CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed)
 }
@@ -1113,17 +1106,18 @@ fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
         HttpRequestError::Transport(HttpTransportError::ResponseTooLarge { .. }) => {
             (MetadataCalloutErrorCode::ResponseTooLarge, false, None)
         },
-        HttpRequestError::Transport(HttpTransportError::ResponseTooLargeWithStatus {
-            status,
+        HttpRequestError::Transport(HttpTransportError::UnauthorizedResponseTooLarge {
             ..
         }) => (
             MetadataCalloutErrorCode::ResponseTooLarge,
             false,
-            Some(status),
+            Some(StatusCode::UNAUTHORIZED.as_u16()),
         ),
-        HttpRequestError::Transport(HttpTransportError::IoWithStatus { status, .. }) => {
-            (MetadataCalloutErrorCode::UpstreamError, true, Some(status))
-        },
+        HttpRequestError::Transport(HttpTransportError::UnauthorizedIo(_)) => (
+            MetadataCalloutErrorCode::UpstreamError,
+            false,
+            Some(StatusCode::UNAUTHORIZED.as_u16()),
+        ),
         HttpRequestError::Transport(HttpTransportError::Rejected(_)) => {
             (MetadataCalloutErrorCode::RejectedDestination, false, None)
         },

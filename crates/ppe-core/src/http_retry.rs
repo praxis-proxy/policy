@@ -162,8 +162,10 @@ impl RetryPolicy {
             HttpTransportError::InvalidRequest(_) => false,
             // The peer answered; we declined the answer. A repeat gets
             // the same oversized body.
-            HttpTransportError::ResponseTooLarge { .. }
-            | HttpTransportError::ResponseTooLargeWithStatus { .. } => false,
+            HttpTransportError::ResponseTooLarge { .. } => false,
+            // A refusal: the same credential is refused again.
+            HttpTransportError::UnauthorizedIo(_)
+            | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,
             other => self.retry_delivered || !other.may_have_reached_peer(),
         }
     }
@@ -404,6 +406,14 @@ mod tests {
             ),
             (
                 HttpTransportError::ResponseTooLarge {
+                    actual: 2,
+                    limit: 1,
+                },
+                1,
+            ),
+            (HttpTransportError::UnauthorizedIo("reset".to_owned()), 1),
+            (
+                HttpTransportError::UnauthorizedResponseTooLarge {
                     actual: 2,
                     limit: 1,
                 },

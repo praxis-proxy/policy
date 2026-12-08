@@ -519,13 +519,11 @@ pub enum HttpTransportError {
     /// The connection was established but the exchange failed.
     Io(String),
 
-    /// The response status was received before the body failed to read.
-    IoWithStatus {
-        /// The underlying read failure.
-        message: String,
-        /// The HTTP status received before the read failed.
-        status: u16,
-    },
+    /// A `401` arrived but its body failed to read.
+    ///
+    /// Kept apart from [`Self::Io`] so a caller still sees the refusal and
+    /// can retire the credential it sent.
+    UnauthorizedIo(String),
 
     /// The request could not be formed — an unparseable URL, an illegal
     /// header. Always a bug or a configuration error, never transient.
@@ -540,14 +538,15 @@ pub enum HttpTransportError {
         limit: usize,
     },
 
-    /// The response body exceeded the ceiling while preserving its status.
-    ResponseTooLargeWithStatus {
+    /// A `401` arrived with a body over the request's ceiling.
+    ///
+    /// Kept apart from [`Self::ResponseTooLarge`] so a caller still sees the
+    /// refusal and can retire the credential it sent.
+    UnauthorizedResponseTooLarge {
         /// Bytes seen before the read was abandoned.
         actual: usize,
-        /// The configured body ceiling.
+        /// The ceiling that was exceeded.
         limit: usize,
-        /// The HTTP status received before buffering was stopped.
-        status: u16,
     },
 
     /// The host declined to make the request at all.
@@ -583,10 +582,12 @@ impl HttpTransportError {
             // Nothing was ever sent.
             Self::Connect(_) | Self::InvalidRequest(_) | Self::Rejected(_) => false,
             // Sent, and the outcome is genuinely unknown.
-            Self::Timeout | Self::Io(_) | Self::IoWithStatus { .. } => true,
+            Self::Timeout | Self::Io(_) => true,
             // Definitely delivered and answered — we just refused to
             // buffer the answer.
-            Self::ResponseTooLarge { .. } | Self::ResponseTooLargeWithStatus { .. } => true,
+            Self::ResponseTooLarge { .. }
+            | Self::UnauthorizedIo(_)
+            | Self::UnauthorizedResponseTooLarge { .. } => true,
         }
     }
 }
@@ -597,24 +598,15 @@ impl fmt::Display for HttpTransportError {
             Self::Timeout => write!(f, "request timed out"),
             Self::Connect(m) => write!(f, "connection failed: {m}"),
             Self::Io(m) => write!(f, "transport error: {m}"),
-            Self::IoWithStatus { message, status } => {
-                write!(
-                    f,
-                    "transport error after response status {status}: {message}"
-                )
-            },
+            Self::UnauthorizedIo(m) => write!(f, "transport error after a 401: {m}"),
             Self::InvalidRequest(m) => write!(f, "malformed request: {m}"),
             Self::ResponseTooLarge { actual, limit } => write!(
                 f,
                 "response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
             ),
-            Self::ResponseTooLargeWithStatus {
-                actual,
-                limit,
-                status,
-            } => write!(
+            Self::UnauthorizedResponseTooLarge { actual, limit } => write!(
                 f,
-                "response status {status} body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
+                "401 response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
             ),
             Self::Rejected(m) => write!(f, "request refused by the host: {m}"),
         }

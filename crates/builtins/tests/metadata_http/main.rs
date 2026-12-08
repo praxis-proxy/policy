@@ -1173,37 +1173,16 @@ async fn a_refusal_during_a_call_keeps_its_answer_out_of_the_cache() {
 #[tokio::test]
 async fn a_refused_oauth_token_cannot_serve_its_stale_answer() {
     let secrets = SecretDir::new("client-secret");
-    let policy = format!(
-        r#"
-engine_settings: {{ dispatch: hooks }}
-secrets:
-  providers:
-    local: {{ kind: file, base_dir: {} }}
-  values:
-    oauth-client: {{ provider: local, ref: account-api.token }}
-plugins:
-  - name: account_status
-    kind: metadata/http
-    hooks: [metadata.fetch]
-    capabilities: [perform_http, read_subject, "read_secret:oauth-client"]
-    config:
-      request: {{ method: GET, url: https://metadata.example/resource }}
-      auth:
-        kind: oauth2_client_credentials
-        token_endpoint: https://idp.example/token
-        client_id: metadata-client
-        client_secret: oauth-client
-        scopes: [metadata.read]
-      cache:
+    let policy = secrets.oauth_policy(
+        "      cache:
         key: [subject.id]
         scope:
           principal: subject.id
-          tenant: {{ invariant: true, reason: single tenant }}
+          tenant: { invariant: true, reason: single tenant }
           credential: secret.oauth-client
         ttl_seconds: 60
         max_stale_seconds: 60
-"#,
-        secrets.0.display()
+",
     );
     let mut expiring = HeaderMap::new();
     expiring.insert("content-type", "application/json".parse().unwrap());
@@ -1212,16 +1191,8 @@ plugins:
     plain.insert("content-type", "application/json".parse().unwrap());
     let http = Arc::new(
         FakeTransport::new()
-            .json(
-                "/token",
-                200,
-                r#"{"access_token":"first-token","token_type":"Bearer","expires_in":300}"#,
-            )
-            .json(
-                "/token",
-                200,
-                r#"{"access_token":"second-token","token_type":"Bearer","expires_in":300}"#,
-            )
+            .json("/token", 200, &oauth_token("first-token"))
+            .json("/token", 200, &oauth_token("second-token"))
             .respond("/resource", 200, r#"{"active":true}"#, expiring.clone())
             .respond("/resource", 401, "{}", plain.clone())
             .respond("/resource", 503, "{}", plain.clone())
@@ -1249,6 +1220,46 @@ plugins:
         "an unrefused token's answer is still served stale"
     );
     assert_eq!(stale.value(), Some(&serde_json::json!({"active": true})));
+}
+
+#[tokio::test]
+async fn an_oversized_401_after_a_refresh_retires_the_refreshed_token() {
+    let secrets = SecretDir::new("client-secret");
+    let http = Arc::new(
+        FakeTransport::new()
+            .json("/token", 200, &oauth_token("first-token"))
+            .json("/token", 200, &oauth_token("second-token"))
+            .json("/token", 200, &oauth_token("third-token"))
+            .respond("/resource", 401, "{}", HeaderMap::new())
+            .fail(
+                "/resource",
+                HttpTransportError::UnauthorizedResponseTooLarge {
+                    actual: 2,
+                    limit: 1,
+                },
+            )
+            .respond("/resource", 200, r#"{"active":true}"#, json_headers()),
+    );
+    let engine = engine(&secrets.oauth_policy(""), &http).await;
+
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(refused.error_code(), Some("metadata.auth_failed"));
+    assert_eq!(
+        http.call_count_for("/resource"),
+        2,
+        "an oversized 401 is not retried"
+    );
+
+    let recovered = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        recovered.value(),
+        Some(&serde_json::json!({"active": true}))
+    );
+    assert_eq!(
+        http.call_count_for("/token"),
+        3,
+        "the refused refreshed token is not reused"
+    );
 }
 
 #[tokio::test]
@@ -1383,6 +1394,34 @@ impl SecretDir {
         let secrets = Self(dir);
         secrets.write(token);
         secrets
+    }
+
+    /// An OAuth 2.0 source over `/resource`, with `extra` appended to its config.
+    fn oauth_policy(&self, extra: &str) -> String {
+        format!(
+            r#"
+engine_settings: {{ dispatch: hooks }}
+secrets:
+  providers:
+    local: {{ kind: file, base_dir: {} }}
+  values:
+    oauth-client: {{ provider: local, ref: account-api.token }}
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject, "read_secret:oauth-client"]
+    config:
+      request: {{ method: GET, url: https://metadata.example/resource }}
+      auth:
+        kind: oauth2_client_credentials
+        token_endpoint: https://idp.example/token
+        client_id: metadata-client
+        client_secret: oauth-client
+        scopes: [metadata.read]
+{extra}"#,
+            self.0.display()
+        )
     }
 
     fn policy(&self) -> String {
@@ -1557,6 +1596,16 @@ impl SecretProviderFactory for AliasedFactory {
     ) -> Result<Arc<dyn SecretProvider>, SecretError> {
         Ok(Arc::new(Aliased))
     }
+}
+
+fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    headers
+}
+
+fn oauth_token(token: &str) -> String {
+    format!(r#"{{"access_token":"{token}","token_type":"Bearer","expires_in":300}}"#)
 }
 
 fn json_response(body: &str) -> HttpResponse {
