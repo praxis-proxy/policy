@@ -168,7 +168,10 @@ mod tests {
         let flight = follow(&flights, 1);
         drop(leader);
 
-        assert!(flight.wait().await.is_err(), "no answer was published");
+        assert!(
+            matches!(flight.wait().await, Err(ref failure) if failure.code() == MetadataCalloutErrorCode::UpstreamError),
+            "no answer was published"
+        );
         assert!(flight.cancelled(), "a follower may claim again");
         assert!(
             matches!(flights.claim(key(1), None), FlightClaim::Leader(_)),

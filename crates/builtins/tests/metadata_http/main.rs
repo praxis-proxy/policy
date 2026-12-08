@@ -1385,7 +1385,12 @@ async fn an_oversized_401_after_a_refresh_retires_the_refreshed_token() {
     );
 }
 
-/// RFC 6749 Section 3.3: an omitted scope is not sent as an empty one.
+// -----------------------------------------------------------------------------
+// RFC 6749 Section 3.3
+// -----------------------------------------------------------------------------
+/// [RFC 6749 Section 3.3]: an omitted scope is not sent as an empty one.
+///
+/// [RFC 6749 Section 3.3]: https://datatracker.ietf.org/doc/html/rfc6749#section-3.3
 #[tokio::test]
 async fn the_token_request_carries_scope_only_when_configured() {
     for (scopes, expected) in [
@@ -1421,7 +1426,12 @@ async fn the_token_request_carries_scope_only_when_configured() {
     }
 }
 
-/// RFC 6749 Section 5.1: `token_type` is required and case-insensitive.
+// -----------------------------------------------------------------------------
+// RFC 6749 Section 5.1
+// -----------------------------------------------------------------------------
+/// [RFC 6749 Section 5.1]: `token_type` is required and case-insensitive.
+///
+/// [RFC 6749 Section 5.1]: https://datatracker.ietf.org/doc/html/rfc6749#section-5.1
 #[tokio::test]
 async fn only_a_bearer_token_reaches_the_source() {
     for (token, calls) in [
