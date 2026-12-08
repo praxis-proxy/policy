@@ -17,24 +17,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-### Changed
-
-- **Tokio is the `tokio` feature, on by default.** `praxis-policy`, core,
-  apl-core, apl-runtime, orchestration and builtins each have it, and it is
-  independent of the crypto backend. **A manifest with
-  `default-features = false` that runs the engine on Tokio must add `tokio`.**
-  Without it, the verdict rules and `on_error` policy stay the same, but
-  concurrent work runs one item at a time and timeouts are checked only after
-  each call returns. Both can change the outcome of a call: a result that
-  arrives past its budget is a timeout, and a plugin that never returns
-  blocks the plugins after it.
-  `Executor::execute` takes `&praxis_policy_core::executor::Background` in place
-  of a `tokio_util` `TaskTracker`. The invokers' shared extensions are
-  `Arc<std::sync::Mutex<Extensions>>` instead of a Tokio mutex.
-  `praxis-policy-plugin-ocsf-audit` compiles only with `tokio`.
-  ([#21](https://github.com/praxis-proxy/policy/issues/21))
-
 ### Added
+
+- **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
+  cache a Bearer token over HTTPS, and a source `401` retires the token and
+  every answer cached under it before one refreshed retry. Caches revalidate
+  with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
+  last-good value for `max_stale_seconds` after a transient failure. A
+  per-source concurrency limit and rolling-window circuit breaker bound
+  upstream load, and identical misses share one call. Callout audit events
+  report the method, latency and retry count.
 
 - **Synchronous engine without Tokio.** `PolicyEngine::initialize_blocking`,
   `invoke_blocking`, `invoke_named_blocking` and `shutdown_blocking` run the
@@ -50,6 +42,28 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   fire-and-forget work an async call started is still pending; await
   `shutdown()` to drain it. See
   `docs/content/guides/execution-modes.md`.
+  ([#21](https://github.com/praxis-proxy/policy/issues/21))
+
+### Changed
+
+- **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
+  `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
+  and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
+  so a caller can still retire the refused credential. Neither is retried.
+
+- **Tokio is the `tokio` feature, on by default.** `praxis-policy`, core,
+  apl-core, apl-runtime, orchestration and builtins each have it, and it is
+  independent of the crypto backend. **A manifest with
+  `default-features = false` that runs the engine on Tokio must add `tokio`.**
+  Without it, the verdict rules and `on_error` policy stay the same, but
+  concurrent work runs one item at a time and timeouts are checked only after
+  each call returns. Both can change the outcome of a call: a result that
+  arrives past its budget is a timeout, and a plugin that never returns
+  blocks the plugins after it.
+  `Executor::execute` takes `&praxis_policy_core::executor::Background` in place
+  of a `tokio_util` `TaskTracker`. The invokers' shared extensions are
+  `Arc<std::sync::Mutex<Extensions>>` instead of a Tokio mutex.
+  `praxis-policy-plugin-ocsf-audit` compiles only with `tokio`.
   ([#21](https://github.com/praxis-proxy/policy/issues/21))
 
 ## [0.8.0] - 2026-12-04
