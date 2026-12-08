@@ -857,11 +857,14 @@ impl MetadataHttp {
             .and_then(serde_json::Value::as_str)
             .filter(|token| !token.is_empty())
             .ok_or_else(auth_failed)?;
-        if !value
-            .get("token_type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|token_type| token_type.eq_ignore_ascii_case("bearer"))
-        {
+        let token_type = value.get("token_type").and_then(serde_json::Value::as_str);
+        if !token_type.is_some_and(|token_type| token_type.eq_ignore_ascii_case("bearer")) {
+            tracing::debug!(
+                target: "praxis_policy::metadata_callout",
+                instance = %self.config.name,
+                token_type_present = token_type.is_some(),
+                "token endpoint did not issue a Bearer token"
+            );
             return Err(auth_failed());
         }
         let upstream_ttl = value

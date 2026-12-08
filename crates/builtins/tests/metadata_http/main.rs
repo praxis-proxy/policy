@@ -1262,6 +1262,36 @@ async fn an_oversized_401_after_a_refresh_retires_the_refreshed_token() {
     );
 }
 
+/// RFC 6749 Section 5.1: `token_type` is required and case-insensitive.
+#[tokio::test]
+async fn only_a_bearer_token_reaches_the_source() {
+    for (token, calls) in [
+        (
+            r#"{"access_token":"t","token_type":"bearer","expires_in":300}"#,
+            1,
+        ),
+        (
+            r#"{"access_token":"t","token_type":"mac","expires_in":300}"#,
+            0,
+        ),
+        (r#"{"access_token":"t","expires_in":300}"#, 0),
+    ] {
+        let secrets = SecretDir::new("client-secret");
+        let http = Arc::new(FakeTransport::new().json("/token", 200, token).respond(
+            "/resource",
+            200,
+            r#"{"active":true}"#,
+            json_headers(),
+        ));
+        let engine = engine(&secrets.oauth_policy(""), &http).await;
+
+        let facts = fetch(&engine, subject("alice")).await;
+        let expected = (calls == 0).then_some("metadata.auth_failed");
+        assert_eq!(facts.error_code(), expected, "{token}");
+        assert_eq!(http.call_count_for("/resource"), calls, "{token}");
+    }
+}
+
 #[tokio::test]
 async fn a_follower_outlives_a_leader_that_ran_out_of_time() {
     let secrets = SecretDir::new("token");
