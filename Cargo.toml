@@ -242,8 +242,8 @@ hmac = "0.13"
 # signs per RFC 6979, so the same key and bytes always give the same
 # signature, which is what keeps the signed conformance vectors reproducible.
 p256 = { version = "0.14.0", features = ["ecdsa", "pem", "pkcs8"] }
-# Use the CEL 0.16 upgrade until the next Limitador crate is released.
-limitador = { git = "https://github.com/Kuadrant/limitador", rev = "b7fb1c58ae6a656f3ce7a05a8a00b13ea236c662", default-features = false }
+# Pin the Redis connection provider API until the next Limitador release.
+limitador = { git = "https://github.com/Kuadrant/limitador", rev = "9cc16aa4fcd4675126cc011416a8656f0248ce76", default-features = false }
 
 # Internal crates. Single source of truth for each one's path and version
 # requirement; members depend on these with `{ workspace = true }` so a version

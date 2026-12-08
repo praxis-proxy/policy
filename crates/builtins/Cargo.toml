@@ -124,6 +124,10 @@ experimental-ratelimit = [
   "dep:limitador",
   "dep:cel",
 ]
+experimental-ratelimit-redis = [
+  "experimental-ratelimit",
+  "limitador/redis_storage",
+]
 # Each PDP's factory implements the runtime's `PdpFactory`, so every PDP
 # feature reaches the runtime.
 cedar = [

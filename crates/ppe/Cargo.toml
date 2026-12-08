@@ -128,6 +128,10 @@ experimental-ratelimit = [
   "experimental",
   "praxis-policy-builtins/experimental-ratelimit",
 ]
+experimental-ratelimit-redis = [
+  "experimental-ratelimit",
+  "praxis-policy-builtins/experimental-ratelimit-redis",
+]
 
 # A default `HttpTransport` for hosts that inject none, built on hyper.
 #
