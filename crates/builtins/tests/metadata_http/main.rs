@@ -1224,6 +1224,45 @@ async fn a_revalidation_that_loses_a_refusal_race_fetches_again() {
 }
 
 #[tokio::test]
+async fn an_expired_token_keeps_what_its_credential_cached() {
+    let secrets = SecretDir::new("client-secret");
+    let policy = secrets.oauth_policy(
+        "      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: secret.oauth-client
+",
+    );
+    let short_lived = r#"{"access_token":"t","token_type":"Bearer","expires_in":6}"#;
+    let http = Arc::new(
+        FakeTransport::new()
+            .json("/token", 200, short_lived)
+            .respond("/resource", 200, r#"{"active":true}"#, json_headers()),
+    );
+    let engine = engine(&policy, &http).await;
+    fetch(&engine, subject("alice")).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    fetch(&engine, subject("bob")).await;
+    fetch(&engine, subject("bob")).await;
+    fetch(&engine, subject("alice")).await;
+
+    let calls = |path: &str| {
+        http.requests()
+            .iter()
+            .filter(|request| request.url.ends_with(path))
+            .count()
+    };
+    assert_eq!(calls("/token"), 2, "the expired token was replaced");
+    assert_eq!(
+        calls("/resource"),
+        2,
+        "the refresh neither discards its own answer nor clears alice's"
+    );
+}
+
+#[tokio::test]
 async fn a_lost_revalidation_refetches_with_the_current_token() {
     let secrets = SecretDir::new("client-secret");
     let policy = secrets.oauth_policy(

@@ -766,7 +766,6 @@ impl MetadataHttp {
         rejected_generation: Option<u64>,
     ) -> Result<CachedToken, CalloutFailure> {
         let secret = self.oauth_secret.get().ok_or_else(auth_failed)?.snapshot();
-        let mut invalidated = None;
         let claim = {
             let mut state = self
                 .oauth
@@ -784,9 +783,9 @@ impl MetadataHttp {
             {
                 OAuthTokenClaim::Ready(state.token.as_ref().cloned().ok_or_else(auth_failed)?)
             } else {
-                if let Some(previous) = state.token.take() {
-                    invalidated = Some(previous.secret_generation);
-                }
+                // An expired token was refused by no one, and rotation retires
+                // what the old secret fetched, so neither clears the cache.
+                state.token = None;
                 if let Some(flight) = &state.flight
                     && flight.secret_generation == secret.generation()
                 {
@@ -806,11 +805,6 @@ impl MetadataHttp {
                 }
             }
         };
-        if let Some(generation) = invalidated
-            && let Some(cache) = &self.compiled.cache
-        {
-            cache.invalidate_generation(generation);
-        }
         match claim {
             OAuthTokenClaim::Ready(token) => Ok(token),
             OAuthTokenClaim::Follower(flight) => flight.wait().await,
