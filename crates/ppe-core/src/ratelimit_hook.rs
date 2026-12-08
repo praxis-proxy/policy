@@ -22,4 +22,8 @@ crate::define_hooks! {
     /// `cmf.llm_input`, so a limit can key on the resolved llm model id.
     HOOK_RATELIMIT_LLM_INPUT: "ratelimit.llm_input" =>
         family: CmfHook, entity: Some(ENTITY_LLM), phase: Unphased;
+    /// Rate-limit hook a host calls once per request, after the model
+    /// responds, so token accounting can charge the completion's usage.
+    HOOK_RATELIMIT_LLM_OUTPUT: "ratelimit.llm_output" =>
+        family: CmfHook, entity: Some(ENTITY_LLM), phase: Unphased;
 }
