@@ -756,11 +756,15 @@ mod tests {
     use super::{DETAIL_LIMIT, DETAIL_REMAINING, DETAIL_RETRY_AFTER_SECONDS, exceeded_details};
 
     fn exhausted(max: u64, seconds: u64, expires_in: Option<Duration>) -> Counter {
+        counter(max, seconds, 0, expires_in)
+    }
+
+    fn counter(max: u64, seconds: u64, remaining: u64, expires_in: Option<Duration>) -> Counter {
         let limit = Limit::new("unit", max, seconds, Vec::new(), Vec::new());
         let mut counter = Counter::new(limit, &Context::default())
             .expect("a limit without variables resolves")
             .expect("a limit without variables has a counter");
-        counter.set_remaining(0);
+        counter.set_remaining(remaining);
         if let Some(duration) = expires_in {
             counter.set_expires_in(duration);
         }
@@ -834,5 +838,31 @@ mod tests {
         );
         assert_eq!(details[DETAIL_RETRY_AFTER_SECONDS], serde_json::json!(1800));
         assert_eq!(details[DETAIL_LIMIT], serde_json::json!(1));
+    }
+
+    /// Guards the dependence on Limitador sorting by remaining: the counter
+    /// with budget left resets last, so the latest-reset ordering alone
+    /// would report it.
+    #[test]
+    fn an_exhausted_counter_wins_over_a_later_reset_with_budget_left() {
+        let short = || exhausted(5, 60, Some(Duration::from_millis(42_500)));
+        let long = || counter(100, 3600, 99, Some(Duration::from_secs(1800)));
+
+        for counters in [vec![short(), long()], vec![long(), short()]] {
+            let details = exceeded_details(&mut limited(counters));
+
+            assert_eq!(
+                details[DETAIL_HTTP_HEADERS],
+                serde_json::json!({
+                    "X-RateLimit-Limit": "5, 5;w=60, 100;w=3600",
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": "42",
+                }),
+                "the headers describe the exhausted counter: {details:?}"
+            );
+            assert_eq!(details[DETAIL_RETRY_AFTER_SECONDS], serde_json::json!(43));
+            assert_eq!(details[DETAIL_LIMIT], serde_json::json!(5));
+            assert_eq!(details[DETAIL_REMAINING], serde_json::json!(0));
+        }
     }
 }
