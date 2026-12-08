@@ -111,7 +111,12 @@ impl CompiledConfig {
         let response = ResponseParser::compile(&config.response)?;
         validate_resilience(&config)?;
         if let Some(AuthConfig::OAuth2ClientCredentials(oauth)) = &config.auth {
-            validate_oauth(oauth, &config.request, &plugin.capabilities)?;
+            validate_oauth(
+                oauth,
+                &config.request,
+                request.scheme(),
+                &plugin.capabilities,
+            )?;
         }
         let auth = config
             .auth
@@ -172,8 +177,12 @@ fn validate_resilience(config: &MetadataHttpConfig) -> Result<(), String> {
 fn validate_oauth(
     oauth: &OAuth2ClientCredentialsConfig,
     request: &RequestConfig,
+    request_scheme: &str,
     capabilities: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
+    if request_scheme != "https" {
+        return Err("OAuth2 requires an HTTPS `request.url`".to_owned());
+    }
     let endpoint = url::Url::parse(&oauth.token_endpoint)
         .map_err(|_error| "`auth.token_endpoint` must be an absolute HTTPS URL".to_owned())?;
     if endpoint.scheme() != "https" || endpoint.host_str().is_none() {

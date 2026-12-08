@@ -596,9 +596,6 @@ impl MetadataHttp {
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
-            if self.compiled.request.scheme() != "https" {
-                return Err(auth_failed());
-            }
             request = apply_bearer(request, &token.value)?;
             sent_token = Some(token);
         }
