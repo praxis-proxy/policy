@@ -212,12 +212,13 @@ impl MetadataCacheStore for InProcessStore {
     }
 
     fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
+        let bytes = retained_bytes(&response);
         let mut state = self.state();
         if state.has_outrun(departure) {
             state.remove(&key);
             return;
         }
-        self.keep(&mut state, key, response, departure.generation);
+        self.keep(&mut state, key, response, bytes, departure.generation);
     }
 
     fn revalidate(
@@ -226,6 +227,10 @@ impl MetadataCacheStore for InProcessStore {
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
     ) -> bool {
+        let mut response = Fetched::clone(&candidate.response);
+        response.max_age = max_age.or(response.max_age);
+        response.etag.clone_from(&candidate.etag);
+        let bytes = retained_bytes(&response);
         let mut state = self.state();
         let current = state.entries.get(&key).map_or_else(
             || state.refusals == candidate.refusals && !state.has_outrun(candidate.departure()),
@@ -237,10 +242,13 @@ impl MetadataCacheStore for InProcessStore {
         if !current {
             return false;
         }
-        let mut response = Fetched::clone(&candidate.response);
-        response.max_age = max_age.or(response.max_age);
-        response.etag.clone_from(&candidate.etag);
-        self.keep(&mut state, key, Arc::new(response), candidate.generation)
+        self.keep(
+            &mut state,
+            key,
+            Arc::new(response),
+            bytes,
+            candidate.generation,
+        )
     }
 
     fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
@@ -266,16 +274,17 @@ impl MetadataCacheStore for InProcessStore {
 }
 
 impl InProcessStore {
-    /// Replace whatever `key` holds with `response`, evicting the least
-    /// recently used entries to make room. Returns whether it was kept.
+    /// Replace whatever `key` holds with `response`, which retains `bytes`,
+    /// evicting the least recently used entries to make room. Returns whether
+    /// it was kept.
     fn keep(
         &self,
         state: &mut State,
         key: CacheKey,
         response: Arc<Fetched>,
+        bytes: usize,
         generation: Option<u64>,
     ) -> bool {
-        let bytes = retained_bytes(&response);
         state.remove(&key);
         if bytes > self.max_bytes {
             return false;
