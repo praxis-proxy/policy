@@ -1138,7 +1138,7 @@ async fn a_key_that_misses_a_template_reference_stops_startup() {
 async fn a_refusal_during_a_call_keeps_its_answer_out_of_the_cache() {
     let secrets = SecretDir::new("token");
     let http = Arc::new(GatedTransport::new(
-        "/alice?",
+        |request| request.url.contains("/alice?"),
         FakeTransport::new().respond_with("/v1/accounts/", |request| {
             if request.url.contains("/mallory?") {
                 return Ok(HttpResponse::new(401, Bytes::new()));
@@ -1167,6 +1167,59 @@ async fn a_refusal_during_a_call_keeps_its_answer_out_of_the_cache() {
         http.inner.call_count(),
         3,
         "alice's answer is fetched again"
+    );
+}
+
+#[tokio::test]
+async fn a_revalidation_that_loses_a_refusal_race_fetches_again() {
+    let secrets = SecretDir::new("token");
+    let alice = AtomicUsize::new(0);
+    let inner = FakeTransport::new().respond_with("/v1/accounts/", move |request| {
+        if request.url.contains("/mallory?") {
+            return Ok(HttpResponse::new(401, Bytes::new()));
+        }
+        let mut response = json_response(r#"{"active":true}"#);
+        match alice.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                response.headers.insert("etag", "\"v1\"".parse().unwrap());
+                response
+                    .headers
+                    .insert("cache-control", "max-age=0".parse().unwrap());
+            },
+            1 => return Ok(HttpResponse::new(304, Bytes::new())),
+            _ => {},
+        }
+        Ok(response)
+    });
+    let http = Arc::new(GatedTransport::new(
+        |request| request.headers.contains_key("if-none-match"),
+        inner,
+    ));
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+    evaluate(&engine, subject("alice")).await;
+
+    let revalidation = evaluate(&engine, subject("alice"));
+    let refusal = async {
+        http.arrived.notified().await;
+        evaluate(&engine, subject("mallory")).await;
+        http.release.notify_one();
+    };
+    let (result, ()) = tokio::join!(revalidation, refusal);
+    assert!(
+        result.continue_processing,
+        "a lost race fetches the answer again: {:?}",
+        result.violation
+    );
+    assert_ne!(disposition(&result), MetadataCacheDisposition::Revalidated);
+    assert_eq!(
+        http.inner.call_count(),
+        4,
+        "alice, her 304, mallory, alice again"
+    );
+    let refetch = http.inner.last_request().expect("the refetch");
+    assert!(
+        !refetch.headers.contains_key("if-none-match"),
+        "the refetch carries no validator"
     );
 }
 
@@ -1360,21 +1413,21 @@ async fn an_etag_counts_against_the_cache_byte_limit() {
 // Test Utilities
 // -----------------------------------------------------------------------------
 
-/// Holds the first call whose URL contains `fragment` until `release`.
+/// Holds the first call that `gated` selects until `release`.
 #[derive(Debug)]
 struct GatedTransport {
     arrived: Notify,
-    fragment: &'static str,
+    gated: fn(&HttpRequest) -> bool,
     held: AtomicBool,
     inner: FakeTransport,
     release: Notify,
 }
 
 impl GatedTransport {
-    fn new(fragment: &'static str, inner: FakeTransport) -> Self {
+    fn new(gated: fn(&HttpRequest) -> bool, inner: FakeTransport) -> Self {
         Self {
             arrived: Notify::new(),
-            fragment,
+            gated,
             held: AtomicBool::new(false),
             inner,
             release: Notify::new(),
@@ -1385,7 +1438,7 @@ impl GatedTransport {
 #[async_trait]
 impl HttpTransport for GatedTransport {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-        if req.url.contains(self.fragment) && !self.held.swap(true, Ordering::SeqCst) {
+        if (self.gated)(&req) && !self.held.swap(true, Ordering::SeqCst) {
             self.arrived.notify_one();
             self.release.notified().await;
         }

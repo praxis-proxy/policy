@@ -581,18 +581,12 @@ impl MetadataHttp {
                 return Err(CalloutFailure::new(MetadataCalloutErrorCode::Overloaded));
             },
         };
-        let mut etag = candidate
+        let validator = candidate
             .as_ref()
             .and_then(RefreshCandidate::etag)
+            .filter(|_etag| self.compiled.request.method() == RequestMethod::Get)
             .map(str::to_owned);
-        let mut request = self.render_request(
-            bag,
-            snapshot,
-            extensions,
-            (self.compiled.request.method() == RequestMethod::Get)
-                .then_some(etag.as_deref())
-                .flatten(),
-        )?;
+        let mut request = self.render_request(bag, snapshot, extensions, validator.as_deref())?;
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
@@ -609,6 +603,43 @@ impl MetadataHttp {
             .await
             .map_err(map_transport_error);
         let mut attempts = response.as_ref().map_or(0, HttpResponse::attempts);
+        let mut revalidated = None;
+        if validator.is_some()
+            && let Ok(not_modified) = &response
+            && not_modified.is_not_modified()
+            && let (Some(cache), Some(key), Some(current)) =
+                (self.compiled.cache.as_ref(), cache_key, candidate.as_ref())
+        {
+            revalidated = Some(cache.revalidate(
+                key,
+                current,
+                not_modified.cache_max_age(),
+                not_modified.attempts(),
+            ));
+        }
+        if let Some(None) = revalidated {
+            tracing::debug!(
+                target: "praxis_policy::metadata_callout",
+                instance = %self.config.name,
+                "cached response changed during revalidation, fetching it again"
+            );
+            revalidated = None;
+            candidate = None;
+            departure = self
+                .compiled
+                .cache
+                .as_ref()
+                .map(|cache| cache.departure(generation));
+            let mut refetch = self.render_request(bag, snapshot, extensions, None)?;
+            if let Some(token) = &sent_token {
+                refetch = apply_bearer(refetch, &token.value)?;
+            }
+            response = extensions
+                .http_request(refetch, self.compiled.request.retry_policy())
+                .await
+                .map_err(map_transport_error);
+            attempts = attempts.saturating_add(response.as_ref().map_or(0, HttpResponse::attempts));
+        }
         if sent_token.is_some() && is_unauthorized(&response) {
             let rejected = sent_token.as_ref().map(|token| token.generation);
             if let Some(token) = sent_token.as_ref() {
@@ -616,7 +647,6 @@ impl MetadataHttp {
             }
             let token = self.oauth_token(extensions, rejected).await?;
             candidate = None;
-            etag = None;
             departure = self
                 .compiled
                 .cache
@@ -637,13 +667,10 @@ impl MetadataHttp {
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
         }
-        let mut result = self.process_response(
-            response,
-            cache_key,
-            candidate.as_ref(),
-            departure,
-            etag.is_some(),
-        );
+        let mut result = match revalidated.flatten() {
+            Some(fetched) => Ok(fetched),
+            None => self.process_response(response, cache_key, departure),
+        };
         if !self.is_oauth()
             && let Some(cache) = &self.compiled.cache
         {
@@ -689,27 +716,12 @@ impl MetadataHttp {
         &self,
         response: Result<HttpResponse, CalloutFailure>,
         cache_key: Option<CacheKey>,
-        candidate: Option<&RefreshCandidate>,
         departure: Option<crate::plugins::metadata_common::cache::Departure>,
-        validator_sent: bool,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let response = response?;
         if response.is_not_modified() {
-            if !validator_sent {
-                return Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)
-                    .with_status(response.status));
-            }
-            return match (self.compiled.cache.as_ref(), cache_key, candidate) {
-                (Some(cache), Some(key), Some(candidate)) => cache
-                    .revalidate(
-                        key,
-                        candidate,
-                        response.cache_max_age(),
-                        response.attempts(),
-                    )
-                    .ok_or_else(|| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
-                _ => Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)),
-            };
+            return Err(CalloutFailure::new(MetadataCalloutErrorCode::BadResponse)
+                .with_status(response.status));
         }
         if response.body.len() > self.compiled.request.max_response_bytes() {
             return Err(
