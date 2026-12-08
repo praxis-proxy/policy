@@ -292,6 +292,11 @@ with the least remaining, then the latest reset. `X-RateLimit-Reset` rounds
 down and `retry_after_seconds` rounds up, so the reset is at most the retry.
 An allowed request carries none of these headers.
 
+Upgrading the engine alone does not put these headers on the response. The
+host has to render `http.headers` for a limiter denial, and Praxis does not
+yet: its 429 carries `Retry-After` only
+([#414](https://github.com/praxis-proxy/policy/issues/414)).
+
 The engine also logs these alarms:
 
 - `rate_limits_replaced_inherited` at load when a layer drops inherited
