@@ -194,6 +194,7 @@ fn metadata_cache(c: &mut Criterion) {
     engine
         .load_config_yaml(
             "
+engine_settings: { dispatch: hooks }
 plugins:
   - name: account_status
     kind: metadata/http
