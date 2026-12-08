@@ -464,67 +464,58 @@ impl MetadataHttp {
             CacheLookup::NeedsRefresh(candidate) => Some(candidate),
             CacheLookup::Miss => None,
         };
-        let result = match cache.claim(key, deadline) {
-            FlightClaim::Follower {
-                flight,
-                leader_deadline,
-            } => {
-                let waited = match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, flight.wait())
-                        .await
-                        .unwrap_or_else(|_elapsed| {
-                            Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
-                        }),
-                    None => flight.wait().await,
-                };
-                let can_repeat = self.compiled.request.method() == RequestMethod::Get
-                    || self.compiled.request.retry_policy().retry_delivered;
-                let leader_timed_out = leader_deadline.is_some_and(|bound| {
-                    Instant::now() >= bound
-                        && waited.as_ref().is_err_and(|failure| {
-                            failure.code() == MetadataCalloutErrorCode::Timeout
-                        })
-                });
-                let leader_cancelled = flight.cancelled();
-                if can_repeat
-                    && (leader_timed_out
-                        || (leader_cancelled && deadline.is_none_or(|d| Instant::now() < d)))
-                {
-                    self.fetch_uncached(
-                        &bag,
-                        snapshot.as_ref(),
-                        extensions,
-                        Some(key),
-                        candidate.clone(),
-                        generation,
-                    )
-                    .await
-                } else {
-                    waited
-                }
-            },
-            FlightClaim::Leader(leader) => {
-                if let CacheLookup::Fresh(response) = cache.lookup(&key) {
-                    let result = Ok(response);
-                    leader.complete(result.clone());
-                    return Evaluation {
-                        cache: MetadataCacheDisposition::Hit,
-                        result,
+        let can_repeat = self.compiled.request.method() == RequestMethod::Get
+            || self.compiled.request.retry_policy().retry_delivered;
+        let result = loop {
+            match cache.claim(key, deadline) {
+                FlightClaim::Follower {
+                    flight,
+                    leader_deadline,
+                } => {
+                    let waited = match deadline {
+                        Some(deadline) => tokio::time::timeout_at(deadline, flight.wait())
+                            .await
+                            .unwrap_or_else(|_elapsed| {
+                                Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout))
+                            }),
+                        None => flight.wait().await,
                     };
-                }
-                let result = self
-                    .fetch_uncached(
-                        &bag,
-                        snapshot.as_ref(),
-                        extensions,
-                        Some(key),
-                        candidate,
-                        generation,
-                    )
-                    .await;
-                leader.complete(result.clone());
-                result
-            },
+                    let now = Instant::now();
+                    let leader_timed_out = leader_deadline.is_some_and(|bound| {
+                        now >= bound
+                            && waited.as_ref().is_err_and(|failure| {
+                                failure.code() == MetadataCalloutErrorCode::Timeout
+                            })
+                    });
+                    let time_left = deadline.is_none_or(|deadline| now < deadline);
+                    if can_repeat && time_left && (leader_timed_out || flight.cancelled()) {
+                        continue;
+                    }
+                    break waited;
+                },
+                FlightClaim::Leader(leader) => {
+                    if let CacheLookup::Fresh(response) = cache.lookup(&key) {
+                        let result = Ok(response);
+                        leader.complete(result.clone());
+                        return Evaluation {
+                            cache: MetadataCacheDisposition::Hit,
+                            result,
+                        };
+                    }
+                    let result = self
+                        .fetch_uncached(
+                            &bag,
+                            snapshot.as_ref(),
+                            extensions,
+                            Some(key),
+                            candidate.clone(),
+                            generation,
+                        )
+                        .await;
+                    leader.complete(result.clone());
+                    break result;
+                },
+            }
         };
         let disposition = result
             .as_ref()

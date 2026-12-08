@@ -220,10 +220,12 @@ impl ManualFlight {
 }
 
 impl FlightLeader {
+    /// Publish `result`. The flight leaves the map first, so a follower that
+    /// claims again after waking starts a new flight.
     pub(crate) fn complete(mut self, result: Result<Arc<Fetched>, CalloutFailure>) {
+        lock_value(&self.flights).remove(&self.key);
         *lock_value(&self.flight.result) = Some(result);
         self.flight.notify.notify_waiters();
-        lock_value(&self.flights).remove(&self.key);
         self.completed = true;
     }
 }
@@ -233,11 +235,11 @@ impl Drop for FlightLeader {
         if self.completed {
             return;
         }
+        lock_value(&self.flights).remove(&self.key);
         self.flight.cancelled.store(true, Ordering::Release);
         *lock_value(&self.flight.result) = Some(Err(CalloutFailure::new(
             praxis_policy_core::metadata_callout::MetadataCalloutErrorCode::UpstreamError,
         )));
         self.flight.notify.notify_waiters();
-        lock_value(&self.flights).remove(&self.key);
     }
 }

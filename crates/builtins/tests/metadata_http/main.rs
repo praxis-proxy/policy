@@ -1346,7 +1346,7 @@ async fn only_a_bearer_token_reaches_the_source() {
 }
 
 #[tokio::test]
-async fn a_follower_outlives_a_leader_that_ran_out_of_time() {
+async fn followers_outlive_a_leader_that_ran_out_of_time_with_one_call() {
     let secrets = SecretDir::new("token");
     let http = Arc::new(
         FakeTransport::new()
@@ -1359,7 +1359,7 @@ async fn a_follower_outlives_a_leader_that_ran_out_of_time() {
         &engine,
         subject("alice").with_invocation_deadline(Duration::from_millis(30)),
     );
-    let follower = async {
+    let follower = || async {
         tokio::time::sleep(Duration::from_millis(10)).await;
         evaluate(
             &engine,
@@ -1367,17 +1367,25 @@ async fn a_follower_outlives_a_leader_that_ran_out_of_time() {
         )
         .await
     };
-    let (leader, follower) = tokio::join!(leader, follower);
+    let (leader, first, second) = tokio::join!(leader, follower(), follower());
     assert_eq!(
         leader.violation.expect("the leader ran out of time").code,
         "metadata.timeout"
     );
-    assert!(
-        follower.continue_processing,
-        "the follower had time left: {:?}",
-        follower.violation
-    );
-    assert_eq!(disposition(&follower), MetadataCacheDisposition::Miss);
+    for follower in [&first, &second] {
+        assert!(
+            follower.continue_processing,
+            "a follower had time left: {:?}",
+            follower.violation
+        );
+        assert_eq!(disposition(follower), MetadataCacheDisposition::Miss);
+    }
+    let retries = http
+        .requests()
+        .iter()
+        .filter(|request| request.timeout > Duration::from_millis(100))
+        .count();
+    assert_eq!(retries, 1, "the followers share one call");
 }
 
 #[tokio::test]
