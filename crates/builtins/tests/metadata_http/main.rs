@@ -1224,6 +1224,76 @@ async fn a_revalidation_that_loses_a_refusal_race_fetches_again() {
 }
 
 #[tokio::test]
+async fn a_lost_revalidation_refetches_with_the_current_token() {
+    let secrets = SecretDir::new("client-secret");
+    let policy = secrets.oauth_policy(
+        "      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: secret.oauth-client
+",
+    );
+    let first_served = AtomicBool::new(false);
+    let inner = FakeTransport::new()
+        .json("/token", 200, &oauth_token("first-token"))
+        .json("/token", 200, &oauth_token("second-token"))
+        .respond_with("/resource", move |request| {
+            if request.headers.contains_key("if-none-match") {
+                return Ok(HttpResponse::new(304, Bytes::new()));
+            }
+            let first = request
+                .headers
+                .get("authorization")
+                .is_some_and(|value| value == "Bearer first-token");
+            if first && first_served.swap(true, Ordering::SeqCst) {
+                return Ok(HttpResponse::new(401, Bytes::new()));
+            }
+            let mut response = json_response(r#"{"active":true}"#);
+            if first {
+                response.headers.insert("etag", "\"v1\"".parse().unwrap());
+                response
+                    .headers
+                    .insert("cache-control", "max-age=0".parse().unwrap());
+            }
+            Ok(response)
+        });
+    let http = Arc::new(GatedTransport::new(
+        |request| request.headers.contains_key("if-none-match"),
+        inner,
+    ));
+    let engine = engine(&policy, &http).await;
+    fetch(&engine, subject("alice")).await;
+
+    let revalidation = fetch(&engine, subject("alice"));
+    let refusal = async {
+        http.arrived.notified().await;
+        fetch(&engine, subject("bob")).await;
+        http.release.notify_one();
+    };
+    let (facts, ()) = tokio::join!(revalidation, refusal);
+    assert_eq!(facts.value(), Some(&serde_json::json!({"active": true})));
+    let refused_token_calls = http
+        .inner
+        .requests()
+        .iter()
+        .filter(|request| request.url.ends_with("/resource"))
+        .filter(|request| !request.headers.contains_key("if-none-match"))
+        .filter(|request| {
+            request
+                .headers
+                .get("authorization")
+                .is_some_and(|value| value == "Bearer first-token")
+        })
+        .count();
+    assert_eq!(
+        refused_token_calls, 2,
+        "only alice's first fetch and bob's refused call carry the first token"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_oauth_token_cannot_serve_its_stale_answer() {
     let secrets = SecretDir::new("client-secret");
     let policy = secrets.oauth_policy(

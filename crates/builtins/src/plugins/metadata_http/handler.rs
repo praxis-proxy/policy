@@ -578,17 +578,19 @@ impl MetadataHttp {
             .filter(|_etag| self.compiled.request.method() == RequestMethod::Get)
             .map(str::to_owned);
         let mut request = self.render_request(bag, snapshot, extensions, validator.as_deref())?;
+        // Taken before any token, so a refusal of that token while it is in
+        // use keeps the answer out of the cache.
+        let mut departure = self
+            .compiled
+            .cache
+            .as_ref()
+            .map(|cache| cache.departure(generation));
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
             request = apply_bearer(request, &token.value)?;
             sent_token = Some(token);
         }
-        let mut departure = self
-            .compiled
-            .cache
-            .as_ref()
-            .map(|cache| cache.departure(generation));
         let mut response = extensions
             .http_request(request, self.compiled.request.retry_policy())
             .await
@@ -622,8 +624,10 @@ impl MetadataHttp {
                 .as_ref()
                 .map(|cache| cache.departure(generation));
             let mut refetch = self.render_request(bag, snapshot, extensions, None)?;
-            if let Some(token) = &sent_token {
+            if self.is_oauth() {
+                let token = self.oauth_token(extensions, None).await?;
                 refetch = apply_bearer(refetch, &token.value)?;
+                sent_token = Some(token);
             }
             response = extensions
                 .http_request(refetch, self.compiled.request.retry_policy())
@@ -636,13 +640,13 @@ impl MetadataHttp {
             if let Some(token) = sent_token.as_ref() {
                 self.reject_oauth_token(token);
             }
-            let token = self.oauth_token(extensions, rejected).await?;
             candidate = None;
             departure = self
                 .compiled
                 .cache
                 .as_ref()
                 .map(|cache| cache.departure(generation));
+            let token = self.oauth_token(extensions, rejected).await?;
             let retry = apply_bearer(
                 self.render_request(bag, snapshot, extensions, None)?,
                 &token.value,
