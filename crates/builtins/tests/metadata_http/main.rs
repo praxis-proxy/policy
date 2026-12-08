@@ -1385,6 +1385,42 @@ async fn an_oversized_401_after_a_refresh_retires_the_refreshed_token() {
     );
 }
 
+/// RFC 6749 Section 3.3: an omitted scope is not sent as an empty one.
+#[tokio::test]
+async fn the_token_request_carries_scope_only_when_configured() {
+    for (scopes, expected) in [
+        (
+            "        scopes: [metadata.read]\n",
+            Some("scope=metadata.read"),
+        ),
+        ("", None),
+    ] {
+        let secrets = SecretDir::new("client-secret");
+        let policy = secrets
+            .oauth_policy("")
+            .replace("        scopes: [metadata.read]\n", scopes);
+        let http = Arc::new(
+            FakeTransport::new()
+                .json("/token", 200, &oauth_token("t"))
+                .respond("/resource", 200, r#"{"active":true}"#, json_headers()),
+        );
+        let engine = engine(&policy, &http).await;
+        fetch(&engine, subject("alice")).await;
+
+        let token_request = http
+            .requests()
+            .into_iter()
+            .find(|request| request.url.ends_with("/token"))
+            .expect("a token request");
+        let body = String::from_utf8(token_request.body.to_vec()).expect("form body");
+        assert!(body.contains("grant_type=client_credentials"), "{body}");
+        match expected {
+            Some(scope) => assert!(body.contains(scope), "{body}"),
+            None => assert!(!body.contains("scope"), "{body}"),
+        }
+    }
+}
+
 /// RFC 6749 Section 5.1: `token_type` is required and case-insensitive.
 #[tokio::test]
 async fn only_a_bearer_token_reaches_the_source() {

@@ -839,10 +839,13 @@ impl MetadataHttp {
             return Err(auth_failed());
         };
         let scope = oauth.scopes.join(" ");
-        let body = form_urlencode(&[
-            ("grant_type", "client_credentials"),
-            ("scope", scope.as_str()),
-        ]);
+        let mut form = vec![("grant_type", "client_credentials")];
+        // RFC 6749 Section 3.3: an absent scope selects the server's default;
+        // an empty one may be refused.
+        if !scope.is_empty() {
+            form.push(("scope", scope.as_str()));
+        }
+        let body = form_urlencode(&form);
         let mut request = praxis_policy_core::http::HttpRequest::post(&oauth.token_endpoint, body)
             .header("content-type", "application/x-www-form-urlencoded")
             .map_err(|_error| auth_failed())?;
