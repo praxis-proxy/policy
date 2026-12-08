@@ -122,7 +122,7 @@ experimental-ratelimit = [
   "_engine-apl-cmf",
   "_plugins",
   "dep:limitador",
-  "dep:limitador-cel",
+  "dep:cel",
 ]
 # Each PDP's factory implements the runtime's `PdpFactory`, so every PDP
 # feature reaches the runtime.
@@ -210,7 +210,6 @@ zeroize = { workspace = true }
 
 # Versions and the in-memory-only feature set live in the workspace table.
 limitador = { workspace = true, optional = true }
-limitador-cel = { workspace = true, optional = true }
 
 # --- jwt ---------------------------------------------------------------------
 
@@ -342,7 +341,7 @@ stacker = { version = "0.1", optional = true }
 #     credential is fresh enough").
 # `json` and `bytes` are deliberately off — APL marshals JSON at its
 # own layer, and CEL bytes ops aren't needed for ABAC predicates.
-cel = { version = "0.16.0", optional = true, default-features = false, features = [
+cel = { version = "0.16.1", optional = true, default-features = false, features = [
   "regex",
   "chrono",
 ] }

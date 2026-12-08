@@ -183,9 +183,9 @@ matches Charlie, the plugin denies with `ratelimit.check_failed` (503)
 before changing this instance's counters. To apply the rule only to Alice,
 put `subject_id == 'alice'` in `conditions`.
 
-Conditions and variables use Limitador CEL (parsed with `cel` 0.12) over
-the binding names, rather than the `cel:` decision point's attribute-bag
-dialect. CEL macros such as
+Conditions and variables use the same CEL parser as the `cel:` decision
+point. Limitador expressions evaluate against the configured binding names.
+CEL macros such as
 `exists`, `all`, `map`, and `filter` can introduce local names. For example,
 `['/api/'].exists(prefix, path.startsWith(prefix))` needs a binding for
 `path`, not for the local `prefix`. An unbound free name fails the load.
