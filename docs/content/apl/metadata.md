@@ -162,6 +162,21 @@ value the scheme cannot carry makes no call and returns `metadata.auth_failed`:
 an empty one, or for `bearer` one outside RFC 6750's token grammar. A route that
 overrides the source's `capabilities` must repeat the grant, or its fetch fails.
 
+OAuth2 client credentials are configured with
+`auth.kind: oauth2_client_credentials`, an absolute HTTPS `token_endpoint`,
+`client_id`, secret-backed `client_secret`, optional `scopes`, and an optional
+`token_ttl_seconds` cap (default 300). The source `request.url` must use HTTPS;
+OAuth2 with `insecure_http` is refused at load. Token acquisition is coalesced,
+the token response must carry `token_type: Bearer` in any case, and the token
+is retained for the smaller of `expires_in` and the configured cap, minus five
+seconds of skew. A metadata response of `401`, including one whose body is
+oversized or unreadable, invalidates both the token and every response cached
+under that credential, then performs exactly one token refresh and source
+retry. A second `401`, malformed token response, or token-endpoint failure
+returns `metadata.auth_failed`. Tokens and client-secret
+material are sensitive headers and never enter facts, cache keys, debug output,
+or audit events.
+
 `cache` keeps successful responses in this process; without the block nothing is
 cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 
@@ -173,6 +188,17 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
   `auth` attaches, and `invariant: true` with a reason when there is no `auth`.
 - `ttl_seconds` defaults to 30. `volatile: true` caps it at 30, for a source
   that varies on something the request does not carry.
+- `respect_cache_control` defaults to true. An eligible `Cache-Control:
+  max-age` can shorten, but never extend, `ttl_seconds`. An `ETag` is retained
+  and sent as `If-None-Match`; `304 Not Modified` refreshes freshness without
+  replacing the canonical value and reports `$cache: revalidated`. If the
+  cached response was refused or replaced while the request was away, the
+  source fetches it again without a validator.
+- `max_stale_seconds` defaults to zero. A positive value permits a last-good
+  response only for that bounded interval after freshness expires, and only
+  for timeout, transport, upstream 5xx, overload, or open-circuit failures.
+  Stale use reports `$cache: stale` and `$stale: true`. Volatile sources cannot
+  enable stale serving.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
   used responses make room, and one larger than `max_bytes` is not kept. The bytes
   counted are the values and their spare capacity, without map or allocator
@@ -183,15 +209,24 @@ one whose credential comes from a provider that does not track rotation.
 Credential interpolation and `cache` cannot be combined. The subject gate, the
 source's capabilities, and the request itself are checked before the cache.
 Identical concurrent misses make one call, which each request waits for within
-its own deadline. If the request that made it ran out of time, a waiting GET
-makes its own call; a waiting POST does not, because the first may have been
-delivered. Errors are never kept.
+its own deadline. If the request that made it ran out of time or was cancelled,
+one waiting GET makes the call again and the others wait for it; a waiting POST
+does not, because the first may have been delivered. Errors are never kept.
 
 Rotating the secret drops everything fetched with the old one before the new one
 is used, and a `401` drops what the refused secret fetched. `$cache` reports
-`miss`, `hit`, or `disabled` for each evaluation. Keys are HMACs under a
-per-process secret, so a build using the `fips` backend, which has no HMAC,
-refuses `cache` at load.
+`miss`, `hit`, `revalidated`, `stale`, or `disabled` for each evaluation. Keys
+are HMACs under a per-process secret, so a build using the `fips` backend, which
+has no HMAC, refuses `cache` at load.
+
+`max_concurrency` defaults to 16 and is acquired only by the single-flight
+leader after cache lookup; saturation rejects a distinct-key miss immediately
+as `metadata.overloaded`. Cache hits and followers consume no permit. The
+per-instance rolling-window breaker defaults to 20 calls, 50 percent failures,
+a 30-second window, and a 15-second cooldown. Only timeout, transport, and 5xx
+failures count. Open circuits still serve fresh cache hits and may serve stale
+values within the explicit bound. After cooldown, one half-open probe either
+closes the breaker or reopens it.
 
 Responses default to JSON and statuses 200–299. `response.type: text` accepts
 `text/plain`; configured `accepted_statuses` add statuses, and
@@ -204,22 +239,30 @@ nodes, 128-byte keys, and 4 KiB strings; hard ceilings are 4 MiB, depth 16,
 `request.attempt_timeout_milliseconds` (default 1,500) bounds one attempt and
 `request.total_timeout_milliseconds` (default 5,000) bounds all attempts and the
 backoff between them. The total must be greater than the attempt. The
-invocation deadline caps both.
+invocation deadline caps both. For OAuth2, a source `401` permits one
+reauthenticated source callout; that callout has its own configured budget but
+remains capped by the invocation deadline.
 
-A source makes at most three attempts. GET retries timeouts, connection
-failures, and I/O failures. POST retries only a connection failure, where the
-request cannot have been delivered. A rejected destination, an oversized
-response, or any HTTP status is final. The source follows no redirects: a 3xx
-status outside `accepted_statuses` is `metadata.bad_response`, and the host
-transport must not follow them either.
+A source makes at most three attempts per callout. OAuth2 may perform one
+additional callout after a source `401`, and a revalidation whose cached entry
+was refused or replaced meanwhile performs one unconditional callout. Each has
+its own configured budget, capped by the invocation deadline.
+
+GET retries timeouts, connection failures, and I/O failures. POST retries only
+a connection failure, where the request cannot have been delivered. A rejected
+destination, an oversized response, or any HTTP status is final. The source
+follows no redirects: a 3xx status outside `accepted_statuses` is
+`metadata.bad_response`, and the host transport must not follow them either.
 
 ## Callout audit contract
 
 `MetadataCalloutAuditEvent` is a versioned, value-free record consumed through
 `CalloutObserver`. It contains only the configured instance, parsed source
 authority, outcome and normalized code, accepted status, cache and stale state,
-credential-interpolation use, bounded response counts, and an optional breaker
-transition. Counts stop where validation stops, so a rejected response reports
+HTTP method, bounded latency, retry count, credential-interpolation use,
+bounded response counts, and an optional breaker transition. Trace and span IDs
+correlate the local structured log but are not copied into this audit record.
+Counts stop where validation stops, so a rejected response reports
 the nodes read and at most one rejected key. It has no fields for URL paths or
 queries, headers, bodies, secret identifiers or material, response values, or
 raw upstream error text. Schema version `1` is serialized in every event. The
