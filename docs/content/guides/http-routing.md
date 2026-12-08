@@ -172,7 +172,9 @@ Denials. A rate-limit denial comes back as `PipelineResult.violation`, with
 the HTTP status in `proto_error_code`. Stop the request there: before identity
 for a pre-identity denial, before policy for a post-identity one. For a 429,
 map only the `details` keys `http.status`, `limit`, `remaining`,
-`retry_after_seconds` and `window_seconds` into the response.
+`retry_after_seconds` and `window_seconds` into the response, and render the
+`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` entries
+of `http.headers` as response headers.
 
 | Code | Status | Raised by | Meaning |
 | --- | --- | --- | --- |
