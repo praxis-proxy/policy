@@ -603,12 +603,7 @@ impl MetadataHttp {
             && let (Some(cache), Some(key), Some(current)) =
                 (self.compiled.cache.as_ref(), cache_key, candidate.as_ref())
         {
-            revalidated = Some(cache.revalidate(
-                key,
-                current,
-                not_modified.cache_max_age(),
-                not_modified.attempts(),
-            ));
+            revalidated = Some(cache.revalidate(key, current, not_modified.cache_max_age()));
         }
         if let Some(None) = revalidated {
             tracing::debug!(
@@ -616,7 +611,6 @@ impl MetadataHttp {
                 instance = %self.config.name,
                 "cached response changed during revalidation, fetching it again"
             );
-            revalidated = None;
             candidate = None;
             departure = self
                 .compiled
@@ -658,7 +652,6 @@ impl MetadataHttp {
             attempts = attempts.saturating_add(response.as_ref().map_or(0, HttpResponse::attempts));
             if is_unauthorized(&response) {
                 self.reject_oauth_token(&token);
-                candidate = None;
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
         }
