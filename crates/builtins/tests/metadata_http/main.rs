@@ -1389,6 +1389,99 @@ async fn followers_outlive_a_leader_that_ran_out_of_time_with_one_call() {
 }
 
 #[tokio::test]
+async fn a_follower_waits_only_for_its_own_remaining_time() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#)))
+            .with_latency(Duration::from_millis(200)),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let leader = evaluate(&engine, subject("alice"));
+    let follower = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        evaluate(
+            &engine,
+            subject("alice").with_invocation_deadline(Duration::from_millis(30)),
+        )
+        .await
+    };
+    let (leader, follower) = tokio::join!(leader, follower);
+    assert_eq!(
+        follower
+            .violation
+            .expect("the follower ran out of time")
+            .code,
+        "metadata.timeout"
+    );
+    assert!(
+        leader.continue_processing,
+        "the leader is unaffected: {:?}",
+        leader.violation
+    );
+    assert_eq!(http.call_count(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_may_have_been_delivered_is_not_made_again() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace("method: GET", "method: POST");
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#)))
+            .with_latency(Duration::from_millis(100)),
+    );
+    let engine = engine(&policy, &http).await;
+
+    let leader = evaluate(
+        &engine,
+        subject("alice").with_invocation_deadline(Duration::from_millis(30)),
+    );
+    let follower = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        evaluate(
+            &engine,
+            subject("alice").with_invocation_deadline(Duration::from_secs(5)),
+        )
+        .await
+    };
+    let (_, follower) = tokio::join!(leader, follower);
+    assert_eq!(
+        follower.violation.expect("it shares the outcome").code,
+        "metadata.timeout"
+    );
+    assert_eq!(http.call_count(), 1, "the POST is not repeated");
+}
+
+#[tokio::test]
+async fn a_timeout_of_the_source_itself_is_shared_and_not_repeated() {
+    let secrets = SecretDir::new("token");
+    let http = Arc::new(
+        FakeTransport::new()
+            .fail("/v1/accounts/", HttpTransportError::Timeout)
+            .with_latency(Duration::from_millis(50)),
+    );
+    let engine = engine(&secrets.policy_from(CACHE_POLICY), &http).await;
+
+    let leader = evaluate(&engine, subject("alice"));
+    let follower = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        evaluate(&engine, subject("alice")).await
+    };
+    let (leader, follower) = tokio::join!(leader, follower);
+    for result in [leader, follower] {
+        assert_eq!(
+            result.violation.expect("the source timed out").code,
+            "metadata.timeout"
+        );
+    }
+    assert_eq!(http.call_count(), 3, "only the leader's attempts");
+}
+
+#[tokio::test]
 async fn an_etag_counts_against_the_cache_byte_limit() {
     let secrets = SecretDir::new("token");
     let policy = secrets

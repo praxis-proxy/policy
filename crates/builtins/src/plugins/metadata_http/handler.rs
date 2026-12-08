@@ -1984,9 +1984,7 @@ mod tests {
             let key = cache
                 .key(&AttributeBag::new(), Some(0))
                 .expect("nothing varies");
-            let call: crate::plugins::metadata_common::cache::Call =
-                Box::pin(std::future::ready(Ok(fetched(json!(1)))));
-            cache.fetch(key, Some(0), None, call).await.1.expect("kept");
+            cache.insert(key, fetched(json!(1)), cache.departure(Some(0)));
 
             store.refresh().await;
             assert!(cache.retains(&key), "an unchanged secret evicts nothing");
