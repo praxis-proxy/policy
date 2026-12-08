@@ -85,6 +85,7 @@ impl MetadataCache {
         let mut canonical = Fetched::clone(&response);
         canonical.cache = MetadataCacheDisposition::Disabled;
         canonical.breaker_transition = None;
+        canonical.attempts = 0;
         self.store.insert(key, Arc::new(canonical), departure);
     }
 

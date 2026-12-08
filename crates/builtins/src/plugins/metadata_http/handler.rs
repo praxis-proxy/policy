@@ -685,8 +685,9 @@ impl MetadataHttp {
         if result.as_ref().is_err_and(stale_eligible)
             && let Some(mut stale) = self.stale(candidate.as_ref())
         {
-            Arc::make_mut(&mut stale).breaker_transition =
-                completion_transition.or(admission_transition);
+            let served = Arc::make_mut(&mut stale);
+            served.breaker_transition = completion_transition.or(admission_transition);
+            served.attempts = attempts;
             return Ok(stale);
         }
         result
@@ -1909,9 +1910,15 @@ mod tests {
                 compiled,
                 observer_handle,
             ));
+            let refused = AtomicBool::new(false);
             let http = Arc::new(
-                FakeTransport::new()
-                    .respond_with("metadata.example", |_| Ok(json_response("null"))),
+                FakeTransport::new().respond_with("metadata.example", move |_| {
+                    if refused.swap(true, Ordering::Relaxed) {
+                        Ok(json_response("null"))
+                    } else {
+                        Err(HttpTransportError::Connect("refused".to_owned()))
+                    }
+                }),
             );
             let engine = PolicyEngine::default();
             engine
@@ -1945,7 +1952,7 @@ mod tests {
                     .await;
             }
 
-            assert_eq!(http.call_count(), 1);
+            assert_eq!(http.call_count(), 2, "one refused connect, one answer");
             let events = observer.events.lock().expect("recording observer lock");
             let field = |name: &str| -> Vec<_> {
                 events
@@ -1954,6 +1961,11 @@ mod tests {
                     .collect()
             };
             assert_eq!(field("cache"), [json!("miss"), json!("hit")]);
+            assert_eq!(
+                field("retry_count"),
+                [json!(1), json!(0)],
+                "a hit makes no attempts of its own"
+            );
             assert_eq!(field("cache_key_exemptions"), [json!(1), json!(1)]);
             assert_eq!(field("accepted_status"), [json!(200), json!(200)]);
             assert_eq!(field("response_node_count"), [json!(1), json!(1)]);
