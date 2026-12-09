@@ -148,6 +148,8 @@ pub enum Capability {
     /// enforce inside its `HttpTransport`; this capability only decides
     /// whether the plugin may ask at all.
     PerformHttp,
+    /// Check persistent rate-limit counters through the configured host provider.
+    CheckPersistentRatelimit,
 }
 
 /// Access policy for an extension slot.
