@@ -25,6 +25,15 @@ suite = ["praxis-policy-test-utils/suite"]
 # Scenarios for the experimental rate limiter, gated on this feature.
 experimental-ratelimit = ["suite", "praxis-policy-test-utils/experimental-ratelimit"]
 
+experimental-ratelimit-redis = [
+  "experimental-ratelimit",
+  "praxis-policy/experimental-ratelimit-redis",
+  "dep:redis",
+]
+
+[dependencies]
+redis = { version = "1.7", optional = true, default-features = false, features = ["connection-manager", "tokio-comp"] }
+
 # No features here: test-utils' `suite` turns on what these need.
 [dev-dependencies]
 praxis-policy-test-utils = { workspace = true }

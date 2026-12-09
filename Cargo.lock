@@ -3365,6 +3365,7 @@ dependencies = [
  "praxis-policy-plugin-audit-logger",
  "praxis-policy-plugin-pii-scanner",
  "praxis-policy-test-utils",
+ "redis",
  "serde_json",
  "tokio",
  "yaml_serde",

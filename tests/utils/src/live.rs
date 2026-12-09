@@ -290,6 +290,15 @@ impl Vault {
 // Documents and transport
 // -----------------------------------------------------------------------------
 
+/// A per-run prefix for test data on a shared Valkey server.
+#[must_use]
+pub fn valkey_test_prefix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("ppe-tests:{}:{nanos}", std::process::id())
+}
+
 /// What a live document is pointed at. `None` keeps the hermetic part.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Targets<'a> {
@@ -314,18 +323,10 @@ impl Targets<'_> {
             realm.point(&mut doc);
         }
         if let Some(url) = self.valkey {
-            // A fresh prefix per document, so runs sharing a server never
-            // see each other's labels.
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
             let mut store = Mapping::new();
             store.insert("kind".into(), "valkey".into());
             store.insert("endpoint".into(), url.into());
-            store.insert(
-                "key_prefix".into(),
-                format!("ppe-tests:{}:{nanos}", std::process::id()).into(),
-            );
+            store.insert("key_prefix".into(), valkey_test_prefix().into());
             doc["global"]["session_store"] = Yaml::Mapping(store);
         }
         if let Some(vault) = self.vault {

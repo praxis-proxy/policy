@@ -19,7 +19,7 @@ WORKSPACE_TEST_FEATURES := \
 	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit-redis \
 	ppe-benches/dhat-heap \
 	praxis-policy-test-utils/experimental-ratelimit \
-	praxis-policy-tests-integration/experimental-ratelimit,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit
+	praxis-policy-tests-integration/experimental-ratelimit-redis,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit
 
 # Nightly is needed only for the optional ThreadSanitizer target below.
 NIGHTLY ?= nightly
@@ -443,7 +443,7 @@ test:
 # praxis, test-integration runs all three.
 .PHONY: test-integration
 test-integration:
-	@$(CARGO) test --features experimental-ratelimit \
+	@$(CARGO) test --features experimental-ratelimit,praxis-policy-tests-integration/experimental-ratelimit-redis \
 		-p praxis-policy-tests-integration \
 		-p praxis-policy-tests-resilience \
 		-p praxis-policy-tests-security
