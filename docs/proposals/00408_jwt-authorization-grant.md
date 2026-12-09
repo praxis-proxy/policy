@@ -1,4 +1,5 @@
 ---
+issue: https://github.com/praxis-proxy/policy/issues/408
 discussion: >-
   Add RFC 7523 JWT Authorization Grant support to delegator/oauth as an
   independent OAuth grant.
@@ -6,7 +7,7 @@ repos:
   - policy
 status: proposed
 authors:
-  - vbelousov
+  - vbelouso
 graduation_criteria:
   - RFC 7523 Section 2.1 can issue the final delegated token without requiring
     RFC 8693.
