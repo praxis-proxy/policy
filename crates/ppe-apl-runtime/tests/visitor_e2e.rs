@@ -1115,6 +1115,7 @@ async fn llm_route_enforces_completion_constraints() {
                 input_tokens: total / 2,
                 output_tokens: total - total / 2,
                 total_tokens: total,
+                ..Default::default()
             }),
             ..Default::default()
         }));

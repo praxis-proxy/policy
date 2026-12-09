@@ -578,6 +578,8 @@ sent; see the [Host integration guide](../guides/host-integration-guide.md).
 | `llm.output.tokens.input` | Int | tokens present |
 | `llm.output.tokens.output` | Int | tokens present |
 | `llm.output.tokens.total` | Int | tokens present |
+| `llm.output.tokens.cached_input` | Int | tokens present and `Some` |
+| `llm.output.tokens.reasoning` | Int | tokens present and `Some` |
 | `llm.output.model` | String | `Some` |
 | `llm.output.raw_format` | String | `Some` |
 | `llm.output.created_at` | String | `Some` |
@@ -586,6 +588,8 @@ sent; see the [Host integration guide](../guides/host-integration-guide.md).
 | `completion.tokens.input` | Int | tokens present (deprecated alias) |
 | `completion.tokens.output` | Int | tokens present (deprecated alias) |
 | `completion.tokens.total` | Int | tokens present (deprecated alias) |
+| `completion.tokens.cached_input` | Int | tokens present and `Some` (deprecated alias) |
+| `completion.tokens.reasoning` | Int | tokens present and `Some` (deprecated alias) |
 | `completion.model` | String | `Some` (deprecated alias) |
 | `completion.raw_format` | String | `Some` (deprecated alias) |
 | `completion.created_at` | String | `Some` (deprecated alias) |

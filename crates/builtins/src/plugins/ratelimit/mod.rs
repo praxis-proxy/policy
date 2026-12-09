@@ -28,6 +28,7 @@ mod cel;
 mod config;
 mod factory;
 mod handler;
+mod weights;
 
 pub use factory::{KIND, RateLimitFactory};
 pub use handler::{
@@ -35,3 +36,4 @@ pub use handler::{
     CODE_NO_IDENTITY, CODE_UNSUPPORTED_ATTRIBUTE, DETAIL_LIMIT, DETAIL_REMAINING,
     DETAIL_RETRY_AFTER_SECONDS, DETAIL_WINDOW_SECONDS,
 };
+pub use weights::{TokenWeights, reconcile_token_usage};

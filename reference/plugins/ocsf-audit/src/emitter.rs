@@ -1815,6 +1815,7 @@ mod tests {
                 input_tokens: 120,
                 output_tokens: 30,
                 total_tokens: 150,
+                ..Default::default()
             }),
             model: Some("claude-opus-4-8".into()),
             latency_ms: Some(842),

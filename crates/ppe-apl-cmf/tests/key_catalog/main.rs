@@ -235,6 +235,8 @@ fn fully_populated() -> Extensions {
             input_tokens: 1,
             output_tokens: 2,
             total_tokens: 3,
+            cached_input_tokens: Some(1),
+            reasoning_tokens: Some(1),
         }),
         model: Some("gpt-4".to_owned()),
         raw_format: Some("json".to_owned()),
