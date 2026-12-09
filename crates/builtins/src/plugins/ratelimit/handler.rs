@@ -23,7 +23,6 @@ use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::hooks::{Extensions, HookHandler, PluginResult};
 use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
-use serde::Deserialize as _;
 use tokio::sync::Mutex;
 
 use super::config::{
@@ -85,13 +84,12 @@ const FAILURE_LOG_INTERVAL_SECS: u64 = 60; // 1 minute
 pub(super) struct RateLimit {
     bindings: BTreeMap<String, String>,
     check_failure_log: IntervalLog,
-    check_lock: Mutex<()>,
     config: PluginConfig,
     condition_rules: Vec<Vec<ConditionCheck>>,
     computed_rules: Vec<ComputedCounterRule>,
     crypto_failure_log: IntervalLog,
     has_limit_conditions: bool,
-    limiter: RateLimiter,
+    limiter: Limiter,
     namespace: Namespace,
     unbound_log: IntervalLog,
 }
@@ -107,21 +105,24 @@ struct ConditionCheck {
     with_limit: Option<cel::IdedExpr>,
 }
 
-impl RateLimit {
-    pub(super) fn new(config: PluginConfig, stage: Stage) -> Result<Self, Box<PluginError>> {
-        let name = config.name.as_str();
-        let raw = config
-            .config
-            .as_ref()
-            .ok_or_else(|| config_error(name, "ratelimit config is required"))?;
-        let mut typed = RateLimitConfig::deserialize(raw)
-            .map_err(|error| config_error(name, format!("invalid ratelimit config: {error}")))?;
-        typed
-            .validate()
-            .map_err(|message| config_error(name, message))?;
+pub(super) enum Limiter {
+    Memory {
+        limiter: RateLimiter,
+        lock: Mutex<()>,
+    },
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    Redis(limitador::AsyncRateLimiter),
+}
 
+impl RateLimit {
+    pub(super) fn new(
+        config: PluginConfig,
+        stage: Stage,
+        mut typed: RateLimitConfig,
+        limiter: Limiter,
+    ) -> Result<Self, Box<PluginError>> {
+        let name = config.name.as_str();
         let namespace: Namespace = typed.namespace.into();
-        let limiter = RateLimiter::new(typed.counter_capacity);
         let mut condition_rules = Vec::with_capacity(typed.limits.len());
         let mut computed_rules = Vec::new();
         let mut has_limit_conditions = false;
@@ -206,7 +207,12 @@ impl RateLimit {
                 conditions,
                 variables,
             );
-            if !limiter.add_limit(limit.clone()) {
+            let added = match &limiter {
+                Limiter::Memory { limiter, .. } => limiter.add_limit(limit),
+                #[cfg(feature = "experimental-ratelimit-redis")]
+                Limiter::Redis(limiter) => limiter.add_limit(limit),
+            };
+            if !added {
                 return Err(config_error(
                     name,
                     format!("limits[{index}] duplicates an earlier limit"),
@@ -225,12 +231,13 @@ impl RateLimit {
             .bindings
             .retain(|variable, _| referenced.contains(variable));
         check_stage_bindings(name, stage, &typed.bindings, &counter_keys)?;
-        warn_on_small_capacity(name, typed.counter_capacity, &typed.bindings, &counter_keys);
+        if matches!(limiter, Limiter::Memory { .. }) {
+            warn_on_small_capacity(name, typed.counter_capacity, &typed.bindings, &counter_keys);
+        }
 
         Ok(Self {
             bindings: typed.bindings,
             check_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
-            check_lock: Mutex::new(()),
             config,
             condition_rules,
             computed_rules,
@@ -480,20 +487,38 @@ impl RateLimit {
                 },
             }
         }
-        // Limitador's in-memory check and update are separate operations. Serialize them
-        // across this plugin instance so concurrent requests cannot exceed the limit.
-        // The result owns its counters, so the lock is released before a denial is
-        // built.
-        let checked = {
-            let _guard = self.check_lock.lock().await;
-            // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
-            // here so it denies instead of reaching the executor, where `on_error:
-            // ignore` would admit the request. The limiter's locks are released
-            // before conditions run, so no state is left poisoned.
-            catch_unwind(AssertUnwindSafe(|| {
-                self.limiter
-                    .check_rate_limited_and_update(&self.namespace, &context, 1)
-            }))
+        let checked = match &self.limiter {
+            Limiter::Memory { limiter, lock } => {
+                // In-memory check and update are separate operations.
+                let _guard = lock.lock().await;
+                catch_unwind(AssertUnwindSafe(|| {
+                    limiter.check_rate_limited_and_update(&self.namespace, &context, 1)
+                }))
+            },
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            Limiter::Redis(limiter) => {
+                use futures::FutureExt as _;
+                use praxis_policy_core::host::HostServices as _;
+
+                if !extensions.check_persistent_ratelimit {
+                    return Err(self.deny_check_failed(&"check_persistent_ratelimit withheld"));
+                }
+                let check = AssertUnwindSafe(limiter.check_rate_limited_and_update(
+                    &self.namespace,
+                    &context,
+                    1,
+                ))
+                .catch_unwind();
+                match extensions.remaining_invocation_time() {
+                    Some(remaining) if remaining.is_zero() => {
+                        return Err(self.deny_check_failed(&"rate-limit deadline expired"));
+                    },
+                    Some(remaining) => tokio::time::timeout(remaining, check)
+                        .await
+                        .map_err(|e| self.deny_check_failed(&e))?,
+                    None => check.await,
+                }
+            },
         };
         match checked {
             Ok(Ok(mut result)) if result.limited => Err(self.deny_exceeded(&mut result)),

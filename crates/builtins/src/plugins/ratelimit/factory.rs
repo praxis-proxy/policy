@@ -11,32 +11,99 @@ use praxis_policy_core::http_hook::HttpHook;
 use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use praxis_policy_core::registry::AnyHookHandler;
 
-use super::config::Stage;
-use super::handler::{RateLimit, config_error};
+use serde::Deserialize as _;
+
+use super::config::{RateLimitConfig, Stage, Storage};
+use super::handler::{Limiter, RateLimit, config_error};
 
 /// The `kind:` value for the embedded request limiter.
 pub const KIND: &str = "ratelimit/limitador";
 
-/// Constructs an in-memory Limitador instance for one configured plugin.
+/// Constructs a Limitador instance for one configured plugin.
 ///
 /// The instance registers on the one rate-limit hook its `hooks:` declares.
 pub struct RateLimitFactory;
 
 impl PluginFactory for RateLimitFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
-        let stage = check_dispatch(config)?;
-        let core = Arc::new(RateLimit::new(config.clone(), stage)?);
-        let handler: Arc<dyn AnyHookHandler> = match stage {
-            Stage::PreIdentity | Stage::PostIdentity => {
-                Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)))
-            },
-            Stage::LLMInput => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
-        };
-        Ok(PluginInstance {
-            plugin: core,
-            handlers: vec![(stage.hook(), handler)],
+        create_instance(config, || {
+            Err(config_error(
+                &config.name,
+                "Redis storage requires a host-provided connection provider",
+            ))
         })
     }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+impl RateLimitFactory {
+    /// Create a factory that uses the host's provider for Redis-backed limits.
+    pub fn with_redis_provider(
+        provider: Arc<dyn limitador::storage::redis::AsyncRedisConnectionProvider>,
+    ) -> impl PluginFactory {
+        RedisRateLimitFactory(provider)
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+struct RedisRateLimitFactory(Arc<dyn limitador::storage::redis::AsyncRedisConnectionProvider>);
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+impl PluginFactory for RedisRateLimitFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        create_instance(config, || {
+            if !config
+                .capabilities
+                .contains(praxis_policy_core::host::PERSISTENT_RATELIMIT_CAPABILITY)
+            {
+                return Err(config_error(
+                    &config.name,
+                    "Redis storage requires check_persistent_ratelimit",
+                ));
+            }
+            let storage =
+                limitador::storage::redis::AsyncRedisStorage::from_provider(Arc::clone(&self.0));
+            Ok(Limiter::Redis(
+                limitador::AsyncRateLimiter::new_with_storage(Box::new(storage)),
+            ))
+        })
+    }
+}
+
+fn create_instance(
+    config: &PluginConfig,
+    redis_limiter: impl FnOnce() -> Result<Limiter, Box<PluginError>>,
+) -> Result<PluginInstance, Box<PluginError>> {
+    let stage = check_dispatch(config)?;
+    let name = config.name.as_str();
+    let raw = config
+        .config
+        .as_ref()
+        .ok_or_else(|| config_error(name, "ratelimit config is required"))?;
+    let typed = RateLimitConfig::deserialize(raw)
+        .map_err(|error| config_error(name, format!("invalid ratelimit config: {error}")))?;
+    typed
+        .validate()
+        .map_err(|message| config_error(name, message))?;
+
+    let limiter = match typed.storage {
+        Storage::Memory => Limiter::Memory {
+            limiter: limitador::RateLimiter::new(typed.counter_capacity),
+            lock: tokio::sync::Mutex::new(()),
+        },
+        Storage::Redis => redis_limiter()?,
+    };
+    let core = Arc::new(RateLimit::new(config.clone(), stage, typed, limiter)?);
+    let handler: Arc<dyn AnyHookHandler> = match stage {
+        Stage::PreIdentity | Stage::PostIdentity => {
+            Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)))
+        },
+        Stage::LLMInput => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
+    };
+    Ok(PluginInstance {
+        plugin: core,
+        handlers: vec![(stage.hook(), handler)],
+    })
 }
 
 // -----------------------------------------------------------------------------

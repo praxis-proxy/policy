@@ -310,14 +310,14 @@ The engine also logs these alarms:
 
 ## Counter lifetime and limits
 
-Counters are local to each plugin instance. Checks and updates are
+With the default `storage: memory`, counters are local to each instance. Checks and updates are
 serialized, so concurrent requests to one instance cannot exceed its
 limit. A step with a `config:` override has its own counters, shared by
 every route inheriting that step. All counters reset when the process
 restarts or the configuration loads again, even if the limiter's config
 did not change. Replicas do not share counters.
 
-`counter_capacity` defaults to 10,000. Limitador holds about that many
+The in-memory `counter_capacity` defaults to 10,000. Limitador holds about that many
 counters with `variables`. When the store fills, a new key may evict a less
 used counter or be left out. Either way, the affected counter starts at
 zero. A rule without
@@ -325,6 +325,25 @@ zero. A rule without
 no eviction event, so the plugin cannot log one. A small capacity (below
 10,000) for a counter keyed on `http.client_address` or a caller-controlled
 attribute raises a load-time warning.
+
+To share counters across engines, enable `experimental-ratelimit-redis`.
+After installing the builtins and before loading policy, register the host's
+provider-backed factory on the engine:
+
+```rust
+engine.register_factory(
+    praxis_policy::RATELIMIT_KIND,
+    Box::new(praxis_policy::RateLimitFactory::with_redis_provider(provider)),
+);
+```
+
+Add `storage: redis` under the plugin's `config` and
+`check_persistent_ratelimit` to its `capabilities`. The host supplies
+Limitador's async Redis connection provider and manages its lifecycle.
+Equivalent rules in the same namespace share counters on the same Redis
+database. Changing only `max` preserves the active count across a reload.
+Changing the window selects a different counter. Concurrent checks can
+overshoot a limit. A failed check denies the request with 503.
 
 Each IPv6 /64 gets its own address key. A client with a larger allocation
 can rotate among /64s. Pair a per-address rule with a coarser rule, such
