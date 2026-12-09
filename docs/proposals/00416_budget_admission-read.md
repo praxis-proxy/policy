@@ -68,8 +68,8 @@ Properties that shape the design:
   a metering key literal" holds by construction: we never write a key.
 - The tenant key is always built; user and organization keys only when
   present. A request with no user and no groups still produces a
-  tenant-scoped read — #1669's required behaviour, provided tenant is
-  guaranteed. [identity](00416_budget_admission-identity.md) guarantees it.
+  tenant-scoped read — #1669's required behaviour, provided the document is
+  tenant-bound; the load rule under [The plugin](#the-plugin) guarantees it.
 - `Over` is not a denial. The service's `OverageState` writes `over` for soft
   overage, which "keeps admitting with the over-budget signal"; treating
   `Over` as deny would convert every soft budget into a hard one.
@@ -155,6 +155,36 @@ appears anywhere in the surface. Both capabilities are required: the check consu
 resource map ([resource](00416_budget_admission-resource.md)) — with either
 withheld, the read lacks its key material and denies every request,
 fail-closed but not what anyone wants.
+
+| Field | Type | Default | Optionality | Meaning |
+|---|---|---|---|---|
+| `connection` | `session_store` or a standalone valkey block | — | required | the flag store's connection |
+| `on_error` | `deny` \| `allow` | `deny` | optional | a read error follows this mode |
+| `on_over` | `deny` \| `allow` | `allow` | optional | `over` is soft overage; `deny` makes it terminal |
+| `on_missing_dimension` | `deny` \| `allow` | `deny` | optional | a missing resource dimension, per [resource](00416_budget_admission-resource.md) |
+
+The typed config uses `deny_unknown_fields` with a hand-written
+`validate()` — the quota pattern, because a typo in an optional field would
+silently fail open — and the hook points are registered from code, so the
+operator's `hooks:` list is documentation, not a lever (also quota's
+pattern). Documentation lands with the plugin: a row in
+`docs/content/reference/builtins.md` and the configuration reference, in
+the same change.
+
+**A document that dispatches this plugin must be tenant-bound.** The read's
+tenant dimension is the document's `tenant.id` (the tenancy model, 00317);
+without a `tenant:` section there is no tenant key material at all, so a
+configuration running `budget/admission` on any route without one fails the
+load — the `require_revocation` pattern, enforced by the engine's config
+walk rather than the factory, which sees only the plugin's own block.
+
+**Boundary note.** The store connection reuses the `session_store`
+reference kind, so it is governed exactly as CIBA's correlation store is
+(the tenancy inventory's row 16): in a tenant-bound document the endpoint
+must be within `tenant.trusted.endpoints`, authority form. No new inventory
+row is needed while the plugin reuses that kind; if it ever grows a
+reference kind of its own, the row lands in the same change, per the
+inventory's process rule.
 
 ## Enforcement (P4)
 
