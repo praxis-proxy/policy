@@ -12,13 +12,15 @@ use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use praxis_policy_core::ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT};
 use praxis_policy_core::registry::AnyHookHandler;
 
-use super::config::{Accounting, Stage};
-use super::handler::{CheckHandler, RateLimit, ReportHandler, config_error};
+use serde::Deserialize as _;
+
+use super::config::{Accounting, RateLimitConfig, Stage, Storage};
+use super::handler::{CheckHandler, Limiter, RateLimit, ReportHandler, config_error};
 
 /// The `kind:` value for the embedded request limiter.
 pub const KIND: &str = "ratelimit/limitador";
 
-/// Constructs an in-memory Limitador instance for one configured plugin.
+/// Constructs a Limitador instance for one configured plugin.
 ///
 /// Request counting registers on the one rate-limit hook `hooks:` declares.
 /// `unit: tokens` registers a check on `ratelimit.llm_input` and a report on
@@ -27,41 +29,113 @@ pub struct RateLimitFactory;
 
 impl PluginFactory for RateLimitFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
-        check_dispatch(config)?;
-        let core = Arc::new(RateLimit::new(config.clone())?);
-        let mode = core.mode();
-        let handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> =
-            match (mode.stage(), core.accounting()) {
-                (Stage::PreIdentity | Stage::PostIdentity, _) => vec![(
-                    mode.stage().hook(),
-                    Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core))),
-                )],
-                (Stage::Llm, Accounting::Requests) => vec![(
-                    HOOK_RATELIMIT_LLM_INPUT,
-                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
-                )],
-                (Stage::Llm, Accounting::Tokens(charge)) => {
-                    vec![
-                        (
-                            HOOK_RATELIMIT_LLM_INPUT,
-                            Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
-                                CheckHandler::new(Arc::clone(&core)),
-                            ))),
-                        ),
-                        (
-                            HOOK_RATELIMIT_LLM_OUTPUT,
-                            Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
-                                ReportHandler::new(Arc::clone(&core), charge),
-                            ))),
-                        ),
-                    ]
-                },
-            };
-        Ok(PluginInstance {
-            plugin: core,
-            handlers,
+        create_instance(config, || {
+            Err(config_error(
+                &config.name,
+                "Redis storage requires the experimental-ratelimit-redis feature and a \
+                 host-provided connection provider",
+            ))
         })
     }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+impl RateLimitFactory {
+    /// Create a factory that uses the host's provider for Redis-backed limits.
+    pub fn with_redis_provider(
+        provider: Arc<dyn limitador::storage::redis::AsyncRedisConnectionProvider>,
+    ) -> impl PluginFactory {
+        RedisRateLimitFactory(provider)
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+struct RedisRateLimitFactory(Arc<dyn limitador::storage::redis::AsyncRedisConnectionProvider>);
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+impl PluginFactory for RedisRateLimitFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        create_instance(config, || {
+            if !config
+                .capabilities
+                .contains(praxis_policy_core::host::PERSISTENT_RATELIMIT_CAPABILITY)
+            {
+                return Err(config_error(
+                    &config.name,
+                    "Redis storage requires check_persistent_ratelimit",
+                ));
+            }
+            let storage =
+                limitador::storage::redis::AsyncRedisStorage::from_provider(Arc::clone(&self.0));
+            Ok(Limiter::Redis(
+                limitador::AsyncRateLimiter::new_with_storage(Box::new(storage)),
+            ))
+        })
+    }
+}
+
+fn create_instance(
+    config: &PluginConfig,
+    redis_limiter: impl FnOnce() -> Result<Limiter, Box<PluginError>>,
+) -> Result<PluginInstance, Box<PluginError>> {
+    check_dispatch(config)?;
+    let name = config.name.as_str();
+    let raw = config
+        .config
+        .as_ref()
+        .ok_or_else(|| config_error(name, "ratelimit config is required"))?;
+    let typed = RateLimitConfig::deserialize(raw)
+        .map_err(|error| config_error(name, format!("invalid ratelimit config: {error}")))?;
+    if matches!(typed.storage, Storage::Redis) && raw.get("counter_capacity").is_some() {
+        return Err(config_error(
+            name,
+            "counter_capacity requires storage: memory",
+        ));
+    }
+    typed
+        .validate()
+        .map_err(|message| config_error(name, message))?;
+
+    let limiter = match typed.storage {
+        Storage::Memory => Limiter::Memory {
+            limiter: limitador::RateLimiter::new(typed.counter_capacity),
+            lock: tokio::sync::Mutex::new(()),
+        },
+        Storage::Redis => redis_limiter()?,
+    };
+    let core = Arc::new(RateLimit::new(config.clone(), typed, limiter)?);
+    let mode = core.mode();
+    let handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> =
+        match (mode.stage(), core.accounting()) {
+            (Stage::PreIdentity | Stage::PostIdentity, _) => vec![(
+                mode.stage().hook(),
+                Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core))),
+            )],
+            (Stage::Llm, Accounting::Requests) => vec![(
+                HOOK_RATELIMIT_LLM_INPUT,
+                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
+            )],
+            (Stage::Llm, Accounting::Tokens(charge)) => {
+                vec![
+                    (
+                        HOOK_RATELIMIT_LLM_INPUT,
+                        Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
+                            CheckHandler::new(Arc::clone(&core)),
+                        ))),
+                    ),
+                    (
+                        HOOK_RATELIMIT_LLM_OUTPUT,
+                        Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
+                            ReportHandler::new(Arc::clone(&core), charge),
+                        ))),
+                    ),
+                ]
+            },
+        };
+    Ok(PluginInstance {
+        plugin: core,
+        handlers,
+    })
 }
 
 // -----------------------------------------------------------------------------
