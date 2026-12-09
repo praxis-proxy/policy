@@ -324,6 +324,8 @@ pub fn filter_extensions(extensions: &Extensions, capabilities: &HashSet<String>
         meta: extensions.meta.clone(),
         custom: extensions.custom.clone(),
         http_transport: extensions.http_transport.detached(),
+        check_persistent_ratelimit: capabilities
+            .contains(&cap_str(Capability::CheckPersistentRatelimit)),
         // Pass through like `custom` (ungated in v1): the APL engine
         // writes this output slot, and passing it through keeps a later
         // plugin's `merge_owned` from clobbering it back to `None`.
@@ -640,6 +642,15 @@ mod tests {
             http_transport: HttpTransportSlot::installed(Arc::new(StubTransport)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn persistent_ratelimit_grant_is_scoped_to_the_filtered_view() {
+        let caps = ["check_persistent_ratelimit".to_owned()].into();
+        let granted = filter_extensions(&Extensions::default(), &caps);
+        assert!(granted.check_persistent_ratelimit);
+        assert!(!granted.clone().check_persistent_ratelimit);
+        assert!(!filter_extensions(&granted, &HashSet::new()).check_persistent_ratelimit);
     }
 
     #[tokio::test]
