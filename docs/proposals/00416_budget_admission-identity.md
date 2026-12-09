@@ -11,8 +11,9 @@ graduation_criteria:
   - A typed attribution extension carries user, groups, organization and
     tenant, with absence explicit per dimension, assembled once per request and
     frozen for its lifetime.
-  - The tenant dimension comes from gateway configuration only, and a
-    configuration that enables attribution without a tenant fails to load.
+  - The tenant dimension is the document's `tenant.id` — the tenancy
+    model's single authoritative source — and a document that dispatches
+    budget enforcement without one fails to load.
   - Normalization lives in exactly one function, applies no transform the
     metering service does not also apply, and is pinned by a fixture
     publishable to the service.
@@ -60,7 +61,7 @@ A new typed slot on `Extensions`, assembled by the engine after the
 
 ```rust
 pub struct AttributionExtension {
-    pub tenant: AttributionValue,
+    pub tenant: Option<AttributionValue>,  // the document's tenant.id (00317)
     pub user: Option<AttributionValue>,
     pub organization: Option<AttributionValue>,
     pub groups: BTreeSet<AttributionValue>,
@@ -76,9 +77,11 @@ Why a new type rather than fields on `SubjectExtension`:
 
 - **Tenant provenance becomes structural.** `SubjectExtension` is
   resolver-written from token claims, so anything placed there is
-  request-derived by construction. A struct assembled from the settled subject
-  plus static gateway configuration makes "the tenant value cannot be
-  influenced by a request header or body field" a property of the type graph.
+  request-derived by construction. A struct assembled from the settled
+  subject plus the document's `tenant.id` — engine-written by the tenancy
+  model, never request-derived — makes "the tenant value cannot be
+  influenced by a request header or body field" a property of the type
+  graph.
 - **Absence survives filtering.** Capability filtering collapses withheld
   collections to empty, erasing the "no groups" / "not permitted to read
   groups" distinction. Attribution is filtered all-or-nothing and carries
@@ -107,7 +110,7 @@ would freeze the metadata-sourced dimension absent for the whole request. The
 first readers are the natural ones: an APL predicate, the budget admission
 read, an assertion projection.
 Assembly draws on the settled `IdentityPayload`, the acquired metadata and
-the configured tenant; an engine-only flag on `PluginContextTable` (the
+the document's `tenant.id`; an engine-only flag on `PluginContextTable` (the
 `pre_identity_rate_limited` pattern, deliberately out of plugin reach)
 records that it happened, and concurrent first reads assemble once,
 idempotently. A later resolution that would produce a different value is an
@@ -152,10 +155,10 @@ already follow.
 | `user` | `subject.id` | any source reference |
 | `groups` | `subject.teams` | any source reference |
 | `organization` | none — absent unless configured | any source reference |
-| `tenant` | gateway configuration | **no** |
+| `tenant` | the document's `tenant.id` (00317) | **no** — never a claim or metadata |
 
 A source reference spans the unified attribute vocabulary — `subject.*`,
-`claim.*`, `metadata.<instance>.*` — resolved against the same bag APL
+`claim.*`, `client.*`, `metadata.<instance>.*` — resolved against the same bag APL
 predicates read, with candidate lists and `on_missing` carried over from the
 mapping machinery in `identity/mapping/`. `subject.teams` is the default
 group source because the standard claim map already fills it; `organization`
@@ -165,10 +168,12 @@ guessed claim name would silently attribute traffic to the wrong budget.
 **Tenant is never sourced from a claim or from fetched metadata.** A
 request-derived tenant selects which flags are read — the authority boundary
 #1657 draws, and the boundary the prior art's `x-tenant-*` header approach
-violated. A directory can *validate* that an identity belongs to the
-configured tenant; that binding is
-[policy#368](https://github.com/praxis-proxy/policy/issues/368)'s question,
-not a source for the value.
+violated. The tenant is the document's `tenant.id` — the single
+authoritative source the [tenant boundary
+model](https://github.com/praxis-proxy/policy/pull/411) (00317) already
+fixes: a top-level `tenant:` section, RFC 1123-validated, engine-written.
+That model's identity binding is what *validates* that an identity belongs
+to the configured tenant — a check, never a second source.
 
 ## Normalization
 
@@ -206,8 +211,9 @@ Rules — one function, applied in order:
 
 Every rule either matches a transform the service also applies, or rejects —
 none rewrites a value into a different one. A rejected dimension is absent and
-recorded in `rejected`; rejecting the tenant (which comes from configuration)
-is a load-time failure.
+recorded in `rejected`. The tenant cannot arrive rejectably: `tenant.id` is
+constrained at load to the RFC 1123 subdomain shape (00317), which excludes
+whitespace and control characters by construction.
 
 `:` is deliberately not rejected: `system:authenticated` is a standard
 Kubernetes group and the service accepts such names. The `admit:{kind}:`
@@ -229,9 +235,11 @@ asserts the same inputs produce the same key material on both sides".
   unconditionally, so such traffic is enforced against the tenant budget
   rather than escaping budgeting. It is not an error for authenticated
   traffic, and anonymous traffic is not blocked by default.
-- **Guarantee.** A configuration that enables attribution without a
-  non-empty, normalizable tenant fails to load. Precedent:
-  `require_revocation` already fails a load for a missing required thing.
+- **Guarantee.** The tenant is the document's `tenant.id` (00317) —
+  shape-validated, engine-written, single-sourced. A document that dispatches
+  budget enforcement without a `tenant:` section fails the load; the rule
+  lives in [read](00416_budget_admission-read.md), and `require_revocation`
+  is the precedent for failing a load for a missing required thing.
 - **Signalling.** `missing` and `rejected` are machine-readable state;
   `attribution.complete` is a policy attribute; a DecisionLog warning plus a
   rate-limited `tracing` alarm (`alarm = "attribution_incomplete"`, through
@@ -243,11 +251,13 @@ asserts the same inputs produce the same key material on both sides".
 
 - New capability `read_attribution`; filtering is all-or-nothing (like
   `client`), so a plugin without it sees `None`, never a half-set.
-- APL bag keys `attribution.tenant`, `attribution.user`,
-  `attribution.organization`, `attribution.groups` (StringSet) and
-  `attribution.complete`. Empty sets are emitted rather than omitted — the
-  existing CEL strict-evaluation rule — so a policy does not deny every
-  group-less subject.
+- APL bag keys `attribution.user`, `attribution.organization`,
+  `attribution.groups` (StringSet) and `attribution.complete`. The tenant is
+  deliberately not duplicated into this namespace: the tenancy model (00317)
+  already exposes `tenant.id` on every invocation of a tenant-bound
+  document. Empty sets are emitted rather than omitted — the existing CEL
+  strict-evaluation rule — so a policy does not deny every group-less
+  subject.
 - Assertion-source vocabulary entries, so the frozen values can be projected
   upstream. This gives a second consumer for free: the metering service's REST
   API reads `X-MaaS-Username`, `X-MaaS-Group` (comma-separated),
@@ -258,16 +268,53 @@ asserts the same inputs produce the same key material on both sides".
 
 ## Configuration
 
+<!-- validate: fragment -->
 ```yaml
 global:
   attribution:
-    tenant: acme-corp           # gateway-scoped; no claim, header or body field reaches this
-    user: subject.id            # default
-    groups: subject.teams       # default
-    # no default; absent unless set. A fetched fact (metadata/http, 00215)
-    # or a claim (`claim.org_id`) — both are source references.
-    organization: metadata.directory.organization
+    user: [subject.id]            # the default
+    groups: [subject.teams]       # the default
+    organization:                 # no default; absent unless a candidate resolves
+      - claim.org_id
+      - metadata.directory.organization
 ```
+
+There is no `tenant` key. The tenant dimension is the document's `tenant.id`
+— the single authoritative source the [tenant boundary
+model](https://github.com/praxis-proxy/policy/pull/411) (00317) already
+fixes. A second spelling under `attribution:` would be the competing source
+this proposal's own security section forbids.
+
+| Field | Type | Default | Optionality | Meaning |
+|---|---|---|---|---|
+| `attribution.user` | list of source refs | `[subject.id]` | optional | ordered candidates; first match wins |
+| `attribution.groups` | list of source refs | `[subject.teams]` | optional | candidates; resolved values union |
+| `attribution.organization` | list of source refs | `[]` | optional | ordered candidates; first match wins |
+
+Placement and validation, following the process the other
+configuration-introducing proposals set (00134, 00215, 00317):
+
+- **`attribution:` is accepted under `global:` only.** Attribution is
+  resolved once per request and frozen, and one request traverses more than
+  one entity route — a route- or group-level spelling would promise
+  per-route variance the freeze cannot honour coherently. The precedent is
+  the `pdp:` / `session_store:` rule: global-only scopes wire machinery with
+  nowhere narrower to mean anything. Rejected alternative: four-level
+  stacking like `authentication:`, which candidate lists make unnecessary —
+  one global list covers every authentication mode a fleet uses, because
+  candidates resolve against whatever the request's mode populated.
+- **`deny_unknown_fields` with a hand-written `validate()`**, the quota
+  pattern: a typo in an optional field (`organisation` for `organization`)
+  would otherwise silently drop a dimension and mis-attribute traffic.
+- **Source references are a closed, load-validated vocabulary** —
+  `subject.*`, `claim.*`, `client.*`, `metadata.<instance>.*` — the same
+  discipline as the assertion-source grammar. An unknown reference fails
+  the load naming the field; a `metadata.<instance>.*` reference
+  additionally requires the matching `fetch()` step, the ordering rule in
+  Assembly.
+- **Documentation lands with the block**: a
+  `docs/content/reference/configuration.md` section — the accept-set row,
+  the field table, the placement rule — in the same change.
 
 ## Security
 
@@ -277,19 +324,22 @@ global:
   bound an attacker-influenced claim.
 - **Capability leakage.** All-or-nothing filtering behind
   `read_attribution`.
-- **Coordination.** [policy#368](https://github.com/praxis-proxy/policy/issues/368)
-  ("authoritative tenant identity") plans a tenant seam;
-  `global.attribution.tenant` must be that seam's consumer, not a competing
-  source.
+- **Coordination.** The [tenant boundary
+  model](https://github.com/praxis-proxy/policy/pull/411) (00317, #368's
+  design) fixes the tenant seam: a top-level `tenant:` section and an
+  engine-written `tenant.id`. Attribution consumes that value and defines no
+  tenant key of its own, so no competing source can exist.
 
 ## Implementation breakdown
 
 - **P0** — this proposal; agreement on the normalization rules.
 - **P1** — the `attribution` module: `AttributionValue`, `normalize()`, unit
   tests, the golden fixture (praxis#1670).
-- **P2** — the `global.attribution` block, load-time tenant validation,
-  first-read assembly with the engine-only settled flag, freeze from first
-  assembly, and the fetch-ordering validation (praxis#1668, praxis#1669).
+- **P2** — the `global.attribution` block and its load validation (closed
+  source vocabulary, `deny_unknown_fields`, the `configuration.md` section),
+  the tenant-bound requirement for budget enforcement, first-read assembly
+  with the engine-only settled flag, freeze from first assembly, and the
+  fetch-ordering validation (praxis#1668, praxis#1669).
 - **P3** — the `read_attribution` capability, `attribution.*` bag keys,
   assertion-source entries.
 - **P4** — unattributable signalling and the integration test pinning the
@@ -306,7 +356,8 @@ global:
 | Absent organization yields explicit absence, not an empty string (#1668) | assertion on `missing` |
 | A step reads the resolved identity without re-parsing the token (#1668) | attribute-projection test |
 | N rounds resolve identity once and use it N times (#1668) | loop test through the reference host asserting a frozen value |
-| A configuration without a tenant fails validation at startup (#1669) | load-validation test |
+| A document that dispatches budget enforcement without a `tenant:` section fails validation (#1669) | load-validation test |
+| A typo'd source reference fails the load | load-validation test naming the field |
 | A request with no user or group still produces a tenant-scoped read (#1669) | covered by the admission proposal's stub-backend test |
 | A counter distinguishes missing identity dimensions (#1669) | `missing`/`rejected` state + alarm; host-side counter per open question 1 |
 | Normalization exists in exactly one function (#1670) | fixture test + no public constructor for `AttributionValue` |

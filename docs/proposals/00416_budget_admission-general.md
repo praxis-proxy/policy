@@ -105,7 +105,7 @@ Cross-cutting choices, each argued in the document that owns it:
 | Accounting unit | the upstream inference call (attempt) | #1656 |
 | Admission cadence | re-read per upstream call, before dispatch | read (P3) |
 | Identity | four dimensions, resolved once per request, frozen | identity (P1) |
-| Tenant | a gateway property, never request-derived | identity (P1) |
+| Tenant | the document's `tenant.id` (the tenancy model, 00317), never request-derived | identity (P1) |
 | Attribution sources | claims from every auth mode, plus fetched metadata — tenant never | identity (P1) |
 | Normalization | trim only; byte-exact matching, no case folding | identity (P1) |
 | Unattributable traffic | tenant-scoped read, never unbudgeted | identity (P1) |
@@ -125,6 +125,10 @@ Cross-cutting choices, each argued in the document that owns it:
   ([resource](00416_budget_admission-resource.md)). Neither is implemented
   yet, so the read proposal ships against a stub backend and a
   `ResourceKeys` input, and fills in as they land.
+- The tenant dimension is the document's `tenant.id` from the [tenant
+  boundary model](https://github.com/praxis-proxy/policy/pull/411) (00317,
+  in review), and budget enforcement requires a tenant-bound document. No
+  proposal in this series defines a tenant key of its own.
 - P4 and P5 are properties of the P3 plugin, not separate components.
 - The `metering-admission` crate must publish to crates.io before the real
   backend lands (`deny.toml` admits no git sources). Publication is pending,
