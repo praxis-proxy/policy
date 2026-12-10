@@ -240,6 +240,15 @@ authorization:
     - "run(budget)"                # the admission checkpoint
 ```
 
+A step on one route admits only that route, so coverage is checked at load:
+once a document configures `budget/admission`, **every `llm:` route must
+reach its `run(budget)` step**, whether written on the route or inherited
+from `global.defaults.llm` or a group the route joins. A route that does not
+reach it fails the load, naming the route — the `require_revocation`
+pattern, but with no opt-out, since the ADR makes metering global with no
+per-tenant switch ([ADR, open question 7][adr-oq]). The usual placement is
+`global.defaults.llm`, which covers every `llm:` route in one place.
+
 Rejected: `ratelimit.pre_identity` (before auth — nothing to key on);
 `ratelimit.post_identity` (once per request); `http.request` (once per
 HTTP request, empty payload); a new hook family (every host must add a
@@ -265,7 +274,7 @@ plugins:
   - name: budget
     kind: budget/admission
     hooks: [cmf.llm_input]
-    capabilities: [read_subject, read_claims, read_metadata]
+    capabilities: [read_subject, read_teams, read_claims, read_metadata]
     mode: sequential
     config:
       connection:                      # the Metering Service's Redis, not the session store
@@ -295,7 +304,7 @@ routes:
 | Field | Type | Default | Optionality | Meaning |
 |---|---|---|---|---|
 | `connection` | a valkey block — `endpoint`, `tls`, `username`, `password` (`{env}` or `{file}`), timeouts | — | required | the Metering Service's Redis, read with the shared read-only secret; no key prefix |
-| `identity.user` | source ref or candidate list | `subject.id` | optional | overridable — e.g. `[subject.id, client.client_id]` so service-account traffic attributes to the client |
+| `identity.user` | source ref or candidate list | `subject.id` | optional | overridable — e.g. `[subject.id, client.client_id]` (requires `read_client`) so service-account traffic attributes to the client |
 | `identity.groups` | source ref or candidate list | `subject.teams` | optional | the groups binding; plain names, never org-qualified |
 | `identity.organization` | candidate list | `[claim.org_id]` | optional | absent unless a candidate resolves; spans claims and fetched metadata |
 | `on_error` | `deny` \| `allow` | `deny` | optional | a failed read follows this mode — see [Read-failure policy](#read-failure-policy) |
@@ -309,8 +318,18 @@ attribute namespace. Policies already see `subject.*`, `claim.*` and —
 with the tenancy model — `tenant.id`, so "a filter in a step reads the
 resolved identity without re-parsing the token" ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) holds on existing
 keys. The binding vocabulary is closed and load-validated — `subject.*`,
-`claim.*`, `client.claim.*`, `metadata.<instance>.*` — and a `metadata.`
+`claim.*`, `client.*` (including `client.client_id` and `client.claim.*`),
+`metadata.<instance>.*` — and a `metadata.`
 binding requires the matching `fetch()` step ordered before the read.
+
+Every binding must be covered by a declared capability, checked at load:
+`subject.id` needs `read_subject`, `subject.teams` needs `read_teams`,
+`claim.*` needs `read_claims`, `client.*` needs `read_client`, and `metadata.*` needs `read_metadata`. This includes the
+defaults, so the default `groups` binding requires `read_teams`. A missing
+capability fails the load naming the binding and the capability: capability
+filtering hands a plugin an empty value rather than an error (an absent
+`read_teams` yields no teams), so an uncovered binding would otherwise
+silently drop a dimension.
 
 The typed config uses `deny_unknown_fields` with a hand-written
 `validate()` — the quota pattern, because a typo in an optional field
@@ -387,6 +406,15 @@ knowledge, set by the host from the routing decision, never echoed from
 client input — a client-chosen provider would select which flag is read.
 Values pass through the same `normalize()` — one function serves identity
 and resource alike; a rejected value is a missing dimension.
+
+Host contract for `provider`: the host writes the provider of the
+selected upstream — the routing decision's — into the call's llm payload
+extension before dispatching the admission read, not static route
+configuration. `llm:` policies evaluate before routing today
+([#415](https://github.com/praxis-proxy/policy/pull/415)), so the read
+must be dispatched after the routing decision is published (that PR's
+write-once `RouteDecision`). A call with no routing-selected provider is a
+missing dimension under `on_missing_dimension`, never a guess.
 
 ## Normalization
 
@@ -471,8 +499,11 @@ silent-unlimited failure this design exists to prevent.
   ([ADR, inference flow][adr-flow]). Whether a budget is soft or hard is
   decided by its policy in the Metering Service — `over` is only ever
   written for soft overage — so the gateway has no knob to reinterpret
-  it. Any client-supplied `x-praxis-over-budget` is stripped before
-  injection, so the signal derives only from the store read: the plugin
+  it. The host removes any client-supplied `x-praxis-over-budget` from the
+  inbound request first, then writes its own value; the removal targets
+  only the inbound copy, never the injected one. On the response, the
+  host's value replaces any copy the upstream returned. The signal derives
+  only from the store read: the plugin
   accepts no client hints, which is
   [#1679](https://github.com/praxis-proxy/praxis/issues/1679)'s
   non-spoofability.
@@ -500,8 +531,12 @@ silent-unlimited failure this design exists to prevent.
   failure counter. A transport or timeout error follows `on_error` and
   increments one; the plugin emits a rate-limited alarm
   (`budget.read_error`) plus a decision-log record, and the host counts.
-- **Latency** ([#1683](https://github.com/praxis-proxy/praxis/issues/1683)): bounded by the valkey layer's command timeout; a
-  slow store produces a decision within the configured bound.
+- **Latency** ([#1683](https://github.com/praxis-proxy/praxis/issues/1683)):
+  the valkey layer bounds connection acquisition and command execution
+  with separate timeouts, applied one after the other. The read is one
+  acquisition plus one bulk read, with no retries, so the worst case is
+  `connect_timeout_ms + command_timeout_ms`. That sum is the documented
+  bound, and a timeout at either stage is a failed read under `on_error`.
 - **All-keys-missed detector.** The crate folds absent keys to `Allowed`,
   so a key-agreement failure looks exactly like "no budget applies". The
   backend records whether every key missed and raises a rate-limited alarm
@@ -556,9 +591,9 @@ name containing a comma would forge an extra group in the comma-separated
 - **Key material bounds.** Control-character rejection and the 512-byte
   cap bound an attacker-influenced claim; values are never rewritten,
   only accepted or rejected.
-- **Capability discipline.** `read_subject`, `read_claims` and
-  `read_metadata` gate every binding source; a plugin that cannot read
-  claims cannot bind one.
+- **Capability discipline.** `read_subject`, `read_teams`, `read_claims`,
+  `read_client` and `read_metadata` gate every binding source, and the load
+  fails when a binding lacks its capability.
 - **Coordination.** The tenant seam belongs to the [tenancy model (00317)](https://github.com/praxis-proxy/policy/pull/411);
   this proposal consumes `tenant.id` and defines no key of its own.
 
@@ -569,22 +604,25 @@ name containing a comma would forge an extra group in the comma-separated
 | Every supported authentication mode populates the dimensions where the claims exist ([#1657](https://github.com/praxis-proxy/praxis/issues/1657)) | api-key record, introspection response and TokenReview mapped through the shared claim mapper, in unit tests |
 | N upstream calls perform N reads, each before dispatch ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | loop test through the reference host; the stub backend counts reads |
 | The read runs after authentication and rate limiting ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | dispatch-order test: the `run(budget)` step fires after `require(authenticated)` and after the post-identity limit |
-| A slow store produces a decision within the configured timeout ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend test; decision within the command timeout |
+| A slow store produces a decision within the configured timeout ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend tests: a stalled acquisition times out within `connect_timeout_ms`, a stalled command within `command_timeout_ms`, and a decision always arrives within their sum; each case follows `on_error` |
 | No source file in the workspace contains a metering key literal ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | suite assertion over the tree |
 | The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test: the plugin's reported identity and resource equal the event's |
 | A call that changes model produces a different resource read ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | loop test: two rounds, different models, differently-keyed reads |
 | Group and organization candidates both resolve ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | binding-resolution unit tests + integration case against the scripted IdP |
 | A metadata-sourced dimension resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
 | A typo'd binding fails the load | plugin validation test naming the field |
+| Every `llm:` route reaches the admission step ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation test: a document with two `llm:` routes, one running `run(budget)` and one omitting it, is rejected naming the second; inheriting the step from `global.defaults.llm` covers both and loads |
+| A binding without its capability fails the load | validation test: the default `groups` binding without `read_teams` is refused, naming both |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | N rounds resolve identity once and use it N times ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | loop test through the reference host |
 | A document dispatching budget enforcement without a tenant section fails validation ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | load-validation test |
+| The read receives the routing-selected provider, with no static provider configured | host-side (praxis): routing selects a provider with none configured on the route; the admission read is keyed with that provider |
 | A missing model is an explicit, counted decision ([#1673](https://github.com/praxis-proxy/praxis/issues/1673)) | missing-model test: deny by default, allow when configured, counted both ways |
 | A counter distinguishes missing identity dimensions ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | missing/rejected on the read outcome + alarm; the host counts |
 | Normalization exists in exactly one function ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the plugin's `normalize()` is the sole entry; the fixture asserts it |
 | The same inputs produce the same key material on both sides ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the published fixture, asserted in-tree |
 | A denied request returns 429 with a documented, distinguishable shape ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | integration case asserting code and `proto_error_code` |
-| A client cannot influence the over-budget signal ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | security suite: a client-supplied `x-praxis-over-budget` never reaches upstream, and an `over` read yields the header |
+| A client cannot influence the over-budget signal ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | host-side (praxis) security suite: an `over` read yields `x-praxis-over-budget: true` on both the upstream request and the client response; a client-supplied copy never reaches upstream, on `allow` or `over`; an `allow` read emits the header on neither |
 | A missing identity dimension never denies | stub-backend test: an absent organization yields a tenant-scoped read, counted |
 | A mid-loop denial returns a terminal response, not a truncated stream ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | host-side; PPE half proven by the violation carrying completed-round context |
 | Both fail modes configurable and tested; the default documented with rationale ([#1661](https://github.com/praxis-proxy/praxis/issues/1661)) | stub-backend tests for both modes; this proposal as the documented rationale |
