@@ -67,11 +67,15 @@ type HyperClient = Client<HttpsConnector<HttpConnector<EgressResolver>>, Full<By
 #[derive(Clone)]
 pub struct TlsProfile {
     /// Additional trust anchors, encoded as DER certificates.
-    pub root_certificates: Vec<Vec<u8>>,
-    /// Optional client certificate chain, leaf first, encoded as DER.
-    pub client_certificates: Vec<Vec<u8>>,
-    /// Optional PKCS#8 client private key, encoded as DER.
-    pub client_key: Option<Vec<u8>>,
+    root_certificates: Vec<Vec<u8>>,
+    /// A validated client certificate chain and matching private key.
+    client_identity: Option<ClientIdentity>,
+}
+
+#[derive(Clone)]
+struct ClientIdentity {
+    certificates: Vec<Vec<u8>>,
+    private_key: Vec<u8>,
 }
 
 impl std::fmt::Debug for TlsProfile {
@@ -79,8 +83,14 @@ impl std::fmt::Debug for TlsProfile {
         formatter
             .debug_struct("TlsProfile")
             .field("root_certificate_count", &self.root_certificates.len())
-            .field("client_certificate_count", &self.client_certificates.len())
-            .field("has_client_key", &self.client_key.is_some())
+            .field(
+                "client_certificate_count",
+                &self
+                    .client_identity
+                    .as_ref()
+                    .map_or(0, |identity| identity.certificates.len()),
+            )
+            .field("has_client_identity", &self.client_identity.is_some())
             .finish()
     }
 }
@@ -91,9 +101,57 @@ impl TlsProfile {
     pub const fn with_roots(root_certificates: Vec<Vec<u8>>) -> Self {
         Self {
             root_certificates,
-            client_certificates: Vec::new(),
-            client_key: None,
+            client_identity: None,
         }
+    }
+
+    /// Add a client identity after validating its nonempty chain and matching
+    /// PKCS#8 private key. Client pools remain lazy; this validates material
+    /// without opening a connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when the chain is empty,
+    /// the key is malformed, or the key does not match the leaf certificate.
+    pub fn with_client_identity(
+        mut self,
+        certificates: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+    ) -> Result<Self, HttpTransportError> {
+        self.client_identity = Some(ClientIdentity::new(certificates, private_key)?);
+        Ok(self)
+    }
+}
+
+impl ClientIdentity {
+    fn new(certificates: Vec<Vec<u8>>, private_key: Vec<u8>) -> Result<Self, HttpTransportError> {
+        if certificates.is_empty() {
+            return Err(HttpTransportError::InvalidRequest(
+                "TLS client identity requires a certificate chain".to_owned(),
+            ));
+        }
+        let certificate_chain = certificates
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key.clone()));
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+        })?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_client_auth_cert(certificate_chain, key)
+        .map_err(|error| {
+            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+        })?;
+        Ok(Self {
+            certificates,
+            private_key,
+        })
     }
 }
 
@@ -333,7 +391,7 @@ impl HyperTransport {
         })?;
         let tls_profile = profile
             .map(|name| {
-                profiles.get(name).cloned().ok_or_else(|| {
+                profiles.get(name).ok_or_else(|| {
                     HttpTransportError::Rejected(format!("unknown TLS profile `{name}`"))
                 })
             })
@@ -344,7 +402,7 @@ impl HyperTransport {
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
-        let built = Self::build_client(self, tls_profile.as_ref())?;
+        let built = Self::build_client(self, tls_profile)?;
         clients.insert(key, built.clone());
         Ok(built)
     }
@@ -382,36 +440,31 @@ impl HyperTransport {
                 })?;
             }
         }
-        let tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        let tls_builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|e| HttpTransportError::Connect(format!("rustls client configuration: {e}")))?
         .with_root_certificates(roots);
-        let tls_config =
-            if let Some(profile) = profile {
-                match (profile.client_certificates.as_slice(), &profile.client_key) {
-                    (certificates, Some(key)) if !certificates.is_empty() => tls_config
-                        .with_client_auth_cert(
-                            certificates
-                                .iter()
-                                .cloned()
-                                .map(CertificateDer::from)
-                                .collect(),
-                            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone())),
-                        )
-                        .map_err(|e| {
-                            HttpTransportError::Connect(format!("TLS client identity: {e}"))
-                        })?,
-                    ([], None) => tls_config.with_no_client_auth(),
-                    _ => return Err(HttpTransportError::InvalidRequest(
-                        "TLS profile client certificate and PKCS#8 key must be supplied together"
-                            .to_owned(),
-                    )),
-                }
-            } else {
-                tls_config.with_no_client_auth()
-            };
+        let tls_config = if let Some(identity) =
+            profile.and_then(|profile| profile.client_identity.as_ref())
+        {
+            tls_builder
+                .with_client_auth_cert(
+                    identity
+                        .certificates
+                        .iter()
+                        .cloned()
+                        .map(CertificateDer::from)
+                        .collect(),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key.clone())),
+                )
+                .map_err(|error| {
+                    HttpTransportError::Connect(format!("TLS client identity: {error}"))
+                })?
+        } else {
+            tls_builder.with_no_client_auth()
+        };
 
         let tls = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
@@ -700,14 +753,10 @@ mod tests {
     #[test]
     fn tls_profile_debug_redacts_certificate_and_key_bytes() {
         let marker = b"private-material-marker".to_vec();
-        let profile = TlsProfile {
-            root_certificates: vec![marker.clone()],
-            client_certificates: vec![marker.clone()],
-            client_key: Some(marker.clone()),
-        };
+        let profile = TlsProfile::with_roots(vec![marker.clone()]);
         let debug = format!("{profile:?}");
         assert!(!debug.contains("private-material-marker"));
-        assert!(debug.contains("has_client_key: true"));
+        assert!(debug.contains("has_client_identity: false"));
     }
 
     #[tokio::test]

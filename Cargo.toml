@@ -12,6 +12,7 @@
 resolver = "3"
 members = [
   "crates/ppe",
+  "tests/http-hyper-e2e",
   "crates/ppe-core",
   "crates/ppe-orchestration",
   "crates/ppe-apl-core",

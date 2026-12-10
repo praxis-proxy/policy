@@ -300,25 +300,16 @@ impl HttpRequest {
     ) {
         self.headers.remove("traceparent");
         self.headers.remove("tracestate");
-        let valid_id = |value: Option<&str>, length: usize| {
-            value.is_some_and(|value| {
-                value.len() == length
-                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && value.bytes().any(|byte| byte != b'0')
-            })
-        };
         if let (Some(trace_id), Some(span_id)) = (trace_id, span_id)
-            && valid_id(Some(trace_id), 32)
-            && valid_id(Some(span_id), 16)
+            && crate::decision::valid_w3c_id(trace_id, 32)
+            && crate::decision::valid_w3c_id(span_id, 16)
         {
             let value = format!("00-{trace_id}-{span_id}-01");
             if let Ok(value) = http::HeaderValue::try_from(value) {
                 self.headers.insert("traceparent", value);
             }
             if let Some(state) = trace_state
-                && !state.is_empty()
-                && state.len() <= 512
-                && state.is_ascii()
+                && valid_tracestate(state)
                 && let Ok(value) = http::HeaderValue::try_from(state)
             {
                 self.headers.insert("tracestate", value);
@@ -346,6 +337,53 @@ impl HttpRequest {
         self.max_response_bytes = max;
         self
     }
+}
+
+fn valid_tracestate(state: &str) -> bool {
+    if state.is_empty() || state.len() > 512 || !state.is_ascii() {
+        return false;
+    }
+    let mut keys = Vec::with_capacity(32);
+    for member in state.split(',') {
+        let member = member.trim_matches(|character| character == ' ' || character == '\t');
+        if member.is_empty() || keys.len() == 32 {
+            return false;
+        }
+        let Some((key, value)) = member.split_once('=') else {
+            return false;
+        };
+        if value.contains('=') || value.len() > 256 || !valid_tracestate_key(key) {
+            return false;
+        }
+        if !value
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte) && !matches!(byte, b',' | b'='))
+            || keys.contains(&key)
+        {
+            return false;
+        }
+        keys.push(key);
+    }
+    true
+}
+
+fn valid_tracestate_key(key: &str) -> bool {
+    if let Some((tenant, system)) = key.split_once('@') {
+        !system.contains('@')
+            && (1..=241).contains(&tenant.len())
+            && (1..=14).contains(&system.len())
+            && tenant.bytes().all(valid_tracestate_key_byte)
+            && system.bytes().all(valid_tracestate_key_byte)
+    } else {
+        (1..=256).contains(&key.len())
+            && key
+                .bytes()
+                .all(|byte| valid_tracestate_key_byte(byte) || byte == b'/')
+    }
+}
+
+fn valid_tracestate_key_byte(byte: u8) -> bool {
+    byte.is_ascii_digit() || byte.is_ascii_lowercase() || matches!(byte, b'_' | b'-' | b'*')
 }
 
 /// Encode `pairs` as an `application/x-www-form-urlencoded` body.
@@ -1013,6 +1051,60 @@ mod tests {
         req.apply_trace_context(Some("invalid"), Some("invalid"), Some("bad"));
         assert!(!req.headers.contains_key("traceparent"));
         assert!(!req.headers.contains_key("tracestate"));
+    }
+
+    #[test]
+    fn uppercase_trace_identifiers_are_removed() {
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.apply_trace_context(
+            Some("ABCDEF0123456789ABCDEF0123456789"),
+            Some("fedcba9876543210"),
+            Some("vendor=value"),
+        );
+        assert!(!req.headers.contains_key("traceparent"));
+        assert!(!req.headers.contains_key("tracestate"));
+    }
+
+    #[test]
+    fn invalid_tracestate_is_removed_and_valid_state_is_preserved() {
+        for state in [
+            "vendor",
+            "vendor=one,vendor=two",
+            "=value",
+            "vendor=bad=value",
+        ] {
+            let mut req = HttpRequest::get("https://idp.example.com");
+            req.apply_trace_context(
+                Some("0123456789abcdef0123456789abcdef"),
+                Some("fedcba9876543210"),
+                Some(state),
+            );
+            assert!(req.headers.contains_key("traceparent"));
+            assert!(!req.headers.contains_key("tracestate"), "{state:?}");
+        }
+
+        let excessive = (0..33)
+            .map(|index| format!("vendor{index}=value"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.apply_trace_context(
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("fedcba9876543210"),
+            Some(&excessive),
+        );
+        assert!(!req.headers.contains_key("tracestate"));
+
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.apply_trace_context(
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("fedcba9876543210"),
+            Some("vendor=value, tenant@system=other"),
+        );
+        assert_eq!(
+            req.headers.get("tracestate").expect("valid state"),
+            "vendor=value, tenant@system=other"
+        );
     }
 
     #[test]

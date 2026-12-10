@@ -363,6 +363,7 @@ fn breaker_outcome(result: &Result<Arc<Fetched>, CalloutFailure>) -> BreakerOutc
 struct Evaluation {
     cache: MetadataCacheDisposition,
     result: Result<Arc<Fetched>, CalloutFailure>,
+    shared_flight: bool,
 }
 
 impl Evaluation {
@@ -370,6 +371,7 @@ impl Evaluation {
         Self {
             cache: MetadataCacheDisposition::Disabled,
             result,
+            shared_flight: false,
         }
     }
 }
@@ -454,6 +456,7 @@ impl MetadataHttp {
             return Evaluation {
                 cache: disposition,
                 result,
+                shared_flight: false,
             };
         };
         let candidate = match cache.lookup(&key) {
@@ -461,6 +464,7 @@ impl MetadataHttp {
                 return Evaluation {
                     cache: MetadataCacheDisposition::Hit,
                     result: Ok(response),
+                    shared_flight: false,
                 };
             },
             CacheLookup::NeedsRefresh(candidate) => Some(candidate),
@@ -468,6 +472,7 @@ impl MetadataHttp {
         };
         let can_repeat = self.compiled.request.method() == RequestMethod::Get
             || self.compiled.request.retry_policy().retry_delivered;
+        let mut shared_flight = false;
         let result = loop {
             match cache.claim(key, deadline) {
                 FlightClaim::Follower {
@@ -493,6 +498,7 @@ impl MetadataHttp {
                     if can_repeat && time_left && (leader_timed_out || flight.cancelled()) {
                         continue;
                     }
+                    shared_flight = true;
                     break waited;
                 },
                 FlightClaim::Leader(leader) => {
@@ -502,6 +508,7 @@ impl MetadataHttp {
                         return Evaluation {
                             cache: MetadataCacheDisposition::Hit,
                             result,
+                            shared_flight: false,
                         };
                     }
                     let result = self
@@ -525,6 +532,7 @@ impl MetadataHttp {
         Evaluation {
             cache: disposition,
             result,
+            shared_flight,
         }
     }
 
@@ -621,10 +629,16 @@ impl MetadataHttp {
                 .cache
                 .as_ref()
                 .map(|cache| cache.departure(generation));
-            let mut refetch = self.render_request(bag, snapshot, extensions, None)?;
+            let mut refetch = self
+                .render_request(bag, snapshot, extensions, None)
+                .map_err(|failure| failure.with_attempts(attempts))?;
             if self.is_oauth() {
-                let token = self.oauth_token(extensions, None).await?;
-                refetch = apply_bearer(refetch, &token.value)?;
+                let token = self
+                    .oauth_token(extensions, None)
+                    .await
+                    .map_err(|failure| failure.with_attempts(attempts))?;
+                refetch = apply_bearer(refetch, &token.value)
+                    .map_err(|failure| failure.with_attempts(attempts))?;
                 sent_token = Some(token);
             }
             response = extensions
@@ -648,11 +662,16 @@ impl MetadataHttp {
                 .cache
                 .as_ref()
                 .map(|cache| cache.departure(generation));
-            let token = self.oauth_token(extensions, rejected).await?;
+            let token = self
+                .oauth_token(extensions, rejected)
+                .await
+                .map_err(|failure| failure.with_attempts(attempts))?;
             let retry = apply_bearer(
-                self.render_request(bag, snapshot, extensions, None)?,
+                self.render_request(bag, snapshot, extensions, None)
+                    .map_err(|failure| failure.with_attempts(attempts))?,
                 &token.value,
-            )?;
+            )
+            .map_err(|failure| failure.with_attempts(attempts))?;
             response = extensions
                 .http_request(retry, self.compiled.request.retry_policy())
                 .await
@@ -682,10 +701,13 @@ impl MetadataHttp {
             let fetched = Arc::make_mut(fetched);
             fetched.breaker_transition = completion_transition.or(admission_transition);
             fetched.attempts = attempts;
-        } else if let Err(failure) = &mut result
-            && let Some(transition) = completion_transition.or(admission_transition)
-        {
-            *failure = failure.with_breaker_transition(transition);
+        } else if let Err(failure) = &mut result {
+            let updated = failure.with_attempts(attempts);
+            *failure = if let Some(transition) = completion_transition.or(admission_transition) {
+                updated.with_breaker_transition(transition)
+            } else {
+                updated
+            };
         }
         if result.as_ref().is_err_and(stale_eligible)
             && let Some(mut stale) = self.stale(candidate.as_ref())
@@ -942,7 +964,15 @@ impl MetadataHttp {
         };
         let mut event = event
             .with_response_counts(counts.nodes, counts.rejected_keys)
-            .with_operation(method, latency_milliseconds, attempts.saturating_sub(1));
+            .with_operation(
+                method,
+                latency_milliseconds,
+                if evaluation.shared_flight {
+                    0
+                } else {
+                    attempts.saturating_sub(1)
+                },
+            );
         if let Some(transition) = transition {
             event = event.with_breaker_transition(transition);
         }
@@ -1564,7 +1594,7 @@ mod tests {
         assert_eq!(snapshot.successes, 1);
         assert_eq!(snapshot.cache_disabled, 1);
         assert!(metrics.prometheus("account_status").contains(
-            "ppe_metadata_callout_total{instance=\"account_status\",outcome=\"success\"} 1"
+            "ppe_metadata_callout_total{instance=\"account_status_1\",outcome=\"success\"} 1"
         ));
     }
 

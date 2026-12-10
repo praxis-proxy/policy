@@ -348,10 +348,12 @@ pub trait CalloutObserver: Send + Sync {
 pub struct CalloutMetrics {
     enabled: bool,
     instances: Mutex<HashMap<String, Arc<CalloutMetricCounters>>>,
+    next_instance_label: AtomicU64,
 }
 
 #[derive(Debug, Default)]
 struct CalloutMetricCounters {
+    instance_label: String,
     total: AtomicU64,
     successes: AtomicU64,
     errors: AtomicU64,
@@ -376,6 +378,7 @@ impl Default for CalloutMetrics {
         Self {
             enabled: true,
             instances: Mutex::new(HashMap::new()),
+            next_instance_label: AtomicU64::new(1),
         }
     }
 }
@@ -426,6 +429,7 @@ impl CalloutMetrics {
         Self {
             enabled: false,
             instances: Mutex::new(HashMap::new()),
+            next_instance_label: AtomicU64::new(1),
         }
     }
 
@@ -465,13 +469,25 @@ impl CalloutMetrics {
     /// response data is accepted here.
     #[must_use]
     pub fn prometheus(&self, instance: &str) -> String {
-        let instance = bounded_instance(instance);
-        let snapshot = self.snapshot_for(&instance);
+        let (instance_label, snapshot) = self
+            .instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)
+            .map_or_else(
+                || {
+                    (
+                        bounded_instance(instance),
+                        CalloutMetricsSnapshot::default(),
+                    )
+                },
+                |counters| (counters.instance_label.clone(), counters.snapshot()),
+            );
         let success = snapshot.successes;
         let errors = snapshot.errors;
         let mut output = format!(
-            "ppe_metadata_callout_total{{instance=\"{instance}\",outcome=\"success\"}} {success}\n\
-             ppe_metadata_callout_total{{instance=\"{instance}\",outcome=\"error\"}} {errors}\n"
+            "ppe_metadata_callout_total{{instance=\"{instance_label}\",outcome=\"success\"}} {success}\n\
+             ppe_metadata_callout_total{{instance=\"{instance_label}\",outcome=\"error\"}} {errors}\n"
         );
         let buckets = [
             ("0.01", snapshot.duration_le_10ms),
@@ -484,12 +500,12 @@ impl CalloutMetrics {
         ];
         for (bound, count) in buckets {
             output.push_str(&format!(
-                "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{instance}\",le=\"{bound}\"}} {count}\n"
+                "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{instance_label}\",le=\"{bound}\"}} {count}\n"
             ));
         }
         output.push_str(&format!(
-            "ppe_metadata_callout_duration_seconds_count{{instance=\"{instance}\"}} {}\n\
-             ppe_metadata_callout_duration_seconds_sum{{instance=\"{instance}\"}} {}.{:03}\n",
+            "ppe_metadata_callout_duration_seconds_count{{instance=\"{instance_label}\"}} {}\n\
+             ppe_metadata_callout_duration_seconds_sum{{instance=\"{instance_label}\"}} {}.{:03}\n",
             snapshot.total,
             snapshot.duration_millis / 1_000,
             snapshot.duration_millis % 1_000,
@@ -502,7 +518,7 @@ impl CalloutMetrics {
             ("stale", snapshot.cache_stale),
         ] {
             output.push_str(&format!(
-                "ppe_metadata_cache_total{{instance=\"{instance}\",result=\"{result}\"}} {count}\n"
+                "ppe_metadata_cache_total{{instance=\"{instance_label}\",result=\"{result}\"}} {count}\n"
             ));
         }
         output
@@ -534,16 +550,20 @@ impl CalloutMetrics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(Arc::clone(
-            instances
-                .entry(bounded_instance(instance))
-                .or_insert_with(|| Arc::new(CalloutMetricCounters::default())),
+            instances.entry(instance.to_owned()).or_insert_with(|| {
+                let label = self.next_instance_label.fetch_add(1, Ordering::Relaxed);
+                Arc::new(CalloutMetricCounters {
+                    instance_label: format!("{}_{label}", bounded_instance(instance)),
+                    ..CalloutMetricCounters::default()
+                })
+            }),
         ))
     }
 }
 
 fn bounded_instance(instance: &str) -> String {
-    let mut bounded = String::with_capacity(instance.len().min(64));
-    for character in instance.chars().take(64) {
+    let mut bounded = String::with_capacity(instance.len().min(43));
+    for character in instance.chars().take(43) {
         bounded.push(
             if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
                 character
@@ -718,11 +738,12 @@ mod tests {
         );
         let exposition = metrics.prometheus("source");
         assert!(
-            exposition
-                .contains("ppe_metadata_callout_total{instance=\"source\",outcome=\"success\"} 2")
+            exposition.contains(
+                "ppe_metadata_callout_total{instance=\"source_1\",outcome=\"success\"} 2"
+            )
         );
         assert!(
-            exposition.contains("ppe_metadata_cache_total{instance=\"source\",result=\"hit\"} 1")
+            exposition.contains("ppe_metadata_cache_total{instance=\"source_1\",result=\"hit\"} 1")
         );
         assert!(exposition.contains("ppe_metadata_callout_duration_seconds_bucket"));
         assert!(exposition.contains("le=\"+Inf\"} 4"));
@@ -733,8 +754,48 @@ mod tests {
         assert_eq!(metrics.snapshot_for("source").total, 4);
         assert_eq!(metrics.snapshot_for("other").total, 1);
         let bounded = metrics.prometheus("tenant/with unsafe label and a very long suffix");
-        assert!(bounded.contains("instance=\"tenant_with_unsafe_label_and_a_very_long_suffix\""));
-        assert!(!bounded.contains('/'));
+        let label = bounded
+            .split("instance=\"")
+            .nth(1)
+            .and_then(|tail| tail.split('"').next())
+            .expect("bounded metric label");
+        assert!(label.len() <= 64);
+        assert!(!label.contains('/'));
+    }
+
+    #[test]
+    fn long_and_sanitized_instance_names_keep_distinct_counters_and_labels() {
+        let metrics = CalloutMetrics::default();
+        let authority: Authority = "metadata.example".parse().expect("authority");
+        let prefix = "a".repeat(64);
+        let first = format!("{prefix}x");
+        let second = format!("{prefix}y");
+        let unsafe_name = String::from("source/name");
+        let safe_name = String::from("source_name");
+        for instance in [&first, &second, &unsafe_name, &safe_name] {
+            metrics.observe(
+                &MetadataCalloutAuditEvent::success(
+                    instance,
+                    &authority,
+                    MetadataCacheDisposition::Miss,
+                )
+                .with_operation("GET", 1, 0),
+            );
+        }
+        assert_eq!(metrics.snapshot_for(&first).total, 1);
+        assert_eq!(metrics.snapshot_for(&second).total, 1);
+        assert_eq!(metrics.snapshot_for("a").total, 0);
+        assert_eq!(metrics.snapshot_for(&unsafe_name).total, 1);
+        assert_eq!(metrics.snapshot_for(&safe_name).total, 1);
+        let first_label = metrics.prometheus(&first);
+        let second_label = metrics.prometheus(&second);
+        assert_ne!(first_label, second_label);
+        assert!(!first_label.contains(&first));
+        assert!(!second_label.contains(&second));
+        assert_ne!(
+            metrics.prometheus(&unsafe_name),
+            metrics.prometheus(&safe_name)
+        );
     }
 
     #[test]
