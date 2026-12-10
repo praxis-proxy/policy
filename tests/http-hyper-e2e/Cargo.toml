@@ -11,8 +11,13 @@ publish = false
 
 [dependencies]
 bytes = { workspace = true }
-praxis-policy = { path = "../../crates/ppe", default-features = false, features = ["http-hyper"] }
-praxis-policy-core = { path = "../../crates/ppe-core" }
+praxis-policy = {
+  path = "../../crates/ppe",
+  version = "0.8.0",
+  default-features = false,
+  features = ["http-hyper"],
+}
+praxis-policy-core = { workspace = true }
 rcgen = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 tokio = { workspace = true, features = ["net", "io-util"] }
