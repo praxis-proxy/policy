@@ -18,8 +18,9 @@ The work lands in three ordered phases.
 
 1. **PPE.** It extends assertions with a PPE-owned presentation and a routed
    credential block. An allow decision returns a sealed credential plan that
-   holds live secret handles, and a synchronous bind turns it into header
-   changes or a coded denial. This phase ships as a PPE release.
+   holds live secret handles. Bind, the built-in step of a new
+   `credential.bind` hook, turns it into header changes or a coded denial.
+   This phase ships as a PPE release.
 2. **Praxis core.** It adds a typed, write-once `RouteDecision`, with pipeline
    checks integrated with upstream binding. In pipelines using both records,
    one core API publishes the decision and `BoundUpstream` for the same
@@ -56,7 +57,8 @@ Requirements are carried from the origin. The IDs match the origin's.
 - R7-R12. The PPE credential entry: an explicit mapping table, PPE-owned
   presentation with header refusal, a checked strategy claim, narrowing only,
   strip with exactly one header, and static mode.
-- R13-R17. Decide then bind: a sealed single-use plan, a synchronous bind,
+- R13-R17. Decide then bind: a sealed single-use plan, bind as a hook with a
+  built-in step that does no I/O,
   snapshot pinning, same-call bind, and documented deny codes.
 - R18-R20. Secrecy and audit, no-restart rotation with the Praxis host, and a
   migration note.
@@ -85,7 +87,10 @@ These are carried from the origin:
 - Non-Kubernetes reference variants
 - Fixing #302
 - The #139 presentation of delegated tokens
-- SigV4 and cloud-identity backends
+- SigV4 (#381) and cloud-provider access tokens (#382). The mapping row and
+  `present:` are shaped so both attach later (see Key Technical Decisions)
+- Binding once per destination for a filter with several callouts in one
+  request (the MCP broker, praxis-proxy/ai#2191)
 - More than one credential per request
 - Reshaping `provider_route`
 - Onboarding a new credential without a restart
@@ -243,6 +248,42 @@ These are carried from the origin:
   - Only code that holds both the engine and the plan can bind. How the
     facade exposes the plan type so that holds is decided in U3 (see Deferred
     to Implementation).
+- **Bind is the built-in step of an unphased `credential.bind` hook.** One
+  async engine method takes the plan, the selector, the request's extensions
+  and its context table. It runs on the plan's snapshot, as
+  `check_revocation` dispatches `revocation.check` on the snapshot of the
+  dispatch it checks. In order:
+  1. map the selector against the plan: the reference, the allowed set and
+     the strategy claim, raising the first three PPE deny codes;
+  2. dispatch `credential.bind` with a payload naming the reference, the
+     mapped secret name and the presentation. Plugins on the hook can deny;
+     they never see the plan, its handles or any bytes;
+  3. read the secret's current bytes through the handle and return the
+     header changes.
+
+  The hook is `HookPhase::Unphased`, so `apply_assertions` treats it as no
+  wire boundary and does not run on it. With no plugin attached, the cost is
+  the built-in step alone.
+  - **Which plugins run.** A `credential_bind:` step list on `global`, groups
+    and routes, layered like `revocation:` and resolved through a new
+    `StructuralList` variant, so the steps run in policy dispatch mode. Steps
+    take no `when:`; layering decides which run.
+  - **The payload is read-only.** The built-in step keeps its own copy of the
+    reference and the mapped row and never reads `modified_payload`, so a
+    plugin cannot change which secret is bound. A result that carries a
+    modified payload denies with `credential.plugin_fault` and logs the
+    plugin name.
+  - **No APL phase.** Policy conditions on the caller go before routing, as
+    a `when:` plus `restrict` narrowing (see Opt-in binding and narrowing).
+    A `post_routing:` phase is added only for a real case that narrowing
+    cannot express.
+  - Why not a separate host API: bind is the first moment PPE knows the
+    router's choice. Plugins that need it (per-provider quota, audit of the
+    credential actually used) would otherwise have no place to run, and a
+    hook added later would give that moment two shapes.
+  - The hook payload is also where SigV4 (#381) gets the final request line
+    and headers once it is added, which a plan decided before routing cannot
+    carry.
 - **The selector is tri-state:** no decision, decision without a credential, or
   a reference with a strategy claim. PPE owns every deny code raised by bind,
   so those codes stay uniform across hosts. The Praxis policy filter raises
@@ -264,6 +305,7 @@ These are carried from the origin:
   | `credential.strategy_mismatch` | 503 | PPE bind |
   | `credential.decision_missing` (no decision, or a decision whose credential requirement is none) | 503 | PPE bind |
   | `credential.secret_unavailable` | 503 | PPE bind |
+  | `credential.plugin_fault` (a `credential.bind` plugin returned a modified payload) | 503 | PPE bind |
   | `credential.cluster_mismatch` | 503 | Praxis policy filter |
 
 - The cluster-mismatch check covers `RouteDecision`, `ctx.cluster` and any
@@ -271,7 +313,7 @@ These are carried from the origin:
 - **Strip happens twice, by design.**
   - At decision time, the strip set is applied whatever the verdict, as
     `strip:` is today. The strip set is the union of the configured `strip:`
-    and the presentation header of every `select` entry, so an operator cannot
+    and the presentation header of every `mapping` entry, so an operator cannot
     leave a caller's `x-api-key` standing next to an injected bearer token. A
     caller credential therefore never survives, even if a host never calls
     bind.
@@ -284,9 +326,11 @@ These are carried from the origin:
   `allow_credential_target` rule; the routed block is itself the explicit
   promotion and records the existing credential-target alarm.
 - **Opt-in binding and narrowing.**
-  - The first level to declare `credential.select` owns the mapping table.
+  - The first level to declare `credential.mapping` owns the mapping table.
     Declaring the table, at global level or anywhere, binds nothing on its
-    own.
+    own. The router chooses; the table only translates the router's
+    reference into a declared secret and a presentation, and refuses
+    anything unmapped.
   - A route or bundle opts in by declaring `request.credential` with an
     `allow:` subset of the table. Only opted-in routes produce a plan. All
     other routes, including requests the router skips (management and
@@ -295,10 +339,49 @@ These are carried from the origin:
   - Least privilege is therefore the default: a new route gets no provider
     credential until it names one.
   - Per-caller narrowing comes from an APL `restrict` credential set, folded
-    the way candidate constraints are.
+    the way candidate constraints are. The proposed form is a new
+    `allow_credentials` field on `restrict`, naming declared secrets:
+
+    ```yaml
+    authorization:
+      pre_invocation:
+        - "fetch(subscription)"
+        - when: "metadata.subscription.tier == 'basic'"
+          do:
+            - restrict: { allow_credentials: [anthropic_provider] }
+    ```
+
+    `restrict`'s set fields accept a literal list or a `data.*` reference
+    today. Reading the set straight from a fetched record
+    (`metadata.subscription.credentials`) needs `metadata.*` references too;
+    the `when:` form above works without them.
   - Widening, redefining the table, or `replace_inherited` on the block is a
     load error.
   - Bind intersects all the sets.
+  - Per-caller facts include what the metadata phase fetched before
+    authorization, such as a subscription resolved from an API key, so a
+    subscription can narrow the set (origin R10, AE12).
+- **The reference-to-secret pairing is the operator's assertion.** A row names
+  a Kubernetes reference and a `secrets.values` entry, and that entry has its
+  own provider ref (a file path, an env var, a Vault path). PPE cannot prove
+  they name the same credential, and a swapped row would send one provider's
+  key to the other while every bind check passes. So:
+  - the audit record carries the reference and the secret's provider ref, so
+    a mispairing is visible afterwards;
+  - for `file` secrets, load warns when the provider ref does not end in
+    `<name>/<key>`. Namespace is not in the path, so this narrows the gap
+    rather than closing it;
+  - the guide says plainly that the pairing is unverified.
+- **Room for cloud provider credentials.** #381 and #382 stay out of scope,
+  but neither should need a second mechanism:
+  - A row's credential is a tagged source. `secret:` is the only variant
+    here. A minted access token (#382: GCP ADC, Entra ID client credentials)
+    is a later variant, refreshed and cached off the request path like a
+    secret, read from memory at bind and presented as bearer.
+  - `present:` is a closed enum. SigV4 (#381) is a later variant that signs
+    the final request and sets several headers, using the request line the
+    `credential.bind` payload carries. "Exactly one credential header" then
+    reads as "exactly one credential presentation".
 - **Header refusal is split by owner.**
   - PPE refuses hop-by-hop names, `proxy-authorization`, the request floor, and
     `authorization` as an API-key header.
@@ -391,6 +474,9 @@ These are carried from the origin:
 - **How does plain HTTP bind?** Like `llm:`: the plan is kept in
   `filter_state` and bound in the policy filter's own `on_request`, whichever
   phase evaluated (see Key Technical Decisions).
+- **Can a subscription fetched in the metadata phase narrow the set?** Yes.
+  External metadata is fetched before authorization, so an APL `restrict`
+  credential set can depend on it. U2 tests it (AE12).
 
 ### Deferred to Implementation
 
@@ -408,6 +494,24 @@ These are carried from the origin:
 - **Retries, hedging, endpoint reselection and `intelligent_route` session
   failover.** Confirm none of them can move a bound request to another
   cluster. If one can, extend U5's after-binder check to cover it.
+- **One plan per request.** `apply_assertions` runs at every return site, and
+  the policy filter can evaluate in the head, the pre-read or `on_request`.
+  Attach the plan only on the request-direction hook the host admits on, and
+  confirm no request evaluates two `Pre` hooks against the same opted-in
+  route. Owned by U3.
+
+### Still Open
+
+These are in the origin's Outstanding Questions. None blocks U1-U4.
+- **Bind once per destination** for a filter with several callouts
+  (praxis-proxy/ai#2191). Keep the selector `#[non_exhaustive]`; do not add a
+  destination field until there is a caller.
+- **Pre-read removals are pending** in Praxis until the pre-read ends, so a
+  later filter's pre-read hook still sees the caller's credential.
+- **Two credentials for one reference by subscription.** R7 maps a reference
+  to one secret. If subscriptions must pick different keys for the same
+  candidate, the router publishes distinct references or the table gains a
+  caller dimension.
 
 ---
 
@@ -433,6 +537,8 @@ sequenceDiagram
     Note over R,PF: executor freezes any published upstream binding
     PF->>PF: check decision, cluster and any binding agree
     PF->>PPE: bind(plan, selector from decision)
+    PPE->>PPE: map reference, check allowed set and strategy
+    PPE->>PPE: credential.bind hook plugins (no handles, no bytes)
     PPE-->>PF: header changes + audit record, or coded denial
     PF->>U: exactly one provider credential header
 ```
@@ -449,7 +555,7 @@ global:
     request:
       credential:
         strip: [authorization, x-api-key, api-key]
-        select:
+        mapping:
           - ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }
             secret: openai_provider
             present: bearer
@@ -701,16 +807,22 @@ plus APL `restrict` credential sets.
   - `key`: a nonempty Secret data key, at most 253 bytes, using ASCII letters,
     digits, `-`, `_` and `.`. Uppercase letters are allowed. Reject `.`, `..`
     and keys starting with `..`, following Kubernetes [IsConfigMapKey].
-- Every `select[].secret` must name a declared `secrets.values` entry.
+- Every `mapping[].secret` must name a declared `secrets.values` entry.
   Duplicate references or duplicate secrets in a table are refused.
-- The first level that declares `credential.select` owns the table. Declaring
+- When the mapped secret uses a `file` provider, load warns (decision log
+  warning and `tracing::warn!`) if its provider ref does not end in
+  `<name>/<key>` of the row's reference. It does not refuse: projected mounts
+  can use other layouts.
+- The first level that declares `credential.mapping` owns the table. Declaring
   the table binds nothing. A route or bundle opts in with `allow:`, which must
   be a subset of the effective set; lower levels may narrow further.
   Redefining the table or using `replace_inherited` on it is refused at load.
 - Only opted-in routes contribute to the decision-time strip and produce a
-  plan. The strip set is the configured `strip:` unioned with every `select`
+  plan. The strip set is the configured `strip:` unioned with every `mapping`
   entry's presentation header, and it is applied whatever the verdict. The
-  routed block cannot target floor headers.
+  routed block cannot target floor headers. Fold the strip set into the
+  resolved contract's existing strip list, so the strip `apply_assertions`
+  already performs on allow and on deny covers it.
 - The artifact lists the selectable set per route: reference, then secret
   name, then presentation.
 
@@ -722,7 +834,7 @@ plus APL `restrict` credential sets.
 [IsConfigMapKey]: https://github.com/kubernetes/apimachinery/blob/master/pkg/util/validation/validation.go
 
 **Test scenarios:**
-- Happy path: global `select` with two entries, and a route `allow:
+- Happy path: global `mapping` with two entries, and a route `allow:
   [anthropic_provider]`. The route's effective set holds only Anthropic.
 - Happy path: a route with no `allow:` under a global table produces no plan
   and no credential strip, so a management or discovery path is unaffected.
@@ -733,9 +845,9 @@ plus APL `restrict` credential sets.
   route.
 - Error path: a route `allow:` naming a secret outside the inherited set fails
   to load, naming the route.
-- Error path: a route redefining `select` under an inherited block fails to
+- Error path: a route redefining `mapping` under an inherited block fails to
   load. So does `replace_inherited` on the credential block.
-- Error path: `select[].secret` is undeclared, or the reference has an empty or
+- Error path: `mapping[].secret` is undeclared, or the reference has an empty or
   oversized field, an invalid Secret name or namespace, or an invalid data
   key. Each fails to load with the level and entry.
 - Edge case: 253-byte names and keys and 63-byte namespaces are accepted when
@@ -743,10 +855,18 @@ plus APL `restrict` credential sets.
   the general 256-byte cap. Keys containing `/`, whitespace or non-ASCII
   characters, and `.`, `..` or `..data`, are refused.
 - Error path: two table rows with the same reference fail to load.
+- Edge case, Covers AE14: a row whose reference is `openai-provider/token`
+  and whose `file` ref is `anthropic-provider/api-key` loads with a warning
+  naming the row. A row whose ref ends in `openai-provider/token` loads
+  without one. A row mapped to an `env` secret loads without one.
 - Integration: `reload_secrets` with a block that drops `anthropic_provider`
   is refused, and the old policy keeps serving.
 - Happy path: an APL `restrict` credential set narrows further for a matching
   caller and is ignored for others.
+- Integration, Covers AE12: a `metadata.fetch` step resolves the caller's
+  subscription before authorization, and a `restrict` credential set keyed on
+  it narrows the plan to `anthropic_provider`. A caller on another
+  subscription keeps both.
 - Edge case: a bundle and a route both narrow. The effective set is their
   intersection.
 - Integration: the artifact shows the table and the narrowed sets, and holds
@@ -759,8 +879,9 @@ a load error.
 
 - U3. **Credential plan, bind, deny codes, audit**
 
-**Goal:** Return a sealed plan from an allow decision and provide a synchronous
-bind that yields header changes or coded denials.
+**Goal:** Return a sealed plan from an allow decision and provide bind, the
+built-in step of a `credential.bind` hook, which yields header changes or
+coded denials.
 
 **Requirements:** R9, R11, R13, R14, R15, R16, R17, R18; F1
 
@@ -768,10 +889,18 @@ bind that yields header changes or coded denials.
 
 **Files:**
 - Create: `crates/ppe-core/src/credential_plan.rs` (the plan, the tri-state
-  selector, the bind outcome, the audit record)
+  selector, the bind outcome, the audit record, the `credential.bind` hook
+  type and its payload)
 - Modify:
   - `crates/ppe-core/src/engine.rs` (deny code constants; attach the plan in
-    `apply_assertions`; the bind method)
+    `apply_assertions`; the bind method and its hook dispatch)
+  - `crates/ppe-core/src/hooks/metadata.rs` (register `credential.bind` as
+    unphased)
+  - `crates/ppe-core/src/config.rs` (the `credential_bind:` step list on
+    `global`, groups and routes, its layering and key tables, modelled on
+    `REVOCATION_BLOCK`)
+  - `crates/ppe-core/src/engine.rs` also gains a `StructuralList` variant for
+    `credential.bind`, so policy dispatch resolves its steps
   - `crates/ppe-core/src/executor.rs` (an optional plan on `PipelineResult`
     and its builder)
   - `crates/ppe-core/src/lib.rs`
@@ -789,16 +918,26 @@ bind that yields header changes or coded denials.
   - the snapshot generation.
 
   On deny there is no plan, only the decision-time strip.
-- Bind reads the current bytes through the handles at bind time. It checks the
-  strategy claim against the configured presentation. It returns the removals
+- Bind maps the selector against the plan and checks the strategy claim
+  against the configured presentation. It then dispatches `credential.bind`
+  on the plan's snapshot, with a payload of the reference, the mapped secret
+  name and the presentation. A plugin denial is returned as is. Otherwise
+  bind reads the current bytes through the handle and returns the removals
   (the strip set plus the presentation header) and exactly one set.
+- The hook payload never holds the plan, a `SecretRef` or bytes. A plugin
+  that needs a secret uses the existing `read_secret:<name>` capability, as
+  on any hook.
+- The plugins that run are the route's resolved `credential_bind:` steps. The
+  built-in step never reads `modified_payload`; a result carrying one denies
+  with `credential.plugin_fault`.
 - A denial's client-visible details carry the code, `http.status` and a
   generic reason only. It never sets `proto_error_code`. The reference and the
   secret name go into the audit record only. No part carries bytes.
 - A "decision without a credential" selector on an opted-in route denies with
   `credential.decision_missing`.
-- The audit record holds the secret name, the reference, the outcome code and
-  the generation. The host logs it.
+- The audit record holds the secret name, the reference, the secret's
+  provider and provider ref, the outcome code and the generation. The host
+  logs it. The provider ref is what makes a mispaired row visible.
 - The plan is single-use, because bind takes ownership of it. It is not
   `Clone` or `Serialize`, and its `Debug` is redacted.
 
@@ -842,9 +981,26 @@ security outcome.
   name.
 - Edge case: a plan's `Debug` output and the audit record contain no secret
   bytes (`Planted` leak check).
+- Error path, Covers AE13: a plugin on `credential.bind` denies one mapped
+  secret name. Bind returns its violation and no set; another name binds.
+- Edge case: the `credential.bind` payload seen by a plugin carries the
+  reference and the secret name, and no bytes (`Planted` leak check).
+- Edge case: a mapping failure (undeclared, not allowed, strategy mismatch)
+  denies before the hook runs, so no plugin sees an unmapped reference.
+- Edge case: dispatching `credential.bind` does not apply assertions, because
+  the hook is unphased.
+- Happy path: in policy dispatch mode, a plugin listed in a route's
+  `credential_bind:` runs on bind, and a plugin that declares the hook but
+  is not listed does not. A route that sets `replace_inherited` drops the
+  global steps.
+- Error path, Covers AE13: a plugin returns a modified payload naming another
+  secret. Bind denies with `credential.plugin_fault` and binds nothing.
+- Error path: a `credential_bind:` step naming a plugin that does not declare
+  `credential.bind` fails to load, as a `revocation:` step does.
 
-**Verification:** Every deny code is reachable and documented. Bind is
-synchronous and does not allocate a secret copy outside a `Zeroizing` buffer.
+**Verification:** Every deny code is reachable and documented. The built-in
+step does no I/O and does not allocate a secret copy outside a `Zeroizing`
+buffer.
 
 ---
 
@@ -1044,7 +1200,7 @@ denial.
   5. applies the removals, then the set, through `request_headers`;
   6. records the audit record in its decision logging.
 - `GovernedNames::from_config` also collects each level's credential strip
-  set and the presentation header names from `select`, so the strip and set
+  set and the presentation header names from `mapping`, so the strip and set
   reach the wire. `http_request_policy` treats an opted-in credential block
   as a request assertion, so a policy whose only assertion is a credential
   block still enables the HTTP authorization path.
@@ -1097,9 +1253,11 @@ pass. The new example test passes under `cargo xtask lint-example-tests`.
 - U7. **File secret provider and refresh driver** (implemented)
 
 **Status:** implemented ahead of the rest of this plan by praxis#1737 (provider
-registration and PPE 0.8.0) and praxis#1738 (background refresh). PPE 0.8.0
-carries the #302 fix, so the release dependency is met. This unit is kept as a
-record of what U6 and U9 can rely on.
+registration and PPE 0.8.0) and praxis#1738 (background refresh), both merged
+to Praxis main on 2026-12-07; Praxis main pins `praxis-policy` 0.8.0. The #302
+fix (#338) merged before the 0.8.0 release on 2026-12-04, so the release
+dependency is met. This unit is kept as a record of what U6 and U9 can rely
+on.
 
 **Goal:** Register PPE's `file` provider and call `refresh_secrets()` off the
 request path, on an interval and when a watched file changes.
@@ -1130,18 +1288,24 @@ request path, on an interval and when a watched file changes.
 **Still true for U6 and U9:**
 - A file swap or watcher event does not synchronize binds with refresh. The
   rotation guarantee starts when the affected secret has been successfully
-  refreshed; binds before then may use the last good value. Already-bound
+  refreshed in the engine that binds; binds before then may use the last good
+  value. Already-bound
   requests retain their bytes. Bounded staleness remains out of scope (#375).
 - PPE reads the live store per assertion (praxis-proxy/policy#425) and
   refreshes providers one at a time (praxis-proxy/policy#426). A single
   credential header per bind is not affected by the first.
 - A filter with inference response hooks owns two engines, each resolving and
-  refreshing its own secrets (praxis-proxy/policy#420).
+  refreshing its own secrets (praxis-proxy/policy#420). The plan is bound by
+  the engine that decided it, so a refresh in the other engine does not
+  change what bind reads. Refresh reporting must say which engine refreshed,
+  so the AE9 test can wait on the binding engine.
 
 **Test scenarios still owed by this plan** (U9, once bind exists):
-- Integration, Covers AE9: after a `..data` swap and a successful refresh,
-  subsequent binds use the new bytes; a binding taken before keeps the old.
-- Resilience, Covers AE9: binds perform no request-time I/O during refresh.
+- Integration, Covers AE9: after a `..data` swap and a successful refresh in
+  the binding engine, subsequent binds use the new bytes; a binding taken
+  before keeps the old.
+- Resilience, Covers AE9: bind's built-in step performs no request-time I/O
+  during refresh.
 
 **Verification:** praxis#1738's end-to-end mount-swap test covers rotation
 with the Praxis host alone. Together the two PRs cover praxis#1409 and
@@ -1290,7 +1454,8 @@ acceptance criteria hold end to end.
 | A filter between the router and the policy changes `ctx.cluster` | The cluster-consistency check in U6 denies it |
 | A filter after the policy changes `ctx.cluster` once the credential is bound | U5 refuses any cluster selector, or ReEnter edge to the publisher, reachable after the binder |
 | `credential_inject` overrides the typed binding during migration | A chain containing both is refused (U9) |
-| Hosts mishandle the two-step API | The host guide (U4), and the plan being single-use and non-clonable |
+| Hosts mishandle the two-step API | The host guide (U4), and the plan being single-use and not `Clone` |
+| A mapping row pairs one provider's reference with another provider's secret | Unverifiable in general. The audit record carries both the reference and the provider ref, and `file` rows warn at load when the path does not follow the reference (U2, U3) |
 | The `llm:` rejection path ignores `http.status` | Deferred-to-implementation check in U6. Route through the status-honouring path |
 
 ---

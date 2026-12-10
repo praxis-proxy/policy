@@ -95,9 +95,11 @@ gateway that makes the final provider hop.
     3. `policy.on_request` checks that the decision, `ctx.cluster` and any
        `BoundUpstream` name the same cluster, then hands the credential
        reference and the plan to PPE bind. A mismatch rejects before injection.
-    4. PPE matches the reference against the plan, checks the router's
-       strategy claim, reads the current secret bytes and returns the header
-       changes, or a denial.
+    4. PPE matches the reference against the plan and checks the router's
+       strategy claim. It then dispatches the `credential.bind` hook, whose
+       plugins see the reference and the mapped secret name, never the plan's
+       handles, and may deny. Finally it reads the current secret bytes and
+       returns the header changes, or a denial.
     5. `policy` strips caller credentials and sets exactly one provider
        credential header, or rejects.
   - **Outcome:** the upstream sees only the provider credential the router
@@ -173,7 +175,12 @@ gateway that makes the final provider hop.
 - R7. A request assertion can declare one routed provider credential: an
   explicit table mapping credential references to declared `secrets.values`
   names. The selectable set is exactly that table. A reference is never
-  resolved as a provider path.
+  resolved as a provider path. The pairing of a reference with a secret is the
+  operator's assertion, and PPE does not verify it: a row that pairs the
+  OpenAI reference with the Anthropic key sends that key to OpenAI. The audit
+  record therefore carries both the reference and the secret's provider ref,
+  so a mispairing is visible afterwards. For `file` secrets, load warns when
+  the provider ref does not end in `<name>/<key>`.
 - R8. PPE configuration owns presentation: `Authorization: Bearer <secret>`,
   or the raw secret in a named header (default `x-api-key`). Reserved prefixes,
   transport-controlled and hop-by-hop names, and `authorization` as an API-key
@@ -181,7 +188,10 @@ gateway that makes the final provider hop.
 - R9. The router's strategy is a checked claim. When it disagrees with the
   configured presentation, bind denies.
 - R10. Policy can narrow the selectable set per route or per caller, never
-  widen it. This is the hook for #316's authorised-secrets boundary.
+  widen it. This is the hook for #316's authorised-secrets boundary. Caller
+  facts include what the metadata phase fetched before authorization, such as
+  a subscription resolved from an API key, so a subscription can limit which
+  provider credentials its callers reach.
 - R11. Caller credential headers (a configured strip set plus any header a
   presentation targets) are removed before injection, whether bind succeeds,
   denies, or the decision itself denied. The upstream request carries exactly
@@ -195,8 +205,16 @@ gateway that makes the final provider hop.
   sealed credential plan. Only the host that received it can bind it; plugins
   and other filters cannot read, copy or forge it. Binding consumes it.
 - R14. Bind takes the plan and a host-supplied credential selector and returns
-  either the header changes or a denial. It is synchronous, in memory, and
-  reads the secret's current bytes at bind time.
+  either the header changes or a denial. It dispatches a `credential.bind`
+  hook, whose built-in step does the binding. That step does no I/O: it reads
+  the secret's current bytes from memory at bind time. Plugins attached to the
+  hook see the selector and the mapped secret name, never the plan or its
+  handles, and can deny through the usual violation path. Which plugins run is
+  a `credential_bind:` step list on `global`, groups and routes, layered like
+  `revocation:`, so they run in policy dispatch mode. The steps carry no
+  `when:` conditions. The payload is read-only: bind never reads a plugin's
+  changes, and a plugin that returns a modified payload denies the request. No
+  APL phase runs on the hook.
 - R15. A plan binds against the policy snapshot it was decided on, even if the
   policy or secret declarations reload between decide and bind.
 - R16. A host that already knows the reference when it evaluates (plain HTTP
@@ -213,8 +231,10 @@ gateway that makes the final provider hop.
   declared secret name and the bind outcome. The artifact shows the selectable
   set and each presentation.
 - R19. With the Praxis host, a rotated mounted-file credential is used by
-  requests binding after a successful refresh of that secret, without restart
-  or disruption of already-bound requests. Binds between the file swap and
+  requests binding after a successful refresh of that secret in the engine
+  that binds, without restart or disruption of already-bound requests. A host
+  that runs more than one engine refreshes each one, and a refresh in one
+  engine says nothing about another's copy (#420). Binds between the file swap and
   that refresh may use the last good value. The host registers the `file`
   provider and calls `refresh_secrets()` on an interval and on file change,
   off the request path.
@@ -264,6 +284,19 @@ gateway that makes the final provider hop.
   run. A conflicting publication leaves all three unchanged. Any later
   disagreement is rejected with `credential.cluster_mismatch` before PPE bind
   or credential injection; nothing is forwarded.
+- AE12. **Covers R10.** Given a caller whose API key resolves, in the metadata
+  phase, to a subscription that APL narrows to `anthropic_provider`, when the
+  router selects the OpenAI candidate, bind denies with the "outside allowed
+  set" code. A caller on another subscription binds the OpenAI credential.
+- AE13. **Covers R14.** Given a plugin on `credential.bind` that denies one
+  mapped secret name, bind returns that plugin's violation and nothing is
+  injected. The plugin's payload carries no secret bytes or handles. Given a
+  plugin that returns a modified payload, bind denies and the secret it would
+  have bound is unchanged by the modification.
+- AE14. **Covers R7.** Given a row whose reference is
+  `openai-provider/token` and whose `file` secret ref is
+  `anthropic-provider/api-key`, load warns naming the row, and each bind's
+  audit record shows both the reference and the provider ref.
 
 ---
 
@@ -291,8 +324,11 @@ gateway that makes the final provider hop.
 - Non-Kubernetes credential reference variants.
 - Fixing #302 itself (a dependency, tracked there).
 - Presentation scheme for delegated tokens (#139).
-- AWS SigV4 and cloud-identity token backends.
-- More than one provider credential per request.
+- AWS SigV4 (#381) and cloud-provider access tokens (#382). See "Room for
+  cloud provider credentials" under Key Decisions for how they attach later.
+- More than one provider credential per request, including a filter that
+  calls several destinations in one request, such as the MCP broker's
+  `tools/list` fan-out (praxis-proxy/ai#2191). See Outstanding Questions.
 - Retiring or reshaping `provider_route`.
 - Onboarding a new provider credential without restart (rotation of existing
   ones is in scope).
@@ -306,6 +342,34 @@ gateway that makes the final provider hop.
   A second post-routing evaluation would double hot-path cost and split the
   decision log; reordering routing before policy would authorize after a
   provider is chosen; letting PPE choose the provider duplicates the router.
+- **Bind is a hook with a built-in step, not a separate entry point.** Bind is
+  the first moment PPE learns which provider the router chose. Running it as
+  the `credential.bind` hook, the way `revocation.check` is a hook with a
+  built-in checker, lets plugins (audit, per-provider quota, revocation) act
+  on the real choice through the existing deny and audit paths. The hook is
+  unphased, so it is not a wire boundary and assertions do not run on it.
+  With no plugin attached, the cost is the built-in step alone.
+- **Policy conditions belong before routing, not at bind.** A rule that
+  combines a caller fact with the credential ("tenant acme may not use the
+  OpenAI provider") is a `when:` plus `restrict` narrowing in
+  `pre_invocation`, and bind refuses anything outside the narrowed set. That
+  form can also steer a router that reads the constraint, instead of refusing
+  its choice afterwards. So `credential_bind:` steps take no `when:`, and no
+  `post_routing:` APL phase is planned. Add one only for a real case that
+  narrowing before routing cannot express.
+- **Room for cloud provider credentials.** SigV4 (#381) and cloud access
+  tokens (#382) are out of scope, but the shapes here must admit them
+  without a second mechanism:
+  - A mapping row names its credential through a tagged source. `secret:` is
+    the only variant now. A minted access token (GCP ADC, Entra ID client
+    credentials) is a later variant: a token source refreshed and cached off
+    the request path, read from memory at bind, and presented as bearer.
+  - `present:` is an enum. SigV4 is a later variant, but it differs in kind:
+    it signs the final request (method, path after rewrites, query, `Host`,
+    body hash) and sets several headers. It needs the final request at bind
+    time, which the `credential.bind` hook payload can carry and a plan
+    decided before routing cannot. R11's "exactly one provider credential
+    header" then reads as "exactly one provider credential presentation".
 - **Bind in the `policy` filter's own `on_request`.** The same filter instance
   already runs in the pre-read and in the request phase, and `on_request`
   after the router is exactly where `credential_inject` works today. No new
@@ -391,3 +455,26 @@ gateway that makes the final provider hop.
   which consumers read them besides `credential_inject`.
 - [Affects R16][Technical] Bind for plain HTTP requests that never enter the
   pre-read.
+
+### Still Open
+
+- [Affects R13, R14][Technical] **One bind per destination.** The MCP broker
+  calls several servers in one request, during the body pre-read, each with
+  its own credential (praxis-proxy/ai#2191). Not needed for this work, but the
+  API must not rule it out: the selector type stays `#[non_exhaustive]` so a
+  destination can be added, and the plan's single-use rule would become "once
+  per destination". On the Praxis side, `RouteDecision` is one per request;
+  a filter with several callouts would need one per callout.
+- [Affects R11][Technical] **Pre-read removals are pending.** In Praxis,
+  header removals made in the pre-read apply when it ends. A later filter's
+  pre-read hook still sees the caller's credential in `ctx.request.headers`
+  (only `pending_header_value` shows the removal). Nothing is forwarded, but
+  in-process filters can read it. Decide whether that is acceptable or
+  whether Praxis applies removals immediately.
+- [Affects R7, R10][Product] **Choosing between credentials for one provider
+  by subscription.** R10 lets a subscription narrow which credentials are
+  reachable. If a deployment instead wants two subscriptions to reach the same
+  candidate with different keys, one reference would map to more than one
+  secret, which R7 refuses. Either the router publishes a distinct reference
+  per subscription, or the table gains a caller dimension. Confirm which case
+  the subscription use actually needs.
