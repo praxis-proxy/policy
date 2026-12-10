@@ -6,8 +6,11 @@
 use praxis_policy_core::extensions::TokenUsage;
 use serde::{Deserialize, Serialize};
 
-const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
-const MAX_EXACT_F64_U64: u64 = 9_007_199_254_740_992;
+/// Fixed-point units per whole budget unit. Decimal weights such as `0.1`
+/// have no exact `f64` form, so summing `f64` products can land just above
+/// an integer and round a whole unit up; integer units keep the sum exact.
+const WEIGHT_SCALE: u128 = 1_000_000_000;
+const WEIGHT_SCALE_F64: f64 = 1_000_000_000.0;
 
 // -----------------------------------------------------------------------------
 // Configuration & Cost Calculation
@@ -16,7 +19,8 @@ const MAX_EXACT_F64_U64: u64 = 9_007_199_254_740_992;
 /// Per-token-type multipliers for weighted token rate limiting.
 ///
 /// Each field scales the corresponding non-overlapping token category before
-/// summing into a single integer budget cost rounded up via `ceil()`. Unset
+/// summing into a single integer budget cost, rounded up. Weights apply at a
+/// resolution of `1e-9`; a smaller positive weight counts as `1e-9`. Unset
 /// fields default to `1.0` so omitted weights remain neutral.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -74,21 +78,35 @@ impl TokenWeights {
     /// subcounts (OpenAI `cached_input_tokens` within `input_tokens` and
     /// `reasoning_tokens` within `output_tokens`) are never double-counted,
     /// while additive `reasoning_tokens` (such as Google Gemini) are preserved.
+    /// `usage.reasoning_in_output` selects between the two; when the host
+    /// leaves it unset, reasoning is charged on top of `output_tokens` so a
+    /// report is never undercharged.
     /// When all component counts are zero, falls back to unweighted
     /// `usage.total_tokens`.
+    ///
+    /// The result is the exact ceiling of the weighted sum, saturating at
+    /// `u64::MAX`. A category with tokens and a weight that fails
+    /// [`validate`](Self::validate) saturates the cost instead of charging
+    /// nothing.
     #[must_use]
     pub fn weighted_cost(&self, usage: &TokenUsage) -> u64 {
         let Some(partition) = partition_usage(usage) else {
             return u64::from(usage.total_tokens);
         };
 
-        let raw_cost = f64::from(partition.uncached_input) * self.input
-            + f64::from(partition.cached_input) * self.cached_input
-            + f64::from(partition.direct_output) * self.output
-            + f64::from(partition.reasoning) * self.reasoning
-            + f64::from(partition.unclassified) * self.input;
+        let units = [
+            (partition.uncached_input, self.input),
+            (partition.cached_input, self.cached_input),
+            (partition.direct_output, self.output),
+            (partition.reasoning, self.reasoning),
+            (partition.unclassified, self.input),
+        ]
+        .into_iter()
+        .fold(0_u128, |sum, (count, weight)| {
+            sum.saturating_add(u128::from(count).saturating_mul(weight_units(weight)))
+        });
 
-        round_up_cost(raw_cost)
+        u64::try_from(units.div_ceil(WEIGHT_SCALE)).unwrap_or(u64::MAX)
     }
 }
 
@@ -138,7 +156,6 @@ struct UsagePartition {
 fn partition_usage(usage: &TokenUsage) -> Option<UsagePartition> {
     let input = usage.input_tokens;
     let output = usage.output_tokens;
-    let total = usage.total_tokens;
     let cached_raw = usage.cached_input_tokens.unwrap_or(0);
     let reasoning_raw = usage.reasoning_tokens.unwrap_or(0);
 
@@ -160,58 +177,39 @@ fn partition_usage(usage: &TokenUsage) -> Option<UsagePartition> {
             u64::from(cached_input)
         });
 
-    let reasoning_is_nested = if reasoning_raw == 0 {
-        true
-    } else if reasoning_raw > output {
-        false
-    } else if total == 0 {
-        true
+    let (direct_output, accounted) = if usage.reasoning_in_output == Some(true) {
+        (output.saturating_sub(reasoning_raw), base_sum)
     } else {
-        let total_u64 = u64::from(total);
-        total_u64.abs_diff(base_sum)
-            <= total_u64.abs_diff(base_sum.saturating_add(u64::from(reasoning_raw)))
+        (output, base_sum.saturating_add(u64::from(reasoning_raw)))
     };
 
-    let (direct_output, reasoning, accounted) = if reasoning_is_nested {
-        (output - reasoning_raw, reasoning_raw, base_sum)
-    } else {
-        (
-            output,
-            reasoning_raw,
-            base_sum.saturating_add(u64::from(reasoning_raw)),
-        )
-    };
-
-    let unclassified_u64 = u64::from(total).saturating_sub(accounted);
+    let unclassified_u64 = u64::from(usage.total_tokens).saturating_sub(accounted);
     let unclassified = u32::try_from(unclassified_u64).unwrap_or(u32::MAX);
 
     Some(UsagePartition {
         cached_input,
         direct_output,
-        reasoning,
+        reasoning: reasoning_raw,
         unclassified,
         uncached_input,
     })
 }
 
-fn round_up_cost(raw_cost: f64) -> u64 {
-    if !raw_cost.is_finite() {
-        if raw_cost.is_nan() || raw_cost.is_sign_negative() {
-            return 0;
-        }
-        return MAX_EXACT_F64_U64;
+/// Converts a weight to fixed-point units of `1 / WEIGHT_SCALE`.
+///
+/// A negative or `NaN` weight maps to `u128::MAX` so it can never make
+/// reported usage free.
+fn weight_units(weight: f64) -> u128 {
+    if weight.is_nan() || weight < 0.0 {
+        return u128::MAX;
     }
-    if raw_cost <= 0.0 {
-        return 0;
-    }
-    let clamped = raw_cost.min(MAX_EXACT_F64).ceil();
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped is finite, non-negative, integer-valued (ceil), and <= 2^53"
+        reason = "the operand is non-negative and integer-valued; the cast saturates at u128::MAX"
     )]
-    let rounded = clamped as u64;
-    rounded
+    let units = (weight * WEIGHT_SCALE_F64).round() as u128;
+    if weight > 0.0 { units.max(1) } else { units }
 }
 
 // -----------------------------------------------------------------------------
@@ -222,8 +220,9 @@ fn round_up_cost(raw_cost: f64) -> u64 {
 mod tests {
     use praxis_policy_core::extensions::TokenUsage;
 
-    use super::{MAX_EXACT_F64_U64, TokenWeights, reconcile_token_usage};
+    use super::{TokenWeights, reconcile_token_usage};
 
+    /// A report whose reasoning count, if any, is part of `output_tokens`.
     fn usage(
         input: u32,
         output: u32,
@@ -235,8 +234,17 @@ mod tests {
             cached_input_tokens: cached_input,
             input_tokens: input,
             output_tokens: output,
+            reasoning_in_output: reasoning.map(|_| true),
             reasoning_tokens: reasoning,
             total_tokens: total,
+        }
+    }
+
+    /// A report whose reasoning count is separate from `output_tokens`.
+    fn additive(input: u32, output: u32, total: u32, reasoning: u32) -> TokenUsage {
+        TokenUsage {
+            reasoning_in_output: Some(false),
+            ..usage(input, output, total, Some(40), Some(reasoning))
         }
     }
 
@@ -292,7 +300,7 @@ mod tests {
             "unity weights must equal total_tokens for nested OpenAI/Anthropic reports"
         );
 
-        let gemini_additive = usage(100, 60, 180, Some(40), Some(20));
+        let gemini_additive = additive(100, 60, 180, 20);
         assert_eq!(
             reconcile_token_usage(Some(&gemini_additive), Some(TokenWeights::UNITY)),
             Some(180),
@@ -323,7 +331,7 @@ mod tests {
             "expected 60*1 + 40*0.25 + 40*5 + 20*10 = 470 for nested reasoning"
         );
 
-        let gemini_additive = usage(100, 60, 180, Some(40), Some(20));
+        let gemini_additive = additive(100, 60, 180, 20);
         assert_eq!(
             weights.weighted_cost(&gemini_additive),
             570,
@@ -371,18 +379,48 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_greater_than_output_is_treated_as_additive() {
+    fn the_host_flag_decides_the_reasoning_convention_without_a_total() {
+        let weights = TokenWeights {
+            cached_input: 0.25,
+            input: 1.0,
+            output: 5.0,
+            reasoning: 10.0,
+        };
+
+        assert_eq!(
+            weights.weighted_cost(&additive(100, 60, 0, 20)),
+            570,
+            "additive reasoning with no total keeps all 60 output tokens: 60 + 10 + 300 + 200"
+        );
+        assert_eq!(
+            weights.weighted_cost(&usage(100, 60, 0, Some(40), Some(20))),
+            470,
+            "nested reasoning with no total splits output: 60 + 10 + 200 + 200"
+        );
+
+        let unflagged = TokenUsage {
+            reasoning_in_output: None,
+            ..usage(100, 60, 160, Some(40), Some(20))
+        };
+        assert_eq!(
+            weights.weighted_cost(&unflagged),
+            570,
+            "an unflagged report is charged as additive even when the total suggests nesting"
+        );
+    }
+
+    #[test]
+    fn nested_reasoning_above_output_is_still_charged_in_full() {
         let weights = TokenWeights {
             cached_input: 1.0,
             input: 1.0,
             output: 2.0,
             reasoning: 3.0,
         };
-        let split = usage(100, 10, 0, None, Some(40));
         assert_eq!(
-            weights.weighted_cost(&split),
-            240,
-            "reasoning > output even with total == 0 must preserve both counts: 100 + 20 + 120"
+            weights.weighted_cost(&usage(100, 10, 0, None, Some(40))),
+            220,
+            "an inconsistent nested report charges no direct output and all reasoning: 100 + 120"
         );
     }
 
@@ -442,18 +480,86 @@ mod tests {
     }
 
     #[test]
-    fn huge_weights_clamp_safely_at_max_exact_f64_integer() {
-        let huge = TokenWeights {
-            cached_input: 1.0,
-            input: f64::MAX,
-            output: 1.0,
-            reasoning: 1.0,
+    fn decimal_weights_charge_the_same_however_the_tokens_are_split() {
+        let tenth = TokenWeights {
+            input: 0.1,
+            output: 0.1,
+            ..TokenWeights::UNITY
         };
-        let sample = usage(10, 0, 10, None, None);
         assert_eq!(
-            huge.weighted_cost(&sample),
-            MAX_EXACT_F64_U64,
-            "overflowing multiplication must clamp safely instead of wrapping"
+            tenth.weighted_cost(&usage(1, 29, 30, None, None)),
+            3,
+            "1*0.1 + 29*0.1 is exactly 3, not the f64 sum 3.0000000000000004"
+        );
+        assert_eq!(
+            tenth.weighted_cost(&usage(30, 0, 30, None, None)),
+            3,
+            "the same 30 tokens in one category must cost the same"
+        );
+    }
+
+    #[test]
+    fn large_costs_stay_exact_and_saturate_only_at_the_counter_limit() {
+        let two_pow_54 = TokenWeights {
+            input: 18_014_398_509_481_984.0,
+            ..TokenWeights::UNITY
+        };
+        assert_eq!(
+            two_pow_54.weighted_cost(&usage(1, 0, 1, None, None)),
+            1 << 54,
+            "a cost that fits in u64 must not be cut at 2^53"
+        );
+
+        let two_pow_52 = TokenWeights {
+            cached_input: 0.25,
+            input: 4_503_599_627_370_496.0,
+            ..TokenWeights::UNITY
+        };
+        assert_eq!(
+            two_pow_52.weighted_cost(&usage(2, 0, 2, Some(1), None)),
+            (1 << 52) + 1,
+            "a fraction below f64 spacing at 2^52 must still round the cost up"
+        );
+
+        let huge = TokenWeights {
+            input: f64::MAX,
+            ..TokenWeights::UNITY
+        };
+        assert_eq!(
+            huge.weighted_cost(&usage(10, 0, 10, None, None)),
+            u64::MAX,
+            "a cost beyond u64 must saturate instead of wrapping"
+        );
+    }
+
+    #[test]
+    fn invalid_or_tiny_weights_never_make_reported_usage_free() {
+        let sample = usage(10, 0, 10, None, None);
+        for invalid in [f64::NAN, -1.0, f64::NEG_INFINITY, f64::INFINITY] {
+            let weights = TokenWeights {
+                input: invalid,
+                ..TokenWeights::UNITY
+            };
+            assert_eq!(
+                weights.weighted_cost(&sample),
+                u64::MAX,
+                "weight {invalid} must saturate the cost"
+            );
+            assert_eq!(
+                weights.weighted_cost(&usage(0, 10, 10, None, None)),
+                10,
+                "weight {invalid} on a category with no tokens must not change the cost"
+            );
+        }
+
+        let tiny = TokenWeights {
+            input: 1e-12,
+            ..TokenWeights::UNITY
+        };
+        assert_eq!(
+            tiny.weighted_cost(&sample),
+            1,
+            "a positive weight below the 1e-9 resolution must still charge"
         );
     }
 

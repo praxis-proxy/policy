@@ -25,7 +25,8 @@ pub enum StopReason {
 ///
 /// `input_tokens` includes `cached_input_tokens` when the host populates both.
 /// `reasoning_tokens` may be nested inside `output_tokens` (OpenAI, Anthropic)
-/// or additive (Google), depending on the provider.
+/// or additive (Google), depending on the provider; the host states which in
+/// `reasoning_in_output`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TokenUsage {
     /// Input tokens consumed (inclusive of `cached_input_tokens`).
@@ -47,6 +48,14 @@ pub struct TokenUsage {
     /// Reasoning or thinking tokens, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u32>,
+
+    /// Whether `reasoning_tokens` is already counted in `output_tokens`.
+    ///
+    /// The counts alone cannot tell the two provider conventions apart, so
+    /// the host sets this alongside `reasoning_tokens`. Consumers that charge
+    /// per token type treat `None` as `Some(false)`, which never undercounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_in_output: Option<bool>,
 }
 
 /// LLM completion information.
@@ -100,13 +109,20 @@ mod tests {
                 total_tokens: 150,
                 cached_input_tokens: None,
                 reasoning_tokens: None,
+                reasoning_in_output: None,
             },
             "legacy JSON without breakdown fields must deserialize cleanly"
         );
 
         let json = serde_json::to_value(&legacy)?;
         assert!(
-            json.get("cached_input_tokens").is_none() && json.get("reasoning_tokens").is_none(),
+            [
+                "cached_input_tokens",
+                "reasoning_tokens",
+                "reasoning_in_output"
+            ]
+            .iter()
+            .all(|field| json.get(field).is_none()),
             "unset breakdown fields must stay omitted from serialized JSON: {json}"
         );
         Ok(())
@@ -121,6 +137,7 @@ mod tests {
             total_tokens: 150,
             cached_input_tokens: Some(0),
             reasoning_tokens: Some(25),
+            reasoning_in_output: Some(true),
         };
         let encoded = serde_json::to_string(&usage)?;
         let decoded: TokenUsage = serde_json::from_str(&encoded)?;

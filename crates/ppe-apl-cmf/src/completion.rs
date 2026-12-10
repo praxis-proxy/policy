@@ -140,6 +140,7 @@ mod tests {
                 total_tokens: 150,
                 cached_input_tokens: Some(40),
                 reasoning_tokens: Some(20),
+                reasoning_in_output: Some(true),
             }),
             latency_ms: Some(420),
             ..Default::default()
@@ -163,6 +164,7 @@ mod tests {
                 total_tokens: 150,
                 cached_input_tokens: None,
                 reasoning_tokens: None,
+                reasoning_in_output: None,
             }),
             ..Default::default()
         };
@@ -191,6 +193,7 @@ mod tests {
                 total_tokens: 3,
                 cached_input_tokens: Some(1),
                 reasoning_tokens: Some(1),
+                reasoning_in_output: Some(true),
             }),
             model: Some("gpt-4".into()),
             raw_format: Some("json".into()),

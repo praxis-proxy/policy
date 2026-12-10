@@ -124,7 +124,7 @@ impl RateLimit {
         if typed.weights.is_some() {
             return Err(config_error(
                 name,
-                "`weights` requires token-denominated accounting (`unit: tokens`)",
+                "`weights` is not supported yet; remove it until token-denominated accounting is available",
             ));
         }
 

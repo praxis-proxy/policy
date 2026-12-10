@@ -1772,7 +1772,7 @@ fn weights_fail_to_load_on_request_counting_policies_and_validate_invalid_values
                 "limits": [{"max": 100, "seconds": 60}],
                 "weights": {"input": 1.0, "output": 4.0, "cached_input": 0.25, "reasoning": 8.0},
             }),
-            "`weights` requires token-denominated accounting (`unit: tokens`)",
+            "`weights` is not supported yet; remove it until token-denominated accounting is available",
         ),
     ] {
         let plugin = plugin_config(&[HOOK_RATELIMIT_POST_IDENTITY], config);
@@ -1789,7 +1789,7 @@ fn weights_fail_to_load_on_request_counting_policies_and_validate_invalid_values
     );
     let yaml_error = load_error(&weighted_yaml);
     assert!(
-        yaml_error.contains("`weights` requires token-denominated accounting (`unit: tokens`)"),
+        yaml_error.contains("`weights` is not supported yet; remove it until token-denominated accounting is available"),
         "YAML load must fail cleanly until token-unit accounting is enabled: {yaml_error}"
     );
 }
@@ -1806,6 +1806,7 @@ fn reconcile_token_usage_computes_provider_consistent_weighted_costs() {
         cached_input_tokens: Some(40),
         input_tokens: 100,
         output_tokens: 60,
+        reasoning_in_output: Some(true),
         reasoning_tokens: Some(20),
         total_tokens: 160,
     };
@@ -1813,6 +1814,7 @@ fn reconcile_token_usage_computes_provider_consistent_weighted_costs() {
         cached_input_tokens: Some(40),
         input_tokens: 100,
         output_tokens: 60,
+        reasoning_in_output: Some(false),
         reasoning_tokens: Some(20),
         total_tokens: 180,
     };

@@ -84,6 +84,7 @@ only when the request set them.
 | `llm.output.stop_reason` | String | `end`, `return`, `call`, `max_tokens`, or `stop_sequence` |
 | `llm.output.model` | String | the model that actually answered |
 | `llm.output.tokens.input`, `llm.output.tokens.output`, `llm.output.tokens.total` | Int | token usage |
+| `llm.output.tokens.cached_input`, `llm.output.tokens.reasoning` | Int | cached-input and reasoning token counts, when the host reports them |
 | `llm.output.latency_ms` | Int | time to answer |
 | `llm.output.created_at`, `llm.output.raw_format` | String | as reported by the host |
 
