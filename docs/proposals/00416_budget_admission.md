@@ -247,7 +247,11 @@ from `global.defaults.llm` or a group the route joins. A route that does not
 reach it fails the load, naming the route — the `require_revocation`
 pattern, but with no opt-out, since the ADR makes metering global with no
 per-tenant switch ([ADR, open question 7][adr-oq]). The usual placement is
-`global.defaults.llm`, which covers every `llm:` route in one place.
+`global.defaults.llm`, which covers every `llm:` route in one place. Under
+`dispatch: hooks` the plugin fires by its hooks rather than by steps, so a
+`conditions:` block on it is a load error: a condition could only narrow
+it to a subset of llm entities, which is the uncovered route in another
+form.
 
 Rejected: `ratelimit.pre_identity` (before auth — nothing to key on);
 `ratelimit.post_identity` (once per request); `http.request` (once per
@@ -274,7 +278,7 @@ plugins:
   - name: budget
     kind: budget/admission
     hooks: [cmf.llm_input]
-    capabilities: [read_subject, read_teams, read_claims, read_metadata]
+    capabilities: [read_subject, read_teams, read_claims]
     mode: sequential
     config:
       connection:                      # the Metering Service's Redis, not the session store
@@ -286,20 +290,27 @@ plugins:
       identity:
         user: subject.id               # the default
         groups: subject.teams          # the default
-        organization:                  # candidates — resolved in order
-          - claim.org_id               # the default (the ADR's org_id claim)
-          - metadata.directory.organization
+        organization: [claim.org_id]   # the default (the ADR's org_id claim)
       on_error: deny
       on_missing_dimension: deny       # a missing model or provider denies
 
+global:
+  defaults:
+    llm:                               # one step covers every llm: route
+      authorization:
+        pre_invocation:
+          - "require(authenticated)"
+          - "run(budget)"
+
 routes:
   - llm: claude-sonnet
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
-        - "fetch(directory)"
-        - "run(budget)"
+  - llm: gpt-4o
 ```
+
+A fetched-metadata candidate (for example
+`metadata.directory.organization`) additionally needs a declared
+`metadata/http` plugin of that name, its `fetch(directory)` step ordered
+before `run(budget)`, and the `read_metadata` capability.
 
 | Field | Type | Default | Optionality | Meaning |
 |---|---|---|---|---|
@@ -623,7 +634,7 @@ name containing a comma would forge an extra group in the comma-separated
 | Group and organization candidates both resolve ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | binding-resolution unit tests + integration case against the scripted IdP |
 | A metadata-sourced dimension resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
 | A typo'd binding fails the load | plugin validation test naming the field |
-| Every `llm:` route reaches the admission step ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation test: a document with two `llm:` routes, one running `run(budget)` and one omitting it, is rejected naming the second; inheriting the step from `global.defaults.llm` covers both and loads |
+| Every `llm:` route reaches the admission step ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation test: a document with two `llm:` routes, one running `run(budget)` and one omitting it, is rejected naming the second; inheriting the step from `global.defaults.llm` covers both and loads; under `dispatch: hooks`, a `conditions:` block on the plugin is refused |
 | A binding without its capability fails the load | validation test: the default `groups` binding without `read_teams` is refused, naming both |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | N rounds resolve identity once and use it N times ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | loop test through the reference host |
