@@ -18,6 +18,10 @@ graduation_criteria:
       A when:/do: step using run(name) copies between authorization: and
       authentication: unchanged, and steps that are not allowed in
       authentication: are refused at load by name.
+  - >-
+    The MaaS order can be written with CEL conditions, an error in a CEL
+    condition denies, and a CEL when:/do: step copies between
+    authorization: and authentication: unchanged.
 ---
 
 # Conditional authentication methods ([#379])
@@ -45,7 +49,7 @@ step using `run(name)` can then move between `authorization:` and
 hook, so Praxis's call order does not change. Making identity an APL effect
 would change that host contract and is outside [#379].
 
-Two APL grammar additions land first: quoted subscripts for headers such as `http.request_headers['x-api-key']`, and a `starts_with` comparison. The HTTP bag also gains a parsed view of `Authorization` that follows credential extraction's case and spacing rules. All three also work in authorization rules. APL is built in; CEL conditions can follow if needed.
+Two APL grammar additions land first: quoted subscripts for headers such as `http.request_headers['x-api-key']`, and a `starts_with` comparison. The HTTP bag also gains a parsed view of `Authorization` that follows credential extraction's case and spacing rules. All three also work in authorization rules. Part 3 then adds CEL as a second condition form, in authorization and authentication alike.
 
 ## Part 1: APL grammar
 
@@ -168,7 +172,7 @@ authentication:
 
 `run(name)` is the portable spelling. In `authorization:`, a bare string is a rule, not an identity resolver: `- anonymous` tests an attribute, and `- maas-key` fails to parse. Document that difference.
 
-At load, reject effects that cannot run before identity, with an error naming the effect: `taint`, `delegate`, `restrict`, elicitation verbs, PDP steps, `fetch`, rules with `allow`/`deny` actions, and `predicate: [effects]` shorthand. Reject `sequential:` and `parallel:` too; `do:` already runs in order. A condition reading any key other than those above is a load error that names the key. The HTTP bag also carries `http.query`, `http.scheme`, and `http.client_address`; conditions cannot read them.
+At load, reject effects that cannot run before identity, with an error naming the effect: `taint`, `delegate`, `restrict`, elicitation verbs, PDP steps (a CEL condition is Part 3's `when:` form, not a step), `fetch`, rules with `allow`/`deny` actions, and `predicate: [effects]` shorthand. Reject `sequential:` and `parallel:` too; `do:` already runs in order. A condition reading any key other than those above is a load error that names the key. The HTTP bag also carries `http.query`, `http.scheme`, and `http.client_address`; conditions cannot read them.
 
 ### Multiple identity slots
 
@@ -226,7 +230,7 @@ from authenticated-but-forbidden responses; [#379] does not address it.
 
 `identity/api-key` currently reads one `credential:` location. A resolver reading both headers would require a plugin change and a condition duplicating its search logic; the two could drift. Two instances let each condition match one location.
 
-If a future plugin accepts several locations, it should list them explicitly for redaction, accept API keys only in headers (cookies invite CSRF; query parameters leak through logs and `Referer`), and deny when multiple credentials are present. Otherwise a WAF, limiter, or log reader may attribute the request to a different caller than PPE. RFC 6750 §2 also forbids a client from transmitting a bearer token by more than one method in a request. The two-instance design gives bearer precedence when both headers appear, as MaaS specifies.
+If a future plugin accepts several locations, it should list them explicitly for redaction, accept API keys only in headers (cookies invite CSRF; query parameters leak through logs and `Referer`), and deny when multiple credentials are present. Otherwise a WAF, limiter, or log reader may attribute the request to a different caller than PPE. RFC 6750 §2 also forbids a client from transmitting a bearer token by more than one method in a request. The two-instance design gives a bearer API key precedence over `x-api-key`, as MaaS specifies. Any other bearer token yields to `x-api-key`, since TokenReview is the last branch.
 
 ### Implementation and checks
 
@@ -273,14 +277,57 @@ flat override. Cover nested overrides with invalid JWKS sources and query
 credentials used with delegation too, across inherited scopes and branches that
 may not run, so all three construction checks reach every nested override.
 
+## Part 3: CEL conditions
+
+`when:` also accepts `{ cel: "<expr>" }`. A string stays APL. The map form works in `authorization:` and `authentication:`, so a CEL `when:`/`do:` step copies between them like an APL one. Part 3 lands after Part 2, in its own PR.
+
+<!-- validate: fragment -->
+```yaml
+global:
+  pdp:
+    - kind: cel
+  authentication:
+    - first_applicable:
+        fills: subject
+        steps:
+          - when:
+              cel: >-
+                has(http.authorization) && http.authorization.scheme == 'bearer' &&
+                has(http.authorization.credentials) &&
+                http.authorization.credentials.startsWith('sk-oai-')
+            do: [maas-key-bearer]
+          - when: { cel: "'x-api-key' in http.request_headers" }
+            do: [maas-key-header]
+          - when: { cel: "has(http.authorization) && http.authorization.scheme == 'bearer'" }
+            do: [cluster-token]
+```
+
+CEL reads hyphenated headers by map index and has `startsWith`, so it needs none of Part 1's grammar. It does use the parsed `Authorization` attributes, for the same reason APL does. Reading an absent key is an error in CEL, and an error denies, so a condition guards optional attributes with `has()`. The condition's `http.request_headers` map is always present, possibly empty, so `in` needs no guard.
+
+### Evaluation
+
+A CEL condition runs on the CEL decision point declared under `global.pdp`. Without one, the load fails and names `kind: cel`. When the `cel` feature is off, a `cel:` condition is a load error that names the feature.
+
+A condition needs three outcomes: true, false, and error. A PDP decision has two: the CEL resolver turns an evaluation error into allow or deny through its `on_error:` setting. As a condition, that deny would read as false and move on to the next branch, and `on_error: allow` would select a branch on error. Add `PdpResolver::evaluate_condition(&PdpCall, &AttributeBag) -> Result<bool, PdpError>`, defaulting to an unsupported error. The CEL resolver implements it: `true` and `false` map directly, and an evaluation error or a non-bool result is an error, whatever `on_error:` says. A dialect that does not implement it is refused in `when:` at load, which limits conditions to CEL for now. Conditions skip the decision cache, whose key would hold request headers.
+
+CEL conditions keep CEL's own `&&` and `||`, not the authentication evaluation mode above: a definite operand settles the result even when the other errors, so `error && false` is false. The result is then the same whatever the erroring operand would have been, so no credential choice depends on the error. An error that reaches the result denies.
+
+The condition's bag carries only the keys Part 2 allows. At load, the compiled program's `references()` must name no variable other than `http`; reading an allowed variable's missing field fails at evaluation, which denies.
+
+In `authorization:`, a CEL `when:` runs `do:` when true, skips it when false, and denies on error. That is a new step kind. A PDP step keeps its current meaning, where a deny halts the request.
+
+### CEL implementation and checks
+
+1. Parse the map form of `when:` in apl-core's when/do parser into a CEL condition step holding a `PdpCall`; a string still parses as APL. Reject other keys in the map by name.
+2. Add `evaluate_condition` to `PdpResolver` with an unsupported default, implement it on the CEL resolver, and forward it through the decision cache wrapper without caching.
+3. Evaluate the new step in the authorization evaluator. In `apl-runtime`, compile CEL conditions for authentication against the `PdpRouter`, behind the same condition interface as APL; `applies` becomes async.
+4. Build the condition bag from the allow-list, and check `references()` at load.
+
+Tests cover the MaaS table in CEL, including the lowercase and spaced bearer forms; an evaluation error under `on_error: deny` and `on_error: allow`, both denying; a non-bool result; an error operand settled by a definite one, in both orders; a missing `global.pdp` CEL entry and a build without the `cel` feature; a variable other than `http`; a field outside the allow-list; a CEL step copied from authorization; and an authorization CEL `when:` that is false, which must skip `do:` and not deny.
+
 ## Later extensions
 
-CEL could be a second `when:` form: a string remains APL, while `when: { cel: "..." }` uses CEL. Add that map form to authorization at the same time to preserve the copy rule. The condition interface above can host both; `apl-runtime` can reuse CEL PDP context and error mapping. Keep CEL behind its feature, reject it by name when disabled, restrict its variables to `http` at load (walking the AST if compilation does not catch unknown names), and deny on evaluation error.
-
-Also outside [#379]: APL regex `matches`, `first_applicable:` in authorization,
-named conditions, identity as an APL effect, `identity/anonymous`, and slot
-collision checks for plain authentication lists, which would need a migration
-decision of their own.
+Outside [#379]: APL regex `matches`, `first_applicable:` in authorization, named conditions, PDP dialects other than CEL as conditions, identity as an APL effect, `identity/anonymous`, and slot collision checks for plain authentication lists, which would need a migration decision of their own.
 
 [#154]: https://github.com/praxis-proxy/policy/pull/154
 [#195]: https://github.com/praxis-proxy/policy/issues/195
