@@ -489,10 +489,22 @@ silent-unlimited failure this design exists to prevent.
 
 ## Enforcement
 
-- **`deny`** returns a `PluginViolation` with `proto_error_code: 429` and
-  stable codes — `budget.exhausted`, `budget.backend_unavailable`,
-  `budget.egress_denied`, `budget.resource_missing` — distinguishable
-  from rate limiting by code ([#1678](https://github.com/praxis-proxy/praxis/issues/1678)).
+- **Denials** return a `PluginViolation` with a stable code, and the HTTP
+  status says whose problem it is — the repo's existing convention
+  (`quota` sets 429 only on exhaustion; `ratelimit` uses 503 for a failed
+  check and 400 for a malformed request):
+
+  | Code | `proto_error_code` | When |
+  |---|---|---|
+  | `budget.exhausted` | 429 | the read returned `deny` — the ADR's contract |
+  | `budget.backend_unavailable` | 503 | the read failed under `on_error: deny` — an outage, not a budget |
+  | `budget.resource_missing` | 400 | the call names no model — the client can fix it |
+  | `budget.resource_missing` | 503 | the gateway produced no provider — the client cannot |
+
+  An outage reported as 429 would send clients into budget back-off for a
+  gateway fault, so only exhaustion carries 429, keeping denials
+  distinguishable by code and status
+  ([#1678](https://github.com/praxis-proxy/praxis/issues/1678)).
 - **`over`** forwards the call with `x-praxis-over-budget: true`, as the
   ADR's admission contract prescribes; the plugin reports the state on its
   result, and the host writes the header upstream and on the response
@@ -621,7 +633,7 @@ name containing a comma would forge an extra group in the comma-separated
 | A counter distinguishes missing identity dimensions ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | missing/rejected on the read outcome + alarm; the host counts |
 | Normalization exists in exactly one function ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the plugin's `normalize()` is the sole entry; the fixture asserts it |
 | The same inputs produce the same key material on both sides ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the published fixture, asserted in-tree |
-| A denied request returns 429 with a documented, distinguishable shape ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | integration case asserting code and `proto_error_code` |
+| A denied request returns a documented, distinguishable shape ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | integration cases asserting code and `proto_error_code`: `deny` read → 429, fail-closed outage → 503, missing model → 400, missing provider → 503 |
 | A client cannot influence the over-budget signal ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | host-side (praxis) security suite: an `over` read yields `x-praxis-over-budget: true` on both the upstream request and the client response; a client-supplied copy never reaches upstream, on `allow` or `over`; an `allow` read emits the header on neither |
 | A missing identity dimension never denies | stub-backend test: an absent organization yields a tenant-scoped read, counted |
 | A mid-loop denial returns a terminal response, not a truncated stream ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | host-side; PPE half proven by the violation carrying completed-round context |
