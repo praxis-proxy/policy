@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use praxis_policy_core::cmf::CmfHook;
 use praxis_policy_core::error::PluginError;
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::TypedHandlerAdapter;
@@ -25,8 +26,12 @@ impl PluginFactory for RateLimitFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
         let stage = check_dispatch(config)?;
         let core = Arc::new(RateLimit::new(config.clone(), stage)?);
-        let handler: Arc<dyn AnyHookHandler> =
-            Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)));
+        let handler: Arc<dyn AnyHookHandler> = match stage {
+            Stage::PreIdentity | Stage::PostIdentity => {
+                Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)))
+            },
+            Stage::LLMInput => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
+        };
         Ok(PluginInstance {
             plugin: core,
             handlers: vec![(stage.hook(), handler)],
@@ -88,7 +93,7 @@ mod tests {
     use praxis_policy_core::factory::PluginFactory as _;
     use praxis_policy_core::plugin::PluginConfig;
     use praxis_policy_core::ratelimit_hook::{
-        HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
     };
 
     use super::{KIND, RateLimitFactory, check_dispatch_with};
@@ -96,7 +101,11 @@ mod tests {
 
     #[test]
     fn create_registers_one_handler_on_the_declared_stage() {
-        for hook in [HOOK_RATELIMIT_PRE_IDENTITY, HOOK_RATELIMIT_POST_IDENTITY] {
+        for hook in [
+            HOOK_RATELIMIT_PRE_IDENTITY,
+            HOOK_RATELIMIT_POST_IDENTITY,
+            HOOK_RATELIMIT_LLM_INPUT,
+        ] {
             let config = PluginConfig {
                 name: "app-ratelimit".to_owned(),
                 kind: KIND.to_owned(),
@@ -128,24 +137,29 @@ mod tests {
 
     #[test]
     fn create_refuses_an_invalid_limit_config() {
-        let config = PluginConfig {
-            name: "app-ratelimit".to_owned(),
-            kind: KIND.to_owned(),
-            hooks: vec![HOOK_RATELIMIT_POST_IDENTITY.to_owned()],
-            config: Some(serde_json::json!({"namespace": "factory-unit", "limits": []})),
-            ..Default::default()
-        };
-
-        let error = RateLimitFactory
-            .create(&config)
-            .err()
-            .map(|error| error.to_string());
-        assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.contains("app-ratelimit")),
-            "a config with no limits is refused, naming the plugin: {error:?}"
-        );
+        for hook in [
+            HOOK_RATELIMIT_PRE_IDENTITY,
+            HOOK_RATELIMIT_POST_IDENTITY,
+            HOOK_RATELIMIT_LLM_INPUT,
+        ] {
+            let config = PluginConfig {
+                name: "app-ratelimit-0".to_owned(),
+                kind: KIND.to_owned(),
+                hooks: vec![hook.to_owned()],
+                config: Some(serde_json::json!({"namespace": "factory-unit", "limits": []})),
+                ..Default::default()
+            };
+            let error = RateLimitFactory
+                .create(&config)
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("app-ratelimit")),
+                "a config with no limits is refused, naming the plugin: {error:?}"
+            );
+        }
     }
 
     #[test]

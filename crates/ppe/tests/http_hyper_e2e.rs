@@ -160,6 +160,31 @@ async fn an_oversized_body_is_refused_rather_than_truncated() {
     }
 }
 
+#[tokio::test]
+async fn an_oversized_401_keeps_its_refusal() {
+    let mut server = mockito::Server::new_async().await;
+    let _m = server
+        .mock("GET", "/refused")
+        .with_status(401)
+        .with_body("x".repeat(4096))
+        .create_async()
+        .await;
+
+    let req = HttpRequest::get(format!("{}/refused", server.url())).max_response_bytes(128);
+    let err = local_transport()
+        .execute(req)
+        .await
+        .expect_err("4096 bytes exceeds a 128-byte ceiling");
+
+    assert!(
+        matches!(
+            err,
+            HttpTransportError::UnauthorizedResponseTooLarge { limit: 128, .. }
+        ),
+        "an oversized 401 must still read as a refusal, got {err:?}"
+    );
+}
+
 /// Answers with a complete response head promising a body, then never
 /// sends one and holds the connection open.
 ///

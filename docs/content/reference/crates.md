@@ -34,6 +34,7 @@ than named directly. See [Builtins](builtins.md).
 |---|---|---|
 | `jwt` | `plugins::identity_jwt` | `identity/jwt` |
 | `api-key` | `plugins::identity_api_key` | `identity/api-key` |
+| `basic` | `plugins::identity_basic` | `identity/basic` |
 | `kubernetes-token-review` | `plugins::identity_kubernetes` | `identity/kubernetes-token-review` |
 | `metadata-http` | `plugins::metadata_http` | `metadata/http` |
 | `oauth` | `plugins::delegator_oauth` | `delegator/oauth` |
@@ -117,7 +118,7 @@ crypto-rustcrypto = ["praxis-policy-core/crypto-rustcrypto"]
 fips = ["praxis-policy-core/fips"]
 
 [dependencies]
-praxis-policy-core = { version = "0.7.0", default-features = false }
+praxis-policy-core = { version = "0.8.0", default-features = false }
 ```
 
 A FIPS host disables the plugin's defaults and enables `fips` once at the

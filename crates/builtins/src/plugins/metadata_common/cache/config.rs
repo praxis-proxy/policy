@@ -15,6 +15,7 @@ const DEFAULT_MAX_ENTRIES: usize = 10_000;
 const HARD_MAX_ENTRIES: usize = 1_000_000;
 const DEFAULT_TTL_SECONDS: u64 = 30;
 const HARD_MAX_TTL_SECONDS: u64 = 86_400; // one day
+const HARD_MAX_STALE_SECONDS: u64 = 86_400; // one day
 const VOLATILE_MAX_TTL_SECONDS: u64 = 30;
 
 fn default_max_bytes() -> usize {
@@ -49,6 +50,12 @@ pub(crate) struct CacheConfig {
     pub(crate) scope: ScopeConfig,
     #[serde(default = "default_ttl_seconds")]
     ttl_seconds: u64,
+    /// Honor an eligible upstream `Cache-Control: max-age` as a tighter bound.
+    #[serde(default = "default_true")]
+    pub(crate) respect_cache_control: bool,
+    /// How long a last-good value may be used after freshness expires.
+    #[serde(default)]
+    pub(crate) max_stale_seconds: u64,
     /// The source varies on something the request does not carry.
     #[serde(default)]
     volatile: bool,
@@ -87,6 +94,14 @@ impl CacheConfig {
                 "`cache.ttl_seconds` must be between 1 and {HARD_MAX_TTL_SECONDS}"
             ));
         }
+        if self.max_stale_seconds > HARD_MAX_STALE_SECONDS {
+            return Err(format!(
+                "`cache.max_stale_seconds` must not exceed {HARD_MAX_STALE_SECONDS}"
+            ));
+        }
+        if self.volatile && self.max_stale_seconds != 0 {
+            return Err("volatile caches cannot serve stale values".to_owned());
+        }
         for (reference, reason) in &self.key_exempt {
             if reason.trim().is_empty() {
                 return Err(format!(
@@ -113,6 +128,10 @@ impl CacheConfig {
             self.ttl_seconds
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl ScopeConfig {

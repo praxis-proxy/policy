@@ -10,9 +10,11 @@
 //! builtin test it builds on.
 //!
 //! Failures are scripted as transport errors, not latency. Latency appears
-//! only where a low `plugin_timeout` is what the row asserts.
+//! only where a low `plugin_timeout` or request timeout is what the row
+//! asserts.
 
 mod ciba;
+mod introspection;
 mod jwks;
 mod pdp;
 mod session_store;

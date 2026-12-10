@@ -6,7 +6,9 @@ use std::sync::{OnceLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_NONE_MATCH, TRANSFER_ENCODING,
+};
 use http::{HeaderName, HeaderValue};
 use praxis_policy_core::host::{InitExtensions, SecretAccessError, secret_capability};
 use praxis_policy_core::http::HttpRequest;
@@ -23,7 +25,13 @@ use super::request::RequestConfig;
 // -----------------------------------------------------------------------------
 
 /// Headers the transport or the request builder owns.
-const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING];
+const RESERVED_HEADERS: [HeaderName; 5] = [
+    CONTENT_LENGTH,
+    CONTENT_TYPE,
+    HOST,
+    IF_NONE_MATCH,
+    TRANSFER_ENCODING,
+];
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -33,6 +41,24 @@ const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, T
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub(crate) enum AuthConfig {
     SharedSecret(SharedSecretConfig),
+    #[serde(rename = "oauth2_client_credentials")]
+    OAuth2ClientCredentials(OAuth2ClientCredentialsConfig),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuth2ClientCredentialsConfig {
+    pub(crate) token_endpoint: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: String,
+    #[serde(default)]
+    pub(crate) scopes: Vec<String>,
+    #[serde(default = "default_token_ttl_seconds")]
+    pub(crate) token_ttl_seconds: u64,
+}
+
+const fn default_token_ttl_seconds() -> u64 {
+    300
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -66,7 +92,9 @@ impl SharedSecretAuth {
         request: &RequestConfig,
         capabilities: &HashSet<String>,
     ) -> Result<Self, String> {
-        let AuthConfig::SharedSecret(config) = config;
+        let AuthConfig::SharedSecret(config) = config else {
+            return Err("OAuth2 authentication is compiled by metadata/http".to_owned());
+        };
         let (scheme, secret) = compile_scheme(config)?;
         if secret.trim().is_empty() {
             return Err("`auth.secret` must name a top-level secret value".to_owned());
@@ -128,7 +156,7 @@ impl SharedSecretAuth {
     pub(crate) fn generation(&self, snapshot: &SecretSnapshot) -> Option<u64> {
         self.secret
             .get()
-            .filter(|secret| secret.tracks_rotation())
+            .filter(|secret| snapshot.tracks_rotation() && secret.tracks_rotation())
             .map(|_| snapshot.generation())
     }
 
@@ -228,9 +256,39 @@ const fn auth_failed() -> CalloutFailure {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
+    use std::sync::Arc;
+
+    use praxis_policy_core::secrets::{
+        SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
+        SecretProviderRegistry, SecretStore,
+    };
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_untracked_snapshot_cannot_borrow_a_current_rotation_guarantee() {
+        let mut registry = SecretProviderRegistry::new();
+        registry.register(Box::new(AliasedFactory));
+        let config = serde_yaml::from_str(
+            "providers:\n  p: { kind: aliased }\nvalues:\n  v: { provider: p, ref: r }\n",
+        )
+        .expect("aliased configuration");
+        let store = SecretStore::resolve(&config, &registry)
+            .await
+            .expect("aliased store");
+        let snapshot = store.secret("v").expect("aliased value").snapshot();
+        let current = resolved(bearer(), "alias");
+        assert_eq!(
+            current.generation(&current.snapshot().expect("tracked snapshot")),
+            Some(0)
+        );
+        assert_eq!(
+            current.generation(&snapshot),
+            None,
+            "a captured untracked value remains uncacheable after a provider upgrade"
+        );
+    }
 
     #[test]
     fn each_scheme_attaches_its_credential() {
@@ -345,6 +403,10 @@ mod tests {
                 json!({"scheme": "header", "header": "transfer-encoding"}),
                 "transfer-encoding",
             ),
+            (
+                json!({"scheme": "header", "header": "if-none-match"}),
+                "if-none-match",
+            ),
             (json!({"scheme": "basic", "username": ""}), "nonempty"),
             (json!({"scheme": "basic", "username": "a:b"}), "colon"),
             (json!({"scheme": "basic", "username": "a\nb"}), "control"),
@@ -419,6 +481,31 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct AliasedFactory;
+
+    impl SecretProviderFactory for AliasedFactory {
+        fn kind(&self) -> &str {
+            "aliased"
+        }
+
+        fn build(&self, _: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+            Ok(Arc::new(Aliased))
+        }
+    }
+
+    struct Aliased;
+
+    #[async_trait::async_trait]
+    impl SecretProvider for Aliased {
+        async fn get_secret(&self, _: &str) -> Result<Zeroizing<String>, SecretError> {
+            Ok(Zeroizing::new("alias".to_owned()))
+        }
+
+        fn tracks_rotation(&self) -> bool {
+            false
+        }
+    }
 
     impl SharedSecretAuth {
         fn attach(&self, url: &str) -> Result<HttpRequest, CalloutFailure> {

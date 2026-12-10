@@ -39,6 +39,6 @@ pub use config::{SecretProviderConfig, SecretValueConfig, SecretsConfig};
 pub use error::SecretError;
 pub use provider::{SecretProvider, SecretProviderFactory, SecretProviderRegistry};
 pub use store::{
-    ProviderFailure, ProviderHealth, RefreshReport, SecretRef, SecretRotationObserver,
-    SecretSnapshot, SecretStore, SecretsHealth,
+    ProviderFailure, ProviderHealth, RefreshOutcome, RefreshReport, SecretRef,
+    SecretRotationObserver, SecretSnapshot, SecretStore, SecretsHealth,
 };

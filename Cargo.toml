@@ -65,7 +65,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 # MSRV. Keep in sync with rust-toolchain.toml `channel` and clippy.toml `msrv`.
 rust-version = "1.92"
@@ -182,7 +182,7 @@ serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 # re-serializes: a verifier that re-parses an emitted record and recomputes
 # an RFC 8785 fingerprint (the OCSF audit sink's, for one) then canonicalizes
 # different bytes and reports an untouched record as tampered.
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "raw_value"] }
 # Shortest round-trip float digits with ties broken to even, the ES6
 # `Number::toString` rule RFC 8785 mandates and Rust's own `{:e}` does not
 # follow (it prints `1424953923781206.3` for the Appendix B tie vector). The
@@ -205,6 +205,10 @@ paste = "1"
 futures = "0.3"
 hashbrown = "0.17"
 arc-swap = "1.9"
+# Opens a secret file beneath a directory without a second path resolution, so
+# `base_dir` containment cannot be raced by a symlink swap. No `unsafe` in our
+# crates: the syscalls (`openat2` with `RESOLVE_BENEATH`) live in the crate.
+cap-std = "4.0.3"
 # Exhaustive scheduler for a tiny model of the generation / snapshot
 # pairing. Dev-only, and only compiled when a crate enables `--cfg loom`.
 loom = "0.7"
@@ -240,7 +244,7 @@ hmac = "0.13"
 p256 = { version = "0.14.0", features = ["ecdsa", "pem", "pkcs8"] }
 # Limitador's default feature enables Redis; the embedded limiter needs only
 # its in-memory store.
-limitador = { version = "0.14.1", default-features = false }
+limitador = { version = "0.15.0", default-features = false }
 # Limitador's own CEL parser, a different major than the `cel` PDP, so the
 # limiter validates its expressions exactly as Limitador will evaluate them.
 limitador-cel = { package = "cel", version = "0.12.0" }
@@ -253,13 +257,13 @@ limitador-cel = { package = "cel", version = "0.12.0" }
 # The keys are package names, which still carry the engine's previous naming.
 # Renaming them is a manifest change across every crate and lands separately, so
 # that the import stays a move and the rename stays a rename.
-praxis-policy-core = { path = "crates/ppe-core", version = "0.7.0", default-features = false }
-praxis-policy-orchestration = { path = "crates/ppe-orchestration", version = "0.7.0" }
-praxis-policy-apl-core = { path = "crates/ppe-apl-core", version = "0.7.0" }
-praxis-policy-apl-cmf = { path = "crates/ppe-apl-cmf", version = "0.7.0", default-features = false }
-praxis-policy-apl-runtime = { path = "crates/ppe-apl-runtime", version = "0.7.0", default-features = false }
-praxis-policy-builtins = { path = "crates/builtins", version = "0.7.0", default-features = false }
-praxis-policy = { path = "crates/ppe", version = "0.7.0" }
+praxis-policy-core = { path = "crates/ppe-core", version = "0.8.0", default-features = false }
+praxis-policy-orchestration = { path = "crates/ppe-orchestration", version = "0.8.0" }
+praxis-policy-apl-core = { path = "crates/ppe-apl-core", version = "0.8.0" }
+praxis-policy-apl-cmf = { path = "crates/ppe-apl-cmf", version = "0.8.0", default-features = false }
+praxis-policy-apl-runtime = { path = "crates/ppe-apl-runtime", version = "0.8.0", default-features = false }
+praxis-policy-builtins = { path = "crates/builtins", version = "0.8.0", default-features = false }
+praxis-policy = { path = "crates/ppe", version = "0.8.0" }
 # Unpublished, so path only.
 praxis-policy-test-utils = { path = "tests/utils" }
 praxis-policy-plugin-audit-logger = { path = "reference/plugins/audit-logger" }

@@ -36,7 +36,9 @@
 //
 // A few examples are also run, not only loaded. `llm_request.rs` evaluates
 // the blocks marked `<!-- evaluate: llm-tool-allowlist -->` with the builtin
-// PDPs; the marker does not change how this file validates them.
+// PDPs, and `basic_recipe.rs` sends a Basic credential through the block
+// marked `<!-- evaluate: basic-htpasswd -->`. Neither marker changes how this
+// file validates the block.
 
 #![allow(
     missing_docs,
@@ -56,6 +58,8 @@ use praxis_policy_apl_core::{
 use praxis_policy_apl_runtime::merge_attribute_docs;
 use praxis_policy_core::config::parse_config;
 
+#[cfg(feature = "basic")]
+mod basic_recipe;
 #[cfg(all(feature = "opa", feature = "cel"))]
 mod llm_request;
 

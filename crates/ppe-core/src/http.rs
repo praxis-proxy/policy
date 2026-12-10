@@ -140,6 +140,23 @@ const SAFE_HEADERS: &[&str] = &[
     "x-request-id",
 ];
 
+/// Whether [`HttpRequest`]'s `Debug` output prints the value of `header`.
+///
+/// A caller that writes a credential under an operator-chosen header name
+/// checks it here, at config load, so the value is never printed.
+///
+/// ```
+/// use praxis_policy_core::http::header_shown_in_debug;
+///
+/// assert!(header_shown_in_debug("X-Request-Id"));
+/// assert!(!header_shown_in_debug("authorization"));
+/// ```
+pub fn header_shown_in_debug(header: &str) -> bool {
+    SAFE_HEADERS
+        .iter()
+        .any(|safe| safe.eq_ignore_ascii_case(header))
+}
+
 impl std::fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct RedactedHeaders<'a>(&'a HeaderMap);
@@ -156,7 +173,7 @@ impl std::fmt::Debug for HttpRequest {
 
         impl fmt::Debug for RedactedEntry<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if SAFE_HEADERS.contains(&self.0.as_str()) {
+                if header_shown_in_debug(self.0.as_str()) {
                     let val = self
                         .1
                         .get(self.0)
@@ -365,6 +382,8 @@ pub struct HttpResponse {
     /// Response body, already bounded by the request's
     /// `max_response_bytes`.
     pub body: Bytes,
+
+    attempts: u32,
 }
 
 impl HttpResponse {
@@ -377,6 +396,7 @@ impl HttpResponse {
             status,
             headers: HeaderMap::new(),
             body,
+            attempts: 1,
         }
     }
 
@@ -389,6 +409,17 @@ impl HttpResponse {
     #[must_use]
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Number of transport attempts used to obtain this response.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub(crate) const fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
         self
     }
 
@@ -488,6 +519,12 @@ pub enum HttpTransportError {
     /// The connection was established but the exchange failed.
     Io(String),
 
+    /// A `401` arrived but its body failed to read.
+    ///
+    /// Kept apart from [`Self::Io`] so a caller still sees the refusal and
+    /// can retire the credential it sent.
+    UnauthorizedIo(String),
+
     /// The request could not be formed — an unparseable URL, an illegal
     /// header. Always a bug or a configuration error, never transient.
     InvalidRequest(String),
@@ -495,6 +532,17 @@ pub enum HttpTransportError {
     /// The response body exceeded the request's ceiling. The body is
     /// discarded rather than truncated.
     ResponseTooLarge {
+        /// Bytes seen before the read was abandoned.
+        actual: usize,
+        /// The ceiling that was exceeded.
+        limit: usize,
+    },
+
+    /// A `401` arrived with a body over the request's ceiling.
+    ///
+    /// Kept apart from [`Self::ResponseTooLarge`] so a caller still sees the
+    /// refusal and can retire the credential it sent.
+    UnauthorizedResponseTooLarge {
         /// Bytes seen before the read was abandoned.
         actual: usize,
         /// The ceiling that was exceeded.
@@ -537,7 +585,9 @@ impl HttpTransportError {
             Self::Timeout | Self::Io(_) => true,
             // Definitely delivered and answered — we just refused to
             // buffer the answer.
-            Self::ResponseTooLarge { .. } => true,
+            Self::ResponseTooLarge { .. }
+            | Self::UnauthorizedIo(_)
+            | Self::UnauthorizedResponseTooLarge { .. } => true,
         }
     }
 }
@@ -548,10 +598,15 @@ impl fmt::Display for HttpTransportError {
             Self::Timeout => write!(f, "request timed out"),
             Self::Connect(m) => write!(f, "connection failed: {m}"),
             Self::Io(m) => write!(f, "transport error: {m}"),
+            Self::UnauthorizedIo(m) => write!(f, "transport error after a 401: {m}"),
             Self::InvalidRequest(m) => write!(f, "malformed request: {m}"),
             Self::ResponseTooLarge { actual, limit } => write!(
                 f,
                 "response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
+            ),
+            Self::UnauthorizedResponseTooLarge { actual, limit } => write!(
+                f,
+                "401 response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
             ),
             Self::Rejected(m) => write!(f, "request refused by the host: {m}"),
         }

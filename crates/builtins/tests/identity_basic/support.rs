@@ -243,6 +243,31 @@ impl Drop for UserYamlFile {
     }
 }
 
+/// A temporary directory removed, with its contents, when its guard drops.
+pub struct TempDir {
+    path: std::path::PathBuf,
+}
+
+impl TempDir {
+    /// Create a uniquely named directory whose name starts with `prefix`.
+    pub fn create(prefix: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    /// The directory's path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// A YAML backend config over a fixture path, with a coherent refresh and
 /// ceiling.
 pub fn user_file_config_for(
@@ -303,6 +328,14 @@ pub fn cost_profile_of(line: &str) -> praxis_policy_builtins::plugins::identity_
 /// A credential carrying `plaintext` as its password.
 pub fn password(plaintext: &str) -> BasicCredential {
     let encoded = b64(format!("u:{plaintext}").as_bytes());
+    extract_and_decode_with(&format!("Basic {encoded}"), CEILING, usize::MAX)
+        .expect("the fixture credential decodes")
+}
+
+/// A credential for `user_id`, for a directory lookup that reads only the
+/// user-id.
+pub fn user(user_id: &str) -> BasicCredential {
+    let encoded = b64(format!("{user_id}:pw").as_bytes());
     extract_and_decode_with(&format!("Basic {encoded}"), CEILING, usize::MAX)
         .expect("the fixture credential decodes")
 }
@@ -388,6 +421,61 @@ pub async fn resolve_with_payload(
     let ext = Extensions::default();
     let mut ctx = PluginContext::default();
     <BasicIdentityResolver as HookHandler<IdentityHook>>::handle(resolver, payload, &ext, &mut ctx)
+        .await
+}
+
+/// The verification service URL the HTTP backend tests are served at.
+pub const VERIFY_URL: &str = "https://verify.example/v1/basic";
+
+/// A config block naming the HTTP backend, with `provider` merged over the
+/// URL.
+pub fn http_block(provider: serde_json::Value) -> serde_json::Value {
+    let mut merged = serde_json::json!({ "kind": "http", "url": VERIFY_URL });
+    if let (Some(base), serde_json::Value::Object(extra)) = (merged.as_object_mut(), provider) {
+        base.extend(extra);
+    }
+    serde_json::json!({
+        "realm": "ops",
+        "credential": { "kind": "header", "name": "Authorization" },
+        "provider": merged,
+    })
+}
+
+/// A fake verification service answering `status` and `body` to every call.
+pub fn verify_service(
+    status: u16,
+    body: &str,
+) -> std::sync::Arc<praxis_policy_core::http_testing::FakeTransport> {
+    std::sync::Arc::new(praxis_policy_core::http_testing::FakeTransport::new().json(
+        "verify.example",
+        status,
+        body,
+    ))
+}
+
+/// Run the resolver against `value` in `Authorization`, with `transport` as
+/// the host's HTTP transport.
+pub async fn resolve_over_http(
+    resolver: &praxis_policy_builtins::plugins::identity_basic::BasicIdentityResolver,
+    value: &str,
+    transport: std::sync::Arc<praxis_policy_core::http_testing::FakeTransport>,
+) -> praxis_policy_core::hooks::trait_def::PluginResult<praxis_policy_core::identity::IdentityPayload>
+{
+    use praxis_policy_builtins::plugins::identity_basic::BasicIdentityResolver;
+    use praxis_policy_core::context::PluginContext;
+    use praxis_policy_core::hooks::payload::Extensions;
+    use praxis_policy_core::hooks::trait_def::HookHandler;
+    use praxis_policy_core::identity::{IdentityHook, IdentityPayload, TokenSource};
+
+    let payload = IdentityPayload::new("", TokenSource::Basic).with_headers(
+        std::collections::HashMap::from([("authorization".to_owned(), value.to_owned())]),
+    );
+    let ext = Extensions {
+        http_transport: praxis_policy_core::host::HttpTransportSlot::installed(transport),
+        ..Default::default()
+    };
+    let mut ctx = PluginContext::default();
+    <BasicIdentityResolver as HookHandler<IdentityHook>>::handle(resolver, &payload, &ext, &mut ctx)
         .await
 }
 
