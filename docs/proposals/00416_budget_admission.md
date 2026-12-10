@@ -70,6 +70,12 @@ read-failure policy
 [#1682](https://github.com/praxis-proxy/praxis/issues/1682),
 [#1683](https://github.com/praxis-proxy/praxis/issues/1683)).
 
+It implements the gateway side of the approved
+[ODH-ADR-0001 Tokenomics][adr] admission contract: Praxis passes the
+identity it already resolved and the requested resource to the Metering
+Service's crate, and acts on the returned state — no policy resolution,
+no cost computation, no key names in the proxy.
+
 The metering service budgets on four identity dimensions — `user`,
 `groups`, `organization`, `tenant`, the field set of its `Identity` struct —
 and both the admission read and the usage event are keyed on them. An
@@ -85,13 +91,13 @@ Neither is visible until a budget silently never fires.
 | Configuration | plugin-local bindings over capability-gated attributes; no new engine surface (the limitador pattern, [00134](00134_limitador-rate-limit-plugin.md)) | [Plugin](#the-plugin) |
 | Hook point | `cmf.llm_input`; per upstream call; after auth and rate limiting, made explicit by a `run(budget)` step | [Hook point](#hook-point) |
 | Identity dimensions | `subject.id`, `subject.teams`, candidates for `organization`; every auth mode through the shared claim mapper | [Identity dimensions](#identity-dimensions) |
-| Tenant | the document's `tenant.id` (the tenancy model, [00317](https://github.com/praxis-proxy/policy/pull/411)); never a binding; budget enforcement requires a tenant-bound document | [Plugin](#the-plugin) |
+| Tenant | the document's `tenant.id` (the tenancy model, [00317](https://github.com/praxis-proxy/policy/pull/411)) — the ADR's "gateway configuration"; never a binding; budget enforcement requires a tenant-bound document | [Plugin](#the-plugin) |
 | Resource dimensions | model and provider read from the call's own payload; provider is gateway knowledge, never client-echoed | [Resource dimensions](#resource-dimensions) |
 | Normalization | trim only; byte-exact matching; one function, one shared fixture | [Normalization](#normalization) |
 | Continuity | the read hands the host the exact values it used; the event carries them verbatim | [Continuity](#continuity) |
 | Unattributable traffic | tenant-scoped read, never unbudgeted; missing dimensions explicit and counted | [Unattributable and missing dimensions](#unattributable-and-missing-dimensions) |
-| `over` | admits (soft overage); the signal is not client-influenceable | [Enforcement](#enforcement) |
-| Read failure | fail-closed default, both modes configurable | [Read-failure policy](#read-failure-policy) |
+| `over` | forwards with `x-praxis-over-budget: true`; soft versus hard is the budget policy owner's call, never the gateway's | [Enforcement](#enforcement) |
+| Read failure | configurable fail-open or fail-closed; the default is the ADR's open question 1 | [Read-failure policy](#read-failure-policy) |
 | Flag staleness | no TTL; valid until the service rewrites | [Staleness](#staleness) |
 | Key layout | the crate's, never reimplemented here | [The crate](#the-crate) |
 
@@ -154,11 +160,13 @@ results most-restrictive — "no metering key literal in the workspace"
 holds by construction. The tenant key is always built; user and
 organization keys only when present, so a request with no user and no
 groups still produces a tenant-scoped read, provided the document is
-tenant-bound. `Over` is not a denial — the service's `OverageState`
-writes `over` for soft overage, which "keeps admitting with the
-over-budget signal". No normalization: identity names are interpolated
-verbatim; the contract is ours, below. Flags carry no TTL: a flag means
-"the service's last write".
+tenant-bound. `Over` is not a denial — `over` is written only for budget
+policies configured with soft overage, and hard enforcement writes `deny`
+([ADR, admission contract][adr-contract]). The crate applies no
+normalization; escaping is its concern — "a name containing a separator or
+wildcard cannot address another identity's state"
+([ADR, admission read][adr-read]) — and the normalization contract is
+ours, below. Flags carry no TTL: a flag means "the service's last write".
 
 ## Dependency
 
@@ -176,14 +184,21 @@ engine's existing valkey connection layer
 provides pooling, `rediss://` TLS, auth, and `tokio::time::timeout`
 around connection acquisition and command execution. A configured
 datastore connection is precedented: `elicitation_ciba` and the DPoP
-replay guard both hold one via `FactoryContext`. The store connection
-reuses the `session_store` reference kind, so it is governed exactly as
-CIBA's correlation store is (the [tenancy inventory](https://github.com/praxis-proxy/policy/pull/411)'s row 16): in a
-tenant-bound document the endpoint must be within
-`tenant.trusted.endpoints`, authority form. No new inventory row is needed
-while the plugin reuses that kind; if it ever grows a reference kind of
-its own, the row lands in the same change, per the inventory's process
-rule.
+replay guard both hold one via `FactoryContext`. The adapter uses the
+layer's pool, TLS and timeouts only — never its key prefixing or hashed
+key schema: the crate's keys must reach the store verbatim, or every read
+misses and silently reads as "no budget applies".
+
+The connection is its own standalone block, not the `session_store`
+reference. The ADR's store is the Metering Service's Redis, read with the
+shared read-only secret the AI Gateway controller mounts into the tenant's
+Praxis deployment ([ADR, enablement][adr-enablement]); the session store
+is PPE's read-write taint store, and the two must not share a connection.
+The standalone endpoint is a new reference kind for the tenancy model's
+inventory — the admission scan already catches its `redis(s)://` form in
+`plugins[].config`, and per the inventory's process rule its row lands in
+the same change. No key prefix applies: the crate's keys already carry
+the tenant.
 
 The plugin is written against an engine-owned trait, never the crate
 directly, with an in-tree in-memory stub so the behaviour below is
@@ -237,22 +252,14 @@ inference.
 ## The plugin
 
 `crates/builtins/src/plugins/budget/`, mirroring `plugins/quota/`. The
-factory refuses `mode != sequential` and any `on_error` that would admit
-an unchecked request (the ratelimit factory pattern); the hook point is
-registered from code, so the operator's `hooks:` list is documentation,
-not a lever (also quota's pattern).
+factory refuses `mode != sequential`; the hook point is registered from
+code, so the operator's `hooks:` list is documentation, not a lever
+(quota's pattern).
 
 <!-- validate: fragment -->
 ```yaml
 tenant:                                # the tenancy model (00317) — in review
   id: team-alpha                       # budget enforcement requires this section
-global:
-  session_store:
-    kind: valkey
-    endpoint: valkey.metering.svc:6379
-    tls: true
-    connect_timeout_ms: 250
-    command_timeout_ms: 500
 
 plugins:
   - name: budget
@@ -261,15 +268,19 @@ plugins:
     capabilities: [read_subject, read_claims, read_metadata]
     mode: sequential
     config:
-      connection: session_store        # the elicitation/ciba idiom
+      connection:                      # the Metering Service's Redis, not the session store
+        endpoint: valkey.metering.svc:6379
+        tls: true
+        username: praxis-ro
+        password: { file: /var/run/secrets/metering-redis/password }  # the shared read-only secret
+        command_timeout_ms: 250
       identity:
         user: subject.id               # the default
         groups: subject.teams          # the default
         organization:                  # candidates — resolved in order
-          - claim.org_id
+          - claim.org_id               # the default (the ADR's org_id claim)
           - metadata.directory.organization
       on_error: deny
-      on_over: allow
       on_missing_dimension: deny       # a missing model or provider denies
 
 routes:
@@ -283,13 +294,12 @@ routes:
 
 | Field | Type | Default | Optionality | Meaning |
 |---|---|---|---|---|
-| `connection` | `session_store` or a standalone valkey block | — | required | the flag store's connection |
+| `connection` | a valkey block — `endpoint`, `tls`, `username`, `password` (`{env}` or `{file}`), timeouts | — | required | the Metering Service's Redis, read with the shared read-only secret; no key prefix |
 | `identity.user` | source ref or candidate list | `subject.id` | optional | overridable — e.g. `[subject.id, client.client_id]` so service-account traffic attributes to the client |
-| `identity.groups` | source ref or candidate list | `subject.teams` | optional | the groups binding |
-| `identity.organization` | candidate list | `[]` | optional | absent unless a candidate resolves; spans claims and fetched metadata |
-| `on_error` | `deny` \| `allow` | `deny` | optional | a read error follows this mode |
-| `on_over` | `deny` \| `allow` | `allow` | optional | `over` is soft overage; `deny` makes it terminal |
-| `on_missing_dimension` | `deny` \| `allow` | `deny` | optional | a missing resource dimension, or a missing or rejected identity candidate beyond the defaults |
+| `identity.groups` | source ref or candidate list | `subject.teams` | optional | the groups binding; plain names, never org-qualified |
+| `identity.organization` | candidate list | `[claim.org_id]` | optional | absent unless a candidate resolves; spans claims and fetched metadata |
+| `on_error` | `deny` \| `allow` | `deny` | optional | a failed read follows this mode — see [Read-failure policy](#read-failure-policy) |
+| `on_missing_dimension` | `deny` \| `allow` | `deny` | optional | a missing resource dimension; never applies to identity |
 
 The identity dimensions are read from the settled, capability-gated
 context through these bindings — the limitador pattern ([00134](00134_limitador-rate-limit-plugin.md)): a binding
@@ -319,7 +329,11 @@ this plugin without a `tenant:` section fails the load — the
 factory sees only the plugin's own block). Without a tenant there is no
 tenant key material, and unattributable must never become unbudgeted; and
 because `tenant.id` is constrained at load to the RFC 1123 subdomain
-shape, it can never reach `normalize()` rejectably.
+shape, it can never reach `normalize()` rejectably. It is also the one
+string the ADR requires to be "identical in the Redis key prefix, the
+event's `identity.tenant`, and the filter configuration"
+([ADR, open question 8][adr-oq]): the read takes it from `tenant.id`, and
+the host stamps the event from the same value.
 
 ## Identity dimensions
 
@@ -339,13 +353,22 @@ exist"), with no per-mode code:
 | Kubernetes TokenReview | `status.user.username` | `status.user.groups` | `extra` field, if populated |
 
 A field with no dedicated slot — `organization` is the usual case — lands
-in `subject.claims`, reachable as `claim.<name>`. `organization` gets no
-default binding because no researched provider has a convention for it,
-and a guessed claim name is the silent mis-attribution this area exists
-to prevent: traffic keyed against an org budget nobody configured reads
-as absent and fails open. The third source is fetched metadata — a
-`metadata/http` directory lookup keyed on the settled identity, [00215](00215_http-external-metadata-pip.md)'s
+in `subject.claims`, reachable as `claim.<name>`. The organization
+binding defaults to `claim.org_id`: the ADR resolves the organization
+"from OIDC claims (`org_id`)", and in the AI Grid shared-OIDC model each
+token carries exactly one `org_id` ([ADR, group and organization
+scoping][adr-scoping]). Where the claim is absent — vanilla deployments
+without AI Grid organizations — the dimension is absent and no
+organization key is read. Further candidates extend the default; the
+third source is fetched metadata — a `metadata/http` directory lookup
+keyed on the settled identity, [00215](00215_http-external-metadata-pip.md)'s
 own use case.
+
+Groups pass as plain names, exactly as received from the token. The ADR
+keeps the identity's groups unqualified, and qualifying a group key with
+its organization (`{org}/{name}`) is the crate's job, from the
+organization it already receives ([ADR, group and organization
+scoping][adr-scoping]) — the plugin never qualifies a name itself.
 
 ## Resource dimensions
 
@@ -416,19 +439,25 @@ Missing is explicit, never accidental: an omitted dimension changes the
 resource hash, and a hash nobody budgeted reads as `allow` — the
 silent-unlimited failure this design exists to prevent.
 
-- **Decision.** A request missing `user`, `groups` or `organization` is
+- **Identity.** A request missing `user`, `groups` or `organization` is
   admitted to a tenant-scoped read — the crate builds the tenant key
   unconditionally, so such traffic is enforced against the tenant budget
-  rather than escaping budgeting. Not an error for authenticated traffic;
-  anonymous traffic is not blocked by default.
-- **Behaviour.** `on_missing_dimension: deny` is the default, with stable
+  rather than escaping budgeting. Missing identity never denies: it is the
+  ADR's normal case (keys are built only for the dimensions present), not
+  an error for authenticated traffic, and anonymous traffic is not
+  blocked by default. A missing or rejected identity dimension is counted
+  (`budget.attribution_incomplete`).
+- **Resource.** `on_missing_dimension: deny` is the default, with stable
   code `budget.resource_missing`; `allow` is the explicit operator choice
-  for deployments that accept dimensionless budgeting. Both are counted:
-  the read outcome reports missing and rejected dimensions, and the
-  plugin raises rate-limited alarms (`budget.attribution_incomplete`,
-  `budget.resource_incomplete`, via `IntervalLog`) so a misconfigured IdP
-  cannot produce a log storm. Counting itself is host-side — this
-  workspace has no metrics facility.
+  for deployments that accept dimensionless budgeting — and counted the
+  same way (`budget.resource_incomplete`). The ADR's resource map is a
+  contract — "Praxis therefore resolves one canonical resource map per
+  model" ([ADR, admission contract][adr-contract]) — so a call that cannot
+  produce it is refused rather than keyed against a hash nobody wrote.
+- **Signalling.** The read outcome reports missing and rejected
+  dimensions; the alarms are rate-limited via `IntervalLog` so a
+  misconfigured IdP cannot produce a log storm. Counting itself is
+  host-side — this workspace has no metrics facility.
 
 ## Enforcement
 
@@ -436,11 +465,17 @@ silent-unlimited failure this design exists to prevent.
   stable codes — `budget.exhausted`, `budget.backend_unavailable`,
   `budget.egress_denied`, `budget.resource_missing` — distinguishable
   from rate limiting by code ([#1678](https://github.com/praxis-proxy/praxis/issues/1678)).
-- **`over`** allows by default (`on_over: allow`), carrying the signal as
-  plugin metadata and a decision-log record, never as a client-influenceable
-  header. The signal derives from the store read and the plugin accepts no
-  client hints, which is [#1679](https://github.com/praxis-proxy/praxis/issues/1679)'s non-spoofability. `on_over: deny` makes
-  it terminal for operators who want hard stops.
+- **`over`** forwards the call with `x-praxis-over-budget: true`, as the
+  ADR's admission contract prescribes; the plugin reports the state on its
+  result, and the host writes the header upstream and on the response
+  ([ADR, inference flow][adr-flow]). Whether a budget is soft or hard is
+  decided by its policy in the Metering Service — `over` is only ever
+  written for soft overage — so the gateway has no knob to reinterpret
+  it. Any client-supplied `x-praxis-over-budget` is stripped before
+  injection, so the signal derives only from the store read: the plugin
+  accepts no client hints, which is
+  [#1679](https://github.com/praxis-proxy/praxis/issues/1679)'s
+  non-spoofability.
 - **Mid-loop denial** ([#1680](https://github.com/praxis-proxy/praxis/issues/1680)): the violation halts the chain at that
   round's `cmf.llm_input`; presenting it as a terminal response rather
   than a truncated stream is the host's half. PPE supplies the violation,
@@ -449,11 +484,17 @@ silent-unlimited failure this design exists to prevent.
 
 ## Read-failure policy
 
-- **Default: `on_error: deny`.** A fail-open gateway turns a metering
-  outage into unbounded spend, and the admission read is the only
-  synchronous budget call — a degraded store already degrades the request
-  path, so closing adds one denial while opening silently removes
-  enforcement ([#1681](https://github.com/praxis-proxy/praxis/issues/1681)). `allow` is available and both modes are tested.
+- **Fail mode.** Both modes are configurable and tested. The ADR leaves
+  the default open — "fail-open risks unbounded spend during an outage,
+  fail-closed turns a metering outage into an inference outage" — and
+  notes that treating the metering plane as cost control rather than a
+  security boundary argues for fail-open plus alerting
+  ([ADR, open question 1][adr-oq]). This proposal ships `on_error: deny`
+  pending that decision ([#1681](https://github.com/praxis-proxy/praxis/issues/1681)).
+  The ADR also fixes who sets it: the AI Gateway controller renders the
+  fail-open/fail-closed choice and timeout into each tenant's admission
+  configuration ([ADR, enablement][adr-enablement]), and per-tenant
+  annotations may override only those two ([ADR, open question 7][adr-oq]).
 - **Absence versus error** ([#1682](https://github.com/praxis-proxy/praxis/issues/1682)): an all-keys-miss read is a successful
   `Allowed` — the service's no-budget design — and must not increment a
   failure counter. A transport or timeout error follows `on_error` and
@@ -471,14 +512,19 @@ silent-unlimited failure this design exists to prevent.
 ## Staleness
 
 Flags carry no TTL and are valid until the service rewrites them — on
-ingest, renewal and reconciliation. Accepted by decision: the gateway
-neither bounds nor exposes flag age. A budget exhausted between two loop
-rounds denies the next round only after the service has processed the
-usage event — the window is the service's processing lag, not a
-configurable bound. If recompute never runs — events lost, the service
-down — the last-written flag persists indefinitely; the all-keys-missed
-detector does not cover this, because a stale flag is a hit, not a miss.
-This closes [#1683](https://github.com/praxis-proxy/praxis/issues/1683)'s staleness question for the gateway side.
+ingest, renewal and reconciliation. This is the ADR's accepted overshoot:
+"a flag reflects the state as of the last accounted event", bounded by
+usage-event pipeline latency ([ADR, overshoot][adr-overshoot]). A budget
+exhausted between two loop rounds denies the next round only after the
+service has processed the usage event. If the Metering Service stalls,
+flags freeze at their last values; the ADR leaves open whether Praxis
+should treat an unexpectedly old flag as unknown
+([ADR, open question 4][adr-oq]), but the crate exposes no flag age, so
+the gateway serves what it reads — staleness is detected by the
+Metering Service's flag-recompute-age alert, not by the proxy. The
+all-keys-missed detector does not cover this case, because a stale flag
+is a hit, not a miss; the service's full republish on startup and Redis
+reconnect is what keeps a flushed store from reading as "unlimited".
 
 ## Continuity
 
@@ -486,9 +532,14 @@ The values a call's read keyed on are handed to the host with the
 decision — the plugin's report — and the usage event carries them
 verbatim. There is no second resolution at emission ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)'s "a call's
 event identity is the identical value used for its admission read"); the
-resource dimensions of the same call ride the same hand-off. A loop's
-rounds re-read the settled context, and identity settles once in the
-executor, so rounds cannot drift.
+resource dimensions of the same call ride the same hand-off. This is the
+ADR's read/write pairing: "the map Praxis passes to the crate at
+admission must be the same map it emits in the usage event — … any
+divergence reads as an absent flag and fails open"
+([ADR, admission contract][adr-contract]); the event itself is the
+host's OTEL log record ([ADR, consumption emission][adr-emission]). A
+loop's rounds re-read the settled context, and identity settles once in
+the executor, so rounds cannot drift.
 
 Upstream projection needs no new vocabulary either: the assertions source
 grammar already covers `subject.id`, `subject.teams` and `claim.<name>`,
@@ -533,7 +584,8 @@ name containing a comma would forge an extra group in the comma-separated
 | Normalization exists in exactly one function ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the plugin's `normalize()` is the sole entry; the fixture asserts it |
 | The same inputs produce the same key material on both sides ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the published fixture, asserted in-tree |
 | A denied request returns 429 with a documented, distinguishable shape ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | integration case asserting code and `proto_error_code` |
-| A client cannot influence the over-budget signal ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | security suite: header and body attempts to set or override it |
+| A client cannot influence the over-budget signal ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | security suite: a client-supplied `x-praxis-over-budget` never reaches upstream, and an `over` read yields the header |
+| A missing identity dimension never denies | stub-backend test: an absent organization yields a tenant-scoped read, counted |
 | A mid-loop denial returns a terminal response, not a truncated stream ([#1660](https://github.com/praxis-proxy/praxis/issues/1660)) | host-side; PPE half proven by the violation carrying completed-round context |
 | Both fail modes configurable and tested; the default documented with rationale ([#1661](https://github.com/praxis-proxy/praxis/issues/1661)) | stub-backend tests for both modes; this proposal as the documented rationale |
 | Absent reads allow without incrementing a failure counter ([#1661](https://github.com/praxis-proxy/praxis/issues/1661)) | stub-backend test counting absent and error separately |
@@ -558,3 +610,13 @@ pub enum AdmissionError {
     CorruptState { key: String, value: String },
 }
 ```
+
+[adr]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md
+[adr-contract]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#admission-contract
+[adr-read]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#api-admission-read
+[adr-flow]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#inference-flow-admission-and-accounting
+[adr-enablement]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#enablement
+[adr-scoping]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#group-and-organization-scoping
+[adr-overshoot]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#overshoot
+[adr-emission]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#consumption-emission
+[adr-oq]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#open-questions
