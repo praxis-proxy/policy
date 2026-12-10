@@ -750,6 +750,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn clone_preserves_deadline_without_preserving_transport_authority() {
         let extensions = Extensions {
@@ -770,6 +771,7 @@ mod tests {
         assert!(extensions.http_transport.is_available());
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn reattaching_an_invocation_budget_never_extends_the_deadline() {
         let extensions = Extensions::default().with_invocation_deadline(Duration::from_millis(100));

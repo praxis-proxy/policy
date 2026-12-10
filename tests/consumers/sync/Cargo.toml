@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+# A plain synchronous host, outside the engine workspace's feature
+# unification. Its normal, build and dev graphs must not contain Tokio:
+# `make check-sync-consumer` builds it, runs it and queries `cargo tree`.
+
+[package]
+name = "policy-sync-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["crypto-rustcrypto"]
+crypto-rustcrypto = ["policy/crypto-rustcrypto"]
+fips = ["policy/fips"]
+
+[dependencies]
+policy = { package = "praxis-policy", path = "../../../crates/ppe", default-features = false }
+# `PdpResolver` is an `#[async_trait]` trait. The macro is runtime-agnostic.
+async-trait = "0.1.89"

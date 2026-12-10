@@ -35,6 +35,11 @@
 //! Register [`OcsfAuditFactory`] under [`KIND`] and declare the plugin with
 //! no `hooks:` to attach it as an audit sink. The event mapping lives in
 //! [`ocsf`], the chain and signature in [`emitter`] and [`sign`].
+//!
+//! The emitter writes on Tokio's blocking pool, so the plugin needs an async
+//! host and is compiled only with the `tokio` feature, which is on by default.
+
+#![cfg(feature = "tokio")]
 
 pub mod config;
 pub mod emitter;

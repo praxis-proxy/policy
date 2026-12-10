@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::time::timeout;
-use tokio_util::task::AbortOnDropHandle;
+pub use praxis_policy_orchestration::Background;
+use praxis_policy_orchestration::{Escaped, Task, contain, timeout};
 use tracing::{error, warn};
 
 use crate::audit::AttachedSink;
@@ -116,20 +116,23 @@ enum ContainedOutcome {
     Lost,
 }
 
-/// Timeout the invoke, and catch a panic, by running it on a task.
+/// Timeout the invoke, and catch a panic, through the orchestration
+/// primitives: on a task under Tokio, inline otherwise.
 ///
 /// Serial and audit used to `.await` the handler inline. A panic then
 /// left `on_error` unconsulted and skipped later audit plugins. Concurrent
 /// already contained panics via `JoinError::is_panic`; this is the same
 /// containment for the other awaited phases.
 ///
-/// The payload is cloned into the task because `tokio::spawn` needs
+/// The payload is cloned into the task because a spawned task needs
 /// `'static`. Concurrent already cloned; serial, transform, and audit
 /// now match it. Audit used to take `&payload` and spawn nothing.
 ///
-/// The join handle aborts on drop. If the request is cancelled (timeout,
+/// Under Tokio the task aborts on drop. If the request is cancelled (timeout,
 /// disconnect, shutdown) the plugin task is cancelled instead of running
-/// detached until its inner timeout fires.
+/// detached until its inner timeout fires. Inline, the call cannot be
+/// interrupted: it runs to completion and a result past the budget is a
+/// timeout, so `on_error` still decides and a late allow is never applied.
 ///
 /// `sink_wait` is the time the plugin spent blocked on audit sinks while
 /// recording an effect. It is added to the deadline, so the budget covers only
@@ -142,47 +145,22 @@ async fn invoke_contained(
     timeout_dur: Duration,
     sink_wait: SinkWait,
 ) -> ContainedOutcome {
-    let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-        let result = timeout_excluding(
+    let contained = contain(async move {
+        let result = timeout(
             timeout_dur,
-            &sink_wait,
+            || sink_wait.total(),
             handler.invoke(&*payload, &extensions, &mut ctx),
         )
         .await;
         (result, ctx)
-    }));
-    match handle.await {
+    })
+    .await;
+    match contained {
         Ok((Ok(Ok(value)), ctx)) => ContainedOutcome::Success(value, ctx),
         Ok((Ok(Err(err)), ctx)) => ContainedOutcome::Error(err, ctx),
         Ok((Err(_), ctx)) => ContainedOutcome::Timeout(ctx),
-        Err(join) => {
-            if join.is_panic() {
-                ContainedOutcome::Panic(join.to_string())
-            } else {
-                ContainedOutcome::Lost
-            }
-        },
-    }
-}
-
-/// Run `fut` for `budget`, not counting time added to `excluded` meanwhile.
-///
-/// The deadline is re-read each time it passes, so time reported while the
-/// future runs pushes it out.
-async fn timeout_excluding<F: std::future::Future>(
-    budget: Duration,
-    excluded: &SinkWait,
-    fut: F,
-) -> Result<F::Output, tokio::time::error::Elapsed> {
-    let start = tokio::time::Instant::now();
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        let deadline = start + budget + excluded.total();
-        match tokio::time::timeout_at(deadline, &mut fut).await {
-            Ok(out) => return Ok(out),
-            Err(elapsed) if start + budget + excluded.total() <= deadline => return Err(elapsed),
-            Err(_) => {},
-        }
+        Err(Escaped::Panicked(message)) => ContainedOutcome::Panic(message),
+        Err(Escaped::Cancelled(_)) => ContainedOutcome::Lost,
     }
 }
 
@@ -347,7 +325,7 @@ impl PipelineResult {
 /// need to ensure tasks have finished (tests, graceful shutdown,
 /// audit flush).
 pub struct BackgroundTasks {
-    tasks: Vec<(String, tokio::task::JoinHandle<()>)>,
+    tasks: Vec<(String, Task)>,
 }
 
 impl BackgroundTasks {
@@ -357,7 +335,7 @@ impl BackgroundTasks {
     }
 
     /// Create from a list of (`plugin_name`, handle) pairs.
-    fn from_handles(tasks: Vec<(String, tokio::task::JoinHandle<()>)>) -> Self {
+    fn from_handles(tasks: Vec<(String, Task)>) -> Self {
         Self { tasks }
     }
 
@@ -383,8 +361,8 @@ impl BackgroundTasks {
     /// ensure audit/logging tasks have flushed before proceeding.
     pub async fn wait_for_background_tasks(self) -> Vec<crate::error::PluginError> {
         let mut errors = Vec::new();
-        for (plugin_name, handle) in self.tasks {
-            if let Err(e) = handle.await {
+        for (plugin_name, task) in self.tasks {
+            if let Err(Escaped::Panicked(e) | Escaped::Cancelled(e)) = task.join().await {
                 errors.push(crate::error::PluginError::Execution {
                     plugin_name,
                     message: format!("background task panicked: {e}"),
@@ -579,7 +557,7 @@ impl Invocation<'_> {
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
-        task_tracker: &tokio_util::task::TaskTracker,
+        task_tracker: &Background,
     ) -> (
         PipelineResult,
         BackgroundTasks,
@@ -861,7 +839,7 @@ impl Executor {
             let view = sink.view(extensions);
             let call =
                 AssertUnwindSafe(sink.handler().handle(payload, &view, decisions)).catch_unwind();
-            match timeout(timeout_dur, call).await {
+            match timeout(timeout_dur, || Duration::ZERO, call).await {
                 Ok(Ok(())) => {},
                 Ok(Err(_panic)) => {
                     error!(
@@ -912,7 +890,7 @@ impl Executor {
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
-        task_tracker: &tokio_util::task::TaskTracker,
+        task_tracker: &Background,
     ) -> (PipelineResult, BackgroundTasks) {
         let invocation = self.for_invocation();
         let (result, tasks, _refused) = invocation
@@ -940,7 +918,7 @@ impl Executor {
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
-        task_tracker: &tokio_util::task::TaskTracker,
+        task_tracker: &Background,
     ) -> (
         PipelineResult,
         BackgroundTasks,
@@ -2064,9 +2042,12 @@ impl Executor {
 
     /// Spawn fire-and-forget handlers as background tasks.
     ///
-    /// Each handler runs in its own `tokio::spawn` — the pipeline does
-    /// not wait for them. Errors and timeouts are logged but have no
-    /// effect on the pipeline result.
+    /// Each handler runs detached on the Tokio runtime driving this call — the
+    /// pipeline does not wait for them. Errors and timeouts are logged but
+    /// have no effect on the pipeline result. With no runtime to detach onto,
+    /// the handler is skipped with a warning rather than run inline:
+    /// `initialize` already refuses such a config, so only an engine
+    /// initialized under Tokio and then invoked from a plain thread gets here.
     ///
     /// Returns the plugin name and join handle for each spawned task
     /// so they can be stored on `PipelineResult` for optional awaiting
@@ -2077,8 +2058,8 @@ impl Executor {
         payload: &dyn PluginPayload,
         extensions: &Extensions,
         ctx_table: &PluginContextTable,
-        task_tracker: &tokio_util::task::TaskTracker,
-    ) -> Vec<(String, tokio::task::JoinHandle<()>)> {
+        task_tracker: &Background,
+    ) -> Vec<(String, Task)> {
         if entries.is_empty() {
             return Vec::new();
         }
@@ -2116,14 +2097,17 @@ impl Executor {
                 f
             });
 
-            // Spawn through TaskTracker so `PolicyEngine::shutdown()`
-            // can drain in-flight fire-and-forget tasks before tearing
-            // down. The returned JoinHandle is the same shape as
-            // tokio::spawn's, so callers using BackgroundTasks still
-            // wait_for_background_tasks() over their own handles.
-            let handle = task_tracker.spawn(async move {
-                let result =
-                    timeout(dur, handler.invoke(&*owned_payload, &filtered, &mut ctx)).await;
+            // Spawn through the engine's `Background` so
+            // `PolicyEngine::shutdown()` can drain in-flight fire-and-forget
+            // tasks before tearing down, while callers holding
+            // BackgroundTasks can still wait_for_background_tasks().
+            let work = async move {
+                let result = timeout(
+                    dur,
+                    || Duration::ZERO,
+                    handler.invoke(&*owned_payload, &filtered, &mut ctx),
+                )
+                .await;
 
                 match result {
                     Ok(Ok(_)) => {}, // discard
@@ -2140,9 +2124,16 @@ impl Executor {
                         );
                     },
                 }
-            });
+            };
 
-            handles.push((plugin_name, handle));
+            match task_tracker.spawn(work) {
+                Ok(task) => handles.push((plugin_name, task)),
+                Err(_unstarted) => warn!(
+                    plugin = %plugin_name,
+                    "FIRE_AND_FORGET plugin not run: no Tokio runtime drives this call, or \
+                     blocking shutdown has begun, and running it inline would hold the caller"
+                ),
+            }
         }
 
         handles
@@ -2334,7 +2325,7 @@ mod tests {
     #[tokio::test]
     async fn test_executor_empty_entries() {
         let executor = Executor::default();
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
             value: "test".into(),
         });
@@ -2365,7 +2356,7 @@ mod tests {
             handler: forger,
         };
         let executor = Executor::default();
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
             value: "test".to_owned(),
         });
@@ -2433,7 +2424,7 @@ mod tests {
             ..Default::default()
         });
         let entry = concurrent_entry("mock", on_error, failure);
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
         let (result, _bg) = executor
             .execute(
@@ -2494,7 +2485,7 @@ mod tests {
             OnError::Fail,
             InjectedFailure::WrongType,
         );
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
         let (r, _bg) = executor
             .execute(
@@ -2552,6 +2543,7 @@ mod tests {
 
     // ---- timeout ----------------------------------------------------------
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_fail_halts_as_a_timeout() {
         let (r, _) = run_one(InjectedFailure::Hang, OnError::Fail).await;
@@ -2564,6 +2556,7 @@ mod tests {
         assert_eq!(v.plugin_name.as_deref(), Some("mock"));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_ignore_continues_but_is_recorded() {
         let (r, entry) = run_one(InjectedFailure::Hang, OnError::Ignore).await;
@@ -2572,6 +2565,7 @@ mod tests {
         assert!(!entry.plugin_ref.is_disabled());
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_concurrent_timeout_under_disable_continues_and_disables() {
         let (r, entry) = run_one(InjectedFailure::Hang, OnError::Disable).await;
@@ -2632,7 +2626,7 @@ mod tests {
             concurrent_entry("lenient", OnError::Ignore, InjectedFailure::Error),
             concurrent_entry("strict", OnError::Fail, InjectedFailure::Error),
         ];
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
         let (r, _bg) = executor
             .execute(&entries, payload, Extensions::default(), None, &tracker)
@@ -2656,7 +2650,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_pipeline_reports_no_background_tasks() {
         let executor = Executor::default();
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
         let (_r, bg) = executor
             .execute(&[], payload, Extensions::default(), None, &tracker)
@@ -2875,7 +2869,7 @@ mod audit_seam_tests {
         extensions: Extensions,
     ) -> PipelineResult {
         let executor = executor.for_invocation();
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let (mut result, _bg, refused) = executor
             .execute_audited(entries, payload, extensions, None, &tracker)
             .await;
@@ -3007,6 +3001,7 @@ mod audit_seam_tests {
     /// Only the first concurrent denial becomes the verdict. The others are
     /// still real objections, and each step carries its own reason rather than
     /// every branch pointing at whichever one happened to land first.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn every_concurrent_denial_keeps_its_own_reason() {
         let rec = Arc::new(Recorder::default());
@@ -3233,7 +3228,7 @@ mod audit_seam_tests {
             ..Default::default()
         })
         .with_effect_log(log.clone());
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         let (_r, bg) = executor
             .execute(
@@ -3257,6 +3252,7 @@ mod audit_seam_tests {
     /// A sink slow enough to eat the plugin's whole budget between them must
     /// not turn an act that succeeded into a timeout. The sinks only observe
     /// the act, so their latency cannot be what decides its outcome.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn time_spent_in_effect_sinks_is_not_charged_to_the_plugin() {
         struct SlowSink;
@@ -3270,6 +3266,51 @@ mod audit_seam_tests {
             }
         }
 
+        let (acted, result) = mint_through_slow_sinks(Arc::new(SlowSink)).await;
+
+        assert!(acted);
+        assert!(
+            result.continue_processing,
+            "the act succeeded, so the request must too: {:?}",
+            result.violation
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    #[test]
+    fn time_spent_in_effect_sinks_is_not_charged_on_the_calling_thread() {
+        struct BlockingSink;
+
+        #[async_trait]
+        impl AuditHandler for BlockingSink {
+            async fn handle(&self, _p: &dyn PluginPayload, _e: &Extensions, _d: &DecisionLog) {}
+
+            async fn on_effect(&self, _effect: &crate::effect::EffectRecord, _e: &Extensions) {
+                praxis_policy_orchestration::sleep(Duration::from_millis(600)).await;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let (acted, result) =
+            praxis_policy_orchestration::block_on(mint_through_slow_sinks(Arc::new(BlockingSink)));
+
+        assert!(acted);
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "the sinks outlast the plugin's budget on the executor's own clock"
+        );
+        assert!(
+            result.continue_processing,
+            "the act succeeded, so the request must too: {:?}",
+            result.violation
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    /// Run one acting plugin with a one-second budget past `slow`, whose
+    /// intent and outcome callbacks each stay inside the sink's own
+    /// one-second allowance.
+    async fn mint_through_slow_sinks(slow: Arc<dyn AuditHandler>) -> (bool, PipelineResult) {
         let acted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cfg = PluginConfig {
@@ -3287,16 +3328,14 @@ mod audit_seam_tests {
             plugin_ref: Arc::new(PluginRef::new(Arc::new(plugin()), cfg.clone())),
             handler: Arc::new(plugin()),
         };
-        // One second for the plugin, and two 600 ms sink callbacks (intent and
-        // outcome), each inside the sink's own one-second allowance.
         let executor = Executor::new(ExecutorConfig {
             timeout_seconds: 1,
             audit_timeout_milliseconds: 1_000,
             short_circuit_on_deny: true,
             ..Default::default()
         })
-        .with_audit_handlers(vec![sink(Arc::new(SlowSink))]);
-        let tracker = tokio_util::task::TaskTracker::new();
+        .with_audit_handlers(vec![sink(slow)]);
+        let tracker = crate::executor::Background::default();
         let (result, _bg) = executor
             .execute(
                 std::slice::from_ref(&entry),
@@ -3306,16 +3345,10 @@ mod audit_seam_tests {
                 &tracker,
             )
             .await;
-
-        assert!(acted.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(
-            result.continue_processing,
-            "the act succeeded, so the request must too: {:?}",
-            result.violation
-        );
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        (acted.load(std::sync::atomic::Ordering::SeqCst), result)
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn audit_timeout_bounds_effect_and_decision_callbacks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3364,12 +3397,14 @@ mod audit_seam_tests {
 
     /// Works for `before`, records an intent, then either acts at once or
     /// never finishes.
+    #[cfg(feature = "tokio")]
     struct PausingActor {
         cfg: PluginConfig,
         before: Duration,
         hang: bool,
     }
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl Plugin for PausingActor {
         fn config(&self) -> &PluginConfig {
@@ -3377,6 +3412,7 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl AnyHookHandler for PausingActor {
         async fn invoke(
@@ -3404,6 +3440,7 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     fn pausing_entry(before: Duration, hang: bool) -> HookEntry {
         let cfg = PluginConfig {
             name: "minter".into(),
@@ -3422,9 +3459,11 @@ mod audit_seam_tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[derive(Debug, Default)]
     struct NullLog;
 
+    #[cfg(feature = "tokio")]
     #[async_trait]
     impl crate::effect::DurableEffectLog for NullLog {
         async fn append(&self, _e: &crate::effect::EffectRecord) -> Result<(), Box<PluginError>> {
@@ -3435,6 +3474,7 @@ mod audit_seam_tests {
     /// The deadline passes while a sink is still running. That time is the
     /// sink's, so it is credited as it accrues rather than once the sink
     /// returns, which would be after the plugin was already cancelled.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_deadline_inside_a_slow_sink_is_pushed_out() {
         struct SlowSink;
@@ -3462,7 +3502,7 @@ mod audit_seam_tests {
                 Box::new(P("in".into())),
                 Extensions::default(),
                 None,
-                &tokio_util::task::TaskTracker::new(),
+                &crate::executor::Background::default(),
             )
             .await;
 
@@ -3473,6 +3513,7 @@ mod audit_seam_tests {
     /// A plugin cancelled between intent and outcome leaves an orphaned
     /// intent, and recovery has to be free to reconcile it. Its key closes
     /// when the invocation ends rather than staying open until a restart.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_act_releases_its_key() {
         let executor = Executor::new(ExecutorConfig {
@@ -3486,7 +3527,7 @@ mod audit_seam_tests {
                 Box::new(P("in".into())),
                 Extensions::default(),
                 None,
-                &tokio_util::task::TaskTracker::new(),
+                &crate::executor::Background::default(),
             )
             .await;
 
@@ -3496,12 +3537,13 @@ mod audit_seam_tests {
 
     /// The credit covers sink time only. A plugin that is itself too slow
     /// still times out.
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn a_plugin_that_is_itself_slow_still_times_out() {
         let excluded = SinkWait::default();
-        let out = timeout_excluding(
+        let out = timeout(
             Duration::from_secs(1),
-            &excluded,
+            || excluded.total(),
             tokio::time::sleep(Duration::from_secs(2)),
         )
         .await;
@@ -3555,7 +3597,7 @@ mod audit_seam_tests {
             timeout_seconds: 5,
             ..Default::default()
         });
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         let (_r, bg) = executor
             .execute(
@@ -3597,6 +3639,7 @@ mod audit_seam_tests {
         assert!(refused);
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_fire_and_forget_plugin_is_refused() {
         let (acted, refused, _) = run_effect_in(PluginMode::FireAndForget).await;
@@ -3730,7 +3773,7 @@ mod audit_seam_tests {
             ..Default::default()
         });
         let entries = [entry("a", PluginMode::Sequential, Act::Allow)];
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         let (result, _bg) = executor
             .execute(&entries, payload, extensions, None, &tracker)
@@ -3757,7 +3800,7 @@ mod audit_seam_tests {
             ..Default::default()
         })
         .with_audit_handlers(vec![sink(Arc::new(Recorder::default()))]);
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         let entries = [entry("a", PluginMode::Sequential, Act::Allow)];
         let (result, _bg) = executor
@@ -3781,7 +3824,7 @@ mod audit_seam_tests {
             ..Default::default()
         })
         .with_audit_handlers(vec![sink(Arc::new(Recorder::default()))]);
-        let tracker = tokio_util::task::TaskTracker::new();
+        let tracker = crate::executor::Background::default();
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         let entries = [entry("a", PluginMode::Sequential, Act::Allow)];
         let (result, _bg) = executor

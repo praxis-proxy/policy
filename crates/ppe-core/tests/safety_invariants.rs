@@ -51,9 +51,10 @@ fn plugin_fault_catalog_every_dispatch_mode_has_a_non_allow_cell() {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn plugin_fault_catalog_asserts_the_safe_verdict() {
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     for mode in dispatch_modes() {
         for failure in InjectedFailure::all() {
             let expected = expected_plugin_verdict(mode, failure);
@@ -141,7 +142,7 @@ async fn plugin_fault_catalog_asserts_the_safe_verdict() {
 #[tokio::test]
 async fn empty_plugin_list_allows() {
     let executor = Executor::default();
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
     let (result, bg) = executor
         .execute(&[], payload, Extensions::default(), None, &tracker)
@@ -166,9 +167,10 @@ fn test_payload() -> Box<dyn PluginPayload> {
 /// I4 outside concurrent: ignore and disable must not halt serial, transform,
 /// or audit, and disable must trip the circuit breaker. Concurrent already
 /// has the nine-cell matrix in `executor.rs`.
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn plugin_ignore_and_disable_do_not_halt_serial_transform_or_audit() {
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let modes = [
         PluginMode::Sequential,
         PluginMode::Transform,
@@ -219,7 +221,7 @@ async fn plugin_ignore_and_disable_do_not_halt_serial_transform_or_audit() {
 /// the uncontained-unwind failure: audit never ran.
 #[tokio::test]
 async fn a_contained_serial_panic_under_ignore_still_runs_audit() {
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let audit_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let entries = [
         fault_entry(
@@ -258,7 +260,7 @@ async fn a_contained_serial_panic_under_ignore_still_runs_audit() {
 /// apply. That is the documented non-blocking policy.
 #[tokio::test]
 async fn a_transform_fail_panic_keeps_the_original_payload() {
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let entry = fault_entry(
         "redactor",
         PluginMode::Transform,
@@ -354,7 +356,7 @@ async fn a_contained_serial_panic_keeps_prior_local_state() {
         )),
         handler: std::sync::Arc::new(WriteThenPanic(AtomicUsize::new(0))),
     };
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let (first, bg1) = catalog_executor()
         .execute(
             std::slice::from_ref(&entry),
@@ -402,7 +404,7 @@ async fn a_contained_serial_panic_keeps_prior_local_state() {
 /// violation is the record.
 #[tokio::test]
 async fn a_serial_fail_panic_does_not_run_audit() {
-    let tracker = tokio_util::task::TaskTracker::new();
+    let tracker = praxis_policy_core::executor::Background::default();
     let audit_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let entries = [
         fault_entry(

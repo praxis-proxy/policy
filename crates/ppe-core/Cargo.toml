@@ -19,7 +19,11 @@ categories.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["crypto-default"]
+default = ["crypto-default", "tokio"]
+# Run plugins, branches and background work on the Tokio runtime driving each
+# call. Without it the engine needs no runtime and runs every call inline on
+# the calling thread. Independent of the crypto backend.
+tokio = ["praxis-policy-orchestration/tokio"]
 crypto-default = ["crypto-rustcrypto"]
 crypto-rustcrypto = ["dep:getrandom", "dep:hmac", "dep:sha2"]
 fips = ["dep:openssl"]
@@ -41,8 +45,6 @@ fips = ["dep:openssl"]
 test-util = []
 
 [dependencies]
-tokio = { workspace = true }
-tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 serde_json = { workspace = true }
@@ -76,8 +78,9 @@ chrono = { workspace = true }
 # token-bearing structs in a future slice; for now only the
 # `Zeroizing<String>` wrapper is used directly.
 zeroize = { workspace = true }
-# Shared concurrency primitive used by `executor::run_concurrent_phase`
-# (and praxis-policy-apl-core's `Effect::Parallel`). Leaf crate, no cycles back here.
+# Execution mechanics: branch fan-out, panic containment, deadlines and
+# background work, on Tokio under `tokio` and inline otherwise. Leaf crate, no
+# cycles back here.
 praxis-policy-orchestration = { workspace = true }
 
 [dev-dependencies]
@@ -91,7 +94,6 @@ praxis-policy-orchestration = { workspace = true }
 # which is correct here: no consumer builds this crate's tests.
 praxis-policy-core = { path = ".", default-features = false, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
-tokio-util = { workspace = true }
 
 # loom is pulled only under `--cfg loom` so default `cargo test` does not
 # compile `generator` / `cc`. Run the model with

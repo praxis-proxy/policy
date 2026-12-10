@@ -111,12 +111,12 @@ pub type HttpRequestFuture =
 ///
 /// [`Extensions::with_invocation_deadline`]: crate::extensions::Extensions::with_invocation_deadline
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct InvocationDeadline(Option<tokio::time::Instant>);
+pub(crate) struct InvocationDeadline(Option<praxis_policy_orchestration::Instant>);
 
 impl InvocationDeadline {
     /// Narrow the deadline to `remaining` from now without extending it.
     fn cap(&mut self, remaining: Duration) {
-        let now = tokio::time::Instant::now();
+        let now = praxis_policy_orchestration::Instant::now();
         let candidate = now.checked_add(remaining).unwrap_or(now);
         self.0 = Some(self.0.map_or(candidate, |current| current.min(candidate)));
     }
@@ -124,12 +124,13 @@ impl InvocationDeadline {
     /// Time left before the invocation expires.
     #[must_use]
     fn remaining(self) -> Option<Duration> {
-        self.0
-            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        self.0.map(|deadline| {
+            deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now())
+        })
     }
 
     /// Absolute instant used by the retry executor.
-    pub(crate) const fn instant(self) -> Option<tokio::time::Instant> {
+    pub(crate) const fn instant(self) -> Option<praxis_policy_orchestration::Instant> {
         self.0
     }
 }
