@@ -27,7 +27,9 @@ use crate::plugins::identity_jwt::discovery_refresh::DiscoveryState;
 ///   - `fallback`: a single key for the kid-less case. Populated
 ///     for inline sources (`Pem`/`PemFile`/`Jwk`/`Secret`) which
 ///     have no JWKS context. JWKS-sourced `KeyStores` leave this
-///     `None` — every JWKS key carries a `kid` by spec.
+///     `None` — every JWKS key carries a `kid` by spec. An inline
+///     JWK that names its own `kid` also serves tokens carrying
+///     exactly that `kid`.
 ///
 /// A `KeyStore` with no entries at all (`by_kid.is_empty() && fallback.is_none()`)
 /// is a valid runtime state — it represents "JWKS fetch failed,
@@ -52,6 +54,10 @@ use crate::plugins::identity_jwt::discovery_refresh::DiscoveryState;
 pub struct KeyStore {
     by_kid: HashMap<String, DecodingKey>,
     fallback: Option<DecodingKey>,
+    /// The `kid` the fallback key declares for itself, when its source names
+    /// one. Kept beside the fallback rather than copied into `by_kid`, so the
+    /// store still holds one key and `len` still counts it once.
+    fallback_kid: Option<String>,
     /// The algorithms these keys verify with, when they came from a source
     /// that names them (OIDC discovery) rather than from the issuer's config.
     ///
@@ -67,19 +73,29 @@ impl KeyStore {
         Self {
             by_kid: HashMap::new(),
             fallback: None,
+            fallback_kid: None,
             algorithms: None,
         }
     }
 
-    /// Single-key store with no `kid`. Used by inline sources (Pem,
-    /// `PemFile`, Jwk, Secret) — they have no JWKS context to provide
-    /// a kid, so the key serves every token regardless of header.
+    /// Single-key store for an inline source (Pem, `PemFile`, Jwk, Secret).
+    /// The key serves tokens whose header carries no `kid`, and, when its
+    /// source is a JWK that declares one, tokens naming that `kid`.
     pub fn single_fallback(key: DecodingKey) -> Self {
         Self {
             by_kid: HashMap::new(),
             fallback: Some(key),
+            fallback_kid: None,
             algorithms: None,
         }
+    }
+
+    /// Record the `kid` the fallback key declares for itself, so a token
+    /// naming exactly that `kid` selects it. Every other `kid` still misses.
+    #[must_use]
+    pub(super) fn with_fallback_kid(mut self, kid: String) -> Self {
+        self.fallback_kid = Some(kid);
+        self
     }
 
     /// Construct from a JWKS — every key gets indexed by its `kid`.
@@ -95,6 +111,7 @@ impl KeyStore {
         Self {
             by_kid: entries.into_iter().collect(),
             fallback: None,
+            fallback_kid: None,
             algorithms: None,
         }
     }
@@ -123,6 +140,7 @@ impl KeyStore {
 
     /// Look up the key for a token's header `kid`. Returns:
     ///   - the matching kid'd key if `kid` is Some and present
+    ///   - the fallback if `kid` is Some and is the fallback's own `kid`
     ///   - the fallback if `kid` is None and a fallback exists
     ///   - None otherwise (caller surfaces `auth.unknown_kid`)
     ///
@@ -130,9 +148,11 @@ impl KeyStore {
     /// a kid'd lookup misses. With both behaviours mixed, an
     /// attacker who controls JWKS body order could downgrade a
     /// kid'd token to a fallback key. The kid'ed lookup is exact;
-    /// only kid-absent tokens may use the fallback.
+    /// only kid-absent tokens, and tokens naming the fallback's own
+    /// `kid`, may use the fallback.
     pub fn select(&self, kid: Option<&str>) -> Option<&DecodingKey> {
         match kid {
+            Some(k) if self.fallback_kid.as_deref() == Some(k) => self.fallback.as_ref(),
             Some(k) => self.by_kid.get(k),
             None => self.fallback.as_ref(),
         }
@@ -160,6 +180,7 @@ impl std::fmt::Debug for KeyStore {
         f.debug_struct("KeyStore")
             .field("kids", &kids)
             .field("has_fallback", &self.fallback.is_some())
+            .field("fallback_kid", &self.fallback_kid)
             .field("algorithms", &self.algorithms)
             .finish()
     }
@@ -562,6 +583,30 @@ mod tests {
         assert!(
             !rendered.contains("key-bytes"),
             "leaked key bytes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_fallback_kid_is_selected_only_by_that_exact_kid() {
+        let store = KeyStore::single_fallback(
+            DecodingKey::from_secret(b"k").expect("nonempty test secret"),
+        )
+        .with_fallback_kid("k1".to_owned());
+
+        assert!(store.select(Some("k1")).is_some(), "its own kid selects it");
+        assert!(store.select(None).is_some(), "no kid still selects it");
+        assert!(
+            store.select(Some("K1")).is_none(),
+            "kid matching is exact, not case-insensitive"
+        );
+        assert!(
+            store.select(Some("k2")).is_none(),
+            "an unknown kid never downgrades to the fallback"
+        );
+        assert_eq!(store.len(), 1, "a named fallback is still one key");
+        assert!(
+            format!("{store:?}").contains("k1"),
+            "Debug names the fallback's kid"
         );
     }
 
