@@ -649,6 +649,24 @@ pub enum AdmissionError {
 }
 ```
 
+3. **Provider and the timing of `cmf.llm_input`.** `cmf.llm_input` runs
+   before routing, by design: its policy chain produces inputs the router
+   consumes — [`restrict`](../content/apl/restrict.md) narrows the eligible
+   backends, and [#415](https://github.com/praxis-proxy/policy/pull/415)
+   binds credentials to the route after the router decides. The provider
+   is therefore not yet known there, and the request cannot supply it: the
+   dialect is not the provider, and a model-to-provider catalog is a guess
+   whenever routing can choose among providers for a model. A guess fails
+   open under the ADR's read/write pairing
+   ([ADR, admission contract][adr-contract]). The read needs a seam after
+   the routing decision, before dispatch, once per upstream call, without
+   re-running the policy chain — the same seam Limitador's QoS limits need.
+   Upstream's `ratelimit.llm_input` is close, but its contract promises
+   only `model_id`, runs once per request, and is not pinned after
+   routing. Should budget admission share that hook once its contract is
+   tightened, or use a sibling hook (`admission.llm_input`) dispatched at
+   the same post-routing site with the same contract?
+
 [adr]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md
 [adr-contract]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#admission-contract
 [adr-read]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#api-admission-read
