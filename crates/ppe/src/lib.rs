@@ -441,7 +441,7 @@ pub fn warn_experimental_features() {
 pub mod http_hyper;
 
 #[cfg(feature = "http-hyper")]
-pub use http_hyper::HyperTransport;
+pub use http_hyper::{HyperTransport, TlsProfile};
 
 /// Install the bundled hyper transport so plugins can perform outbound
 /// HTTP.
@@ -453,7 +453,7 @@ pub use http_hyper::HyperTransport;
 /// [`PolicyEngine::set_http_transport`], so the process keeps one
 /// connection pool and one egress path.
 ///
-/// Deliberately not folded into [`install_builtins`]. A host calling
+/// Deliberately not folded into `install_builtins`. A host calling
 /// `install_builtins` should not acquire a second HTTP stack because
 /// some unrelated crate in its dependency graph happened to turn this
 /// feature on. Wiring an egress path is worth one explicit line.

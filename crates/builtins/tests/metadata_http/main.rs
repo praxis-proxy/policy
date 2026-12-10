@@ -38,6 +38,7 @@ use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
+use praxis_policy_core::metadata_callout::{CalloutMetrics, CalloutObserver};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::secrets::{
     SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
@@ -104,6 +105,61 @@ async fn documented_source_fetches_and_publishes_before_the_next_predicate() {
         request.url,
         "https://metadata.example/v1/accounts/check_account?resource=check_account"
     );
+}
+
+#[tokio::test]
+async fn documented_tls_profile_is_authorized_and_unknown_profiles_fail_closed() {
+    #[derive(Debug, Default)]
+    struct ProfileTransport {
+        calls: AtomicUsize,
+        profile_was_used: AtomicBool,
+    }
+
+    #[async_trait]
+    impl HttpTransport for ProfileTransport {
+        fn validate_request(&self, request: &HttpRequest) -> Result<(), HttpTransportError> {
+            match request.tls_profile.as_deref() {
+                None | Some("metadata-ca") => Ok(()),
+                Some(profile) => Err(HttpTransportError::Rejected(format!(
+                    "unknown test TLS profile `{profile}`"
+                ))),
+            }
+        }
+
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.profile_was_used.store(
+                request.tls_profile.as_deref() == Some("metadata-ca"),
+                Ordering::Relaxed,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().expect("header"));
+            Ok(
+                HttpResponse::new(200, Bytes::from_static(br#"{"active":true}"#))
+                    .with_headers(headers),
+            )
+        }
+    }
+
+    let documented_profile =
+        POLICY.replace("# tls_profile: metadata-ca", "tls_profile: metadata-ca");
+    let authorized_transport = Arc::new(ProfileTransport::default());
+    let authorized_engine = engine(&documented_profile, &authorized_transport).await;
+    let authorized = evaluate(&authorized_engine, extensions()).await;
+    assert!(authorized.continue_processing, "authorized profile is used");
+    assert_eq!(authorized_transport.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        authorized_transport
+            .profile_was_used
+            .load(Ordering::Relaxed)
+    );
+
+    let unknown_profile = documented_profile.replace("metadata-ca", "unknown-profile");
+    let denied_transport = Arc::new(ProfileTransport::default());
+    let denied_engine = engine(&unknown_profile, &denied_transport).await;
+    let denied = evaluate(&denied_engine, extensions()).await;
+    assert!(!denied.continue_processing, "unknown profile is denied");
+    assert_eq!(denied_transport.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -203,6 +259,9 @@ plugins:
     let engine = Arc::new(PolicyEngine::default());
     engine.register_factory(KIND, Box::new(MetadataHttpFactory));
     assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+    let metrics = Arc::new(CalloutMetrics::default());
+    let observer: Arc<dyn CalloutObserver> = metrics.clone();
+    assert!(engine.set_callout_observer(observer));
     let transport: Arc<dyn HttpTransport> = http.clone();
     assert!(engine.set_http_transport(transport));
     engine
@@ -243,6 +302,11 @@ plugins:
         http.call_count(),
         4,
         "token, source 401, one token refresh, and one source retry"
+    );
+    assert_eq!(
+        metrics.snapshot_for("oauth_source").retries,
+        1,
+        "a shared-flight follower must not count the leader's retry again"
     );
     let requests = http.requests();
     let source_authorization: Vec<_> = requests
@@ -312,6 +376,60 @@ plugins:
         Some(&serde_json::json!({"active": true})),
         "recovery failed with {:?}",
         recovered.error_code()
+    );
+}
+
+#[tokio::test]
+async fn failed_oauth_callout_metrics_keep_attempts_from_the_initial_401() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets.oauth_policy("");
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().expect("header"));
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"first-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .respond("/resource", 401, "{}", headers.clone())
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"second-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .fail("/resource", HttpTransportError::Timeout),
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+    let metrics = Arc::new(CalloutMetrics::default());
+    let observer: Arc<dyn CalloutObserver> = metrics.clone();
+    assert!(engine.set_callout_observer(observer));
+    let transport: Arc<dyn HttpTransport> = http.clone();
+    assert!(engine.set_http_transport(transport));
+    engine
+        .load_config_yaml(&policy)
+        .expect("OAuth policy loads");
+    engine.initialize().await.expect("OAuth source initializes");
+
+    let (result, _background) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            subject("alice"),
+            None,
+        )
+        .await;
+    let facts = MetadataFetchRequest::from_pipeline_result(&result)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("failed source facts");
+    assert_eq!(facts.error_code(), Some("metadata.timeout"));
+    assert_eq!(http.call_count(), 6, "four source and two token attempts");
+    assert_eq!(
+        metrics.snapshot_for("account_status").retries,
+        3,
+        "one 401 followed by three connection attempts is four total attempts"
     );
 }
 

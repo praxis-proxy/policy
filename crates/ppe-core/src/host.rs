@@ -69,6 +69,7 @@ use async_trait::async_trait;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use crate::http_retry::RetryPolicy;
+use crate::metadata_callout::CalloutObserver;
 use crate::secrets::SecretRef;
 
 // -----------------------------------------------------------------------------
@@ -293,6 +294,13 @@ pub enum HttpRequestError {
     Unavailable(ServiceError),
     /// The transport ran and the call failed.
     Transport(HttpTransportError),
+    /// The transport ran through the retry loop and the call failed.
+    TransportWithAttempts {
+        /// The final transport failure.
+        error: HttpTransportError,
+        /// Number of attempts made before the final failure.
+        attempts: u32,
+    },
 }
 
 impl fmt::Display for HttpRequestError {
@@ -300,6 +308,7 @@ impl fmt::Display for HttpRequestError {
         match self {
             Self::Unavailable(e) => write!(f, "{e}"),
             Self::Transport(e) => write!(f, "{e}"),
+            Self::TransportWithAttempts { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -336,6 +345,7 @@ pub(crate) fn start_request(
     retry: RetryPolicy,
 ) -> Result<HttpRequestFuture, HttpRequestError> {
     let transport = Arc::clone(slot.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?);
+    transport.validate_request(&req)?;
     let deadline = slot.deadline;
     if deadline
         .remaining()
@@ -344,14 +354,14 @@ pub(crate) fn start_request(
         return Err(HttpTransportError::Timeout.into());
     }
     Ok(Box::pin(async move {
-        crate::http_retry::execute_with_retry_until(
+        crate::http_retry::execute_with_retry_until_counted(
             transport.as_ref(),
             req,
             retry,
             deadline.instant(),
         )
         .await
-        .map_err(HttpRequestError::Transport)
+        .map_err(|(error, attempts)| HttpRequestError::TransportWithAttempts { error, attempts })
     }))
 }
 
@@ -481,6 +491,7 @@ impl HttpTransportSlot {
 #[derive(Debug, Default)]
 pub struct InitExtensions {
     http: HttpTransportSlot,
+    callout_observer: Option<CalloutObserverSlot>,
 
     /// The secrets this plugin's entry grants, by name.
     ///
@@ -489,12 +500,34 @@ pub struct InitExtensions {
     secrets: HashMap<String, Option<SecretRef>>,
 }
 
+#[derive(Clone)]
+struct CalloutObserverSlot(Arc<dyn CalloutObserver>);
+
+impl fmt::Debug for CalloutObserverSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CalloutObserverSlot")
+    }
+}
+
 impl InitExtensions {
     /// An empty set of services, as a host that installed nothing would
     /// produce. Also the shape a test wants when the plugin under test
     /// needs none.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The optional host-owned consumer for metadata callout observations.
+    #[must_use]
+    pub fn callout_observer(&self) -> Option<&Arc<dyn CalloutObserver>> {
+        self.callout_observer.as_ref().map(|slot| &slot.0)
+    }
+
+    /// Attach the host's observer for metadata callout observations.
+    #[must_use]
+    pub fn with_callout_observer(mut self, observer: Arc<dyn CalloutObserver>) -> Self {
+        self.callout_observer = Some(CalloutObserverSlot(observer));
+        self
     }
 
     /// Exchange the name of a declared secret for a handle to its value.

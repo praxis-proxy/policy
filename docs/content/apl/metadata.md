@@ -132,6 +132,17 @@ headers. A source cannot see which other headers or query parameters the
 deployment authenticates with, so `read_headers` and `read_query` alone release
 those; do not template them.
 
+For HTTPS callouts, `request.tls_profile` optionally names a TLS profile owned
+by the host. The profile name selects host-managed trust and optional mTLS
+material; CA bundles, certificates, and private keys never belong in policy
+configuration. The host rejects unknown or unauthorized names before network
+dispatch and rejects a profile that conflicts with TLS settings on a
+host-managed destination.
+
+Profiles are additive to the default Web-PKI roots. Replacing host profile
+material drops pools for that profile before new requests use the replacement;
+in-flight requests are allowed to finish with the old material.
+
 A `credential_fields` entry names a destination as `request.query.<name>`,
 `request.headers.<name>`, `request.path_segments[<index>]`,
 `request.form.<name>`, or `request.json` followed by `.<key>` and `[<index>]`
@@ -269,3 +280,19 @@ raw upstream error text. Schema version `1` is serialized in every event. The
 builtin emits one event for each completed source operation through its
 observer, including the credential-interpolation marker when that escape hatch
 was used.
+
+Hosts can install a `CalloutObserver` with
+`PolicyEngine::set_callout_observer` before initialization. The bundled
+`CalloutMetrics` observer exposes `ppe_metadata_callout_total`, the latency
+histogram `ppe_metadata_callout_duration_seconds`, and
+`ppe_metadata_cache_total`. Keep its `Arc` in the host and read snapshots or
+Prometheus text from the host's existing metrics endpoint; PPE does not select
+an exporter. Metrics can be disabled by omitting the observer or using
+`CalloutMetrics::disabled()`.
+
+Metric labels contain only the configured source instance and fixed
+outcome/cache values. Latency buckets are 10, 50, 100, 250, 500, and 1000
+milliseconds, with `+Inf` equal to the total count; cache values are `hit`,
+`miss`, `disabled`, `revalidated`, and `stale`. Instance labels are bounded and
+sanitized. URLs, tenants, principals, credentials, response values, and raw
+errors are never labels.

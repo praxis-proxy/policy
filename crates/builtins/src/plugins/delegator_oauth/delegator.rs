@@ -320,7 +320,8 @@ impl OAuthDelegator {
                     format!("plugin '{}' {e}", self.cfg.name),
                 );
             },
-            HttpRequestError::Transport(e) => e,
+            HttpRequestError::Transport(e)
+            | HttpRequestError::TransportWithAttempts { error: e, .. } => e,
         };
         match err {
             // The host declined to make the call: an egress policy, an

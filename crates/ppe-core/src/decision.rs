@@ -159,6 +159,31 @@ impl Span {
             parent_span_id: parent_span_id.map(str::to_owned),
         }
     }
+
+    /// Derive an outbound span from a validated W3C request context.
+    ///
+    /// Invalid or incomplete inbound identifiers are treated as absent. This
+    /// keeps malformed caller data from becoming a malformed outbound
+    /// `traceparent`; the generated trace ID is a safe new root instead.
+    #[must_use]
+    pub fn for_outbound_request(trace_id: Option<&str>, parent_span_id: Option<&str>) -> Self {
+        match (trace_id, parent_span_id) {
+            (Some(trace_id), Some(parent_span_id))
+                if valid_w3c_id(trace_id, 32) && valid_w3c_id(parent_span_id, 16) =>
+            {
+                Self::for_request(Some(trace_id), Some(parent_span_id))
+            },
+            _ => Self::for_request(None, None),
+        }
+    }
+}
+
+pub(crate) fn valid_w3c_id(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && value.bytes().any(|byte| byte != b'0')
 }
 
 /// A freshly originated W3C trace-id: 16 bytes as 32 lowercase hex chars.
@@ -458,6 +483,16 @@ mod tests {
             span.trace_id,
             "each root is its own trace"
         );
+    }
+
+    #[test]
+    fn outbound_span_rejects_uppercase_trace_identifiers() {
+        let span = Span::for_outbound_request(
+            Some("ABCDEF0123456789ABCDEF0123456789"),
+            Some("fedcba9876543210"),
+        );
+        assert_ne!(span.trace_id, "ABCDEF0123456789ABCDEF0123456789");
+        assert!(span.parent_span_id.is_none());
     }
 
     #[test]

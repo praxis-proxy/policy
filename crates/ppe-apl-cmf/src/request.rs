@@ -54,6 +54,7 @@ mod tests {
             timestamp: Some("2026-05-14T12:00:00Z".into()),
             trace_id: Some("trace-1".into()),
             span_id: Some("span-2".into()),
+            trace_state: None,
         };
         let mut bag = AttributeBag::new();
         extract_request(&req, &mut bag);

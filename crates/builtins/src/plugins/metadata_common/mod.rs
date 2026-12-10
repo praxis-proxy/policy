@@ -45,6 +45,7 @@ pub(crate) struct CalloutFailure {
     transient_source_failure: bool,
     breaker_transition:
         Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
+    attempts: u32,
 }
 
 impl CalloutFailure {
@@ -62,6 +63,7 @@ impl CalloutFailure {
                 MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
             ),
             breaker_transition: None,
+            attempts: 0,
         }
     }
 
@@ -126,9 +128,18 @@ impl CalloutFailure {
     pub(crate) const fn code(&self) -> MetadataCalloutErrorCode {
         self.code
     }
+
+    pub(crate) const fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    pub(crate) const fn attempts(&self) -> u32 {
+        self.attempts
+    }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct TracingCalloutObserver;
 
 impl CalloutObserver for TracingCalloutObserver {

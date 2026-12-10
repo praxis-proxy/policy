@@ -512,7 +512,8 @@ impl CredentialDirectory for HttpUserDirectory {
                     HttpRequestError::Unavailable(detail) => DirectoryError::Unavailable(format!(
                         "no HTTP transport for the verification service: {detail}"
                     )),
-                    HttpRequestError::Transport(error) => {
+                    HttpRequestError::Transport(error)
+                    | HttpRequestError::TransportWithAttempts { error, .. } => {
                         DirectoryError::Unavailable(format!("{UNREACHABLE}: {error}"))
                     },
                 })?;

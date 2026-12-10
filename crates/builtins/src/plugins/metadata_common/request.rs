@@ -96,6 +96,9 @@ pub(crate) struct RequestConfig {
     pub(crate) max_response_bytes: usize,
     #[serde(default)]
     pub(crate) insecure_http: bool,
+    /// Host-managed TLS profile name. Material stays in host configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tls_profile: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +253,7 @@ pub(crate) struct CompiledRequest {
     timeout: Duration,
     connect_timeout: Duration,
     max_response_bytes: usize,
+    tls_profile: Option<String>,
 }
 
 impl CompiledRequest {
@@ -261,6 +265,7 @@ impl CompiledRequest {
     ) -> Result<Self, String> {
         validate_bounds(config)?;
         let base_url = validate_url(config)?;
+        let tls_profile = validate_tls_profile(config, &base_url)?;
         let authority = authority(&base_url)?;
         let mut references = BTreeSet::new();
         let mut uses = Vec::new();
@@ -399,6 +404,7 @@ impl CompiledRequest {
             timeout: Duration::from_millis(config.attempt_timeout_milliseconds),
             connect_timeout: Duration::from_millis(config.connect_timeout_milliseconds),
             max_response_bytes: config.max_response_bytes,
+            tls_profile,
         })
     }
 
@@ -451,6 +457,10 @@ impl CompiledRequest {
         .timeout(self.timeout)
         .connect_timeout(self.connect_timeout)
         .max_response_bytes(self.max_response_bytes);
+
+        if let Some(profile) = &self.tls_profile {
+            request = request.tls_profile(profile.clone());
+        }
 
         if let Some(content_type) = self.body.content_type() {
             request = request
@@ -557,6 +567,30 @@ fn validate_url(config: &RequestConfig) -> Result<Url, String> {
         _ => return Err("`request.url` scheme must be `https` or `http`".to_owned()),
     }
     Ok(url)
+}
+
+fn validate_tls_profile(config: &RequestConfig, url: &Url) -> Result<Option<String>, String> {
+    let Some(profile) = config.tls_profile.as_deref() else {
+        return Ok(None);
+    };
+    if url.scheme() != "https" {
+        return Err("`request.tls_profile` requires an HTTPS URL".to_owned());
+    }
+    if profile.is_empty()
+        || !profile.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
+        || !profile
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err(
+            "`request.tls_profile` must start with an ASCII letter, digit, or underscore and contain only ASCII letters, digits, `_`, `-`, or `.`"
+                .to_owned(),
+        );
+    }
+    Ok(Some(profile.to_owned()))
 }
 
 fn authority(url: &Url) -> Result<http::uri::Authority, String> {
@@ -1337,6 +1371,50 @@ mod tests {
             compiled.retry_policy().total_budget,
             Some(Duration::from_millis(5_000))
         );
+    }
+
+    #[test]
+    fn tls_profile_is_forwarded_to_the_host_request() {
+        let request = compile(
+            json!({
+                "method": "GET",
+                "url": "https://metadata.example",
+                "tls_profile": "metadata-ca"
+            }),
+            &["perform_http"],
+        )
+        .expect("valid TLS profile")
+        .build_for(&Extensions::default())
+        .expect("request builds");
+        assert_eq!(request.tls_profile.as_deref(), Some("metadata-ca"));
+    }
+
+    #[test]
+    fn tls_profile_names_are_validated_and_require_https() {
+        for profile in ["", "metadata/ca", "-metadata-ca", "metadata ca"] {
+            let error = compile(
+                json!({
+                    "method": "GET",
+                    "url": "https://metadata.example",
+                    "tls_profile": profile
+                }),
+                &["perform_http"],
+            )
+            .expect_err("invalid TLS profile must fail at load");
+            assert!(error.contains("tls_profile"), "{profile:?}: {error}");
+        }
+
+        let error = compile(
+            json!({
+                "method": "GET",
+                "url": "http://metadata.example",
+                "insecure_http": true,
+                "tls_profile": "metadata-ca"
+            }),
+            &["perform_http"],
+        )
+        .expect_err("TLS profile on plaintext must fail at load");
+        assert!(error.contains("HTTPS"), "{error}");
     }
 
     #[test]

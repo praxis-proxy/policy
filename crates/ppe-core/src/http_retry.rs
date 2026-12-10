@@ -248,6 +248,19 @@ pub(crate) async fn execute_with_retry_until(
     policy: RetryPolicy,
     invocation_deadline: Option<Instant>,
 ) -> Result<HttpResponse, HttpTransportError> {
+    execute_with_retry_until_counted(transport, req, policy, invocation_deadline)
+        .await
+        .map_err(|(error, _attempts)| error)
+}
+
+/// Execute a request while retaining the number of attempts on failure for
+/// observers that report operation-level retry telemetry.
+pub(crate) async fn execute_with_retry_until_counted(
+    transport: &dyn HttpTransport,
+    req: HttpRequest,
+    policy: RetryPolicy,
+    invocation_deadline: Option<Instant>,
+) -> Result<HttpResponse, (HttpTransportError, u32)> {
     let started = Instant::now();
     let retry_deadline = policy
         .total_budget
@@ -265,18 +278,18 @@ pub(crate) async fn execute_with_retry_until(
         let now = Instant::now();
         let remaining = deadline.map(|limit| limit.saturating_duration_since(now));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
-            return Err(HttpTransportError::Timeout);
+            return Err((HttpTransportError::Timeout, attempt));
         }
 
         let final_attempt = attempt.saturating_add(1) >= policy.max_attempts;
         let mut attempt_req = if final_attempt {
             let Some(request) = original_req.take() else {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             };
             request
         } else {
             let Some(request) = original_req.as_ref() else {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             };
             request.clone()
         };
@@ -301,7 +314,7 @@ pub(crate) async fn execute_with_retry_until(
             if let Err(error) = &result
                 && !policy.should_retry(error)
             {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             }
             result = Err(HttpTransportError::Timeout);
         }
@@ -311,14 +324,14 @@ pub(crate) async fn execute_with_retry_until(
         };
 
         if attempt >= policy.max_attempts || !policy.should_retry(&err) {
-            return Err(err);
+            return Err((err, attempt));
         }
 
         let delay = policy.backoff_after(attempt);
         if let Some(limit) = deadline
             && delay >= limit.saturating_duration_since(Instant::now())
         {
-            return Err(HttpTransportError::Timeout);
+            return Err((HttpTransportError::Timeout, attempt));
         }
 
         if !delay.is_zero() {
