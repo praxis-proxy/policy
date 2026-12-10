@@ -14,12 +14,13 @@ graduation_criteria:
   - A first_applicable group expresses the MaaS order from issue 195, and a
     selected method that rejects its credential denies without trying the
     next.
-  - A when:/do: step using run(name) copies between authorization: and
-    authentication: unchanged, and steps that are not allowed in
-    authentication: are refused at load by name.
+  - |
+      A when:/do: step using run(name) copies between authorization: and
+      authentication: unchanged, and steps that are not allowed in
+      authentication: are refused at load by name.
 ---
 
-# Conditional authentication methods (#379)
+# Conditional authentication methods ([#379])
 
 ## Problem
 
@@ -27,13 +28,22 @@ PPE runs the identity resolvers in `authentication:` before evaluating route pol
 
 Today every listed resolver runs. A missing credential denies with `auth.missing_credential` and stops the chain. A `prefix:` mismatch can decline; if all resolvers decline, PPE denies with `auth.unrecognized_credential`. This works for methods sharing a header with distinct prefixes, but an `x-api-key` resolver denies requests without that header, and a TokenReview resolver with prefix `Bearer ` claims API keys beginning `Bearer sk-oai-`.
 
-#195's MaaS Reference AuthPolicy needs to choose, in order, an API key from `Authorization: Bearer sk-oai-…`, an API key from `x-api-key`, or Kubernetes TokenReview for another bearer token. A selected method must deny on a bad credential; it must not try the next method (#348). PPE cannot express that choice today (#379). Route header matching (#352) cannot test presence or prefix without splitting a route.
+[#195]'s MaaS Reference AuthPolicy needs to choose, in order, an API key from
+`Authorization: Bearer sk-oai-…`, an API key from `x-api-key`, or Kubernetes
+TokenReview for another bearer token. A selected method must deny on a bad
+credential; it must not try the next method ([#348]). PPE cannot express that
+choice today ([#379]). Route header matching ([#352]) cannot test presence or
+prefix without splitting a route.
 
 ## Proposal
 
 Accept APL's `when:`/`do:` steps in `authentication:` and add a `first_applicable:` group. A plain conditional runs when its predicate holds. A group runs the first matching branch and treats its result as final. Conditions read only HTTP request attributes, since identity has not been resolved yet. Existing authentication lists keep their order and inheritance.
 
-Use APL's step parser with a narrower set of allowed effects. A `when:`/`do:` step using `run(name)` can then move between `authorization:` and `authentication:` unchanged. Identity stays on the existing `identity.resolve` hook, so Praxis's call order does not change. Making identity an APL effect would change that host contract and is outside #379.
+Use APL's step parser with a narrower set of allowed effects. A `when:`/`do:`
+step using `run(name)` can then move between `authorization:` and
+`authentication:` unchanged. Identity stays on the existing `identity.resolve`
+hook, so Praxis's call order does not change. Making identity an APL effect
+would change that host contract and is outside [#379].
 
 Two APL grammar additions land first: quoted subscripts for headers such as `http.request_headers['x-api-key']`, and a `starts_with` comparison. The HTTP bag also gains a parsed view of `Authorization` that follows credential extraction's case and spacing rules. All three also work in authorization rules. APL is built in; CEL conditions can follow if needed.
 
@@ -143,7 +153,14 @@ authentication:
 ```
 
 - A plain `when:`/`do:` accepts APL's `id:` and runs its `do:` list when the condition holds. Each `do:` item is a bare resolver name, `run(name)`, or the existing map form with `config:`. Resolvers run in order; the first deny ends the request.
-- A group takes `steps:` and optional `fills:`. It runs only the first matching branch. A bare name, `run(name)`, a map form, or `do:` without `when:` is unconditional; the loader warns about any branch after it. Groups do not nest. A denial is final, and so is a selected resolver's prefix decline: it ends the group as `auth.unrecognized_credential` and no later branch runs. Trying the next branch would let a resolver's prefix check override the policy's choice, and a mistaken decline could downgrade a bad credential (#348). No matching branch gives the same code.
+- A group takes `steps:` and optional `fills:`. It runs only the first matching
+  branch. A bare name, `run(name)`, a map form, or `do:` without `when:` is
+  unconditional; the loader warns about any branch after it. Groups do not nest.
+  A denial is final, and so is a selected resolver's prefix decline: it ends the
+  group as `auth.unrecognized_credential` and no later branch runs. Trying the
+  next branch would let a resolver's prefix check override the policy's choice,
+  and a mistaken decline could downgrade a bad credential ([#348]). No matching
+  branch gives the same code.
 - If an `authentication:` list has entries and none of them runs a resolver, because every plain condition is false and every group matches nothing, the request is denied with `auth.unrecognized_credential`. An unconditional entry always runs, so this only affects lists made entirely of conditional entries.
 - `fills:` uses policy's slot names: `subject`, `client`, `caller_workload`. It labels diagnostics and is checked against resolver slots; it does not select a branch or control where a resolver writes. A JWT or API key resolver may use `role: user` to fill policy's `subject` slot.
 - Conditions see only `http.request_headers.*`, `http.authorization.scheme`, `http.authorization.credentials`, `http.path`, `http.method`, and `http.host` from the HTTP bag. They cannot see identities resolved by earlier entries. An evaluation error denies, rather than moving to another method.
@@ -187,11 +204,23 @@ Add a slot report to the plugin factory, roughly `PluginFactory::identity_slot(&
 
 The issue's optional anonymous fallback corresponds to Authorino's `anonymous` method, which PPE lacks. An `identity/anonymous` resolver could be the last unconditional group branch. It would read no credential, always succeed, and fill `subject` with optional roles and claims but no `id`. `authenticated` is set when `subject.id` exists (`ppe-apl-cmf/src/security.rs`); allowing an ID would make `require(authenticated)` pass for anonymous callers. Reject an ID in config, report the `subject` slot, and document that subject-ID consumers such as SAR and subject-keyed rate limits see it as absent. A client variant would need `role:`. This resolver ships separately from the groups, since anonymous roles, claims, and downstream behavior need their own review. Until then, a request matching no branch is denied.
 
-Draft `identity/forward-auth` (PR #154) already supplies a browser fallback. It forwards a session cookie to an oauth2-proxy style endpoint. Without a session, the endpoint returns 401 and the resolver leaves `subject` absent; authorization's `require(authenticated)` can then use `response:` to redirect to sign-in. After sign-in, the proxy sets a cookie and its check returns 202 with user headers, filling `subject`. A proxy failure still denies.
+Draft `identity/forward-auth` (PR [#154]) already supplies a browser fallback.
+It forwards a session cookie to an oauth2-proxy style endpoint. Without a
+session, the endpoint returns 401 and the resolver leaves `subject` absent;
+authorization's `require(authenticated)` can then use `response:` to redirect to
+sign-in. After sign-in, the proxy sets a cookie and its check returns 202 with
+user headers, filling `subject`. A proxy failure still denies.
 
-Put forward-auth last as an unconditional branch. Do not require its cookie in a `when:` condition: a first visit has no cookie and needs the redirect, rather than `auth.unrecognized_credential`. This depends on #154 retaining “unauthenticated means no subject”; if it changes to a deny, use a cookie condition followed by `identity/anonymous`.
+Put forward-auth last as an unconditional branch. Do not require its cookie in a
+`when:` condition: a first visit has no cookie and needs the redirect, rather
+than `auth.unrecognized_credential`. This depends on [#154] retaining
+“unauthenticated means no subject”; if it changes to a deny, use a cookie
+condition followed by `identity/anonymous`.
 
-There is a separate #154 limitation: one route `response:` handles every authorization denial. An authenticated user lacking a role could also get the sign-in redirect and loop. Authorization needs to distinguish unauthenticated from authenticated-but-forbidden responses; #379 does not address it.
+There is a separate [#154] limitation: one route `response:` handles every
+authorization denial. An authenticated user lacking a role could also get the
+sign-in redirect and loop. Authorization needs to distinguish unauthenticated
+from authenticated-but-forbidden responses; [#379] does not address it.
 
 ### Why two API key resolvers
 
@@ -201,19 +230,60 @@ If a future plugin accepts several locations, it should list them explicitly for
 
 ### Implementation and checks
 
-Reuse the APL parser (`parse_step_map`, `parse_when_do_rule`), predicate evaluator, HTTP bag in `ppe-apl-cmf/src/http.rs`, and executor's decline handling. Expose a public wrapper for the private `eval_expression`. The parsed `Authorization` attributes land with the Part 1 grammar changes.
+Reuse the APL parser (`parse_step_map`, `parse_when_do_rule`), predicate evaluator,
+HTTP bag in `ppe-apl-cmf/src/http.rs`, and executor's decline handling. Expose a
+public wrapper for the private `eval_expression` with an authentication evaluation
+mode. In that mode, `&` and `|` must preserve operand errors: a false operand in
+`&` or a true operand in `|` cannot hide an error in another operand, regardless
+of order. Evaluate every operand before returning a boolean result, or return
+immediately if an operand errors. Negation must also propagate errors. Plain
+conditions and group conditions use this mode and deny on error, so no later
+method or fallback runs. Authorization keeps its existing evaluation semantics.
+The parsed `Authorization` attributes land with the Part 1 grammar changes.
 
 1. Add `first_applicable:` to apl-core's step-map parser so authorization can use the same construct later, although only authentication accepts it now. Give it a map body; include its key in the `predicate: [effects]` shorthand's skip list for clear errors on a list body.
 2. Parse authentication steps with an allow-list, handling bare resolver names inside `do:`. Walk `Expression` paths and reject any key outside the condition allow-list, naming it; there is no existing walker.
 3. Keep ppe-core independent of apl-core. Define a condition interface there, roughly `IdentityCondition::applies(&Extensions) -> Result<bool, ConditionError>`. Keep raw YAML entries in core; `apl-runtime` compiles and installs conditions at load, as it does PDP factories and transport. Update `visitor.rs` to find resolver names in the new shapes.
-4. Extend `RouteIdentityConfig` and its serde handling. Update name collection for the visitor and rate-limit check. In the executor, skip false plain conditions and run a selected group as one unit, near the decline handling in `executor.rs:960`.
+4. Extend `RouteIdentityConfig` and its serde handling. Update name collection for
+   the visitor and rate-limit check. Walk every resolver reference in plain
+   conditional `do:` lists and group branches at every inherited scope, including
+   branches that may not run. Merge each nested `config:` override with the
+   plugin's base config and pass it through `require_dpop_external_base_url`,
+   `validate_jwks_sources`, and `refuse_query_credentials_with_delegation`, just
+   like a flat step. A nested DPoP override without `external_base_url` must fail
+   at load with the same error as a flat override; request-derived hosts cannot
+   substitute for that setting. In the executor, skip false plain conditions and
+   run a selected group as one unit, near the decline handling in
+   `executor.rs:960`.
 5. Reject empty groups and empty `do:` lists. Warn about a branch after an unconditional branch, since it cannot run. Parser errors should identify the entry; forbidden effects should be named.
 6. In a separate commit, add slot reporting to the bundled resolvers' factories and the load checks. If it holds up the groups, it ships in a follow-up and `fills:` is left out of the first implementation with it.
 
 Tests cover the MaaS table, including a bad bearer API key with a valid `x-api-key`; a selected branch's decline with a check that no later resolver runs; a list of only conditional entries where none holds; copying a `when:`/`do:` step with `run(name)` from authorization; independent groups and multi-slot branches; plain entries after groups; evaluation errors; and unchanged existing identity configs, including plain lists with slot collisions. Parser tests cover quoted hyphenated headers in authorization, rejection of a quoted key containing `.`, non-string `starts_with`, and an attribute named `starts_with`. Bag tests check that the parsed `Authorization` attributes agree with extraction for a lowercase scheme, repeated spaces, a scheme with no credentials, and an ambiguous header. Load tests cover non-HTTP paths, named forbidden effects, unreachable and empty branches, and slot mismatches and collisions.
 
+Authentication evaluation tests combine an error with false under `&` and true
+under `|`, in both operand orders, and check error propagation through negation.
+For example, `http.method > 1 & http.path == '/admin'` on a GET to `/health` must
+deny for plain and group conditions without running any later resolver or
+fallback. Authorization regression tests keep its existing results for the same
+mixed operands.
+
+Load tests put a DPoP override without `external_base_url` inside both a plain
+conditional `do:` list and a group branch, and assert the same load error as a
+flat override. Cover nested overrides with invalid JWKS sources and query
+credentials used with delegation too, across inherited scopes and branches that
+may not run, so all three construction checks reach every nested override.
+
 ## Later extensions
 
 CEL could be a second `when:` form: a string remains APL, while `when: { cel: "..." }` uses CEL. Add that map form to authorization at the same time to preserve the copy rule. The condition interface above can host both; `apl-runtime` can reuse CEL PDP context and error mapping. Keep CEL behind its feature, reject it by name when disabled, restrict its variables to `http` at load (walking the AST if compilation does not catch unknown names), and deny on evaluation error.
 
-Also outside #379: APL regex `matches`, `first_applicable:` in authorization, named conditions, identity as an APL effect, `identity/anonymous`, and slot collision checks for plain authentication lists, which would need a migration decision of their own.
+Also outside [#379]: APL regex `matches`, `first_applicable:` in authorization,
+named conditions, identity as an APL effect, `identity/anonymous`, and slot
+collision checks for plain authentication lists, which would need a migration
+decision of their own.
+
+[#154]: https://github.com/praxis-proxy/policy/pull/154
+[#195]: https://github.com/praxis-proxy/policy/issues/195
+[#348]: https://github.com/praxis-proxy/policy/issues/348
+[#352]: https://github.com/praxis-proxy/policy/issues/352
+[#379]: https://github.com/praxis-proxy/policy/issues/379
