@@ -216,7 +216,7 @@ The plugin accepts exactly one of the three rate-limit hooks,
 defaults and need not be written. A pre-identity instance cannot bind
 identity-derived attributes. It also cannot key a counter on
 caller-controlled attributes such as `http.request_headers.*`,
-`http.query`, `http.path`, `http.host`, `args.*`, or `custom.*`:
+`http.authorization.*`, `http.query`, `http.path`, `http.host`, `args.*`, or `custom.*`:
 changing a value would start a fresh counter. Those attributes may appear
 in conditions. A post-identity or LLM-input counter keyed on one loads
 with a warning. A pre-identity plugin cannot be listed on a non-HTTP

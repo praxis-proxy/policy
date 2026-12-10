@@ -134,6 +134,11 @@ const NUMBER_SHAPE: &str = "a number is an optional `-`, then digits, then optio
                             more digits; there is no exponent form, and digits are required on \
                             both sides of the dot";
 
+/// Why a header name in a path must be lowercase, named wherever one is not.
+const HEADER_NAME_CASE: &str = "header names are lowercase in the bag whatever case the request \
+                                sent, so a mixed-case name never matches; write \
+                                `http.request_headers['x-api-key']`";
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -327,13 +332,16 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         // An attribute path is a production, not a run of permitted characters.
         // It is dot-separated segments, each non-empty, optionally each followed
-        // by one `[...]` interpolation group holding a nested path.
+        // by one `[...]` subscript holding a nested path or a quoted key. The
+        // token carries the key as the bag spells it: a quoted key becomes a
+        // plain segment, and an interpolation group stays for the evaluator.
         //
         // Every rejection below used to lex clean and then resolve to an absent
         // attribute, which made a predicate silently false and a `require`
         // silently deny: a policy that never matched and never said why.
         let mut has_bracket = false;
         let mut first = true;
+        let mut path = String::new();
         loop {
             let seg_start = self.pos;
             // A segment after the first may carry one leading `$`, which names
@@ -355,28 +363,33 @@ impl<'a> Lexer<'a> {
             if self.pos == seg_start {
                 return Err(self.err_at(seg_start, EMPTY_SEGMENT));
             }
+            path.push_str(
+                self.src
+                    .get(seg_start..self.pos)
+                    .ok_or_else(|| self.err("bad identifier bounds"))?,
+            );
             if self.peek() == Some(b'[') {
                 has_bracket = true;
-                self.lex_subscript()?;
+                self.lex_subscript(&mut path)?;
             }
             if self.peek() == Some(b'.') {
                 self.pos += 1;
+                path.push('.');
                 continue;
             }
             break;
         }
-        let s = self
-            .src
-            .get(start..self.pos)
-            .ok_or_else(|| self.err("bad identifier bounds"))?;
-        if s.starts_with("not.") {
+        if path.starts_with("not.") {
             return Err(self.err_at(start, NOT_IS_RESERVED));
         }
-        // A path with an interpolation group is never a keyword.
-        if has_bracket {
-            return Ok(Tok::Ident(s.to_owned()));
+        if header_name(&path).is_some_and(|name| name.bytes().any(|b| b.is_ascii_uppercase())) {
+            return Err(self.err_at(start, HEADER_NAME_CASE));
         }
-        Ok(match s {
+        // A path with a subscript is never a keyword.
+        if has_bracket {
+            return Ok(Tok::Ident(path));
+        }
+        Ok(match path.as_str() {
             "true" => Tok::BoolLit(true),
             "false" => Tok::BoolLit(false),
             "contains" => Tok::Contains,
@@ -387,7 +400,7 @@ impl<'a> Lexer<'a> {
             // `not in` is the one phrase it is legal in and only the parser sees
             // whether `in` follows. Everywhere else the parser names `!`.
             "not" => Tok::NotWord,
-            _ => Tok::Ident(s.to_owned()),
+            _ => Tok::Ident(path),
         })
     }
 
@@ -402,16 +415,17 @@ impl<'a> Lexer<'a> {
             .unwrap_or(char::REPLACEMENT_CHARACTER)
     }
 
-    /// Consume one `[...]` interpolation group, whose content is a nested
-    /// attribute path the evaluator resolves per request.
+    /// Consume one `[...]` subscript and append it to `path`.
     ///
-    /// The content is a path, not raw text. It used to be raw, so an empty
-    /// subscript, a colon, and a quoted key all lexed clean and then looked up a
-    /// key nothing had. A quoted key was the quiet one: `data.t["a"]` looked up
-    /// the four characters `"a"`, quotes included, so it never matched.
-    fn lex_subscript(&mut self) -> Result<(), ParseError> {
+    /// A quoted subscript names one literal segment, so `a['x-y']` is the key
+    /// `a.x-y`. Otherwise the content is a nested attribute path the evaluator
+    /// resolves per request, and the group stays in the key for it to expand.
+    fn lex_subscript(&mut self, path: &mut String) -> Result<(), ParseError> {
         let open = self.pos;
         self.pos += 1; // `[`
+        if self.peek().is_some_and(crate::lexical::is_quote) {
+            return self.lex_quoted_subscript(open, path);
+        }
         let inner_start = self.pos;
         loop {
             match self.peek() {
@@ -453,6 +467,41 @@ impl<'a> Lexer<'a> {
             ));
         }
         self.pos += 1; // `]`
+        path.push('[');
+        path.push_str(inner);
+        path.push(']');
+        Ok(())
+    }
+
+    /// The quoted form of a subscript, `['x-api-key']`, whose content is one
+    /// literal path segment.
+    ///
+    /// A `.` would make `a['b.c']` the same key as the nested path `a.b.c`, and
+    /// a bracket would read as an interpolation group, so all three are
+    /// refused.
+    fn lex_quoted_subscript(&mut self, open: usize, path: &mut String) -> Result<(), ParseError> {
+        let lit = crate::lexical::read_literal(self.src, self.pos).map_err(|e| self.at(&e))?;
+        if lit.value.is_empty() {
+            return Err(self.err_at(
+                open,
+                "empty quoted subscript; a quoted subscript names one key, as in \
+                 `http.request_headers['x-api-key']`",
+            ));
+        }
+        if lit.value.contains(['.', '[', ']']) {
+            return Err(self.err_at(
+                open,
+                "a quoted subscript names one path segment, so it cannot hold `.`, `[` or `]`; \
+                 write a nested path as `a.b.c`",
+            ));
+        }
+        self.pos = lit.end;
+        if self.peek() != Some(b']') {
+            return Err(self.err("expected `]` after the quoted key in a subscript"));
+        }
+        self.pos += 1;
+        path.push('.');
+        path.push_str(&lit.value);
         Ok(())
     }
 
@@ -481,6 +530,17 @@ impl<'a> Lexer<'a> {
             msg: format!("at character {}: {}", e.at, e.msg),
         }
     }
+}
+
+/// The header name in an `http.request_headers.<name>` or
+/// `http.response_headers.<name>` path, up to any subscript group.
+///
+/// The bag lowercases header names, so these spellings are the bag's.
+fn header_name(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("http.request_headers.")
+        .or_else(|| path.strip_prefix("http.response_headers."))?;
+    Some(rest.split_once('[').map_or(rest, |(name, _)| name))
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -707,6 +767,9 @@ impl<'a> PredParser<'a> {
             Some(Tok::Lt) => Some(CompareOp::Lt),
             Some(Tok::LtEq) => Some(CompareOp::LtEq),
             Some(Tok::Contains) => Some(CompareOp::Contains),
+            // A word rather than a keyword, so an attribute can still be named
+            // `starts_with`: it is an operator only where one is expected.
+            Some(Tok::Ident(word)) if word == "starts_with" => Some(CompareOp::StartsWith),
             _ => None,
         };
 
@@ -718,6 +781,9 @@ impl<'a> PredParser<'a> {
 
         let value = match self.bump() {
             Some(Tok::StringLit(s)) => Literal::String(s),
+            Some(_) if op == CompareOp::StartsWith => {
+                return Err(self.err("`starts_with` takes a string literal on the right"));
+            },
             Some(Tok::IntLit(i)) => Literal::Int(i),
             Some(Tok::FloatLit(f)) => Literal::Float(f),
             Some(Tok::BoolLit(b)) => Literal::Bool(b),

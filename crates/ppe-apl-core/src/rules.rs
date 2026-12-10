@@ -36,6 +36,9 @@ pub enum CompareOp {
     /// `<set_key> contains <literal>` — left is a `StringSet` attribute,
     /// right is a string literal.
     Contains,
+    /// `<key> starts_with <literal>` — left is a `String` attribute, right is
+    /// a string literal. False for any other attribute type.
+    StartsWith,
 }
 
 /// Right-hand side of a comparison.

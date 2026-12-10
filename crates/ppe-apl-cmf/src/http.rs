@@ -17,13 +17,17 @@
 //   http.status                    : Int     (response half only)
 //   http.request_headers.<name>    : String  (lowercased name)
 //   http.response_headers.<name>   : String  (lowercased name)
+//   http.authorization.scheme      : String  (lowercased)
+//   http.authorization.credentials : String  (case kept)
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::HttpExtension;
+use praxis_policy_core::identity::credential::{single_header_ci, split_auth_scheme};
 
 use crate::constants::{
-    BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_HOST, BAG_HTTP_METHOD, BAG_HTTP_PATH, BAG_HTTP_QUERY,
-    BAG_HTTP_SCHEME, BAG_HTTP_STATUS,
+    BAG_HTTP_AUTHORIZATION_CREDENTIALS, BAG_HTTP_AUTHORIZATION_SCHEME, BAG_HTTP_CLIENT_ADDRESS,
+    BAG_HTTP_HOST, BAG_HTTP_METHOD, BAG_HTTP_PATH, BAG_HTTP_QUERY, BAG_HTTP_SCHEME,
+    BAG_HTTP_STATUS,
 };
 
 /// Write the request line, the response status, and both header maps into the
@@ -70,6 +74,27 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
             format!("http.response_headers.{}", k.to_lowercase()),
             v.clone(),
         );
+    }
+    extract_authorization(http, bag);
+}
+
+/// Write the `Authorization` header's scheme and credentials, split the way a
+/// resolver's prefix gate splits them, so a condition choosing a resolver and
+/// the resolver itself read the same credential.
+///
+/// A header the resolver would refuse as ambiguous writes neither key, which
+/// keeps the pair from describing a value the resolver never sees.
+fn extract_authorization(http: &HttpExtension, bag: &mut AttributeBag) {
+    let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
+        return;
+    };
+    let (scheme, credentials) = split_auth_scheme(value);
+    if scheme.is_empty() {
+        return;
+    }
+    bag.set(BAG_HTTP_AUTHORIZATION_SCHEME, scheme.to_ascii_lowercase());
+    if let Some(credentials) = credentials.filter(|c| !c.is_empty()) {
+        bag.set(BAG_HTTP_AUTHORIZATION_CREDENTIALS, credentials);
     }
 }
 
@@ -203,5 +228,72 @@ mod tests {
             bag.get_string("http.response_headers.content-type"),
             Some("application/json")
         );
+    }
+
+    #[test]
+    fn authorization_splits_as_the_prefix_gate_does() {
+        for (header, credentials) in [
+            ("Bearer sk-oai-abc", "sk-oai-abc"),
+            ("bearer sk-oai-abc", "sk-oai-abc"),
+            ("BEARER   sk-oai-abc", "sk-oai-abc"),
+            ("Bearer sk-OAI-abc", "sk-OAI-abc"),
+        ] {
+            let bag = bag_with_authorization(&[("Authorization", header)]);
+            assert_eq!(
+                bag.get_string("http.authorization.scheme"),
+                Some("bearer"),
+                "the scheme is lowercased for {header:?}"
+            );
+            assert_eq!(
+                bag.get_string("http.authorization.credentials"),
+                Some(credentials),
+                "the credentials keep their case and lose the spaces for {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_without_credentials_writes_the_scheme_only() {
+        for header in ["Negotiate", "Bearer   "] {
+            let bag = bag_with_authorization(&[("authorization", header)]);
+            assert_eq!(
+                bag.get_string("http.authorization.scheme"),
+                Some(header.trim_end().to_ascii_lowercase().as_str())
+            );
+            assert!(
+                !bag.contains("http.authorization.credentials"),
+                "nothing follows the scheme in {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_writes_nothing_when_absent_blank_or_ambiguous() {
+        for headers in [
+            &[][..],
+            &[("authorization", " Bearer tok")][..],
+            &[("Authorization", "Bearer a"), ("authorization", "Bearer b")][..],
+        ] {
+            let bag = bag_with_authorization(headers);
+            assert!(
+                !bag.contains("http.authorization.scheme")
+                    && !bag.contains("http.authorization.credentials"),
+                "no parsed authorization for {headers:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn bag_with_authorization(headers: &[(&str, &str)]) -> AttributeBag {
+        let mut http = HttpExtension::default();
+        for (name, value) in headers {
+            http.set_request_header(*name, *value);
+        }
+        let mut bag = AttributeBag::new();
+        extract_http(&http, &mut bag);
+        bag
     }
 }

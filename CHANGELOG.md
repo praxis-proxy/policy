@@ -37,6 +37,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unchanged; allowed requests carry no headers.
   ([#414](https://github.com/praxis-proxy/policy/issues/414))
 
+- **Header conditions in APL.** A quoted subscript names a path segment that
+  is not an identifier, so `http.request_headers['x-api-key']` reads a
+  hyphenated header, including inside `exists(...)`. `starts_with` tests a
+  string prefix against a string literal. The bag gains
+  `http.authorization.scheme` (lowercased) and
+  `http.authorization.credentials`, split the way a resolver's `prefix:`
+  splits the header, under `read_headers`; PDP diagnostics redact both.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 ### Changed
 
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and

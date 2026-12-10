@@ -90,7 +90,7 @@ path       = segment { "." tail } [ subscript ]
              { "." tail [ subscript ] } ;
 tail       = [ "$" ] segment ;
 segment    = ( letter | "_" ) { letter | digit | "_" } ;
-subscript  = "[" path "]" ;
+subscript  = "[" ( path | literal ) "]" ;
 letter     = "A" | ... | "Z" | "a" | ... | "z" ;
 digit      = "0" | ... | "9" ;
 ```
@@ -102,8 +102,20 @@ nested path whose resolved value supplies the lookup key:
 data.tenants[subject.tenant].data_region
 ```
 
-String literals are not valid subscripts. For example, `data.t[subject.id]` is
-valid and `data.t["id"]` is invalid.
+A quoted subscript names one path segment literally, for a key that is not an
+identifier, such as a hyphenated header name. This reads the key
+`http.request_headers.x-api-key`:
+
+<!-- validate: apl-predicate -->
+```apl
+exists(http.request_headers['x-api-key'])
+```
+
+A quoted subscript cannot be empty or contain `.`, `[`, or `]`, so
+`a['b.c']` is invalid; write the nested path `a.b.c` instead. The bag
+lowercases header names whatever case the request sent, so a header name under
+`http.request_headers` or `http.response_headers` must be written in lowercase.
+`['X-Api-Key']` is a parse error.
 
 A segment after the first may start with one `$`. These name reserved
 framework leaves, such as the provenance of acquired metadata:
@@ -146,7 +158,8 @@ atom          = "(" predicate ")"
               | membership
               | path ;
 comparison    = path comparison_op operand ;
-comparison_op = "==" | "!=" | ">" | ">=" | "<" | "<=" | "contains" ;
+comparison_op = "==" | "!=" | ">" | ">=" | "<" | "<=" | "contains"
+              | "starts_with" ;
 operand       = literal | number | "true" | "false" ;
 membership    = path [ "not" ] "in" path ;
 require_args  = predicate { "," predicate } ;
@@ -160,7 +173,7 @@ Precedence, from loosest to tightest:
 | 2 | `\|` |
 | 3 | `&` |
 | 4 | `!` |
-| 5 | comparisons, `contains`, `in`, `not in` |
+| 5 | comparisons, `contains`, `starts_with`, `in`, `not in` |
 
 A bare path is true when its value is truthy. `exists(path)` is true when the
 key is present, regardless of its value. A JSON `null` or object under
@@ -173,6 +186,16 @@ attribute containing a set:
 ```text
 subject.department in data.restricted_departments
 subject.department not in data.allowed_departments
+```
+
+`starts_with` tests a string prefix, case-sensitively. Its right operand must
+be a string literal, and it is false when the attribute is absent or not a
+string. It is an operator only after a path, so an attribute named
+`starts_with` still parses:
+
+<!-- validate: apl-predicate -->
+```apl
+http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'
 ```
 
 ### `require`

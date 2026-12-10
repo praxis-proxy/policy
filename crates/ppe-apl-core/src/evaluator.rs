@@ -208,6 +208,10 @@ fn eval_comparison(
             (AttributeValue::StringSet(_), Literal::String(s)) => bag.set_contains(key, s),
             _ => false,
         }),
+        CompareOp::StartsWith => Ok(match (attr, lit) {
+            (AttributeValue::String(value), Literal::String(prefix)) => value.starts_with(prefix),
+            _ => false,
+        }),
         CompareOp::Eq => Ok(values_eq(attr, lit)),
         CompareOp::NotEq => Ok(!values_eq(attr, lit)),
         CompareOp::Gt => order_compare(key, attr, lit, OrderOp::Gt),
@@ -2903,6 +2907,58 @@ mod tests {
             },
             &bag,
         ));
+    }
+
+    #[test]
+    fn starts_with_tests_a_string_prefix() {
+        let mut bag = AttributeBag::new();
+        bag.set("http.authorization.credentials", "sk-oai-abc");
+        bag.set("session.labels", HashSet::from(["sk-oai-abc".to_owned()]));
+        bag.set("delegation.depth", 2_i64);
+        let starts_with = |key: &str, prefix: &str| {
+            eval_condition(
+                &Condition::Comparison {
+                    key: key.into(),
+                    op: CompareOp::StartsWith,
+                    value: prefix.into(),
+                },
+                &bag,
+            )
+        };
+
+        assert!(starts_with("http.authorization.credentials", "sk-oai-"));
+        assert!(starts_with("http.authorization.credentials", ""));
+        assert!(
+            !starts_with("http.authorization.credentials", "SK-OAI-"),
+            "the prefix is case-sensitive"
+        );
+        assert!(
+            !starts_with("session.labels", "sk-oai-"),
+            "a set is not a string"
+        );
+        assert!(
+            !starts_with("delegation.depth", "2"),
+            "an integer is not a string"
+        );
+        assert!(
+            !starts_with("absent.key", ""),
+            "an absent key starts with nothing"
+        );
+    }
+
+    #[test]
+    fn a_quoted_subscript_reads_the_literal_bag_key() {
+        let mut bag = AttributeBag::new();
+        bag.set("http.request_headers.x-api-key", "sk-oai-abc");
+
+        for predicate in [
+            "exists(http.request_headers['x-api-key'])",
+            "http.request_headers[\"x-api-key\"] starts_with 'sk-oai-'",
+            "http.request_headers['x-api-key'] == 'sk-oai-abc'",
+        ] {
+            let expr = crate::parser::parse_predicate(predicate).expect("predicate parses");
+            assert!(eval_expression(&expr, &bag), "{predicate} must hold");
+        }
     }
 
     #[test]

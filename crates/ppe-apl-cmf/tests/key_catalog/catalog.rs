@@ -708,6 +708,18 @@ pub(crate) const CATALOG: &[KeyEntry] = &[
         Gating::Capability(CAP_READ_HEADERS),
         Slot::Http,
     ),
+    exact(
+        "http.authorization.scheme",
+        KeyType::String,
+        Gating::Capability(CAP_READ_HEADERS),
+        Slot::Http,
+    ),
+    exact(
+        "http.authorization.credentials",
+        KeyType::String,
+        Gating::Capability(CAP_READ_HEADERS),
+        Slot::Http,
+    ),
     // 7. llm model identity (legacy aliases retained)
     exact("llm.model.id", KeyType::String, Gating::Ungated, Slot::Llm),
     exact(
