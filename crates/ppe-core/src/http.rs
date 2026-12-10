@@ -372,13 +372,14 @@ fn valid_tracestate_key(key: &str) -> bool {
         !system.contains('@')
             && (1..=241).contains(&tenant.len())
             && (1..=14).contains(&system.len())
-            && tenant.bytes().all(valid_tracestate_key_byte)
-            && system.bytes().all(valid_tracestate_key_byte)
-    } else {
-        (1..=256).contains(&key.len())
-            && key
+            && tenant
                 .bytes()
                 .all(|byte| valid_tracestate_key_byte(byte) || byte == b'/')
+            && system
+                .bytes()
+                .all(|byte| valid_tracestate_key_byte(byte) || byte == b'/')
+    } else {
+        (1..=256).contains(&key.len()) && key.bytes().all(valid_tracestate_key_byte)
     }
 }
 
@@ -1069,6 +1070,7 @@ mod tests {
     fn invalid_tracestate_is_removed_and_valid_state_is_preserved() {
         for state in [
             "vendor",
+            "vendor/name=value",
             "vendor=one,vendor=two",
             "=value",
             "vendor=bad=value",
@@ -1099,11 +1101,11 @@ mod tests {
         req.apply_trace_context(
             Some("0123456789abcdef0123456789abcdef"),
             Some("fedcba9876543210"),
-            Some("vendor=value, tenant@system=other"),
+            Some("vendor=value, tenant/one@system/value=other"),
         );
         assert_eq!(
             req.headers.get("tracestate").expect("valid state"),
-            "vendor=value, tenant@system=other"
+            "vendor=value, tenant/one@system/value=other"
         );
     }
 

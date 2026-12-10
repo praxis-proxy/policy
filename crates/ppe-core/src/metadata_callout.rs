@@ -348,7 +348,6 @@ pub trait CalloutObserver: Send + Sync {
 pub struct CalloutMetrics {
     enabled: bool,
     instances: Mutex<HashMap<String, Arc<CalloutMetricCounters>>>,
-    next_instance_label: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -378,7 +377,6 @@ impl Default for CalloutMetrics {
         Self {
             enabled: true,
             instances: Mutex::new(HashMap::new()),
-            next_instance_label: AtomicU64::new(1),
         }
     }
 }
@@ -429,7 +427,6 @@ impl CalloutMetrics {
         Self {
             enabled: false,
             instances: Mutex::new(HashMap::new()),
-            next_instance_label: AtomicU64::new(1),
         }
     }
 
@@ -551,9 +548,8 @@ impl CalloutMetrics {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(Arc::clone(
             instances.entry(instance.to_owned()).or_insert_with(|| {
-                let label = self.next_instance_label.fetch_add(1, Ordering::Relaxed);
                 Arc::new(CalloutMetricCounters {
-                    instance_label: format!("{}_{label}", bounded_instance(instance)),
+                    instance_label: bounded_instance(instance),
                     ..CalloutMetricCounters::default()
                 })
             }),
@@ -562,8 +558,19 @@ impl CalloutMetrics {
 }
 
 fn bounded_instance(instance: &str) -> String {
-    let mut bounded = String::with_capacity(instance.len().min(43));
-    for character in instance.chars().take(43) {
+    // FNV-1a keeps the label stable across restarts without a crypto feature.
+    let hash = instance
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let suffix = format!("_{hash:016x}");
+    let prefix_limit = 64 - suffix.len();
+    let mut bounded = String::with_capacity(prefix_limit);
+    for character in instance.chars() {
+        if bounded.len() == prefix_limit {
+            break;
+        }
         bounded.push(
             if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
                 character
@@ -575,6 +582,7 @@ fn bounded_instance(instance: &str) -> String {
     if bounded.is_empty() {
         bounded.push('_');
     }
+    bounded.push_str(&suffix);
     bounded
 }
 
@@ -736,15 +744,14 @@ mod tests {
                 duration_over_1000ms: 1,
             }
         );
+        let source_label = bounded_instance("source");
         let exposition = metrics.prometheus("source");
-        assert!(
-            exposition.contains(
-                "ppe_metadata_callout_total{instance=\"source_1\",outcome=\"success\"} 2"
-            )
-        );
-        assert!(
-            exposition.contains("ppe_metadata_cache_total{instance=\"source_1\",result=\"hit\"} 1")
-        );
+        assert!(exposition.contains(&format!(
+            "ppe_metadata_callout_total{{instance=\"{source_label}\",outcome=\"success\"}} 2"
+        )));
+        assert!(exposition.contains(&format!(
+            "ppe_metadata_cache_total{{instance=\"{source_label}\",result=\"hit\"}} 1"
+        )));
         assert!(exposition.contains("ppe_metadata_callout_duration_seconds_bucket"));
         assert!(exposition.contains("le=\"+Inf\"} 4"));
         let other =
@@ -772,7 +779,8 @@ mod tests {
         let second = format!("{prefix}y");
         let unsafe_name = String::from("source/name");
         let safe_name = String::from("source_name");
-        for instance in [&first, &second, &unsafe_name, &safe_name] {
+        let names = [&first, &second, &unsafe_name, &safe_name];
+        for instance in names {
             metrics.observe(
                 &MetadataCalloutAuditEvent::success(
                     instance,
@@ -795,6 +803,25 @@ mod tests {
         assert_ne!(
             metrics.prometheus(&unsafe_name),
             metrics.prometheus(&safe_name)
+        );
+
+        let reversed = CalloutMetrics::default();
+        for instance in [&safe_name, &unsafe_name, &second, &first] {
+            reversed.observe(
+                &MetadataCalloutAuditEvent::success(
+                    instance,
+                    &authority,
+                    MetadataCacheDisposition::Miss,
+                )
+                .with_operation("GET", 1, 0),
+            );
+        }
+        for instance in names {
+            assert_eq!(metrics.prometheus(instance), reversed.prometheus(instance));
+        }
+        assert_eq!(
+            metrics.prometheus("unobserved/source"),
+            reversed.prometheus("unobserved/source")
         );
     }
 

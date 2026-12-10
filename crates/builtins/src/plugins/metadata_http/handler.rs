@@ -1593,9 +1593,11 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.successes, 1);
         assert_eq!(snapshot.cache_disabled, 1);
-        assert!(metrics.prometheus("account_status").contains(
-            "ppe_metadata_callout_total{instance=\"account_status_1\",outcome=\"success\"} 1"
-        ));
+        assert!(
+            metrics
+                .prometheus("account_status")
+                .contains("outcome=\"success\"} 1")
+        );
     }
 
     #[tokio::test]
