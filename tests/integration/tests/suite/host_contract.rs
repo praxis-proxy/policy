@@ -753,6 +753,46 @@ async fn an_allowed_call_reaches_the_upstream_with_a_delegated_token() {
     }
 }
 
+#[tokio::test]
+async fn a_bare_scheme_prefix_forwards_the_delegated_token_without_a_scheme() {
+    let anchor = "      default_outbound_header: \"Authorization\"\n";
+    let bare = "      default_outbound_header: \"X-Service-Token\"\n      scheme_prefix: \"\"\n";
+    let yaml = Fixture::Cedar.hermetic().replacen(anchor, bare, 1);
+    assert_ne!(yaml, Fixture::Cedar.hermetic(), "the anchor matched");
+    let host = RefHost::builder()
+        .start(&yaml)
+        .await
+        .expect("the bare-prefix fixture starts");
+    let call = Call::new(Persona::Bob, "get_compensation").args(jane_with_ssn());
+    let mut planted = call.planted();
+    planted.plant("client secret", CLIENT_SECRET);
+    let out = host.call(call).await;
+    assert!(out.allowed(), "{:?}", out.violation);
+
+    let seen = out.upstream.as_ref().expect("the upstream was called");
+    let minted = seen
+        .headers
+        .get("x-service-token")
+        .expect("the delegated token under its configured header");
+    assert!(
+        !minted.starts_with("Bearer "),
+        "an empty prefix sends no scheme: {minted}"
+    );
+    let claims = seen
+        .jwt_claims("x-service-token")
+        .expect("the bare value is the minted JWT");
+    assert_eq!(claims["aud"], "workday-api");
+    assert_eq!(claims["sub"], Persona::Bob.sub());
+    assert!(
+        !seen.headers.contains_key("authorization"),
+        "nothing else carries the delegated token: {:?}",
+        seen.headers.keys()
+    );
+
+    planted.plant("minted workday token", minted);
+    out.assert_no_leaks(&planted);
+}
+
 /// A PDP deny retains the violation selected by the fixture.
 #[tokio::test]
 async fn the_pdp_step_denies_with_the_fixture_violation() {

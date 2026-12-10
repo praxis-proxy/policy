@@ -37,12 +37,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unchanged; allowed requests carry no headers.
   ([#414](https://github.com/praxis-proxy/policy/issues/414))
 
+- **Delegated token scheme for `delegator/oauth`.** `scheme_prefix` sets the
+  text the host writes before the minted token in `default_outbound_header`,
+  as `delegator/vault` already allows. It defaults to `"Bearer "`, so existing
+  configurations are unchanged; `""` sends the token bare, for headers such as
+  `X-Api-Key`. A prefix containing a control character fails the load.
+  ([#139](https://github.com/praxis-proxy/policy/issues/139))
+
 ### Changed
 
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
   `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
   and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
   so a caller can still retire the refused credential. Neither is retried.
+
+- **Breaking Rust API addition.** `OAuthDelegatorConfig` adds
+  `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
+  previous behaviour.
+  ([#139](https://github.com/praxis-proxy/policy/issues/139))
 
 ## [0.8.0] - 2026-12-04
 
