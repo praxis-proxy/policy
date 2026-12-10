@@ -1572,7 +1572,7 @@ fn malformed_condition_fails_during_plugin_construction() {
 }
 
 #[test]
-fn unbound_cel_variable_fails_during_plugin_construction() {
+fn reports_the_first_unbound_cel_variable_in_name_order() {
     let config = plugin_config(
         &[HOOK_RATELIMIT_POST_IDENTITY],
         serde_json::json!({
@@ -1580,7 +1580,7 @@ fn unbound_cel_variable_fails_during_plugin_construction() {
             "limits": [{
                 "max": 5,
                 "seconds": 60,
-                "conditions": ["plan == 'free'"],
+                "conditions": ["tier == plan"],
             }],
         }),
     );
