@@ -82,6 +82,9 @@ pub const HTTP_SERVICE: &str = "http";
 /// `Capability::PerformHttp`'s serialized form.
 pub const HTTP_CAPABILITY: &str = "perform_http";
 
+/// Grant required to check persistent counters in the rate-limit plugin.
+pub const PERSISTENT_RATELIMIT_CAPABILITY: &str = "check_persistent_ratelimit";
+
 /// The prefix of a per-secret read grant, written `read_secret:<name>`.
 ///
 /// One grant per declared value rather than one capability for all of them,

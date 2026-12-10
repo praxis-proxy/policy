@@ -1572,7 +1572,7 @@ fn malformed_condition_fails_during_plugin_construction() {
 }
 
 #[test]
-fn unbound_cel_variable_fails_during_plugin_construction() {
+fn reports_the_first_unbound_cel_variable_in_name_order() {
     let config = plugin_config(
         &[HOOK_RATELIMIT_POST_IDENTITY],
         serde_json::json!({
@@ -1580,7 +1580,7 @@ fn unbound_cel_variable_fails_during_plugin_construction() {
             "limits": [{
                 "max": 5,
                 "seconds": 60,
-                "conditions": ["plan == 'free'"],
+                "conditions": ["tier == plan"],
             }],
         }),
     );
@@ -2000,6 +2000,86 @@ fn run_step_naming_a_ratelimit_llm_input_plugin_fails_to_load() {
     );
 }
 
+#[test]
+fn redis_requires_a_host_provider() {
+    let yaml = POLICY.replace("counter_capacity: 1000", "storage: redis");
+    assert!(load_error(&yaml).contains("host-provided connection provider"));
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+async fn registered_redis_factory_requires_a_grant_and_checks_through_its_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Unavailable(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl limitador::storage::redis::AsyncRedisConnectionProvider for Unavailable {
+        async fn acquire(
+            &self,
+        ) -> Result<
+            limitador::storage::redis::AsyncRedisConnection<'_>,
+            limitador::storage::StorageErr,
+        > {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(limitador::storage::StorageErr::with_source(
+                "offline",
+                std::io::Error::other("fixture"),
+                true,
+            ))
+        }
+    }
+
+    let manager = Arc::new(PolicyEngine::default());
+    let provider = Arc::new(Unavailable::default());
+    manager.register_factory(KIND, Box::new(RateLimitFactory));
+    manager.register_factory(
+        KIND,
+        Box::new(RateLimitFactory::with_redis_provider(provider.clone())),
+    );
+    let redis = POLICY.replace("counter_capacity: 1000", "storage: redis");
+    let error = manager
+        .load_config_yaml(&redis)
+        .expect_err("Redis requires the grant");
+    assert!(error.to_string().contains("check_persistent_ratelimit"));
+    let granted = redis.replace("read_headers]", "read_headers, check_persistent_ratelimit]");
+    manager
+        .load_config_yaml(&granted)
+        .expect("Redis policy loads");
+    manager.initialize().await.expect("initialization is local");
+    assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        verdict(&manager, Some("alice"), Some("GET")).await,
+        (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503))))
+    );
+    assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+
+    let expired =
+        request(Some("alice"), Some("GET")).with_invocation_deadline(std::time::Duration::ZERO);
+    assert_eq!(
+        verdict_request(&manager, expired).await,
+        (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503))))
+    );
+    assert_eq!(
+        provider.0.load(Ordering::Relaxed),
+        1,
+        "an expired request cannot charge a counter"
+    );
+
+    let entries = manager.find_plugin_entries("app-ratelimit");
+    let (_, entry) = entries.first().expect("registered limiter has a handler");
+    let denied =
+        direct_violation(entry.handler.as_ref(), request(Some("alice"), Some("GET"))).await;
+    assert_eq!(denied.code, CODE_CHECK_FAILED);
+    assert_eq!(denied.proto_error_code, Some(503));
+    assert_eq!(
+        provider.0.load(Ordering::Relaxed),
+        1,
+        "withheld invocation must not acquire a connection"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -2017,7 +2097,7 @@ async fn engine_with(policy: &str) -> Arc<PolicyEngine> {
     manager
 }
 
-#[cfg(feature = "fips")]
+#[cfg(any(feature = "fips", feature = "experimental-ratelimit-redis"))]
 async fn direct_violation(
     handler: &dyn praxis_policy_core::registry::AnyHookHandler,
     extensions: Extensions,
@@ -2027,10 +2107,7 @@ async fn direct_violation(
         .await
         .expect("handler returns a result");
     let result = praxis_policy_core::executor::extract_erased(result).expect("handler result");
-    assert!(
-        !result.continue_processing,
-        "hashing failure halts processing"
-    );
+    assert!(!result.continue_processing, "the handler halts processing");
     result.violation.expect("handler denies")
 }
 

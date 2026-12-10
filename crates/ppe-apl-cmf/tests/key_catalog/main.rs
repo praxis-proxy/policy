@@ -271,8 +271,8 @@ fn fully_populated() -> Extensions {
         .expect("metadata fixture installs");
 
     // Named field by field rather than spread from `Default`, so a slot added
-    // to the container also breaks this file. The three non-slot fields carry
-    // write tokens and host handles, which the bridge never reads.
+    // to the container also breaks this file. Invocation grants, write tokens
+    // and host handles are outside the attribute bag.
     Extensions {
         security: Some(Arc::new(security)),
         delegation: Some(Arc::new(delegation)),
@@ -299,6 +299,7 @@ fn fully_populated() -> Extensions {
         labels_write_token: None,
         delegation_write_token: None,
         http_transport: Default::default(),
+        check_persistent_ratelimit: false,
         effect_log: Default::default(),
     }
 }

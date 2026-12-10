@@ -8,11 +8,14 @@
 //! `rate_limits:` list it. Limits read flat CEL variables bound to attributes
 //! of the capability-filtered PPE extensions, by default `subject_id` and
 //! `http_method`. It does not implement the Kuadrant attribute vocabulary.
-//! Counters are local to the instance and reset on restart and on every config
+//! By default, counters are local to the instance and reset on restart and on every config
 //! load. A `rate_limits:` step with a `config:` override has its own instance
 //! and counters, built once per loaded config.
 //!
-//! The counter store holds about `counter_capacity` counters that have
+//! Redis storage uses connections supplied by the host and shares matching
+//! counters across instances.
+//!
+//! The in-memory counter store holds about `counter_capacity` counters that have
 //! `variables`. When it is full, it either evicts a less used counter or keeps
 //! the new one out, and either way the affected counter restarts at zero.
 //! Limitador reports no eviction, so none is logged; a counter keyed on an
@@ -24,7 +27,6 @@
 //! the host to render. The reason names no binding, attribute, capability,
 //! limit or namespace; the plugin logs those for the operator.
 
-mod cel;
 mod config;
 mod factory;
 mod handler;

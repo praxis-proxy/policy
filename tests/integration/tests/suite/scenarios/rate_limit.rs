@@ -304,3 +304,101 @@ fn assert_exceeded(out: &Outcome, stage: Stage) {
         "a rate-limited call never reaches the upstream"
     );
 }
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+pub(super) mod redis_counters {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use praxis_policy::{RATELIMIT_KIND, RateLimitFactory};
+    use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
+    use praxis_policy_core::engine::PolicyEngine;
+    use praxis_policy_core::extensions::{Extensions, MetaExtension};
+    use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
+    use praxis_policy_core::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY;
+    use redis::aio::ConnectionManager;
+
+    pub(crate) async fn shares_counters_across_engines_and_policy_reload(url: String) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+            let yaml = format!(
+                "plugins:
+  - name: edge
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      limits: [{{max: 1, seconds: 600}}]
+global:
+  rate_limits: [edge]"
+            );
+            let client = redis::Client::open(url).expect("valid test endpoint");
+            let a = load_engine(
+                &yaml,
+                Arc::new(client.get_connection_manager().await.expect("provider A")),
+            )
+            .await;
+            let provider_b = Arc::new(client.get_connection_manager().await.expect("provider B"));
+            let b = load_engine(&yaml, Arc::clone(&provider_b)).await;
+
+            assert_eq!(
+                check(&a).await,
+                (true, None),
+                "the fresh namespace must admit its first request"
+            );
+            let exceeded = (false, Some(("ratelimit.exceeded".to_owned(), Some(429))));
+            assert_eq!(
+                check(&b).await,
+                exceeded,
+                "engine B must observe the counter charged by engine A"
+            );
+            b.shutdown().await;
+            drop(b);
+            let reloaded = load_engine(&yaml, provider_b).await;
+            assert_eq!(
+                check(&reloaded).await,
+                exceeded,
+                "reloading the policy must preserve the exhausted counter"
+            );
+        })
+        .await
+        .expect("scenario must finish within the counter window");
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    async fn load_engine(yaml: &str, provider: Arc<ConnectionManager>) -> Arc<PolicyEngine> {
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory(
+            RATELIMIT_KIND,
+            Box::new(RateLimitFactory::with_redis_provider(provider)),
+        );
+        engine
+            .load_config_yaml(yaml)
+            .expect("rate-limit policy loads");
+        engine.initialize().await.expect("rate limiter initializes");
+        engine
+    }
+
+    async fn check(engine: &PolicyEngine) -> (bool, Option<(String, Option<i64>)>) {
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(ENTITY_HTTP.to_owned()),
+                entity_name: Some(ENTITY_NAME_GLOBAL.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let (result, _) = engine
+            .invoke_named::<HttpHook>(HOOK_RATELIMIT_PRE_IDENTITY, HttpPayload, extensions, None)
+            .await;
+        (
+            result.continue_processing,
+            result.violation.map(|v| (v.code, v.proto_error_code)),
+        )
+    }
+}
