@@ -35,7 +35,7 @@ Accept APL's `when:`/`do:` steps in `authentication:` and add a `first_applicabl
 
 Use APL's step parser with a narrower set of allowed effects. A `when:`/`do:` step using `run(name)` can then move between `authorization:` and `authentication:` unchanged. Identity stays on the existing `identity.resolve` hook, so Praxis's call order does not change. Making identity an APL effect would change that host contract and is outside #379.
 
-Two APL grammar additions land first: quoted subscripts for headers such as `http.request_headers['x-api-key']`, and a `starts_with` comparison. Both also work in authorization rules. APL is built in; CEL conditions can follow if needed.
+Two APL grammar additions land first: quoted subscripts for headers such as `http.request_headers['x-api-key']`, and a `starts_with` comparison. The HTTP bag also gains a parsed view of `Authorization` that follows credential extraction's case and spacing rules. All three also work in authorization rules. APL is built in; CEL conditions can follow if needed.
 
 ## Part 1: APL grammar
 
@@ -45,52 +45,72 @@ Add:
 
 ```text
 http.request_headers['x-api-key']
-http.request_headers.authorization starts_with 'Bearer sk-oai-'
+http.authorization.credentials starts_with 'sk-oai-'
 ```
 
 A quoted subscript is allowed wherever a path is allowed, including `exists(...)`, and resolves to the literal key. Keep path subscripts too; reject quoted keys containing `.` so they cannot be mistaken for nested paths. `starts_with` takes an attribute on the left and a string literal on the right. It returns false for a non-string attribute, as `contains` does for a non-set. Treat it as an operator only after a path so an attribute named `starts_with` still parses.
 
 Document both additions in `apl-grammar.md`, and show hyphenated headers in `attributes.md`. For example, authorization can then use `require(exists(http.request_headers['x-api-key']))`. Regex matching is outside this change; `starts_with` covers MaaS.
 
+### Parsed `Authorization`
+
+Credential extraction matches a prefix's auth scheme without ASCII case and skips any number of spaces after it, then matches the rest case-sensitively (`CredentialLocation::strip_gate`). A condition written against the raw header, such as `starts_with 'Bearer sk-oai-'`, misses `bearer sk-oai-…` and `Bearer   sk-oai-…`, which the resolver accepts. With a valid `x-api-key` alongside, a group would then choose the header key instead of rejecting the bad bearer key.
+
+Add two attributes to the HTTP bag, built from the same header value the extractor reads:
+
+- `http.authorization.scheme`: the text before the first space, lowercased.
+- `http.authorization.credentials`: the text after that space and any further spaces, case kept. Absent when nothing follows the scheme.
+
+Both are absent when the request has no `Authorization` header. When the extractor would find the header ambiguous, reading either is an evaluation error. Factor the split out of `strip_gate` into one function used by both, so a condition and a resolver cannot disagree about the same header.
+
 ## Part 2: conditional authentication
 
 ### MaaS credential precedence
 
+The plugin configs are abbreviated. [Recipe 7](../content/guides/identity-delegation.md#recipe-7-an-opaque-api-key-resolved-against-a-directory) and [Recipe 12](../content/guides/identity-delegation.md#recipe-12-a-kubernetes-token-reviewed-by-the-api-server) have complete ones.
+
+<!-- validate: fragment -->
 ```yaml
 plugins:
   - name: maas-key-bearer
     kind: identity/api-key
     hooks: [identity.resolve]
+    capabilities: [perform_http]
     config:
       credential: { kind: header, name: Authorization }
       prefix: "Bearer "
       provider: { kind: http, url: "https://maas-api.example.com/validate" }
+      record_map: { subject: { id: username, roles: groups } }
 
   - name: maas-key-header
     kind: identity/api-key
     hooks: [identity.resolve]
+    capabilities: [perform_http]
     config:
       credential: { kind: header, name: x-api-key }
       provider: { kind: http, url: "https://maas-api.example.com/validate" }
+      record_map: { subject: { id: username, roles: groups } }
 
   - name: cluster-token
     kind: identity/kubernetes-token-review
     hooks: [identity.resolve]
+    capabilities: [perform_http]
     config:
       credential: { kind: header, name: Authorization }
       prefix: "Bearer "
       api_server: { url: "https://kubernetes.default.svc" }
+      record_map: { subject: { id: username, roles: groups } }
 
 global:
   authentication:
     - first_applicable:
         fills: subject
         steps:
-          - when: "http.request_headers.authorization starts_with 'Bearer sk-oai-'"
+          - when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
             do: [maas-key-bearer]
           - when: "exists(http.request_headers['x-api-key'])"
             do: [maas-key-header]
-          - when: "exists(http.request_headers.authorization)"
+          - when: "http.authorization.scheme == 'bearer'"
             do: [cluster-token]
 ```
 
@@ -98,13 +118,15 @@ global:
 |---|---|---|
 | `Authorization: Bearer sk-oai-good` | `maas-key-bearer` | Allowed as the key's owner |
 | `Authorization: Bearer sk-oai-bad` | `maas-key-bearer` | Denied; TokenReview is not tried |
+| `Authorization: bearer   sk-oai-bad` and valid `x-api-key` | `maas-key-bearer` | Denied; scheme case and spacing follow extraction |
 | `x-api-key: sk-oai-good`, no `Authorization` | `maas-key-header` | Allowed |
 | `Authorization: Bearer eyJ…` | `cluster-token` | TokenReview decides |
-| Both bearer API key and `x-api-key` | `maas-key-bearer` | Bearer wins by order (open question 3) |
-| Neither header | None | `auth.unrecognized_credential`; diagnostic names `subject` |
+| Bad bearer API key and valid `x-api-key` | `maas-key-bearer` | Denied; bearer wins by order |
+| Neither header, or `Authorization: Basic …` | None | `auth.unrecognized_credential`; diagnostic names `subject` |
 
 ### Config and behavior
 
+<!-- validate: fragment -->
 ```yaml
 authentication:
   - corp-jwt                        # existing bare name
@@ -121,25 +143,27 @@ authentication:
 ```
 
 - A plain `when:`/`do:` accepts APL's `id:` and runs its `do:` list when the condition holds. Each `do:` item is a bare resolver name, `run(name)`, or the existing map form with `config:`. Resolvers run in order; the first deny ends the request.
-- A group takes `steps:` and optional `fills:`. It runs only the first matching branch. A bare name, `run(name)`, or map form is unconditional. Groups do not nest. A denial is final; a selected resolver's prefix decline ends the group as `auth.unrecognized_credential` (open question 4). No matching branch gives the same code.
+- A group takes `steps:` and optional `fills:`. It runs only the first matching branch. A bare name, `run(name)`, a map form, or `do:` without `when:` is unconditional; the loader warns about any branch after it. Groups do not nest. A denial is final, and so is a selected resolver's prefix decline: it ends the group as `auth.unrecognized_credential` and no later branch runs. Trying the next branch would let a resolver's prefix check override the policy's choice, and a mistaken decline could downgrade a bad credential (#348). No matching branch gives the same code.
+- If an `authentication:` list has entries and none of them runs a resolver, because every plain condition is false and every group matches nothing, the request is denied with `auth.unrecognized_credential`. An unconditional entry always runs, so this only affects lists made entirely of conditional entries.
 - `fills:` uses policy's slot names: `subject`, `client`, `caller_workload`. It labels diagnostics and is checked against resolver slots; it does not select a branch or control where a resolver writes. A JWT or API key resolver may use `role: user` to fill policy's `subject` slot.
-- Conditions see only `http.request_headers.*`, `http.path`, `http.method`, and `http.host` from the existing HTTP bag. They cannot see identities resolved by earlier entries. An evaluation error denies, rather than moving to another method.
+- Conditions see only `http.request_headers.*`, `http.authorization.scheme`, `http.authorization.credentials`, `http.path`, `http.method`, and `http.host` from the HTTP bag. They cannot see identities resolved by earlier entries. An evaluation error denies, rather than moving to another method.
 - Entries still run in inherited order (`global → entity default → tags → route`); `replace_inherited` still removes earlier entries. A group counts as one entry. The decision log records its chosen branch or that none matched.
 
 `run(name)` is the portable spelling. In `authorization:`, a bare string is a rule, not an identity resolver: `- anonymous` tests an attribute, and `- maas-key` fails to parse. Document that difference.
 
-At load, reject effects that cannot run before identity, with an error naming the effect: `taint`, `delegate`, `restrict`, elicitation verbs, PDP steps, `fetch`, rules with `allow`/`deny` actions, and `predicate: [effects]` shorthand. Reject `sequential:` and `parallel:` too; `do:` already runs in order. A condition reading outside `http.` is a load error.
+At load, reject effects that cannot run before identity, with an error naming the effect: `taint`, `delegate`, `restrict`, elicitation verbs, PDP steps, `fetch`, rules with `allow`/`deny` actions, and `predicate: [effects]` shorthand. Reject `sequential:` and `parallel:` too; `do:` already runs in order. A condition reading any key other than those above is a load error that names the key. The HTTP bag also carries `http.query`, `http.scheme`, and `http.client_address`; conditions cannot read them.
 
 ### Multiple identity slots
 
 Separate groups can choose methods for separate slots while a plain entry fills another:
 
+<!-- validate: fragment -->
 ```yaml
 authentication:
   - first_applicable:
       fills: subject
       steps:
-        - when: "http.request_headers.authorization starts_with 'Bearer sk-oai-'"
+        - when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
           do: [maas-key-bearer]
         - cluster-token
   - first_applicable:
@@ -151,17 +175,17 @@ authentication:
   - oauth-client                   # fills client
 ```
 
-A deny in either group denies the request. One group can also choose a complete credential set across slots: `do: [maas-key-bearer, oauth-client, spiffe-svid]` for machines, then `do: [browser-session, mtls-peer]` for browsers. That avoids repeating a condition in several groups. The unconditional list would use `do:` without `when:` inside a group (open question 2). Across the authentication list, the group's possible slots are the union of its branches' slots. If caller types already differ by host or path, separate routes can use ordinary authentication lists today.
+A deny in either group denies the request. One group can also choose a complete credential set across slots: `do: [maas-key-bearer, oauth-client, spiffe-svid]` for machines, then `do: [browser-session, mtls-peer]` for browsers. That avoids repeating a condition in several groups. An unconditional list uses `do:` without `when:`. Across the authentication list, the group's possible slots are the union of its branches' slots. If caller types already differ by host or path, separate routes can use ordinary authentication lists today.
 
 ### Slot reporting and collisions
 
-Resolvers currently do not report which slot they fill. JWT and API key choose through `role:`, and TokenReview always fills `subject`. Two entries writing the same slot have undefined behavior; `RouteIdentityStep` only says stacked resolvers compose “without collision in the common case.”
+Resolvers currently do not report which slot they fill. Each bundled resolver writes exactly one slot, chosen by its `role:`. Two entries writing the same slot have undefined behavior; `RouteIdentityStep` only says stacked resolvers compose “without collision in the common case.”
 
-Add a build-time slot report to identity registration, evaluated after any per-step `config:` override. At load, reject a branch unable to fill its group's `fills:` slot, two groups declaring the same `fills:`, or two entries that could write the same slot. A group occupying several slots counts against entries outside it. Resolvers without slot reporting retain current behavior and skip these checks; for them, `fills:` labels diagnostics only. The compatibility impact of rejecting collisions remains open (question 1).
+Add a slot report to the plugin factory, roughly `PluginFactory::identity_slot(&PluginConfig) -> Option<Slot>`, defaulting to `None`. It reads the config after any per-step `config:` override is merged; the factory answers because override instances are built per request, not at load. At load, reject a branch unable to fill its group's `fills:` slot, two groups declaring the same `fills:`, or two entries that could write the same slot. A group occupying several slots counts against entries outside it. These checks apply only to authentication lists containing a `first_applicable:` group; plain lists keep their current behavior. Resolvers without slot reporting skip the checks; for them, `fills:` labels diagnostics only.
 
 ### Anonymous and browser fallback
 
-The issue's optional anonymous fallback corresponds to Authorino's `anonymous` method, which PPE lacks. An `identity/anonymous` resolver could be the last unconditional group branch. It would read no credential, always succeed, and fill `subject` with optional roles and claims but no `id`. `authenticated` is set when `subject.id` exists (`ppe-apl-cmf/src/security.rs`); allowing an ID would make `require(authenticated)` pass for anonymous callers. Reject an ID in config, report the `subject` slot, and document that subject-ID consumers such as SAR and subject-keyed rate limits see it as absent. A client variant would need `role:`. Shipping this resolver with the groups is open (question 5).
+The issue's optional anonymous fallback corresponds to Authorino's `anonymous` method, which PPE lacks. An `identity/anonymous` resolver could be the last unconditional group branch. It would read no credential, always succeed, and fill `subject` with optional roles and claims but no `id`. `authenticated` is set when `subject.id` exists (`ppe-apl-cmf/src/security.rs`); allowing an ID would make `require(authenticated)` pass for anonymous callers. Reject an ID in config, report the `subject` slot, and document that subject-ID consumers such as SAR and subject-keyed rate limits see it as absent. A client variant would need `role:`. This resolver ships separately from the groups, since anonymous roles, claims, and downstream behavior need their own review. Until then, a request matching no branch is denied.
 
 Draft `identity/forward-auth` (PR #154) already supplies a browser fallback. It forwards a session cookie to an oauth2-proxy style endpoint. Without a session, the endpoint returns 401 and the resolver leaves `subject` absent; authorization's `require(authenticated)` can then use `response:` to redirect to sign-in. After sign-in, the proxy sets a cookie and its check returns 202 with user headers, filling `subject`. A proxy failure still denies.
 
@@ -173,30 +197,23 @@ There is a separate #154 limitation: one route `response:` handles every authori
 
 `identity/api-key` currently reads one `credential:` location. A resolver reading both headers would require a plugin change and a condition duplicating its search logic; the two could drift. Two instances let each condition match one location.
 
-If a future plugin accepts several locations, it should list them explicitly for redaction, accept API keys only in headers (cookies invite CSRF; query parameters leak through logs and `Referer`), and deny when multiple credentials are present. Otherwise a WAF, limiter, or log reader may attribute the request to a different caller than PPE. RFC 6750 §2 also forbids a client from transmitting a bearer token by more than one method in a request. The two-instance design still gives bearer precedence when both headers appear; whether to deny instead is open question 3.
+If a future plugin accepts several locations, it should list them explicitly for redaction, accept API keys only in headers (cookies invite CSRF; query parameters leak through logs and `Referer`), and deny when multiple credentials are present. Otherwise a WAF, limiter, or log reader may attribute the request to a different caller than PPE. RFC 6750 §2 also forbids a client from transmitting a bearer token by more than one method in a request. The two-instance design gives bearer precedence when both headers appear, as MaaS specifies.
 
 ### Implementation and checks
 
-Reuse the APL parser (`parse_step_map`, `parse_when_do_rule`), predicate evaluator, HTTP bag in `ppe-apl-cmf/src/http.rs`, and executor's decline handling. Expose a public wrapper for the private `eval_expression`.
+Reuse the APL parser (`parse_step_map`, `parse_when_do_rule`), predicate evaluator, HTTP bag in `ppe-apl-cmf/src/http.rs`, and executor's decline handling. Expose a public wrapper for the private `eval_expression`. The parsed `Authorization` attributes land with the Part 1 grammar changes.
 
 1. Add `first_applicable:` to apl-core's step-map parser so authorization can use the same construct later, although only authentication accepts it now. Give it a map body; include its key in the `predicate: [effects]` shorthand's skip list for clear errors on a list body.
-2. Parse authentication steps with an allow-list, handling bare resolver names inside `do:`. Walk `Expression` paths to enforce `http.`-only conditions; there is no existing walker.
+2. Parse authentication steps with an allow-list, handling bare resolver names inside `do:`. Walk `Expression` paths and reject any key outside the condition allow-list, naming it; there is no existing walker.
 3. Keep ppe-core independent of apl-core. Define a condition interface there, roughly `IdentityCondition::applies(&Extensions) -> Result<bool, ConditionError>`. Keep raw YAML entries in core; `apl-runtime` compiles and installs conditions at load, as it does PDP factories and transport. Update `visitor.rs` to find resolver names in the new shapes.
 4. Extend `RouteIdentityConfig` and its serde handling. Update name collection for the visitor and rate-limit check. In the executor, skip false plain conditions and run a selected group as one unit, near the decline handling in `executor.rs:960`.
-5. Add resolver slot reporting and load checks. Reject empty groups and empty `do:` lists. Warn about a branch after an unconditional branch, since it cannot run. Parser errors should identify the entry; forbidden effects should be named.
+5. Reject empty groups and empty `do:` lists. Warn about a branch after an unconditional branch, since it cannot run. Parser errors should identify the entry; forbidden effects should be named.
+6. In a separate commit, add slot reporting to the bundled resolvers' factories and the load checks. If it holds up the groups, it ships in a follow-up and `fills:` is left out of the first implementation with it.
 
-Tests cover the MaaS table; copying a `when:`/`do:` step with `run(name)` from authorization; independent groups and multi-slot branches; plain entries after groups; evaluation errors; and unchanged existing identity configs. Parser tests cover quoted hyphenated headers in authorization, rejection of a quoted key containing `.`, non-string `starts_with`, and an attribute named `starts_with`. Load tests cover non-HTTP paths, named forbidden effects, unreachable and empty branches, and slot mismatches and collisions.
-
-## Open questions
-
-1. **Collision compatibility:** Rejecting two resolvers for the same slot may break configs that currently rely on their undefined interaction. Check bundled examples and fixtures before deciding between a breaking-change entry and a warning period.
-2. **Unconditional lists:** Allow `do:` without `when:` inside a group, or require `when: "true"`? This draft leans toward `do:` alone.
-3. **Two key headers:** MaaS specifies bearer precedence. Should a request carrying both a bearer API key and `x-api-key` instead be denied?
-4. **Declines:** This draft ends a group when its selected branch declines. Letting a decline try the next branch would allow a resolver's prefix check to act as its condition, but only if every resolver declines *before* validation and denies failed lookup or verification. A mistaken decline could downgrade a bad credential (#348). That would need a contract and tests for every resolver; leave it out of the first cut.
-5. **Anonymous timing:** Ship `identity/anonymous` with groups or later?
+Tests cover the MaaS table, including a bad bearer API key with a valid `x-api-key`; a selected branch's decline with a check that no later resolver runs; a list of only conditional entries where none holds; copying a `when:`/`do:` step with `run(name)` from authorization; independent groups and multi-slot branches; plain entries after groups; evaluation errors; and unchanged existing identity configs, including plain lists with slot collisions. Parser tests cover quoted hyphenated headers in authorization, rejection of a quoted key containing `.`, non-string `starts_with`, and an attribute named `starts_with`. Bag tests check that the parsed `Authorization` attributes agree with extraction for a lowercase scheme, repeated spaces, a scheme with no credentials, and an ambiguous header. Load tests cover non-HTTP paths, named forbidden effects, unreachable and empty branches, and slot mismatches and collisions.
 
 ## Later extensions
 
 CEL could be a second `when:` form: a string remains APL, while `when: { cel: "..." }` uses CEL. Add that map form to authorization at the same time to preserve the copy rule. The condition interface above can host both; `apl-runtime` can reuse CEL PDP context and error mapping. Keep CEL behind its feature, reject it by name when disabled, restrict its variables to `http` at load (walking the AST if compilation does not catch unknown names), and deny on evaluation error.
 
-Also outside #379: APL regex `matches`, `first_applicable:` in authorization, named conditions, and identity as an APL effect.
+Also outside #379: APL regex `matches`, `first_applicable:` in authorization, named conditions, identity as an APL effect, `identity/anonymous`, and slot collision checks for plain authentication lists, which would need a migration decision of their own.
