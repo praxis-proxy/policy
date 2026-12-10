@@ -490,14 +490,17 @@ impl ReloadState {
     /// already in flight returns at once; [`ReloadState::await_reload`] is how
     /// it waits for that reload when the records are past their ceiling.
     ///
+    /// Returns whether this call started a reload, whether or not it finished
+    /// before `deadline`.
+    ///
     /// Driven by lookups rather than a timer, because a spawned ticker does
     /// not survive every host: see `refresh_secs`.
-    async fn refresh_if_due(state: &Arc<Self>, deadline: tokio::time::Instant) {
+    async fn refresh_if_due(state: &Arc<Self>, deadline: tokio::time::Instant) -> bool {
         let Some(interval) = state.config.refresh_secs else {
-            return;
+            return false;
         };
         if state.now_ms() < state.next_attempt_ms.load(Ordering::Acquire) {
-            return;
+            return false;
         }
 
         // Losing the slot means another lookup is already reloading. Within
@@ -505,13 +508,13 @@ impl ReloadState {
         // `lookup` waits for that reload, since denying instead turns one quiet
         // period into a burst of directory failures.
         let Ok(slot) = Arc::clone(&state.refreshing).try_lock_owned() else {
-            return;
+            return false;
         };
 
         // A reload that finished between the due check above and the slot
         // claim has already moved the marker.
         if state.now_ms() < state.next_attempt_ms.load(Ordering::Acquire) {
-            return;
+            return false;
         }
 
         state.reload_attempts.fetch_add(1, Ordering::Relaxed);
@@ -561,6 +564,8 @@ impl ReloadState {
                  until it does",
             ),
         }
+
+        true
     }
 
     /// Wait for a request-path reload already in flight, if there is one, at
@@ -621,7 +626,7 @@ impl KeyDirectory for FileDirectory {
         }
 
         let deadline = tokio::time::Instant::now() + RELOAD_WAIT;
-        ReloadState::refresh_if_due(&self.state, deadline).await;
+        let attempted = ReloadState::refresh_if_due(&self.state, deadline).await;
 
         // Past the ceiling the loaded records are not an answer this backend
         // stands behind, so it says it cannot answer. That denies as a
@@ -636,8 +641,13 @@ impl KeyDirectory for FileDirectory {
         // about to replace. The due check is repeated because the records can
         // cross both the refresh interval and the ceiling between the two
         // clock reads, which would otherwise deny with no reload attempted.
+        // A lookup that already ran a reload skips the repeat: with
+        // `refresh_secs: 0` a failed reload is due again at once, and a second
+        // attempt would read and parse the same file twice for one request.
         if self.state.is_stale() {
-            ReloadState::refresh_if_due(&self.state, deadline).await;
+            if !attempted {
+                ReloadState::refresh_if_due(&self.state, deadline).await;
+            }
             self.state.await_reload(deadline).await;
             if let Some(ceiling) = self.state.config.max_staleness()
                 && self.state.staleness() > ceiling

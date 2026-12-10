@@ -633,6 +633,11 @@ fn a_stalled_reload_past_the_ceiling_denies_rather_than_hanging() {
         let waited = started.elapsed();
         let reloads_while_held = directory.reload_attempts();
 
+        file.rewrite(&format!(
+            "keys:\n  - hash: \"{}\"\n    user: alice\n  - hash: \"{}\"\n    user: bob\n",
+            hash("sk-oai-alice"),
+            hash("sk-oai-bob")
+        ));
         drop(release);
         squatter.await.expect("the squatting task completes");
 
@@ -656,24 +661,55 @@ fn a_stalled_reload_past_the_ceiling_denies_rather_than_hanging() {
              duplicate read"
         );
 
-        let mut served = false;
+        let mut published = false;
         for _ in 0..50_u32 {
-            if matches!(
-                directory
-                    .lookup(&PresentedKey::new(&b"sk-oai-alice"[..]), &no_services())
-                    .await,
-                Ok(Some(_))
-            ) {
-                served = true;
+            if directory.len() == 2 {
+                published = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(
-            served,
-            "once the stalled reload runs, its records publish and lookups answer from them"
+            published,
+            "once released, the stalled reload itself publishes the rewritten file: nothing here \
+             starts another reload, so the second record can only come from that task"
         );
     });
+}
+
+#[tokio::test]
+async fn a_lookup_whose_reload_fails_past_the_ceiling_reads_the_file_once() {
+    let file = RecordFile::write(&format!(
+        "keys:\n  - hash: \"{}\"\n    user: alice\n",
+        hash("sk-oai-secret")
+    ));
+    let directory = FileDirectory::new(
+        serde_yaml::from_str(&format!(
+            "path: {}\nrefresh_secs: 0\nmax_staleness_secs: 0",
+            file.path()
+        ))
+        .expect("the backend config parses"),
+    )
+    .expect("the file loads");
+
+    file.rewrite("keys: [ not a record list");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let outcome = directory
+        .lookup(&PresentedKey::new(&b"sk-oai-secret"[..]), &no_services())
+        .await;
+
+    assert!(
+        matches!(outcome, Err(DirectoryError::Unavailable(_))),
+        "the failed reload must leave the records past the ceiling, or the lookup never reaches \
+         the repeated due check: {outcome:?}"
+    );
+    assert_eq!(
+        directory.reload_attempts(),
+        1,
+        "with a zero interval a failed reload is due again at once, but the lookup that ran it \
+         must deny rather than read and parse the same file a second time"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
