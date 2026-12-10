@@ -29,4 +29,8 @@ pub struct RequestExtension {
     /// Span ID within the trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_id: Option<String>,
+
+    /// Validated W3C `tracestate` carried from the inbound request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_state: Option<String>,
 }

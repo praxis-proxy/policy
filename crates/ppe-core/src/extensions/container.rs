@@ -177,9 +177,21 @@ impl HostServices for Extensions {
 
     async fn http_request(
         &self,
-        req: HttpRequest,
+        mut req: HttpRequest,
         retry: RetryPolicy,
     ) -> Result<HttpResponse, HttpRequestError> {
+        let request = self.request.as_ref();
+        let span = crate::decision::Span::for_outbound_request(
+            request.and_then(|request| request.trace_id.as_deref()),
+            request.and_then(|request| request.span_id.as_deref()),
+        );
+        req.apply_trace_context(
+            Some(&span.trace_id),
+            Some(&span.span_id),
+            request
+                .filter(|_| span.parent_span_id.is_some())
+                .and_then(|request| request.trace_state.as_deref()),
+        );
         crate::host::run_request(&self.http_transport, req, retry).await
     }
 }
@@ -710,6 +722,97 @@ mod tests {
     use super::*;
     use crate::extensions::llm::{LlmInstruction, LlmInstructionRole, LlmRequestParts};
     use crate::extensions::security::SubjectExtension;
+    use crate::http::{HttpTransport, HttpTransportError};
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct TraceCapture(Arc<Mutex<Option<crate::http::HeaderMap>>>);
+
+    #[async_trait]
+    impl HttpTransport for TraceCapture {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            *self.0.lock().expect("trace capture lock") = Some(request.headers);
+            Ok(HttpResponse::new(200, bytes::Bytes::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_callouts_receive_framework_owned_w3c_context() {
+        let captured = Arc::new(Mutex::new(None));
+        let extensions = Extensions {
+            request: Some(Arc::new(RequestExtension {
+                trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+                span_id: Some("fedcba9876543210".into()),
+                trace_state: Some("vendor=value".into()),
+                ..Default::default()
+            })),
+            http_transport: HttpTransportSlot::installed(Arc::new(TraceCapture(Arc::clone(
+                &captured,
+            )))),
+            ..Default::default()
+        };
+        let request = HttpRequest::get("https://example.test")
+            .header("traceparent", "plugin-value")
+            .expect("header");
+        extensions
+            .http_request(request, crate::http_retry::RetryPolicy::none())
+            .await
+            .expect("transport response");
+        let headers = captured
+            .lock()
+            .expect("trace capture lock")
+            .clone()
+            .expect("captured request");
+        let traceparent = headers
+            .get("traceparent")
+            .expect("traceparent")
+            .to_str()
+            .expect("ASCII");
+        assert!(traceparent.starts_with("00-0123456789abcdef0123456789abcdef-"));
+        assert!(!traceparent.contains("-fedcba9876543210-"));
+        assert_eq!(
+            headers.get("tracestate").expect("tracestate"),
+            "vendor=value"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_inbound_trace_context_starts_a_fresh_outbound_trace() {
+        let captured = Arc::new(Mutex::new(None));
+        let extensions = Extensions {
+            request: Some(Arc::new(RequestExtension {
+                trace_id: Some("not-a-w3c-trace".into()),
+                span_id: Some("fedcba9876543210".into()),
+                trace_state: Some("ignored=value".into()),
+                ..Default::default()
+            })),
+            http_transport: HttpTransportSlot::installed(Arc::new(TraceCapture(Arc::clone(
+                &captured,
+            )))),
+            ..Default::default()
+        };
+        extensions
+            .http_request(
+                HttpRequest::get("https://example.test"),
+                crate::http_retry::RetryPolicy::none(),
+            )
+            .await
+            .expect("transport response");
+        let headers = captured
+            .lock()
+            .expect("trace capture lock")
+            .clone()
+            .expect("captured request");
+        let traceparent = headers
+            .get("traceparent")
+            .expect("fresh traceparent")
+            .to_str()
+            .expect("ASCII");
+        assert!(traceparent.starts_with("00-"));
+        assert_eq!(traceparent.len(), 55);
+        assert!(!headers.contains_key("tracestate"));
+    }
 
     fn make_extensions() -> Extensions {
         let mut security = SecurityExtension::default();

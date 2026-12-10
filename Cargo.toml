@@ -93,6 +93,8 @@ readme = "README.md"
 
 [workspace.dependencies]
 base64 = "0.23.1"
+rcgen = "0.13.2"
+tokio-rustls = "0.26.6"
 # NFC normalisation of a Basic user-id before it is used as an index key, so
 # one name in two encodings cannot split into two directory entries (or slip
 # past a duplicate check). The Unicode-maintained reference implementation and

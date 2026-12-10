@@ -159,6 +159,30 @@ impl Span {
             parent_span_id: parent_span_id.map(str::to_owned),
         }
     }
+
+    /// Derive an outbound span from a validated W3C request context.
+    ///
+    /// Invalid or incomplete inbound identifiers are treated as absent. This
+    /// keeps malformed caller data from becoming a malformed outbound
+    /// `traceparent`; the generated trace ID is a safe new root instead.
+    #[must_use]
+    pub fn for_outbound_request(trace_id: Option<&str>, parent_span_id: Option<&str>) -> Self {
+        let valid = |value: Option<&str>, length: usize| {
+            value.is_some_and(|value| {
+                value.len() == length
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && value.bytes().any(|byte| byte != b'0')
+            })
+        };
+        match (trace_id, parent_span_id) {
+            (Some(trace_id), Some(parent_span_id))
+                if valid(Some(trace_id), 32) && valid(Some(parent_span_id), 16) =>
+            {
+                Self::for_request(Some(trace_id), Some(parent_span_id))
+            },
+            _ => Self::for_request(None, None),
+        }
+    }
 }
 
 /// A freshly originated W3C trace-id: 16 bytes as 32 lowercase hex chars.

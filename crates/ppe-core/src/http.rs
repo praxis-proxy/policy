@@ -102,6 +102,15 @@ pub struct HttpRequest {
     /// Request body. Empty for a bodyless method.
     pub body: Bytes,
 
+    /// Host-managed TLS profile to use for this request.
+    ///
+    /// The name is an opaque authorization reference. Policy never carries
+    /// trust roots or private key material; the host resolves the name and
+    /// must reject unknown or unauthorized profiles before network dispatch.
+    /// A host-managed destination with its own TLS configuration must reject
+    /// a conflicting request profile rather than silently layering settings.
+    pub tls_profile: Option<String>,
+
     /// Overall deadline covering connect and I/O. Exceeding it is
     /// [`HttpTransportError::Timeout`].
     pub timeout: Duration,
@@ -191,6 +200,7 @@ impl std::fmt::Debug for HttpRequest {
         dbg.field("url", &format_args!("{}", redacted_url(&self.url)));
         dbg.field("headers", &RedactedHeaders(&self.headers));
         dbg.field("body", &format_args!("[{} bytes]", self.body.len()));
+        dbg.field("tls_profile", &self.tls_profile);
         dbg.field("timeout", &self.timeout);
         dbg.field("connect_timeout", &self.connect_timeout);
         dbg.field("max_response_bytes", &self.max_response_bytes);
@@ -223,6 +233,7 @@ impl HttpRequest {
             url: url.into(),
             headers: HeaderMap::new(),
             body: Bytes::new(),
+            tls_profile: None,
             timeout: DEFAULT_TIMEOUT,
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -266,6 +277,53 @@ impl HttpRequest {
     pub fn body(mut self, body: Bytes) -> Self {
         self.body = body;
         self
+    }
+
+    /// Select a host-managed TLS profile by name.
+    #[must_use]
+    pub fn tls_profile(mut self, profile: impl Into<String>) -> Self {
+        self.tls_profile = Some(profile.into());
+        self
+    }
+
+    /// Apply framework-owned W3C trace headers at the transport boundary.
+    ///
+    /// Plugin-provided values are deliberately overwritten. Invalid or
+    /// incomplete identifiers are omitted rather than emitting a malformed
+    /// trace context; the host remains responsible for validating inbound
+    /// context before populating `RequestExtension`.
+    pub fn apply_trace_context(
+        &mut self,
+        trace_id: Option<&str>,
+        span_id: Option<&str>,
+        trace_state: Option<&str>,
+    ) {
+        self.headers.remove("traceparent");
+        self.headers.remove("tracestate");
+        let valid_id = |value: Option<&str>, length: usize| {
+            value.is_some_and(|value| {
+                value.len() == length
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && value.bytes().any(|byte| byte != b'0')
+            })
+        };
+        if let (Some(trace_id), Some(span_id)) = (trace_id, span_id)
+            && valid_id(Some(trace_id), 32)
+            && valid_id(Some(span_id), 16)
+        {
+            let value = format!("00-{trace_id}-{span_id}-01");
+            if let Ok(value) = http::HeaderValue::try_from(value) {
+                self.headers.insert("traceparent", value);
+            }
+            if let Some(state) = trace_state
+                && !state.is_empty()
+                && state.len() <= 512
+                && state.is_ascii()
+                && let Ok(value) = http::HeaderValue::try_from(state)
+            {
+                self.headers.insert("tracestate", value);
+            }
+        }
     }
 
     /// Set the overall deadline.
@@ -666,6 +724,26 @@ impl std::error::Error for HttpTransportError {}
 /// are already dead. Build pools lazily on first use.
 #[async_trait]
 pub trait HttpTransport: Send + Sync + fmt::Debug {
+    /// Validate host-owned request capabilities before any network work.
+    ///
+    /// Hosts that support named TLS profiles override this method to resolve
+    /// and authorize the opaque profile name. The fail-closed default keeps a
+    /// policy-selected profile from being silently ignored by transports that
+    /// do not implement the feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::Rejected`] when a request selects a
+    /// profile that this transport does not support.
+    fn validate_request(&self, req: &HttpRequest) -> Result<(), HttpTransportError> {
+        if let Some(profile) = &req.tls_profile {
+            return Err(HttpTransportError::Rejected(format!(
+                "TLS profile `{profile}` is not supported by this host transport"
+            )));
+        }
+        Ok(())
+    }
+
     /// Perform one request and buffer the response.
     ///
     /// # Errors
@@ -886,7 +964,76 @@ mod tests {
         assert_eq!(req.timeout, DEFAULT_TIMEOUT);
         assert_eq!(req.connect_timeout, Some(DEFAULT_CONNECT_TIMEOUT));
         assert_eq!(req.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
+        assert_eq!(req.tls_profile, None);
         assert!(req.body.is_empty());
+    }
+
+    #[test]
+    fn tls_profile_is_carried_without_material() {
+        let req = HttpRequest::get("https://idp.example.com/jwks").tls_profile("metadata-ca");
+        assert_eq!(req.tls_profile.as_deref(), Some("metadata-ca"));
+        let debug = format!("{req:?}");
+        assert!(debug.contains("tls_profile: Some(\"metadata-ca\")"));
+        assert!(!debug.contains("BEGIN CERTIFICATE"));
+    }
+
+    #[test]
+    fn framework_trace_context_overwrites_plugin_headers() {
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.headers
+            .insert("traceparent", http::HeaderValue::from_static("malicious"));
+        req.headers
+            .insert("tracestate", http::HeaderValue::from_static("malicious"));
+        req.apply_trace_context(
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("0123456789abcdef"),
+            Some("vendor=value"),
+        );
+        assert_eq!(
+            req.headers
+                .get("traceparent")
+                .expect("traceparent")
+                .as_bytes(),
+            b"00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        );
+        assert_eq!(
+            req.headers
+                .get("tracestate")
+                .expect("tracestate")
+                .as_bytes(),
+            b"vendor=value"
+        );
+    }
+
+    #[test]
+    fn invalid_trace_context_is_removed() {
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.headers
+            .insert("traceparent", http::HeaderValue::from_static("malicious"));
+        req.apply_trace_context(Some("invalid"), Some("invalid"), Some("bad"));
+        assert!(!req.headers.contains_key("traceparent"));
+        assert!(!req.headers.contains_key("tracestate"));
+    }
+
+    #[test]
+    fn unsupported_tls_profile_is_rejected_before_transport_execution() {
+        #[derive(Debug)]
+        struct Transport;
+
+        #[async_trait::async_trait]
+        impl HttpTransport for Transport {
+            async fn execute(
+                &self,
+                _request: HttpRequest,
+            ) -> Result<HttpResponse, HttpTransportError> {
+                panic!("validation must run before execute")
+            }
+        }
+
+        let error = Transport
+            .validate_request(&HttpRequest::get("https://example.test").tls_profile("private-ca"))
+            .expect_err("default transports fail closed");
+        assert!(matches!(error, HttpTransportError::Rejected(_)));
     }
 
     #[test]

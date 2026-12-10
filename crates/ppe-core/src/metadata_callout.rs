@@ -3,7 +3,10 @@
 
 //! Stable failure and observation contracts for metadata callouts.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use http::{StatusCode, uri::Authority};
 use serde::Serialize;
@@ -257,6 +260,18 @@ impl MetadataCalloutAuditEvent {
         self.cache
     }
 
+    /// Recorded operation latency in milliseconds.
+    #[must_use]
+    pub const fn latency_milliseconds(&self) -> u64 {
+        self.latency_milliseconds
+    }
+
+    /// Number of retries after the initial attempt.
+    #[must_use]
+    pub const fn retry_count(&self) -> u32 {
+        self.retry_count
+    }
+
     /// How many template references the cache key does not cover.
     #[must_use]
     pub const fn cache_key_exemptions(&self) -> u32 {
@@ -324,6 +339,321 @@ pub trait CalloutObserver: Send + Sync {
     fn observe(&self, event: &MetadataCalloutAuditEvent);
 }
 
+/// Bounded, process-local metrics for metadata callouts.
+///
+/// The observer records aggregate values only. It deliberately has no URL,
+/// tenant, principal, credential, response, or raw-error labels, so adding a
+/// new source cannot create an unbounded metrics-cardinality problem.
+#[derive(Debug)]
+pub struct CalloutMetrics {
+    enabled: bool,
+    instances: Mutex<HashMap<String, Arc<CalloutMetricCounters>>>,
+}
+
+#[derive(Debug, Default)]
+struct CalloutMetricCounters {
+    total: AtomicU64,
+    successes: AtomicU64,
+    errors: AtomicU64,
+    duration_millis: AtomicU64,
+    retries: AtomicU64,
+    cache_hit: AtomicU64,
+    cache_miss: AtomicU64,
+    cache_disabled: AtomicU64,
+    cache_revalidated: AtomicU64,
+    cache_stale: AtomicU64,
+    duration_le_10ms: AtomicU64,
+    duration_le_50ms: AtomicU64,
+    duration_le_100ms: AtomicU64,
+    duration_le_250ms: AtomicU64,
+    duration_le_500ms: AtomicU64,
+    duration_le_1000ms: AtomicU64,
+    duration_over_1000ms: AtomicU64,
+}
+
+impl Default for CalloutMetrics {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            instances: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Snapshot of [`CalloutMetrics`] counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CalloutMetricsSnapshot {
+    /// Number of completed callouts.
+    pub total: u64,
+    /// Number of completed callouts with successful outcomes.
+    pub successes: u64,
+    /// Number of completed callouts with normalized errors.
+    pub errors: u64,
+    /// Sum of observed callout latency in milliseconds.
+    pub duration_millis: u64,
+    /// Sum of retry attempts after each initial call.
+    pub retries: u64,
+    /// Number of cache hits.
+    pub cache_hit: u64,
+    /// Number of cache misses.
+    pub cache_miss: u64,
+    /// Number of cache bypasses.
+    pub cache_disabled: u64,
+    /// Number of cache revalidations.
+    pub cache_revalidated: u64,
+    /// Number of stale cache serves.
+    pub cache_stale: u64,
+    /// Callouts completed within each latency bucket, in milliseconds.
+    pub duration_le_10ms: u64,
+    /// Callouts completed in at most 50 milliseconds.
+    pub duration_le_50ms: u64,
+    /// Callouts completed in at most 100 milliseconds.
+    pub duration_le_100ms: u64,
+    /// Callouts completed in at most 250 milliseconds.
+    pub duration_le_250ms: u64,
+    /// Callouts completed in at most 500 milliseconds.
+    pub duration_le_500ms: u64,
+    /// Callouts completed in at most 1000 milliseconds.
+    pub duration_le_1000ms: u64,
+    /// Callouts exceeding 1000 milliseconds.
+    pub duration_over_1000ms: u64,
+}
+
+impl CalloutMetrics {
+    /// Construct a zero-cost observer for hosts that disable metrics.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            instances: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Read a consistent-enough aggregate snapshot across configured sources.
+    #[must_use]
+    pub fn snapshot(&self) -> CalloutMetricsSnapshot {
+        if !self.enabled {
+            return CalloutMetricsSnapshot::default();
+        }
+        self.instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .fold(CalloutMetricsSnapshot::default(), |mut sum, counters| {
+                sum.add_assign(counters.snapshot());
+                sum
+            })
+    }
+
+    /// Read one configured source's counters.
+    #[must_use]
+    pub fn snapshot_for(&self, instance: &str) -> CalloutMetricsSnapshot {
+        if !self.enabled {
+            return CalloutMetricsSnapshot::default();
+        }
+        self.instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)
+            .map_or_else(CalloutMetricsSnapshot::default, |counters| {
+                counters.snapshot()
+            })
+    }
+
+    /// Render the stable metric names defined by the metadata callout
+    /// contract. `instance` is escaped as a label value; no request or
+    /// response data is accepted here.
+    #[must_use]
+    pub fn prometheus(&self, instance: &str) -> String {
+        let instance = bounded_instance(instance);
+        let snapshot = self.snapshot_for(&instance);
+        let success = snapshot.successes;
+        let errors = snapshot.errors;
+        let mut output = format!(
+            "ppe_metadata_callout_total{{instance=\"{instance}\",outcome=\"success\"}} {success}\n\
+             ppe_metadata_callout_total{{instance=\"{instance}\",outcome=\"error\"}} {errors}\n"
+        );
+        let buckets = [
+            ("0.01", snapshot.duration_le_10ms),
+            ("0.05", snapshot.duration_le_50ms),
+            ("0.1", snapshot.duration_le_100ms),
+            ("0.25", snapshot.duration_le_250ms),
+            ("0.5", snapshot.duration_le_500ms),
+            ("1", snapshot.duration_le_1000ms),
+            ("+Inf", snapshot.total),
+        ];
+        for (bound, count) in buckets {
+            output.push_str(&format!(
+                "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{instance}\",le=\"{bound}\"}} {count}\n"
+            ));
+        }
+        output.push_str(&format!(
+            "ppe_metadata_callout_duration_seconds_count{{instance=\"{instance}\"}} {}\n\
+             ppe_metadata_callout_duration_seconds_sum{{instance=\"{instance}\"}} {}.{:03}\n",
+            snapshot.total,
+            snapshot.duration_millis / 1_000,
+            snapshot.duration_millis % 1_000,
+        ));
+        for (result, count) in [
+            ("hit", snapshot.cache_hit),
+            ("miss", snapshot.cache_miss),
+            ("disabled", snapshot.cache_disabled),
+            ("revalidated", snapshot.cache_revalidated),
+            ("stale", snapshot.cache_stale),
+        ] {
+            output.push_str(&format!(
+                "ppe_metadata_cache_total{{instance=\"{instance}\",result=\"{result}\"}} {count}\n"
+            ));
+        }
+        output
+    }
+
+    /// Render all configured source instances in Prometheus text format.
+    #[must_use]
+    pub fn prometheus_all(&self) -> String {
+        let mut instances: Vec<_> = self
+            .instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        instances.sort_unstable();
+        instances
+            .iter()
+            .map(|instance| self.prometheus(instance))
+            .collect()
+    }
+
+    fn counters_for(&self, instance: &str) -> Option<Arc<CalloutMetricCounters>> {
+        if !self.enabled {
+            return None;
+        }
+        let mut instances = self
+            .instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(
+            instances
+                .entry(bounded_instance(instance))
+                .or_insert_with(|| Arc::new(CalloutMetricCounters::default())),
+        ))
+    }
+}
+
+fn bounded_instance(instance: &str) -> String {
+    let mut bounded = String::with_capacity(instance.len().min(64));
+    for character in instance.chars().take(64) {
+        bounded.push(
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                character
+            } else {
+                '_'
+            },
+        );
+    }
+    if bounded.is_empty() {
+        bounded.push('_');
+    }
+    bounded
+}
+
+impl CalloutObserver for CalloutMetrics {
+    fn observe(&self, event: &MetadataCalloutAuditEvent) {
+        let Some(counters) = self.counters_for(event.instance()) else {
+            return;
+        };
+        counters.total.fetch_add(1, Ordering::Relaxed);
+        counters
+            .duration_millis
+            .fetch_add(event.latency_milliseconds(), Ordering::Relaxed);
+        counters
+            .retries
+            .fetch_add(u64::from(event.retry_count()), Ordering::Relaxed);
+        if event.outcome() == MetadataOutcome::Error {
+            counters.errors.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.successes.fetch_add(1, Ordering::Relaxed);
+        }
+        let latency = event.latency_milliseconds();
+        for bucket in [
+            (10, &counters.duration_le_10ms),
+            (50, &counters.duration_le_50ms),
+            (100, &counters.duration_le_100ms),
+            (250, &counters.duration_le_250ms),
+            (500, &counters.duration_le_500ms),
+            (1_000, &counters.duration_le_1000ms),
+        ] {
+            if latency <= bucket.0 {
+                bucket.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if latency > 1_000 {
+            counters
+                .duration_over_1000ms
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match event.cache() {
+            MetadataCacheDisposition::Hit => counters.cache_hit.fetch_add(1, Ordering::Relaxed),
+            MetadataCacheDisposition::Miss => counters.cache_miss.fetch_add(1, Ordering::Relaxed),
+            MetadataCacheDisposition::Disabled => {
+                counters.cache_disabled.fetch_add(1, Ordering::Relaxed)
+            },
+            MetadataCacheDisposition::Revalidated => {
+                counters.cache_revalidated.fetch_add(1, Ordering::Relaxed)
+            },
+            MetadataCacheDisposition::Stale => counters.cache_stale.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+}
+
+impl CalloutMetricCounters {
+    fn snapshot(&self) -> CalloutMetricsSnapshot {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        CalloutMetricsSnapshot {
+            total: load(&self.total),
+            successes: load(&self.successes),
+            errors: load(&self.errors),
+            duration_millis: load(&self.duration_millis),
+            retries: load(&self.retries),
+            cache_hit: load(&self.cache_hit),
+            cache_miss: load(&self.cache_miss),
+            cache_disabled: load(&self.cache_disabled),
+            cache_revalidated: load(&self.cache_revalidated),
+            cache_stale: load(&self.cache_stale),
+            duration_le_10ms: load(&self.duration_le_10ms),
+            duration_le_50ms: load(&self.duration_le_50ms),
+            duration_le_100ms: load(&self.duration_le_100ms),
+            duration_le_250ms: load(&self.duration_le_250ms),
+            duration_le_500ms: load(&self.duration_le_500ms),
+            duration_le_1000ms: load(&self.duration_le_1000ms),
+            duration_over_1000ms: load(&self.duration_over_1000ms),
+        }
+    }
+}
+
+impl CalloutMetricsSnapshot {
+    fn add_assign(&mut self, other: Self) {
+        self.total += other.total;
+        self.successes += other.successes;
+        self.errors += other.errors;
+        self.duration_millis += other.duration_millis;
+        self.retries += other.retries;
+        self.cache_hit += other.cache_hit;
+        self.cache_miss += other.cache_miss;
+        self.cache_disabled += other.cache_disabled;
+        self.cache_revalidated += other.cache_revalidated;
+        self.cache_stale += other.cache_stale;
+        self.duration_le_10ms += other.duration_le_10ms;
+        self.duration_le_50ms += other.duration_le_50ms;
+        self.duration_le_100ms += other.duration_le_100ms;
+        self.duration_le_250ms += other.duration_le_250ms;
+        self.duration_le_500ms += other.duration_le_500ms;
+        self.duration_le_1000ms += other.duration_le_1000ms;
+        self.duration_over_1000ms += other.duration_over_1000ms;
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
@@ -331,6 +661,95 @@ mod tests {
 
     use super::*;
     use crate::extensions::AcquiredFacts;
+
+    #[test]
+    fn metrics_are_aggregate_and_count_each_observation_once() {
+        let metrics = CalloutMetrics::default();
+        let authority: Authority = "metadata.example".parse().expect("authority");
+        let success =
+            MetadataCalloutAuditEvent::success("source", &authority, MetadataCacheDisposition::Hit)
+                .with_operation("GET", 12, 2);
+        let error = MetadataCalloutAuditEvent::error(
+            "source",
+            &authority,
+            MetadataCacheDisposition::Miss,
+            MetadataCalloutErrorCode::Timeout,
+        )
+        .with_operation("GET", 8, 1);
+        let breaker_fast_fail = MetadataCalloutAuditEvent::error(
+            "source",
+            &authority,
+            MetadataCacheDisposition::Stale,
+            MetadataCalloutErrorCode::CircuitOpen,
+        )
+        .with_breaker_transition(MetadataCircuitBreakerTransition::ClosedToOpen)
+        .with_operation("GET", 1, 0);
+        let slow = MetadataCalloutAuditEvent::success(
+            "source",
+            &authority,
+            MetadataCacheDisposition::Disabled,
+        )
+        .with_operation("GET", 1_001, 0);
+        metrics.observe(&success);
+        metrics.observe(&error);
+        metrics.observe(&breaker_fast_fail);
+        metrics.observe(&slow);
+        assert_eq!(
+            metrics.snapshot(),
+            CalloutMetricsSnapshot {
+                total: 4,
+                successes: 2,
+                errors: 2,
+                duration_millis: 1_022,
+                retries: 3,
+                cache_hit: 1,
+                cache_miss: 1,
+                cache_disabled: 1,
+                cache_revalidated: 0,
+                cache_stale: 1,
+                duration_le_10ms: 2,
+                duration_le_50ms: 3,
+                duration_le_100ms: 3,
+                duration_le_250ms: 3,
+                duration_le_500ms: 3,
+                duration_le_1000ms: 3,
+                duration_over_1000ms: 1,
+            }
+        );
+        let exposition = metrics.prometheus("source");
+        assert!(
+            exposition
+                .contains("ppe_metadata_callout_total{instance=\"source\",outcome=\"success\"} 2")
+        );
+        assert!(
+            exposition.contains("ppe_metadata_cache_total{instance=\"source\",result=\"hit\"} 1")
+        );
+        assert!(exposition.contains("ppe_metadata_callout_duration_seconds_bucket"));
+        assert!(exposition.contains("le=\"+Inf\"} 4"));
+        let other =
+            MetadataCalloutAuditEvent::success("other", &authority, MetadataCacheDisposition::Miss)
+                .with_operation("GET", 4, 0);
+        metrics.observe(&other);
+        assert_eq!(metrics.snapshot_for("source").total, 4);
+        assert_eq!(metrics.snapshot_for("other").total, 1);
+        let bounded = metrics.prometheus("tenant/with unsafe label and a very long suffix");
+        assert!(bounded.contains("instance=\"tenant_with_unsafe_label_and_a_very_long_suffix\""));
+        assert!(!bounded.contains('/'));
+    }
+
+    #[test]
+    fn disabled_metrics_do_not_record_observations() {
+        let metrics = CalloutMetrics::disabled();
+        let authority: Authority = "metadata.example".parse().expect("authority");
+        let event = MetadataCalloutAuditEvent::success(
+            "source",
+            &authority,
+            MetadataCacheDisposition::Miss,
+        )
+        .with_operation("GET", 10, 1);
+        metrics.observe(&event);
+        assert_eq!(metrics.snapshot(), CalloutMetricsSnapshot::default());
+    }
 
     #[test]
     fn every_error_code_has_a_stable_spelling_and_class() {

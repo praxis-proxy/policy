@@ -217,7 +217,8 @@ impl CibaApprover {
                     format!("plugin '{}' {e}", self.cfg.name),
                 );
             },
-            HttpRequestError::Transport(e) => e,
+            HttpRequestError::Transport(e)
+            | HttpRequestError::TransportWithAttempts { error: e, .. } => e,
         };
         match err {
             // The host declined to make the call: an egress policy, an
@@ -490,7 +491,9 @@ impl CibaApprover {
             Err(e) => {
                 let uncertain = matches!(
                     &e,
-                    HttpRequestError::Transport(error) if error.may_have_reached_peer()
+                    HttpRequestError::Transport(error)
+                        | HttpRequestError::TransportWithAttempts { error, .. }
+                        if error.may_have_reached_peer()
                 );
                 let stored = if uncertain {
                     self.store.abandon_poll(id, &owner).await

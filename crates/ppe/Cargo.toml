@@ -245,6 +245,10 @@ p256 = { workspace = true }
 # test build never links it.
 jsonwebtoken = { workspace = true }
 base64 = { workspace = true }
+# Real TLS integration tests generate an ephemeral CA, server certificate, and
+# client identity without checking certificate material into the repository.
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

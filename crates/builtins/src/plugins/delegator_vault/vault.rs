@@ -349,7 +349,8 @@ fn violation_for_transport(operation: &str, err: &HttpRequestError) -> PluginVio
                  host has not installed one, or this plugin lacks perform_http"
             ),
         ),
-        HttpRequestError::Transport(te) => match te {
+        HttpRequestError::Transport(te)
+        | HttpRequestError::TransportWithAttempts { error: te, .. } => match te {
             HttpTransportError::Timeout => PluginViolation::new(
                 "delegation.vault_timeout",
                 format!("Vault {operation} timed out"),

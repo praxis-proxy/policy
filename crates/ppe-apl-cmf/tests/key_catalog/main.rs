@@ -158,6 +158,7 @@ fn fully_populated() -> Extensions {
         timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
         trace_id: Some("tid".to_owned()),
         span_id: Some("sid".to_owned()),
+        trace_state: None,
     };
     let http = HttpExtension {
         request_headers: HashMap::from([("x-req".to_owned(), "1".to_owned())]),

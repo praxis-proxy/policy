@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use praxis_policy_core::cmf::{Message, MessagePayload, Role};
 use praxis_policy_core::extensions::{
-    CompletionExtension, Extensions, SecurityExtension, SubjectExtension, TokenUsage,
+    CompletionExtension, Extensions, RequestExtension, SecurityExtension, SubjectExtension,
+    TokenUsage,
 };
 use praxis_policy_core::hooks::HookHandler as _;
 use praxis_policy_core::host::HttpTransportSlot;
@@ -109,6 +110,39 @@ async fn under_budget_check_allows() {
     assert!(
         !result.is_denied(),
         "a within-limit consumer must be allowed"
+    );
+}
+
+#[tokio::test]
+async fn outbound_limitador_call_uses_framework_trace_context() {
+    let t = Arc::new(FakeTransport::new().json("/check", 200, ""));
+    let handler = QuotaCheck::new(core("allow"));
+    let mut extensions = ext_with_sub("bob", as_transport(&t));
+    extensions.request = Some(Arc::new(RequestExtension {
+        trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+        span_id: Some("fedcba9876543210".into()),
+        trace_state: Some("vendor=value".into()),
+        ..Default::default()
+    }));
+    let mut ctx = PluginContext::new();
+
+    let result = handler
+        .handle(&input_payload(), &extensions, &mut ctx)
+        .await;
+
+    assert!(!result.is_denied());
+    let request = t.last_request().expect("outbound check request");
+    let traceparent = request
+        .headers
+        .get("traceparent")
+        .expect("generated traceparent")
+        .to_str()
+        .expect("ASCII traceparent");
+    assert!(traceparent.starts_with("00-0123456789abcdef0123456789abcdef-"));
+    assert!(!traceparent.contains("-fedcba9876543210-"));
+    assert_eq!(
+        request.headers.get("tracestate").expect("tracestate"),
+        "vendor=value"
     );
 }
 
