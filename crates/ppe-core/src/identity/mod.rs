@@ -14,6 +14,8 @@
 // framework merge-into-Extensions logic, no APL integration. Those
 // land later.
 
+/// Conditional `authentication:` entries at request time.
+pub mod conditional;
 /// Shared credential location and extraction types.
 pub mod credential;
 /// The identity resolution hook.
@@ -25,6 +27,7 @@ pub mod payload;
 /// Per-route identity configuration.
 pub mod route_config;
 
+pub use conditional::extract_request_attributes;
 pub use credential::{CredentialLocation, ExtractionError};
 pub use hook::{HOOK_IDENTITY_RESOLVE, IdentityHook};
 pub use mapping::{

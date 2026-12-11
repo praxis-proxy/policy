@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+// Conditional `authentication:` entries, end to end: `when:`/`do:` steps and
+// `first_applicable:` groups loaded through `register_apl` and run on
+// `identity.resolve`.
+//
+// The resolvers are scripted. Each records that it ran and does what its
+// `config.outcome` says: fill `subject` with its own name, decline the
+// credential, or deny it. Which resolver runs is decided by the request's
+// headers through the entries' conditions, which is what these tests check.
+
+#![allow(
+    missing_docs,
+    trivial_casts,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    reason = "test and example code"
+)]
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+
+use praxis_policy_core::context::PluginContext;
+use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
+use praxis_policy_core::executor::PipelineResult;
+use praxis_policy_core::extensions::{HttpExtension, MetaExtension, SubjectExtension};
+use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
+use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
+use praxis_policy_core::identity::{
+    HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
+};
+use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use praxis_policy_core::registry::AnyHookHandler;
+
+use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
+
+type Ledger = Arc<Mutex<Vec<String>>>;
+
+struct ScriptedResolver {
+    cfg: PluginConfig,
+    ledger: Ledger,
+}
+
+#[async_trait]
+impl Plugin for ScriptedResolver {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<IdentityHook> for ScriptedResolver {
+    async fn handle(
+        &self,
+        payload: &IdentityPayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<IdentityPayload> {
+        self.ledger.lock().unwrap().push(self.cfg.name.clone());
+        let outcome = self
+            .cfg
+            .config
+            .as_ref()
+            .and_then(|config| config.get("outcome"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("subject");
+        let mut updated = payload.clone();
+        match outcome {
+            "decline" => updated.mark_credential_declined(),
+            "deny" => {
+                return PluginResult::deny(PluginViolation::new(
+                    "auth.key_unknown",
+                    "the scripted resolver refused the credential",
+                ));
+            },
+            _ => {
+                updated.subject = Some(SubjectExtension {
+                    id: Some(self.cfg.name.clone()),
+                    ..Default::default()
+                });
+            },
+        }
+        PluginResult::modify_payload(updated)
+    }
+}
+
+struct ScriptedFactory(Ledger);
+
+impl PluginFactory for ScriptedFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(ScriptedResolver {
+            cfg: config.clone(),
+            ledger: Arc::clone(&self.0),
+        });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(
+            TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(&plugin)),
+        );
+        Ok(PluginInstance {
+            plugin: plugin as Arc<dyn Plugin>,
+            handlers: vec![(HOOK_IDENTITY_RESOLVE, adapter)],
+        })
+    }
+}
+
+/// A route on `get_weather` whose `authentication:` is `entries`, a YAML list
+/// indented under the key, with the plugins it names declared. Policy mode
+/// refuses a declared plugin no step names, and no name here is part of
+/// another or of a branch `id:`.
+fn config(entries: &str) -> String {
+    let mut yaml = String::from("engine_settings:\n  dispatch: policy\nplugins:\n");
+    for (name, outcome) in [
+        ("good-sk-key", "subject"),
+        ("bad-sk-key", "deny"),
+        ("header-key", "subject"),
+        ("token-review", "subject"),
+        ("decliner", "decline"),
+        ("fallback", "subject"),
+    ] {
+        if !entries.contains(name) {
+            continue;
+        }
+        yaml.push_str(&format!(
+            "  - name: {name}\n    kind: scripted\n    hooks: [identity.resolve]\n    config: {{ \
+             outcome: {outcome} }}\n"
+        ));
+    }
+    yaml.push_str("routes:\n  - tool: get_weather\n    authentication:\n");
+    yaml.push_str(entries);
+    yaml
+}
+
+async fn engine(entries: &str) -> (Arc<PolicyEngine>, Ledger) {
+    let ledger: Ledger = Arc::new(Mutex::new(Vec::new()));
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scripted", Box::new(ScriptedFactory(Arc::clone(&ledger))));
+    register_apl(
+        &mgr,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: None,
+        },
+    );
+    mgr.load_config_yaml(&config(entries))
+        .expect("the configuration loads");
+    mgr.initialize().await.expect("initialize");
+    (mgr, ledger)
+}
+
+/// Resolve identity for a `get_weather` request carrying `headers`.
+async fn resolve(mgr: &PolicyEngine, headers: &[(&str, &str)]) -> PipelineResult {
+    let meta = MetaExtension {
+        entity_type: Some("tool".to_owned()),
+        entity_name: Some("get_weather".to_owned()),
+        ..Default::default()
+    };
+    let extensions = Extensions {
+        meta: Some(Arc::new(meta)),
+        http: Some(Arc::new(HttpExtension {
+            method: Some("GET".to_owned()),
+            path: Some("/health".to_owned()),
+            request_headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<HashMap<_, _>>(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    mgr.invoke_named::<IdentityHook>(
+        HOOK_IDENTITY_RESOLVE,
+        IdentityPayload::new("", TokenSource::Bearer),
+        extensions,
+        None,
+    )
+    .await
+    .0
+}
+
+fn ran(ledger: &Ledger) -> Vec<String> {
+    std::mem::take(&mut *ledger.lock().unwrap())
+}
+
+fn subject(result: &PipelineResult) -> Option<String> {
+    result
+        .modified_payload
+        .as_ref()?
+        .as_any()
+        .downcast_ref::<IdentityPayload>()?
+        .subject
+        .as_ref()?
+        .id
+        .clone()
+}
+
+fn denial(result: &PipelineResult) -> Option<&str> {
+    result.violation.as_ref().map(|v| v.code.as_str())
+}
+
+/// The `MaaS` order: a bearer API key, then `x-api-key`, then any other bearer
+/// token for `TokenReview`. `bearer` names the resolver the first branch runs.
+fn maas(bearer: &str) -> String {
+    format!(
+        "      - first_applicable:
+          fills: subject
+          steps:
+            - id: bearer
+              when: \"http.authorization.scheme == 'bearer' & \
+         http.authorization.credentials starts_with 'sk-oai-'\"
+              do: [{bearer}]
+            - id: header
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [header-key]
+            - id: kube
+              when: \"http.authorization.scheme == 'bearer'\"
+              do: [token-review]
+"
+    )
+}
+
+#[tokio::test]
+async fn the_maas_order_chooses_one_resolver_by_the_credential_presented() {
+    let (mgr, ledger) = engine(&maas("good-sk-key")).await;
+
+    for (headers, resolver) in [
+        (&[("Authorization", "Bearer sk-oai-abc")][..], "good-sk-key"),
+        (
+            &[("authorization", "bearer   sk-oai-abc")][..],
+            "good-sk-key",
+        ),
+        (&[("x-api-key", "sk-oai-abc")][..], "header-key"),
+        (&[("Authorization", "Bearer eyJ.k8s")][..], "token-review"),
+        (
+            &[("Authorization", "Bearer eyJ.k8s"), ("X-Api-Key", "k")][..],
+            "header-key",
+        ),
+    ] {
+        let result = resolve(&mgr, headers).await;
+        assert_eq!(denial(&result), None, "{headers:?}");
+        assert_eq!(ran(&ledger), [resolver], "{headers:?}");
+        assert_eq!(subject(&result).as_deref(), Some(resolver), "{headers:?}");
+        let note = &result.decision_log.notes()[0];
+        assert_eq!(note.code(), "authentication.branch_selected");
+        assert_eq!(note.fields()["fills"], "subject");
+    }
+}
+
+#[tokio::test]
+async fn a_request_no_branch_matches_is_denied_naming_the_slot() {
+    // The second list adds a resolver that runs on every request. It does not
+    // stand in for the group: the group promised one of its branches.
+    for entries in [
+        maas("good-sk-key"),
+        format!("      - fallback\n{}", maas("good-sk-key")),
+    ] {
+        a_request_no_branch_matches_is_denied(&entries).await;
+    }
+}
+
+async fn a_request_no_branch_matches_is_denied(entries: &str) {
+    let (mgr, ledger) = engine(entries).await;
+
+    for headers in [&[][..], &[("Authorization", "Basic dXNlcjpwdw==")][..]] {
+        let result = resolve(&mgr, headers).await;
+        assert_eq!(
+            denial(&result),
+            Some("auth.unrecognized_credential"),
+            "{headers:?}"
+        );
+        assert!(
+            result
+                .violation
+                .as_ref()
+                .unwrap()
+                .reason
+                .contains("`subject`"),
+            "{:?}",
+            result.violation
+        );
+        assert!(ran(&ledger).is_empty(), "no resolver runs for {headers:?}");
+        assert_eq!(
+            result.decision_log.notes()[0].code(),
+            "authentication.no_branch_matched",
+            "{headers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_bad_bearer_api_key_does_not_fall_back_to_a_valid_header_key() {
+    let (mgr, ledger) = engine(&maas("bad-sk-key")).await;
+
+    let result = resolve(
+        &mgr,
+        &[
+            ("Authorization", "Bearer sk-oai-bad"),
+            ("x-api-key", "good"),
+        ],
+    )
+    .await;
+
+    assert_eq!(denial(&result), Some("auth.key_unknown"));
+    assert_eq!(ran(&ledger), ["bad-sk-key"]);
+}
+
+#[tokio::test]
+async fn a_decline_in_a_chosen_branch_is_final() {
+    let (mgr, ledger) = engine(
+        "      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'bearer'\"
+              do: [decliner]
+      - fallback
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[("Authorization", "Bearer x")]).await;
+
+    assert_eq!(denial(&result), Some("auth.unrecognized_credential"));
+    assert_eq!(
+        ran(&ledger),
+        ["decliner"],
+        "no resolver runs after the chosen branch declines"
+    );
+}
+
+#[tokio::test]
+async fn a_decline_in_a_when_do_step_still_falls_through() {
+    let (mgr, ledger) = engine(
+        "      - when: \"http.authorization.scheme == 'bearer'\"
+        do: [decliner]
+      - fallback
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[("Authorization", "Bearer x")]).await;
+
+    assert_eq!(denial(&result), None);
+    assert_eq!(ran(&ledger), ["decliner", "fallback"]);
+    assert_eq!(subject(&result).as_deref(), Some("fallback"));
+}
+
+#[tokio::test]
+async fn an_earlier_decline_is_not_charged_to_a_branch_that_resolves() {
+    let (mgr, ledger) = engine(
+        "      - decliner
+      - first_applicable:
+          steps:
+            - fallback
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[]).await;
+
+    assert_eq!(denial(&result), None);
+    assert_eq!(ran(&ledger), ["decliner", "fallback"]);
+    assert_eq!(subject(&result).as_deref(), Some("fallback"));
+}
+
+#[tokio::test]
+async fn a_false_condition_skips_its_resolvers_and_later_entries_run() {
+    let (mgr, ledger) = engine(
+        "      - when: \"exists(http.request_headers['x-workload-token'])\"
+        do: [token-review]
+      - fallback
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(denial(&result), None);
+    assert_eq!(ran(&ledger), ["fallback"]);
+
+    let result = resolve(&mgr, &[("x-workload-token", "t")]).await;
+    assert_eq!(denial(&result), None);
+    assert_eq!(ran(&ledger), ["token-review", "fallback"]);
+}
+
+#[tokio::test]
+async fn a_condition_error_denies_before_any_resolver_runs() {
+    for entries in [
+        "      - when: \"http.method > 1 & http.path == '/admin'\"
+        do: [token-review]
+      - fallback
+",
+        "      - first_applicable:
+          steps:
+            - when: \"http.path == '/health' | http.method > 1\"
+              do: [token-review]
+            - fallback
+",
+    ] {
+        let (mgr, ledger) = engine(entries).await;
+
+        let result = resolve(&mgr, &[]).await;
+
+        assert_eq!(denial(&result), Some("auth.condition_error"), "{entries}");
+        assert!(ran(&ledger).is_empty(), "{entries}");
+        assert_eq!(
+            result.decision_log.notes().last().unwrap().code(),
+            "authentication.condition_error"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ambiguous_authorization_header_is_a_condition_error() {
+    let (mgr, ledger) = engine(&maas("good-sk-key")).await;
+
+    let result = resolve(
+        &mgr,
+        &[
+            ("Authorization", "Bearer sk-oai-a"),
+            ("authorization", "Bearer sk-oai-b"),
+        ],
+    )
+    .await;
+
+    assert_eq!(denial(&result), Some("auth.condition_error"));
+    assert!(ran(&ledger).is_empty());
+}
+
+#[tokio::test]
+async fn the_choice_is_made_per_request_on_a_cached_route() {
+    let (mgr, ledger) = engine(&maas("good-sk-key")).await;
+
+    resolve(&mgr, &[("x-api-key", "k")]).await;
+    resolve(&mgr, &[("Authorization", "Bearer eyJ.k8s")]).await;
+
+    assert_eq!(ran(&ledger), ["header-key", "token-review"]);
+}
+
+#[tokio::test]
+async fn conditional_entries_run_without_the_apl_runtime() {
+    let ledger: Ledger = Arc::new(Mutex::new(Vec::new()));
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scripted", Box::new(ScriptedFactory(Arc::clone(&ledger))));
+    mgr.load_config_yaml(&config(&maas("good-sk-key")))
+        .expect("conditions need nothing installed");
+    mgr.initialize().await.expect("initialize");
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+
+    assert_eq!(denial(&result), None);
+    assert_eq!(ran(&ledger), ["header-key"]);
+}

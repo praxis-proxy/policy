@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+// Conditional `authentication:` entries at request time.
+//
+// A route whose entries are all plain resolvers keeps the flat list the route
+// cache has always held. A route with a `when:`/`do:` step or a
+// `first_applicable:` group caches an `AuthenticationPlan` instead: its
+// entries in order, each holding the handlers it runs. Per request the engine
+// evaluates the conditions with APL's strict evaluator and runs the resolvers
+// they choose as one pipeline, so payload threading, declines and the
+// decision log work as they do for a plain list.
+//
+// A resolver in a group branch runs behind `FinalDecline`: once a branch is
+// chosen, its resolver's prefix decline ends the request rather than passing
+// the credential on, because the policy already decided which resolver the
+// credential belongs to.
+
+use std::sync::Arc;
+
+use praxis_policy_apl_core::authentication::{AuthenticationCondition, IdentitySlot};
+use praxis_policy_apl_core::{AttributeBag, ConditionError, evaluate_condition};
+
+use crate::context::PluginContext;
+use crate::decision::DecisionNote;
+use crate::error::{PluginError, PluginViolation};
+use crate::executor::ErasedResultFields;
+use crate::extensions::HttpExtension;
+use crate::hooks::payload::{Extensions, PluginPayload};
+use crate::identity::IdentityPayload;
+use crate::identity::credential::{ExtractionError, single_header_ci, split_auth_scheme};
+use crate::registry::{AnyHookHandler, HookEntry};
+
+/// The denial when no resolver recognized the credential, or when no entry
+/// of a list made only of conditional entries applies.
+pub const VIOLATION_UNRECOGNIZED_CREDENTIAL: &str = "auth.unrecognized_credential";
+
+/// The denial when an `authentication:` condition cannot be evaluated.
+pub const VIOLATION_CONDITION_ERROR: &str = "auth.condition_error";
+
+/// Write the request attributes an `authentication:` condition may read: the
+/// request line's method, path and host, every request header under
+/// `http.request_headers.<lowercased name>`, and the `Authorization` header
+/// split into `http.authorization.scheme` (lowercased) and
+/// `http.authorization.credentials`.
+///
+/// praxis-policy-apl-cmf writes these keys for `authorization:` by calling
+/// this, so a condition choosing a resolver and a rule reading the same key
+/// see the same value. The `Authorization` split is the one a resolver's
+/// prefix gate makes, and a header the resolver would refuse as ambiguous
+/// writes neither key.
+pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) {
+    if let Some(method) = &http.method {
+        bag.set("http.method", method.clone());
+    }
+    if let Some(path) = &http.path {
+        bag.set("http.path", path.clone());
+    }
+    if let Some(host) = &http.host {
+        bag.set("http.host", host.clone());
+    }
+    for (name, value) in &http.request_headers {
+        bag.set(
+            format!("http.request_headers.{}", name.to_lowercase()),
+            value.clone(),
+        );
+    }
+    let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
+        return;
+    };
+    let (scheme, credentials) = split_auth_scheme(value);
+    if scheme.is_empty() {
+        return;
+    }
+    bag.set("http.authorization.scheme", scheme.to_ascii_lowercase());
+    if let Some(credentials) = credentials.filter(|c| !c.is_empty()) {
+        bag.set("http.authorization.credentials", credentials);
+    }
+}
+
+/// Whether `condition` holds for the request `http` describes, in APL's
+/// strict mode: an operand that cannot be evaluated is an error whatever the
+/// other operands say.
+///
+/// A header the request carries under two spellings is an error to read. The
+/// bag lowercases names, so it would hold whichever value it wrote last, and
+/// a condition must not choose a resolver from a value no resolver reads.
+fn condition_holds(
+    condition: &AuthenticationCondition,
+    http: Option<&HttpExtension>,
+    bag: &AttributeBag,
+) -> Result<bool, ConditionError> {
+    if let Some(http) = http {
+        for header in condition.request_headers_read() {
+            if let Err(ExtractionError::Ambiguous) = single_header_ci(&http.request_headers, header)
+            {
+                return Err(ConditionError::new(format!(
+                    "the request carries the `{header}` header under more than one spelling"
+                )));
+            }
+        }
+    }
+    evaluate_condition(&condition.expression, bag)
+}
+
+/// A route's `authentication:` entries with the handlers each runs, in the
+/// order they were inherited.
+#[derive(Default)]
+pub(crate) struct AuthenticationPlan {
+    units: Vec<Unit>,
+}
+
+enum Unit {
+    Always(Vec<HookEntry>),
+    When {
+        id: Option<String>,
+        condition: AuthenticationCondition,
+        entries: Vec<HookEntry>,
+    },
+    Group {
+        fills: Option<IdentitySlot>,
+        branches: Vec<PlanBranch>,
+    },
+}
+
+/// One branch of a group, with its resolvers' handlers.
+pub(crate) struct PlanBranch {
+    id: Option<String>,
+    condition: Option<AuthenticationCondition>,
+    entries: Vec<HookEntry>,
+}
+
+impl PlanBranch {
+    /// A branch running `entries`, whose declines become final.
+    pub(crate) fn new(
+        id: Option<String>,
+        condition: Option<AuthenticationCondition>,
+        entries: Vec<HookEntry>,
+    ) -> Self {
+        Self {
+            id,
+            condition,
+            entries: entries.into_iter().map(final_decline).collect(),
+        }
+    }
+}
+
+/// The resolvers a request runs, and the notes on how they were chosen.
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) entries: Vec<HookEntry>,
+    pub(crate) notes: Vec<DecisionNote>,
+}
+
+/// A request denied before any resolver ran.
+pub(crate) struct Refusal {
+    pub(crate) violation: Box<PluginViolation>,
+    pub(crate) notes: Vec<DecisionNote>,
+}
+
+impl AuthenticationPlan {
+    /// Append resolvers that run on every request.
+    pub(crate) fn push_always(&mut self, entries: Vec<HookEntry>) {
+        self.units.push(Unit::Always(entries));
+    }
+
+    /// Append a `when:`/`do:` step.
+    pub(crate) fn push_when(
+        &mut self,
+        id: Option<String>,
+        condition: AuthenticationCondition,
+        entries: Vec<HookEntry>,
+    ) {
+        self.units.push(Unit::When {
+            id,
+            condition,
+            entries,
+        });
+    }
+
+    /// Append a `first_applicable:` group.
+    pub(crate) fn push_group(&mut self, fills: Option<IdentitySlot>, branches: Vec<PlanBranch>) {
+        self.units.push(Unit::Group { fills, branches });
+    }
+
+    /// The resolvers this request runs, in order.
+    ///
+    /// A plain entry always runs. A `when:`/`do:` step runs when its condition
+    /// holds, and is skipped otherwise. A group runs the first branch whose
+    /// condition holds; when none holds, the request is denied with
+    /// `auth.unrecognized_credential`, whatever else the list runs, because a
+    /// group promises that one of its branches handles the request. A list
+    /// whose `when:`/`do:` steps all fail and that has no other entry is denied
+    /// the same way, rather than running no resolver at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] when a condition cannot be evaluated, when a group
+    /// has no branch that holds, or when no entry applies.
+    pub(crate) fn select(&self, extensions: &Extensions) -> Result<Selection, Refusal> {
+        // Conditions read only the HTTP request, so the bag holds nothing
+        // else, and is built once for every condition the request reaches.
+        let http = extensions.http.as_deref();
+        let mut bag = AttributeBag::new();
+        if let Some(http) = http {
+            extract_request_attributes(http, &mut bag);
+        }
+        let evaluate = |condition: &AuthenticationCondition| condition_holds(condition, http, &bag);
+
+        let mut selection = Selection::default();
+        let mut applied = false;
+        for (index, unit) in self.units.iter().enumerate() {
+            match unit {
+                Unit::Always(entries) => {
+                    applied = true;
+                    selection.entries.extend(entries.iter().cloned());
+                },
+                Unit::When {
+                    id,
+                    condition,
+                    entries,
+                } => {
+                    let holds = evaluate(condition).map_err(|error| {
+                        condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
+                    })?;
+                    if holds {
+                        applied = true;
+                        selection.entries.extend(entries.iter().cloned());
+                    }
+                },
+                Unit::Group { fills, branches } => {
+                    let mut chosen = None;
+                    for (position, branch) in branches.iter().enumerate() {
+                        let holds = match &branch.condition {
+                            None => true,
+                            Some(condition) => evaluate(condition).map_err(|error| {
+                                let label = branch_label(branch, position);
+                                condition_refusal(&mut selection.notes, index, Some(&label), &error)
+                            })?,
+                        };
+                        if holds {
+                            chosen = Some((position, branch));
+                            break;
+                        }
+                    }
+                    let mut fields = vec![("entry".to_owned(), index.to_string())];
+                    if let Some(slot) = fills {
+                        fields.push(("fills".to_owned(), slot.as_str().to_owned()));
+                    }
+                    let Some((position, branch)) = chosen else {
+                        selection.notes.push(DecisionNote::new(
+                            "authentication.no_branch_matched",
+                            fields,
+                        ));
+                        let mut reason =
+                            format!("no branch of authentication entry {index} applies");
+                        if let Some(slot) = fills {
+                            reason.push_str(&format!(", so nothing fills `{}`", slot.as_str()));
+                        }
+                        return Err(unrecognized(reason, selection.notes));
+                    };
+                    applied = true;
+                    fields.push(("branch".to_owned(), branch_label(branch, position)));
+                    selection
+                        .notes
+                        .push(DecisionNote::new("authentication.branch_selected", fields));
+                    selection.entries.extend(branch.entries.iter().cloned());
+                },
+            }
+        }
+        if !applied && !self.units.is_empty() {
+            return Err(unrecognized(
+                "no authentication entry applies to the request".to_owned(),
+                selection.notes,
+            ));
+        }
+        Ok(selection)
+    }
+}
+
+/// The refusal when no resolver was chosen for the credential.
+fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
+    Refusal {
+        violation: Box::new(PluginViolation::new(
+            VIOLATION_UNRECOGNIZED_CREDENTIAL,
+            reason,
+        )),
+        notes,
+    }
+}
+
+/// A branch as notes name it: its `id:`, or its position in the group.
+fn branch_label(branch: &PlanBranch, position: usize) -> String {
+    branch.id.clone().unwrap_or_else(|| format!("[{position}]"))
+}
+
+/// The refusal for a condition that could not be evaluated.
+///
+/// The reason names the key that failed and never a request value, but it
+/// stays in the decision log and the engine's log rather than the violation,
+/// which a host may return to the caller.
+fn condition_refusal(
+    notes: &mut Vec<DecisionNote>,
+    index: usize,
+    label: Option<&str>,
+    error: &ConditionError,
+) -> Refusal {
+    tracing::warn!(
+        entry = index,
+        step = label.unwrap_or_default(),
+        reason = %error,
+        "an authentication condition could not be evaluated, so the request is denied with \
+         auth.condition_error",
+    );
+    let mut fields = vec![
+        ("entry".to_owned(), index.to_string()),
+        ("reason".to_owned(), error.reason.clone()),
+    ];
+    if let Some(label) = label {
+        fields.push(("step".to_owned(), label.to_owned()));
+    }
+    notes.push(DecisionNote::new("authentication.condition_error", fields));
+    Refusal {
+        violation: Box::new(PluginViolation::new(
+            VIOLATION_CONDITION_ERROR,
+            "an authentication condition could not be evaluated",
+        )),
+        notes: std::mem::take(notes),
+    }
+}
+
+/// `entry`, with its handler wrapped so its decline is final.
+fn final_decline(entry: HookEntry) -> HookEntry {
+    HookEntry {
+        plugin_ref: entry.plugin_ref,
+        handler: Arc::new(FinalDecline {
+            inner: entry.handler,
+        }),
+    }
+}
+
+/// A group branch's resolver. A prefix decline ends the request with
+/// `auth.unrecognized_credential` instead of leaving the credential for a
+/// later resolver: a decline that fell through would let a resolver's prefix
+/// check overrule the branch the policy chose, and could let a mistaken
+/// decline downgrade a bad credential.
+///
+/// The executor only knows that some resolver declined, at the end of the
+/// pipeline. So the resolver runs on a copy with earlier declines cleared,
+/// and a decline on what it returns is its own.
+struct FinalDecline {
+    inner: Arc<dyn AnyHookHandler>,
+}
+
+#[async_trait::async_trait]
+impl AnyHookHandler for FinalDecline {
+    async fn invoke(
+        &self,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+        ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+        let declined_before = payload
+            .as_any()
+            .downcast_ref::<IdentityPayload>()
+            .filter(|identity| identity.credential_declined());
+        let result = match declined_before {
+            Some(identity) => {
+                let mut cleared = identity.clone();
+                cleared.clear_credential_declined();
+                self.inner.invoke(&cleared, extensions, ctx).await?
+            },
+            None => self.inner.invoke(payload, extensions, ctx).await?,
+        };
+        let mut erased = match result.downcast::<ErasedResultFields>() {
+            Ok(erased) => erased,
+            // Not a result the executor reads either; it decides what to do.
+            Err(other) => return Ok(other),
+        };
+        let returned = erased
+            .modified_payload
+            .as_mut()
+            .and_then(|payload| payload.as_any_mut().downcast_mut::<IdentityPayload>());
+        match returned {
+            Some(identity) if identity.credential_declined() && erased.continue_processing => {
+                erased.continue_processing = false;
+                erased.modified_payload = None;
+                erased.modified_extensions = None;
+                erased.violation = Some(PluginViolation::new(
+                    VIOLATION_UNRECOGNIZED_CREDENTIAL,
+                    "the resolver the authentication policy chose did not recognize the \
+                     credential",
+                ));
+            },
+            // The earlier decline still counts for the rest of the pipeline.
+            Some(identity) if declined_before.is_some() => identity.mark_credential_declined(),
+            _ => {},
+        }
+        Ok(erased)
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests {
+    use std::collections::HashMap;
+
+    use praxis_policy_apl_core::authentication::{AuthenticationEntry, parse_authentication_entry};
+
+    use super::*;
+
+    /// A condition that holds for [`request`].
+    const HOLDS: &str = "http.method == 'GET'";
+    /// A condition that does not hold for [`request`].
+    const FAILS: &str = "http.method == 'POST'";
+    /// A condition that cannot be evaluated: a method has no order.
+    const ERRS: &str = "http.method > 1";
+
+    fn condition(predicate: &str) -> AuthenticationCondition {
+        let yaml = serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
+            ("when".into(), predicate.into()),
+            ("do".into(), serde_yaml::Value::Sequence(vec!["a".into()])),
+        ]));
+        match parse_authentication_entry(&yaml, "authentication step [0]").unwrap() {
+            AuthenticationEntry::When { condition, .. } => condition,
+            other => panic!("not a when/do entry: {other:?}"),
+        }
+    }
+
+    fn request_with(method: &str, path: &str, headers: &[(&str, &str)]) -> Extensions {
+        Extensions {
+            http: Some(Arc::new(HttpExtension {
+                method: Some(method.to_owned()),
+                path: Some(path.to_owned()),
+                request_headers: headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect::<HashMap<_, _>>(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// A GET to `/health` with no headers.
+    fn request() -> Extensions {
+        request_with("GET", "/health", &[])
+    }
+
+    fn select(plan: &AuthenticationPlan) -> Result<Selection, Refusal> {
+        plan.select(&request())
+    }
+
+    /// Whether `predicate` holds for `extensions`, read the way `select` reads
+    /// it.
+    fn holds(predicate: &str, extensions: &Extensions) -> Result<bool, ConditionError> {
+        let http = extensions.http.as_deref();
+        let mut bag = AttributeBag::new();
+        if let Some(http) = http {
+            extract_request_attributes(http, &mut bag);
+        }
+        condition_holds(&condition(predicate), http, &bag)
+    }
+
+    #[test]
+    fn a_condition_reads_hyphenated_headers_and_the_parsed_authorization() {
+        let ext = request_with(
+            "POST",
+            "/v1/chat",
+            &[("Authorization", "Bearer   sk-oai-abc"), ("X-Api-Key", "k")],
+        );
+        for (predicate, expected) in [
+            (
+                "http.authorization.scheme == 'bearer' & http.authorization.credentials \
+                 starts_with 'sk-oai-'",
+                true,
+            ),
+            ("exists(http.request_headers['x-api-key'])", true),
+            ("exists(http.request_headers['x-other'])", false),
+        ] {
+            assert_eq!(holds(predicate, &ext), Ok(expected), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn a_header_under_two_spellings_is_an_error_only_when_read() {
+        let ext = request_with(
+            "GET",
+            "/",
+            &[("Authorization", "Bearer a"), ("authorization", "Bearer b")],
+        );
+        for predicate in [
+            "http.authorization.scheme == 'bearer'",
+            "exists(http.request_headers['authorization'])",
+        ] {
+            let err = holds(predicate, &ext).expect_err(predicate);
+            assert!(err.reason.contains("`authorization`"), "{err}");
+        }
+        assert_eq!(holds(HOLDS, &ext), Ok(true));
+    }
+
+    #[test]
+    fn an_error_operand_is_not_settled_by_a_definite_one() {
+        for predicate in [
+            "http.method > 1 & http.path == '/admin'",
+            "http.path == '/admin' & http.method > 1",
+            "http.method > 1 | http.path == '/health'",
+            "http.path == '/health' | http.method > 1",
+            "!(http.method > 1)",
+        ] {
+            assert!(holds(predicate, &request()).is_err(), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_an_http_slot_reads_nothing() {
+        assert_eq!(
+            holds(
+                "exists(http.request_headers['x-api-key'])",
+                &Extensions::default()
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_group_with_no_branch_that_holds_is_denied_even_beside_an_unconditional_entry() {
+        let mut plan = AuthenticationPlan::default();
+        plan.push_always(Vec::new());
+        plan.push_group(
+            Some(IdentitySlot::Subject),
+            vec![PlanBranch::new(None, Some(condition(FAILS)), Vec::new())],
+        );
+        plan.push_always(Vec::new());
+        let Err(refusal) = select(&plan) else {
+            panic!("the group promised a branch, so the request is denied");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+        assert!(
+            refusal.violation.reason.contains("nothing fills `subject`"),
+            "{}",
+            refusal.violation.reason
+        );
+        let note = &refusal.notes[0];
+        assert_eq!(note.code(), "authentication.no_branch_matched");
+        assert_eq!(note.fields()["entry"], "1");
+    }
+
+    #[test]
+    fn a_list_of_only_false_when_steps_is_denied() {
+        let mut plan = AuthenticationPlan::default();
+        plan.push_when(None, condition(FAILS), Vec::new());
+        plan.push_when(None, condition(FAILS), Vec::new());
+        let Err(refusal) = select(&plan) else {
+            panic!("no entry applies, so the request is denied");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+
+        plan.push_always(Vec::new());
+        assert!(
+            select(&plan).is_ok(),
+            "a false `when:` is a skip when another entry runs"
+        );
+    }
+
+    #[test]
+    fn the_first_branch_that_holds_is_chosen_and_later_ones_are_not_evaluated() {
+        let mut plan = AuthenticationPlan::default();
+        plan.push_group(
+            None,
+            vec![
+                PlanBranch::new(Some("first".to_owned()), Some(condition(FAILS)), Vec::new()),
+                PlanBranch::new(
+                    Some("second".to_owned()),
+                    Some(condition(HOLDS)),
+                    Vec::new(),
+                ),
+                // Would be an error if it were evaluated.
+                PlanBranch::new(None, Some(condition(ERRS)), Vec::new()),
+            ],
+        );
+        let Ok(selection) = select(&plan) else {
+            panic!("the second branch holds");
+        };
+        let note = &selection.notes[0];
+        assert_eq!(note.code(), "authentication.branch_selected");
+        assert_eq!(note.fields()["branch"], "second");
+    }
+
+    #[test]
+    fn a_condition_error_denies_even_when_an_unconditional_entry_follows() {
+        for plan in [
+            {
+                let mut plan = AuthenticationPlan::default();
+                plan.push_when(Some("probe".to_owned()), condition(ERRS), Vec::new());
+                plan.push_always(Vec::new());
+                plan
+            },
+            {
+                let mut plan = AuthenticationPlan::default();
+                plan.push_group(
+                    None,
+                    vec![
+                        PlanBranch::new(None, Some(condition(ERRS)), Vec::new()),
+                        PlanBranch::new(None, None, Vec::new()),
+                    ],
+                );
+                plan
+            },
+        ] {
+            let Err(refusal) = select(&plan) else {
+                panic!("an error denies rather than moving on");
+            };
+            assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+            assert!(
+                !refusal.violation.reason.contains("http.method"),
+                "the reason stays out of the violation"
+            );
+            let note = refusal.notes.last().unwrap();
+            assert_eq!(note.code(), "authentication.condition_error");
+            assert!(note.fields()["reason"].contains("http.method"));
+        }
+    }
+}

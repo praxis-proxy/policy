@@ -281,6 +281,9 @@ impl AuditLogger {
             if !decisions.warnings().is_empty() {
                 map.insert("decision_warnings".into(), json!(decisions.warnings()));
             }
+            if !decisions.notes().is_empty() {
+                map.insert("decision_notes".into(), json!(decisions.notes()));
+            }
 
             // This invocation's place in the decision graph: its own span, the
             // upstream call that triggered it, and the trace they share.
@@ -753,6 +756,34 @@ mod tests {
             }]),
             "the audit record must preserve the complete framework warning"
         );
+    }
+
+    #[test]
+    fn decision_notes_are_serialized_with_stable_fields() {
+        use praxis_policy_core::decision::DecisionNote;
+
+        let plugin = AuditLogger::new(sink_cfg()).unwrap();
+        let mut log = DecisionLog::new();
+        log.record_note(DecisionNote::new(
+            "authentication.branch_selected",
+            [
+                ("entry".to_owned(), "0".to_owned()),
+                ("branch".to_owned(), "bearer-key".to_owned()),
+            ],
+        ));
+        log.finalize(Verdict::Allow);
+
+        let record =
+            plugin.build_decision_record(Some(&empty_payload()), &Extensions::default(), &log);
+
+        assert_eq!(
+            record["decision_notes"],
+            serde_json::json!([{
+                "code": "authentication.branch_selected",
+                "fields": { "branch": "bearer-key", "entry": "0" }
+            }]),
+        );
+        assert!(record.get("decision_warnings").is_none());
     }
 
     #[tokio::test]

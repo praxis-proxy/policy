@@ -244,6 +244,12 @@ impl IdentityPayload {
         self.credential_declined
     }
 
+    /// Forget an earlier resolver's decline, so a resolver whose decline is
+    /// final can be told apart from one that ran before it.
+    pub(crate) fn clear_credential_declined(&mut self) {
+        self.credential_declined = false;
+    }
+
     /// Set the header the token came from.
     pub fn with_source_header(mut self, h: impl Into<String>) -> Self {
         self.source_header = Some(h.into());

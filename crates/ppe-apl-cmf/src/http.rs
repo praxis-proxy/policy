@@ -22,13 +22,9 @@
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::HttpExtension;
-use praxis_policy_core::identity::credential::{single_header_ci, split_auth_scheme};
+use praxis_policy_core::identity::extract_request_attributes;
 
-use crate::constants::{
-    BAG_HTTP_AUTHORIZATION_CREDENTIALS, BAG_HTTP_AUTHORIZATION_SCHEME, BAG_HTTP_CLIENT_ADDRESS,
-    BAG_HTTP_HOST, BAG_HTTP_METHOD, BAG_HTTP_PATH, BAG_HTTP_QUERY, BAG_HTTP_SCHEME,
-    BAG_HTTP_STATUS,
-};
+use crate::constants::{BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_QUERY, BAG_HTTP_SCHEME, BAG_HTTP_STATUS};
 
 /// Write the request line, the response status, and both header maps into the
 /// bag.
@@ -37,12 +33,10 @@ use crate::constants::{
 /// `http.status >= 500` compares numerically. The host sets it on the response
 /// invocation only, so the key is absent on the request half.
 pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
-    if let Some(method) = &http.method {
-        bag.set(BAG_HTTP_METHOD.to_owned(), method.clone());
-    }
-    if let Some(path) = &http.path {
-        bag.set(BAG_HTTP_PATH.to_owned(), path.clone());
-    }
+    // The method, path, host, request headers and parsed `Authorization`,
+    // written by the function `authentication:` conditions read them through,
+    // so a condition and an `authorization:` rule see the same values.
+    extract_request_attributes(http, bag);
     // The query is surfaced verbatim (no leading `?`) so a policy can gate on
     // it — e.g. `http.query == "service=git-upload-pack"`. It is deliberately
     // NOT folded into `http.path`: the path matcher strips a query by design,
@@ -50,9 +44,6 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     // never interfere. Absent when the request carried no query.
     if let Some(query) = &http.query {
         bag.set(BAG_HTTP_QUERY.to_owned(), query.clone());
-    }
-    if let Some(host) = &http.host {
-        bag.set(BAG_HTTP_HOST.to_owned(), host.clone());
     }
     if let Some(scheme) = &http.scheme {
         bag.set(BAG_HTTP_SCHEME.to_owned(), scheme.clone());
@@ -63,38 +54,11 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     if let Some(status) = http.status {
         bag.set(BAG_HTTP_STATUS.to_owned(), i64::from(status));
     }
-    for (k, v) in &http.request_headers {
-        bag.set(
-            format!("http.request_headers.{}", k.to_lowercase()),
-            v.clone(),
-        );
-    }
     for (k, v) in &http.response_headers {
         bag.set(
             format!("http.response_headers.{}", k.to_lowercase()),
             v.clone(),
         );
-    }
-    extract_authorization(http, bag);
-}
-
-/// Write the `Authorization` header's scheme and credentials, split the way a
-/// resolver's prefix gate splits them, so a condition choosing a resolver and
-/// the resolver itself read the same credential.
-///
-/// A header the resolver would refuse as ambiguous writes neither key, which
-/// keeps the pair from describing a value the resolver never sees.
-fn extract_authorization(http: &HttpExtension, bag: &mut AttributeBag) {
-    let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
-        return;
-    };
-    let (scheme, credentials) = split_auth_scheme(value);
-    if scheme.is_empty() {
-        return;
-    }
-    bag.set(BAG_HTTP_AUTHORIZATION_SCHEME, scheme.to_ascii_lowercase());
-    if let Some(credentials) = credentials.filter(|c| !c.is_empty()) {
-        bag.set(BAG_HTTP_AUTHORIZATION_CREDENTIALS, credentials);
     }
 }
 

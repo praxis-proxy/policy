@@ -123,12 +123,27 @@ pub struct AuthenticationCondition {
 }
 
 impl AuthenticationCondition {
-    /// Whether the condition reads the parsed `Authorization` header, which
-    /// is an error to read when the request's header is ambiguous.
-    pub fn reads_authorization(&self) -> bool {
-        expression_keys(&self.expression)
-            .iter()
-            .any(|key| key.starts_with(AUTHORIZATION_PREFIX))
+    /// The request headers the condition reads, lowercased, each once. The
+    /// parsed `Authorization` keys read the `authorization` header.
+    ///
+    /// A header the request carries under two spellings is ambiguous, and a
+    /// condition reading one is an error to evaluate: the bag would hold
+    /// whichever value it wrote last, which is not a value a resolver reads.
+    pub fn request_headers_read(&self) -> Vec<&str> {
+        let mut headers: Vec<&str> = Vec::new();
+        for key in expression_keys(&self.expression) {
+            let header = if key.starts_with(AUTHORIZATION_PREFIX) {
+                "authorization"
+            } else if let Some(name) = key.strip_prefix(REQUEST_HEADERS_PREFIX) {
+                name
+            } else {
+                continue;
+            };
+            if !headers.contains(&header) {
+                headers.push(header);
+            }
+        }
+        headers
     }
 }
 
@@ -886,16 +901,29 @@ mod tests {
     }
 
     #[test]
-    fn reads_authorization_names_the_parsed_header() {
+    fn request_headers_read_names_each_header_once() {
         let reads = |yaml: &str| match parse(yaml).unwrap() {
-            AuthenticationEntry::When { condition, .. } => condition.reads_authorization(),
+            AuthenticationEntry::When { condition, .. } => condition
+                .request_headers_read()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
             other => panic!("not a when/do entry: {other:?}"),
         };
-        assert!(reads(
-            "{ when: \"http.authorization.scheme == 'bearer'\", do: [a] }"
-        ));
-        assert!(!reads(
-            "{ when: \"exists(http.request_headers['authorization'])\", do: [a] }"
-        ));
+        assert_eq!(
+            reads(
+                "{ when: \"http.authorization.scheme == 'bearer' & \
+                 exists(http.authorization.credentials)\", do: [a] }"
+            ),
+            ["authorization"]
+        );
+        assert_eq!(
+            reads(
+                "{ when: \"exists(http.request_headers['x-api-key']) | http.method == 'GET'\", \
+                 do: [a] }"
+            ),
+            ["x-api-key"]
+        );
+        assert!(reads("{ when: \"http.path == '/healthz'\", do: [a] }").is_empty());
     }
 }

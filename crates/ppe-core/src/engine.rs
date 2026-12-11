@@ -279,6 +279,13 @@ struct Dispatched<'snapshot> {
     refused: Option<Box<dyn PluginPayload>>,
 }
 
+/// Attach the engine's `notes` to `result`'s decision log.
+fn record_notes(result: &mut PipelineResult, notes: Vec<crate::decision::DecisionNote>) {
+    for note in notes {
+        result.decision_log.record_note(note);
+    }
+}
+
 /// Turn a pipeline result the executor allowed into a denial with `violation`,
 /// for a check the engine runs after the pipeline.
 ///
@@ -876,6 +883,22 @@ impl PartialEq for RouteCacheKey {
 
 impl Eq for RouteCacheKey {}
 
+/// What route resolution produces for one route and hook, and what the route
+/// cache holds.
+#[derive(Clone)]
+enum RouteEntries {
+    /// The entries every request on the route runs.
+    Flat(Arc<Vec<crate::registry::HookEntry>>),
+    /// `authentication:` entries with conditions, chosen per request.
+    Authentication(Arc<crate::identity::conditional::AuthenticationPlan>),
+}
+
+impl RouteEntries {
+    fn flat(entries: Vec<crate::registry::HookEntry>) -> Self {
+        Self::Flat(Arc::new(entries))
+    }
+}
+
 /// Mutable runtime state held atomically swappable behind `ArcSwap`.
 ///
 /// Every read on the hot path (`invoke_*`) does a single atomic load to
@@ -1058,7 +1081,9 @@ pub struct PolicyEngine {
     /// Cache of resolved hook entries per (entity, hook, scope).
     /// Populated on first access, invalidated on config reload.
     /// Uses Arc so cache reads are refcount bumps (~1ns), not data copies.
-    route_cache: RwLock<HashMap<RouteCacheKey, Arc<Vec<crate::registry::HookEntry>>>>,
+    /// A route with conditional `authentication:` entries caches its plan,
+    /// and each request chooses from it.
+    route_cache: RwLock<HashMap<RouteCacheKey, RouteEntries>>,
 
     /// Hasher builder for zero-allocation cache lookups via `raw_entry`.
     cache_hasher: hashbrown::DefaultHashBuilder,
@@ -1463,6 +1488,22 @@ fn warn_on_dropped_inherited_authentication(cfg: &PolicyConfig) {
              section is shared, so every route under it loses the same steps. Move the flag onto \
              the route if only that route meant to opt out, or remove it if the section meant to \
              append.",
+        );
+    }
+}
+
+/// Report every `first_applicable:` branch that can never run because an
+/// unconditional branch comes before it.
+fn warn_on_unreachable_authentication_branches(cfg: &PolicyConfig) {
+    for finding in crate::config::unreachable_authentication_branches(cfg) {
+        warn!(
+            alarm = "authentication_branch_unreachable",
+            section = %finding.section,
+            entry = finding.entry,
+            branch = %finding.branch,
+            "a `first_applicable:` branch follows an unconditional branch, which every request \
+             chooses, so this branch never runs. Move it above the unconditional branch or \
+             remove it.",
         );
     }
 }
@@ -2208,6 +2249,7 @@ impl PolicyEngine {
             )?;
         }
         warn_on_dropped_inherited_authentication(&policy_config);
+        warn_on_unreachable_authentication_branches(&policy_config);
         warn_on_dropped_inherited_rate_limits(&policy_config);
         warn_on_rate_limits_listed_twice(&policy_config);
         warn_on_rate_limits_without_authentication(&policy_config);
@@ -2711,6 +2753,7 @@ impl PolicyEngine {
         warn_on_inactive_settings(&policy_config);
         let policy_config = normalize_and_validate(policy_config, false)?;
         warn_on_dropped_inherited_authentication(&policy_config);
+        warn_on_unreachable_authentication_branches(&policy_config);
         warn_on_dropped_inherited_rate_limits(&policy_config);
         warn_on_rate_limits_listed_twice(&policy_config);
         warn_on_rate_limits_without_authentication(&policy_config);
@@ -3624,13 +3667,37 @@ impl PolicyEngine {
                 };
             },
         };
+        // Conditions are decided here rather than cached: they read the
+        // request, and a cached choice would apply one request's to the next.
+        let (entries, notes) = match entries {
+            RouteEntries::Flat(entries) => (entries, Vec::new()),
+            RouteEntries::Authentication(plan) => match plan.select(&extensions) {
+                Ok(selection) => (Arc::new(selection.entries), selection.notes),
+                Err(refusal) => {
+                    let mut result = PipelineResult::denied(
+                        *refusal.violation,
+                        extensions,
+                        context_table.unwrap_or_default(),
+                    );
+                    record_notes(&mut result, refusal.notes);
+                    return Dispatched {
+                        result,
+                        tasks: BackgroundTasks::empty(),
+                        matched,
+                        refused: Some(payload),
+                    };
+                },
+            },
+        };
         if entries.is_empty() {
+            let mut result = PipelineResult::allowed_with(
+                payload,
+                extensions,
+                context_table.unwrap_or_default(),
+            );
+            record_notes(&mut result, notes);
             return Dispatched {
-                result: PipelineResult::allowed_with(
-                    payload,
-                    extensions,
-                    context_table.unwrap_or_default(),
-                ),
+                result,
                 tasks: BackgroundTasks::empty(),
                 matched,
                 refused: None,
@@ -3653,6 +3720,7 @@ impl PolicyEngine {
                 )
                 .await
         };
+        record_notes(&mut result, notes);
         // A host can disable a checker between route selection and executor
         // grouping. An allow requires every checker that the route selected.
         if hook_name == crate::revocation::HOOK_REVOCATION_CHECK
@@ -3993,10 +4061,12 @@ impl PolicyEngine {
             // the final labels against.
             if result.decision_log.verdict().is_none() {
                 let warnings = result.decision_log.warnings().to_vec();
+                let notes = result.decision_log.notes().to_vec();
                 result.decision_log = executor.entry_decisions(payload, &extensions);
                 for warning in warnings {
                     result.decision_log.record_warning(warning);
                 }
+                record_notes(&mut result, notes);
             }
             executor
                 .emit_decision(payload, &extensions, &mut result.decision_log, verdict)
@@ -4242,13 +4312,7 @@ impl PolicyEngine {
         entries: &[crate::registry::HookEntry],
         extensions: &Extensions,
         hook_name: &str,
-    ) -> Result<
-        (
-            Arc<Vec<crate::registry::HookEntry>>,
-            Option<config::MatchedRoute<'snapshot>>,
-        ),
-        RouteResolutionError,
-    > {
+    ) -> Result<(RouteEntries, Option<config::MatchedRoute<'snapshot>>), RouteResolutionError> {
         // A route only exists when the configuration turns routing on, so the
         // whole selector feature is behind this.
         let routing_config = snapshot
@@ -4415,7 +4479,7 @@ impl PolicyEngine {
             });
             if let Some(entry) = candidate {
                 return Ok((
-                    Arc::new(vec![entry.clone()]),
+                    RouteEntries::flat(vec![entry.clone()]),
                     contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
                 ));
             }
@@ -4431,7 +4495,7 @@ impl PolicyEngine {
                 .cloned()
                 .collect();
             return Ok((
-                Arc::new(filtered),
+                RouteEntries::flat(filtered),
                 contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
             ));
         };
@@ -4454,7 +4518,7 @@ impl PolicyEngine {
                 return Err(RouteResolutionError::UnidentifiedRequest);
             }
             return Ok((
-                Arc::new(entries.to_vec()),
+                RouteEntries::flat(entries.to_vec()),
                 contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
             ));
         };
@@ -4493,7 +4557,7 @@ impl PolicyEngine {
                     && key.scope.as_deref() == request_scope
             }) {
                 return Ok((
-                    Arc::clone(cached),
+                    cached.clone(),
                     contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
                 ));
             }
@@ -4535,23 +4599,25 @@ impl PolicyEngine {
         // other hook resolves to nothing here and is governed by the annotation
         // short-circuit above, so a policy naming the plugin is what makes it
         // fire.
-        let filtered = match StructuralList::for_hook(hook_name) {
+        let cached = match StructuralList::for_hook(hook_name) {
             // `pre_identity` runs before the request is classified, so it reads
             // the list an HTTP request would: the matched `http:` route, or
             // `global` and `global.defaults.http` when none matched. A named
             // entity never has an `http:` route, which is that same fallback.
-            Some(StructuralList::RateLimits(RateLimitStage::PreIdentity)) => rate_limit_entries(
-                snapshot,
-                policy_config,
-                entries,
-                http_matched.as_ref(),
-                Some(ENTITY_HTTP),
-                hook_name,
-                &self.rate_limit_unavailable_warned,
-            )?,
+            Some(StructuralList::RateLimits(RateLimitStage::PreIdentity)) => {
+                RouteEntries::flat(rate_limit_entries(
+                    snapshot,
+                    policy_config,
+                    entries,
+                    http_matched.as_ref(),
+                    Some(ENTITY_HTTP),
+                    hook_name,
+                    &self.rate_limit_unavailable_warned,
+                )?)
+            },
             Some(StructuralList::RateLimits(
                 RateLimitStage::PostIdentity | RateLimitStage::LLMInput,
-            )) => rate_limit_entries(
+            )) => RouteEntries::flat(rate_limit_entries(
                 snapshot,
                 policy_config,
                 entries,
@@ -4559,10 +4625,10 @@ impl PolicyEngine {
                 Some(entity_type),
                 hook_name,
                 &self.rate_limit_unavailable_warned,
-            )?,
+            )?),
             Some(StructuralList::Authentication) => {
-                let resolved = config::resolve_identity_plugins_for_route(policy_config, matched);
-                self.resolved_entries(snapshot, entries, &resolved).await
+                self.authentication_entries(snapshot, policy_config, entries, matched)
+                    .await
             },
             Some(StructuralList::Revocation) => {
                 let checkers = step_entries(
@@ -4596,15 +4662,14 @@ impl PolicyEngine {
                     );
                     return Err(RouteResolutionError::RevocationUnavailable);
                 }
-                checkers
+                RouteEntries::flat(checkers)
             },
             None => {
                 let resolved = config::resolve_plugins_for_entity(policy_config);
-                self.resolved_entries(snapshot, entries, &resolved).await
+                RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await)
             },
         };
 
-        let cached = Arc::new(filtered);
         if !cacheable {
             return Ok((
                 cached,
@@ -4632,7 +4697,7 @@ impl PolicyEngine {
             if cache.len() >= snapshot.route_cache_max_entries {
                 !self.route_cache_full_warned.swap(true, Ordering::AcqRel)
             } else {
-                cache.insert(cache_key, Arc::clone(&cached));
+                cache.insert(cache_key, cached.clone());
                 false
             }
         };
@@ -4649,6 +4714,73 @@ impl PolicyEngine {
             cached,
             contract_route(snapshot, http_matched.as_ref(), name_matched.as_ref()),
         ))
+    }
+
+    /// The `identity.resolve` entries for a route's `authentication:` list.
+    ///
+    /// A list of plain resolvers is the flat list it has always been. A list
+    /// with a `when:`/`do:` step or a `first_applicable:` group becomes a plan,
+    /// each entry holding the handlers it runs, so that building override
+    /// instances stays on the cache-miss path and only the choice is made per
+    /// request.
+    async fn authentication_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        policy_config: &PolicyConfig,
+        entries: &[crate::registry::HookEntry],
+        matched: Option<&config::MatchedRoute<'_>>,
+    ) -> RouteEntries {
+        use crate::identity::AuthenticationEntry;
+        use crate::identity::conditional::{AuthenticationPlan, PlanBranch};
+
+        let folded = config::authentication_entries_for_route(policy_config, matched);
+        if folded.iter().all(|entry| entry.is_unconditional()) {
+            let resolved = config::resolve_identity_plugins_for_route(policy_config, matched);
+            return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
+        }
+
+        let mut plan = AuthenticationPlan::default();
+        for entry in folded {
+            match entry {
+                AuthenticationEntry::Resolver(step) => {
+                    let run = self
+                        .resolver_entries(snapshot, entries, std::slice::from_ref(step))
+                        .await;
+                    plan.push_always(run);
+                },
+                AuthenticationEntry::When { id, condition, run } => {
+                    let run = self.resolver_entries(snapshot, entries, run).await;
+                    plan.push_when(id.clone(), condition.clone(), run);
+                },
+                AuthenticationEntry::FirstApplicable(group) => {
+                    let mut branches = Vec::with_capacity(group.branches.len());
+                    for branch in &group.branches {
+                        let run = self.resolver_entries(snapshot, entries, &branch.run).await;
+                        branches.push(PlanBranch::new(
+                            branch.id.clone(),
+                            branch.condition.clone(),
+                            run,
+                        ));
+                    }
+                    plan.push_group(group.fills, branches);
+                },
+            }
+        }
+        RouteEntries::Authentication(Arc::new(plan))
+    }
+
+    /// The entries for `steps`, through the same pathway as a flat list.
+    async fn resolver_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        entries: &[crate::registry::HookEntry],
+        steps: &[crate::identity::ResolverStep],
+    ) -> Vec<crate::registry::HookEntry> {
+        let resolved: Vec<_> = steps
+            .iter()
+            .map(|step| config::resolved_step(&step.name, step.config_override.as_ref()))
+            .collect();
+        self.resolved_entries(snapshot, entries, &resolved).await
     }
 
     /// The entries for a resolved plugin list, in resolution order. A plugin

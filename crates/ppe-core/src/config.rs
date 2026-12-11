@@ -2791,19 +2791,6 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                         }));
                     }
                 }
-                // The engine does not dispatch conditional entries yet.
-                if authentication
-                    .steps
-                    .iter()
-                    .any(|entry| !entry.is_unconditional())
-                {
-                    return Err(Box::new(PluginError::Config {
-                        message: format!(
-                            "{context} authentication has a `when:`/`do:` step or a \
-                             `first_applicable:` group, which this build parses but does not run"
-                        ),
-                    }));
-                }
                 Ok(())
             };
 
@@ -3907,17 +3894,28 @@ pub fn resolve_identity_plugins_for_route(
     config: &PolicyConfig,
     matched: Option<&MatchedRoute<'_>>,
 ) -> Vec<ResolvedPlugin> {
-    // No matched route means there is no route to inherit identity FOR (the
-    // global layer still applies, since the host might be doing per-route hook
-    // routing on the entity type alone with no specific route).
-    // Conditional entries are refused at load until the engine dispatches
-    // them, so every entry here is a resolver. Flattening keeps a config that
-    // skipped validation failing closed: its resolvers all run.
-    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
+    // Every resolver an entry can run, conditional or not: this is the list a
+    // caller checks or counts, not the one a request runs. The engine runs a
+    // list with conditional entries from `authentication_entries_for_route`.
+    authentication_entries_for_route(config, matched)
         .into_iter()
         .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
         .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
         .collect()
+}
+
+/// The `authentication:` entries in force for a request, in inherited order,
+/// honoring `replace_inherited` the way
+/// [`resolve_identity_plugins_for_route`] does.
+///
+/// No matched route means there is no route to inherit identity for. The
+/// global layer still applies, since the host might be routing hooks on the
+/// entity type alone.
+pub(crate) fn authentication_entries_for_route<'a>(
+    config: &'a PolicyConfig,
+    matched: Option<&MatchedRoute<'a>>,
+) -> Vec<&'a crate::identity::AuthenticationEntry> {
+    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -4172,7 +4170,10 @@ fn fold_authentication_layers<'a>(
 }
 
 /// One step as the dispatch list carries it.
-fn resolved_step(name: &str, config_override: Option<&serde_json::Value>) -> ResolvedPlugin {
+pub(crate) fn resolved_step(
+    name: &str,
+    config_override: Option<&serde_json::Value>,
+) -> ResolvedPlugin {
     ResolvedPlugin {
         name: name.to_owned(),
         // Surface config_override under the `config:` key shape
@@ -4248,6 +4249,77 @@ pub(crate) fn dropped_inherited_authentication(
                 steps.clear();
             }
             steps.extend(layer.config.resolver_steps().map(|s| s.name.as_str()));
+        }
+    }
+    findings
+}
+
+/// Every `authentication:` block the document writes, with the section that
+/// writes it, named the way load errors name it.
+fn authentication_sections(
+    config: &PolicyConfig,
+) -> impl Iterator<Item = (String, &crate::identity::RouteIdentityConfig)> {
+    let global = config
+        .global
+        .authentication
+        .as_ref()
+        .map(|block| ("global".to_owned(), block));
+    let defaults = config
+        .global
+        .defaults
+        .iter()
+        .filter_map(|(entity_type, default)| {
+            default
+                .authentication
+                .as_ref()
+                .map(|block| (format!("global.defaults.{entity_type}"), block))
+        });
+    let groups = config.global.bundles.iter().filter_map(|(name, group)| {
+        group
+            .authentication
+            .as_ref()
+            .map(|block| (format!("policy group '{name}'"), block))
+    });
+    let routes = config.routes.iter().enumerate().filter_map(|(i, route)| {
+        route
+            .authentication
+            .as_ref()
+            .map(|block| (format!("route {i}"), block))
+    });
+    global
+        .into_iter()
+        .chain(defaults)
+        .chain(groups)
+        .chain(routes)
+}
+
+/// A `first_applicable:` branch that can never run, because an unconditional
+/// branch comes before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreachableBranch {
+    /// The section whose `authentication:` holds the group.
+    pub section: String,
+    /// The group's position in that section's list.
+    pub entry: usize,
+    /// The branch's `id:`, or its position in the group.
+    pub branch: String,
+}
+
+/// Every `first_applicable:` branch that can never run.
+pub(crate) fn unreachable_authentication_branches(config: &PolicyConfig) -> Vec<UnreachableBranch> {
+    let mut findings = Vec::new();
+    for (section, block) in authentication_sections(config) {
+        for (entry, step) in block.steps.iter().enumerate() {
+            let crate::identity::AuthenticationEntry::FirstApplicable(group) = step else {
+                continue;
+            };
+            for (position, branch) in group.unreachable_branches() {
+                findings.push(UnreachableBranch {
+                    section: section.clone(),
+                    entry,
+                    branch: branch.id.clone().unwrap_or_else(|| format!("[{position}]")),
+                });
+            }
         }
     }
     findings
@@ -7103,16 +7175,6 @@ routes:
             err.contains("global.defaults.tool authentication references unknown plugin 'missing'"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn conditional_entries_are_refused_until_the_engine_runs_them() {
-        let err = parse_config(&conditional_authentication_yaml(
-            "      - when: \"http.method == 'GET'\"\n        do: [a]\n",
-        ))
-        .expect_err("the engine does not dispatch conditional entries yet")
-        .to_string();
-        assert!(err.contains("parses but does not run"), "{err}");
     }
 
     #[test]
