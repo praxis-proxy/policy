@@ -96,6 +96,61 @@ pub fn evaluate_rules(rules: &[Rule], bag: &AttributeBag) -> Decision {
     Decision::Allow
 }
 
+/// An authentication condition that could not be evaluated.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct ConditionError {
+    /// Why evaluation failed.
+    pub reason: String,
+}
+
+impl ConditionError {
+    /// A condition error with `reason`.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Evaluate an authentication condition.
+///
+/// Authorization lets a definite operand settle `&` and `|` even when another
+/// operand errors. A condition does not: it chooses which credential to
+/// trust, so every operand is evaluated and any error is the result, whatever
+/// the order of the operands. `!` passes an error through.
+///
+/// # Errors
+///
+/// Returns [`ConditionError`] when any operand cannot be evaluated.
+pub fn evaluate_condition(expr: &Expression, bag: &AttributeBag) -> Result<bool, ConditionError> {
+    eval_strict(expr, bag).map_err(|err| ConditionError::new(err.reason()))
+}
+
+fn eval_strict(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderable> {
+    match expr {
+        Expression::Condition(c) => eval_condition(c, bag),
+        // `?` returns on the first error, and a definite operand does not
+        // return early, so no operand's error can be skipped.
+        Expression::And(parts) => {
+            let mut all = true;
+            for part in parts {
+                all &= eval_strict(part, bag)?;
+            }
+            Ok(all)
+        },
+        Expression::Or(parts) => {
+            let mut any = false;
+            for part in parts {
+                any |= eval_strict(part, bag)?;
+            }
+            Ok(any)
+        },
+        Expression::Not(inner) => Ok(!eval_strict(inner, bag)?),
+        Expression::Always => Ok(true),
+    }
+}
+
 fn eval_expression(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderable> {
     match expr {
         Expression::Condition(c) => eval_condition(c, bag),
@@ -2944,6 +2999,64 @@ mod tests {
             !starts_with("absent.key", ""),
             "an absent key starts with nothing"
         );
+    }
+
+    /// A GET to `/health`: `http.method > 1` cannot be ordered, and every
+    /// other operand below is definite.
+    fn health_check_bag() -> AttributeBag {
+        let mut bag = AttributeBag::new();
+        bag.set("http.method", "GET");
+        bag.set("http.path", "/health");
+        bag
+    }
+
+    #[test]
+    fn a_condition_error_is_never_absorbed_by_a_definite_operand() {
+        let bag = health_check_bag();
+        for predicate in [
+            "http.method > 1 & http.path == '/admin'",
+            "http.path == '/admin' & http.method > 1",
+            "http.method > 1 | http.path == '/health'",
+            "http.path == '/health' | http.method > 1",
+            "!(http.method > 1)",
+            "!(http.method > 1 & http.path == '/admin')",
+        ] {
+            let expr = crate::parser::parse_predicate(predicate).expect(predicate);
+            let err = evaluate_condition(&expr, &bag).expect_err(predicate);
+            assert!(err.reason.contains("`http.method`"), "{predicate}: {err}");
+        }
+    }
+
+    #[test]
+    fn authorization_still_lets_a_definite_operand_settle_the_result() {
+        let bag = health_check_bag();
+        for (predicate, settled) in [
+            ("http.method > 1 & http.path == '/admin'", false),
+            ("http.path == '/admin' & http.method > 1", false),
+            ("http.method > 1 | http.path == '/health'", true),
+            ("http.path == '/health' | http.method > 1", true),
+        ] {
+            let expr = crate::parser::parse_predicate(predicate).expect(predicate);
+            assert_eq!(
+                super::eval_expression(&expr, &bag).ok(),
+                Some(settled),
+                "{predicate}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_condition_without_errors_evaluates_as_authorization_does() {
+        let bag = health_check_bag();
+        for (predicate, expected) in [
+            ("http.method == 'GET' & http.path == '/health'", true),
+            ("http.method == 'POST' | http.path == '/admin'", false),
+            ("!(http.method == 'POST')", true),
+            ("exists(http.request_headers['x-api-key'])", false),
+        ] {
+            let expr = crate::parser::parse_predicate(predicate).expect(predicate);
+            assert_eq!(evaluate_condition(&expr, &bag), Ok(expected), "{predicate}");
+        }
     }
 
     #[test]

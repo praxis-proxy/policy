@@ -1800,6 +1800,15 @@ fn parse_step_map(m: &serde_yaml::Mapping, source: &str) -> Result<Step, ParseEr
         msg: "PDP step key must be a string".into(),
     })?;
 
+    // Caught before the shorthand below, which would read a list body as the
+    // effects of a predicate named `first_applicable`.
+    if key.trim() == "first_applicable" {
+        return Err(ParseError::Rule {
+            rule: "first_applicable".into(),
+            msg: "`first_applicable:` groups are supported only in `authentication:`".into(),
+        });
+    }
+
     // Shorthand multi-effect map: `- "predicate": [list]` (multi-effect
     // from one predicate). Detected by a single-key map
     // whose value is a YAML sequence. Single-effect map shorthand
