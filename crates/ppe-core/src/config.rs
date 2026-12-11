@@ -608,28 +608,68 @@ pub struct RouteEntry {
     pub assertions: Option<crate::assertions::AssertionsConfig>,
 }
 
-/// A parsed `rate_limits:` block, with the same list and object forms as
-/// `authentication:`.
-pub type RouteRateLimitConfig = crate::identity::RouteIdentityConfig;
+/// A parsed `rate_limits:` or `revocation:` block: plugin steps in dispatch
+/// order, and whether the block drops what it inherits.
+///
+/// `authentication:` takes the same list and object forms but has its own
+/// type, [`RouteIdentityConfig`](crate::identity::RouteIdentityConfig).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteStepList {
+    /// The steps, in the order they run. An empty list with
+    /// `replace_inherited: true` opts the scope out of what it inherits.
+    pub steps: Vec<RouteStep>,
 
-/// One `rate_limits:` step: a plugin name and an optional `config:` override.
-pub type RouteRateLimitStep = crate::identity::RouteIdentityStep;
+    /// When true, this block replaces the steps inherited from the scopes
+    /// above it instead of appending to them. Set through the object form
+    /// (`{ replace_inherited: true, steps: [...] }`); the list form is always
+    /// `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_inherited: bool,
+}
 
-/// A parsed `revocation:` block, with the same list and object forms as
-/// `authentication:`.
-pub type RouteRevocationConfig = crate::identity::RouteIdentityConfig;
+/// One step of a [`RouteStepList`]: a plugin name and an optional `config:`
+/// override for this step only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteStep {
+    /// The plugin, as named in the top-level `plugins:` block.
+    pub name: String,
 
-/// A structural step-list block: its key names, its error labels, and where it
-/// sits at each of the four config levels.
-pub(crate) struct StepListBlock {
+    /// The step's `config:`, merged over the plugin's own config into an
+    /// override instance. `None` runs the plugin as declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<serde_json::Value>,
+}
+
+impl RouteStep {
+    /// A step naming `name` with no override.
+    pub fn bare(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            config_override: None,
+        }
+    }
+}
+
+/// `skip_serializing_if` helper for a flag whose default is `false`.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A parsed `rate_limits:` block.
+pub type RouteRateLimitConfig = RouteStepList;
+
+/// One `rate_limits:` step.
+pub type RouteRateLimitStep = RouteStep;
+
+/// A parsed `revocation:` block.
+pub type RouteRevocationConfig = RouteStepList;
+
+/// How a step-list block is spelled: its key, its error labels and its key
+/// tables. `authentication:` shares the spelling of its outer form with the
+/// other step lists.
+pub(crate) struct StepListSyntax {
     /// The block's key, as error messages name it.
     key: &'static str,
-    /// The block at a `global.defaults.<entity>:` or `groups.<name>:` section.
-    from_bundle: fn(&PolicyGroup) -> Option<&crate::identity::RouteIdentityConfig>,
-    /// The block at `global:`.
-    from_global: fn(&GlobalConfig) -> Option<&crate::identity::RouteIdentityConfig>,
-    /// The block on a `routes[]` entry.
-    from_route: fn(&RouteEntry) -> Option<&crate::identity::RouteIdentityConfig>,
     /// The object form's key table.
     scope: ConfigScope,
     /// How an error names one step.
@@ -638,11 +678,21 @@ pub(crate) struct StepListBlock {
     step_scope: ConfigScope,
 }
 
-const AUTHENTICATION_BLOCK: StepListBlock = StepListBlock {
+/// A structural step-list block: how it is spelled, and where it sits at each
+/// of the four config levels.
+pub(crate) struct StepListBlock {
+    /// The block's spelling.
+    syntax: StepListSyntax,
+    /// The block at a `global.defaults.<entity>:` or `groups.<name>:` section.
+    from_bundle: fn(&PolicyGroup) -> Option<&RouteStepList>,
+    /// The block at `global:`.
+    from_global: fn(&GlobalConfig) -> Option<&RouteStepList>,
+    /// The block on a `routes[]` entry.
+    from_route: fn(&RouteEntry) -> Option<&RouteStepList>,
+}
+
+const AUTHENTICATION_SYNTAX: StepListSyntax = StepListSyntax {
     key: "authentication",
-    from_bundle: |bundle| bundle.authentication.as_ref(),
-    from_global: |global| global.authentication.as_ref(),
-    from_route: |route| route.authentication.as_ref(),
     scope: ConfigScope::Authentication,
     step_label: "authentication step",
     step_scope: ConfigScope::AuthenticationStep,
@@ -650,24 +700,28 @@ const AUTHENTICATION_BLOCK: StepListBlock = StepListBlock {
 
 /// The `rate_limits:` block.
 pub(crate) const RATE_LIMITS_BLOCK: StepListBlock = StepListBlock {
-    key: "rate_limits",
+    syntax: StepListSyntax {
+        key: "rate_limits",
+        scope: ConfigScope::RateLimits,
+        step_label: "rate_limits step",
+        step_scope: ConfigScope::RateLimitsStep,
+    },
     from_bundle: |bundle| bundle.rate_limits.as_ref(),
     from_global: |global| global.rate_limits.as_ref(),
     from_route: |route| route.rate_limits.as_ref(),
-    scope: ConfigScope::RateLimits,
-    step_label: "rate_limits step",
-    step_scope: ConfigScope::RateLimitsStep,
 };
 
 /// The `revocation:` block.
 pub(crate) const REVOCATION_BLOCK: StepListBlock = StepListBlock {
-    key: "revocation",
+    syntax: StepListSyntax {
+        key: "revocation",
+        scope: ConfigScope::Revocation,
+        step_label: "revocation step",
+        step_scope: ConfigScope::RevocationStep,
+    },
     from_bundle: |bundle| bundle.revocation.as_ref(),
     from_global: |global| global.revocation.as_ref(),
     from_route: |route| route.revocation.as_ref(),
-    scope: ConfigScope::Revocation,
-    step_label: "revocation step",
-    step_scope: ConfigScope::RevocationStep,
 };
 
 /// Deserialize the `authentication:` block in a `RouteEntry`. Accepts either a YAML
@@ -682,7 +736,25 @@ fn deserialize_route_identity<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_step_list(deserializer, &AUTHENTICATION_BLOCK)
+    use serde::de::Error as _;
+
+    let Some((replace_inherited, raw_steps)) =
+        deserialize_block_form(deserializer, &AUTHENTICATION_SYNTAX)?
+    else {
+        return Ok(None);
+    };
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (i, raw) in raw_steps.into_iter().enumerate() {
+        let step = parse_list_step(raw, i, &AUTHENTICATION_SYNTAX).map_err(D::Error::custom)?;
+        steps.push(crate::identity::RouteIdentityStep {
+            name: step.name,
+            config_override: step.config_override,
+        });
+    }
+    Ok(Some(crate::identity::RouteIdentityConfig {
+        steps,
+        replace_inherited,
+    }))
 }
 
 /// Deserialize a `rate_limits:` block, which takes the shapes
@@ -710,14 +782,38 @@ where
 fn deserialize_step_list<'de, D>(
     deserializer: D,
     block: &StepListBlock,
-) -> Result<Option<crate::identity::RouteIdentityConfig>, D::Error>
+) -> Result<Option<RouteStepList>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use crate::identity::RouteIdentityConfig;
     use serde::de::Error as _;
 
-    let key = block.key;
+    let Some((replace_inherited, raw_steps)) = deserialize_block_form(deserializer, &block.syntax)?
+    else {
+        return Ok(None);
+    };
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (i, raw) in raw_steps.into_iter().enumerate() {
+        steps.push(parse_list_step(raw, i, &block.syntax).map_err(D::Error::custom)?);
+    }
+    Ok(Some(RouteStepList {
+        steps,
+        replace_inherited,
+    }))
+}
+
+/// Read a step-list block's outer form: `replace_inherited` and the raw steps,
+/// or `None` when the block is absent or null.
+fn deserialize_block_form<'de, D>(
+    deserializer: D,
+    syntax: &StepListSyntax,
+) -> Result<Option<(bool, Vec<serde_yaml::Value>)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let key = syntax.key;
     // Two-stage: deserialize as opaque YAML so we can discriminate
     // list vs object shape with operator-friendly errors.
     let raw = match Option::<serde_yaml::Value>::deserialize(deserializer)? {
@@ -733,11 +829,11 @@ where
             // bad `steps:` shape is told about the typo. Enforced here rather
             // than from `parse_config`, the way the step map's own set is: this
             // shape is only reachable through the deserializer.
-            let unknown = unknown_keys_in(block.scope, &map, &[]);
+            let unknown = unknown_keys_in(syntax.scope, &map, &[]);
             if !unknown.is_empty() {
                 return Err(D::Error::custom(format!(
                     "`{key}:` has {}",
-                    unknown_keys_message(block.scope, &unknown)
+                    unknown_keys_message(syntax.scope, &unknown)
                 )));
             }
             let replace_inherited =
@@ -753,7 +849,7 @@ where
                     D::Error::custom(format!(
                         "`{key}:` object form requires `steps:` (a list of {}s); did you mean \
                          to write the list form?",
-                        block.step_label
+                        syntax.step_label
                     ))
                 })?;
             let items = steps_val
@@ -769,16 +865,7 @@ where
             )));
         },
     };
-
-    let mut steps = Vec::with_capacity(raw_steps.len());
-    for (i, raw) in raw_steps.into_iter().enumerate() {
-        steps.push(parse_list_step(raw, i, block).map_err(D::Error::custom)?);
-    }
-
-    Ok(Some(RouteIdentityConfig {
-        steps,
-        replace_inherited,
-    }))
+    Ok(Some((replace_inherited, raw_steps)))
 }
 
 /// Parse one step of a step-list block from raw YAML. Accepts either a bare
@@ -789,27 +876,22 @@ where
 fn parse_list_step(
     raw: serde_yaml::Value,
     index: usize,
-    block: &StepListBlock,
-) -> Result<crate::identity::RouteIdentityStep, String> {
-    use crate::identity::RouteIdentityStep;
-
-    let step = block.step_label;
+    syntax: &StepListSyntax,
+) -> Result<RouteStep, String> {
+    let step = syntax.step_label;
     match raw {
         serde_yaml::Value::String(name) => {
             if name.is_empty() {
                 return Err(format!("{step} [{index}] plugin name cannot be empty"));
             }
-            Ok(RouteIdentityStep {
-                name,
-                ..Default::default()
-            })
+            Ok(RouteStep::bare(name))
         },
         serde_yaml::Value::Mapping(map) => {
-            let unknown = unknown_keys_in(block.step_scope, &map, &[]);
+            let unknown = unknown_keys_in(syntax.step_scope, &map, &[]);
             if !unknown.is_empty() {
                 return Err(format!(
                     "{step} [{index}] has {}",
-                    unknown_keys_message(block.step_scope, &unknown)
+                    unknown_keys_message(syntax.step_scope, &unknown)
                 ));
             }
             // Lean on serde's derived Deserialize for the map shape, and
@@ -830,7 +912,7 @@ fn parse_list_step(
             if parsed.name.is_empty() {
                 return Err(format!("{step} [{index}] `name:` cannot be empty"));
             }
-            Ok(RouteIdentityStep {
+            Ok(RouteStep {
                 name: parsed.name,
                 config_override: parsed.config,
             })
@@ -3695,7 +3777,14 @@ fn authentication_layers<'a>(
 ) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
     // `None`: identity layers reach a request through its route, and threading a
     // request's entity type into that chain is a change to which plugins fire.
-    step_list_layers(config, &AUTHENTICATION_BLOCK, route, None)
+    section_layers(
+        config,
+        route,
+        None,
+        |global| global.authentication.as_ref(),
+        |section| section.authentication.as_ref(),
+        |route| route.authentication.as_ref(),
+    )
 }
 
 /// The layers of `block` that apply to a route, stacked the way
@@ -3708,7 +3797,7 @@ fn step_list_layers<'a>(
     block: &StepListBlock,
     route: Option<&'a RouteEntry>,
     request_entity_type: Option<&'a str>,
-) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
+) -> Vec<SectionLayer<'a, RouteStepList>> {
     section_layers(
         config,
         route,
@@ -3784,7 +3873,7 @@ pub fn resolve_identity_plugins_for_route(
     // No matched route means there is no route to inherit identity FOR (the
     // global layer still applies, since the host might be doing per-route hook
     // routing on the entity type alone with no specific route).
-    fold_step_layers(authentication_layers(config, matched.map(|m| m.route)))
+    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -3809,7 +3898,7 @@ pub(crate) struct StepRef<'a> {
     block: &'static str,
     source: SectionSource<'a>,
     index: usize,
-    pub(crate) step: &'a crate::identity::RouteIdentityStep,
+    pub(crate) step: &'a RouteStep,
 }
 
 impl StepRef<'_> {
@@ -3859,7 +3948,7 @@ fn step_refs<'a>(
                 .iter()
                 .enumerate()
                 .map(|(index, step)| StepRef {
-                    block: block.key,
+                    block: block.syntax.key,
                     source: layer.source,
                     index,
                     step,
@@ -3880,7 +3969,7 @@ pub(crate) fn steps_for_route<'a>(
     block: &StepListBlock,
     matched: Option<&MatchedRoute<'a>>,
     request_entity_type: Option<&'a str>,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     steps_with_sites(config, block, matched.map(|m| m.route), request_entity_type)
 }
 
@@ -3889,7 +3978,7 @@ fn steps_with_sites<'a>(
     block: &StepListBlock,
     route: Option<&'a RouteEntry>,
     request_entity_type: Option<&'a str>,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     step_refs(config, block, route, request_entity_type)
         .into_iter()
         .map(|resolved| (resolved.site(config, route), resolved.step))
@@ -3901,7 +3990,7 @@ fn steps_with_sites<'a>(
 pub(crate) fn override_steps<'a>(
     config: &'a PolicyConfig,
     block: &StepListBlock,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     step_list_blocks(config, block)
         .into_iter()
         .flat_map(|(scope, declared)| {
@@ -3914,7 +4003,7 @@ pub(crate) fn override_steps<'a>(
                 .map(move |(index, step)| {
                     (
                         StepSite {
-                            block: block.key,
+                            block: block.syntax.key,
                             index,
                             section: section.clone(),
                         },
@@ -3974,7 +4063,7 @@ impl StepListScope<'_> {
 fn step_list_blocks<'a>(
     config: &'a PolicyConfig,
     block: &StepListBlock,
-) -> Vec<(StepListScope<'a>, &'a crate::identity::RouteIdentityConfig)> {
+) -> Vec<(StepListScope<'a>, &'a RouteStepList)> {
     let global =
         (block.from_global)(&config.global).map(|declared| (StepListScope::Global, declared));
     let defaults = config
@@ -4009,7 +4098,23 @@ fn step_section_label(source: SectionSource<'_>, route_index: Option<usize>) -> 
 }
 
 /// Stack step-list layers into a dispatch list, honoring `replace_inherited`.
-fn fold_step_layers(
+fn fold_step_layers(layers: Vec<SectionLayer<'_, RouteStepList>>) -> Vec<ResolvedPlugin> {
+    let mut steps: Vec<&RouteStep> = Vec::new();
+    for layer in layers {
+        if layer.config.replace_inherited {
+            steps.clear();
+        }
+        steps.extend(layer.config.steps.iter());
+    }
+    steps
+        .into_iter()
+        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
+        .collect()
+}
+
+/// Stack `authentication:` layers into a dispatch list, honoring
+/// `replace_inherited`.
+fn fold_authentication_layers(
     layers: Vec<SectionLayer<'_, crate::identity::RouteIdentityConfig>>,
 ) -> Vec<ResolvedPlugin> {
     let mut steps: Vec<&crate::identity::RouteIdentityStep> = Vec::new();
@@ -4019,22 +4124,26 @@ fn fold_step_layers(
         }
         steps.extend(layer.config.steps.iter());
     }
-
     steps
         .into_iter()
-        .map(|step| ResolvedPlugin {
-            name: step.name.clone(),
-            // Surface config_override under the `config:` key shape
-            // that `create_override_instance` already understands —
-            // it reads `overrides.get("config")` to find the merge
-            // target. Wrapping like this avoids a special-case path.
-            config_overrides: step.config_override.as_ref().map(|cfg| {
-                let mut wrapper = serde_json::Map::new();
-                wrapper.insert("config".to_owned(), cfg.clone());
-                serde_json::Value::Object(wrapper)
-            }),
-        })
+        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
         .collect()
+}
+
+/// One step as the dispatch list carries it.
+fn resolved_step(name: &str, config_override: Option<&serde_json::Value>) -> ResolvedPlugin {
+    ResolvedPlugin {
+        name: name.to_owned(),
+        // Surface config_override under the `config:` key shape
+        // that `create_override_instance` already understands —
+        // it reads `overrides.get("config")` to find the merge
+        // target. Wrapping like this avoids a special-case path.
+        config_overrides: config_override.map(|cfg| {
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert("config".to_owned(), cfg.clone());
+            serde_json::Value::Object(wrapper)
+        }),
+    }
 }
 
 /// A route whose inherited `authentication:` steps a tag bundle dropped.
@@ -4184,7 +4293,7 @@ pub(crate) fn rate_limits_without_authentication(
         .iter()
         .enumerate()
         .filter_map(|(i, route)| {
-            if !fold_step_layers(authentication_layers(config, Some(route))).is_empty() {
+            if !fold_authentication_layers(authentication_layers(config, Some(route))).is_empty() {
                 return None;
             }
             let limiters: Vec<String> = fold_step_layers(step_list_layers(
@@ -4231,7 +4340,7 @@ pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
         return Vec::new();
     }
     let uncovered = |route: Option<&RouteEntry>| {
-        if fold_step_layers(authentication_layers(config, route)).is_empty() {
+        if fold_authentication_layers(authentication_layers(config, route)).is_empty() {
             return false;
         }
         let layers = step_list_layers(config, &REVOCATION_BLOCK, route, None);
