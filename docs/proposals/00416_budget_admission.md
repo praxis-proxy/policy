@@ -251,8 +251,19 @@ from `global.defaults.llm` or a group the route joins. A route that does not
 reach it fails the load, naming the route — the `require_revocation`
 pattern, but with no opt-out, since the ADR makes metering global with no
 per-tenant switch ([ADR, open question 7][adr-oq]). The usual placement is
-`global.defaults.llm`, which covers every `llm:` route in one place. Under
-`dispatch: hooks` the plugin fires by its hooks rather than by steps, so a
+`global.defaults.llm`, which covers every `llm:` route in one place.
+
+A model that no `llm:` route selects reaches no route and no step, so the
+route rule alone cannot cover it. Praxis denies such a model while its
+`llm.require_route` setting is `true` (the default); with it `false`, the
+model is admitted with no policy evaluated, so no read runs. As a host
+contract, when the document configures `budget/admission`, the host
+refuses to load `llm.require_route: false` unless a catch-all `llm: "*"`
+route reaches `run(budget)`. Praxis already detects this gap at load and
+warns (`warn_on_inference_gaps` in its policy filter); with budget
+admission configured, the warning becomes a load error.
+
+Under `dispatch: hooks` the plugin fires by its hooks rather than by steps, so a
 `conditions:` block on it is a load error: a condition could only narrow
 it to a subset of llm entities, which is the uncovered route in another
 form.
@@ -636,6 +647,7 @@ name containing a comma would forge an extra group in the comma-separated
 | A metadata-sourced dimension resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
 | A typo'd binding fails the load | plugin validation test naming the field |
 | Every `llm:` route reaches the admission step ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation test: a document with two `llm:` routes, one running `run(budget)` and one omitting it, is rejected naming the second; inheriting the step from `global.defaults.llm` covers both and loads; under `dispatch: hooks`, a `conditions:` block on the plugin is refused |
+| An unmatched model cannot bypass admission ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | host-side (praxis): with budget admission configured, `llm.require_route: true` denies an unmatched model; `llm.require_route: false` without a catch-all route reaching `run(budget)` fails the load; with such a catch-all, an unmatched model is read and admitted or denied by its flag |
 | A binding without its capability fails the load | validation test: the default `groups` binding without `read_teams` is refused, naming both |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | N rounds resolve identity once and use it N times ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | loop test through the reference host |
