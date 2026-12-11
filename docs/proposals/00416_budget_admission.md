@@ -89,7 +89,7 @@ Neither is visible until a budget silently never fires.
 | Decision | Value | Section |
 |---|---|---|
 | Configuration | plugin-local bindings over capability-gated attributes; no new engine surface (the limitador pattern, [00134](00134_limitador-rate-limit-plugin.md)) | [Plugin](#the-plugin) |
-| Hook point | `cmf.llm_input`; per upstream call; after auth and rate limiting, made explicit by a `run(budget)` step | [Hook point](#hook-point) |
+| Hook point | `cmf.llm_input`; per upstream call; after auth and rate limiting, made explicit by a `run(budget)` step; provider is the policy filter's configured one (open question 3) | [Hook point](#hook-point) |
 | Identity dimensions | `subject.id`, `subject.teams`, candidates for `organization`; every auth mode through the shared claim mapper | [Identity dimensions](#identity-dimensions) |
 | Tenant | the document's `tenant.id` (the tenancy model, [00317](https://github.com/praxis-proxy/policy/pull/411)) — the ADR's "gateway configuration"; never a binding; budget enforcement requires a tenant-bound document | [Plugin](#the-plugin) |
 | Resource dimensions | model and provider read from the call's own payload; provider is gateway knowledge, never client-echoed | [Resource dimensions](#resource-dimensions) |
@@ -217,15 +217,15 @@ pub enum AdmissionBackendError { Transport(String), Unavailable(String) }
 ## Hook point
 
 The check registers on `cmf.llm_input` — the pre-invoke hook of the llm
-entity. Nothing else satisfies the requirements: it is **per upstream
-call** (each loop round re-enters it, so N calls perform N reads by
-construction — the rate-limit hooks fire once per request, `http.request`
-once per HTTP request); it **carries the key material** (the settled,
-capability-gated extensions and the call's own llm payload); and it sits
-**after authentication and rate limiting** — the documented dispatch order
-is `ratelimit.pre_identity` → identity resolution → (body phase) identity
+entity, where the `llm:` route's policy chain runs. It **carries the key
+material**: the settled, capability-gated extensions and the call's own
+llm payload extension (model and provider). It sits **after
+authentication and rate limiting** — the documented dispatch order is
+`ratelimit.pre_identity` → identity resolution → (body phase) identity
 resolution → `ratelimit.post_identity` → `cmf.*_pre_invoke` → assertions →
-upstream.
+upstream. As a host contract it is dispatched **once per upstream call**,
+each loop round included, so N calls perform N reads. The rate-limit hooks
+fire once per request and `http.request` once per HTTP request.
 
 Under `dispatch: policy` the placement is explicit rather than positional:
 a `run(budget)` step fires exactly where it is written, after
@@ -239,6 +239,10 @@ authorization:
     - "fetch(directory)"           # before the read when an org binding reads it
     - "run(budget)"                # the admission checkpoint
 ```
+
+`cmf.llm_input` runs before routing, so in v1 the provider is the policy
+filter's configured one, not the routing decision's — see
+[Resource dimensions](#resource-dimensions) and open question 3.
 
 A step on one route admits only that route, so coverage is checked at load:
 once a document configures `budget/admission`, **every `llm:` route must
@@ -255,12 +259,9 @@ form.
 
 Rejected: `ratelimit.pre_identity` (before auth — nothing to key on);
 `ratelimit.post_identity` (once per request); `http.request` (once per
-HTTP request, empty payload); a new hook family (every host must add a
-dispatch site; the framework does not prescribe hook placement). Stated as
-a host contract: the check is dispatched after identity settles and after
-the post-identity limit, once per upstream call, never on the tool-callout
-path — the [umbrella](https://github.com/praxis-proxy/praxis/issues/1656)'s decision that `outbound_chain` never meters
-inference.
+HTTP request, empty payload). The read never runs on the tool-callout
+path — the [umbrella](https://github.com/praxis-proxy/praxis/issues/1656)'s
+decision that `outbound_chain` never meters inference.
 
 ## The plugin
 
@@ -413,19 +414,19 @@ admission and emission ([#1672](https://github.com/praxis-proxy/praxis/issues/16
 
 Trust rules: `model` is client-chosen, and legitimately so — choosing a
 model chooses which per-model budget applies. `provider` is gateway
-knowledge, set by the host from the routing decision, never echoed from
-client input — a client-chosen provider would select which flag is read.
-Values pass through the same `normalize()` — one function serves identity
-and resource alike; a rejected value is a missing dimension.
+knowledge, never echoed from client input — a client-chosen provider would
+select which flag is read. Values pass through the same `normalize()` —
+one function serves identity and resource alike; a rejected value is a
+missing dimension.
 
-Host contract for `provider`: the host writes the provider of the
-selected upstream — the routing decision's — into the call's llm payload
-extension before dispatching the admission read, not static route
-configuration. `llm:` policies evaluate before routing today
-([#415](https://github.com/praxis-proxy/policy/pull/415)), so the read
-must be dispatched after the routing decision is published (that PR's
-write-once `RouteDecision`). A call with no routing-selected provider is a
-missing dimension under `on_missing_dimension`, never a guess.
+In v1 the provider is the policy filter's configured one. Praxis sets the
+llm payload extension's `provider` from the filter's `llm.provider`
+setting when it dispatches `cmf.llm_input`, which runs before routing.
+That is correct when each policy filter fronts a single provider — v1's
+supported deployment shape. A filter with no `llm.provider` configured
+yields a missing dimension under `on_missing_dimension`, never a guess.
+One filter routing across several providers is not supported in v1:
+see open question 3.
 
 ## Normalization
 
@@ -531,7 +532,7 @@ silent-unlimited failure this design exists to prevent.
   [#1679](https://github.com/praxis-proxy/praxis/issues/1679)'s
   non-spoofability.
 - **Mid-loop denial** ([#1680](https://github.com/praxis-proxy/praxis/issues/1680)): the violation halts the chain at that
-  round's `cmf.llm_input`; presenting it as a terminal response rather
+  round's admission read; presenting it as a terminal response rather
   than a truncated stream is the host's half. PPE supplies the violation,
   the codes and the completed-round context.
 - **Scope**: `llm` routes only; tool callouts are excluded.
@@ -639,7 +640,7 @@ name containing a comma would forge an extra group in the comma-separated
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | N rounds resolve identity once and use it N times ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | loop test through the reference host |
 | A document dispatching budget enforcement without a tenant section fails validation ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | load-validation test |
-| The read receives the routing-selected provider, with no static provider configured | host-side (praxis): routing selects a provider with none configured on the route; the admission read is keyed with that provider |
+| The read keys on the policy filter's configured provider | host-side (praxis): the read is keyed with the filter's `llm.provider`; a filter with none configured yields a missing dimension (503) |
 | A missing model is an explicit, counted decision ([#1673](https://github.com/praxis-proxy/praxis/issues/1673)) | missing-model test: deny by default, allow when configured, counted both ways |
 | A counter distinguishes missing identity dimensions ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | missing/rejected on the read outcome + alarm; the host counts |
 | Normalization exists in exactly one function ([#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | the plugin's `normalize()` is the sole entry; the fixture asserts it |
@@ -672,23 +673,34 @@ pub enum AdmissionError {
 }
 ```
 
-3. **Provider and the timing of `cmf.llm_input`.** `cmf.llm_input` runs
-   before routing, by design: its policy chain produces inputs the router
-   consumes — [`restrict`](../content/apl/restrict.md) narrows the eligible
-   backends, and [#415](https://github.com/praxis-proxy/policy/pull/415)
-   binds credentials to the route after the router decides. The provider
-   is therefore not yet known there, and the request cannot supply it: the
-   dialect is not the provider, and a model-to-provider catalog is a guess
-   whenever routing can choose among providers for a model. A guess fails
-   open under the ADR's read/write pairing
-   ([ADR, admission contract][adr-contract]). The read needs a seam after
-   the routing decision, before dispatch, once per upstream call, without
-   re-running the policy chain — the same seam Limitador's QoS limits need.
-   Upstream's `ratelimit.llm_input` is close, but its contract promises
-   only `model_id`, runs once per request, and is not pinned after
-   routing. Should budget admission share that hook once its contract is
-   tightened, or use a sibling hook (`admission.llm_input`) dispatched at
-   the same post-routing site with the same contract?
+3. **Provider when one filter routes across providers.** `cmf.llm_input`
+   runs before routing: praxis's policy filter dispatches it in the body
+   phase and sets the llm payload extension's `provider` from its static
+   `llm.provider` setting (`attach_llm_attributes` in praxis's policy
+   filter). That is correct only while each policy filter fronts a single
+   provider. The request cannot supply the provider instead — the dialect
+   is not the provider, and a model-to-provider catalog is a guess
+   whenever routing can choose among providers for a model — and a guess
+   fails open under the ADR's read/write pairing
+   ([ADR, admission contract][adr-contract]). If a target deployment does
+   route one filter's llm traffic across providers, the read needs a seam
+   after endpoint selection and before dispatch, once per upstream call,
+   without re-running the policy chain. Praxis already has that point
+   (`on_selected_upstream_request_body`, which runs per exchange), and
+   Limitador's QoS limits need the same view of model and provider.
+   Upstream's `ratelimit.llm_input` is not an existing fit: praxis's policy
+   filter does not dispatch it today, and its contract promises only
+   `model_id`. Moving `cmf.llm_input` itself after routing is possible but
+   costly: identity would resolve after routing, per-exchange dispatch
+   would re-run policy effects (delegation, taint, audit) on retries, it
+   conflicts with
+   [#415](https://github.com/praxis-proxy/policy/pull/415)'s pre-routing
+   "authorize, then bind", and it forecloses PPE's
+   [`restrict`](../content/apl/restrict.md) — which praxis does not
+   consume today. Does any target deployment route one policy filter's llm
+   traffic across more than one provider? If so, a post-routing seam
+   (a sibling admission hook, or a tightened `ratelimit.llm_input`
+   dispatched there) is the follow-up.
 
 [adr]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md
 [adr-contract]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#admission-contract
