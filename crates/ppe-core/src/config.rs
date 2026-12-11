@@ -691,6 +691,8 @@ pub(crate) struct StepListBlock {
     from_route: fn(&RouteEntry) -> Option<&RouteStepList>,
 }
 
+/// `authentication:`'s outer form. Its entries are read by praxis-policy-apl-core,
+/// which holds the resolver map form to the keys `step_scope` lists.
 const AUTHENTICATION_SYNTAX: StepListSyntax = StepListSyntax {
     key: "authentication",
     scope: ConfigScope::Authentication,
@@ -727,9 +729,10 @@ pub(crate) const REVOCATION_BLOCK: StepListBlock = StepListBlock {
 /// Deserialize the `authentication:` block in a `RouteEntry`. Accepts either a YAML
 /// list (treated as additive — `replace_inherited: false`) or a
 /// YAML map with `replace_inherited: bool?` + `steps: [...]`. Each
-/// step is either a bare plugin name (string) or a map with
-/// `name:` + optional `config:`. Produces friendlier error messages
-/// than `#[serde(untagged)]` would.
+/// step is an authentication entry, which
+/// [`parse_authentication_entry`](praxis_policy_apl_core::parse_authentication_entry)
+/// reads: a resolver, a `when:`/`do:` step, or a `first_applicable:` group.
+/// Produces friendlier error messages than `#[serde(untagged)]` would.
 fn deserialize_route_identity<'de, D>(
     deserializer: D,
 ) -> Result<Option<crate::identity::RouteIdentityConfig>, D::Error>
@@ -744,12 +747,26 @@ where
         return Ok(None);
     };
     let mut steps = Vec::with_capacity(raw_steps.len());
-    for (i, raw) in raw_steps.into_iter().enumerate() {
-        let step = parse_list_step(raw, i, &AUTHENTICATION_SYNTAX).map_err(D::Error::custom)?;
-        steps.push(crate::identity::RouteIdentityStep {
-            name: step.name,
-            config_override: step.config_override,
-        });
+    for (i, raw) in raw_steps.iter().enumerate() {
+        let at = format!("{} [{i}]", AUTHENTICATION_SYNTAX.step_label);
+        // The resolver map is the one form that predates conditional entries.
+        // Its keys keep core's table, so a removed key such as `on_error:`
+        // still names what replaced it.
+        if let serde_yaml::Value::Mapping(map) = raw
+            && map.contains_key("name")
+        {
+            let unknown = unknown_keys_in(AUTHENTICATION_SYNTAX.step_scope, map, &[]);
+            if !unknown.is_empty() {
+                return Err(D::Error::custom(format!(
+                    "{at} has {}",
+                    unknown_keys_message(AUTHENTICATION_SYNTAX.step_scope, &unknown)
+                )));
+            }
+        }
+        steps.push(
+            praxis_policy_apl_core::parse_authentication_entry(raw, &at)
+                .map_err(D::Error::custom)?,
+        );
     }
     Ok(Some(crate::identity::RouteIdentityConfig {
         steps,
@@ -2755,7 +2772,8 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
     if config.dispatch_mode().is_policy() {
         let plugin_names: HashSet<&str> = config.plugins.iter().map(|p| p.name.as_str()).collect();
 
-        // Authentication steps must name a declared plugin.
+        // Every resolver an authentication block names must be a declared
+        // plugin, including those in branches that may never be chosen.
         let validate_authentication =
             |authentication: &Option<crate::identity::RouteIdentityConfig>,
              context: &str|
@@ -2763,7 +2781,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                 let Some(authentication) = authentication else {
                     return Ok(());
                 };
-                for step in &authentication.steps {
+                for step in authentication.resolver_steps() {
                     if !plugin_names.contains(step.name.as_str()) {
                         return Err(Box::new(PluginError::Config {
                             message: format!(
@@ -2773,10 +2791,29 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                         }));
                     }
                 }
+                // The engine does not dispatch conditional entries yet.
+                if authentication
+                    .steps
+                    .iter()
+                    .any(|entry| !entry.is_unconditional())
+                {
+                    return Err(Box::new(PluginError::Config {
+                        message: format!(
+                            "{context} authentication has a `when:`/`do:` step or a \
+                             `first_applicable:` group, which this build parses but does not run"
+                        ),
+                    }));
+                }
                 Ok(())
             };
 
         validate_authentication(&config.global.authentication, "global")?;
+        for (entity_type, default) in &config.global.defaults {
+            validate_authentication(
+                &default.authentication,
+                &format!("global.defaults.{entity_type}"),
+            )?;
+        }
 
         // A `global.defaults` key that names no entity type never applies to
         // anything, so a typo there would be silently inert rather than wrong.
@@ -3873,7 +3910,14 @@ pub fn resolve_identity_plugins_for_route(
     // No matched route means there is no route to inherit identity FOR (the
     // global layer still applies, since the host might be doing per-route hook
     // routing on the entity type alone with no specific route).
+    // Conditional entries are refused at load until the engine dispatches
+    // them, so every entry here is a resolver. Flattening keeps a config that
+    // skipped validation failing closed: its resolvers all run.
     fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
+        .into_iter()
+        .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
+        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
+        .collect()
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -4112,22 +4156,19 @@ fn fold_step_layers(layers: Vec<SectionLayer<'_, RouteStepList>>) -> Vec<Resolve
         .collect()
 }
 
-/// Stack `authentication:` layers into a dispatch list, honoring
+/// Stack `authentication:` layers into the entries in force, honoring
 /// `replace_inherited`.
-fn fold_authentication_layers(
-    layers: Vec<SectionLayer<'_, crate::identity::RouteIdentityConfig>>,
-) -> Vec<ResolvedPlugin> {
-    let mut steps: Vec<&crate::identity::RouteIdentityStep> = Vec::new();
+fn fold_authentication_layers<'a>(
+    layers: Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>>,
+) -> Vec<&'a crate::identity::AuthenticationEntry> {
+    let mut entries = Vec::new();
     for layer in layers {
         if layer.config.replace_inherited {
-            steps.clear();
+            entries.clear();
         }
-        steps.extend(layer.config.steps.iter());
+        entries.extend(layer.config.steps.iter());
     }
-    steps
-        .into_iter()
-        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
-        .collect()
+    entries
 }
 
 /// One step as the dispatch list carries it.
@@ -4206,7 +4247,7 @@ pub(crate) fn dropped_inherited_authentication(
             if layer.config.replace_inherited {
                 steps.clear();
             }
-            steps.extend(layer.config.steps.iter().map(|s| s.name.as_str()));
+            steps.extend(layer.config.resolver_steps().map(|s| s.name.as_str()));
         }
     }
     findings
@@ -6888,10 +6929,11 @@ routes:
         let route = &cfg.routes[0];
         let id = route.authentication.as_ref().expect("identity present");
         assert!(!id.replace_inherited);
-        assert_eq!(id.steps.len(), 2);
-        assert_eq!(id.steps[0].name, "corp-jwt");
-        assert!(id.steps[0].config_override.is_none());
-        assert_eq!(id.steps[1].name, "spiffe-attestor");
+        let steps: Vec<_> = id.resolver_steps().collect();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].name, "corp-jwt");
+        assert!(steps[0].config_override.is_none());
+        assert_eq!(steps[1].name, "spiffe-attestor");
     }
 
     #[test]
@@ -6911,8 +6953,8 @@ routes:
         let cfg = parse_config(yaml).unwrap();
         let id = cfg.routes[0].authentication.as_ref().unwrap();
         assert!(id.replace_inherited);
-        assert_eq!(id.steps.len(), 1);
-        assert_eq!(id.steps[0].name, "legacy-basic-auth");
+        let names: Vec<&str> = id.resolver_steps().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["legacy-basic-auth"]);
     }
 
     #[test]
@@ -6931,8 +6973,9 @@ routes:
 "#;
         let cfg = parse_config(yaml).unwrap();
         let id = cfg.routes[0].authentication.as_ref().unwrap();
-        let s0 = &id.steps[0];
+        let s0 = id.resolver_steps().next().expect("one resolver");
         assert_eq!(s0.name, "corp-jwt");
+        assert_eq!(id.steps.len(), 1, "a map entry is one resolver entry");
         let cfg_override = s0.config_override.as_ref().expect("config_override set");
         assert_eq!(
             cfg_override.get("audience").and_then(|v| v.as_str()),
@@ -7002,10 +7045,74 @@ routes:
       - spiffe-attestor
 "#;
         let cfg = parse_config(yaml).unwrap();
-        let steps = &cfg.routes[0].authentication.as_ref().unwrap().steps;
+        let steps: Vec<_> = cfg.routes[0]
+            .authentication
+            .as_ref()
+            .unwrap()
+            .resolver_steps()
+            .collect();
         assert_eq!(steps.len(), 2);
         assert!(steps[0].config_override.is_some());
         assert!(steps[1].config_override.is_none());
+    }
+
+    /// The plugins and a route whose `authentication:` is `entries`, a YAML
+    /// list indented under the key.
+    fn conditional_authentication_yaml(entries: &str) -> String {
+        format!(
+            "engine_settings:\n  dispatch: policy\nplugins:\n  - {{ name: a, kind: builtin, hooks: \
+             [identity.resolve] }}\n  - {{ name: b, kind: builtin, hooks: [identity.resolve] \
+             }}\nroutes:\n  - tool: get_weather\n    authentication:\n{entries}"
+        )
+    }
+
+    #[test]
+    fn an_authentication_entry_error_names_the_step() {
+        let err = parse_config(&conditional_authentication_yaml(
+            "      - a\n      - taint(pii)\n",
+        ))
+        .expect_err("a taint step cannot run in authentication")
+        .to_string();
+        assert!(err.contains("authentication step [1]"), "{err}");
+        assert!(err.contains("`taint`"), "{err}");
+    }
+
+    #[test]
+    fn a_resolver_in_a_branch_must_be_a_declared_plugin() {
+        for entries in [
+            "      - when: \"http.method == 'GET'\"\n        do: [a, missing]\n",
+            "      - first_applicable:\n          steps:\n            - when: \"http.method == \
+             'GET'\"\n              do: [a]\n            - missing\n",
+        ] {
+            let err = parse_config(&conditional_authentication_yaml(entries))
+                .expect_err("an unknown plugin in a branch that may never run is still refused")
+                .to_string();
+            assert!(err.contains("unknown plugin 'missing'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_entity_default_names_a_declared_plugin() {
+        let err = parse_config(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [missing]\n",
+        )
+        .expect_err("an entity default's authentication is checked like any other scope's")
+        .to_string();
+        assert!(
+            err.contains("global.defaults.tool authentication references unknown plugin 'missing'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn conditional_entries_are_refused_until_the_engine_runs_them() {
+        let err = parse_config(&conditional_authentication_yaml(
+            "      - when: \"http.method == 'GET'\"\n        do: [a]\n",
+        ))
+        .expect_err("the engine does not dispatch conditional entries yet")
+        .to_string();
+        assert!(err.contains("parses but does not run"), "{err}");
     }
 
     #[test]

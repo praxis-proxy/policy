@@ -582,10 +582,9 @@ impl AplConfigVisitor {
 /// praxis-policy-core parses this block for its own resolution and hands the
 /// visitor only raw YAML for `global:` and `groups.<tag>:`, so reading the
 /// reference set means re-reading the key. The two accepted shapes are a list
-/// of steps and an object carrying `steps:`, and a step is a bare name or a map
-/// with `name:` — spelled out here rather than deserialized, because the type
-/// that models the block derives only the object shape and its two-shape
-/// reader is private to praxis-policy-core.
+/// of entries and an object carrying `steps:`. Each entry is read by the parser
+/// praxis-policy-core uses, so a resolver inside a `when:`/`do:` step or a
+/// group branch counts as reached even if its branch never runs.
 ///
 /// A shape this does not recognize yields nothing. That is safe in the
 /// direction that matters: praxis-policy-core has already rejected a malformed
@@ -593,7 +592,18 @@ impl AplConfigVisitor {
 /// parsed, and the worst case is naming a plugin as unreached that something
 /// does reach. The tests below pin both shapes for that reason.
 fn authentication_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
-    step_list_names(yaml, "authentication")
+    step_list_items(yaml, "authentication")
+        .iter()
+        .filter_map(|item| {
+            praxis_policy_apl_core::parse_authentication_entry(item, "authentication step").ok()
+        })
+        .flat_map(|entry| {
+            entry
+                .resolver_steps()
+                .map(|step| step.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The plugin names a `rate_limits:` block on a section lists. The block has
@@ -608,20 +618,24 @@ fn revocation_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
     step_list_names(yaml, "revocation")
 }
 
-/// The plugin names a step-list block under `key` lists.
-fn step_list_names(yaml: &serde_yaml::Value, key: &str) -> Vec<String> {
+/// The raw steps of a step-list block under `key`, in either shape.
+fn step_list_items<'y>(yaml: &'y serde_yaml::Value, key: &str) -> &'y [serde_yaml::Value] {
     let Some(block) = yaml.get(key) else {
-        return Vec::new();
+        return &[];
     };
-    let steps = match block {
+    match block {
         serde_yaml::Value::Sequence(items) => items,
         serde_yaml::Value::Mapping(_) => match block.get("steps") {
             Some(serde_yaml::Value::Sequence(items)) => items,
-            _ => return Vec::new(),
+            _ => &[],
         },
-        _ => return Vec::new(),
-    };
-    steps
+        _ => &[],
+    }
+}
+
+/// The plugin names a step-list block under `key` lists.
+fn step_list_names(yaml: &serde_yaml::Value, key: &str) -> Vec<String> {
+    step_list_items(yaml, key)
         .iter()
         .filter_map(|step| match step {
             serde_yaml::Value::String(name) => Some(name.clone()),
@@ -1312,7 +1326,7 @@ impl ConfigVisitor for AplConfigVisitor {
         // the typed route here, which praxis-policy-core has already resolved
         // to both shapes.
         if let Some(identity) = parsed.authentication.as_ref() {
-            let names: Vec<String> = identity.steps.iter().map(|s| s.name.clone()).collect();
+            let names: Vec<String> = identity.resolver_steps().map(|s| s.name.clone()).collect();
             self.record_authentication_names(&names);
         }
         if let Some(rate_limits) = parsed.rate_limits.as_ref() {
@@ -2185,6 +2199,26 @@ mod tests {
 
     fn yaml(s: &str) -> serde_yaml::Value {
         serde_yaml::from_str(s).expect("valid yaml")
+    }
+
+    /// A resolver reached only through a condition or a group branch is still
+    /// reached, so it is not reported as an unreached plugin.
+    #[test]
+    fn authentication_names_include_conditional_resolvers() {
+        for block in [
+            "authentication:\n  - a\n  - { when: \"http.method == 'GET'\", do: [b, run(c)] }\n  \
+             - first_applicable: { steps: [ { when: \"http.method == 'POST'\", do: [d] }, \
+             { name: e, config: {} } ] }\n",
+            "authentication:\n  replace_inherited: true\n  steps:\n    - a\n    - { when: \
+             \"http.method == 'GET'\", do: [b, run(c)] }\n    - first_applicable: { steps: [ { \
+             when: \"http.method == 'POST'\", do: [d] }, { name: e, config: {} } ] }\n",
+        ] {
+            assert_eq!(
+                super::authentication_step_names(&yaml(block)),
+                ["a", "b", "c", "d", "e"],
+                "{block}"
+            );
+        }
     }
 
     fn deny_effect() -> Effect {

@@ -762,11 +762,12 @@ fn an_authentication_step_with_a_name_and_a_config_loads() {
          - name: corp-jwt\n        config: { audience: my-tool }\n",
     )
     .expect("a step naming a plugin with a config override must load");
-    let steps = &config.routes[0]
+    let steps: Vec<_> = config.routes[0]
         .authentication
         .as_ref()
         .expect("the route declares authentication")
-        .steps;
+        .resolver_steps()
+        .collect();
     assert_eq!(steps[0].name, "corp-jwt");
     assert!(
         steps[0].config_override.is_some(),

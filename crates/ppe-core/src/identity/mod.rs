@@ -31,4 +31,7 @@ pub use mapping::{
     ClaimMap, ClaimMapConfig, ClaimMapper, ClaimPath, ConfiguredClaimMap, MappingProfile,
 };
 pub use payload::{IdentityPayload, TokenSource};
-pub use route_config::{RouteIdentityConfig, RouteIdentityStep};
+pub use route_config::{
+    AuthenticationCondition, AuthenticationEntry, Branch, FirstApplicable, IdentitySlot,
+    ResolverStep, RouteIdentityConfig,
+};

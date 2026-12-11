@@ -3280,6 +3280,7 @@ dependencies = [
  "http",
  "loom",
  "openssl",
+ "praxis-policy-apl-core",
  "praxis-policy-core",
  "praxis-policy-orchestration",
  "serde",
