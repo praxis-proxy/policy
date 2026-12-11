@@ -277,7 +277,8 @@ decision that `outbound_chain` never meters inference.
 ## The plugin
 
 `crates/builtins/src/plugins/budget/`, mirroring `plugins/quota/`. The
-factory refuses `mode != sequential`; the hook point is registered from
+factory refuses `mode != sequential` and a plugin-level `on_error` other
+than `fail` (see [Read-failure policy](#read-failure-policy)); the hook point is registered from
 code, so the operator's `hooks:` list is documentation, not a lever
 (quota's pattern).
 
@@ -580,7 +581,21 @@ silent-unlimited failure this design exists to prevent.
   with separate timeouts, applied one after the other. The read is one
   acquisition plus one bulk read, with no retries, so the worst case is
   `connect_timeout_ms + command_timeout_ms`. That sum is the documented
-  bound, and a timeout at either stage is a failed read under `on_error`.
+  bound, and a timeout at either stage is a failed read under `on_error`
+  — `budget.backend_unavailable`, the `budget.read_error` alarm and the
+  decision-log record all apply.
+
+  The executor's own deadline, `engine_settings.plugin_timeout`
+  (engine-wide, in seconds), must not cut the read short: the load fails
+  unless `plugin_timeout` exceeds that sum, so the read's own timeouts
+  always fire first and the outcome stays the plugin's. If the executor
+  deadline fires anyway, for example on a stalled host, the framework
+  decides, not the plugin: it denies with code `plugin_timeout`, which
+  carries no `http.status` and so renders as 403, and neither the
+  plugin's `on_error` nor its alarm applies. To keep that path from
+  failing open, the factory refuses a plugin-level `on_error` other than
+  `fail` — `ignore` or `disable` would admit an unchecked call on any
+  plugin error or timeout, bypassing the budget `on_error` setting.
 - **All-keys-missed detector.** The crate folds absent keys to `Allowed`,
   so a key-agreement failure looks exactly like "no budget applies". The
   backend records whether every key missed and raises a rate-limited alarm
@@ -648,7 +663,7 @@ name containing a comma would forge an extra group in the comma-separated
 | Every supported authentication mode populates the dimensions where the claims exist ([#1657](https://github.com/praxis-proxy/praxis/issues/1657)) | api-key record, introspection response and TokenReview mapped through the shared claim mapper, in unit tests |
 | N upstream calls perform N reads, each before dispatch ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | loop test through the reference host; the stub backend counts reads |
 | The read runs after authentication and rate limiting ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | dispatch-order test: the `run(budget)` step fires after `require(authenticated)` and after the post-identity limit |
-| A slow store produces a decision within the configured timeout ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend tests: a stalled acquisition times out within `connect_timeout_ms`, a stalled command within `command_timeout_ms`, and a decision always arrives within their sum; each case follows `on_error` |
+| A slow store produces a decision within the configured timeout ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend tests: a stalled acquisition times out within `connect_timeout_ms`, a stalled command within `command_timeout_ms`, and a decision always arrives within their sum; each case follows `on_error`, emits `budget.read_error` and records the decision. Load-validation tests: a `plugin_timeout` not exceeding the sum is refused, and so is a plugin-level `on_error` of `ignore` or `disable` |
 | No source file in the workspace contains a metering key literal ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | suite assertion over the tree |
 | The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test: the plugin's reported identity and resource equal the event's |
 | A call that changes model produces a different resource read ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | loop test: two rounds, different models, differently-keyed reads |
