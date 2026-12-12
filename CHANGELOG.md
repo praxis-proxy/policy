@@ -55,6 +55,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **`oauth/introspection` requires an audience.** The `identity:` block must
+  list `audiences` or set the new `skip_audience_validation: true`, as
+  `identity/jwt` already requires; a block with neither, or both, fails to
+  load. Without an audience, a token the issuer minted for any other client was
+  accepted. Migration: add the audiences this service accepts, or set
+  `skip_audience_validation: true` for an issuer whose answers carry no `aud`.
+
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
   `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
   and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,

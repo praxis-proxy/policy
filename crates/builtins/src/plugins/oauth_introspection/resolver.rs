@@ -94,10 +94,31 @@ impl Resolution {
     ///
     /// # Errors
     ///
-    /// A location no request can satisfy, a query-parameter location without
+    /// No `audiences` without `skip_audience_validation`, or both set, a
+    /// location no request can satisfy, a query-parameter location without
     /// the `read_query` capability, a map the shared compiler refuses, or a
     /// map with no section for the configured role.
     pub(crate) fn new(settings: &IdentitySettings, cfg: &PluginConfig) -> Result<Self, String> {
+        // An active answer says the issuer minted the token, not that it was
+        // minted for this service. Without an audience, a token for any other
+        // client of the issuer is accepted, so skipping must be explicit.
+        match (
+            settings.audiences.is_empty(),
+            settings.skip_audience_validation,
+        ) {
+            (true, false) => {
+                return Err("`identity` must list at least one audience (or set \
+                            skip_audience_validation: true)"
+                    .into());
+            },
+            (false, true) => {
+                return Err(
+                    "`identity` sets skip_audience_validation together with audiences; pick one"
+                        .into(),
+                );
+            },
+            _ => {},
+        }
         let location =
             CredentialLocation::new(settings.credential.clone(), settings.prefix.clone());
         location.validate()?;
@@ -418,8 +439,13 @@ mod tests {
     const OPAQUE: &str = "opaque-8xLq";
 
     /// A resolver for [`ISSUER`] with `identity` as its `identity:` block and
-    /// `extra` laid over the rest of the config.
+    /// `extra` laid over the rest of the config. A block naming no audience
+    /// skips the check, so each test states only what it exercises.
     fn resolver(identity: serde_json::Value, extra: serde_json::Value) -> IntrospectionPlugin {
+        let mut identity = identity;
+        if identity.get("audiences").is_none() {
+            identity["skip_audience_validation"] = json!(true);
+        }
         let mut overrides = extra;
         overrides["identity"] = identity;
         plugin_for(&[HOOK_IDENTITY_RESOLVE], overrides)
@@ -517,6 +543,62 @@ mod tests {
             "client_id"
         );
         assert!(identity.subject.is_none(), "only the configured slot");
+    }
+
+    /// Build a resolver from `identity` exactly as given, returning the
+    /// load error.
+    fn load_error(identity: serde_json::Value) -> String {
+        let cfg = PluginConfig {
+            name: "introspect".into(),
+            config: Some(json!({ "identity": identity.clone() })),
+            ..Default::default()
+        };
+        let settings: IdentitySettings =
+            serde_json::from_value(identity).expect("the block parses");
+        Resolution::new(&settings, &cfg)
+            .err()
+            .expect("the block is refused")
+    }
+
+    #[test]
+    fn an_identity_block_without_audiences_is_refused() {
+        let error = load_error(json!({}));
+        assert!(error.contains("at least one audience"), "{error}");
+    }
+
+    #[test]
+    fn skipping_audience_validation_with_audiences_is_refused() {
+        let error = load_error(json!({ "audiences": ["api"], "skip_audience_validation": true }));
+        assert!(error.contains("pick one"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn skipping_audience_validation_accepts_an_answer_without_aud() {
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(
+            json!({ "skip_audience_validation": true }),
+            &body,
+            bearer_opaque(),
+        )
+        .await;
+
+        assert_eq!(
+            resolved(&result)
+                .subject
+                .as_ref()
+                .and_then(|s| s.id.as_deref()),
+            Some("alice")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_audience_refuses_an_answer_without_aud() {
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(json!({ "audiences": ["api"] }), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.audience_mismatch");
     }
 
     async fn resolve_opaque(
@@ -731,7 +813,7 @@ mod tests {
         let transport = answering(&json!({ "active": true, "sub": "alice" }));
         let plugin = plugin_for(
             &[HOOK_IDENTITY_RESOLVE, HOOK_REVOCATION_CHECK],
-            json!({ "identity": {}, "cache_ttl_seconds": 60 }),
+            json!({ "identity": { "skip_audience_validation": true }, "cache_ttl_seconds": 60 }),
         );
 
         let result = resolve(
