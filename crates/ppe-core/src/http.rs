@@ -140,6 +140,23 @@ const SAFE_HEADERS: &[&str] = &[
     "x-request-id",
 ];
 
+/// Whether [`HttpRequest`]'s `Debug` output prints the value of `header`.
+///
+/// A caller that writes a credential under an operator-chosen header name
+/// checks it here, at config load, so the value is never printed.
+///
+/// ```
+/// use praxis_policy_core::http::header_shown_in_debug;
+///
+/// assert!(header_shown_in_debug("X-Request-Id"));
+/// assert!(!header_shown_in_debug("authorization"));
+/// ```
+pub fn header_shown_in_debug(header: &str) -> bool {
+    SAFE_HEADERS
+        .iter()
+        .any(|safe| safe.eq_ignore_ascii_case(header))
+}
+
 impl std::fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct RedactedHeaders<'a>(&'a HeaderMap);
@@ -156,7 +173,7 @@ impl std::fmt::Debug for HttpRequest {
 
         impl fmt::Debug for RedactedEntry<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if SAFE_HEADERS.contains(&self.0.as_str()) {
+                if header_shown_in_debug(self.0.as_str()) {
                     let val = self
                         .1
                         .get(self.0)
@@ -171,7 +188,7 @@ impl std::fmt::Debug for HttpRequest {
 
         let mut dbg = f.debug_struct("HttpRequest");
         dbg.field("method", &self.method);
-        dbg.field("url", &self.url);
+        dbg.field("url", &format_args!("{}", redacted_url(&self.url)));
         dbg.field("headers", &RedactedHeaders(&self.headers));
         dbg.field("body", &format_args!("[{} bytes]", self.body.len()));
         dbg.field("timeout", &self.timeout);
@@ -179,6 +196,22 @@ impl std::fmt::Debug for HttpRequest {
         dbg.field("max_response_bytes", &self.max_response_bytes);
         dbg.finish()
     }
+}
+
+/// The scheme and host of `url`. User-info, path and query may carry
+/// credentials.
+fn redacted_url(url: &str) -> String {
+    url.parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            let scheme = uri.scheme_str()?;
+            let authority = uri.authority()?.as_str();
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            Some(format!("{scheme}://{host}/[REDACTED]"))
+        })
+        .unwrap_or_else(|| "[REDACTED]".to_owned())
 }
 
 impl HttpRequest {
@@ -274,40 +307,62 @@ impl HttpRequest {
 /// this produces the body, not the header, because a transport must not
 /// have to guess which of the two a caller meant.
 pub fn form_urlencode(pairs: &[(&str, &str)]) -> Bytes {
-    fn encode_into(out: &mut String, raw: &str) {
-        for byte in raw.as_bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
-                    out.push(*byte as char);
-                },
-                b' ' => out.push('+'),
-                other => {
-                    out.push('%');
-                    out.push(
-                        char::from_digit(u32::from(other >> 4), 16)
-                            .unwrap_or('0')
-                            .to_ascii_uppercase(),
-                    );
-                    out.push(
-                        char::from_digit(u32::from(other & 0xF), 16)
-                            .unwrap_or('0')
-                            .to_ascii_uppercase(),
-                    );
-                },
-            }
-        }
-    }
-
     let mut out = String::new();
     for (i, (key, value)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        encode_into(&mut out, key);
+        form_urlencode_into(&mut out, key);
         out.push('=');
-        encode_into(&mut out, value);
+        form_urlencode_into(&mut out, value);
     }
     Bytes::from(out)
+}
+
+/// Encode one value by the rules [`form_urlencode`] applies to each key and
+/// value.
+///
+/// RFC 6749 section 2.3.1 has a client form-encode its `client_id` and
+/// secret this way before joining them for HTTP Basic, so an authorization
+/// server that decodes them recovers the original bytes. The result is sized
+/// up front and never reallocates, so a caller holding a secret in a
+/// zeroizing buffer leaves no stray copy behind.
+///
+/// ```
+/// use praxis_policy_core::http::form_urlencode_component;
+///
+/// assert_eq!(form_urlencode_component("a b+c:d"), "a+b%2Bc%3Ad");
+/// ```
+#[must_use]
+pub fn form_urlencode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_mul(3));
+    form_urlencode_into(&mut out, raw);
+    out
+}
+
+/// Append `raw` to `out`, form-urlencoded.
+fn form_urlencode_into(out: &mut String, raw: &str) {
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(*byte as char);
+            },
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(
+                    char::from_digit(u32::from(other >> 4), 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit(u32::from(other & 0xF), 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+            },
+        }
+    }
 }
 
 /// A buffered HTTP response.
@@ -327,6 +382,8 @@ pub struct HttpResponse {
     /// Response body, already bounded by the request's
     /// `max_response_bytes`.
     pub body: Bytes,
+
+    attempts: u32,
 }
 
 impl HttpResponse {
@@ -339,6 +396,7 @@ impl HttpResponse {
             status,
             headers: HeaderMap::new(),
             body,
+            attempts: 1,
         }
     }
 
@@ -351,6 +409,17 @@ impl HttpResponse {
     #[must_use]
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Number of transport attempts used to obtain this response.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub(crate) const fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
         self
     }
 
@@ -450,6 +519,12 @@ pub enum HttpTransportError {
     /// The connection was established but the exchange failed.
     Io(String),
 
+    /// A `401` arrived but its body failed to read.
+    ///
+    /// Kept apart from [`Self::Io`] so a caller still sees the refusal and
+    /// can retire the credential it sent.
+    UnauthorizedIo(String),
+
     /// The request could not be formed — an unparseable URL, an illegal
     /// header. Always a bug or a configuration error, never transient.
     InvalidRequest(String),
@@ -457,6 +532,17 @@ pub enum HttpTransportError {
     /// The response body exceeded the request's ceiling. The body is
     /// discarded rather than truncated.
     ResponseTooLarge {
+        /// Bytes seen before the read was abandoned.
+        actual: usize,
+        /// The ceiling that was exceeded.
+        limit: usize,
+    },
+
+    /// A `401` arrived with a body over the request's ceiling.
+    ///
+    /// Kept apart from [`Self::ResponseTooLarge`] so a caller still sees the
+    /// refusal and can retire the credential it sent.
+    UnauthorizedResponseTooLarge {
         /// Bytes seen before the read was abandoned.
         actual: usize,
         /// The ceiling that was exceeded.
@@ -499,7 +585,9 @@ impl HttpTransportError {
             Self::Timeout | Self::Io(_) => true,
             // Definitely delivered and answered — we just refused to
             // buffer the answer.
-            Self::ResponseTooLarge { .. } => true,
+            Self::ResponseTooLarge { .. }
+            | Self::UnauthorizedIo(_)
+            | Self::UnauthorizedResponseTooLarge { .. } => true,
         }
     }
 }
@@ -510,10 +598,15 @@ impl fmt::Display for HttpTransportError {
             Self::Timeout => write!(f, "request timed out"),
             Self::Connect(m) => write!(f, "connection failed: {m}"),
             Self::Io(m) => write!(f, "transport error: {m}"),
+            Self::UnauthorizedIo(m) => write!(f, "transport error after a 401: {m}"),
             Self::InvalidRequest(m) => write!(f, "malformed request: {m}"),
             Self::ResponseTooLarge { actual, limit } => write!(
                 f,
                 "response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
+            ),
+            Self::UnauthorizedResponseTooLarge { actual, limit } => write!(
+                f,
+                "401 response body exceeded the {limit}-byte ceiling (saw at least {actual} bytes)"
             ),
             Self::Rejected(m) => write!(f, "request refused by the host: {m}"),
         }
@@ -906,6 +999,31 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(debug.contains("content-type"));
         assert!(debug.contains("vault.test"));
+    }
+
+    #[test]
+    fn debug_redacts_everything_in_the_url_but_scheme_and_host() {
+        for url in [
+            "https://m.test:8443/users/SENSITIVE",
+            "https://m.test:8443/?token=SENSITIVE",
+            "https://user:SENSITIVE@m.test:8443/",
+        ] {
+            let debug = format!("{:?}", HttpRequest::get(url));
+            assert!(
+                !debug.contains("SENSITIVE"),
+                "{url} leaks a credential: {debug}"
+            );
+            assert!(
+                debug.contains("https://m.test:8443/[REDACTED]"),
+                "scheme and host stay visible: {debug}"
+            );
+        }
+
+        let unparseable = format!("{:?}", HttpRequest::get("not a url SENSITIVE"));
+        assert!(
+            !unparseable.contains("SENSITIVE"),
+            "an unparseable URL is withheld whole: {unparseable}"
+        );
     }
 
     #[test]

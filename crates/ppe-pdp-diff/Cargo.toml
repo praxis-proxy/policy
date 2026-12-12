@@ -23,6 +23,11 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+[features]
+# Standalone builds need a backend; facade tests inherit the facade's selection.
+default = ["crypto-rustcrypto"]
+crypto-rustcrypto = ["praxis-policy-builtins/crypto-rustcrypto"]
+
 [dependencies]
 praxis-policy-builtins = { workspace = true, features = ["cedar", "cel", "opa"] }
 praxis-policy-apl-core = { workspace = true }
@@ -35,6 +40,7 @@ serde_yaml = { workspace = true }
 praxis-policy-apl-core = { workspace = true, features = ["test-util"] }
 praxis-policy-apl-cmf = { workspace = true }
 praxis-policy-core = { workspace = true, features = ["crypto-default"] }
+chrono = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 

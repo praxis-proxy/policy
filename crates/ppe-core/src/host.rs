@@ -48,19 +48,50 @@
 // }
 // ```
 //
+// Secrets are the one exception to "operations, not accessors". A plugin
+// exchanges a name its entry grants (`read_secret:<name>`) for a `SecretRef`
+// during `initialize_with` and keeps it, because the handle is what a refresh
+// reaches; asking again per request would buy nothing. The grant is decided
+// per plugin entry at that point, and withdrawing it takes a new engine.
+//
 // `InitExtensions` is a distinct type rather than an `Extensions` with
 // every slot empty. Handing a plugin a request context when there is no
 // request invites reading `ext.security` at startup and getting a
 // confusing `None`; here there is nothing to reach for.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use crate::http_retry::RetryPolicy;
+use crate::secrets::SecretRef;
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Service name used in [`ServiceError`] messages.
+pub const HTTP_SERVICE: &str = "http";
+
+/// Capability that gates the HTTP service, matching
+/// `Capability::PerformHttp`'s serialized form.
+pub const HTTP_CAPABILITY: &str = "perform_http";
+
+/// The prefix of a per-secret read grant, written `read_secret:<name>`.
+///
+/// One grant per declared value rather than one capability for all of them,
+/// so a plugin reaches exactly the secrets its own entry names. See
+/// [`secret_capability`].
+pub const SECRET_CAPABILITY_PREFIX: &str = "read_secret:";
+
+// -----------------------------------------------------------------------------
+// Public types and functions
+// -----------------------------------------------------------------------------
 
 /// One HTTP operation authorized while a host-service carrier was borrowed.
 ///
@@ -69,6 +100,39 @@ use crate::http_retry::RetryPolicy;
 /// cleanup operation that must survive cancellation of its parent handler.
 pub type HttpRequestFuture =
     Pin<Box<dyn Future<Output = Result<HttpResponse, HttpRequestError>> + Send + 'static>>;
+
+/// Absolute deadline shared by nested request-time host-service carriers.
+///
+/// Hosts may seed a request with
+/// [`Extensions::with_invocation_deadline`]. Nested dispatch preserves the
+/// absolute instant, so it cannot reset the outer invocation's budget.
+/// Initialization carriers deliberately have no deadline because no request
+/// exists yet.
+///
+/// [`Extensions::with_invocation_deadline`]: crate::extensions::Extensions::with_invocation_deadline
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InvocationDeadline(Option<tokio::time::Instant>);
+
+impl InvocationDeadline {
+    /// Narrow the deadline to `remaining` from now without extending it.
+    fn cap(&mut self, remaining: Duration) {
+        let now = tokio::time::Instant::now();
+        let candidate = now.checked_add(remaining).unwrap_or(now);
+        self.0 = Some(self.0.map_or(candidate, |current| current.min(candidate)));
+    }
+
+    /// Time left before the invocation expires.
+    #[must_use]
+    fn remaining(self) -> Option<Duration> {
+        self.0
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    /// Absolute instant used by the retry executor.
+    pub(crate) const fn instant(self) -> Option<tokio::time::Instant> {
+        self.0
+    }
+}
 
 /// Why a host service was not available to a plugin.
 ///
@@ -185,6 +249,15 @@ impl<T> ServiceSlot<T> {
 /// taking a degraded path.
 #[async_trait]
 pub trait HostServices: Send + Sync {
+    /// Time left in the current policy invocation, when request-scoped.
+    ///
+    /// Initialization returns `None`. Request-time carriers return a value
+    /// that shrinks monotonically across nested dispatches.
+    #[must_use]
+    fn remaining_invocation_time(&self) -> Option<Duration> {
+        None
+    }
+
     /// Perform one outbound HTTP request through the host's transport.
     ///
     /// `retry` is required rather than defaulted because whether a
@@ -263,16 +336,28 @@ pub(crate) fn start_request(
     retry: RetryPolicy,
 ) -> Result<HttpRequestFuture, HttpRequestError> {
     let transport = Arc::clone(slot.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?);
+    let deadline = slot.deadline;
+    if deadline
+        .remaining()
+        .is_some_and(|remaining| remaining.is_zero())
+    {
+        return Err(HttpTransportError::Timeout.into());
+    }
     Ok(Box::pin(async move {
-        crate::http_retry::execute_with_retry(transport.as_ref(), req, retry)
-            .await
-            .map_err(HttpRequestError::Transport)
+        crate::http_retry::execute_with_retry_until(
+            transport.as_ref(),
+            req,
+            retry,
+            deadline.instant(),
+        )
+        .await
+        .map_err(HttpRequestError::Transport)
     }))
 }
 
 /// The host's HTTP transport as one carrier sees it.
 ///
-/// A newtype over the slot rather than the slot itself, so the `Arc`
+/// An opaque carrier rather than the service slot itself, so the `Arc`
 /// inside cannot be taken out. The field on `Extensions` has to stay
 /// public — Rust forbids `..Default::default()` when any field is
 /// invisible, and nearly four hundred construction sites rely on it —
@@ -300,13 +385,19 @@ pub(crate) fn start_request(
 /// let _stashed: HttpTransportSlot = ext.http_transport.clone();
 /// ```
 #[derive(Debug, Default)]
-pub struct HttpTransportSlot(ServiceSlot<Arc<dyn HttpTransport>>);
+pub struct HttpTransportSlot {
+    deadline: InvocationDeadline,
+    slot: ServiceSlot<Arc<dyn HttpTransport>>,
+}
 
 impl HttpTransportSlot {
     /// A slot holding `transport`, for a host or test wiring one in.
     #[must_use]
     pub fn installed(transport: Arc<dyn HttpTransport>) -> Self {
-        Self(ServiceSlot::Available(transport))
+        Self {
+            deadline: InvocationDeadline::default(),
+            slot: ServiceSlot::Available(transport),
+        }
     }
 
     /// A slot recording that a transport exists but this plugin may not
@@ -314,17 +405,43 @@ impl HttpTransportSlot {
     /// host for installing nothing.
     #[must_use]
     pub fn withheld() -> Self {
-        Self(ServiceSlot::NotPermitted)
+        Self {
+            deadline: InvocationDeadline::default(),
+            slot: ServiceSlot::NotPermitted,
+        }
     }
 
     /// Whether a transport is present and permitted.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.0.is_available()
+        self.slot.is_available()
     }
 
     pub(crate) fn slot(&self) -> &ServiceSlot<Arc<dyn HttpTransport>> {
-        &self.0
+        &self.slot
+    }
+
+    /// Preserve the deadline while attaching the host's current transport.
+    pub(crate) fn install(&mut self, transport: Arc<dyn HttpTransport>) {
+        self.slot = ServiceSlot::Available(transport);
+    }
+
+    /// Deadline-only copy used when `Extensions::clone` drops host authority.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            slot: ServiceSlot::NotInstalled,
+        }
+    }
+
+    /// Remaining invocation time carried independently of service authority.
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        self.deadline.remaining()
+    }
+
+    /// Replace the host-seeded invocation deadline.
+    pub(crate) fn set_deadline(&mut self, remaining: Duration) {
+        self.deadline.cap(remaining);
     }
 
     /// A second slot carrying the same verdict, for building the per-plugin
@@ -336,7 +453,18 @@ impl HttpTransportSlot {
     /// use it: a copy carries no transport, so a stashed copy cannot outlive
     /// the grant it was built under.
     pub(crate) fn rebuilt(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            deadline: self.deadline,
+            slot: self.slot.clone(),
+        }
+    }
+
+    /// Preserve the deadline while recording a withheld capability.
+    pub(crate) fn withheld_rebuilt(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            slot: ServiceSlot::NotPermitted,
+        }
     }
 }
 
@@ -353,6 +481,12 @@ impl HttpTransportSlot {
 #[derive(Debug, Default)]
 pub struct InitExtensions {
     http: HttpTransportSlot,
+
+    /// The secrets this plugin's entry grants, by name.
+    ///
+    /// `None` for a grant naming a value nothing declares, so the plugin's
+    /// error says to declare it rather than to grant it.
+    secrets: HashMap<String, Option<SecretRef>>,
 }
 
 impl InitExtensions {
@@ -361,6 +495,44 @@ impl InitExtensions {
     /// needs none.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Exchange the name of a declared secret for a handle to its value.
+    ///
+    /// The plugin's entry must hold `read_secret:<name>`, and `secrets.values`
+    /// must declare `name`. Every declared value is resolved before any plugin
+    /// initializes, so a granted handle always has a value behind it.
+    ///
+    /// Keep the [`SecretRef`], not what [`SecretRef::get`] returns: the handle
+    /// reads through, so a host's `refresh_secrets()` reaches it. Unlike the
+    /// HTTP operation, this is offered here only and not at request time. The
+    /// grant is fixed for the life of the plugin instance.
+    ///
+    /// ```
+    /// use praxis_policy_core::host::{InitExtensions, SecretAccessError};
+    ///
+    /// let ext = InitExtensions::new();
+    /// assert_eq!(
+    ///     ext.resolve_secret("verifier_token").unwrap_err(),
+    ///     SecretAccessError::NotPermitted { name: "verifier_token".to_owned() },
+    /// );
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`SecretAccessError::NotPermitted`] when the entry does not grant
+    /// `name`, and [`SecretAccessError::Undeclared`] when it does and nothing
+    /// declares it.
+    pub fn resolve_secret(&self, name: &str) -> Result<SecretRef, SecretAccessError> {
+        match self.secrets.get(name) {
+            Some(Some(secret)) => Ok(secret.clone()),
+            Some(None) => Err(SecretAccessError::Undeclared {
+                name: name.to_owned(),
+            }),
+            None => Err(SecretAccessError::NotPermitted {
+                name: name.to_owned(),
+            }),
+        }
     }
 
     /// Attach the HTTP transport, having already decided the plugin may
@@ -381,6 +553,21 @@ impl InitExtensions {
         self.http = HttpTransportSlot::withheld();
         self
     }
+
+    /// Grant the declared secret `name`, having already decided the plugin
+    /// holds its [`secret_capability`].
+    #[must_use]
+    pub fn with_secret(mut self, name: impl Into<String>, secret: SecretRef) -> Self {
+        self.secrets.insert(name.into(), Some(secret));
+        self
+    }
+
+    /// Record a grant for `name` that no declared value backs.
+    #[must_use]
+    pub fn with_undeclared_secret(mut self, name: impl Into<String>) -> Self {
+        self.secrets.insert(name.into(), None);
+        self
+    }
 }
 
 #[async_trait]
@@ -394,12 +581,48 @@ impl HostServices for InitExtensions {
     }
 }
 
-/// Service name used in [`ServiceError`] messages.
-pub const HTTP_SERVICE: &str = "http";
+/// The capability that grants a plugin the declared secret `name`.
+///
+/// ```
+/// use praxis_policy_core::host::secret_capability;
+///
+/// assert_eq!(secret_capability("verifier_token"), "read_secret:verifier_token");
+/// ```
+#[must_use]
+pub fn secret_capability(name: &str) -> String {
+    format!("{SECRET_CAPABILITY_PREFIX}{name}")
+}
 
-/// Capability that gates the HTTP service, matching
-/// `Capability::PerformHttp`'s serialized form.
-pub const HTTP_CAPABILITY: &str = "perform_http";
+/// Why a plugin could not have a declared secret.
+///
+/// Both variants are config problems with different fixes, so each message
+/// names its own. Neither carries the value, and neither names the plugin:
+/// the engine already tags an initialization failure with it.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SecretAccessError {
+    /// The plugin's entry does not grant this secret.
+    #[error(
+        "reads the secret '{name}' but does not declare '{capability}'; add it to the \
+         plugin's `capabilities` in config",
+        capability = secret_capability(.name)
+    )]
+    NotPermitted {
+        /// The secret the plugin asked for.
+        name: String,
+    },
+
+    /// The entry grants the secret, and `secrets.values` declares nothing by
+    /// that name.
+    #[error(
+        "is granted the secret '{name}', but `secrets.values` declares no value by that \
+         name; declare it there"
+    )]
+    Undeclared {
+        /// The secret the plugin asked for.
+        name: String,
+    },
+}
 
 #[cfg(test)]
 #[allow(
@@ -489,5 +712,67 @@ mod tests {
         );
         assert!(!uninstalled.http.is_available());
         assert!(!withheld.http.is_available());
+    }
+
+    #[test]
+    fn a_granted_secret_resolves_to_its_value() {
+        let ext = InitExtensions::new().with_secret("token", SecretRef::fixed("hunter2"));
+        let secret = ext.resolve_secret("token").expect("the secret is granted");
+        assert_eq!(
+            secret.get().as_str(),
+            "hunter2",
+            "a granted handle reads the declared value"
+        );
+    }
+
+    #[test]
+    fn an_ungranted_secret_names_the_capability_to_add() {
+        let ext = InitExtensions::new().with_secret("token", SecretRef::fixed("hunter2"));
+        let err = ext
+            .resolve_secret("other")
+            .expect_err("a grant for one name reaches no other");
+        assert_eq!(
+            err,
+            SecretAccessError::NotPermitted {
+                name: "other".to_owned()
+            }
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("read_secret:other") && msg.contains("capabilities"),
+            "the message names the grant to add, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_grant_without_a_declaration_says_to_declare_it() {
+        let ext = InitExtensions::new().with_undeclared_secret("token");
+        let err = ext
+            .resolve_secret("token")
+            .expect_err("nothing declares the value");
+        assert_eq!(
+            err,
+            SecretAccessError::Undeclared {
+                name: "token".to_owned()
+            }
+        );
+        assert!(
+            err.to_string().contains("secrets.values"),
+            "the message names the block to fix, got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_debug_formatted_carrier_does_not_print_a_granted_value() {
+        let ext = InitExtensions::new().with_secret("token", SecretRef::fixed("hunter2"));
+        let printed = format!("{ext:?}");
+        assert!(
+            !printed.contains("hunter2"),
+            "the carrier's Debug must not print secret bytes, got: {printed}"
+        );
+        assert!(
+            printed.contains("token"),
+            "the granted name stays visible for diagnostics, got: {printed}"
+        );
     }
 }

@@ -149,6 +149,7 @@ fn map_collection<'a>(items: impl ExactSizeIterator<Item = &'a Value>) -> Mapped
 
 fn allow() -> PdpDecision {
     PdpDecision {
+        cacheable: true,
         decision: Decision::Allow,
         diagnostics: Vec::new(),
     }
@@ -156,6 +157,7 @@ fn allow() -> PdpDecision {
 
 fn deny(reason: String, rule_source: String, diagnostics: Vec<String>) -> PdpDecision {
     PdpDecision {
+        cacheable: true,
         decision: Decision::Deny {
             reason: Some(reason),
             rule_source,

@@ -192,14 +192,22 @@ impl ContentKey {
     /// Returns a message naming the minimum when the secret is shorter than
     /// [`MIN_CONTENT_KEY_BYTES`].
     pub fn keyed(secret: crate::secrets::SecretRef) -> Result<Self, String> {
-        let len = secret.get().len();
-        if len < MIN_CONTENT_KEY_BYTES {
-            return Err(format!(
-                "the content provenance key is {len} bytes; it needs at least \
-                 {MIN_CONTENT_KEY_BYTES}"
-            ));
-        }
+        validate_content_key(&secret.get())?;
         Ok(Self::Keyed(secret))
+    }
+
+    pub(crate) fn capture(&self) -> Result<CapturedContentKey, InvalidContentKey> {
+        match self {
+            Self::Unkeyed => Ok(CapturedContentKey::Unkeyed),
+            Self::Keyed(secret) => {
+                let snapshot = secret.snapshot();
+                validate_content_key(snapshot.value()).map_err(|reason| InvalidContentKey {
+                    generation: snapshot.generation(),
+                    reason,
+                })?;
+                Ok(CapturedContentKey::Keyed(snapshot.into_value()))
+            },
+        }
     }
 
     /// Digest `bytes`, prefixed with the scheme and, for a keyed digest, the
@@ -210,31 +218,63 @@ impl ContentKey {
     /// down over an audit field.
     #[must_use]
     pub fn digest(&self, bytes: &[u8]) -> Option<String> {
-        use crate::crypto::{hmac_sha256, sha256};
-
         match self {
-            Self::Unkeyed => {
-                let digest = sha256(bytes)
-                    .inspect_err(|error| tracing::error!(%error, "content digest failed"))
-                    .ok()?;
-                Some(format!("sha256:{}", hex(&digest)))
-            },
-            Self::Keyed(secret) => {
-                let key = secret.get();
-                let id = hmac_sha256(key.as_bytes(), KEY_ID_LABEL)
-                    .inspect_err(|error| tracing::error!(%error, "content digest failed"))
-                    .ok()?;
-                let digest = hmac_sha256(key.as_bytes(), bytes)
-                    .inspect_err(|error| tracing::error!(%error, "content digest failed"))
-                    .ok()?;
-                Some(format!(
-                    "hmac-sha256:{}:{}",
-                    hex(id.get(..8).unwrap_or_default()),
-                    hex(&digest)
-                ))
-            },
+            Self::Unkeyed => unkeyed_digest(bytes),
+            Self::Keyed(secret) => keyed_digest(secret.get().as_bytes(), bytes),
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) enum CapturedContentKey {
+    Unkeyed,
+    Keyed(zeroize::Zeroizing<String>),
+}
+
+impl CapturedContentKey {
+    pub(crate) fn digest(&self, bytes: &[u8]) -> Option<String> {
+        match self {
+            Self::Unkeyed => unkeyed_digest(bytes),
+            Self::Keyed(key) => keyed_digest(key.as_bytes(), bytes),
+        }
+    }
+}
+
+pub(crate) struct InvalidContentKey {
+    pub(crate) generation: u64,
+    pub(crate) reason: String,
+}
+
+fn validate_content_key(key: &str) -> Result<(), String> {
+    let len = key.len();
+    if len < MIN_CONTENT_KEY_BYTES {
+        return Err(format!(
+            "the content provenance key is {len} bytes; it needs at least \
+             {MIN_CONTENT_KEY_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+fn keyed_digest(key: &[u8], bytes: &[u8]) -> Option<String> {
+    let id = crate::crypto::hmac_sha256(key, KEY_ID_LABEL)
+        .inspect_err(|error| tracing::error!(%error, "content digest failed"))
+        .ok()?;
+    let digest = crate::crypto::hmac_sha256(key, bytes)
+        .inspect_err(|error| tracing::error!(%error, "content digest failed"))
+        .ok()?;
+    Some(format!(
+        "hmac-sha256:{}:{}",
+        hex(id.get(..8).unwrap_or_default()),
+        hex(&digest)
+    ))
+}
+
+fn unkeyed_digest(bytes: &[u8]) -> Option<String> {
+    let digest = crate::crypto::sha256(bytes)
+        .inspect_err(|error| tracing::error!(%error, "content digest failed"))
+        .ok()?;
+    Some(format!("sha256:{}", hex(&digest)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -330,6 +370,21 @@ mod tests {
     const KEY_A: &str = "a-provenance-key-of-thirty-two-bytes-or-more";
     #[cfg(feature = "crypto-rustcrypto")]
     const KEY_B: &str = "another-provenance-key-of-thirty-two-bytes";
+
+    #[test]
+    fn failed_key_capture_identifies_the_snapshot_generation() {
+        let secret = crate::secrets::SecretRef::fixed("short");
+        let key = ContentKey::Keyed(secret.clone());
+        let error = key
+            .capture()
+            .map(|_| ())
+            .expect_err("a short key must fail capture");
+        assert_eq!(error.generation, secret.snapshot().generation());
+        assert!(
+            error.reason.contains("5 bytes"),
+            "capture must validate the rejected snapshot"
+        );
+    }
 
     #[test]
     fn an_unkeyed_digest_is_prefixed_deterministic_and_content_dependent() {

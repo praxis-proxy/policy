@@ -96,6 +96,102 @@ pub fn vault(transport: FakeTransport, api_key: &str) -> FakeTransport {
         )
 }
 
+/// The `timeout_ms` of the introspection checker in [`revocation`].
+///
+/// [`revocation`]: revocation
+pub const INTROSPECTION_TIMEOUT_MS: u64 = 500;
+
+/// The demo identity plugins under a global `oauth/introspection` revocation
+/// checker that reuses answers for `cache_ttl_seconds`.
+///
+/// The one route, `get_directory`, requires `role.hr` and delegates nothing,
+/// so a caller the policy permits is refused only by the checker. It asks
+/// [`crate::idp::INTROSPECTION_URL`] as the `praxis-gateway` client about
+/// both the user's and the agent's token.
+#[must_use]
+pub fn revocation(cache_ttl_seconds: u64) -> String {
+    format!(
+        r#"
+engine_settings:
+  dispatch: policy
+
+plugins:
+  - name: jwt-user
+    capabilities: [perform_http]
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      role: user
+      credential:
+        kind: header
+        name: X-User-Token
+      trusted_issuers:
+        - issuer: "{issuer}"
+          audiences: ["{audience}"]
+          algorithms: ["RS256"]
+          decoding_key:
+            kind: jwks_url
+            url: "{jwks}"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+  - name: jwt-client
+    capabilities: [perform_http]
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      role: client
+      credential:
+        kind: header
+        name: Authorization
+      trusted_issuers:
+        - issuer: "{issuer}"
+          audiences: ["{audience}", "account"]
+          algorithms: ["RS256"]
+          decoding_key:
+            kind: jwks_url
+            url: "{jwks}"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+  - name: kc-introspect
+    kind: oauth/introspection
+    hooks: [revocation.check]
+    capabilities: [perform_http, read_inbound_credentials]
+    mode: sequential
+    on_error: fail
+    config:
+      issuer: "{issuer}"
+      introspection_endpoint: "{introspection}"
+      client_id: praxis-gateway
+      client_secret_source: {{ kind: literal, secret: "{CLIENT_SECRET}" }}
+      timeout_ms: {INTROSPECTION_TIMEOUT_MS}
+      cache_ttl_seconds: {cache_ttl_seconds}
+
+global:
+  authentication:
+    - jwt-user
+    - jwt-client
+  revocation:
+    - kc-introspect
+
+routes:
+  - tool: get_directory
+    authorization:
+      pre_invocation:
+        - "require(role.hr)"
+"#,
+        issuer = crate::idp::ISSUER,
+        audience = crate::idp::GATEWAY_AUDIENCE,
+        jwks = crate::idp::JWKS_URL,
+        introspection = crate::idp::INTROSPECTION_URL,
+    )
+}
+
 /// Calls one client address may make through the edge limiter of
 /// [`rate_limit`], with or without a valid token.
 ///

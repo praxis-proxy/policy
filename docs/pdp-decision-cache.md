@@ -61,9 +61,16 @@ the cache.
 
 | Outcome | Cached? |
 |---|---|
-| `Ok(Allow)` | yes |
-| `Ok(Deny)` | yes |
+| `Ok(Allow)` with `cacheable: true` | yes |
+| `Ok(Deny)` with `cacheable: true` | yes |
+| `Ok` with `cacheable: false` | **no** |
 | `Err` (dispatch failure, timeout, missing args) | **no** |
+
+Resolvers set `PdpDecision.cacheable` for each result. Setting it to `true`
+makes the result eligible for an enabled cache; it does not enable caching.
+Setting it to `false` preserves the current request's decision and
+diagnostics while requiring a fresh evaluation for the next identical call.
+Kubernetes SubjectAccessReview outage fallbacks are never cached.
 
 Expired entries are dropped on lookup and never returned. When an
 insert would exceed `max_entries`, every expired slot is dropped

@@ -73,6 +73,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
+use praxis_policy_core::assertions::{
+    AssertionsConfig, AuthoredSource, Direction, HeaderEntry, SourcePath,
+};
 use praxis_policy_core::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL,
     HOOK_CMF_LLM_INPUT, HOOK_CMF_LLM_OUTPUT, HOOK_CMF_PROMPT_POST_INVOKE,
@@ -83,20 +86,28 @@ use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
 use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
 use praxis_policy_core::identity::HOOK_IDENTITY_RESOLVE;
 use praxis_policy_core::plugin::{PluginConfig, PluginMode};
 use praxis_policy_core::ratelimit_hook::RATELIMIT_HOOK_METADATA;
+use praxis_policy_core::revocation::HOOK_REVOCATION_CHECK;
 use praxis_policy_core::visitor::{ConfigVisitor, VisitorError};
 
 use praxis_policy_apl_core::attribute_source::{AttributeSource as _, AttributeTree};
 use praxis_policy_apl_core::parser::compile_policy_block_value;
 use praxis_policy_apl_core::plugin_decl::{EffectivePlugin, PluginDeclaration, PluginRegistry};
 use praxis_policy_apl_core::rules::{CompiledRoute, DenyResponse, Effect};
-use praxis_policy_apl_core::step::{PdpFactory, PdpResolver};
+use praxis_policy_apl_core::step::PdpResolver;
 
 use crate::decision_cache::{CachedPdpResolver, split_cache_block};
 use crate::dispatch_plan::{DispatchCache, walk_effects};
+use crate::envelope_checks::{
+    reject_field_stages_without_fields, reject_unknown_field_paths,
+    reject_writes_to_read_only_fields,
+};
+use crate::message_projection::Projection;
+use crate::pdp_factory::{PdpFactory, PdpHostServices};
 use crate::pdp_router::PdpRouter;
 use crate::route_handler::{AplRouteHandler, HookFamily, Phase};
 use crate::session_store::{SessionStore, SessionStoreFactory};
@@ -142,6 +153,9 @@ struct VisitorState {
     global_layer: Option<CompiledRoute>,
     default_layers: HashMap<String, CompiledRoute>,
     tag_layers: HashMap<String, CompiledRoute>,
+    global_assertions: Option<AssertionsConfig>,
+    default_assertions: HashMap<String, AssertionsConfig>,
+    tag_assertions: HashMap<String, AssertionsConfig>,
     pdp_router: PdpRouter,
     /// Each declared plugin's name against the hooks its own `hooks:` names.
     /// Filled by `visit_plugins`, which runs before any section is walked.
@@ -397,13 +411,23 @@ impl AplConfigVisitor {
         let (backend_entry, cache_config) = split_cache_block(entry)
             .map_err(|e| format!("global.pdp[{index}] (kind='{kind}') {e}"))?;
         let resolver = factory
-            .build(&backend_entry)
+            .build(&backend_entry, &self.pdp_host_services())
             .map_err(|e| format!("global.pdp[{index}] (kind='{kind}') failed to build: {e}"))?;
         let resolver = match cache_config {
             Some(config) => CachedPdpResolver::wrap(resolver, config, self.engine.clone()),
             None => resolver,
         };
         Ok(resolver)
+    }
+
+    /// The host services the engine has installed, for a PDP factory to
+    /// take what its resolver needs.
+    fn pdp_host_services(&self) -> PdpHostServices {
+        let http = self
+            .engine
+            .upgrade()
+            .and_then(|engine| engine.http_transport());
+        PdpHostServices { http }
     }
 
     /// Rebuild the config-owned PDP set from this load's `global.pdp[]`.
@@ -578,6 +602,12 @@ fn rate_limit_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
     step_list_names(yaml, "rate_limits")
 }
 
+/// The plugin names a `revocation:` block on a section lists, read the way
+/// `authentication:` is.
+fn revocation_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
+    step_list_names(yaml, "revocation")
+}
+
 /// The plugin names a step-list block under `key` lists.
 fn step_list_names(yaml: &serde_yaml::Value, key: &str) -> Vec<String> {
     let Some(block) = yaml.get(key) else {
@@ -610,6 +640,19 @@ fn is_rate_limit_hook(hook: &str) -> bool {
         .iter()
         .any(|(name, _)| *name == hook)
 }
+
+/// Whether `hook` is the revocation hook.
+fn is_revocation_hook(hook: &str) -> bool {
+    hook == HOOK_REVOCATION_CHECK
+}
+
+/// The step-list blocks whose plugins run at hooks no policy step installs
+/// under: the block's key, how an error names its hooks, and which hooks it
+/// owns.
+const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 2] = [
+    ("rate_limits", "rate-limit", is_rate_limit_hook),
+    ("revocation", "revocation", is_revocation_hook),
+];
 
 /// Read-only baseline for APL predicates: enough to make
 /// `authenticated`, `role.*`, `perm.*`, `subject.*`, `claim.*`,
@@ -750,10 +793,10 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Tally the plugins a `rate_limits:` block names, under the rate-limit
-    /// hooks each declares. Those reach a rate-limit hook, which no policy step
-    /// installs under.
-    fn record_rate_limit_names(&self, names: &[String]) {
+    /// Tally the plugins a `rate_limits:` or `revocation:` block names, under
+    /// the hooks of that block's family each declares. Those hooks are reached
+    /// from the block, and no policy step installs under them.
+    fn record_step_list_names(&self, names: &[String], owns_hook: fn(&str) -> bool) {
         if names.is_empty() {
             return;
         }
@@ -768,7 +811,7 @@ impl AplConfigVisitor {
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter(|hook| is_rate_limit_hook(hook))
+                .filter(|hook| owns_hook(hook))
                 .cloned()
                 .collect();
             state
@@ -780,9 +823,10 @@ impl AplConfigVisitor {
     }
 
     /// Refuse a `run(name)` step naming a plugin whose only hooks are rate-limit
-    /// hooks. A policy step cannot dispatch one: the plugin runs from
-    /// `rate_limits:` or not at all.
-    fn reject_rate_limit_only_runs(
+    /// hooks, or only the revocation hook. A policy step cannot dispatch one:
+    /// the plugin runs from its `rate_limits:` or `revocation:` block or not at
+    /// all.
+    fn reject_step_list_only_runs(
         &self,
         source: &str,
         layer: &CompiledRoute,
@@ -791,27 +835,33 @@ impl AplConfigVisitor {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let rate_limit_only = crate::dispatch_plan::collect_plugin_names(layer)
-            .into_iter()
-            .find(|name| {
-                state.declared_plugin_hooks.get(name).is_some_and(|hooks| {
-                    !hooks.is_empty() && hooks.iter().all(|hook| is_rate_limit_hook(hook))
-                })
-            });
-        match rate_limit_only {
-            Some(name) => Err(format!(
-                "{source}: a policy step names plugin '{name}', which declares only rate-limit \
-                 hooks, so no policy step can run it. List it under `rate_limits:` instead"
-            )
-            .into()),
-            None => Ok(()),
+        for name in crate::dispatch_plan::collect_plugin_names(layer) {
+            let Some(hooks) = state.declared_plugin_hooks.get(&name) else {
+                continue;
+            };
+            if hooks.is_empty() {
+                continue;
+            }
+            for (key, family, owns_hook) in STEP_LIST_HOOK_FAMILIES {
+                if hooks.iter().all(|hook| owns_hook(hook)) {
+                    return Err(format!(
+                        "{source}: a policy step names plugin '{name}', which declares only \
+                         {family} hooks, so no policy step can run it. List it under `{key}:` \
+                         instead"
+                    )
+                    .into());
+                }
+            }
         }
+        Ok(())
     }
 
-    /// Tally a section's structural lists, `authentication:` and `rate_limits:`.
+    /// Tally a section's structural lists: `authentication:`, `rate_limits:`
+    /// and `revocation:`.
     fn record_structural_names(&self, yaml: &serde_yaml::Value) {
         self.record_authentication_names(&authentication_step_names(yaml));
-        self.record_rate_limit_names(&rate_limit_step_names(yaml));
+        self.record_step_list_names(&rate_limit_step_names(yaml), is_rate_limit_hook);
+        self.record_step_list_names(&revocation_step_names(yaml), is_revocation_hook);
     }
 
     /// In policy dispatch, reject unreachable plugins and warn about unused hooks.
@@ -899,6 +949,53 @@ impl ConfigVisitor for AplConfigVisitor {
         "apl"
     }
 
+    fn validate_before_load(&self, yaml: &serde_yaml::Value) -> Result<(), VisitorError> {
+        let Some(global) = yaml.get("global") else {
+            return Ok(());
+        };
+        let global_assertions = assertions_block(global)?;
+        let global_compiled = if let Some(apl_block) = apl_subblock(global) {
+            let policy_only = strip_wiring_keys(&apl_block);
+            compile_policy_block_value("global", &policy_only)
+                .map_err(|error| -> VisitorError { Box::new(error) })?
+        } else {
+            CompiledRoute::new("global")
+        };
+
+        if let Some(assertions) = global_assertions.as_ref() {
+            validate_assertion_fetch_reachability(
+                "global catch-all",
+                &[assertions],
+                &global_compiled,
+            )?;
+        }
+
+        if let Some(defaults) = global
+            .get("defaults")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (entity, section) in defaults {
+                let Some(entity) = entity.as_str() else {
+                    continue;
+                };
+                let default_assertions = assertions_block(section)?;
+                if global_assertions.is_none() && default_assertions.is_none() {
+                    continue;
+                }
+                let assertions = [global_assertions.as_ref(), default_assertions.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                validate_assertion_fetch_reachability(
+                    &format!("global.defaults.{entity} catch-all"),
+                    &assertions,
+                    &global_compiled,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn visit_plugins(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -920,6 +1017,12 @@ impl ConfigVisitor for AplConfigVisitor {
         state.declared_plugin_hooks.clear();
         state.reached_plugin_hooks.clear();
         state.reached_plugin_names.clear();
+        state.global_layer = None;
+        state.default_layers.clear();
+        state.tag_layers.clear();
+        state.global_assertions = None;
+        state.default_assertions.clear();
+        state.tag_assertions.clear();
         for cfg in plugins {
             state
                 .declared_plugin_hooks
@@ -948,6 +1051,11 @@ impl ConfigVisitor for AplConfigVisitor {
         yaml: &serde_yaml::Value,
     ) -> Result<(), VisitorError> {
         self.record_structural_names(yaml);
+        let global_assertions = assertions_block(yaml)?;
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .global_assertions = global_assertions.clone();
         let Some(apl_block) = apl_subblock(yaml) else {
             // No policy term, so this load declares no PDPs. Drop config-owned
             // resolvers from the previous load; code-supplied ones stay.
@@ -1009,7 +1117,7 @@ impl ConfigVisitor for AplConfigVisitor {
         let mut compiled = compile_policy_block_value("global", &policy_only)
             .map_err(|e| -> VisitorError { Box::new(e) })?;
         self.validate_pdp_steps("global", &compiled)?;
-        self.reject_rate_limit_only_runs("global", &compiled)?;
+        self.reject_step_list_only_runs("global", &compiled)?;
         // The global policy also runs as an entity-less HTTP catch-all.
         // Validate that path here; visit_route only covers named routes.
         self.validate_pdp_input(
@@ -1029,7 +1137,7 @@ impl ConfigVisitor for AplConfigVisitor {
             .plugin_registry
             .clone();
         validate_metadata_fetch_sources("global", &compiled, &plugin_registry, mgr)?;
-
+        validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1124,6 +1232,13 @@ impl ConfigVisitor for AplConfigVisitor {
         // entity default's `authentication:` list reaches its plugins whether
         // or not the block carries a policy body.
         self.record_structural_names(yaml);
+        if let Some(assertions) = assertions_block(yaml)? {
+            self.state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .default_assertions
+                .insert(entity_type.to_owned(), assertions);
+        }
         warn_if_response_at_unsupported_scope(yaml, &source);
         let Some(apl_block) = apl_subblock(yaml) else {
             return Ok(());
@@ -1131,10 +1246,12 @@ impl ConfigVisitor for AplConfigVisitor {
         let compiled = compile_policy_block_value(&source, &apl_block)
             .map_err(|e| -> VisitorError { Box::new(e) })?;
         self.validate_pdp_steps(&source, &compiled)?;
-        self.reject_rate_limit_only_runs(&source, &compiled)?;
+        self.reject_step_list_only_runs(&source, &compiled)?;
         // A default layer reaches only its own entity type, so a field stage
         // declared here for `http` is as unreadable as one on the route.
         reject_field_stages_without_fields(entity_type, &source, &compiled)?;
+        reject_unknown_field_paths(entity_type, &source, &compiled)?;
+        reject_writes_to_read_only_fields(entity_type, &source, &compiled)?;
         // No reachability tally here. This installs no handler and matches no
         // request: it stacks onto routes, and `visit_route` records what the
         // effective route reaches. Recording at compile time meant a default for
@@ -1155,6 +1272,13 @@ impl ConfigVisitor for AplConfigVisitor {
     ) -> Result<(), VisitorError> {
         let source = format!("groups.{tag}");
         self.record_structural_names(yaml);
+        if let Some(assertions) = assertions_block(yaml)? {
+            self.state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tag_assertions
+                .insert(tag.to_owned(), assertions);
+        }
         warn_if_response_at_unsupported_scope(yaml, &source);
         let Some(apl_block) = apl_subblock(yaml) else {
             return Ok(());
@@ -1162,7 +1286,7 @@ impl ConfigVisitor for AplConfigVisitor {
         let compiled = compile_policy_block_value(&source, &apl_block)
             .map_err(|e| -> VisitorError { Box::new(e) })?;
         self.validate_pdp_steps(&source, &compiled)?;
-        self.reject_rate_limit_only_runs(&source, &compiled)?;
+        self.reject_step_list_only_runs(&source, &compiled)?;
         // No reachability tally here, for the reason in `visit_default`. A group
         // installs no handler and matches no request on its own: a route has to
         // carry its name. Recording at compile time meant an orphan group nothing
@@ -1193,7 +1317,11 @@ impl ConfigVisitor for AplConfigVisitor {
         }
         if let Some(rate_limits) = parsed.rate_limits.as_ref() {
             let names: Vec<String> = rate_limits.steps.iter().map(|s| s.name.clone()).collect();
-            self.record_rate_limit_names(&names);
+            self.record_step_list_names(&names, is_rate_limit_hook);
+        }
+        if let Some(revocation) = parsed.revocation.as_ref() {
+            let names: Vec<String> = revocation.steps.iter().map(|s| s.name.clone()).collect();
+            self.record_step_list_names(&names, is_revocation_hook);
         }
 
         // Extract the route's APL block (if any) and the entity identity
@@ -1252,6 +1380,9 @@ impl ConfigVisitor for AplConfigVisitor {
             // effective policy in evaluation order.
             let mut effective = CompiledRoute::new(&route_key);
             if let Some(layer) = state.global_layer.clone() {
+                let source = format!("global (inherited by route '{route_key}')");
+                reject_unknown_field_paths(entity_type, &source, &layer)?;
+                reject_writes_to_read_only_fields(entity_type, &source, &layer)?;
                 effective.apply_layer(layer);
             }
             if let Some(layer) = state.default_layers.get(entity_type).cloned() {
@@ -1259,7 +1390,26 @@ impl ConfigVisitor for AplConfigVisitor {
             }
             for bundle in &bundles {
                 if let Some(layer) = state.tag_layers.get(bundle).cloned() {
+                    // A group is compiled before any route joins it, and its
+                    // field paths are valid or not only against the joining
+                    // route's envelope (`ssn` fits a tool, not a resource),
+                    // so the envelope checks run here, once per join.
+                    let scope = format!("group '{bundle}' (joined by route '{route_key}')");
+                    reject_unknown_field_paths(entity_type, &scope, &layer)?;
+                    reject_writes_to_read_only_fields(entity_type, &scope, &layer)?;
                     effective.apply_layer(layer);
+                }
+            }
+            let mut assertion_layers: Vec<AssertionsConfig> = Vec::new();
+            if let Some(assertions) = state.global_assertions.clone() {
+                assertion_layers.push(assertions);
+            }
+            if let Some(assertions) = state.default_assertions.get(entity_type).cloned() {
+                assertion_layers.push(assertions);
+            }
+            for bundle in &bundles {
+                if let Some(assertions) = state.tag_assertions.get(bundle).cloned() {
+                    assertion_layers.push(assertions);
                 }
             }
             drop(state);
@@ -1269,12 +1419,11 @@ impl ConfigVisitor for AplConfigVisitor {
                 let route_layer = compile_policy_block_value(&source, block)
                     .map_err(|e| -> VisitorError { Box::new(e) })?;
                 self.validate_pdp_steps(&source, &route_layer)?;
-                self.reject_rate_limit_only_runs(&source, &route_layer)?;
-                reject_field_stages_without_fields(
-                    entity_type,
-                    &format!("route '{route_key}'"),
-                    &route_layer,
-                )?;
+                self.reject_step_list_only_runs(&source, &route_layer)?;
+                let scope = format!("route '{route_key}'");
+                reject_field_stages_without_fields(entity_type, &scope, &route_layer)?;
+                reject_unknown_field_paths(entity_type, &scope, &route_layer)?;
+                reject_writes_to_read_only_fields(entity_type, &scope, &route_layer)?;
                 effective.apply_layer(route_layer);
             }
 
@@ -1296,6 +1445,12 @@ impl ConfigVisitor for AplConfigVisitor {
                 },
             )?;
 
+            if let Some(assertions) = parsed.assertions.clone() {
+                assertion_layers.push(assertions);
+            }
+            let assertion_layer_refs: Vec<&AssertionsConfig> = assertion_layers.iter().collect();
+            validate_assertion_fetch_reachability(&route_key, &assertion_layer_refs, &effective)?;
+
             // Load-time lint, once per route: flag any APL `plugins:`
             // override declared for a plugin that no policy / delegate step
             // references. Checked on the fully-stacked `effective` route so
@@ -1305,6 +1460,7 @@ impl ConfigVisitor for AplConfigVisitor {
             // representative — guarding on `idx == 0` keeps it to one pass.
             if idx == 0 {
                 warn_unreferenced_plugin_overrides(&effective);
+                validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -1400,7 +1556,6 @@ impl ConfigVisitor for AplConfigVisitor {
                 .into());
             }
             validate_metadata_fetch_sources(&route_key, &effective, plugin_registry.as_ref(), mgr)?;
-
             // Each half installs only when the effective route declares steps
             // for it, the way the global catch-all already decides.
             let installs_pre = declares_pre_phase(&effective);
@@ -1487,38 +1642,83 @@ impl ConfigVisitor for AplConfigVisitor {
     }
 }
 
-/// Refuse an `args:` or `result:` block declared at a scope that reaches only
-/// a payload with no fields. Today that is the `http:` selector: an HTTP
-/// exchange reaches a policy through its extensions, and `HttpPayload` has
-/// nothing for a field path to address, so such a stage would read nothing and
-/// rewrite nothing.
-///
-/// `scope` is the label the refusal names, already spelled the way its caller
-/// names the declaration. Called for each scope whose reach is one entity type,
-/// which is what gives it a payload to check: a route's own block and
-/// `global.defaults.<entity>`. A bundle is shared by routes of several entity
-/// types, and `global:` accepts neither block at all.
-fn reject_field_stages_without_fields(
-    entity_type: &str,
-    scope: &str,
-    layer: &CompiledRoute,
+/// Refuse an exact metadata assertion when its source cannot run before render.
+fn validate_assertion_fetch_reachability(
+    route_key: &str,
+    layers: &[&AssertionsConfig],
+    effective: &CompiledRoute,
 ) -> Result<(), VisitorError> {
-    if entity_type != ENTITY_HTTP {
-        return Ok(());
+    let fetched_names = effective.fetch_names();
+    let fetched: HashSet<&str> = fetched_names.iter().map(String::as_str).collect();
+    for direction in [Direction::Request, Direction::Response] {
+        for header in effective_assertion_headers(layers, direction) {
+            let paths: Vec<&str> = match &header.source {
+                AuthoredSource::From(path) => vec![path],
+                AuthoredSource::Members(members) => members.values().map(String::as_str).collect(),
+            };
+            for path in paths {
+                let instance = match SourcePath::parse(path) {
+                    Ok(SourcePath::Metadata(metadata)) => metadata.instance().to_owned(),
+                    Ok(_) => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "route '{route_key}': assertion source `{path}` passed core validation but APL could not parse it: {error}"
+                        )
+                        .into());
+                    },
+                };
+                if !fetched.contains(instance.as_str()) {
+                    return Err(format!(
+                        "route '{route_key}': {} header `{}` reads `{path}`, but `fetch({instance})` is not reachable in authorization.pre_invocation before assertion rendering",
+                        direction.label(),
+                        header.name
+                    )
+                    .into());
+                }
+            }
+        }
     }
-    let block = if !layer.args.is_empty() {
-        "args"
-    } else if !layer.result.is_empty() {
-        "result"
-    } else {
-        return Ok(());
+    Ok(())
+}
+
+/// Resolve the header layering needed for fetch reachability validation.
+fn effective_assertion_headers(
+    layers: &[&AssertionsConfig],
+    direction: Direction,
+) -> Vec<HeaderEntry> {
+    let mut headers: Vec<HeaderEntry> = Vec::new();
+    for assertions in layers {
+        let Some(block) = direction.block_of(assertions) else {
+            continue;
+        };
+        if block.replace_inherited {
+            headers.clear();
+        }
+        for entry in &block.headers {
+            if let Some(existing) = headers
+                .iter_mut()
+                .find(|existing| existing.name.eq_ignore_ascii_case(&entry.name))
+            {
+                *existing = entry.clone();
+            } else {
+                headers.push(entry.clone());
+            }
+        }
+    }
+    headers
+}
+
+/// Read the assertions block already validated by the core config loader.
+fn assertions_block(yaml: &serde_yaml::Value) -> Result<Option<AssertionsConfig>, VisitorError> {
+    let Some(value) = yaml.get("assertions").filter(|value| !value.is_null()) else {
+        return Ok(None);
     };
-    Err(format!(
-        "{scope}: an `http:` route cannot declare a `{block}:` block, because a \
-         generic HTTP request carries no message for a field path to address. Read the request \
-         from the `http.*` attributes under `pre_invocation:` (or `post_invocation:`) instead."
-    )
-    .into())
+    serde_yaml::from_value(value.clone())
+        .map(Some)
+        .map_err(|error| {
+            format!("assertions block passed core validation but could not be read by APL: {error}")
+                .into()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1562,15 +1762,13 @@ fn install_handler(
     // downstream plugins see empty views) and rejects mutations on the
     // way out (label / delegation appends fail monotonicity checks).
     //
-    // Granted caps = union of every plugin's caps (with per-route
-    // overrides applied) ∪ host-supplied baseline. The baseline
-    // typically covers read-only attributes APL predicates touch
-    // (`subject.*`, `role.*`, `delegated`, …) even when no plugins are
-    // referenced.
+    // The host baseline supplies attributes that policy predicates need even
+    // when the route references no plugins.
     let mut capabilities = base_capabilities.clone();
     capabilities.extend(crate::dispatch_plan::route_capability_union(
         &route,
         plugin_registry,
+        phase == Phase::Pre,
     ));
     // Every synthetic policy handler (the entity-less HTTP catch-all, per-entity
     // routes, and defaults) is granted `read_headers` and `read_query` so `http.*` request
@@ -1584,10 +1782,10 @@ fn install_handler(
     // normalized parts for gated `llm.input.*` bag keys. This grant is
     // intrinsic rather than left to the replaceable baseline.
     capabilities.insert(praxis_policy_apl_cmf::constants::CAP_READ_LLM_REQUEST.to_owned());
-    // Route predicates read acquired facts under `metadata.*`, so the grant is
-    // intrinsic like `read_headers`. It is a no-op when nothing is installed.
-    // Plugins dispatched from the route still need their own `read_metadata`.
-    capabilities.insert(praxis_policy_apl_cmf::constants::CAP_READ_METADATA.to_owned());
+    // A metadata dependency in one half must not grant access to the other.
+    if crate::dispatch_plan::route_uses_metadata(&route, phase == Phase::Pre, pdp.as_deref()) {
+        capabilities.insert(praxis_policy_apl_cmf::constants::CAP_READ_METADATA.to_owned());
+    }
     // Only the pre-invocation handler for a route that fetches may publish the
     // framework-stamped record returned by that operation.
     if phase == Phase::Pre && !crate::dispatch_plan::collect_fetch_plugin_names(&route).is_empty() {
@@ -1635,6 +1833,7 @@ fn install_handler(
         engine.clone(),
     )
     .with_attribute_tree(attribute_tree)
+    .with_projection(Projection::for_entity(entity_type))
     .with_structured_args(entity_type == ENTITY_TOOL)
     .with_structured_input(has_pdp);
     if let Some(pdp) = pdp {
@@ -1694,6 +1893,7 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
             .into_iter()
             .collect();
     referenced.extend(crate::dispatch_plan::collect_delegate_plugin_names(route));
+    referenced.extend(crate::dispatch_plan::collect_elicit_plugin_names(route));
     referenced.extend(crate::dispatch_plan::collect_fetch_plugin_names(route));
     for name in route.plugin_overrides.keys() {
         if !referenced.contains(name) {
@@ -1705,6 +1905,53 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
             );
         }
     }
+}
+
+/// Refuse an override that drops a secret grant where the drop cannot apply.
+///
+/// Identity and rate-limit plugins run outside the route's dispatch plan, as
+/// the instance that already holds the secret. Elsewhere the drop applies, but
+/// a plugin that needs the secret fails only once the route is first called,
+/// so it is reported here.
+fn validate_secret_narrowing(
+    location: &str,
+    route: &CompiledRoute,
+    registry: &PluginRegistry,
+) -> Result<(), VisitorError> {
+    for (name, plugin_override) in &route.plugin_overrides {
+        let (Some(capabilities), Some(declared)) =
+            (&plugin_override.capabilities, registry.get(name))
+        else {
+            continue;
+        };
+        for grant in declared
+            .capabilities
+            .iter()
+            .filter(|grant| grant.starts_with(SECRET_CAPABILITY_PREFIX))
+            .filter(|grant| !capabilities.contains(grant))
+        {
+            if let Some(hook) = declared
+                .hooks
+                .iter()
+                .find(|hook| hook.as_str() == HOOK_IDENTITY_RESOLVE || is_rate_limit_hook(hook))
+            {
+                return Err(format!(
+                    "{location}: the `plugins:` override of `{name}` drops `{grant}`, but \
+                     `{hook}` always runs the plugin's own entry, which holds that secret; list \
+                     the grant in the override, or use a separate plugin entry without it"
+                )
+                .into());
+            }
+            tracing::warn!(
+                plugin = %name,
+                route = %location,
+                capability = %grant,
+                "override drops a secret grant; if the plugin requires that secret, its steps \
+                 on this route will fail",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Strip the engine wiring keys
@@ -1919,14 +2166,13 @@ mod tests {
         PluginRouteRef, PolicyEngine, RouteEntry, apl_subblock, declares_post_phase,
         declares_pre_phase, displaced_plugin_chain, response_subblock,
     };
+    use crate::pdp_factory::{PdpFactory, PdpHostServices};
     use crate::session_store::MemorySessionStore;
     use praxis_policy_apl_core::attributes::AttributeBag;
     use praxis_policy_apl_core::evaluator::Decision;
     use praxis_policy_apl_core::pipeline::{FieldRule, Pipeline, Stage, TypeCheck};
     use praxis_policy_apl_core::rules::{CompiledRoute, Effect};
-    use praxis_policy_apl_core::step::{
-        PdpCall, PdpDecision, PdpDialect, PdpError, PdpFactory, PdpResolver,
-    };
+    use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
     use praxis_policy_core::cmf::enums::Role;
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
     use praxis_policy_core::config::{HttpSelector, Pattern, StringOrList};
@@ -2411,6 +2657,152 @@ routes:
 "#;
 
     #[tokio::test]
+    async fn secret_reload_preserves_apl_policy_and_inherited_assertions() {
+        use praxis_policy_core::config::PolicyConfig;
+        use praxis_policy_core::secrets::SecretProviderRegistry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ppe-policy-secret-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("first.key"), "first-secret").unwrap();
+        std::fs::write(dir.join("second.key"), "second-secret").unwrap();
+        let yaml = format!(
+            r#"
+engine_settings:
+  dispatch: policy
+secrets:
+  providers:
+    local: {{ kind: file, base_dir: {} }}
+  values:
+    key: {{ provider: local, ref: first.key }}
+global:
+  assertions:
+    request:
+      headers:
+        - name: X-API-Key
+          from: secret.key
+routes:
+  - http: /protected
+    authorization:
+      pre_invocation:
+        - "http.method == 'DELETE': deny"
+"#,
+            dir.display()
+        );
+        let engine = Arc::new(PolicyEngine::default());
+        assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+        crate::register_apl(&engine, crate::AplOptions::in_process());
+        engine.load_config_yaml(&yaml).unwrap();
+        engine.initialize().await.unwrap();
+        for method in ["GET", "DELETE"] {
+            let (result, _) = engine
+                .invoke_named::<HttpHook>(
+                    HOOK_HTTP_REQUEST,
+                    HttpPayload,
+                    http_request(method, Some("/protected")),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                result.continue_processing,
+                method == "GET",
+                "the original APL body decides {method}"
+            );
+            if method == "GET" {
+                let headers = &result
+                    .modified_extensions
+                    .as_ref()
+                    .unwrap()
+                    .http
+                    .as_ref()
+                    .unwrap()
+                    .request_headers;
+                assert_eq!(
+                    headers.get("X-API-Key").map(String::as_str),
+                    Some("first-secret")
+                );
+            }
+        }
+        let replacement: PolicyConfig =
+            serde_yaml::from_str(&yaml.replace("ref: first.key", "ref: second.key")).unwrap();
+        engine
+            .reload_secrets(replacement.secrets.clone())
+            .await
+            .unwrap();
+        for method in ["GET", "DELETE"] {
+            let (result, _) = engine
+                .invoke_named::<HttpHook>(
+                    HOOK_HTTP_REQUEST,
+                    HttpPayload,
+                    http_request(method, Some("/protected")),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                result.continue_processing,
+                method == "GET",
+                "secret reload must preserve the compiled APL body for {method}"
+            );
+            if method == "GET" {
+                let headers = &result
+                    .modified_extensions
+                    .as_ref()
+                    .unwrap()
+                    .http
+                    .as_ref()
+                    .unwrap()
+                    .request_headers;
+                assert_eq!(
+                    headers.get("X-API-Key").map(String::as_str),
+                    Some("second-secret")
+                );
+            }
+        }
+        let mut invalid = replacement.secrets;
+        invalid.values.remove("key");
+        let error = engine.reload_secrets(invalid).await.unwrap_err();
+        assert!(
+            matches!(
+                *error,
+                praxis_policy_core::error::PluginError::Config { .. }
+            ),
+            "{error}"
+        );
+        let (result, _) = engine
+            .invoke_named::<HttpHook>(
+                HOOK_HTTP_REQUEST,
+                HttpPayload,
+                http_request("GET", Some("/protected")),
+                None,
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "failed removal retains the allow outcome"
+        );
+        assert_eq!(
+            result
+                .modified_extensions
+                .as_ref()
+                .unwrap()
+                .http
+                .as_ref()
+                .unwrap()
+                .request_headers
+                .get("X-API-Key")
+                .map(String::as_str),
+            Some("second-secret")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn an_http_prefix_route_evaluates_its_policy_body() {
         let mgr = engine_with(HTTP_ROUTE_BODIES).await;
 
@@ -2771,6 +3163,7 @@ routes:
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Deny {
                     reason: Some(self.label.clone()),
                     rule_source: "test".to_owned(),
@@ -2793,6 +3186,7 @@ routes:
         fn build(
             &self,
             config: &serde_yaml::Value,
+            _services: &PdpHostServices,
         ) -> Result<Arc<dyn PdpResolver>, Box<dyn std::error::Error + Send + Sync>> {
             let label = config
                 .get("label")
@@ -2802,6 +3196,29 @@ routes:
             Ok(Arc::new(LabeledPdp {
                 dialect: self.dialect.clone(),
                 label,
+            }))
+        }
+    }
+
+    struct HttpNeedingFactory;
+
+    impl PdpFactory for HttpNeedingFactory {
+        fn kind(&self) -> &str {
+            "needs-http"
+        }
+
+        fn build(
+            &self,
+            _config: &serde_yaml::Value,
+            services: &PdpHostServices,
+        ) -> Result<Arc<dyn PdpResolver>, Box<dyn std::error::Error + Send + Sync>> {
+            services
+                .http
+                .as_ref()
+                .ok_or("no HTTP transport installed")?;
+            Ok(Arc::new(LabeledPdp {
+                dialect: PdpDialect::Custom("needs-http".to_owned()),
+                label: "has-http".to_owned(),
             }))
         }
     }
@@ -2831,6 +3248,40 @@ routes:
             Decision::Deny { reason, .. } => Ok(reason.expect("label")),
             Decision::Allow => panic!("labeled resolvers deny"),
         }
+    }
+
+    #[tokio::test]
+    async fn pdp_factory_receives_the_engine_http_transport() {
+        let engine = Arc::new(PolicyEngine::default());
+        let mut visitor = AplConfigVisitor::new(
+            Arc::new(DispatchCache::new()),
+            Arc::new(MemorySessionStore::new()),
+            Arc::downgrade(&engine),
+        );
+        visitor.register_pdp_factory(Arc::new(HttpNeedingFactory));
+        let config = yaml("pdp:\n  - kind: needs-http\n");
+
+        let without = visitor
+            .visit_global(&engine, &config)
+            .expect_err("a factory needing HTTP must fail the load without a transport");
+        assert!(
+            without.to_string().contains("no HTTP transport installed"),
+            "the factory's own error must reach the operator: {without}"
+        );
+
+        engine.set_http_transport(Arc::new(
+            praxis_policy_core::http_testing::FakeTransport::new(),
+        ));
+        visitor
+            .visit_global(&engine, &config)
+            .expect("the installed transport must reach the factory");
+        assert_eq!(
+            resolver_label(&visitor, PdpDialect::Custom("needs-http".to_owned()))
+                .await
+                .unwrap(),
+            "has-http",
+            "the resolver the factory built must be installed"
+        );
     }
 
     /// Code-supplied resolvers stay across reloads. Config-owned ones are
@@ -2921,6 +3372,50 @@ routes:
         );
     }
 
+    #[test]
+    fn a_new_load_clears_every_compiled_hierarchy_layer() {
+        let engine = Arc::new(PolicyEngine::default());
+        let visitor = AplConfigVisitor::new(
+            Arc::new(DispatchCache::new()),
+            Arc::new(MemorySessionStore::new()),
+            Arc::downgrade(&engine),
+        );
+        {
+            let mut state = visitor
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.global_layer = Some(CompiledRoute::new("global"));
+            state
+                .default_layers
+                .insert("tool".to_owned(), CompiledRoute::new("default:tool"));
+            state
+                .tag_layers
+                .insert("sensitive".to_owned(), CompiledRoute::new("tag:sensitive"));
+        }
+
+        visitor
+            .visit_plugins(&engine, &[])
+            .expect("a reload with no plugins starts cleanly");
+
+        let state = visitor
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            state.global_layer.is_none(),
+            "the old global layer is stale"
+        );
+        assert!(
+            state.default_layers.is_empty(),
+            "old entity defaults must not survive reload"
+        );
+        assert!(
+            state.tag_layers.is_empty(),
+            "old policy bundles must not survive reload"
+        );
+    }
+
     #[derive(Default)]
     struct SecretHeaderPdp {
         calls: std::sync::atomic::AtomicUsize,
@@ -2948,6 +3443,7 @@ routes:
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
@@ -3039,6 +3535,7 @@ routes:
             _bag: &AttributeBag,
         ) -> Result<PdpDecision, PdpError> {
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })

@@ -50,6 +50,7 @@ pub const WITHHELD_CODE: &str = "cedar.input_withheld";
 /// names no value or key from the input.
 pub fn withheld() -> PdpDecision {
     PdpDecision {
+        cacheable: true,
         decision: Decision::Deny {
             reason: Some(
                 "Cedar step denied: structured input holds a reserved Cedar escape key".to_owned(),
@@ -155,6 +156,7 @@ pub fn translate(response: &cedar_policy::Response, policy_set: &PolicySet) -> P
             .cloned()
             .unwrap_or_else(|| "cedar.evaluation_error".to_owned());
         return PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some(reason),
                 rule_source,
@@ -188,6 +190,7 @@ pub fn translate(response: &cedar_policy::Response, policy_set: &PolicySet) -> P
     };
 
     PdpDecision {
+        cacheable: true,
         decision,
         diagnostics: firing_policies,
     }

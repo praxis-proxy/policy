@@ -74,6 +74,7 @@ mod tests {
 
     fn deny_decision(reason: &str, rule_source: &str) -> PdpDecision {
         PdpDecision {
+            cacheable: true,
             decision: Decision::Deny {
                 reason: Some(reason.to_owned()),
                 rule_source: rule_source.to_owned(),
@@ -85,6 +86,7 @@ mod tests {
     #[test]
     fn allow_is_allow() {
         let d = PdpDecision {
+            cacheable: true,
             decision: Decision::Allow,
             diagnostics: vec![],
         };

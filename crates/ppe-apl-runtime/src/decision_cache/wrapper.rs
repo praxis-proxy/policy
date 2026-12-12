@@ -3,9 +3,9 @@
 
 // `CachedPdpResolver` — wrap any `PdpResolver` with an opt-in decision cache.
 //
-// Caches Allow and Deny. Dispatch errors are not stored. The map key is a
-// digest, so request attributes never sit in the cache. A PPE config
-// generation bump drops every entry so a reload cannot reuse a previous
+// Caches eligible Allow and Deny results. Dispatch errors are not stored.
+// The map key is a digest, so request attributes never sit in the cache. A PPE
+// config generation bump drops every entry so a reload cannot reuse a previous
 // policy's answers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +158,10 @@ impl PdpResolver for CachedPdpResolver {
         self.inner.dialect()
     }
 
+    fn requires_metadata(&self, call: &PdpCall) -> bool {
+        self.inner.requires_metadata(call)
+    }
+
     fn validate_call(&self, call: &PdpCall) -> Result<(), String> {
         self.inner.validate_call(call)
     }
@@ -217,7 +221,9 @@ impl PdpResolver for CachedPdpResolver {
         // Use the generation observed with the miss under the cache lock.
         // `insert_if_generation` drops the decision if a reload landed since.
         let result = self.inner.evaluate_structured(call, bag, structured).await;
-        if let Ok(decision) = &result {
+        if let Ok(decision) = &result
+            && decision.cacheable
+        {
             self.insert_if_generation(key, decision.clone(), generation);
         }
         result
@@ -263,6 +269,10 @@ mod tests {
             PdpDialect::Cel
         }
 
+        fn requires_metadata(&self, _call: &PdpCall) -> bool {
+            false
+        }
+
         async fn evaluate(
             &self,
             _call: &PdpCall,
@@ -270,9 +280,76 @@ mod tests {
         ) -> Result<PdpDecision, PdpError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
+        }
+    }
+
+    #[test]
+    fn metadata_dependency_delegates_to_the_inner_resolver() {
+        let mgr = Arc::new(PolicyEngine::default());
+        let cache = CachedPdpResolver::wrap(
+            Arc::new(CountingResolver {
+                calls: Arc::new(AtomicU64::new(0)),
+            }),
+            config(),
+            Arc::downgrade(&mgr),
+        );
+
+        assert!(!cache.requires_metadata(&call()));
+    }
+
+    #[tokio::test]
+    async fn decision_cacheability_controls_reuse_for_allow_and_deny() {
+        for decision in [
+            Decision::Allow,
+            Decision::Deny {
+                reason: Some("policy denied".to_owned()),
+                rule_source: "test".to_owned(),
+            },
+        ] {
+            for cacheable in [false, true] {
+                let outcome = PdpDecision {
+                    cacheable,
+                    decision: decision.clone(),
+                    diagnostics: vec!["backend diagnostic".to_owned()],
+                };
+                let inner = Arc::new(FixedResolver {
+                    calls: AtomicU64::new(0),
+                    outcome: outcome.clone(),
+                });
+                let cache = CachedPdpResolver::wrap(inner.clone(), config(), Default::default());
+
+                let first = cache
+                    .evaluate(&call(), &AttributeBag::default())
+                    .await
+                    .expect("the first evaluation succeeds");
+                let second = cache
+                    .evaluate(&call(), &AttributeBag::default())
+                    .await
+                    .expect("the second evaluation succeeds");
+
+                assert_eq!(
+                    first, outcome,
+                    "the current decision and diagnostics are preserved"
+                );
+                assert_eq!(
+                    second, outcome,
+                    "reuse preserves the decision and diagnostics"
+                );
+                assert_eq!(
+                    inner.calls.load(Ordering::SeqCst),
+                    if cacheable { 1 } else { 2 },
+                    "only eligible decisions skip the next backend call: {outcome:?}"
+                );
+                assert_eq!(
+                    cache.stats().hits,
+                    u64::from(cacheable),
+                    "only eligible decisions produce cache hits"
+                );
+            }
         }
     }
 
@@ -299,6 +376,7 @@ mod tests {
                 self.release.notified().await;
             }
             Ok(PdpDecision {
+                cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: Vec::new(),
             })
@@ -326,6 +404,7 @@ mod tests {
         assert_ne!(old_generation, new_generation);
 
         let decision = PdpDecision {
+            cacheable: true,
             decision: Decision::Allow,
             diagnostics: Vec::new(),
         };
@@ -451,5 +530,30 @@ mod tests {
             .await
             .expect("hit at the new generation");
         assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    struct FixedResolver {
+        calls: AtomicU64,
+        outcome: PdpDecision,
+    }
+
+    #[async_trait]
+    impl PdpResolver for FixedResolver {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.outcome.clone())
+        }
     }
 }

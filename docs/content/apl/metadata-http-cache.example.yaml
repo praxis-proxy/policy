@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+engine_settings:
+  dispatch: policy
+
+secrets:
+  providers:
+    local: { kind: file, base_dir: /etc/ppe/secrets }
+  values:
+    account-api-token: { provider: local, ref: account-api.token }
+
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    mode: sequential
+    on_error: fail
+    capabilities: [perform_http, read_subject, read_secret:account-api-token]
+    config:
+      request:
+        method: GET
+        url: https://metadata.example
+        path_segments: [v1, accounts, "{subject.id}"]
+        query:
+          tool: "{meta.entity_name}"
+      auth:
+        kind: shared_secret
+        scheme: bearer
+        secret: account-api-token
+      cache:
+        key: [subject.id, meta.entity_name]
+        scope:
+          principal: subject.id
+          tenant:
+            invariant: true
+            reason: account identifiers are unique across tenants
+          credential: secret.account-api-token
+        ttl_seconds: 30
+        max_entries: 10000
+        max_bytes: 67108864
+
+routes:
+  - tool: check_account
+    authorization:
+      pre_invocation:
+        - "fetch(account_status)"
+        - "require(metadata.account_status.active)"
