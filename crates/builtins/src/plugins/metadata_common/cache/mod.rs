@@ -112,6 +112,11 @@ impl MetadataCache {
         })
     }
 
+    /// Drop the response under `key` after the source refused it outright.
+    pub(crate) fn forget(&self, key: &CacheKey) {
+        self.store.forget(key);
+    }
+
     pub(crate) fn invalidate_generation(&self, generation: u64) {
         self.store.refuse(generation);
     }

@@ -23,7 +23,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate
   with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
-  last-good value for `max_stale_seconds` after a transient failure. A
+  last-good value for `max_stale_seconds` after a transient failure; a
+  definitive refusal, such as a 403, drops that value first. A
   per-source concurrency limit and rolling-window circuit breaker bound
   upstream load, and identical misses share one call. Callout audit events
   report the method, latency and retry count.

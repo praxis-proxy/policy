@@ -1332,6 +1332,52 @@ async fn a_lost_revalidation_refetches_with_the_current_token() {
     );
 }
 
+/// A source that answered and refused has withdrawn the cached answer, so a
+/// later 5xx cannot serve it stale.
+#[tokio::test]
+async fn a_definitive_refusal_drops_the_answer_a_later_outage_would_serve() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 60
+";
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 403, "{}", json_headers())
+            .respond("/resource", 503, "{}", json_headers()),
+    );
+    let engine = engine(policy, &http).await;
+
+    let cached = fetch(&engine, subject("alice")).await;
+    assert_eq!(cached.value(), Some(&serde_json::json!({"active": true})));
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(refused.value(), None, "a 403 is not served stale");
+    let outage = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        outage.value(),
+        None,
+        "the answer the 403 withdrew is not served stale after it"
+    );
+    assert_eq!(http.call_count_for("/resource"), 3);
+}
+
 #[tokio::test]
 async fn a_refused_oauth_token_cannot_serve_its_stale_answer() {
     let secrets = SecretDir::new("client-secret");
