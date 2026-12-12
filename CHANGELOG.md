@@ -46,7 +46,47 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   splits the header, under `read_headers`; PDP diagnostics redact both.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Conditional authentication.** An `authentication:` entry can be a
+  `when:`/`do:` step, whose resolvers run only when an APL condition on the
+  request holds, or a `first_applicable:` group, which runs only its first
+  matching branch and may declare the slot it `fills:`. Conditions read only
+  the request line, request headers and parsed `Authorization`, are evaluated
+  strictly, and work without `register_apl`. A decline in a chosen branch is
+  final. New denial codes: `auth.condition_error` when a condition cannot be
+  evaluated, `auth.slot_collision` and `auth.slot_unfilled` when a list
+  containing a group writes a slot twice or a branch leaves its `fills:` slot
+  empty. A group with no matching branch, or a list of `when:` steps none of
+  which holds, denies `auth.unrecognized_credential`. Lists without these
+  entries behave as before. See [Choosing a method per
+  request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Decision notes.** `DecisionLog::record_note` and `notes()` carry choices the
+  engine makes outside any plugin, as `DecisionNote { code, fields }`. The
+  engine records `authentication.branch_selected`,
+  `authentication.no_branch_matched` and `authentication.condition_error`. The
+  reference audit logger writes them as `decision_notes`, and the OCSF sink as
+  `aid.notes` under `unmapped`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 ### Changed
+
+- **Breaking authentication config types.** `RouteIdentityConfig.steps` is a
+  `Vec<AuthenticationEntry>`, and `RouteIdentityStep` is replaced by
+  `ResolverStep`; both are defined in `praxis-policy-apl-core` and re-exported
+  from `praxis_policy_core::identity`. Code that checks every resolver a block
+  names, such as a host validating `config:` overrides, walks
+  `RouteIdentityConfig::resolver_steps()`, which includes resolvers in
+  conditional entries and in branches that may not run. `RouteRateLimitConfig`
+  and `RouteRevocationConfig` are now `RouteStepList`, with `RouteStep` steps.
+  `praxis-policy-core` depends on `praxis-policy-apl-core`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Request attributes have one writer.** The APL bag's `http.method`,
+  `http.path`, `http.host`, `http.request_headers.*` and `http.authorization.*`
+  are written by `praxis_policy_core::identity::extract_request_attributes`,
+  which `extract_http` now calls, so an authentication condition and an
+  authorization rule read the same values. The keys and values are unchanged.
 
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
   `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`

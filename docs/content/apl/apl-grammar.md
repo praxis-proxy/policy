@@ -19,13 +19,14 @@ defect.
 
 ## Where APL appears
 
-APL has three syntactic positions:
+APL has four syntactic positions:
 
 | Position | YAML location | Accepted form |
 |---|---|---|
 | Rule | an entry in `authorization.pre_invocation:` or `authorization.post_invocation:` | a predicate with an optional action, or an action |
 | Step | the same phase lists | a rule, plugin call, taint, delegation, elicitation, PDP call, or step map |
 | Stage | a field value in `args:` or `result:` | a pipe-separated field pipeline |
+| Condition | `when:` in an `authentication:` entry | a predicate reading only request attributes; see [Authentication conditions](#authentication-conditions) |
 
 A phase list can contain both rules and steps. A string entry that begins with a
 step verb is parsed as a step; any other string entry is parsed as a rule.
@@ -197,6 +198,26 @@ string. It is an operator only after a path, so an attribute named
 ```apl
 http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'
 ```
+
+### Authentication conditions
+
+A `when:` in an `authentication:` entry is a predicate with two restrictions.
+It reads only `http.request_headers.*`, `http.authorization.scheme`,
+`http.authorization.credentials`, `http.path`, `http.method` and `http.host`,
+and any other key is a load error naming it. It is also evaluated strictly. In
+a rule, a definite operand settles `&` or `|` even when the other operand
+cannot be evaluated, so `http.path == '/health' | http.method > 1` is true for
+a request to `/health`, although `http.method > 1` compares a string with a
+number. In a condition,
+every operand is evaluated, any error is the result whatever the order of the
+operands, and `!` passes an error through. The error denies the request with
+`auth.condition_error`, because a condition chooses which credential to trust.
+Reading a header the request carries under two spellings is an error too.
+
+A bare string in an `authentication:` list is a resolver name, while in
+`authorization:` it is a rule. `run(name)` means the same in both. See
+[Choosing a method per
+request](../guides/identity-delegation.md#choosing-a-method-per-request).
 
 ### `require`
 
@@ -374,7 +395,6 @@ doubled `|`.
 | `a && b` | `a & b` |
 | a doubled disjunction operator | `a \| b` |
 | `not authenticated` | `!authenticated` |
-| `data.t["key"]` | a path-valued subscript such as `data.t[subject.key]` |
 | `'x' == attribute` | `attribute == 'x'` |
 | `attribute == other_attribute` | `attribute in other_attribute` when the right side is a set |
 | `require(a): allow` | an explicit predicate whose meaning permits `allow` |

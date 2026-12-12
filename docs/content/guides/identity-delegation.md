@@ -79,6 +79,7 @@ delegator uses:
 | authenticate a username and password | `identity/basic`, [Recipe 14](#recipe-14-a-username-and-password-verified-against-a-directory) | RFC 7617 |
 | authenticate an OAuth token PPE cannot verify itself, such as an opaque one | `oauth/introspection` with an `identity:` block, [Recipe 13](#recipe-13-an-opaque-oauth-token-authenticated-by-introspection) | RFC 7662 |
 | require the agent to prove it holds the key its token is bound to | `dpop` on the trusted issuer, then [Recipe 11](#recipe-11-an-agent-with-a-dpop-bound-token) | RFC 9449 |
+| pick the resolver by the credential the caller presents | a `first_applicable:` group, [Recipe 15](#recipe-15-maas-api-keys-and-kubernetes-tokens-on-one-route) | — |
 
 ---
 
@@ -171,6 +172,78 @@ uses. (Full group / defaults syntax: [Configuration](../reference/configuration.
 | a recurring identity/plugin set across many tools | a group |
 | one route handled differently, standalone | a route (`authentication: replace_inherited` for identity) |
 | one delegation for most tools, exceptions for a few | a default (`tool: "*"` route or `defaults.tool`) + specific overrides |
+
+---
+
+## Choosing a method per request
+
+An `authentication:` list runs every resolver it names. When callers on one
+route present different credentials, an entry can choose its resolvers from the
+request instead:
+
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - oauth-client                     # always runs
+  - when: "exists(http.request_headers['x-workload-token'])"
+    do: [spiffe-svid]                # runs only when the condition holds
+  - first_applicable:
+      fills: subject
+      steps:
+        - when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
+          do: [maas-key-bearer]
+        - cluster-token              # unconditional, so it is the last branch
+```
+
+- **`when:`/`do:`** runs its `do:` resolvers in order when the condition holds,
+  and is skipped when it does not. An optional `id:` names it in the decision
+  log.
+- **`first_applicable:`** runs the first branch whose condition holds, and no
+  other. A branch is a `when:`/`do:` step, or an unconditional one: a resolver
+  name, `run(name)`, a `name:`/`config:` map, or `do:` without `when:`. The
+  loader warns about a branch after an unconditional one, since it can never
+  run. Groups do not nest.
+- **A `do:` item** is a resolver name, `run(name)`, or a `name:`/`config:` map.
+  `run(name)` is the spelling `authorization:` uses too, so a `when:`/`do:` step
+  can be copied between the two. In `authorization:`, a bare string is a rule,
+  not a resolver.
+
+A condition is an [APL predicate](../apl/apl-grammar.md#predicates) that reads
+only the request: `http.request_headers.*`, `http.authorization.scheme`,
+`http.authorization.credentials`, `http.path`, `http.method` and `http.host`.
+Any other key is a load error naming it. Conditions are evaluated before any
+resolver runs, so they never see an identity.
+
+What denies:
+
+| Code | When |
+|---|---|
+| `auth.condition_error` | a condition could not be evaluated, such as `http.method > 1`, or a header it reads arrives under two spellings; no later entry or branch runs |
+| `auth.unrecognized_credential` | a group has no branch that holds, even when other entries would run; a chosen branch's resolver declines the credential (its `prefix:` does not match); or every entry is a `when:` step and none holds |
+| `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
+| `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
+
+A decline in a chosen branch is final. Trying the next branch would let a
+resolver's prefix check overrule the policy's choice. To make a group optional,
+end it with an unconditional branch.
+
+`fills:` names a slot: `subject`, `client` or `caller_workload`. It does not
+select a branch or decide where a resolver writes; the resolver's `role:` does.
+The engine checks it by what the chosen branch's resolvers write. Two groups
+declaring the same `fills:` in one list, as a route inherits it, fail the load.
+The slot checks apply only to lists containing a group. A list without one
+behaves as before.
+
+Inheritance is unchanged. Entries append in `global → entity default → tags →
+route` order, `replace_inherited` drops what came before, and a group counts as
+one entry. The decision log records `authentication.branch_selected` with the
+chosen branch's `id:` (or its position), `authentication.no_branch_matched`, or
+`authentication.condition_error` with the key that failed. The audit logger
+writes them as `decision_notes`, and the OCSF sink as `aid.notes` under
+`unmapped`.
+
+[Recipe 15](#recipe-15-maas-api-keys-and-kubernetes-tokens-on-one-route) is a
+complete example.
 
 ---
 
@@ -566,7 +639,8 @@ denies as `auth.directory_unavailable`. In `prefix: "Bearer sk-oai-"`, the
 `Bearer` scheme is matched without case and removed. The `sk-oai-` prefix stays
 in the key sent to the directory. To accept several key populations on one
 route, configure a resolver for each prefix; nonmatching resolvers skip their
-directory lookup.
+directory lookup. To accept the key in more than one header, see
+[Recipe 15](#recipe-15-maas-api-keys-and-kubernetes-tokens-on-one-route).
 
 The presented key is not stored in `raw_credentials` for downstream forwarding.
 Use `secret.<name>` on an [assertion](../reference/assertions.md) to
@@ -1499,6 +1573,109 @@ depends on the host, and no host in this repository renders them.
 
 [RFC 7617]: https://datatracker.ietf.org/doc/html/rfc7617
 [RFC 7617 Section 4]: https://datatracker.ietf.org/doc/html/rfc7617#section-4
+
+### Recipe 15: MaaS API keys and Kubernetes tokens on one route
+
+RHOAI MaaS callers present an API key as a bearer token or in `x-api-key`, and
+cluster workloads present a Kubernetes token as a bearer token. A
+`first_applicable:` group sends each request to the one resolver its
+credential belongs to. See [Choosing a method per
+request](#choosing-a-method-per-request) for the rules.
+
+```yaml
+plugins:
+  - name: maas-key-bearer
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      credential:
+        kind: header
+        name: Authorization
+      prefix: "Bearer "
+      provider:
+        kind: http
+        url: "https://maas-api.example.com/internal/v1/api-keys/validate"
+        timeout_secs: 5
+      record_map:
+        subject:
+          id: username
+          roles: groups
+
+  - name: maas-key-header
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      credential:
+        kind: header
+        name: x-api-key
+      provider:
+        kind: http
+        url: "https://maas-api.example.com/internal/v1/api-keys/validate"
+        timeout_secs: 5
+      record_map:
+        subject:
+          id: username
+          roles: groups
+
+  - name: cluster-token
+    kind: identity/kubernetes-token-review
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      credential:
+        kind: header
+        name: Authorization
+      prefix: "Bearer "
+      api_server:
+        url: https://kubernetes.default.svc
+        reviewer_token:
+          kind: file
+          path: /var/run/secrets/kubernetes.io/serviceaccount/token
+      record_map:
+        subject:
+          id: username
+          roles: groups
+
+global:
+  authentication:
+    - first_applicable:
+        fills: subject
+        steps:
+          - id: bearer-key
+            when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
+            do: [maas-key-bearer]
+          - id: header-key
+            when: "exists(http.request_headers['x-api-key'])"
+            do: [maas-key-header]
+          - id: cluster
+            when: "http.authorization.scheme == 'bearer'"
+            do: [cluster-token]
+```
+
+| Request | Branch | Result |
+|---|---|---|
+| `Authorization: Bearer sk-oai-good` | `bearer-key` | allowed as the key's owner |
+| `Authorization: Bearer sk-oai-bad` | `bearer-key` | denied; TokenReview is not tried |
+| `Authorization: bearer   sk-oai-bad` | `bearer-key` | denied; the scheme is matched without case and the spaces are skipped, as the resolver's `prefix:` does |
+| a bad bearer API key and a valid `x-api-key` | `bearer-key` | denied; the bearer key wins by order |
+| `x-api-key: sk-oai-good`, no `Authorization` | `header-key` | allowed |
+| `Authorization: Bearer eyJ…` | `cluster` | TokenReview decides |
+| neither header, or `Authorization: Basic …` | none | `auth.unrecognized_credential`, naming `subject` |
+
+The two API key resolvers differ only in where they read the key. One resolver
+reading both headers would repeat the conditions' search in the plugin, and the
+two could drift. A bearer API key takes precedence over `x-api-key`, as MaaS
+specifies; any other bearer token yields to `x-api-key`, because TokenReview is
+the last branch.
+
+To admit a request with none of these credentials, end the group with an
+unconditional branch. Without one, the request is denied.
+
+Tested: `crates/ppe-apl-runtime/tests/conditional_authentication_e2e.rs` runs
+this table through `invoke_named` with scripted resolvers in place of the
+directory and the API server.
 
 ## Reading claims the way your IdP writes them
 
