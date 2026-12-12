@@ -198,7 +198,9 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
   response only for that bounded interval after freshness expires, and only
   for timeout, transport, upstream 5xx, overload, or open-circuit failures.
   Stale use reports `$cache: stale` and `$stale: true`. Volatile sources cannot
-  enable stale serving.
+  enable stale serving. A response the source refuses outright, such as a 403
+  or an unparseable 2xx, drops the cached answer, so a later outage cannot
+  serve what the source withdrew.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
   used responses make room, and one larger than `max_bytes` is not kept. The bytes
   counted are the values and their spare capacity, without map or allocator
