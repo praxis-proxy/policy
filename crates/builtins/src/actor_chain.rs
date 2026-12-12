@@ -12,9 +12,11 @@
 //! ```
 //!
 //! reads as alice delegated to `agent-a`, which delegated to `agent-b`, the
-//! current actor. The chain is as trustworthy as the issuer that signed the
-//! token: the resolver only reads it from a token whose signature, issuer and
-//! audience already verified, and takes it as presented. It never caps the
+//! current actor. The chain is as trustworthy as the issuer that vouched for
+//! the token: `identity/jwt` reads it only from a token whose signature, issuer
+//! and audience already verified, and `oauth/introspection` only from an active
+//! answer its issuer returned (RFC 8693 section 4.1 allows `act` there). Both
+//! take it as presented. It never caps the
 //! depth, since a clipped chain would read as shallower than it is and
 //! `delegation.depth` is what a policy gates on. A malformed `act` is refused
 //! instead, for the same reason: dropping it would make a delegated request

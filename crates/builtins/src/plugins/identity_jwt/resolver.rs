@@ -71,7 +71,7 @@ use praxis_policy_core::identity::credential::{CredentialLocation, ExtractionErr
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig, PluginMode};
 
-use crate::plugins::identity_jwt::actor_chain;
+use crate::actor_chain;
 use crate::plugins::identity_jwt::claim_map::JWT_MAPPING_PROFILE;
 use crate::plugins::identity_jwt::config::DpopMode;
 use crate::plugins::identity_jwt::config::{

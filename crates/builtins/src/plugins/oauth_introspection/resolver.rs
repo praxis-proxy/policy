@@ -29,6 +29,7 @@ use praxis_policy_core::plugin::PluginConfig;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::actor_chain;
 use crate::plugins::oauth_introspection::IntrospectionPlugin;
 use crate::plugins::oauth_introspection::cache::Answer;
 use crate::plugins::oauth_introspection::client::issuer_of;
@@ -246,8 +247,40 @@ impl HookHandler<IdentityHook> for IntrospectionPlugin {
         let mut updated = payload.clone();
         match &resolution.role {
             TokenRole::User => match resolution.mapper.map_subject(&answer.claims) {
-                Some(subject) => updated.subject = Some(subject),
+                Some(subject) => {
+                    // RFC 8693 section 4.1 allows `act` in an introspection
+                    // answer, so an exchanged opaque token carries its chain
+                    // here. Read it as `identity/jwt` does, refuse a malformed
+                    // one, and clear any chain an earlier resolver left.
+                    match actor_chain::read(
+                        &answer.claims,
+                        subject.id.as_deref(),
+                        chrono::Utc::now(),
+                    ) {
+                        Ok(chain) => updated.delegation = chain,
+                        Err(e) => {
+                            return PluginResult::deny(PluginViolation::new(
+                                "auth.mapping_failed",
+                                e.reason(),
+                            ));
+                        },
+                    }
+                    updated.subject = Some(subject);
+                },
                 None => return mapping_failed("subject"),
+            },
+            TokenRole::Client | TokenRole::CallerWorkload
+                if actor_chain::is_present(&answer.claims) =>
+            {
+                // Only a `user` answer carries a delegation chain. Mapping a
+                // client or workload from an answer that names an actor would
+                // let a delegated call pass as direct.
+                return PluginResult::deny(PluginViolation::new(
+                    "auth.mapping_failed",
+                    "the introspection answer carries an `act` claim, which only a `role: user` \
+                     resolver reads as a delegation chain. Resolve it with `role: user`, or \
+                     present a token without `act`",
+                ));
             },
             TokenRole::Client => match resolution.mapper.map_client(&answer.claims) {
                 Some(client) => updated.client = Some(client),
@@ -367,6 +400,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use praxis_policy_core::extensions::DelegationExtension;
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::identity::{HOOK_IDENTITY_RESOLVE, TokenSource};
     use praxis_policy_core::revocation::{
@@ -483,6 +517,76 @@ mod tests {
             "client_id"
         );
         assert!(identity.subject.is_none(), "only the configured slot");
+    }
+
+    async fn resolve_opaque(
+        identity: serde_json::Value,
+        body: &serde_json::Value,
+        payload: IdentityPayload,
+    ) -> PluginResult<IdentityPayload> {
+        let plugin = resolver(identity, json!({}));
+        resolve(&plugin, &payload, &answering(body)).await
+    }
+
+    fn bearer_opaque() -> IdentityPayload {
+        presenting(Some(&format!("Bearer {OPAQUE}")))
+    }
+
+    #[tokio::test]
+    async fn an_act_claim_in_the_answer_becomes_the_delegation_chain() {
+        let body = json!({
+            "active": true, "sub": "alice",
+            "act": { "sub": "agent-b", "act": { "sub": "agent-a" } },
+        });
+
+        let result = resolve_opaque(json!({}), &body, bearer_opaque()).await;
+
+        let chain = resolved(&result)
+            .delegation
+            .as_ref()
+            .expect("an exchanged opaque token is delegated");
+        assert!(chain.delegated);
+        assert_eq!(chain.depth, 2);
+        assert_eq!(chain.origin_subject_id.as_deref(), Some("alice"));
+        assert_eq!(chain.actor_subject_id.as_deref(), Some("agent-b"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_act_clears_an_earlier_chain() {
+        let mut payload = bearer_opaque();
+        payload.delegation = Some(DelegationExtension {
+            delegated: true,
+            depth: 1,
+            actor_subject_id: Some("trusted-agent".to_owned()),
+            origin_subject_id: Some("bob".to_owned()),
+            ..Default::default()
+        });
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(json!({}), &body, payload).await;
+
+        assert!(
+            resolved(&result).delegation.is_none(),
+            "an earlier resolver's chain must not describe alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_act_in_the_answer_denies() {
+        let body = json!({ "active": true, "sub": "alice", "act": "agent-b" });
+
+        let result = resolve_opaque(json!({}), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.mapping_failed");
+    }
+
+    #[tokio::test]
+    async fn a_client_answer_carrying_act_denies() {
+        let body = json!({ "active": true, "client_id": "agent-7", "act": { "sub": "x" } });
+
+        let result = resolve_opaque(json!({ "role": "client" }), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.mapping_failed");
     }
 
     #[tokio::test]

@@ -111,8 +111,9 @@ the earlier `act` inside its own:
 { "sub": "alice", "act": { "sub": "agent-b", "act": { "sub": "agent-a" } } }
 ```
 
-A `role: user` `identity/jwt` resolver reads that nesting into the delegation
-chain, so `delegation.*` predicates see the chain the token carries. Alice
+A `role: user` `identity/jwt` or `oauth/introspection` resolver reads that
+nesting into the delegation chain, from the verified token or from the
+introspection answer (RFC 8693 section 4.1 allows `act` there too), so `delegation.*` predicates see the chain the token carries. Alice
 delegated to `agent-a`, which delegated to `agent-b`. `require(!delegated)`
 refuses any token that carries `act`, and
 `require(delegation.actor_subject_id == "agent-b")` refuses any other current
@@ -128,8 +129,9 @@ access control to consider.
 | `delegation.age_seconds` | seconds since the token's `iat`, `0` without one |
 
 The chain is trusted as presented: it is as trustworthy as the issuer, because
-the resolver reads it only from a token whose signature, issuer and audience
-verified. Depth is never capped, since a clipped chain would read shallower than
+`identity/jwt` reads it only from a token whose signature, issuer and audience
+verified, and `oauth/introspection` only from an active answer its issuer
+returned. Depth is never capped, since a clipped chain would read shallower than
 it is. A malformed `act` (not an object, or an object without a non-empty string
 `sub`) denies the request with `auth.mapping_failed` instead of being ignored,
 so a delegated call cannot pass as direct; a JSON `null` counts as absent. An
@@ -167,6 +169,12 @@ A few details matter when writing rules against these attributes:
 Only a `role: user` resolver reads `act`. A `client` or `caller_workload` token
 that carries `act` is denied with `auth.mapping_failed` rather than read with
 `delegated` false.
+
+A `role: user` resolver that sets the subject also owns its delegation. A token
+or answer without `act` clears a chain an earlier resolver left. So do
+`identity/api-key`, `identity/basic` and `identity/kubernetes-token-review`,
+whose credentials never carry `act`, so the chain cannot outlive the subject it
+described.
 
 ## Multiple sources
 
