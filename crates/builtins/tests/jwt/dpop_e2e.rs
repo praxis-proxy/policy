@@ -1294,29 +1294,28 @@ async fn a_failed_verification_records_nothing() {
     );
 }
 
+/// Only `sequential` can refuse a token. `transform` would let a refused
+/// token through without an identity, so every other mode fails at load, with
+/// `DPoP` or without.
 #[test]
-fn dpop_in_a_mode_that_does_not_keep_context_fails_at_load() {
+fn a_resolver_in_a_mode_that_cannot_refuse_fails_at_load() {
     for mode in [
+        PluginMode::Transform,
         PluginMode::Audit,
         PluginMode::Concurrent,
         PluginMode::FireAndForget,
     ] {
-        let mut cfg = required();
-        cfg.mode = mode;
-        let Err(e) = JwtIdentityResolver::new(cfg) else {
-            panic!("DPoP in mode {mode} must not load")
-        };
-        assert!(e.to_string().contains(&format!("mode {mode}")), "{e}");
-
-        let mut off = plugin_config(json!({}));
-        off.mode = mode;
-        JwtIdentityResolver::new(off).expect("without DPoP any mode loads");
+        for mut cfg in [required(), plugin_config(json!({}))] {
+            cfg.mode = mode;
+            let Err(e) = JwtIdentityResolver::new(cfg) else {
+                panic!("mode {mode} must not load")
+            };
+            assert!(e.to_string().contains(&format!("mode {mode}")), "{e}");
+        }
     }
-    for mode in [PluginMode::Sequential, PluginMode::Transform] {
-        let mut cfg = required();
-        cfg.mode = mode;
-        JwtIdentityResolver::new(cfg).expect("a serial mode keeps the record");
-    }
+    let mut cfg = required();
+    cfg.mode = PluginMode::Sequential;
+    JwtIdentityResolver::new(cfg).expect("sequential loads and keeps the record");
 }
 
 // -----------------------------------------------------------------------------

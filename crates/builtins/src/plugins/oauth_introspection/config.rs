@@ -90,9 +90,15 @@ pub struct IdentitySettings {
     #[serde(default)]
     pub claims: ClaimsOverrides,
 
-    /// When set, the response's `aud` must name at least one of these.
+    /// The response's `aud` must name at least one of these. Required unless
+    /// [`skip_audience_validation`](Self::skip_audience_validation) is set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audiences: Vec<String>,
+
+    /// Accept an answer whatever its `aud`, for an issuer that omits it.
+    /// Setting this together with `audiences` is refused.
+    #[serde(default)]
+    pub skip_audience_validation: bool,
 
     /// Clock-skew tolerance for `exp` and `nbf`, in seconds. Default 0.
     #[serde(default)]
