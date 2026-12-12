@@ -1105,7 +1105,7 @@ routes:
 async fn llm_route_enforces_completion_constraints() {
     let mgr = gpt4_route_engine().await;
 
-    let answer = |stop: StopReason, total: u32| {
+    let answer = |stop: StopReason, total: u32, reasoning: Option<u32>| {
         let mgr = Arc::clone(&mgr);
         let mut ext = llm_ext(None, &[]);
         ext.meta = Some(Arc::new(meta_for_entity("llm", "gpt-4o")));
@@ -1115,6 +1115,7 @@ async fn llm_route_enforces_completion_constraints() {
                 input_tokens: total / 2,
                 output_tokens: total - total / 2,
                 total_tokens: total,
+                reasoning_tokens: reasoning,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1128,17 +1129,84 @@ async fn llm_route_enforces_completion_constraints() {
     };
 
     assert!(
-        answer(StopReason::End, 1000).await,
+        answer(StopReason::End, 1000, None).await,
         "a completion breaking no rule passes"
     );
     assert!(
-        !answer(StopReason::MaxTokens, 1000).await,
+        !answer(StopReason::MaxTokens, 1000, None).await,
         "a completion stopped at the token limit must deny"
     );
     assert!(
-        !answer(StopReason::End, 30000).await,
+        !answer(StopReason::End, 30000, None).await,
         "a completion over 20000 total tokens must deny"
     );
+    assert!(
+        answer(StopReason::End, 15000, Some(8000)).await,
+        "a completion at the reasoning cap passes"
+    );
+    assert!(
+        !answer(StopReason::End, 15000, Some(8001)).await,
+        "a completion over 8000 reasoning tokens must deny"
+    );
+}
+
+#[tokio::test]
+async fn llm_route_reads_the_token_breakdown_keys_and_their_aliases() {
+    for (key, cached) in [
+        ("llm.output.tokens.cached_input", true),
+        ("completion.tokens.cached_input", true),
+        ("llm.output.tokens.reasoning", false),
+        ("completion.tokens.reasoning", false),
+    ] {
+        let mgr = build_manager_with_visitor(&format!(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - llm: gpt-4
+    authorization:
+      post_invocation:
+        - "{key} > 10: deny"
+        - "exists({key}) & {key} == 0: deny"
+"#
+        ))
+        .await;
+        let allowed = |count: Option<u32>| {
+            let mgr = Arc::clone(&mgr);
+            let mut ext = llm_ext(None, &[]);
+            ext.completion = Some(Arc::new(CompletionExtension {
+                tokens: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    total_tokens: 150,
+                    cached_input_tokens: count.filter(|_| cached),
+                    reasoning_tokens: count.filter(|_| !cached),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            async move {
+                let (r, _bg) = mgr
+                    .invoke_named::<CmfHook>("cmf.llm_output", cmf_payload("answer"), ext, None)
+                    .await;
+                r.continue_processing
+            }
+        };
+
+        assert!(allowed(Some(10)).await, "{key}: a count at the cap passes");
+        assert!(
+            !allowed(Some(11)).await,
+            "{key}: a count over the cap must deny"
+        );
+        assert!(
+            allowed(None).await,
+            "{key}: an unreported count is absent, so neither rule fires"
+        );
+        assert!(
+            !allowed(Some(0)).await,
+            "{key}: a reported zero is present, unlike an unreported count"
+        );
+    }
 }
 
 #[tokio::test]

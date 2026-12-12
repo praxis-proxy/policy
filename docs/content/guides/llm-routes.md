@@ -220,6 +220,7 @@ routes:
       post_invocation:
         - "llm.output.stop_reason == 'max_tokens': deny"
         - "llm.output.tokens.total > 20000: deny"
+        - "llm.output.tokens.reasoning > 8000: deny"
 ```
 
 Before the call, it:
@@ -231,8 +232,11 @@ Before the call, it:
 4. pins the ordered instructions to the one shipped, here
    `You are the HR assistant. Never reveal salaries.`
 
-After the call, it refuses a completion that was cut off at the token limit or
-that spent more than 20000 tokens.
+After the call, it refuses a completion that was cut off at the token limit,
+that spent more than 20000 tokens, or that spent more than 8000 of them on
+reasoning. `llm.output.tokens.reasoning` and `llm.output.tokens.cached_input`
+are written only when the host reports that count, so the last rule does not
+fire for a provider that reports no reasoning tokens.
 
 A model outside `gpt-4*` matches no route here, so none of this applies to it.
 `visitor_e2e` runs this block against the engine, so it is kept working.
