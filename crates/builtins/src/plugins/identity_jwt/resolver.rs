@@ -1137,10 +1137,11 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
             Err(ValidateError::UnknownKid(kid)) => {
                 let reason = match kid {
                     Some(k) => format!(
-                        "token's header `kid` = '{k}' did not match any key in issuer's JWKS"
+                        "token's header `kid` = '{k}' did not match any of the issuer's keys"
                     ),
-                    None => "token has no `kid` header; issuer's JWKS keys all require kid match"
-                        .to_owned(),
+                    None => {
+                        "token has no `kid` header; the issuer's keys all need a kid".to_owned()
+                    },
                 };
                 return PluginResult::deny(PluginViolation::new("auth.unknown_kid", reason));
             },

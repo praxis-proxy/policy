@@ -816,7 +816,7 @@ Omitting `scheme_prefix` deliberately produces the bare `X-API-Key` value.
 | `secret_path_template` | Required logical KV path. `{{identity}}` is mandatory when any caller-scoped auth entry is configured. Do not include the KV v2 `data/` segment. |
 | `secret_field` | String field containing the downstream credential; default `token`. |
 | `outbound_header` | Header used by the downstream transport; default `Authorization`. |
-| `scheme_prefix` | Optional exact prefix the host prepends when constructing the outbound header value, such as `"token "` or `"Bearer "`. Unset means bare. |
+| `scheme_prefix` | Optional exact prefix the host prepends when constructing the outbound header value, such as `"token "` or `"Bearer "`. Unset means bare. A control character fails the load. |
 | `timeout_seconds` | Timeout for each Vault request; default `5`. |
 | `insecure_http` | Permit `http://` for development; default `false`. |
 | `auth.<subject>` | One entry for each allowed `user`, `client`, `caller_workload`, or `this_workload` subject. Missing entries deny. |
@@ -830,12 +830,11 @@ Omitting `scheme_prefix` deliberately produces the bare `X-API-Key` value.
 | `cache.max_entries` | Maximum entries when enabled; default `10000`. |
 
 > **Praxis host compatibility:** `RawDelegatedToken` carries the exact
-> `outbound_prefix`, and this repository's reference host honors it. The
-> separately maintained Praxis proxy filter currently hard-codes `Bearer`
-> followed by a space when attaching delegated tokens. Bare values and prefixes
-> such as `token` followed by a space are therefore deferred until that consumer
-> reads `outbound_prefix`; do not deploy those configurations through the
-> Praxis filter yet.
+> `outbound_prefix`, set from `scheme_prefix` by both `delegator/vault` and
+> `delegator/oauth`. This repository's reference host and the Praxis policy
+> filter from Praxis v0.8.0 write it in front of the token. Earlier Praxis
+> releases always write `Bearer` followed by a space, so bare values and other
+> schemes such as `token` need Praxis v0.8.0 or later.
 
 #### Vault delegation denial codes
 

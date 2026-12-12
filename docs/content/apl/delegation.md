@@ -52,11 +52,21 @@ plugins:
         kind: file
         path: /etc/ppe-secrets/client-secret
       default_outbound_header: "Authorization"
+      scheme_prefix: "Bearer "
 ```
 
 It exchanges the caller's inbound token for one scoped to `audience` with the
 requested `permissions`, and attaches it to the outbound request. The result
 populates delegation attributes that later rules read.
+
+The host writes `scheme_prefix` and then the minted token into
+`default_outbound_header`. The default, `"Bearer "`, is the
+[RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750#section-2.1)
+presentation. Set `""` for a downstream that reads the bare token, such as an
+`X-Api-Key` header, or another scheme followed by its space, such as
+`"token "`. A prefix containing a control character fails the load. Unlike
+`delegator/vault`, where an unset `scheme_prefix` sends the credential bare,
+an unset prefix here keeps `Bearer `.
 
 The bundled `delegator/vault` plugin resolves an existing PAT or API key from
 Vault KV v2 instead of minting an OAuth token. It requires
