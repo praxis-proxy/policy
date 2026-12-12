@@ -4739,7 +4739,16 @@ impl PolicyEngine {
             return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
         }
 
-        let mut plan = AuthenticationPlan::default();
+        // A list with a group checks every resolver's slots; one with only
+        // `when:`/`do:` steps keeps a plain list's behaviour.
+        let mut plan = if folded
+            .iter()
+            .any(|entry| matches!(entry, AuthenticationEntry::FirstApplicable(_)))
+        {
+            AuthenticationPlan::guarding_slots()
+        } else {
+            AuthenticationPlan::default()
+        };
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {

@@ -6,8 +6,8 @@
 // `identity.resolve`.
 //
 // The resolvers are scripted. Each records that it ran and does what its
-// `config.outcome` says: fill `subject` with its own name, decline the
-// credential, or deny it. Which resolver runs is decided by the request's
+// `config.outcome` says: fill `subject` (or `client`) with its own name,
+// decline the credential, or deny it. Which resolver runs is decided by the request's
 // headers through the entries' conditions, which is what these tests check.
 
 #![allow(
@@ -30,7 +30,9 @@ use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
 use praxis_policy_core::executor::PipelineResult;
-use praxis_policy_core::extensions::{HttpExtension, MetaExtension, SubjectExtension};
+use praxis_policy_core::extensions::{
+    ClientExtension, HttpExtension, MetaExtension, SubjectExtension,
+};
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -75,6 +77,12 @@ impl HookHandler<IdentityHook> for ScriptedResolver {
         let mut updated = payload.clone();
         match outcome {
             "decline" => updated.mark_credential_declined(),
+            "client" => {
+                updated.client = Some(ClientExtension {
+                    client_id: self.cfg.name.clone(),
+                    ..Default::default()
+                });
+            },
             "deny" => {
                 return PluginResult::deny(PluginViolation::new(
                     "auth.key_unknown",
@@ -123,6 +131,7 @@ fn config(entries: &str) -> String {
         ("token-review", "subject"),
         ("decliner", "decline"),
         ("fallback", "subject"),
+        ("client-key", "client"),
     ] {
         if !entries.contains(name) {
             continue;
@@ -457,4 +466,128 @@ async fn conditional_entries_run_without_the_apl_runtime() {
 
     assert_eq!(denial(&result), None);
     assert_eq!(ran(&ledger), ["header-key"]);
+}
+
+#[tokio::test]
+async fn a_slot_filled_twice_in_a_list_with_a_group_is_a_collision() {
+    // Before the group: its branch would replace `fallback`'s subject, so it
+    // is refused before its resolver runs. After the group: `fallback`
+    // replaces the subject the branch filled.
+    for (entries, expected_ran, reason) in [
+        (
+            format!("      - fallback\n{}", maas("good-sk-key")),
+            &["fallback"][..],
+            "`subject` was already filled when branch `header` of the `first_applicable:` group \
+             at entry 1",
+        ),
+        (
+            format!("{}      - fallback\n", maas("good-sk-key")),
+            &["header-key", "fallback"][..],
+            "`fallback` replaced the `subject` an earlier resolver filled",
+        ),
+    ] {
+        let (mgr, ledger) = engine(&entries).await;
+
+        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+
+        assert_eq!(denial(&result), Some("auth.slot_collision"), "{entries}");
+        assert!(
+            result.violation.as_ref().unwrap().reason.contains(reason),
+            "{:?}",
+            result.violation
+        );
+        assert_eq!(ran(&ledger), expected_ran, "{entries}");
+    }
+}
+
+#[tokio::test]
+async fn a_branch_that_leaves_its_groups_slot_empty_is_denied_as_unfilled() {
+    let (mgr, ledger) = engine(
+        "      - first_applicable:
+          fills: subject
+          steps:
+            - id: wrong-slot
+              do: [client-key]
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[]).await;
+
+    assert_eq!(denial(&result), Some("auth.slot_unfilled"));
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("branch `wrong-slot` of the `first_applicable:` group at entry 0 finished without filling `subject`"),
+        "{:?}",
+        result.violation
+    );
+    assert_eq!(ran(&ledger), ["client-key"]);
+}
+
+#[tokio::test]
+async fn resolvers_filling_different_slots_beside_a_group_pass() {
+    // A plain entry beside the group, and a branch running two resolvers whose
+    // first fills the group's slot: `fills:` is checked once the branch ends.
+    for entries in [
+        format!("{}      - client-key\n", maas("good-sk-key")),
+        "      - first_applicable:
+          fills: subject
+          steps:
+            - do: [header-key, client-key]
+"
+        .to_owned(),
+    ] {
+        let (mgr, ledger) = engine(&entries).await;
+
+        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+
+        assert_eq!(denial(&result), None, "{entries}");
+        assert_eq!(ran(&ledger), ["header-key", "client-key"], "{entries}");
+        assert_eq!(subject(&result).as_deref(), Some("header-key"), "{entries}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_without_a_group_keeps_its_slot_collisions() {
+    let (mgr, ledger) = engine(
+        "      - fallback
+      - when: \"exists(http.request_headers['x-api-key'])\"
+        do: [header-key]
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+
+    assert_eq!(
+        denial(&result),
+        None,
+        "plain and `when:` lists are not checked"
+    );
+    assert_eq!(ran(&ledger), ["fallback", "header-key"]);
+}
+
+#[test]
+fn two_groups_declaring_the_same_slot_fail_the_load() {
+    let entries = format!("{}{}", maas("good-sk-key"), maas("bad-sk-key"));
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory(
+        "scripted",
+        Box::new(ScriptedFactory(Arc::new(Mutex::new(Vec::new())))),
+    );
+
+    let error = mgr
+        .load_config_yaml(&config(&entries))
+        .expect_err("two groups promise `subject`")
+        .to_string();
+
+    assert!(
+        error.contains("route tool:get_weather:")
+            && error.contains("two `first_applicable:` groups declaring `fills: subject`"),
+        "{error}"
+    );
 }

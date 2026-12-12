@@ -2946,7 +2946,43 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
         validate_rate_limits(config)?;
         validate_revocation(config)?;
     }
+    validate_group_fills(config)?;
 
+    Ok(())
+}
+
+/// Refuse an `authentication:` list, as a route inherits it, holding two
+/// `first_applicable:` groups that declare the same `fills:`. Each group
+/// promises to fill the slot, and a list with a group fills each slot from one
+/// resolver, so the second group could only ever collide with the first.
+fn validate_group_fills(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    let lists = std::iter::once(("the global".to_owned(), None)).chain(
+        config.routes.iter().enumerate().map(|(i, route)| {
+            (
+                format!("route {}:", route_display_name(route, i)),
+                Some(route),
+            )
+        }),
+    );
+    for (label, route) in lists {
+        let mut declared: Vec<crate::identity::IdentitySlot> = Vec::new();
+        for entry in fold_authentication_layers(authentication_layers(config, route)) {
+            let crate::identity::AuthenticationEntry::FirstApplicable(group) = entry else {
+                continue;
+            };
+            let Some(fills) = group.fills else {
+                continue;
+            };
+            if declared.contains(&fills) {
+                return Err(config_error(format!(
+                    "{label} `authentication:` list has two `first_applicable:` groups declaring \
+                     `fills: {}`; one group fills each slot",
+                    fills.as_str()
+                )));
+            }
+            declared.push(fills);
+        }
+    }
     Ok(())
 }
 

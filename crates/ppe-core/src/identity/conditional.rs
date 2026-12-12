@@ -15,6 +15,12 @@
 // chosen, its resolver's prefix decline ends the request rather than passing
 // the credential on, because the policy already decided which resolver the
 // credential belongs to.
+//
+// A list containing a group also runs each resolver behind `SlotGuard`, which
+// checks what the resolver did to the payload rather than what its config
+// says it will do: no resolver may replace a slot an earlier one filled, and a
+// chosen branch must fill its group's `fills:` slot. The engine reads no
+// plugin's config to enforce either.
 
 use std::sync::Arc;
 
@@ -37,6 +43,17 @@ pub const VIOLATION_UNRECOGNIZED_CREDENTIAL: &str = "auth.unrecognized_credentia
 
 /// The denial when an `authentication:` condition cannot be evaluated.
 pub const VIOLATION_CONDITION_ERROR: &str = "auth.condition_error";
+
+/// The denial, in a list containing a `first_applicable:` group, when a
+/// resolver replaces a slot an earlier resolver filled, or a group runs while
+/// the slot its `fills:` names is already filled. Two resolvers wrote one
+/// slot, which is a configuration fault rather than a bad credential.
+pub const VIOLATION_SLOT_COLLISION: &str = "auth.slot_collision";
+
+/// The denial when a chosen `first_applicable:` branch finishes without
+/// filling the slot its group's `fills:` names. The branch's resolvers write
+/// other slots, which is a configuration fault rather than a bad credential.
+pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 
 /// Write the request attributes an `authentication:` condition may read: the
 /// request line's method, path and host, every request header under
@@ -108,6 +125,9 @@ fn condition_holds(
 #[derive(Default)]
 pub(crate) struct AuthenticationPlan {
     units: Vec<Unit>,
+    /// Whether every resolver runs behind a [`SlotGuard`]: set for a list
+    /// containing a group, so a plain list keeps its behaviour.
+    guards_slots: bool,
 }
 
 enum Unit {
@@ -131,7 +151,8 @@ pub(crate) struct PlanBranch {
 }
 
 impl PlanBranch {
-    /// A branch running `entries`, whose declines become final.
+    /// A branch running `entries`. [`AuthenticationPlan::push_group`] makes
+    /// their declines final and guards their slots.
     pub(crate) fn new(
         id: Option<String>,
         condition: Option<AuthenticationCondition>,
@@ -140,7 +161,7 @@ impl PlanBranch {
         Self {
             id,
             condition,
-            entries: entries.into_iter().map(final_decline).collect(),
+            entries,
         }
     }
 }
@@ -159,8 +180,18 @@ pub(crate) struct Refusal {
 }
 
 impl AuthenticationPlan {
+    /// An empty plan for a list containing a `first_applicable:` group, whose
+    /// resolvers all run behind a [`SlotGuard`].
+    pub(crate) fn guarding_slots() -> Self {
+        Self {
+            units: Vec::new(),
+            guards_slots: true,
+        }
+    }
+
     /// Append resolvers that run on every request.
     pub(crate) fn push_always(&mut self, entries: Vec<HookEntry>) {
+        let entries = self.guarded(entries);
         self.units.push(Unit::Always(entries));
     }
 
@@ -171,6 +202,7 @@ impl AuthenticationPlan {
         condition: AuthenticationCondition,
         entries: Vec<HookEntry>,
     ) {
+        let entries = self.guarded(entries);
         self.units.push(Unit::When {
             id,
             condition,
@@ -178,9 +210,49 @@ impl AuthenticationPlan {
         });
     }
 
-    /// Append a `first_applicable:` group.
+    /// Append a `first_applicable:` group. Its resolvers' declines are final,
+    /// and with `fills:` the first resolver of each branch checks the slot is
+    /// still empty and the last checks the branch filled it.
     pub(crate) fn push_group(&mut self, fills: Option<IdentitySlot>, branches: Vec<PlanBranch>) {
+        let index = self.units.len();
+        let branches = branches
+            .into_iter()
+            .enumerate()
+            .map(|(position, branch)| {
+                let label = format!(
+                    "branch `{}` of the `first_applicable:` group at entry {index}",
+                    branch_label(&branch, position)
+                );
+                let last = branch.entries.len().saturating_sub(1);
+                let entries = branch
+                    .entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, entry)| {
+                        let fills = fills.map(|slot| BranchFills {
+                            slot,
+                            branch: label.clone(),
+                            opens: i == 0,
+                            closes: i == last,
+                        });
+                        slot_guard(final_decline(entry), fills)
+                    })
+                    .collect();
+                PlanBranch { entries, ..branch }
+            })
+            .collect();
         self.units.push(Unit::Group { fills, branches });
+    }
+
+    /// `entries` behind a [`SlotGuard`] when the plan guards slots.
+    fn guarded(&self, entries: Vec<HookEntry>) -> Vec<HookEntry> {
+        if !self.guards_slots {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .map(|entry| slot_guard(entry, None))
+            .collect()
     }
 
     /// The resolvers this request runs, in order.
@@ -402,6 +474,134 @@ impl AnyHookHandler for FinalDecline {
     fn hook_type_name(&self) -> &'static str {
         self.inner.hook_type_name()
     }
+}
+
+/// `entry`, with its handler behind a [`SlotGuard`].
+fn slot_guard(entry: HookEntry, fills: Option<BranchFills>) -> HookEntry {
+    let resolver = entry.plugin_ref.name().to_owned();
+    HookEntry {
+        plugin_ref: entry.plugin_ref,
+        handler: Arc::new(SlotGuard {
+            inner: entry.handler,
+            resolver,
+            fills,
+        }),
+    }
+}
+
+/// The `fills:` check a resolver makes when it runs in a group branch.
+struct BranchFills {
+    /// The slot the group declares.
+    slot: IdentitySlot,
+    /// The branch, as a denial names it.
+    branch: String,
+    /// The branch's first resolver checks the slot is still empty.
+    opens: bool,
+    /// The branch's last resolver checks the branch filled it.
+    closes: bool,
+}
+
+/// A resolver in a list containing a group, checked by what it did to the
+/// payload: it denies with `auth.slot_collision` when the resolver replaces a
+/// slot an earlier resolver filled. In a branch of a group declaring
+/// `fills:`, the branch's first resolver also denies `auth.slot_collision`
+/// when the slot is already filled, since the branch could only replace it,
+/// and the last denies `auth.slot_unfilled` when the branch left it empty.
+struct SlotGuard {
+    inner: Arc<dyn AnyHookHandler>,
+    resolver: String,
+    fills: Option<BranchFills>,
+}
+
+#[async_trait::async_trait]
+impl AnyHookHandler for SlotGuard {
+    async fn invoke(
+        &self,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+        ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+        let Some(before) = payload.as_any().downcast_ref::<IdentityPayload>() else {
+            return self.inner.invoke(payload, extensions, ctx).await;
+        };
+        if let Some(fills) = self.fills.as_ref().filter(|f| f.opens)
+            && before.fills(fills.slot)
+        {
+            return Ok(slot_denial(
+                VIOLATION_SLOT_COLLISION,
+                format!(
+                    "`{slot}` was already filled when {branch}, which declares `fills: {slot}`, \
+                     ran",
+                    slot = fills.slot.as_str(),
+                    branch = fills.branch,
+                ),
+            ));
+        }
+        let result = self.inner.invoke(payload, extensions, ctx).await?;
+        let erased = match result.downcast::<ErasedResultFields>() {
+            Ok(erased) => erased,
+            Err(other) => return Ok(other),
+        };
+        if !erased.continue_processing {
+            return Ok(erased);
+        }
+        let fault = {
+            let after = erased
+                .modified_payload
+                .as_ref()
+                .and_then(|p| p.as_any().downcast_ref::<IdentityPayload>())
+                .unwrap_or(before);
+            if let Some(slot) = before.slots_replaced_by(after).first() {
+                Some((
+                    VIOLATION_SLOT_COLLISION,
+                    format!(
+                        "`{}` replaced the `{}` an earlier resolver filled",
+                        self.resolver,
+                        slot.as_str()
+                    ),
+                ))
+            } else {
+                self.fills
+                    .as_ref()
+                    .filter(|f| f.closes && !after.fills(f.slot))
+                    .map(|f| {
+                        (
+                            VIOLATION_SLOT_UNFILLED,
+                            format!(
+                                "{} finished without filling `{}`, which its group declares",
+                                f.branch,
+                                f.slot.as_str()
+                            ),
+                        )
+                    })
+            }
+        };
+        match fault {
+            Some((code, reason)) => Ok(slot_denial(code, reason)),
+            None => Ok(erased),
+        }
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
+    }
+}
+
+/// A denial for a slot rule, logged since it is a configuration fault an
+/// operator fixes rather than a credential a caller retries.
+fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Send + Sync> {
+    tracing::warn!(
+        code,
+        reason = %reason,
+        "an authentication list with a first_applicable group broke a slot rule, so the \
+         request is denied",
+    );
+    Box::new(ErasedResultFields {
+        continue_processing: false,
+        modified_payload: None,
+        modified_extensions: None,
+        violation: Some(PluginViolation::new(code, reason)),
+    })
 }
 
 #[cfg(test)]
