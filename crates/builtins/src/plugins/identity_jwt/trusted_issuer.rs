@@ -27,7 +27,7 @@ use crate::plugins::identity_jwt::discovery_refresh::DiscoveryState;
 ///   - `fallback`: a single key for the kid-less case. Populated
 ///     for inline sources (`Pem`/`PemFile`/`Jwk`/`Secret`) which
 ///     have no JWKS context. JWKS-sourced `KeyStores` leave this
-///     `None` — every JWKS key carries a `kid` by spec. An inline
+///     `None`; every JWKS key carries a `kid` by spec. An inline
 ///     JWK that names its own `kid` also serves tokens carrying
 ///     exactly that `kid`.
 ///
@@ -149,7 +149,9 @@ impl KeyStore {
     /// attacker who controls JWKS body order could downgrade a
     /// kid'd token to a fallback key. The kid'ed lookup is exact;
     /// only kid-absent tokens, and tokens naming the fallback's own
-    /// `kid`, may use the fallback.
+    /// `kid`, may use the fallback. No constructor fills both
+    /// `by_kid` and `fallback`, so the fallback arm never shadows a
+    /// `by_kid` entry.
     pub fn select(&self, kid: Option<&str>) -> Option<&DecodingKey> {
         match kid {
             Some(k) if self.fallback_kid.as_deref() == Some(k) => self.fallback.as_ref(),
