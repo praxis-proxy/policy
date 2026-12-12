@@ -232,10 +232,11 @@ top-level claims.
 > for a three-hop delegation. A depth limit is a best-effort guard, not a hop
 > limit. Enforce a hard limit at the STS that mints the tokens.
 
-A depth limit is a secondary guard under that warning:
+A depth limit is a secondary guard under that warning. A direct call has no
+`delegation.depth`, so the `!delegated` guard keeps it from being refused:
 
 ```text
-require(delegation.depth <= 1)
+require(!delegated | delegation.depth <= 1)
 ```
 
 ## Pipeline integration

@@ -187,7 +187,7 @@ require(a, b)                     # deny unless both: !(a & b)
 require(a | b)                    # deny unless either: !(a | b)
 require(!delegated)
 require(delegation.actor_subject_id == "agent-a")
-require(delegation.depth < 3)    # best-effort, see the note below
+require(!delegated | delegation.depth < 3)  # best-effort, see below
 require(a) & b                    # equivalent to !a & b
 ```
 
@@ -196,7 +196,8 @@ require(a) & b                    # equivalent to !a & b
 > be considered in access control decisions. It reflects only what the issuing
 > STS chose to nest, so it can understate the real chain and is never
 > overstated. A depth limit is a best-effort guard, not a hop limit. Enforce a
-> hard limit at the STS that mints the tokens.
+> hard limit at the STS that mints the tokens. A direct call has no
+> `delegation.depth`, so guard the limit with `!delegated` or it refuses them.
 
 Commas inside `require(...)` are conjunctions and have the lowest precedence.
 For example, `require(a, b | c)` is equivalent to `!(a & (b | c))`.

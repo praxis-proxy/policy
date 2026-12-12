@@ -113,7 +113,8 @@ the earlier `act` inside its own:
 
 A `role: user` `identity/jwt` or `oauth/introspection` resolver reads that
 nesting into the delegation chain, from the verified token or from the
-introspection answer (RFC 8693 section 4.1 allows `act` there too), so `delegation.*` predicates see the chain the token carries. Alice
+introspection answer (RFC 8693 section 4.1 allows `act` there too), so
+`delegation.*` predicates see the chain the token carries. Alice
 delegated to `agent-a`, which delegated to `agent-b`. `require(!delegated)`
 refuses any token that carries `act`, and
 `require(delegation.actor_subject_id == "agent-b")` refuses any other current
@@ -123,7 +124,7 @@ access control to consider.
 | Attribute | Value for the token above |
 |-----------|---------------------------|
 | `delegation.depth` | `2`, one per `act` object |
-| `delegated` | `true`; `false` when the token has no `act` |
+| `delegated` | `true`; absent when the token has no `act`, so `!delegated` holds |
 | `delegation.origin_subject_id` | the resolved subject id (`alice`) |
 | `delegation.actor_subject_id` | the outermost `act.sub` (`agent-b`), the current actor |
 | `delegation.age_seconds` | seconds since the token's `iat`, `0` without one |
@@ -134,8 +135,12 @@ verified, and `oauth/introspection` only from an active answer its issuer
 returned. Depth is never capped, since a clipped chain would read shallower than
 it is. A malformed `act` (not an object, or an object without a non-empty string
 `sub`) denies the request with `auth.mapping_failed` instead of being ignored,
-so a delegated call cannot pass as direct; a JSON `null` counts as absent. An
-issuer that never writes `act` leaves `delegation.depth` at `0`.
+so a delegated call cannot pass as direct; a JSON `null` counts as absent.
+
+A direct call, with no `act`, has no chain: every `delegation.*` attribute and
+`delegated` are absent, not zero. A comparison on an absent attribute is false,
+so `require(delegation.depth <= 2)` alone refuses direct calls, and
+`require(delegation.actor_subject_id == "agent-b")` refuses them too.
 
 > **Warning: `delegation.depth` is informational.** The value counts nested
 > `act` claims, which RFC 8693 section 4.1 calls informational only and not to
@@ -148,7 +153,7 @@ issuer that never writes `act` leaves `delegation.depth` at `0`.
 A depth limit is still available as a secondary guard:
 
 ```text
-require(delegation.depth <= 2)
+require(!delegated | delegation.depth <= 2)
 ```
 
 A few details matter when writing rules against these attributes:
