@@ -4,9 +4,14 @@
 //! What a verified record projects onto the identity slots, and what it must
 //! never carry there.
 
+use std::collections::HashMap;
+
+use praxis_policy_core::extensions::DelegationExtension;
+use praxis_policy_core::identity::{IdentityPayload, TokenSource};
+
 use crate::support::{
     HtpasswdFile, UserYamlFile, basic_header, bcrypt_line, htpasswd_block, resolve_with_header,
-    resolver, user_file_block,
+    resolve_with_payload, resolver, user_file_block,
 };
 
 // -----------------------------------------------------------------------------
@@ -244,4 +249,38 @@ async fn a_non_nfc_stored_user_id_is_reachable_through_the_resolver() {
             "both spellings must normalise onto one index key and one subject id"
         );
     }
+}
+
+/// A Basic credential replaces the subject an earlier resolver set, so that
+/// resolver's delegation chain must go with it rather than describe bob.
+#[tokio::test]
+async fn a_basic_resolved_subject_drops_the_delegation_of_an_earlier_resolver() {
+    let file = HtpasswdFile::write(&format!("{}\n", bcrypt_line("bob", "correct horse", 4)));
+    let resolver = resolver(htpasswd_block(file.path())).expect("the config loads");
+
+    let mut payload = IdentityPayload::new("", TokenSource::Basic).with_headers(HashMap::from([(
+        "authorization".to_owned(),
+        basic_header("bob", "correct horse"),
+    )]));
+    payload.delegation = Some(DelegationExtension {
+        delegated: true,
+        depth: 1,
+        actor_subject_id: Some("trusted-agent".to_owned()),
+        origin_subject_id: Some("alice".to_owned()),
+        ..Default::default()
+    });
+
+    let result = resolve_with_payload(&resolver, &payload).await;
+
+    let identity = result
+        .modified_payload
+        .expect("a verified credential resolves");
+    assert_eq!(
+        identity.subject.as_ref().and_then(|s| s.id.as_deref()),
+        Some("bob")
+    );
+    assert!(
+        identity.delegation.is_none(),
+        "the earlier identity's delegation must not describe the Basic subject"
+    );
 }
