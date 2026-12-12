@@ -121,6 +121,12 @@ impl RateLimit {
         typed
             .validate()
             .map_err(|message| config_error(name, message))?;
+        if typed.weights.is_some() {
+            return Err(config_error(
+                name,
+                "`weights` is not supported yet; remove it until token-denominated accounting is available",
+            ));
+        }
 
         let namespace: Namespace = typed.namespace.into();
         let limiter = RateLimiter::new(typed.counter_capacity);

@@ -909,6 +909,18 @@ pub(crate) const CATALOG: &[KeyEntry] = &[
         Slot::Completion,
     ),
     exact(
+        "llm.output.tokens.cached_input",
+        KeyType::Int,
+        Gating::Ungated,
+        Slot::Completion,
+    ),
+    exact(
+        "llm.output.tokens.reasoning",
+        KeyType::Int,
+        Gating::Ungated,
+        Slot::Completion,
+    ),
+    exact(
         "llm.output.model",
         KeyType::String,
         Gating::Ungated,
@@ -952,6 +964,18 @@ pub(crate) const CATALOG: &[KeyEntry] = &[
     ),
     exact(
         "completion.tokens.total",
+        KeyType::Int,
+        Gating::Ungated,
+        Slot::Completion,
+    ),
+    exact(
+        "completion.tokens.cached_input",
+        KeyType::Int,
+        Gating::Ungated,
+        Slot::Completion,
+    ),
+    exact(
+        "completion.tokens.reasoning",
         KeyType::Int,
         Gating::Ungated,
         Slot::Completion,

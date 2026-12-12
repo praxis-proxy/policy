@@ -14,6 +14,8 @@ use praxis_policy_core::ratelimit_hook::{
 };
 use serde::Deserialize;
 
+use super::weights::TokenWeights;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
@@ -154,6 +156,8 @@ pub(super) struct RateLimitConfig {
     pub counter_capacity: u64,
     pub limits: Vec<LimitConfig>,
     pub namespace: String,
+    #[serde(default)]
+    pub weights: Option<TokenWeights>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +224,9 @@ impl RateLimitConfig {
                     "limits[{index}] seconds must be at most {MAX_WINDOW_SECONDS}"
                 ));
             }
+        }
+        if let Some(weights) = &self.weights {
+            weights.validate()?;
         }
         Ok(())
     }
@@ -543,5 +550,69 @@ mod tests {
                 "{attribute} is not a caller-chosen key"
             );
         }
+    }
+
+    #[test]
+    fn validate_checks_optional_token_weights() -> Result<(), serde_json::Error> {
+        let valid: RateLimitConfig = serde_json::from_value(serde_json::json!({
+            "namespace": "n",
+            "limits": [{"max": 100, "seconds": 60}],
+            "weights": {
+                "input": 1.0,
+                "output": 4.0,
+                "cached_input": 0.25,
+                "reasoning": 8.0,
+            },
+        }))?;
+        assert_eq!(valid.validate(), Ok(()), "valid weights must validate");
+
+        for (label, weight_json, expected) in [
+            (
+                "negative input",
+                serde_json::json!({"input": -0.5}),
+                "weights.input must be finite and non-negative",
+            ),
+            (
+                "negative output",
+                serde_json::json!({"output": -1.0}),
+                "weights.output must be finite and non-negative",
+            ),
+            (
+                "negative cached_input",
+                serde_json::json!({"cached_input": -0.1}),
+                "weights.cached_input must be finite and non-negative",
+            ),
+            (
+                "negative reasoning",
+                serde_json::json!({"reasoning": -2.0}),
+                "weights.reasoning must be finite and non-negative",
+            ),
+        ] {
+            let invalid: RateLimitConfig = serde_json::from_value(serde_json::json!({
+                "namespace": "n",
+                "limits": [{"max": 100, "seconds": 60}],
+                "weights": weight_json,
+            }))?;
+            let Err(message) = invalid.validate() else {
+                return Err(serde_json::Error::io(std::io::Error::other(format!(
+                    "{label} unexpectedly passed validation"
+                ))));
+            };
+            assert!(
+                message.contains(expected),
+                "{label}: expected `{expected}`, got `{message}`"
+            );
+        }
+
+        let unknown = serde_json::from_value::<RateLimitConfig>(serde_json::json!({
+            "namespace": "n",
+            "limits": [{"max": 100, "seconds": 60}],
+            "weights": {"cache_input": 0.5},
+        }));
+        assert!(
+            matches!(unknown, Err(ref error) if error.to_string().contains("unknown field `cache_input`")),
+            "unknown field under weights must be rejected: {unknown:?}"
+        );
+        Ok(())
     }
 }

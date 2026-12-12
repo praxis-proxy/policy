@@ -20,7 +20,8 @@ use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, r
 use praxis_policy_builtins::plugins::ratelimit::{
     CODE_CHECK_FAILED, CODE_EXCEEDED, CODE_MISSING_ATTRIBUTE, CODE_NO_HTTP_METHOD,
     CODE_NO_IDENTITY, CODE_UNSUPPORTED_ATTRIBUTE, DETAIL_LIMIT, DETAIL_REMAINING,
-    DETAIL_RETRY_AFTER_SECONDS, DETAIL_WINDOW_SECONDS, KIND, RateLimitFactory,
+    DETAIL_RETRY_AFTER_SECONDS, DETAIL_WINDOW_SECONDS, KIND, RateLimitFactory, TokenWeights,
+    reconcile_token_usage,
 };
 use praxis_policy_core::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, ENTITY_TOOL,
@@ -34,6 +35,7 @@ use praxis_policy_core::extensions::llm::{
 };
 use praxis_policy_core::extensions::{
     Extensions, HttpExtension, LLMExtension, MetaExtension, SecurityExtension, SubjectExtension,
+    TokenUsage,
 };
 use praxis_policy_core::factory::PluginFactory as _;
 use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
@@ -1740,6 +1742,113 @@ fn oversized_windows_fail_to_load_in_base_and_route_override_configs() {
             "{label} config must fail at load: {error}"
         );
     }
+}
+
+#[test]
+fn weights_fail_to_load_on_request_counting_policies_and_validate_invalid_values() {
+    for (label, config, expected) in [
+        (
+            "negative weight",
+            serde_json::json!({
+                "namespace": "toystore",
+                "limits": [{"max": 100, "seconds": 60}],
+                "weights": {"input": -1.0},
+            }),
+            "weights.input must be finite and non-negative",
+        ),
+        (
+            "unknown weight key",
+            serde_json::json!({
+                "namespace": "toystore",
+                "limits": [{"max": 100, "seconds": 60}],
+                "weights": {"cache_input": 0.25},
+            }),
+            "unknown field `cache_input`",
+        ),
+        (
+            "weights without token accounting",
+            serde_json::json!({
+                "namespace": "toystore",
+                "limits": [{"max": 100, "seconds": 60}],
+                "weights": {"input": 1.0, "output": 4.0, "cached_input": 0.25, "reasoning": 8.0},
+            }),
+            "`weights` is not supported yet; remove it until token-denominated accounting is available",
+        ),
+    ] {
+        let plugin = plugin_config(&[HOOK_RATELIMIT_POST_IDENTITY], config);
+        let error = construction_error(&plugin);
+        assert!(
+            error.contains(expected),
+            "{label}: expected `{expected}`, got `{error}`"
+        );
+    }
+
+    let weighted_yaml = POLICY.replace(
+        "      counter_capacity: 1000\n",
+        "      counter_capacity: 1000\n      weights:\n        input: 1.0\n        output: 4.0\n",
+    );
+    let yaml_error = load_error(&weighted_yaml);
+    assert!(
+        yaml_error.contains("`weights` is not supported yet; remove it until token-denominated accounting is available"),
+        "YAML load must fail cleanly until token-unit accounting is enabled: {yaml_error}"
+    );
+}
+
+#[test]
+fn reconcile_token_usage_computes_provider_consistent_weighted_costs() {
+    let asymmetric = TokenWeights {
+        cached_input: 0.25,
+        input: 1.0,
+        output: 5.0,
+        reasoning: 10.0,
+    };
+    let openai_nested = TokenUsage {
+        cached_input_tokens: Some(40),
+        input_tokens: 100,
+        output_tokens: 60,
+        reasoning_in_output: Some(true),
+        reasoning_tokens: Some(20),
+        total_tokens: 160,
+    };
+    let gemini_additive = TokenUsage {
+        cached_input_tokens: Some(40),
+        input_tokens: 100,
+        output_tokens: 60,
+        reasoning_in_output: Some(false),
+        reasoning_tokens: Some(20),
+        total_tokens: 180,
+    };
+
+    assert_eq!(
+        reconcile_token_usage(Some(&openai_nested), None),
+        Some(160),
+        "omitted weights preserve flat total_tokens"
+    );
+    assert_eq!(
+        reconcile_token_usage(Some(&openai_nested), Some(TokenWeights::UNITY)),
+        Some(160),
+        "unity weights equal total_tokens for nested OpenAI/Anthropic reports"
+    );
+    assert_eq!(
+        reconcile_token_usage(Some(&gemini_additive), Some(TokenWeights::UNITY)),
+        Some(180),
+        "unity weights equal total_tokens for additive Gemini reports"
+    );
+    assert_eq!(
+        reconcile_token_usage(Some(&openai_nested), Some(asymmetric)),
+        Some(470),
+        "nested reasoning splits out cached input (40*0.25) and reasoning (20*10) without double counting"
+    );
+    assert_eq!(
+        reconcile_token_usage(Some(&gemini_additive), Some(asymmetric)),
+        Some(570),
+        "additive reasoning preserves all 60 non-reasoning output tokens plus 20 reasoning tokens"
+    );
+    assert_eq!(
+        reconcile_token_usage(None, Some(asymmetric)),
+        None,
+        "missing usage reports return None to trigger missing-usage fallback"
+    );
 }
 
 // -----------------------------------------------------------------------------

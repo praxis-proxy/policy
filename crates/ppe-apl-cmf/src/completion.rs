@@ -38,6 +38,22 @@ pub fn extract_completion(c: &CompletionExtension, bag: &mut AttributeBag) {
             "completion.tokens.total",
             i64::from(tu.total_tokens),
         );
+        if let Some(cached) = tu.cached_input_tokens {
+            set_alias(
+                bag,
+                "llm.output.tokens.cached_input",
+                "completion.tokens.cached_input",
+                i64::from(cached),
+            );
+        }
+        if let Some(reasoning) = tu.reasoning_tokens {
+            set_alias(
+                bag,
+                "llm.output.tokens.reasoning",
+                "completion.tokens.reasoning",
+                i64::from(reasoning),
+            );
+        }
     }
     if let Some(v) = &c.model {
         set_alias(bag, "llm.output.model", "completion.model", v.clone());
@@ -122,6 +138,9 @@ mod tests {
                 input_tokens: 100,
                 output_tokens: 50,
                 total_tokens: 150,
+                cached_input_tokens: Some(40),
+                reasoning_tokens: Some(20),
+                reasoning_in_output: Some(true),
             }),
             latency_ms: Some(420),
             ..Default::default()
@@ -131,7 +150,37 @@ mod tests {
         assert_eq!(bag.get_int("completion.tokens.input"), Some(100));
         assert_eq!(bag.get_int("completion.tokens.output"), Some(50));
         assert_eq!(bag.get_int("completion.tokens.total"), Some(150));
+        assert_eq!(bag.get_int("completion.tokens.cached_input"), Some(40));
+        assert_eq!(bag.get_int("completion.tokens.reasoning"), Some(20));
         assert_eq!(bag.get_int("completion.latency_ms"), Some(420));
+    }
+
+    #[test]
+    fn absent_optional_token_breakdowns_are_omitted_from_bag() {
+        let c = CompletionExtension {
+            tokens: Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                total_tokens: 150,
+                cached_input_tokens: None,
+                reasoning_tokens: None,
+                reasoning_in_output: None,
+            }),
+            ..Default::default()
+        };
+        let mut bag = AttributeBag::new();
+        extract_completion(&c, &mut bag);
+        for key in [
+            "llm.output.tokens.cached_input",
+            "llm.output.tokens.reasoning",
+            "completion.tokens.cached_input",
+            "completion.tokens.reasoning",
+        ] {
+            assert!(
+                !bag.contains(key),
+                "{key} must be omitted when the breakdown field is None"
+            );
+        }
     }
 
     #[test]
@@ -142,6 +191,9 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 2,
                 total_tokens: 3,
+                cached_input_tokens: Some(1),
+                reasoning_tokens: Some(1),
+                reasoning_in_output: Some(true),
             }),
             model: Some("gpt-4".into()),
             raw_format: Some("json".into()),
@@ -155,6 +207,8 @@ mod tests {
             "tokens.input",
             "tokens.output",
             "tokens.total",
+            "tokens.cached_input",
+            "tokens.reasoning",
             "model",
             "raw_format",
             "created_at",

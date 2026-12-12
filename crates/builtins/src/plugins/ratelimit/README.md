@@ -9,7 +9,8 @@ enable it.
 The [rate-limiting guide] covers policy examples, host integration,
 counter behavior, denials, and limits. The source is split across
 `config.rs` (config validation), `cel.rs` (expression checks),
-`factory.rs` (instance construction), and `handler.rs` (request checks).
+`factory.rs` (instance construction), `handler.rs` (request checks), and
+`weights.rs` (token-type weights and provider-safe usage reconciliation).
 
 To run the focused tests or benchmark:
 
