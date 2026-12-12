@@ -71,6 +71,7 @@ use praxis_policy_core::identity::credential::{CredentialLocation, ExtractionErr
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig, PluginMode};
 
+use crate::actor_chain;
 use crate::plugins::identity_jwt::claim_map::JWT_MAPPING_PROFILE;
 use crate::plugins::identity_jwt::config::DpopMode;
 use crate::plugins::identity_jwt::config::{
@@ -206,6 +207,21 @@ impl JwtIdentityResolver {
         #[cfg(feature = "jwt-openssl-fips")]
         crate::plugins::identity_jwt::openssl_fips::ensure_provider()?;
 
+        // Only `sequential` can both fill the identity and refuse the request.
+        // In `transform` a refused token is ignored and the request goes on
+        // without this identity, which makes authentication silently optional;
+        // the other modes cannot fill the identity at all. A DPoP proof is
+        // also recorded only in a serial mode.
+        if !matches!(cfg.mode, PluginMode::Sequential | PluginMode::Disabled) {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' ({KIND}): an identity resolver needs `mode: sequential`, \
+                     which can refuse a token; mode {} cannot",
+                    cfg.name, cfg.mode
+                ),
+            }));
+        }
+
         let raw_config = cfg.config.as_ref().ok_or_else(|| {
             Box::new(PluginError::Config {
                 message: format!(
@@ -274,30 +290,6 @@ impl JwtIdentityResolver {
                      the request's method and URL; grant the plugin the `read_headers` \
                      capability",
                     cfg.name, issuer.issuer
-                ),
-            }));
-        }
-
-        // A verified proof is recorded in the request's context table so a
-        // second resolution does not consume it again. Only the serial modes
-        // commit context back to the table; in any other mode the record is
-        // lost and the next resolution of the same request is denied as a
-        // replay.
-        if let Some(issuer) = typed
-            .trusted_issuers
-            .iter()
-            .find(|i| i.dpop.mode != DpopMode::Off)
-            && !matches!(
-                cfg.mode,
-                PluginMode::Sequential | PluginMode::Transform | PluginMode::Disabled
-            )
-        {
-            return Err(Box::new(PluginError::Config {
-                message: format!(
-                    "plugin '{}' ({KIND}): trusted_issuer '{}' turns on dpop, which needs \
-                     mode sequential or transform to keep a verified proof for the rest of \
-                     the request; mode {} does not",
-                    cfg.name, issuer.issuer, cfg.mode
                 ),
             }));
         }
@@ -1218,6 +1210,22 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
             TokenRole::User => match self.claim_mapper.map_subject(&token_data.claims) {
                 Some(mut s) => {
                     s.key_binding = key_binding;
+                    // An `act` claim is the delegation chain: read it from the
+                    // verified token as presented, and refuse a malformed one
+                    // rather than let a delegated call pass as direct.
+                    match actor_chain::read(&token_data.claims, s.id.as_deref(), chrono::Utc::now())
+                    {
+                        // The slot is replaced, not merged: this resolver owns the
+                        // delegation of the subject it resolves, so a token without
+                        // `act` clears a chain an earlier resolver left behind.
+                        Ok(chain) => updated.delegation = chain,
+                        Err(e) => {
+                            return PluginResult::deny(PluginViolation::new(
+                                "auth.mapping_failed",
+                                e.reason(),
+                            ));
+                        },
+                    }
                     updated.subject = Some(s);
                 },
                 None => {
@@ -1229,6 +1237,19 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
                          which paths were tried",
                     ));
                 },
+            },
+            TokenRole::Client | TokenRole::CallerWorkload
+                if actor_chain::is_present(&token_data.claims) =>
+            {
+                // Only a `user` token carries a delegation chain. Reading
+                // `delegated = false` from a token that names an actor would
+                // let a delegated call pass as direct.
+                return PluginResult::deny(PluginViolation::new(
+                    "auth.mapping_failed",
+                    "the token carries an `act` claim, which only a `role: user` resolver \
+                     reads as a delegation chain. Resolve it with `role: user`, or present a \
+                     token without `act`",
+                ));
             },
             TokenRole::Client => match self.claim_mapper.map_client(&token_data.claims) {
                 Some(mut c) => {

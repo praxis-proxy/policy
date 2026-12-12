@@ -1194,12 +1194,21 @@ checker's; see [The introspection checker](#the-introspection-checker).
 | `prefix` | `"Bearer "` | what the value must start with; the auth scheme is removed before the token is sent. `null` accepts any value |
 | `record_map` | `identity/jwt`'s `standard` map | response fields onto the slot, as in [Reading claims](#reading-claims-the-way-your-idp-writes-them) |
 | `claims` | keep all | which response fields the identity's claims bag keeps |
-| `audiences` | none | when set, the response's `aud` must name one of them |
+| `audiences` | required | the response's `aud` must name one of them |
+| `skip_audience_validation` | `false` | accept any `aud`, for an issuer that omits it; refused together with `audiences` |
 | `leeway_seconds` | `0` | clock-skew tolerance for `exp` and `nbf` |
 
 The resolver accepts the token only if the issuer answers `active: true`,
 `exp` has not passed, and `nbf` has been reached. An `iss` in the answer must
-match `issuer`, and an `aud` must name one of `audiences` when they are set.
+match `issuer`, and the answer's `aud` must name one of `audiences`; an answer
+with no `aud` is refused.
+
+`audiences` is required, as it is for `identity/jwt`. An active answer only
+says the issuer minted the token, not that it was minted for this service, so
+without an audience a token the same issuer minted for any other client is
+accepted. RFC 7662 makes `aud` optional, and some issuers never send it. For
+those, set `skip_audience_validation: true` to accept the answer whatever its
+audience. The load fails if the block sets neither, or both.
 The standard map reads `sub` into `subject.id` and `scope` into
 `subject.permissions`, and `client_id` into `client.client_id` for
 `role: client`.
@@ -1737,9 +1746,10 @@ request, and the same proof in it is a replay. The table is request-scoped
 host state. Never build it from client input, such as a header or a cookie:
 a forged record would let a captured proof be replayed.
 
-Only the serial modes, `sequential` and `transform`, commit context back to
-the table. A resolver with `DPoP` turned on in any other mode is refused at
-load.
+Every identity resolver runs in `mode: sequential`, which commits context
+back to the table, so the record survives. Any other mode is refused at load:
+`transform` cannot refuse a token, so a refused one would leave the request
+running without that identity.
 
 Another plugin in the same pipeline can also write `global_state`. A plugin
 that writes a forged record could make the resolver skip the replay guard for

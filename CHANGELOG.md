@@ -23,7 +23,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate
   with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
-  last-good value for `max_stale_seconds` after a transient failure. A
+  last-good value for `max_stale_seconds` after a transient failure; a
+  definitive refusal, such as a 403, drops that value first. A
   per-source concurrency limit and rolling-window circuit breaker bound
   upstream load, and identical misses share one call. Callout audit events
   report the method, latency and retry count.
@@ -37,7 +38,39 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unchanged; allowed requests carry no headers.
   ([#414](https://github.com/praxis-proxy/policy/issues/414))
 
+- **Delegation chain from the `act` claim.** A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver reads an RFC 8693 `act` claim, from the token
+  or the introspection answer, into the delegation chain, so
+  `delegation.depth`, `delegated`, `delegation.origin_subject_id`,
+  `delegation.actor_subject_id` and `delegation.age_seconds` carry real values
+  instead of being constant. The chain is taken as presented and its depth is
+  never capped. A malformed `act` (not an object, or naming no actor `sub`; JSON
+  `null` counts as absent), and a `client` or `caller_workload` credential that
+  carries `act`, is denied with `auth.mapping_failed` rather than passing as a
+  direct call. A `role: user` resolver that sets the subject replaces any chain
+  an earlier resolver left; `identity/api-key`, `identity/basic` and
+  `identity/kubernetes-token-review` clear it. `IdentityPayload::merge` and
+  `apply_to_extensions` bind the chain to the subject the same way: a payload
+  with a subject replaces the chain, clearing it when the subject has none. `delegation.depth` counts nested
+  `act` claims that RFC 8693 calls informational and only reflects what the
+  issuing STS nested, so treat a depth limit as best effort and enforce a hard
+  limit at the STS.
+
 ### Changed
+
+- **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
+  mode now fails to load, as every other identity resolver already does. In
+  `transform` a refused token, such as a bad signature or a malformed `act`,
+  was ignored and the request went on without that identity, making
+  authentication silently optional; the other modes could not fill the
+  identity at all. Migration: set `mode: sequential`, or omit `mode`.
+
+- **`oauth/introspection` requires an audience.** The `identity:` block must
+  list `audiences` or set the new `skip_audience_validation: true`, as
+  `identity/jwt` already requires; a block with neither, or both, fails to
+  load. Without an audience, a token the issuer minted for any other client was
+  accepted. Migration: add the audiences this service accepts, or set
+  `skip_audience_validation: true` for an issuer whose answers carry no `aud`.
 
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
   `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
