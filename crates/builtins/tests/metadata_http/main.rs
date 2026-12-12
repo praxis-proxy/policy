@@ -1378,6 +1378,50 @@ plugins:
     assert_eq!(http.call_count_for("/resource"), 3);
 }
 
+/// An accepted 401 is still a refusal, so it drops the earlier answer too.
+#[tokio::test]
+async fn an_accepted_401_drops_the_answer_a_later_outage_would_serve() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource }
+      response: { accepted_statuses: [401] }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 60
+";
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 401, r#"{"active":false}"#, json_headers())
+            .respond("/resource", 503, "{}", json_headers()),
+    );
+    let engine = engine(policy, &http).await;
+
+    fetch(&engine, subject("alice")).await;
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(refused.value(), Some(&serde_json::json!({"active": false})));
+    let outage = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        outage.value(),
+        None,
+        "the answer the 401 withdrew is not served stale after it"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_oauth_token_cannot_serve_its_stale_answer() {
     let secrets = SecretDir::new("client-secret");

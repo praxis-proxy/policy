@@ -454,16 +454,12 @@ impl MetadataHttp {
                 result,
             };
         };
-        let candidate = match cache.lookup(&key) {
-            CacheLookup::Fresh(response) => {
-                return Evaluation {
-                    cache: MetadataCacheDisposition::Hit,
-                    result: Ok(response),
-                };
-            },
-            CacheLookup::NeedsRefresh(candidate) => Some(candidate),
-            CacheLookup::Miss => None,
-        };
+        if let CacheLookup::Fresh(response) = cache.lookup(&key) {
+            return Evaluation {
+                cache: MetadataCacheDisposition::Hit,
+                result: Ok(response),
+            };
+        }
         let can_repeat = self.compiled.request.method() == RequestMethod::Get
             || self.compiled.request.retry_policy().retry_delivered;
         let result = loop {
@@ -494,21 +490,27 @@ impl MetadataHttp {
                     break waited;
                 },
                 FlightClaim::Leader(leader) => {
-                    if let CacheLookup::Fresh(response) = cache.lookup(&key) {
-                        let result = Ok(response);
-                        leader.complete(result.clone());
-                        return Evaluation {
-                            cache: MetadataCacheDisposition::Hit,
-                            result,
-                        };
-                    }
+                    // Read the entry again: an earlier leader may have refreshed
+                    // it, or dropped it on a refusal, while this call waited.
+                    let candidate = match cache.lookup(&key) {
+                        CacheLookup::Fresh(response) => {
+                            let result = Ok(response);
+                            leader.complete(result.clone());
+                            return Evaluation {
+                                cache: MetadataCacheDisposition::Hit,
+                                result,
+                            };
+                        },
+                        CacheLookup::NeedsRefresh(candidate) => Some(candidate),
+                        CacheLookup::Miss => None,
+                    };
                     let result = self
                         .fetch_uncached(
                             &bag,
                             snapshot.as_ref(),
                             extensions,
                             Some(key),
-                            candidate.clone(),
+                            candidate,
                             generation,
                         )
                         .await;
@@ -748,11 +750,14 @@ impl MetadataHttp {
             },
             breaker_transition: None,
         });
-        if accepted_status != StatusCode::UNAUTHORIZED
-            && let (Some(cache), Some(key), Some(departure)) =
-                (&self.compiled.cache, cache_key, departure)
-        {
-            cache.insert(key, Arc::clone(&fetched), departure);
+        if let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key) {
+            if accepted_status == StatusCode::UNAUTHORIZED {
+                // An accepted 401 is still a refusal: drop the earlier answer
+                // rather than keep it for a later outage to serve stale.
+                cache.forget(&key);
+            } else if let Some(departure) = departure {
+                cache.insert(key, Arc::clone(&fetched), departure);
+            }
         }
         Ok(fetched)
     }
