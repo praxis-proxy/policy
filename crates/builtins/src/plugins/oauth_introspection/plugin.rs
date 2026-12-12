@@ -250,13 +250,13 @@ mod tests {
             (
                 "block without hook",
                 &[][..],
-                Some(json!({})),
+                Some(json!({ "audiences": ["api"] })),
                 PluginMode::Sequential,
             ),
             (
                 "not sequential",
                 resolve,
-                Some(json!({})),
+                Some(json!({ "audiences": ["api"] })),
                 PluginMode::Transform,
             ),
             (
@@ -273,8 +273,12 @@ mod tests {
             );
         }
         assert!(
-            build(resolve, Some(json!({})), PluginMode::Sequential)
-                .is_ok_and(|p| p.identity.is_some()),
+            build(
+                resolve,
+                Some(json!({ "audiences": ["api"] })),
+                PluginMode::Sequential
+            )
+            .is_ok_and(|p| p.identity.is_some()),
             "the hook with a block, and the standard map"
         );
     }
