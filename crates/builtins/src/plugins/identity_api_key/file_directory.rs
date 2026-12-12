@@ -441,42 +441,22 @@ impl ReloadState {
     ///
     /// Whatever made the read or the parse fail.
     fn reload(&self) -> Result<u64, String> {
-        // Read, parse and publish under one lock, so concurrent reloads cannot
-        // interleave. Two unserialized reloads that straddle a file
-        // replacement can read opposite sides of it and then publish in the
-        // reverse order, which republishes a revoked record *and* stamps it
-        // fresh. The read is the wide part of the race, so narrowing the lock
-        // to the two stores would not close it.
-        //
-        // Held across the file read, but never across an `.await`: the
-        // request-path caller runs this whole call inside `spawn_blocking`, so
-        // a thread that waits here is a blocking-pool thread rather than an
-        // async worker. A poisoned lock means a previous holder panicked
-        // mid-reload; the records are still whatever was last published, so
-        // this recovers the guard rather than propagating a panic into the
-        // host.
+        // Read, parse and publish under one lock: two reloads straddling a
+        // file replacement could otherwise publish in reverse order and
+        // restore a revoked record. Never held across an `.await`. A poisoned
+        // lock still guards the last published records, so it is recovered.
         let _publishing = self
             .publishing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Counted inside the lock, so a test can assert the exclusion holds. A
-        // guard rather than a pair of calls, because `read_index` returns early
-        // on any unreadable or invalid file.
+        // A guard, because `read_index` returns early on any error.
         let _in_flight = ReloadGuard::enter(&self.reloads_in_flight, &self.peak_concurrent_reloads);
 
-        // The whole next index is built before anything is published, so a
-        // read or parse that fails leaves the running records serving. Emptying
-        // the index on a transient error would turn a blip into an
-        // authentication outage, and the records already loaded are still the
-        // best answer available.
+        // A failed read or parse leaves the running records serving.
         let index = read_index(&self.config)?;
-        // Records first, then the timestamp, and not the other way round. The
-        // two are not published together, so a lookup can land between them:
-        // this order shows it new records under an old timestamp, which reads
-        // as stale and denies. Stamping the time first would show old records
-        // under a fresh one, which is a staleness ceiling that passes while
-        // serving exactly what it exists to stop serving.
+        // Records before the timestamp: a lookup in between then sees new
+        // records as stale, never old records as fresh.
         self.records.store(Arc::new(index));
         let loaded_at_ms = self.now_ms();
         self.loaded_at_ms.store(loaded_at_ms, Ordering::Release);
@@ -503,10 +483,7 @@ impl ReloadState {
             return false;
         }
 
-        // Losing the slot means another lookup is already reloading. Within
-        // the ceiling the running records are still an answer. Past it,
-        // `lookup` waits for that reload, since denying instead turns one quiet
-        // period into a burst of directory failures.
+        // Another lookup is reloading; past the ceiling `lookup` waits for it.
         let Ok(slot) = Arc::clone(&state.refreshing).try_lock_owned() else {
             return false;
         };
@@ -519,26 +496,12 @@ impl ReloadState {
 
         state.reload_attempts.fetch_add(1, Ordering::Relaxed);
 
-        // Off the async worker. A reload is a whole-file read and a parse of
-        // every record, and inline it would stall every unrelated task on that
-        // worker for as long as the file takes to read.
-        //
-        // The slot and the marker move with the work, because dropping a
-        // `JoinHandle` does not cancel a blocking task: a caller that
-        // disconnects must not release waiters before the reload publishes.
-        // The marker moves forward even when the read fails, which is what
-        // keeps an unreadable file from being retried on every request, and it
-        // moves only once the reload is done, so a lookup arriving mid-reload
-        // still finds the slot due and waits on it when the records are stale.
-        //
-        // After a successful reload the marker counts from the load stamp, not
-        // from a later clock read. Validation keeps `refresh_secs` at or below
-        // `max_staleness_secs`, so the refresh falls due no later than the
-        // records go stale.
-        //
-        // The wait is bounded by `deadline`, and the failure warning is logged
-        // from the task itself, so a lookup that stops waiting on a stalled
-        // read loses neither the slot's exclusion nor the warning.
+        // Off the async worker, so a slow read stalls no other task. The slot
+        // and the marker move inside the task: a dropped `JoinHandle` does not
+        // cancel it, and waiters must not be released before it publishes.
+        // The marker advances on failure too, so a bad file is not retried
+        // per request, and counts from the load stamp on success, so the
+        // refresh falls due no later than the records go stale.
         let interval_ms = interval.saturating_mul(1000);
         let reloading = Arc::clone(state);
         let task = tokio::task::spawn_blocking(move || {
@@ -628,22 +591,13 @@ impl KeyDirectory for FileDirectory {
         let deadline = tokio::time::Instant::now() + RELOAD_WAIT;
         let attempted = ReloadState::refresh_if_due(&self.state, deadline).await;
 
-        // Past the ceiling the loaded records are not an answer this backend
-        // stands behind, so it says it cannot answer. That denies as a
-        // directory failure rather than as an unknown credential, which is the
-        // difference between an operator seeing an outage and seeing a wave of
-        // bad keys.
-        //
-        // A reload in flight is waited for here, at the decision itself,
-        // rather than where the refresh slot was lost. After a quiet period
-        // longer than the ceiling only one lookup in a burst can run the
-        // reload, and the rest would otherwise deny against the records it is
-        // about to replace. The due check is repeated because the records can
-        // cross both the refresh interval and the ceiling between the two
-        // clock reads, which would otherwise deny with no reload attempted.
-        // A lookup that already ran a reload skips the repeat: with
-        // `refresh_secs: 0` a failed reload is due again at once, and a second
-        // attempt would read and parse the same file twice for one request.
+        // Past the ceiling, deny as a directory failure, not an unknown key.
+        // Wait for an in-flight reload first, so a burst after a quiet period
+        // does not deny against records about to be replaced. The due check
+        // repeats because the records can cross the interval and the ceiling
+        // between clock reads. Unlike Basic, `refresh_secs: 0` is allowed
+        // here, so a lookup that already reloaded skips the repeat rather
+        // than read the file twice.
         if self.state.is_stale() {
             if !attempted {
                 ReloadState::refresh_if_due(&self.state, deadline).await;

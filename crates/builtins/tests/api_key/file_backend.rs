@@ -15,16 +15,16 @@ use praxis_policy_builtins::plugins::identity_api_key::{
 /// Bounded observation, not a deadline the work races: the task cannot finish
 /// until the test releases what it is held on, so the probe need only be long
 /// enough for the other tasks to run, and every passing run waits it out.
-const PENDING_PROBE: std::time::Duration = std::time::Duration::from_millis(200); // 200 ms
+const PENDING_PROBE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The longest a request-path lookup may wait on a reload: the file backend's
 /// `RELOAD_WAIT`, which is private to it.
-const REQUEST_PATH_RELOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2); // 2 s
+const REQUEST_PATH_RELOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Scheduling slack allowed on top of [`REQUEST_PATH_RELOAD_WAIT`].
 ///
 /// Large enough for a loaded CI host, and well short of a wait that doubled.
-const RELOAD_WAIT_SLACK: std::time::Duration = std::time::Duration::from_millis(1_500); // 1.5 s
+const RELOAD_WAIT_SLACK: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// The file backend reads no host services, so an empty carrier is honest
 /// about what it needs: nothing here should make a deployment declare
