@@ -49,7 +49,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   carries `act`, is denied with `auth.mapping_failed` rather than passing as a
   direct call. A `role: user` resolver that sets the subject replaces any chain
   an earlier resolver left; `identity/api-key`, `identity/basic` and
-  `identity/kubernetes-token-review` clear it. `delegation.depth` counts nested
+  `identity/kubernetes-token-review` clear it. `IdentityPayload::merge` and
+  `apply_to_extensions` bind the chain to the subject the same way: a payload
+  with a subject replaces the chain, clearing it when the subject has none. `delegation.depth` counts nested
   `act` claims that RFC 8693 calls informational and only reflects what the
   issuing STS nested, so treat a depth limit as best effort and enforce a hard
   limit at the STS.
