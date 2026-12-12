@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! The delegation chain carried by an RFC 8693 `act` claim.
+//! The delegation chain carried by an [RFC 8693 Section 4.1] `act` claim.
 //!
 //! A token minted by token exchange names the party acting on the subject's
 //! behalf in `act`, and an actor that was itself acting for someone nests the
@@ -12,15 +12,20 @@
 //! ```
 //!
 //! reads as alice delegated to `agent-a`, which delegated to `agent-b`, the
-//! current actor. The chain is as trustworthy as the issuer that vouched for
-//! the token: `identity/jwt` reads it only from a token whose signature, issuer
-//! and audience already verified, and `oauth/introspection` only from an active
-//! answer its issuer returned (RFC 8693 section 4.1 allows `act` there). Both
-//! take it as presented. It never caps the
-//! depth, since a clipped chain would read as shallower than it is and
-//! `delegation.depth` is what a policy gates on. A malformed `act` is refused
-//! instead, for the same reason: dropping it would make a delegated request
-//! look direct.
+//! current actor. The RFC defines `act` as a JSON object and the nesting; the
+//! rest is local policy. The chain is as trustworthy as the issuer that vouched
+//! for the token: `identity/jwt` reads it only from a token whose signature,
+//! issuer and audience already verified, and `oauth/introspection` only from an
+//! active answer its issuer returned, which the RFC also allows. Both take it
+//! as presented. It never caps the depth, since a clipped chain would read as
+//! shallower than it is and `delegation.depth` is what a policy gates on.
+//!
+//! Two local choices are stricter than the RFC: an `act` without a non-empty
+//! string `sub` is refused, and a JSON `null` counts as absent. A malformed
+//! `act` is refused rather than dropped, because dropping it would make a
+//! delegated request look direct.
+//!
+//! [RFC 8693 Section 4.1]: https://datatracker.ietf.org/doc/html/rfc8693#section-4.1
 
 use chrono::{DateTime, Utc};
 use praxis_policy_core::extensions::{DelegationExtension, DelegationHop};
@@ -185,6 +190,7 @@ mod tests {
         assert!(matches!(read, Ok(None)));
     }
 
+    /// RFC 8693 Section 4.1: `act` names the current actor.
     #[test]
     fn one_act_is_one_hop_from_the_subject_to_the_actor() {
         let claims = claims(&json!({"sub": "alice", "act": {"sub": "agent-a"}}));
@@ -196,6 +202,7 @@ mod tests {
         assert_eq!(chain.actor_subject_id.as_deref(), Some("agent-a"));
     }
 
+    /// RFC 8693 Section 4.1: a nested `act` is the prior actor.
     #[test]
     fn nested_act_reads_oldest_delegator_first() {
         let claims = claims(&json!({
@@ -257,6 +264,8 @@ mod tests {
         }
     }
 
+    /// RFC 8693 Section 4.1 makes `act` a JSON object. Requiring a `sub` in
+    /// it is a local choice.
     #[test]
     fn a_malformed_act_is_refused_at_any_level() {
         for act in [
@@ -291,6 +300,7 @@ mod tests {
         }
     }
 
+    /// A local choice: the RFC does not say how to read a `null` `act`.
     #[test]
     fn a_null_act_names_no_actor() {
         let direct = claims(&json!({"act": null}));
