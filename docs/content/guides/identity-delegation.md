@@ -1746,9 +1746,10 @@ request, and the same proof in it is a replay. The table is request-scoped
 host state. Never build it from client input, such as a header or a cookie:
 a forged record would let a captured proof be replayed.
 
-Only the serial modes, `sequential` and `transform`, commit context back to
-the table. A resolver with `DPoP` turned on in any other mode is refused at
-load.
+Every identity resolver runs in `mode: sequential`, which commits context
+back to the table, so the record survives. Any other mode is refused at load:
+`transform` cannot refuse a token, so a refused one would leave the request
+running without that identity.
 
 Another plugin in the same pipeline can also write `global_state`. A plugin
 that writes a forged record could make the resolver skip the replay guard for

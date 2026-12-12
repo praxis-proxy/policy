@@ -56,6 +56,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
+  mode now fails to load, as every other identity resolver already does. In
+  `transform` a refused token, such as a bad signature or a malformed `act`,
+  was ignored and the request went on without that identity, making
+  authentication silently optional; the other modes could not fill the
+  identity at all. Migration: set `mode: sequential`, or omit `mode`.
+
 - **`oauth/introspection` requires an audience.** The `identity:` block must
   list `audiences` or set the new `skip_audience_validation: true`, as
   `identity/jwt` already requires; a block with neither, or both, fails to

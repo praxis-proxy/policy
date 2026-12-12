@@ -207,6 +207,21 @@ impl JwtIdentityResolver {
         #[cfg(feature = "jwt-openssl-fips")]
         crate::plugins::identity_jwt::openssl_fips::ensure_provider()?;
 
+        // Only `sequential` can both fill the identity and refuse the request.
+        // In `transform` a refused token is ignored and the request goes on
+        // without this identity, which makes authentication silently optional;
+        // the other modes cannot fill the identity at all. A DPoP proof is
+        // also recorded only in a serial mode.
+        if !matches!(cfg.mode, PluginMode::Sequential | PluginMode::Disabled) {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' ({KIND}): an identity resolver needs `mode: sequential`, \
+                     which can refuse a token; mode {} cannot",
+                    cfg.name, cfg.mode
+                ),
+            }));
+        }
+
         let raw_config = cfg.config.as_ref().ok_or_else(|| {
             Box::new(PluginError::Config {
                 message: format!(
@@ -275,30 +290,6 @@ impl JwtIdentityResolver {
                      the request's method and URL; grant the plugin the `read_headers` \
                      capability",
                     cfg.name, issuer.issuer
-                ),
-            }));
-        }
-
-        // A verified proof is recorded in the request's context table so a
-        // second resolution does not consume it again. Only the serial modes
-        // commit context back to the table; in any other mode the record is
-        // lost and the next resolution of the same request is denied as a
-        // replay.
-        if let Some(issuer) = typed
-            .trusted_issuers
-            .iter()
-            .find(|i| i.dpop.mode != DpopMode::Off)
-            && !matches!(
-                cfg.mode,
-                PluginMode::Sequential | PluginMode::Transform | PluginMode::Disabled
-            )
-        {
-            return Err(Box::new(PluginError::Config {
-                message: format!(
-                    "plugin '{}' ({KIND}): trusted_issuer '{}' turns on dpop, which needs \
-                     mode sequential or transform to keep a verified proof for the rest of \
-                     the request; mode {} does not",
-                    cfg.name, issuer.issuer, cfg.mode
                 ),
             }));
         }
