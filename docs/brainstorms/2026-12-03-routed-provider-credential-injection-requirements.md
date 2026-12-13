@@ -518,7 +518,6 @@ expressed today only by separate routes, and is out of scope here.
   (only `pending_header_value` shows the removal). It never reaches the
   provider upstream, but in-process filters can read it, and a pre-read
   callout that copies request headers could send it to its destination.
-  Once this PR merges, open a praxis-proxy/praxis issue to apply pre-read
-  removals immediately, or have callouts read the pending view. Until it is
-  fixed, document that pre-read filters after `policy` must not forward the
+  Tracked in praxis-proxy/praxis#1794: apply pre-read removals immediately,
+  or have callouts read the pending view. Until it is fixed, document that pre-read filters after `policy` must not forward the
   caller's credential headers.
