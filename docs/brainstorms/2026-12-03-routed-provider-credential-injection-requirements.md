@@ -79,6 +79,19 @@ gateway that makes the final provider hop.
 
 ## Key Flows
 
+Two independent axes describe a credential:
+
+- **Selection:** static when the matched PPE route names the secret (F2),
+  dynamic when a router picks the provider after the decision (F1).
+- **Variance:** fixed when a route always yields the same credential, per
+  caller when request attributes beyond the route (identity, subscription,
+  other metadata) choose among credentials.
+
+This work covers three of the four combinations. Static and fixed is F2.
+Dynamic and fixed is F1. Dynamic and per caller is F1 plus narrowing among
+rows that share a reference (R7, R10, AE15). Static and per caller is
+expressed today only by separate routes, and is out of scope here.
+
 - F1. Routed credential (primary)
   - **Trigger:** an `llm:` request on a chain with a router and a `policy`
     filter placed after it.
@@ -178,9 +191,13 @@ gateway that makes the final provider hop.
   resolved as a provider path. The pairing of a reference with a secret is the
   operator's assertion, and PPE does not verify it: a row that pairs the
   OpenAI reference with the Anthropic key sends that key to OpenAI. The audit
-  record therefore carries both the reference and the secret's provider ref,
-  so a mispairing is visible afterwards. For `file` secrets, load warns when
-  the provider ref does not end in `<name>/<key>`. A reference may appear in
+  record therefore carries the reference, the secret's provider kind and,
+  for the bundled `env`, `file` and `vault` kinds, its provider ref, so a
+  mispairing is visible afterwards. A custom provider's ref is opaque and can
+  embed a token, so for other kinds the record carries a SHA-256 fingerprint
+  of the ref instead, which still shows a mispairing by comparison. For
+  `file` secrets, load warns when the provider ref does not end in
+  `<name>/<key>`. A reference may appear in
   more than one row, each with its own secret and the same presentation, so
   that per-caller narrowing (R10) chooses between them. Bind proceeds only
   when narrowing leaves exactly one of those rows.
@@ -215,8 +232,11 @@ gateway that makes the final provider hop.
   handles, and can deny through the usual violation path. Which plugins run is
   a `credential_bind:` step list on `global`, groups and routes, layered like
   `revocation:`, so they run in policy dispatch mode. The steps carry no
-  `when:` conditions. The payload is read-only: bind never reads a plugin's
-  changes, and a plugin that returns a modified payload denies the request. No
+  `when:` conditions. Steps run only in modes that cannot modify the payload
+  (`concurrent`, `audit`, `fire_and_forget`), and load refuses `sequential`
+  and `transform`: a serial chain hands a modification to the next plugin
+  before bind could reject it. A `concurrent` step must set `on_error: fail`,
+  so a plugin that faults denies rather than lets the bind through. No
   APL phase runs on the hook.
 - R15. A plan binds against the policy snapshot it was decided on, even if the
   policy or secret declarations reload between decide and bind.
@@ -295,9 +315,9 @@ gateway that makes the final provider hop.
   set" code. A caller on another subscription binds the OpenAI credential.
 - AE13. **Covers R14.** Given a plugin on `credential.bind` that denies one
   mapped secret name, bind returns that plugin's violation and nothing is
-  injected. The plugin's payload carries no secret bytes or handles. Given a
-  plugin that returns a modified payload, bind denies and the secret it would
-  have bound is unchanged by the modification.
+  injected. The plugin's payload carries no secret bytes or handles. A
+  `credential_bind:` step in `sequential` or `transform` mode, or a
+  `concurrent` step without `on_error: fail`, fails to load.
 - AE14. **Covers R7.** Given a row whose reference is
   `openai-provider/token` and whose `file` secret ref is
   `anthropic-provider/api-key`, load warns naming the row, and each bind's
@@ -498,6 +518,7 @@ gateway that makes the final provider hop.
   (only `pending_header_value` shows the removal). It never reaches the
   provider upstream, but in-process filters can read it, and a pre-read
   callout that copies request headers could send it to its destination.
-  Track in Praxis whether removals apply immediately or callouts read the
-  pending view; until then, document that pre-read filters after `policy`
-  must not forward the caller's credential headers.
+  Once this PR merges, open a praxis-proxy/praxis issue to apply pre-read
+  removals immediately, or have callouts read the pending view. Until it is
+  fixed, document that pre-read filters after `policy` must not forward the
+  caller's credential headers.

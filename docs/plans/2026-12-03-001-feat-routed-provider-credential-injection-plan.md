@@ -269,11 +269,13 @@ These are carried from the origin:
     and routes, layered like `revocation:` and resolved through a new
     `StructuralList` variant, so the steps run in policy dispatch mode. Steps
     take no `when:`; layering decides which run.
-  - **The payload is read-only.** The built-in step keeps its own copy of the
-    reference and the mapped row and never reads `modified_payload`, so a
-    plugin cannot change which secret is bound. A result that carries a
-    modified payload denies with `credential.plugin_fault` and logs the
-    plugin name.
+  - **The payload cannot be modified.** Load refuses `credential_bind:`
+    steps in `sequential` or `transform` mode, because the serial executor
+    hands an accepted modification to the next plugin before dispatch returns
+    (`executor.rs`, the sequential chain). Only `concurrent`, `audit` and
+    `fire_and_forget` steps load, and none of them can modify. A `concurrent`
+    step must set `on_error: fail`, so a fault denies. The built-in step also
+    keeps its own copy of the reference and the mapped row.
   - **No APL phase.** Policy conditions on the caller go before routing, as
     a `when:` plus `restrict` narrowing (see Opt-in binding and narrowing).
     A `post_routing:` phase is added only for a real case that narrowing
@@ -307,7 +309,6 @@ These are carried from the origin:
   | `credential.strategy_mismatch` | 503 | PPE bind |
   | `credential.decision_missing` (no decision, or a decision whose credential requirement is none) | 503 | PPE bind |
   | `credential.secret_unavailable` | 503 | PPE bind |
-  | `credential.plugin_fault` (a `credential.bind` plugin returned a modified payload) | 503 | PPE bind |
   | `credential.cluster_mismatch` | 503 | Praxis policy filter |
 
 - The cluster-mismatch check covers `RouteDecision`, `ctx.cluster` and any
@@ -565,6 +566,8 @@ The PPE configuration shape, as a directional sketch:
 
 ```yaml
 secrets:
+  providers:
+    mounts: { kind: file, base_dir: /var/run/secrets/providers }
   values:
     openai_provider:    { provider: mounts, ref: openai-provider/token }
     anthropic_provider: { provider: mounts, ref: anthropic-provider/api-key }
@@ -808,6 +811,10 @@ plus APL `restrict` credential sets.
   - `crates/ppe-core/src/assertions/{mod,config,resolved,artifact}.rs`
   - `crates/ppe-core/src/config.rs` (layering, `validate_assertions`, key
     tables)
+  - `crates/ppe-apl-core/src/parser.rs` (accept the credential field in
+    `restrict:`, which today rejects unknown fields)
+  - `crates/ppe-apl-core/src/constraint.rs` (`RestrictSpec` gains the typed
+    credential set) and its resolution
   - `crates/ppe-apl-runtime/src/candidate_constraint.rs`, or a sibling fold for
     the credential `restrict` set
 - Test:
@@ -953,16 +960,18 @@ coded denials.
 - The hook payload never holds the plan, a `SecretRef` or bytes. A plugin
   that needs a secret uses the existing `read_secret:<name>` capability, as
   on any hook.
-- The plugins that run are the route's resolved `credential_bind:` steps. The
-  built-in step never reads `modified_payload`; a result carrying one denies
-  with `credential.plugin_fault`.
+- The plugins that run are the route's resolved `credential_bind:` steps.
+  Load refuses a step in `sequential` or `transform` mode, and a `concurrent`
+  step without `on_error: fail`.
 - A denial's client-visible details carry the code, `http.status` and a
   generic reason only. It never sets `proto_error_code`. The reference and the
   secret name go into the audit record only. No part carries bytes.
 - A "decision without a credential" selector on an opted-in route denies with
   `credential.decision_missing`.
 - The audit record holds the secret name, the reference, the secret's
-  provider and provider ref, the outcome code and the generation. The host
+  provider kind and, for `env`, `file` and `vault`, its provider ref; for
+  other kinds a SHA-256 fingerprint of the ref, since a custom ref can embed
+  a token, the outcome code and the generation. The host
   logs it. The provider ref is what makes a mispaired row visible.
 - The plan is single-use, because bind takes ownership of it. It is not
   `Clone` or `Serialize`, and its `Debug` is redacted.
@@ -1027,8 +1036,13 @@ security outcome.
   `credential_bind:` runs on bind, and a plugin that declares the hook but
   is not listed does not. A route that sets `replace_inherited` drops the
   global steps.
-- Error path, Covers AE13: a plugin returns a modified payload naming another
-  secret. Bind denies with `credential.plugin_fault` and binds nothing.
+- Error path, Covers AE13: a `credential_bind:` step in `sequential` or
+  `transform` mode fails to load, and so does a `concurrent` step with
+  `on_error: ignore`.
+- Integration: `credential.bind` is recorded as `HookPhase::Unphased` and is
+  dispatched only from bind, never installed by the visitor. Extend
+  `crates/ppe-apl-runtime/tests/hook_phase_agreement.rs`, or add a sibling,
+  so the recorded phase and the dispatch site are checked together.
 - Error path: a `credential_bind:` step naming a plugin that does not declare
   `credential.bind` fails to load, as a `revocation:` step does.
 
