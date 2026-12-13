@@ -31,10 +31,11 @@
 // so a stray feature unification cannot silently give a host a second
 // HTTP stack it did not ask for.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -48,6 +49,7 @@ use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use praxis_policy_core::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use praxis_policy_core::http_destination::PrivateDestinations;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tower_service::Service;
 
 /// Marker in resolver errors so [`classify`] can turn a filtered DNS
@@ -56,6 +58,170 @@ const EGRESS_DENIED_PREFIX: &str = "ppe-egress-denied:";
 
 /// The pooling client, shared by every request this transport serves.
 type HyperClient = Client<HttpsConnector<HttpConnector<EgressResolver>>, Full<Bytes>>;
+
+/// Host-owned TLS material for one named outbound profile.
+///
+/// Policy configuration carries only the profile name. Certificate and key
+/// bytes are supplied by the host and never enter policy YAML, requests, or
+/// audit records. Client keys must be PKCS#8 DER.
+///
+/// A profile is bound to the HTTPS destinations the host names for it. A
+/// request selecting the profile for any other destination is rejected
+/// before dispatch, so registering an mTLS identity does not let policy
+/// present it to an arbitrary server.
+///
+/// ```
+/// use praxis_policy::TlsProfile;
+///
+/// let profile = TlsProfile::for_destinations(["billing.internal", "idp.internal:8443"])
+///     .expect("valid destinations");
+/// assert!(format!("{profile:?}").contains("destination_count: 2"));
+/// ```
+#[derive(Clone)]
+pub struct TlsProfile {
+    /// HTTPS destinations this profile may be used for, as lowercase host and port.
+    destinations: Vec<(String, u16)>,
+    /// Additional trust anchors, encoded as DER certificates.
+    root_certificates: Vec<Vec<u8>>,
+    /// A validated client certificate chain and matching private key.
+    client_identity: Option<ClientIdentity>,
+}
+
+#[derive(Clone)]
+struct ClientIdentity {
+    certificates: Vec<Vec<u8>>,
+    private_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for TlsProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TlsProfile")
+            .field("destination_count", &self.destinations.len())
+            .field("root_certificate_count", &self.root_certificates.len())
+            .field(
+                "client_certificate_count",
+                &self
+                    .client_identity
+                    .as_ref()
+                    .map_or(0, |identity| identity.certificates.len()),
+            )
+            .field("has_client_identity", &self.client_identity.is_some())
+            .finish()
+    }
+}
+
+impl TlsProfile {
+    /// A profile usable only for the given HTTPS destinations.
+    ///
+    /// Each destination is `host` or `host:port`; the port defaults to 443.
+    /// Hosts compare case-insensitively and the port must match exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when the list is empty
+    /// or an entry is not a bare authority.
+    pub fn for_destinations<I, S>(destinations: I) -> Result<Self, HttpTransportError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let destinations = destinations
+            .into_iter()
+            .map(|destination| parse_destination(destination.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if destinations.is_empty() {
+            return Err(HttpTransportError::InvalidRequest(
+                "TLS profile must name at least one destination".to_owned(),
+            ));
+        }
+        Ok(Self {
+            destinations,
+            root_certificates: Vec::new(),
+            client_identity: None,
+        })
+    }
+
+    /// Add trust anchors, encoded as DER certificates, to the Web-PKI roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when a certificate does
+    /// not parse as a trust anchor, so bad material fails at registration
+    /// rather than as a connect error on the first request.
+    pub fn with_roots(
+        mut self,
+        root_certificates: Vec<Vec<u8>>,
+    ) -> Result<Self, HttpTransportError> {
+        let mut store = rustls::RootCertStore::empty();
+        for (index, root) in root_certificates.iter().enumerate() {
+            store
+                .add(CertificateDer::from(root.as_slice()))
+                .map_err(|error| {
+                    HttpTransportError::InvalidRequest(format!(
+                        "TLS root certificate {index}: {error}"
+                    ))
+                })?;
+        }
+        self.root_certificates = root_certificates;
+        Ok(self)
+    }
+
+    /// Add a client identity after validating its nonempty chain and matching
+    /// PKCS#8 private key. Client pools remain lazy; this validates material
+    /// without opening a connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when the chain is empty,
+    /// the key is malformed, or the key does not match the leaf certificate.
+    pub fn with_client_identity(
+        mut self,
+        certificates: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+    ) -> Result<Self, HttpTransportError> {
+        self.client_identity = Some(ClientIdentity::new(certificates, private_key)?);
+        Ok(self)
+    }
+
+    fn permits(&self, host: &str, port: u16) -> bool {
+        self.destinations.iter().any(|(allowed, allowed_port)| {
+            *allowed_port == port && allowed.eq_ignore_ascii_case(host)
+        })
+    }
+}
+
+impl ClientIdentity {
+    fn new(certificates: Vec<Vec<u8>>, private_key: Vec<u8>) -> Result<Self, HttpTransportError> {
+        if certificates.is_empty() {
+            return Err(HttpTransportError::InvalidRequest(
+                "TLS client identity requires a certificate chain".to_owned(),
+            ));
+        }
+        let certificate_chain = certificates
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key.clone()));
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+        })?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_client_auth_cert(certificate_chain, key)
+        .map_err(|error| {
+            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+        })?;
+        Ok(Self {
+            certificates,
+            private_key,
+        })
+    }
+}
 
 /// A `HttpTransport` backed by hyper with rustls.
 ///
@@ -75,7 +241,8 @@ type HyperClient = Client<HttpsConnector<HttpConnector<EgressResolver>>, Full<By
 /// whichever runtime actually serves traffic.
 #[derive(Debug)]
 pub struct HyperTransport {
-    client: OnceLock<HyperClient>,
+    clients: Arc<Mutex<HashMap<Option<String>, HyperClient>>>,
+    tls_profiles: Arc<Mutex<HashMap<String, TlsProfile>>>,
     connect_timeout: Duration,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
@@ -86,12 +253,15 @@ pub struct HyperTransport {
     allow_private_destinations: bool,
     /// The private destinations permitted while the rest stay refused.
     private_destinations: Arc<PrivateDestinations>,
+    /// Whether PPE adds a `traceparent` to requests. Default is false.
+    propagate_trace_context: bool,
 }
 
 impl Default for HyperTransport {
     fn default() -> Self {
         Self {
-            client: OnceLock::new(),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            tls_profiles: Arc::new(Mutex::new(HashMap::new())),
             // A fixed default rather than "whatever the first request
             // asked for": the connector is built once and shared, so
             // deferring to a request would make the pool-wide bound
@@ -111,6 +281,7 @@ impl Default for HyperTransport {
             http2: true,
             allow_private_destinations: false,
             private_destinations: Arc::default(),
+            propagate_trace_context: false,
         }
     }
 }
@@ -119,6 +290,43 @@ impl HyperTransport {
     /// A transport that builds its pool on first use.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Add or replace a host-owned named TLS profile.
+    ///
+    /// Every existing pool is dropped, so new requests cannot reuse
+    /// connections authenticated with old material.
+    #[must_use]
+    pub fn with_tls_profile(mut self, name: impl Into<String>, profile: TlsProfile) -> Self {
+        self.tls_profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.into(), profile);
+        self.clients = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    /// Replace host-owned profiles during configuration rotation.
+    ///
+    /// Every pool, including the default one, is dropped; in-flight
+    /// requests finish on their existing connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error if a synchronization primitive is poisoned.
+    pub fn replace_tls_profiles(
+        &self,
+        profiles: HashMap<String, TlsProfile>,
+    ) -> Result<(), HttpTransportError> {
+        let mut installed_profiles = self.tls_profiles.lock().map_err(|_error| {
+            HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
+        })?;
+        let mut clients = self.clients.lock().map_err(|_error| {
+            HttpTransportError::Connect("HTTP client lock poisoned".to_owned())
+        })?;
+        *installed_profiles = profiles;
+        clients.clear();
+        Ok(())
     }
 
     /// How long an idle pooled connection is kept before eviction.
@@ -218,7 +426,20 @@ impl HyperTransport {
     #[must_use]
     pub fn with_allow_private_destinations(mut self) -> Self {
         self.allow_private_destinations = true;
-        self.client = OnceLock::new();
+        self.clients = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    /// Send a W3C `traceparent` on every request, so peers can correlate
+    /// their spans with the policy invocation.
+    ///
+    /// Off by default, because the identifiers then reach every destination
+    /// this transport serves, including third-party identity providers. The
+    /// outbound span is a child of the inbound context and inherits its
+    /// sampled flag; `tracestate` is never sent.
+    #[must_use]
+    pub const fn with_trace_context_propagation(mut self) -> Self {
+        self.propagate_trace_context = true;
         self
     }
 
@@ -243,25 +464,42 @@ impl HyperTransport {
         self.private_destinations = Arc::new(destinations);
         self.allow_private_destinations = false;
         // A pool built earlier resolves and connects under the old list.
-        self.client = OnceLock::new();
+        self.clients = Arc::new(Mutex::new(HashMap::new()));
         self
     }
 
     /// Return the shared client, building it on first use.
-    fn client(&self) -> Result<&HyperClient, HttpTransportError> {
-        if let Some(client) = self.client.get() {
-            return Ok(client);
+    fn client(
+        &self,
+        profile: Option<&str>,
+        uri: &http::Uri,
+    ) -> Result<HyperClient, HttpTransportError> {
+        let key = profile.map(str::to_owned);
+        // Keep this guard while acquiring the client lock. Rotation acquires
+        // the same locks in this order, so the profile authorized here for
+        // this destination is the one whose pool is returned or built.
+        let profiles = self.tls_profiles.lock().map_err(|_error| {
+            HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
+        })?;
+        let tls_profile = profile
+            .map(|name| authorized_profile(&profiles, name, uri))
+            .transpose()?;
+        let mut clients = self.clients.lock().map_err(|_error| {
+            HttpTransportError::Connect("HTTP client lock poisoned".to_owned())
+        })?;
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
         }
-        let built = Self::build_client(self)?;
-        // Another caller may win the race; use whichever equivalent client was stored.
-        let _ = self.client.set(built);
-        self.client
-            .get()
-            .ok_or_else(|| HttpTransportError::Connect("HTTP client init raced".to_owned()))
+        let built = Self::build_client(self, tls_profile)?;
+        clients.insert(key, built.clone());
+        Ok(built)
     }
 
     /// Build a pooling client.
-    fn build_client(&self) -> Result<HyperClient, HttpTransportError> {
+    fn build_client(
+        &self,
+        profile: Option<&TlsProfile>,
+    ) -> Result<HyperClient, HttpTransportError> {
         let mut http = HttpConnector::new_with_resolver(EgressResolver {
             allow_private: self.allow_private_destinations,
             destinations: Arc::clone(&self.private_destinations),
@@ -283,13 +521,38 @@ impl HyperTransport {
         // Keep the webpki roots used by the previous connector configuration.
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        if let Some(profile) = profile {
+            for root in &profile.root_certificates {
+                roots.add(CertificateDer::from(root.clone())).map_err(|e| {
+                    HttpTransportError::Connect(format!("TLS root certificate: {e}"))
+                })?;
+            }
+        }
+        let tls_builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|e| HttpTransportError::Connect(format!("rustls client configuration: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+        let tls_config = if let Some(identity) =
+            profile.and_then(|profile| profile.client_identity.as_ref())
+        {
+            tls_builder
+                .with_client_auth_cert(
+                    identity
+                        .certificates
+                        .iter()
+                        .cloned()
+                        .map(CertificateDer::from)
+                        .collect(),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key.clone())),
+                )
+                .map_err(|error| {
+                    HttpTransportError::Connect(format!("TLS client identity: {error}"))
+                })?
+        } else {
+            tls_builder.with_no_client_auth()
+        };
 
         let tls = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
@@ -421,6 +684,24 @@ impl Service<Name> for EgressResolver {
 
 #[async_trait]
 impl HttpTransport for HyperTransport {
+    fn propagates_trace_context(&self) -> bool {
+        self.propagate_trace_context
+    }
+
+    fn validate_request(&self, req: &HttpRequest) -> Result<(), HttpTransportError> {
+        let Some(profile) = req.tls_profile.as_deref() else {
+            return Ok(());
+        };
+        let uri: http::Uri = req
+            .url
+            .parse()
+            .map_err(|e| HttpTransportError::InvalidRequest(format!("url '{}': {e}", req.url)))?;
+        let profiles = self.tls_profiles.lock().map_err(|_error| {
+            HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
+        })?;
+        authorized_profile(&profiles, profile, &uri).map(drop)
+    }
+
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
         let uri: http::Uri = req
             .url
@@ -437,7 +718,7 @@ impl HttpTransport for HyperTransport {
         // Build the pool even when the destination is later refused, so
         // a refused first request still lands the client on the runtime
         // that served it.
-        let client = self.client()?;
+        let client = self.client(req.tls_profile.as_deref(), &uri)?;
 
         if !self.allow_private_destinations
             && let Some(host) = uri.host()
@@ -526,6 +807,60 @@ impl HttpTransport for HyperTransport {
     }
 }
 
+/// Resolve profile `name` from the locked map and check that it is bound to
+/// the HTTPS destination of `uri`.
+fn authorized_profile<'a>(
+    profiles: &'a HashMap<String, TlsProfile>,
+    name: &str,
+    uri: &http::Uri,
+) -> Result<&'a TlsProfile, HttpTransportError> {
+    let (Some("https"), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(HttpTransportError::Rejected(format!(
+            "TLS profile `{name}` requires an HTTPS URL with a host"
+        )));
+    };
+    let (host, port) = parse_destination(authority.as_str()).map_err(|_error| {
+        HttpTransportError::Rejected(format!(
+            "TLS profile `{name}` requires a plain host and valid port"
+        ))
+    })?;
+    match profiles.get(name) {
+        None => Err(HttpTransportError::Rejected(format!(
+            "unknown TLS profile `{name}`"
+        ))),
+        Some(profile) if !profile.permits(&host, port) => Err(HttpTransportError::Rejected(
+            format!("TLS profile `{name}` is not authorized for {host}:{port}"),
+        )),
+        Some(profile) => Ok(profile),
+    }
+}
+
+/// Parse a profile destination, `host` or `host:port`, into a lowercase host
+/// and port. Only a bare authority is accepted: no scheme, path, or userinfo.
+fn parse_destination(destination: &str) -> Result<(String, u16), HttpTransportError> {
+    let invalid = || {
+        HttpTransportError::InvalidRequest(format!(
+            "TLS profile destination `{destination}` must be `host` or `host:port`"
+        ))
+    };
+    let authority: http::uri::Authority = destination.parse().map_err(|_error| invalid())?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(invalid());
+    }
+    // `port()` is `None` both when absent and when out of range or not
+    // numeric, so look for the separator to tell them apart.
+    let explicit = authority
+        .as_str()
+        .strip_prefix(authority.host())
+        .is_some_and(|rest| !rest.is_empty());
+    let port = match (explicit, authority.port_u16()) {
+        (false, _) => 443,
+        (true, Some(port)) => port,
+        (true, None) => return Err(invalid()),
+    };
+    Ok((authority.host().to_ascii_lowercase(), port))
+}
+
 fn default_port(uri: &http::Uri) -> u16 {
     if uri.scheme() == Some(&http::uri::Scheme::HTTP) {
         80
@@ -560,6 +895,22 @@ mod tests {
     use praxis_policy_core::http_addr::private_address_reason;
 
     use super::*;
+
+    #[test]
+    fn tls_profile_debug_redacts_certificate_and_key_bytes() {
+        let marker = b"private-material-marker".to_vec();
+        let profile = TlsProfile::for_destinations(["example.test"]).expect("destination");
+        let debug = format!("{profile:?}");
+        assert!(debug.contains("has_client_identity: false"));
+        let error = profile
+            .with_roots(vec![marker])
+            .expect_err("not a certificate");
+        assert!(
+            matches!(error, HttpTransportError::InvalidRequest(_)),
+            "bad roots are a configuration error, not a connect failure: {error:?}"
+        );
+        assert!(!error.to_string().contains("private-material-marker"));
+    }
 
     #[tokio::test]
     async fn an_unparseable_url_is_a_request_error_not_a_connect_error() {
@@ -751,12 +1102,9 @@ mod tests {
         // arrives; connections created eagerly would be bound to a dead
         // reactor. Constructing must therefore touch no reactor at all.
         let t = HyperTransport::new();
-        assert!(
-            t.client.get().is_none(),
-            "constructing must not build the pool"
-        );
+        assert!(t.clients.lock().expect("client lock").is_empty());
         let _ = t.execute(HttpRequest::get("http://127.0.0.1:1/x")).await;
-        assert!(t.client.get().is_some(), "first use must build the pool");
+        assert_eq!(t.clients.lock().expect("client lock").len(), 1);
     }
 
     #[tokio::test]
@@ -769,10 +1117,7 @@ mod tests {
         let t = HyperTransport::new();
         // A closed loopback port builds the client, then fails to connect.
         let _ = t.execute(HttpRequest::get("https://127.0.0.1:1/x")).await;
-        assert!(
-            t.client.get().is_some(),
-            "the pool must build against the named provider"
-        );
+        assert_eq!(t.clients.lock().expect("client lock").len(), 1);
         assert!(
             rustls::crypto::CryptoProvider::get_default().is_none(),
             "naming a provider must not install one process-wide, which would \
@@ -865,6 +1210,146 @@ mod tests {
         // at all. If construction ever starts needing one, this fails
         // rather than surfacing as dead connections in production.
         let t = HyperTransport::new().with_connect_timeout(Duration::from_secs(1));
-        assert!(t.client.get().is_none());
+        assert!(t.clients.lock().expect("client lock").is_empty());
+    }
+
+    #[test]
+    fn a_profile_is_authorized_only_for_its_bound_destinations() {
+        let t = HyperTransport::new().with_tls_profile(
+            "private-ca",
+            TlsProfile::for_destinations(["Billing.Internal", "idp.internal:8443"])
+                .expect("destinations"),
+        );
+        for url in [
+            "https://billing.internal/v1",
+            "https://BILLING.internal:443/v1",
+            "https://idp.internal:8443/token",
+        ] {
+            t.validate_request(&HttpRequest::get(url).tls_profile("private-ca"))
+                .unwrap_or_else(|error| panic!("{url} is bound: {error}"));
+        }
+        for url in [
+            "https://other.internal/v1",
+            "https://billing.internal:8443/v1",
+            "https://idp.internal/token",
+            "http://billing.internal/v1",
+        ] {
+            assert!(
+                matches!(
+                    t.validate_request(&HttpRequest::get(url).tls_profile("private-ca")),
+                    Err(HttpTransportError::Rejected(_))
+                ),
+                "{url} must be refused for an unbound destination or scheme"
+            );
+        }
+        assert!(
+            matches!(
+                t.validate_request(
+                    &HttpRequest::get("https://billing.internal").tls_profile("missing")
+                ),
+                Err(HttpTransportError::Rejected(_))
+            ),
+            "an unknown profile must be refused"
+        );
+        t.validate_request(&HttpRequest::get("https://anywhere.test"))
+            .expect("no profile means default Web-PKI");
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_profile_for_an_unbound_destination_before_connecting() {
+        let t = HyperTransport::new().with_tls_profile(
+            "private-ca",
+            TlsProfile::for_destinations(["billing.internal"]).expect("destination"),
+        );
+        let error = t
+            .execute(HttpRequest::get("https://127.0.0.1:1/x").tls_profile("private-ca"))
+            .await
+            .expect_err("unbound destination");
+        assert!(
+            matches!(error, HttpTransportError::Rejected(_)),
+            "execute must enforce the binding itself: {error:?}"
+        );
+        assert!(
+            t.clients.lock().expect("client lock").is_empty(),
+            "no pool is built for a refused profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rechecks_the_binding_when_the_profile_changes_after_validation() {
+        let t = HyperTransport::new().with_tls_profile(
+            "rotating",
+            TlsProfile::for_destinations(["127.0.0.1:1"]).expect("destination"),
+        );
+        let request = HttpRequest::get("https://127.0.0.1:1/x").tls_profile("rotating");
+        t.validate_request(&request).expect("bound before rotation");
+        t.replace_tls_profiles(HashMap::from([(
+            "rotating".to_owned(),
+            TlsProfile::for_destinations(["billing.internal"]).expect("destination"),
+        )]))
+        .expect("rotation");
+        let error = t.execute(request).await.expect_err("rebound elsewhere");
+        assert!(
+            matches!(error, HttpTransportError::Rejected(_)),
+            "the pool lookup must check the binding of the profile it resolves: {error:?}"
+        );
+        assert!(
+            t.clients.lock().expect("client lock").is_empty(),
+            "no pool is built for the rebound profile"
+        );
+    }
+
+    #[test]
+    fn trace_context_propagation_is_opt_in() {
+        assert!(!HyperTransport::new().propagates_trace_context());
+        assert!(
+            HyperTransport::new()
+                .with_trace_context_propagation()
+                .propagates_trace_context()
+        );
+    }
+
+    #[test]
+    fn profile_destinations_must_be_bare_authorities() {
+        for destination in [
+            "",
+            "https://billing.internal",
+            "user@billing.internal",
+            "a/b",
+            "billing.internal:65536",
+            "billing.internal:abc",
+        ] {
+            assert!(
+                matches!(
+                    TlsProfile::for_destinations([destination]),
+                    Err(HttpTransportError::InvalidRequest(_))
+                ),
+                "{destination:?} must be refused"
+            );
+        }
+        assert!(
+            matches!(
+                TlsProfile::for_destinations(Vec::<String>::new()),
+                Err(HttpTransportError::InvalidRequest(_))
+            ),
+            "a profile bound to nothing must be refused"
+        );
+        let t = HyperTransport::new().with_tls_profile(
+            "explicit",
+            TlsProfile::for_destinations(["billing.internal:8443"]).expect("valid port"),
+        );
+        t.validate_request(
+            &HttpRequest::get("https://billing.internal:8443/").tls_profile("explicit"),
+        )
+        .expect("the explicit port is bound");
+        assert!(
+            matches!(
+                t.validate_request(
+                    &HttpRequest::get("https://billing.internal/").tls_profile("explicit")
+                ),
+                Err(HttpTransportError::Rejected(_))
+            ),
+            "an explicit port does not also bind 443"
+        );
     }
 }

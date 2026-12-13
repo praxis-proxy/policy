@@ -862,8 +862,7 @@ pub(super) async fn conditional_get(
     let resp = svc.http_request(req, bounds.retry).await.map_err(|e| {
         // Host diagnostics can quote full URLs or extracted query credentials.
         let reason = match &e {
-            HttpRequestError::Unavailable(error) => error.to_string(),
-            HttpRequestError::Transport(error) => match error {
+            HttpRequestError::Transport { error, .. } => match error {
                 HttpTransportError::Connect(_) => "connection failed".to_owned(),
                 HttpTransportError::Io(_) => "transport error".to_owned(),
                 HttpTransportError::InvalidRequest(_) => "malformed request".to_owned(),
@@ -873,16 +872,17 @@ pub(super) async fn conditional_get(
                 },
                 _ => "transport failed".to_owned(),
             },
+            other => other.to_string(),
         };
         let msg = format!("{what} GET {logged_url} failed: {reason}");
         match e {
+            // The transport ran and the call failed.
+            HttpRequestError::Transport { .. } => KeySourceError::Recoverable(msg),
             // No transport wired, or `perform_http` not granted. The call
             // never left the process and never will until someone changes
             // config or host wiring, so this must not look like an `IdP`
             // that might come back.
-            HttpRequestError::Unavailable(_) => KeySourceError::Fatal(msg),
-            // The transport ran and the call failed.
-            HttpRequestError::Transport(_) => KeySourceError::Recoverable(msg),
+            _ => KeySourceError::Fatal(msg),
         }
     })?;
 

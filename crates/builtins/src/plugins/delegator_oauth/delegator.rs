@@ -323,15 +323,15 @@ impl OAuthDelegator {
     fn violation_for(&self, leg: &str, err: &HttpRequestError) -> PluginViolation {
         let endpoint = &self.typed.token_endpoint;
         let err = match err {
+            HttpRequestError::Transport { error, .. } => error,
             // No transport at all, or this plugin may not use one. A
             // config or wiring problem, not the IdP's.
-            HttpRequestError::Unavailable(e) => {
+            e => {
                 return PluginViolation::new(
                     "delegation.no_transport",
                     format!("plugin '{}' {e}", self.cfg.name),
                 );
             },
-            HttpRequestError::Transport(e) => e,
         };
         match err {
             // The host declined to make the call: an egress policy, an
