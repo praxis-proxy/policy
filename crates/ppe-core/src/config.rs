@@ -1488,6 +1488,11 @@ const fn shape_conditional_key(name: &'static str) -> ConfigKey {
 /// in exactly one place.
 const SECTION_APL_KEYS: &[ConfigKey] = &[apl_term_key("authorization")];
 
+/// `match:` selects content parts. Every section scope accepts it, including
+/// `global:`, which has no payload of its own but can still scan every part
+/// of the routes that inherit it.
+const MATCH_KEYS: &[ConfigKey] = &[apl_term_key("match")];
+
 /// The field pipeline terms, accepted on every section but `global:`.
 ///
 /// A field pipeline names one field of the payload a route carries, so the
@@ -1835,50 +1840,62 @@ impl ConfigScope {
 
     /// The keys this scope accepts: its structural keys, then the shared
     /// authorization term, then the field pipeline terms every scope but
-    /// `global:` takes, then the wiring keys `global:` alone carries.
+    /// `global:` takes, then `match:`, then the wiring keys `global:` alone
+    /// carries.
     ///
     /// Every scope is enforced, by the checks [`parse_config`] runs.
     pub fn keys(self) -> impl Iterator<Item = &'static ConfigKey> {
         type Table = &'static [ConfigKey];
-        let (structural, terms, fields, wiring): (Table, Table, Table, Table) = match self {
-            Self::Document => (DOCUMENT_KEYS, &[], &[], &[]),
-            Self::Global => (
-                GLOBAL_STRUCTURAL_KEYS,
-                SECTION_APL_KEYS,
-                &[],
-                GLOBAL_WIRING_KEYS,
-            ),
-            Self::EntityDefault | Self::Group => (
-                BUNDLE_STRUCTURAL_KEYS,
-                SECTION_APL_KEYS,
-                FIELD_STAGE_KEYS,
-                &[],
-            ),
-            Self::Route => (
-                ROUTE_STRUCTURAL_KEYS,
-                SECTION_APL_KEYS,
-                FIELD_STAGE_KEYS,
-                &[],
-            ),
-            Self::EngineSettings => (ENGINE_SETTINGS_KEYS, &[], &[], &[]),
-            Self::Authentication => (AUTHENTICATION_KEYS, &[], &[], &[]),
-            Self::AuthenticationStep => (AUTHENTICATION_STEP_KEYS, &[], &[], &[]),
-            Self::RateLimits => (RATE_LIMITS_KEYS, &[], &[], &[]),
-            Self::RateLimitsStep => (RATE_LIMITS_STEP_KEYS, &[], &[], &[]),
-            Self::Revocation => (REVOCATION_KEYS, &[], &[], &[]),
-            Self::RevocationStep => (REVOCATION_STEP_KEYS, &[], &[], &[]),
-            Self::CredentialBind => (CREDENTIAL_BIND_KEYS, &[], &[], &[]),
-            Self::CredentialBindStep => (CREDENTIAL_BIND_STEP_KEYS, &[], &[], &[]),
-            Self::Assertions => (ASSERTIONS_KEYS, &[], &[], &[]),
-            Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
-            Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
-            Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[]),
-            Self::AssertionCredential => (ASSERTION_CREDENTIAL_KEYS, &[], &[], &[]),
-            Self::CredentialMapping => (CREDENTIAL_MAPPING_KEYS, &[], &[], &[]),
-            Self::CredentialReference => (CREDENTIAL_REFERENCE_KEYS, &[], &[], &[]),
-            Self::KubernetesSecretReference => (KUBERNETES_SECRET_REFERENCE_KEYS, &[], &[], &[]),
-        };
-        structural.iter().chain(terms).chain(fields).chain(wiring)
+        let (structural, terms, fields, matches, wiring): (Table, Table, Table, Table, Table) =
+            match self {
+                Self::Document => (DOCUMENT_KEYS, &[], &[], &[], &[]),
+                Self::Global => (
+                    GLOBAL_STRUCTURAL_KEYS,
+                    SECTION_APL_KEYS,
+                    &[],
+                    MATCH_KEYS,
+                    GLOBAL_WIRING_KEYS,
+                ),
+                Self::EntityDefault | Self::Group => (
+                    BUNDLE_STRUCTURAL_KEYS,
+                    SECTION_APL_KEYS,
+                    FIELD_STAGE_KEYS,
+                    MATCH_KEYS,
+                    &[],
+                ),
+                Self::Route => (
+                    ROUTE_STRUCTURAL_KEYS,
+                    SECTION_APL_KEYS,
+                    FIELD_STAGE_KEYS,
+                    MATCH_KEYS,
+                    &[],
+                ),
+                Self::EngineSettings => (ENGINE_SETTINGS_KEYS, &[], &[], &[], &[]),
+                Self::Authentication => (AUTHENTICATION_KEYS, &[], &[], &[], &[]),
+                Self::AuthenticationStep => (AUTHENTICATION_STEP_KEYS, &[], &[], &[], &[]),
+                Self::RateLimits => (RATE_LIMITS_KEYS, &[], &[], &[], &[]),
+                Self::RateLimitsStep => (RATE_LIMITS_STEP_KEYS, &[], &[], &[], &[]),
+                Self::Revocation => (REVOCATION_KEYS, &[], &[], &[], &[]),
+                Self::RevocationStep => (REVOCATION_STEP_KEYS, &[], &[], &[], &[]),
+                Self::CredentialBind => (CREDENTIAL_BIND_KEYS, &[], &[], &[], &[]),
+                Self::CredentialBindStep => (CREDENTIAL_BIND_STEP_KEYS, &[], &[], &[], &[]),
+                Self::Assertions => (ASSERTIONS_KEYS, &[], &[], &[], &[]),
+                Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[], &[]),
+                Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[], &[]),
+                Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[], &[]),
+                Self::AssertionCredential => (ASSERTION_CREDENTIAL_KEYS, &[], &[], &[], &[]),
+                Self::CredentialMapping => (CREDENTIAL_MAPPING_KEYS, &[], &[], &[], &[]),
+                Self::CredentialReference => (CREDENTIAL_REFERENCE_KEYS, &[], &[], &[], &[]),
+                Self::KubernetesSecretReference => {
+                    (KUBERNETES_SECRET_REFERENCE_KEYS, &[], &[], &[], &[])
+                },
+            };
+        structural
+            .iter()
+            .chain(terms)
+            .chain(fields)
+            .chain(matches)
+            .chain(wiring)
     }
 }
 
@@ -1895,6 +1912,7 @@ pub fn section_apl_block_keys() -> impl Iterator<Item = &'static ConfigKey> {
     SECTION_APL_KEYS
         .iter()
         .chain(FIELD_STAGE_KEYS)
+        .chain(MATCH_KEYS)
         .chain(GLOBAL_WIRING_KEYS)
 }
 
