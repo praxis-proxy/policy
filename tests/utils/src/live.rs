@@ -52,7 +52,12 @@ const FAKE_IDP_ORIGINS: [&str; 3] = [
 ];
 
 /// Keys whose rewritten value needs `insecure_http` beside it on plain HTTP.
-const ENDPOINT_KEYS: [&str; 3] = ["url", "token_endpoint", "backchannel_endpoint"];
+const ENDPOINT_KEYS: [&str; 4] = [
+    "url",
+    "token_endpoint",
+    "backchannel_endpoint",
+    "introspection_endpoint",
+];
 
 /// Read `names`, or print a skip line for `test` and return `None`.
 fn require<const N: usize>(test: &str, names: [&str; N]) -> Option<[String; N]> {
@@ -166,6 +171,34 @@ impl Realm {
             .ok()
             .and_then(|v| v["access_token"].as_str().map(str::to_owned))
             .unwrap_or_else(|| panic!("token for {user}: no access_token"))
+    }
+
+    /// Revoke an access token `hr-copilot` was issued, at the realm's
+    /// RFC 7009 endpoint, so introspection reports it inactive.
+    ///
+    /// # Panics
+    ///
+    /// When the realm refuses. The message names the status, never the
+    /// token.
+    pub async fn revoke(&self, token: &str) {
+        let form = [
+            ("client_id", "hr-copilot"),
+            ("client_secret", HR_COPILOT_SECRET),
+            ("token", token),
+            ("token_type_hint", "access_token"),
+        ];
+        let url = format!(
+            "{}/realms/policy-demo/protocol/openid-connect/revoke",
+            self.base
+        );
+        let request = HttpRequest::post(url, form_urlencode(&form))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .expect("form content type");
+        let response = socket()
+            .execute(request)
+            .await
+            .unwrap_or_else(|e| panic!("revoke: {e}"));
+        assert!(response.is_success(), "revoke: status {}", response.status);
     }
 
     /// `user` calling `tool` through `hr-copilot`, with tokens the realm

@@ -161,4 +161,36 @@ mod tests {
             .map(|_| ())
             .expect("the entry grants the secret");
     }
+
+    #[test]
+    fn oauth_refuses_a_plain_http_source_at_startup() {
+        let mut oauth = config();
+        oauth
+            .capabilities
+            .insert("read_secret:oauth-client".to_owned());
+        let source = oauth.config.as_mut().expect("config");
+        source["auth"] = json!({
+            "kind": "oauth2_client_credentials",
+            "token_endpoint": "https://idp.example/token",
+            "client_id": "metadata-client",
+            "client_secret": "oauth-client"
+        });
+        MetadataHttpFactory
+            .create(&oauth)
+            .map(|_| ())
+            .expect("an HTTPS source accepts OAuth2");
+
+        let source = oauth.config.as_mut().expect("config");
+        source["request"] = json!({
+            "method": "GET",
+            "url": "http://metadata.example",
+            "insecure_http": true
+        });
+        let error = MetadataHttpFactory
+            .create(&oauth)
+            .err()
+            .expect("a bearer token must not travel in plain HTTP")
+            .to_string();
+        assert!(error.contains("HTTPS `request.url`"), "{error}");
+    }
 }

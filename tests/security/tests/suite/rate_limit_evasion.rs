@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use praxis_policy::praxis_policy_apl_cmf::constants::DETAIL_HTTP_STATUS;
+use praxis_policy::praxis_policy_apl_cmf::constants::{DETAIL_HTTP_HEADERS, DETAIL_HTTP_STATUS};
 use praxis_policy_builtins::plugins::ratelimit::{
     CODE_EXCEEDED, DETAIL_LIMIT, DETAIL_REMAINING, DETAIL_RETRY_AFTER_SECONDS,
     DETAIL_WINDOW_SECONDS,
@@ -132,6 +132,7 @@ async fn a_pre_identity_deny_reveals_only_the_client_safe_fields() {
     assert_eq!(
         keys,
         BTreeSet::from([
+            DETAIL_HTTP_HEADERS,
             DETAIL_HTTP_STATUS,
             DETAIL_LIMIT,
             DETAIL_REMAINING,

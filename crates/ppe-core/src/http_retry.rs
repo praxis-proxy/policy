@@ -163,6 +163,9 @@ impl RetryPolicy {
             // The peer answered; we declined the answer. A repeat gets
             // the same oversized body.
             HttpTransportError::ResponseTooLarge { .. } => false,
+            // A refusal: the same credential is refused again.
+            HttpTransportError::UnauthorizedIo(_)
+            | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,
             other => self.retry_delivered || !other.may_have_reached_peer(),
         }
     }
@@ -245,6 +248,19 @@ pub(crate) async fn execute_with_retry_until(
     policy: RetryPolicy,
     invocation_deadline: Option<Instant>,
 ) -> Result<HttpResponse, HttpTransportError> {
+    execute_with_retry_until_counted(transport, req, policy, invocation_deadline)
+        .await
+        .map_err(|(error, _attempts)| error)
+}
+
+/// Execute a request while retaining the number of attempts on failure for
+/// observers that report operation-level retry telemetry.
+pub(crate) async fn execute_with_retry_until_counted(
+    transport: &dyn HttpTransport,
+    req: HttpRequest,
+    policy: RetryPolicy,
+    invocation_deadline: Option<Instant>,
+) -> Result<HttpResponse, (HttpTransportError, u32)> {
     let started = Instant::now();
     let retry_deadline = policy
         .total_budget
@@ -262,18 +278,18 @@ pub(crate) async fn execute_with_retry_until(
         let now = Instant::now();
         let remaining = deadline.map(|limit| limit.saturating_duration_since(now));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
-            return Err(HttpTransportError::Timeout);
+            return Err((HttpTransportError::Timeout, attempt));
         }
 
         let final_attempt = attempt.saturating_add(1) >= policy.max_attempts;
         let mut attempt_req = if final_attempt {
             let Some(request) = original_req.take() else {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             };
             request
         } else {
             let Some(request) = original_req.as_ref() else {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             };
             request.clone()
         };
@@ -284,57 +300,47 @@ pub(crate) async fn execute_with_retry_until(
                 .map(|connect| connect.min(remaining));
         }
 
-        attempt += 1;
         let now = Instant::now();
         let attempt_deadline = now.checked_add(attempt_req.timeout).unwrap_or(now);
         let attempt_deadline = deadline.map_or(attempt_deadline, |invocation| {
             invocation.min(attempt_deadline)
         });
-        let mut result = match execute_at_deadline(transport, attempt_req, attempt_deadline).await {
-            Ok(result) => result,
-            Err(_) => Err(HttpTransportError::Timeout),
-        };
+        // Counted only once the transport is actually called.
+        if now >= attempt_deadline {
+            return Err((HttpTransportError::Timeout, attempt));
+        }
+        attempt += 1;
+        let mut result = tokio::time::timeout_at(attempt_deadline, transport.execute(attempt_req))
+            .await
+            .unwrap_or(Err(HttpTransportError::Timeout));
         if Instant::now() >= attempt_deadline {
             if let Err(error) = &result
                 && !policy.should_retry(error)
             {
-                return Err(HttpTransportError::Timeout);
+                return Err((HttpTransportError::Timeout, attempt));
             }
             result = Err(HttpTransportError::Timeout);
         }
         let err = match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => return Ok(response.with_attempts(attempt)),
             Err(error) => error,
         };
 
         if attempt >= policy.max_attempts || !policy.should_retry(&err) {
-            return Err(err);
+            return Err((err, attempt));
         }
 
         let delay = policy.backoff_after(attempt);
         if let Some(limit) = deadline
             && delay >= limit.saturating_duration_since(Instant::now())
         {
-            return Err(HttpTransportError::Timeout);
+            return Err((HttpTransportError::Timeout, attempt));
         }
 
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
     }
-}
-
-async fn execute_at_deadline(
-    transport: &dyn HttpTransport,
-    req: HttpRequest,
-    deadline: Instant,
-) -> Result<Result<HttpResponse, HttpTransportError>, ()> {
-    if Instant::now() >= deadline {
-        return Err(());
-    }
-    tokio::time::timeout_at(deadline, transport.execute(req))
-        .await
-        .map_err(|_timeout_error| ())
 }
 
 #[cfg(test)]
@@ -351,6 +357,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
+
+    #[tokio::test]
+    async fn an_attempt_that_never_starts_is_not_counted() {
+        let transport = crate::http_testing::FakeTransport::new().json("/x", 200, "{}");
+        let failed = execute_with_retry_until_counted(
+            &transport,
+            HttpRequest::get("https://idp.test/x").timeout(Duration::ZERO),
+            RetryPolicy::none(),
+            None,
+        )
+        .await
+        .expect_err("no time for an attempt");
+        assert_eq!(
+            failed,
+            (HttpTransportError::Timeout, 0),
+            "nothing was dispatched"
+        );
+        assert_eq!(transport.call_count(), 0, "the transport was never called");
+    }
 
     #[tokio::test]
     async fn late_transport_errors_are_classified_as_timeouts() {
@@ -403,6 +428,14 @@ mod tests {
             ),
             (
                 HttpTransportError::ResponseTooLarge {
+                    actual: 2,
+                    limit: 1,
+                },
+                1,
+            ),
+            (HttpTransportError::UnauthorizedIo("reset".to_owned()), 1),
+            (
+                HttpTransportError::UnauthorizedResponseTooLarge {
                     actual: 2,
                     limit: 1,
                 },

@@ -27,6 +27,12 @@ pub(crate) struct ResponseCounts {
 pub(crate) struct Fetched {
     pub(crate) accepted_status: http::StatusCode,
     pub(crate) response: response::ParsedResponse,
+    pub(crate) etag: Option<String>,
+    pub(crate) max_age: Option<std::time::Duration>,
+    pub(crate) attempts: u32,
+    pub(crate) cache: MetadataCacheDisposition,
+    pub(crate) breaker_transition:
+        Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
 }
 
 /// A normalized runtime failure with no source-controlled detail.
@@ -35,6 +41,11 @@ pub(crate) struct CalloutFailure {
     code: MetadataCalloutErrorCode,
     counts: ResponseCounts,
     credential_refused: bool,
+    status: Option<u16>,
+    transient_source_failure: bool,
+    breaker_transition:
+        Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
+    attempts: u32,
 }
 
 impl CalloutFailure {
@@ -46,6 +57,13 @@ impl CalloutFailure {
                 rejected_keys: 0,
             },
             credential_refused: false,
+            status: None,
+            transient_source_failure: matches!(
+                code,
+                MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
+            ),
+            breaker_transition: None,
+            attempts: 0,
         }
     }
 
@@ -57,7 +75,21 @@ impl CalloutFailure {
     /// Note a status that refuses the credential attached to the call.
     pub(crate) fn with_status(mut self, status: u16) -> Self {
         self.credential_refused |= status == http::StatusCode::UNAUTHORIZED.as_u16();
+        self.status = Some(status);
         self
+    }
+
+    pub(crate) const fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    pub(crate) const fn non_transient(mut self) -> Self {
+        self.transient_source_failure = false;
+        self
+    }
+
+    pub(crate) const fn is_transient_source_failure(&self) -> bool {
+        self.transient_source_failure
     }
 
     #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -75,6 +107,20 @@ impl CalloutFailure {
         self.counts
     }
 
+    pub(crate) const fn with_breaker_transition(
+        mut self,
+        transition: praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition,
+    ) -> Self {
+        self.breaker_transition = Some(transition);
+        self
+    }
+
+    pub(crate) const fn breaker_transition(
+        &self,
+    ) -> Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition> {
+        self.breaker_transition
+    }
+
     pub(crate) fn facts(self, cache: MetadataCacheDisposition) -> AcquiredFacts {
         AcquiredFacts::error(self.code, cache)
     }
@@ -82,9 +128,18 @@ impl CalloutFailure {
     pub(crate) const fn code(&self) -> MetadataCalloutErrorCode {
         self.code
     }
+
+    pub(crate) const fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    pub(crate) const fn attempts(&self) -> u32 {
+        self.attempts
+    }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct TracingCalloutObserver;
 
 impl CalloutObserver for TracingCalloutObserver {

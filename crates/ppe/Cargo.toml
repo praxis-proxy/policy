@@ -8,8 +8,8 @@
 # bundled plugins, PDPs and session stores. Each is behind a feature, so the bare
 # dependency is the engine alone, no plugins compiled.
 #
-#   praxis-policy = { version = "0.7.0", features = ["builtins"] }      # stable builtins
-#   praxis-policy = { version = "0.7.0", features = ["jwt", "cedar"] }  # a subset
+#   praxis-policy = { version = "0.8.0", features = ["builtins"] }      # stable builtins
+#   praxis-policy = { version = "0.8.0", features = ["jwt", "cedar"] }  # a subset
 #
 # then `praxis_policy::install_builtins(&mgr)` registers every enabled factory and
 # installs the APL config visitor in one call.
@@ -208,10 +208,7 @@ hyper-rustls = { version = "0.27", optional = true, default-features = false, fe
 ] }
 # Direct dependencies let the transport select `ring` without reading or setting
 # rustls's process-wide default provider.
-rustls = { version = "0.23", optional = true, default-features = false, features = [
-  "ring",
-  "tls12",
-] }
+rustls = { workspace = true, optional = true }
 webpki-roots = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 bytes = { workspace = true, optional = true }
@@ -232,7 +229,8 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 mockito = "1"
 # Test-only: `every_builtin_pdp_kind_is_in_the_differential_harness` imports
 # `HARNESS_PDP_KINDS` from here so the facade cannot drift from the harness.
-praxis-policy-pdp-diff = { path = "../ppe-pdp-diff" }
+# Defaults are off so the facade's crypto backend selection applies here too.
+praxis-policy-pdp-diff = { path = "../ppe-pdp-diff", default-features = false }
 # Test-only: `docs_examples` reads an attribute-file example as YAML before
 # handing it to the merge the runtime uses.
 serde_yaml = { workspace = true }
