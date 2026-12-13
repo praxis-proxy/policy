@@ -206,8 +206,11 @@ that issuer's identities. First, **the declared claims are mapped**: the
 source's mapping, a preset or an authored `claim_map`/`record_map` alike, MUST
 route the declared claims into a group surface (`subject.roles` or
 `subject.teams`, either, not both; which one is the mapper's business, and
-this is what makes the shipped presets usable). A source that leaves a
-declared claim unmapped is a load error naming the plugin and the claim.
+this is what makes the shipped presets usable), and into no other `subject.*`
+field: an authored map that also routes a declared claim to
+`subject.permissions` or any other unchecked field would expose group values
+the ceiling never sees. A source that leaves a declared claim unmapped, or
+maps it anywhere else, is a load error naming the plugin and the claim.
 Second, **the declared claims are not raw-exposed**: every route by which an
 unmapped claim reaches policy MUST be disjoint from the declared claims. That
 covers the default claims bag (which keeps every claim the mapper did not
@@ -1054,8 +1057,11 @@ elsewhere `fstatat` with `AT_SYMLINK_NOFOLLOW` relative to the verified
 parent directory handle, and checks that it is a regular file. Only then
 does it open for reading (relative to the same handle, `O_NOFOLLOW`,
 `O_NONBLOCK`, `O_NOCTTY`) and confirm with `fstat` that device and inode
-match what it checked; a mismatch is a refusal. FIFOs, devices and sockets
-are refused without being opened for I/O. The
+match what it checked; a mismatch is a refusal. A regular file whose link
+count is above one is refused too, for reads and writes alike: a hard link
+inside an allowed directory can name an inode outside `trusted.files`, and
+the path, descriptor and inode checks all pass for it. FIFOs, devices and
+sockets are refused without being opened for I/O. The
 mechanism belongs to runtime enforcement (#367); the requirement here is
 the binding, with no check-then-open window. This covers the Vault login
 re-reads, any provider without its own `base_dir` discipline, and mounts
@@ -1079,7 +1085,8 @@ rename exists (Windows), a tenant-bound engine does not compact: the log
 keeps growing and the load raises an alarm saying so (proposal
 decision). The regression tests: swap a path component, before the temp
 open and before the rename, and verify that no outside file is created,
-truncated or replaced.
+truncated or replaced; and hard-link an outside file into an allowed
+directory, and verify that reading or writing it is refused.
 
 **The PIP's rendered paths.** The choke-point check applies the path
 normal form to the rendered path, and an interpolated segment value that
