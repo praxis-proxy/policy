@@ -26,7 +26,7 @@ use praxis_policy_core::error::PluginError;
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
     AcquiredFacts, Extensions, MetaExtension, MetadataCacheDisposition, MetadataOutcome,
-    SecurityExtension, SubjectExtension,
+    RequestExtension, SecurityExtension, SubjectExtension,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
@@ -105,6 +105,59 @@ async fn documented_source_fetches_and_publishes_before_the_next_predicate() {
         request.url,
         "https://metadata.example/v1/accounts/check_account?resource=check_account"
     );
+}
+
+#[tokio::test]
+async fn engine_callouts_carry_trace_context_only_when_the_transport_opts_in() {
+    for propagate in [true, false] {
+        for (body, allowed) in [(r#"{"active":true}"#, true), (r#"{"active":false}"#, false)] {
+            let transport = if propagate {
+                FakeTransport::new().with_trace_context_propagation()
+            } else {
+                FakeTransport::new()
+            };
+            let http = Arc::new(transport.respond_with("/v1/accounts/", move |_| {
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", "application/json".parse().expect("header"));
+                Ok(HttpResponse::new(200, Bytes::from_static(body.as_bytes()))
+                    .with_headers(headers))
+            }));
+            let mut inbound = extensions();
+            inbound.request = Some(Arc::new(RequestExtension {
+                trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+                span_id: Some("fedcba9876543210".into()),
+                trace_flags: Some("01".into()),
+                ..Default::default()
+            }));
+
+            let result = evaluate(&engine(POLICY, &http).await, inbound).await;
+
+            assert_eq!(
+                result.continue_processing, allowed,
+                "propagate={propagate}: the fetched fact decides the route"
+            );
+            let request = http.last_request().expect("one outbound request");
+            let traceparent = request
+                .headers
+                .get("traceparent")
+                .map(|value| value.to_str().expect("ASCII"));
+            if propagate {
+                let traceparent = traceparent.expect("opted-in transport gets a traceparent");
+                assert!(
+                    traceparent.starts_with("00-0123456789abcdef0123456789abcdef-")
+                        && traceparent.ends_with("-01")
+                        && !traceparent.contains("-fedcba9876543210-"),
+                    "a sampled child of the inbound trace: {traceparent}"
+                );
+            } else {
+                assert_eq!(traceparent, None, "no trace context without opt-in");
+            }
+            assert!(
+                !request.headers.contains_key("tracestate"),
+                "tracestate is never sent"
+            );
+        }
+    }
 }
 
 #[tokio::test]
