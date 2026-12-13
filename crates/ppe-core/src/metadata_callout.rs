@@ -512,14 +512,15 @@ impl CalloutMetrics {
             .instances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(Arc::clone(
-            instances.entry(instance.to_owned()).or_insert_with(|| {
-                Arc::new(CalloutMetricCounters {
-                    instance_label: bounded_instance(instance),
-                    ..CalloutMetricCounters::default()
-                })
-            }),
-        ))
+        if let Some(counters) = instances.get(instance) {
+            return Some(Arc::clone(counters));
+        }
+        let counters = Arc::new(CalloutMetricCounters {
+            instance_label: bounded_instance(instance),
+            ..CalloutMetricCounters::default()
+        });
+        instances.insert(instance.to_owned(), Arc::clone(&counters));
+        Some(counters)
     }
 }
 
