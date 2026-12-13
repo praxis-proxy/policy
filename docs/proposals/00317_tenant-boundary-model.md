@@ -62,13 +62,16 @@ enforcement; this document fixes the contract they check against.
 
 ## Why?
 
-Every AI Gateway deployment on the Praxis proxy belongs to a tenant. At
-the control-plane altitude the tenant is a first-class kind and the
-isolation boundary; the 3.7 contract is that each gateway belongs to
-exactly one tenant — a tenant may own several, none is shared — governed
-by the Tenant Standard: one authoritative tenant identity carried
+Every AI Gateway deployment on the Praxis proxy belongs to a tenant. The
+3.7 control plane has no `Tenant` kind: the tenant model is tacit, and the
+operator that lowers the configuration into Praxis resources is the party
+that assigns a gateway to its tenant. What 3.7 does fix is the invariant
+that each gateway belongs to exactly one tenant. A tenant may own several
+gateways; none is shared. A later control plane may give the tenant its
+own resource kind; this proposal holds under either outcome. The
+requirement it serves is one authoritative tenant identity carried
 consistently across authentication, policy evaluation, rate limits,
-metering, credentials, routing, logs and traces, never derived from
+metering, credentials, routing, logs and traces, and never derived from
 unauthenticated client headers.
 
 A tenant gathers the organisation-level constraints that define its
@@ -194,12 +197,10 @@ string and map entry for one issuer leaves the ceiling ambiguous, and a
 mis-generated lowering must fail at the seam, not silently drop it.
 
 **Ceiling load rules — the declaration supplies the knowledge.** The
-declaration names the claims that carry this issuer's group values, which
-is the knowledge the earlier curated-mapper rules were substituting for;
-those rules are superseded — the shipped presets do not satisfy them
-(Keycloak maps `subject.roles` only, Cognito maps `subject.teams` only,
-Auth0 maps neither, so only the `standard` preset could have carried a
-ceiling). When a `trusted.issuers` entry carries `groups:`, two load
+declaration names the claims that carry this issuer's group values, so
+the load needs no list of curated mappers. Such a list would not work
+with the shipped presets: Keycloak maps `subject.roles` only, Cognito
+maps `subject.teams` only, and Auth0 maps neither. When a `trusted.issuers` entry carries `groups:`, two load
 rules hold for every identity source that resolves that issuer's
 identities. First, **the declared claims are mapped** — the source's
 mapping, a preset or an authored `claim_map`/`record_map` alike, MUST
@@ -371,9 +372,9 @@ named not built: per-plugin profile attestation at registration.
 The boundary definition comes from the document itself: whoever can
 author and load the document defines the boundary. In 3.7 that actor is
 **the operator, directly rather than controller-mediated** — the same
-trust, one less layer. Where the AI Gateway control plane is deployed, it
-is the **provenance layer**: the controller lowers the `Tenant` CRD into
-the document, RBAC-per-layer keeps a Tenant Admin off the proxy/PPE kinds
+trust, one less layer. Where a control plane with a `Tenant` kind is
+deployed (not 3.7), it is the **provenance layer**: the controller lowers
+the `Tenant` resource into the document, RBAC-per-layer keeps a Tenant Admin off the proxy/PPE kinds
 the controller generates, and the document reaches the engine only
 through that channel. The isolation property is *cross-tenant*: no
 tenant-bound document's references may reach another tenant's secrets,
@@ -400,6 +401,32 @@ authorship control** — in the control-plane deployment that is controller
 ownership plus RBAC, a real control, not an absence of one; in a
 hand-operated deployment it is the operator's own authority over their
 config, which is the deployment's choice to make.
+
+**Open framing question: boundary or consistency check in 3.7.** The
+review left one disagreement for the maintainers to settle. Both
+positions agree on every mechanism in this proposal; they differ on what
+the 3.7 guarantee should be called.
+
+- *Consistency check (terylt).* In 3.7 one operator writes both the
+  `tenant:` section and the policy, and the pin arrives through the same
+  channel. The section and the pin therefore catch a mis-generated
+  lowering and the wrong document on a gateway, but they do not constrain
+  the document's author. The proposal should call that a consistency
+  check, and reserve "boundary against the author" for the signed record.
+- *Boundary (author).* The author of the boundary is the platform in
+  every phase, never the tenant: the operator lowers it in 3.7, a signer
+  or an authority later. The phases differ in how much of the delivery
+  channel PPE verifies, not in whether the boundary is real. Against
+  anyone who cannot write the config channel, the embedded section is a
+  boundary.
+
+Recommendation: state both properties, because both are true. The
+section is a **cross-tenant boundary** against any party that cannot
+author the document, and against its own author it is a **consistency
+check**, as strong as the channel's authorship control. Docs and error
+text should not claim that an embedded section stops its own author.
+This changes wording only; no rule in this proposal depends on the
+choice.
 
 **The expected-tenant pin.** The host can pin an expected tenant id
 alongside the document — a host API parameter at `initialize` or a
@@ -1230,8 +1257,11 @@ each is answered by a part of this proposal.
 
 ## Control-plane agreement
 
-The control plane lowers a `Tenant` CRD into a tenant-bound document. The
-mapping, per the control-plane API proposal:
+3.7 has no `Tenant` resource: the operator writes the tenant-bound
+document directly. A later control plane that adds one would lower it
+into the same document. The mapping below follows the AI Gateway
+control-plane API draft, which is not public, so its field names are
+illustrative; the PPE side of each row is what this proposal fixes.
 
 | `Tenant` CRD | PPE document | Notes |
 |---|---|---|
@@ -1252,8 +1282,8 @@ the document to an operator; the boundary travels with that document
 unchanged — the facade rule that an escape replaces, never layers.
 
 **The canonical id and the Tenant CRD's scoping.** The control-plane
-proposal does not pin whether `Tenant` is cluster- or namespace-scoped —
-its §5.1 example is namespaced (a management namespace, with the isolation
+draft does not pin whether `Tenant` is cluster- or namespace-scoped —
+its example is namespaced (a management namespace, with the isolation
 namespace a separate field), and `authorizedCredentials[].secretRef`
 referencing namespaced secrets pulls the same way — so the lowering keys
 on the canonical tenant id rather than the object's `metadata.name`: for
@@ -1324,10 +1354,8 @@ The boundary's declared surface — the reference inventory — is enforced by
 PPE regardless of deployment shape, and is the part that extends to shared
 gateways. The non-declared per-process surface (D8) is what
 one-tenant-per-gateway makes safe: per-process resources serve exactly one
-tenant. The human definition says the boundary "spans to the non-declared
-resources instantiated by the runtime as well … [which] implies changes in
-the core Praxis repo beyond the PPE only. We are not doing that in Phase
-1."
+tenant. Extending the boundary to those non-declared runtime resources
+needs changes in core Praxis beyond PPE, and phase 1 does not make them.
 
 The evolution, when the shared-gateway phase arrives (an explicit AI Grid
 request), keeps today's shape as the degenerate case:
@@ -1583,13 +1611,13 @@ the allowlist governs.
 
 ## Security analysis
 
-Properties of the design, established across the design and review rounds:
+Properties of the design:
 
 | Property | How it holds |
 |---|---|
 | allowlist contract | exists ⊄ permitted at load; every allowlist defaults empty and empty permits nothing; no "absent = unconstrained" spelling |
 | fail-closed defaults | absent claim denies; mismatch — including a non-string claim — denies with no knob; a runtime reference outside the boundary is refused, not followed; a secrets-only reload cannot widen the boundary; the tenant is fixed for an engine's lifetime |
-| layered enforcement | the admission scan over-approximates and the structural checks are exact; the run-time choke points are authoritative for the dynamic class; code discipline keeps the builtins on the choke points; a violation is an engine refusal no `on_error` setting touches |
+| layered enforcement | the admission scan over-approximates without granting egress (only `trusted.endpoints` does) and runs over every effective config, step overrides included; the structural checks are exact; the run-time choke points are authoritative for the dynamic class; code discipline keeps the builtins on the choke points; a violation is an engine refusal no `on_error` setting touches |
 | engine-written bag key | no plugin write capability exists for `tenant.*`; client input cannot establish tenant identity; the id is never derived from `meta.scope` |
 | document-level binding | the boundary is a property of the document, not a route attribute; scope cannot narrow, replace, or opt out of it |
 | ingress auto-removal | every header an assertion entry targets is removed from the wire map before injection, whether or not the source resolved; the strip layer is pinned against narrowing |
@@ -1738,13 +1766,7 @@ provider.
 ## Open questions
 
 None blocks admission validation or runtime enforcement starting from the
-reference inventory. Four former questions were resolved by the review
-agreements: host-wired PDP and custom-plugin targets (the choke points
-govern them at the service layer, Runtime); control-plane-signed config
-(the signed record is now the designed phase-2 path, D7); cross-document
-tenant agreement in one process (promoted to a host requirement, D8); and
-the per-issuer group-claim declaration (adopted as the ceiling's shape,
-D3).
+reference inventory.
 
 1. **Issuer-value translation** (rejected for v1 in D5): if issuers assert
    tenant-unstable values (renamed organisations, merged tenants), exact
@@ -1774,6 +1796,12 @@ D3).
    deployment needs claim-shaped ids beyond it, revisit defining the
    charset directly by the rendering rule rather than by the DNS shape
    (D9).
+6. **Engines per Praxis process**: does the Praxis host run more than one
+   PPE engine per process today, for example one per listener? The D8
+   host requirement (one tenant per process) needs a tracking issue in
+   the proxy repository either way.
+7. **The 3.7 framing** (D7): boundary or consistency check. Wording
+   only; needs a maintainer decision.
 
 ## Verified repository foundations
 
