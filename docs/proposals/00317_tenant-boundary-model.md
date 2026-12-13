@@ -12,13 +12,14 @@ status: proposed
 authors:
   - guicassolato
 graduation_criteria:
-  - The worked fixture loads cold in `crates/ppe-core/tests/fixtures/`
-    through the real config walk, and its live-gated tier exercises the
-    boundary against real backends.
+  - The worked fixture loads cold in `tests/integration/fixtures/`
+    through the reference host's real config walk, and its live-gated tier
+    exercises the boundary against real backends.
   - Every row of the reference inventory names its checking layer — the
     coverage map across the admission scan, the structural checks, the
     run-time choke points, and resolve-time checks — with the honesty
-    rows documented as service-layer-governed or host-side seams.
+    rows documented as governed at the checked transport or as host-side
+    seams.
   - The boundary has no fail-open path — every relaxation is named, the
     binding claim stays visible under any mapping, and a group-ceiling
     declaration whose claims the document's mapping cannot carry fails
@@ -48,12 +49,12 @@ and required compliance profiles. A typed context extension bridged into
 the attribute bag as `tenant.id`, engine-written and immutable, carrying
 the designated tenant on every invocation of a tenant-bound document. A
 host-side minimum source and expected-tenant pin, for hosts that refuse
-unbound or wrong-tenant documents. And a 45-row reference inventory —
-every reference kind a PPE
-document can make today, each row naming the layer that checks it: the
-admission scan and structural checks at load, the run-time choke points
-and resolve-time checks in use — the contract [admission
-validation][issue-366] and [runtime enforcement][issue-367] implement.
+unbound or wrong-tenant documents. And a reference inventory of every
+reference kind a PPE document can make today, each row naming the layer
+that checks it: the admission scan and structural checks at load, the
+run-time choke points and resolve-time checks in use. That inventory is
+the contract [admission validation][issue-366] and [runtime
+enforcement][issue-367] implement.
 
 The configuration in this proposal is a design, not a surface the current
 loader accepts. The sibling issues under [epic 316][issue-316] build the
@@ -246,7 +247,8 @@ allowed; the ref is the boundary on process-environment reads.
 `secrets.allowed` governs every **name-shaped** secret reference, however
 spelled: `secrets.values` keys and the values-name forms below; env
 provider `ref`s; capability grants `read_secret:<name>`; assertion
-sources `secret.<name>` and `metadata/http` `auth.secret`; Valkey store
+sources `secret.<name>`; `metadata/http` `auth.secret` and
+`auth.client_secret`; Valkey store
 passwords `password: { env: NAME }` (session and CIBA stores — the
 environment variable name).
 
@@ -258,7 +260,7 @@ documents. The OAuth-family plugins (`delegator/oauth`, `elicitation/ciba`,
 `oauth/introspection`, `delegator/vault`) gain a values-name reference
 form — `client_secret: <values-name>`, and the AppRole
 `role_id:`/`secret_id:` equivalents — matching `metadata/http`'s
-`auth.secret` idiom: a plain values name where the credential is read.
+`auth.secret` and `auth.client_secret` idiom: a plain values name where the credential is read.
 NEW config, implementation in #366; this proposal fixes the shape.
 
 **The provider bootstrap carve-out.** The secret providers' own auth
@@ -271,9 +273,14 @@ identifier, not credential material, and stays a plain string.)
 
 Path-shaped secret references (the `file` provider's `base_dir`, the CIBA
 store password file, the bootstrap carve-out's file forms) are governed by
-`trusted.files`: the resolved path MUST fall inside an allowed prefix,
-symlinks followed — mirroring the `base_dir` rule, so Kubernetes Secret
-volumes and CSI projections (`..data` indirection) keep working.
+`trusted.files`: the path MUST be opened beneath an allowed prefix,
+following the rule the file provider's `base_dir` already enforces
+(`openat2` with `RESOLVE_BENEATH` on Linux, a checked walk elsewhere).
+Relative symlinks that stay beneath the prefix are followed, so
+Kubernetes Secret volumes and CSI projections (`..data` indirection) keep
+working; a link that leaves the prefix is refused, and an absolute link
+is refused even when its target is inside. The prefix itself may be a
+symlink.
 Vault-backed secrets are governed at the **address** level only
 (`trusted.endpoints`); within-Vault path isolation remains Vault policy's
 job, which PPE cannot inspect or repair — an out-of-tenant Vault `ref`
@@ -437,9 +444,9 @@ the load — with `embedded`, a document without a `tenant:` section
 fails, naming the setting, the direct analogue of `require_revocation`
 failing routes that authenticate without a checker. v1 accepts only
 these two values; `signed` and `authority` are reserved for the later
-phases — a document naming them fails the load naming the valid values
-and the phase that will add them, fail-closed rather than silently
-accepted. AI-Gateway-style hosts set `embedded`, general-purpose
+phases. A host setting naming them is refused when the engine is
+configured, naming the valid values and the phase that will add them,
+fail-closed rather than silently accepted. AI-Gateway-style hosts set `embedded`, general-purpose
 embedders leave `none`. The pin is the stronger per-deployment form: a
 pinned host refuses both unbound and wrong-tenant documents, whatever
 the minimum.
@@ -459,9 +466,12 @@ The 3.7 PPE tenant boundary ends at the **declared surface of the policy
 document** — the references inventoried below — plus the runtime-resolved
 references the runtime enforcement re-checks. Non-declared per-process
 resources are shared and outside this boundary: the single host
-`HttpTransport` and its connection pool, in-process caches (the PDP
-decision cache, the `metadata/http` response cache, the CIBA `memory`
-correlation store), rate-limit counters, and log outputs. The effect log
+`HttpTransport` and its connection pool; in-process caches (the PDP
+decision cache, the `identity/jwt` JWKS key cache, the
+`oauth/introspection` result cache, the `delegator/oauth` and
+`delegator/vault` token caches, the `metadata/http` response cache and
+its OAuth client-credentials token cache, and the CIBA `memory`
+correlation store); rate-limit counters; and log outputs. The effect log
 is *not* in this category: `engine_settings.effect_log_path` is a declared
 reference, and a tenant-bound document may point that write only inside
 `trusted.files`. No `tenant:` section isolates the non-declared surface,
@@ -723,7 +733,7 @@ enforcement][issue-367] build on.
 | 38 | Secret assertion source | `assertions.*.headers[].from: secret.<name>` | structural | `secrets.allowed` |
 | 39 | Vault delegation address | `delegator/vault` `config.vault_addr` | scan; choke point | `trusted.endpoints` |
 | 40 | Vault delegation AppRole credentials | `delegator/vault` `role_id: / secret_id: <values-name>` (NEW, #366) | structural | `secrets.allowed`; the direct `role_id_source`/`secret_id_source` forms are load errors in tenant-bound documents (D4) |
-| 41 | `perform_http` on host-registered plugins | capability in `plugins[].capabilities`; targets live in plugin code | choke point | governed at the service layer: every call's full URL is checked against `trusted.endpoints` before the fetch (Runtime), covering plugins whose targets never appear in config, including initialization-time calls; plugins that bypass engine services — direct transport or filesystem access — remain host policy |
+| 41 | `perform_http` on host-registered plugins | capability in `plugins[].capabilities`; targets live in plugin code | choke point | governed at the checked engine transport: every call's full URL is checked against `trusted.endpoints` before the fetch (Runtime), covering plugins whose targets never appear in config, including initialization-time calls; plugins that bring their own transport or touch the filesystem directly remain host policy |
 | 42 | Delegation targets | `delegate(name, target:)` / `restrict` — steps that name a host-router backend by label; the destination is resolved host-side and the label is also a cache key | — (the destination is host-resolved) | honesty row: the label is document-visible, the address is not |
 | 43 | TLS client certificates | not document-representable: `ca_bundle`, `client_cert` and `client_key` are refused at load by design — TLS trust roots and client certificates belong to the host transport | — (not document-representable) | honesty row — the refusal *is* the control |
 | 44 | Vault provider Kubernetes-auth token | `secrets.providers.<n>` `auth: {method: kubernetes, token_path}` (defaults to the projected service-account path) | structural; choke point (re-read at login) | `trusted.files`, checked at the effective value with the default resolved (load time) — the bootstrap carve-out (D4) |
@@ -1295,6 +1305,18 @@ store owns access control.
   `tenant_source_minimum: embedded` and the expected-tenant pin are the
   opt-ins for hosts that need the binding mandatory; the general-purpose
   engine imposes neither.
+- Adopting the section is not a hot reload. The engine's tenant is fixed
+  at first load (Reload rules), so an engine that started unbound refuses
+  a replacement document that adds `tenant:`. A deployment adopts it with
+  a new engine, which for the Praxis host means a restart or a new
+  engine instance.
+- Before adoption, convert the plugin secrets that use direct sources
+  (`client_secret_source`, `role_id_source`, `secret_id_source` with
+  `kind: env_var | file | literal`) to `secrets.values` entries and the
+  values-name forms (D4), and set every Valkey `key_prefix` to its
+  canonical form or leave it unset. A missed conversion is a load error
+  in a tenant-bound document, so it fails the load rather than leaving
+  the document half-converted.
 
 ## The 3.7 honesty limit and phasing
 
@@ -1327,7 +1349,7 @@ tenants:
 ```
 
 Phase 2 then needs core-Praxis work this configuration must not pretend to
-cover: tenant-keyed caches and counters, per-tenant or tenant-blind
+cover: tenant-keyed caches and counters (every cache D8 lists), per-tenant or tenant-blind
 connection pools, tenant-attributed log outputs (the observability issue
 carries the log dimension). The metadata cache already partitions by
 scope, which is the shape to generalise. The `tenants:` map details — keyed
@@ -1337,8 +1359,9 @@ by tenant id or by scope value, how the host delivers the resolved tenant
 ## Worked example
 
 The fixture below is the artifact, not an illustration of one: its
-path-bearing references are repo-relative (`tests/fixtures/team-alpha/…`),
-resolved the way PPE resolves them, and its `trusted.files` entries match,
+path-bearing references are relative to the integration suite's working
+directory (`fixtures/team-alpha/…` under `tests/integration`), resolved
+the way PPE resolves them, and its `trusted.files` entries match,
 so the boundary arithmetic is exercised, not gestured at. A deployment
 lowers the same entries onto its own tree (e.g. `/etc/ppe/team-alpha`);
 only the prefix differs, not the arithmetic. Every spelling not marked
@@ -1348,7 +1371,7 @@ is the [validation plan](#validation-plan).
 <!-- validate: fragment -->
 ```yaml
 # Worked example: a tenant-bound document for gateway team-alpha-gw.
-# Paths are repo-relative so the fixture loads cold in tests (plan below); a
+# Paths are relative to tests/integration so the fixture loads cold (plan below); a
 # deployment lowers the same entries onto its own tree (e.g. /etc/ppe/team-alpha)
 # — only the prefix differs, not the arithmetic.
 engine_settings:
@@ -1377,7 +1400,7 @@ tenant:                           # NEW (issue #317) — the boundary (D1–D4)
       - https://metadata.example.com       # metadata PIP
       - valkey.internal:6379               # session store (authority form)
     files:
-      - tests/fixtures/team-alpha           # attribute files, directories, secret files
+      - fixtures/team-alpha           # attribute files, directories, secret files
   secrets:
     allowed:                               # names however spelled (D4)
       - llmd_api_key                       #   a secrets.values name
@@ -1398,7 +1421,7 @@ tenant:                           # NEW (issue #317) — the boundary (D1–D4)
 
 secrets:
   providers:
-    local: { kind: file, base_dir: tests/fixtures/team-alpha/secrets }   # base_dir ⊆ trusted.files (inventory #33)
+    local: { kind: file, base_dir: fixtures/team-alpha/secrets }   # base_dir ⊆ trusted.files (inventory #33)
     shell: { kind: env }                    # the env provider, for the values-name forms
     vault-prod:
       kind: vault
@@ -1406,7 +1429,7 @@ secrets:
       auth:
         method: kubernetes                                     # bootstrap carve-out (D4): the
         role: ppe                                              # provider's own auth stays direct
-        token_path: tests/fixtures/team-alpha/sa-token          # NEW rule (load time): the default is the
+        token_path: fixtures/team-alpha/sa-token          # NEW rule (load time): the default is the
                                                                # projected SA path — outside the
                                                                # allowed prefix — so the effective
                                                                # value is set explicitly; checked at
@@ -1519,7 +1542,7 @@ global:
                                               # shared Valkey's key spaces stay disjoint
                                               # across tenants by construction
   attribute_files:
-    - tests/fixtures/team-alpha/attributes/tenants.yaml   # ⊆ trusted.files
+    - fixtures/team-alpha/attributes/tenants.yaml   # ⊆ trusted.files
   assertions:
     request:
       headers:
@@ -1572,7 +1595,7 @@ Properties of the design, established across the design and review rounds:
 | ingress auto-removal | every header an assertion entry targets is removed from the wire map before injection, whether or not the source resolved; the strip layer is pinned against narrowing |
 | declaration-checkable controls | the group-ceiling declaration and the binding claim each carry load rules — a mapping that leaves a declared claim unmapped or raw-exposed, or drops the bound claim, fails the load instead of silently voiding the control |
 | canonicalisation soundness | one grammar for entries and references, normalisation applied identically to both sides; no checker/transport differential — containment is decided on a parse that agrees with what the outbound request connects to; segment boundaries and the path normal form for prefixes; authority-form stores never matched by a URL entry's host |
-| total inventory | 45 rows covering every reference kind, each naming its checking layer, with the not-checkable kinds named as honesty rows rather than omitted |
+| total inventory | 47 rows covering every reference kind, each naming its checking layer, with the not-checkable kinds named as honesty rows rather than omitted |
 
 Residual limits, stated rather than papered over: the non-declared
 per-process surface is outside this boundary and is what the
@@ -1647,43 +1670,63 @@ capabilities on them.
 ## Validation plan
 
 Two tiers, following the repository's existing conventions. When
-implemented, the fixture lands at `crates/ppe-core/tests/fixtures/` beside
-`assertions_worked_example.yaml` — which unit tests load with
-`include_str!` and zero external dependencies — with its companion tree
-`crates/ppe-core/tests/fixtures/team-alpha/` (the attribute file, the
+implemented, the fixture lands at
+`tests/integration/fixtures/tenant-boundary.yaml`, beside the ported demo
+policies the reference host in `tests/utils` embeds, with its companion
+tree `tests/integration/fixtures/team-alpha/` (the attribute file, the
 client-secret file, the `sa-token` projected-token stand-in, the secrets
-directory). One file, loaded, never transcribed.
+directory). One file, loaded, never transcribed. It cannot live in
+`crates/ppe-core/tests/fixtures/`: `ppe-core` does not depend on
+`builtins`, so a test there cannot construct `identity/jwt`,
+`delegator/oauth`, `metadata/http`, the Valkey stores or the Vault
+provider.
 
 - **Cold load** (default test pass; no network, no `initialize()`): the
-  loader test runs the fixture through the real config walk — document
-  parse, the admission scan, the structural checks, plugin construction,
-  session-store build, boundary validation, including the matching
-  rules' negative cases (encoded-traversal references — `/api/%2e%2e/admin`
-  and its double-encoded spelling `/api/%252e%252e/admin` — the
-  path-parameter spelling `/api/..;x/admin`, and the repeated-separator
-  spelling `/api//admin` — fail the load). The cold tier needs: the
-  path-bearing files present in-repo (the attribute file, the
-  client-secret file, the `sa-token` stand-in); the test setting the two
-  environment variables the fixture names (`PPE_TAINT_VALKEY_PASSWORD` —
-  the store password resolves during the config walk — and
-  `PPE_INTROSPECT_SECRET`, the env-backed `introspect_secret` value's
-  ref, read at `initialize()`); and a test host that registers the Vault
-  provider behind the `secrets-vault` feature. Nothing else touches the
-  network at load: JWKS and discovery fetches happen at plugin
-  `initialize_with()` (an unreachable IdP still loads the plugin), the
-  Valkey store connects lazily, and secret values are read at
-  `initialize()` — shape is checked at load without contacting a
-  backend. The negative fixtures the cold tier carries, beyond the
-  matching rules: **never-read** (a variant with an out-of-boundary
-  OAuth client-secret path fails the load with the file never opened —
-  asserted via a marker file or a counting provider); **key prefix**
-  (the same store endpoint under two tenants yields the two canonical
-  prefixes `taint:{id}:v1`; a differing explicit prefix and the default
-  are refused);
+  integration suite loads the fixture through the reference host in this
+  order: document parse; the effective-config walk (the admission scan
+  and the structural checks, over every plugin's own config and every
+  step and `plugins:` override); and only then plugin construction and
+  the session-store build. The boundary checks finish before anything is
+  constructed, as Load time requires. The tier includes the matching
+  rules' negative cases: encoded-traversal references
+  (`/api/%2e%2e/admin` and its double-encoded spelling
+  `/api/%252e%252e/admin`), the path-parameter spelling
+  `/api/..;x/admin`, and the repeated-separator spelling `/api//admin`
+  all fail the load. The cold tier needs the path-bearing files present
+  in-repo (the attribute file, the client-secret file, the `sa-token`
+  stand-in); the test setting the two environment variables the fixture
+  names (`PPE_TAINT_VALKEY_PASSWORD`, because the store password
+  resolves during the config walk, and `PPE_INTROSPECT_SECRET`, the
+  env-backed `introspect_secret` value's ref, read at `initialize()`);
+  and the reference host registering the Vault provider behind the
+  `secrets-vault` feature. Nothing else touches the network at load:
+  JWKS and discovery fetches happen at plugin `initialize_with()` (an
+  unreachable IdP still loads the plugin), the Valkey store connects
+  lazily, and secret values are read at `initialize()`. Shape is checked
+  at load without contacting a backend.
+
+  The negative fixtures the cold tier carries, beyond the matching rules:
+  - **never-read**: a variant whose OAuth client secret resolves through
+    a file provider with an out-of-boundary `base_dir` fails the load
+    with the file never opened, asserted via a marker file or a counting
+    provider;
+  - **step override**: a variant whose route `revocation:` step overrides
+    `introspection_endpoint` with an out-of-boundary URL, and one whose
+    step sets `client_secret_source`, each fail the load;
+  - **group ceiling**: a token from the ceilinged issuer carrying an
+    undeclared `teams: [platform-admin]` claim is denied;
+  - **scan lists**: an audience listed in `trusted.identifiers` loads,
+    and a fetch to that same URL is refused at the checked transport;
+  - **key prefixes**: the same store endpoint under two tenants yields
+    the canonical `taint:{id}:v1` and `ciba:{id}:v1` prefixes, and a
+    differing explicit prefix is refused;
+  - **output containment**: a swapped path component creates or
+    truncates no file outside `trusted.files`.
+- **Request path, scripted** (default test pass, scripted transport):
   **engine refusal vs `on_error`** (direct and nested plugin calls
-  denied with the `tenant.*` code under `on_error: ignore`);
-  **output containment** (a swapped path component creates or truncates
-  no file outside `trusted.files`).
+  denied with the `tenant.*` code under `on_error: ignore`), and a
+  `kubernetes-sar` PDP whose `api_server.url` is reached only through
+  the checked transport.
 - **Live-gated** (`#[ignore]` + env vars, the Valkey/Keycloak/Vault suite
   convention): `initialize()` and request-path exercises against real
   backends (`VALKEY_TEST_URL`, `PPE_KEYCLOAK_URL`, `VAULT_*`), including
@@ -1746,7 +1789,12 @@ The design rests on these current repository seams:
 | Valkey password forms (inline / `{env}` / `{file}`; URL-endpoint credential rejection) | `crates/builtins/src/session/valkey/config.rs` |
 | opa `module_files[]`/`data_files[]`, cedar-direct `policy_file`/`schema_file`, cel block's `kind`/`on_error`-only accept set | `crates/builtins/src/pdps/opa/resolver.rs`, `crates/builtins/src/pdps/cedar_direct/resolver.rs`, `crates/builtins/src/pdps/cel/resolver.rs` |
 | validator/transport parser pair (`url::Url` vs `http::Uri`) and the no-redirect default transport | `crates/builtins/src/validation/https.rs`, `crates/ppe/src/http_hyper.rs` |
-| the service-layer HTTP seam carrying every builtin call's full URL (`HostServices::http_request`) | `crates/ppe-core/src/host.rs` |
+| the plugin HTTP seam (`HostServices::http_request`) and the PDP transport handed out separately (`PdpHostServices.http`, used directly by `kubernetes-sar`) | `crates/ppe-core/src/host.rs`, `crates/ppe-apl-runtime/src/pdp_factory.rs`, `crates/builtins/src/pdps/kubernetes_sar/factory.rs` |
+| step-level `config:` merged key by key into a separate instance; `plugins:` overrides replacing `config` | `crates/ppe-core/src/engine.rs` (`merge_override_config`, `build_override_entries`), `docs/content/reference/configuration.md` |
+| standard mapper's `teams`-before-`groups` fallback into `subject.teams` | `crates/builtins/src/plugins/identity_jwt/claim_map.rs` |
+| CIBA store prefix `ciba:v1`, dropping the inherited session-store prefix | `crates/builtins/src/plugins/elicitation_ciba/valkey_store.rs` |
+| `metadata/http` OAuth client credentials (`auth.token_endpoint`, `auth.client_secret`) | `crates/builtins/src/plugins/metadata_common/auth.rs`, `crates/builtins/src/plugins/metadata_http/config.rs` |
+| file provider opening beneath `base_dir` (`openat2`/`RESOLVE_BENEATH`, absolute links refused) | `crates/ppe-core/src/secrets/backends.rs`, `docs/content/reference/configuration.md` |
 | Vault provider auth forms: Kubernetes `token_path` with its projected-SA default; AppRole `secret_id` | `crates/builtins/src/secrets/vault/config.rs` |
 | host-injectable transport and engine accessors (`set_http_transport`, `secrets_last_success`, `reload_secrets*`) | `crates/ppe-core/src/engine.rs` |
 | `content_provenance_key` values-name rule, `plain` sentinel refusal, `effect_log_path` as a declared write reference | `crates/ppe-core/src/config.rs` |
