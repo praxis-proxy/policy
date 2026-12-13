@@ -541,6 +541,11 @@ fn render_families(instances: &[(String, CalloutMetricsSnapshot)]) -> String {
          # TYPE ppe_metadata_callout_duration_seconds histogram\n",
     );
     for (label, snapshot) in instances {
+        // From the buckets, not `total`, which a concurrent observation may
+        // have left behind them.
+        let observed = snapshot
+            .duration_le_1000ms
+            .saturating_add(snapshot.duration_over_1000ms);
         for (bound, count) in [
             ("0.01", snapshot.duration_le_10ms),
             ("0.05", snapshot.duration_le_50ms),
@@ -548,7 +553,7 @@ fn render_families(instances: &[(String, CalloutMetricsSnapshot)]) -> String {
             ("0.25", snapshot.duration_le_250ms),
             ("0.5", snapshot.duration_le_500ms),
             ("1", snapshot.duration_le_1000ms),
-            ("+Inf", snapshot.total),
+            ("+Inf", observed),
         ] {
             output.push_str(&format!(
                 "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{label}\",le=\"{bound}\"}} {count}\n"
@@ -559,7 +564,7 @@ fn render_families(instances: &[(String, CalloutMetricsSnapshot)]) -> String {
              ppe_metadata_callout_duration_seconds_count{{instance=\"{label}\"}} {}\n",
             snapshot.duration_millis / 1_000,
             snapshot.duration_millis % 1_000,
-            snapshot.total,
+            observed,
         ));
     }
     output.push_str(
@@ -629,22 +634,24 @@ impl CalloutObserver for CalloutMetrics {
             counters.successes.fetch_add(1, Ordering::Relaxed);
         }
         let latency = event.latency_milliseconds();
-        for bucket in [
-            (10, &counters.duration_le_10ms),
-            (50, &counters.duration_le_50ms),
-            (100, &counters.duration_le_100ms),
-            (250, &counters.duration_le_250ms),
-            (500, &counters.duration_le_500ms),
-            (1_000, &counters.duration_le_1000ms),
-        ] {
-            if latency <= bucket.0 {
-                bucket.1.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        // Widest bucket first, while `snapshot` reads narrowest first, so a
+        // concurrent snapshot never sees a narrower bucket above a wider one.
         if latency > 1_000 {
             counters
                 .duration_over_1000ms
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        for bucket in [
+            (1_000, &counters.duration_le_1000ms),
+            (500, &counters.duration_le_500ms),
+            (250, &counters.duration_le_250ms),
+            (100, &counters.duration_le_100ms),
+            (50, &counters.duration_le_50ms),
+            (10, &counters.duration_le_10ms),
+        ] {
+            if latency <= bucket.0 {
+                bucket.1.fetch_add(1, Ordering::Relaxed);
+            }
         }
         match event.cache() {
             MetadataCacheDisposition::Hit => counters.cache_hit.fetch_add(1, Ordering::Relaxed),
@@ -1081,6 +1088,33 @@ mod tests {
         let alpha = exposition.find(&bounded_instance("alpha")).expect("alpha");
         let beta = exposition.find(&bounded_instance("beta")).expect("beta");
         assert!(alpha < beta, "instances are sorted by label");
+    }
+
+    #[test]
+    fn histogram_count_comes_from_the_buckets_read() {
+        let snapshot = CalloutMetricsSnapshot {
+            total: 1,
+            duration_le_10ms: 2,
+            duration_le_50ms: 2,
+            duration_le_100ms: 2,
+            duration_le_250ms: 2,
+            duration_le_500ms: 2,
+            duration_le_1000ms: 2,
+            duration_over_1000ms: 1,
+            ..CalloutMetricsSnapshot::default()
+        };
+        let exposition = render_families(&[("source".to_owned(), snapshot)]);
+        assert!(
+            exposition.contains(
+                "ppe_metadata_callout_duration_seconds_bucket{instance=\"source\",le=\"+Inf\"} 3\n"
+            ),
+            "+Inf covers every finite bucket even when total lags:\n{exposition}"
+        );
+        assert!(
+            exposition
+                .contains("ppe_metadata_callout_duration_seconds_count{instance=\"source\"} 3\n"),
+            "_count equals +Inf:\n{exposition}"
+        );
     }
 
     #[test]
