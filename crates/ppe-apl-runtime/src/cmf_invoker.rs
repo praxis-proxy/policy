@@ -69,11 +69,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use praxis_policy_core::cmf::CmfHook;
+use praxis_policy_core::cmf::{CmfHook, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::extensions::MetadataOutcome;
 use praxis_policy_core::hooks::HookPhase;
-use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::hooks::payload::{Extensions, PluginPayload as _};
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
@@ -164,6 +164,12 @@ where
     /// Original reference, resource and prompt selections.
     identities: [ResultIdentity; 5],
     written_fields: Mutex<Vec<(DispatchPhase, FieldWrite)>>,
+    /// Content index of the part a match entry is evaluating.
+    ///
+    /// `None` means plugin dispatch sees the whole payload. A match entry
+    /// sets the index so a plugin receives that part alone and its result
+    /// is spliced back at the same index.
+    part_scope: Mutex<Option<usize>>,
 }
 
 impl<H: HookTypeDef> HookPluginInvoker<H>
@@ -228,6 +234,7 @@ where
             projection: Projection::default(),
             identities,
             written_fields: Mutex::new(Vec::new()),
+            part_scope: Mutex::new(None),
         })
     }
 
@@ -250,6 +257,36 @@ where
     /// re-serialization.
     pub async fn current_payload(&self) -> H::Payload {
         self.payload.lock().await.clone()
+    }
+
+    /// Replace the request payload and mark it modified.
+    ///
+    /// Match write-back uses this after applying leaf writes, so the host
+    /// forwards the message even when the route decision's modified flags
+    /// stay clear for writes that were already applied.
+    pub(crate) async fn replace_payload(&self, payload: H::Payload) {
+        *self.payload.lock().await = payload;
+        self.payload_modified.store(true, Ordering::Release);
+    }
+
+    /// Select the content part plugin dispatch isolates, or clear that selection.
+    pub(crate) async fn set_part_scope(&self, index: Option<usize>) {
+        *self.part_scope.lock().await = index;
+    }
+
+    async fn splice_scoped_part(&self, index: usize, modified: &H::Payload) -> Result<(), String> {
+        let Some(returned) = modified.as_any().downcast_ref::<MessagePayload>() else {
+            return Err("a match plugin returned a payload that is not a message".to_owned());
+        };
+        let mut shared = self.payload.lock().await;
+        let Some(shared_message) = shared.as_any_mut().downcast_mut::<MessagePayload>() else {
+            return Err("a match plugin ran against a payload that is not a message".to_owned());
+        };
+        crate::message_projection::splice_one_part(
+            &mut shared_message.message,
+            index,
+            &returned.message,
+        )
     }
 
     /// Did any plugin in this request hand back a payload?
@@ -424,8 +461,23 @@ where
         // dispatch is part of the same policy invocation, so acquired
         // metadata is shared read-only; the executor filters it on
         // `read_metadata`.
-        let current_payload = self.payload.lock().await.clone();
+        //
+        // A match entry sets `part_scope` so the plugin sees one content
+        // part. The shared message stays intact until the plugin's result
+        // is spliced back at that index.
+        let part_index = *self.part_scope.lock().await;
+        let stored_payload = self.payload.lock().await.clone();
         let current_extensions = self.extensions.lock().await.clone();
+        let dispatch_payload = if let Some(index) = part_index {
+            match isolate_hook_payload(&stored_payload, index) {
+                Ok(isolated) => isolated,
+                Err(reason) => {
+                    return Ok(envelope_plugin_denial(reason));
+                },
+            }
+        } else {
+            stored_payload
+        };
 
         // Per-call taint diff baseline. New labels in `result` minus
         // these become `PluginOutcome.taints`.
@@ -441,34 +493,46 @@ where
         // untouched original as "the plugin's new value" and hand the
         // pre-redaction plaintext back to the pipeline, undoing the
         // earlier stage.
-        let field_before = match invocation {
-            PluginInvocation::Field { name, phase, .. } => {
-                match field_value_for_identity(
-                    &current_payload,
-                    name,
-                    phase,
-                    self.projection,
-                    self.identity(phase),
-                    location,
-                ) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return Ok(PluginOutcome {
-                            decision: result_target_denial(error, phase),
-                            taints: Vec::new(),
-                            modified_value: None,
-                        });
-                    },
-                }
-            },
-            PluginInvocation::Step { .. } => None,
+        let field_before = if part_index.is_some() {
+            match invocation {
+                PluginInvocation::Field { name, .. } => {
+                    match scoped_field_value(&dispatch_payload, name, location) {
+                        Ok(value) => value,
+                        Err(reason) => return Ok(envelope_plugin_denial(reason)),
+                    }
+                },
+                PluginInvocation::Step { .. } => None,
+            }
+        } else {
+            match invocation {
+                PluginInvocation::Field { name, phase, .. } => {
+                    match field_value_for_identity(
+                        &dispatch_payload,
+                        name,
+                        phase,
+                        self.projection,
+                        self.identity(phase),
+                        location,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return Ok(PluginOutcome {
+                                decision: result_target_denial(error, phase),
+                                taints: Vec::new(),
+                                modified_value: None,
+                            });
+                        },
+                    }
+                },
+                PluginInvocation::Step { .. } => None,
+            }
         };
 
         let (result, _bg) = self
             .engine
             .invoke_entries::<H>(
                 std::slice::from_ref(entry),
-                current_payload,
+                dispatch_payload,
                 current_extensions,
                 None,
             )
@@ -502,42 +566,80 @@ where
             None
         } else if let Some(mp_boxed) = result.modified_payload.as_ref() {
             if let Some(modified) = mp_boxed.as_any().downcast_ref::<H::Payload>() {
-                *self.payload.lock().await = modified.clone();
-                // Record the mutation for the host. `Release` so the
-                // flag is visible to `payload_was_modified` even when
-                // this call ran on a `dispatch_parallel` branch task.
-                self.payload_modified.store(true, Ordering::Release);
-                match invocation {
-                    PluginInvocation::Field { name, phase, .. } => {
-                        let rewritten = match field_value_for_identity(
-                            modified,
-                            name,
-                            phase,
-                            self.projection,
-                            self.identity(phase),
-                            location,
-                        ) {
-                            Ok(value) => {
-                                value.filter(|new_value| field_before.as_ref() != Some(new_value))
-                            },
-                            Err(error) => {
-                                if matches!(decision, Decision::Allow) {
-                                    decision = result_target_denial(error, phase);
-                                }
-                                None
-                            },
+                let accepted = if let Some(index) = part_index {
+                    self.splice_scoped_part(index, modified).await
+                } else {
+                    *self.payload.lock().await = modified.clone();
+                    Ok(())
+                };
+                if let Err(reason) = accepted {
+                    if matches!(decision, Decision::Allow) {
+                        decision = Decision::Deny {
+                            reason: Some(reason),
+                            rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
                         };
-                        if rewritten.is_none() {
-                            tracing::debug!(
-                                plugin = %plugin_name,
-                                field = %name,
-                                "plugin mutated the payload but not this field; \
-                                 leaving the field value alone"
-                            );
-                        }
-                        rewritten
-                    },
-                    PluginInvocation::Step { .. } => None,
+                    }
+                    None
+                } else {
+                    // Record the mutation for the host. `Release` so the
+                    // flag is visible to `payload_was_modified` even when
+                    // this call ran on a `dispatch_parallel` branch task.
+                    self.payload_modified.store(true, Ordering::Release);
+                    match invocation {
+                        PluginInvocation::Field { name, .. } if part_index.is_some() => {
+                            let rewritten = match scoped_field_value(modified, name, location) {
+                                Ok(value) => value
+                                    .filter(|new_value| field_before.as_ref() != Some(new_value)),
+                                Err(reason) => {
+                                    if matches!(decision, Decision::Allow) {
+                                        decision = Decision::Deny {
+                                            reason: Some(reason),
+                                            rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
+                                        };
+                                    }
+                                    None
+                                },
+                            };
+                            if rewritten.is_none() {
+                                tracing::debug!(
+                                    plugin = %plugin_name,
+                                    field = %name,
+                                    "plugin mutated the payload but not this field; \
+                                     leaving the field value alone"
+                                );
+                            }
+                            rewritten
+                        },
+                        PluginInvocation::Field { name, phase, .. } => {
+                            let rewritten = match field_value_for_identity(
+                                modified,
+                                name,
+                                phase,
+                                self.projection,
+                                self.identity(phase),
+                                location,
+                            ) {
+                                Ok(value) => value
+                                    .filter(|new_value| field_before.as_ref() != Some(new_value)),
+                                Err(error) => {
+                                    if matches!(decision, Decision::Allow) {
+                                        decision = result_target_denial(error, phase);
+                                    }
+                                    None
+                                },
+                            };
+                            if rewritten.is_none() {
+                                tracing::debug!(
+                                    plugin = %plugin_name,
+                                    field = %name,
+                                    "plugin mutated the payload but not this field; \
+                                     leaving the field value alone"
+                                );
+                            }
+                            rewritten
+                        },
+                        PluginInvocation::Step { .. } => None,
+                    }
                 }
             } else {
                 // Left out of `payload_modified` on purpose: nothing
@@ -744,6 +846,52 @@ where
             metadata_provenance,
         })
     }
+}
+
+fn envelope_plugin_denial(reason: String) -> PluginOutcome {
+    PluginOutcome {
+        decision: Decision::Deny {
+            reason: Some(reason),
+            rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
+        },
+        taints: Vec::new(),
+        modified_value: None,
+    }
+}
+
+fn isolate_hook_payload<P: PayloadFields>(payload: &P, index: usize) -> Result<P, String> {
+    let mut isolated = payload.clone();
+    let Some(message) = isolated.as_any_mut().downcast_mut::<MessagePayload>() else {
+        return Ok(isolated);
+    };
+    message.message = crate::message_projection::isolate_content_part(&message.message, index)?;
+    Ok(isolated)
+}
+
+fn scoped_field_value<P: PayloadFields>(
+    payload: &P,
+    field: &str,
+    location: Option<FieldLocation<'_>>,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(message) = payload.as_any().downcast_ref::<MessagePayload>() else {
+        return Err("a match plugin ran against a payload that is not a message".to_owned());
+    };
+    if message.message.content.len() != 1 {
+        return Err(format!(
+            "a match plugin saw {} content parts; dispatch covers the selected part only",
+            message.message.content.len()
+        ));
+    }
+    let Some(part) = message.message.content.first() else {
+        return Err("a match plugin lost the selected content part".to_owned());
+    };
+    let path = match location {
+        Some(location) => location.path.to_vec(),
+        None => field.split('.').map(str::to_owned).collect(),
+    };
+    Ok(crate::message_projection::field_on_content_part(
+        part, &path,
+    ))
 }
 
 /// Snapshot `extensions.security.labels` as an owned `HashSet<String>`.

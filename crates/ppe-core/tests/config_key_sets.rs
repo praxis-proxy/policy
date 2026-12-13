@@ -79,6 +79,7 @@ fn the_route_table_is_the_accept_set() {
             "authorization",
             "args",
             "result",
+            "match",
         ],
         "a route's accept set changed"
     );
@@ -98,6 +99,7 @@ fn the_apl_block_set_is_the_constructive_set() {
             "authorization",
             "args",
             "result",
+            "match",
             "pdp",
             "session_store",
             "attribute_files",
@@ -221,6 +223,11 @@ fn every_section_scope_accepts_the_authorization_term() {
         assert!(
             names(scope).contains(&"authorization"),
             "`authorization` is missing from the `{}` table",
+            scope.label()
+        );
+        assert!(
+            names(scope).contains(&"match"),
+            "`match` is missing from the `{}` table",
             scope.label()
         );
     }
@@ -350,7 +357,7 @@ fn the_route_table_records_who_reads_each_key() {
     );
     assert_eq!(
         owned_by(KeyOwner::Apl),
-        vec!["response", "authorization", "args", "result"],
+        vec!["response", "authorization", "args", "result", "match"],
         "the rest of a route is the APL runtime's to read"
     );
 }

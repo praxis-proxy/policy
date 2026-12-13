@@ -24,6 +24,8 @@ pub mod attributes;
 pub mod constraint;
 /// Evaluates rules and effects against an attribute bag.
 pub mod evaluator;
+/// Content-part `match:` entries.
+pub mod match_entry;
 /// Parses policy documents into the rule and step forms below.
 pub mod parser;
 /// Field pipelines: the validate, mask, and redact stages.
@@ -54,6 +56,7 @@ pub use attributes::{AttributeBag, AttributeExtractor, AttributeValue};
 pub use evaluator::{
     Decision, FieldOutcome, PipelineEvaluation, evaluate_effects, evaluate_pipeline, evaluate_rules,
 };
+pub use match_entry::{ContentKind, MatchEntry};
 pub use parser::{
     ParseError, RouteYaml, compile_policy_block_value, parse_pipeline, parse_predicate, parse_rule,
 };
