@@ -209,16 +209,15 @@ impl CibaApprover {
     /// rather than as "did not happen".
     fn op_violation(&self, what: &str, err: &HttpRequestError) -> PluginViolation {
         let err = match err {
+            HttpRequestError::Transport { error, .. } => error,
             // No transport at all, or this plugin may not use one. A
             // config or wiring problem, not the OP's.
-            HttpRequestError::Unavailable(e) => {
+            e => {
                 return PluginViolation::new(
                     "elicitation.no_transport",
                     format!("plugin '{}' {e}", self.cfg.name),
                 );
             },
-            HttpRequestError::Transport(e)
-            | HttpRequestError::TransportWithAttempts { error: e, .. } => e,
         };
         match err {
             // The host declined to make the call: an egress policy, an
@@ -489,12 +488,9 @@ impl CibaApprover {
         let response = match ext.http_request(request, retry).await {
             Ok(r) => r,
             Err(e) => {
-                let uncertain = matches!(
-                    &e,
-                    HttpRequestError::Transport(error)
-                        | HttpRequestError::TransportWithAttempts { error, .. }
-                        if error.may_have_reached_peer()
-                );
+                let uncertain = e
+                    .transport_error()
+                    .is_some_and(HttpTransportError::may_have_reached_peer);
                 let stored = if uncertain {
                     self.store.abandon_poll(id, &owner).await
                 } else {

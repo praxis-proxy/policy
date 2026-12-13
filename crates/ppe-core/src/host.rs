@@ -288,27 +288,49 @@ pub trait HostServices: Send + Sync {
 /// available to this plugin at all, or it was and the call failed. An
 /// operator fixes the first in config or host wiring and the second at
 /// the peer, so collapsing them would send them to the wrong place.
+///
+/// `#[non_exhaustive]`: match `Transport { error, .. }` and keep a fallback
+/// arm, so a new failure class cannot silently land in the wrong one.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpRequestError {
     /// No transport is installed, or this plugin may not use it.
     Unavailable(ServiceError),
-    /// The transport ran and the call failed.
-    Transport(HttpTransportError),
-    /// The transport ran through the retry loop and the call failed.
-    TransportWithAttempts {
+    /// The transport refused or failed the call.
+    Transport {
         /// The final transport failure.
         error: HttpTransportError,
-        /// Number of attempts made before the final failure.
+        /// Attempts dispatched before the final failure. Zero when the
+        /// request was refused before dispatch.
         attempts: u32,
     },
+}
+
+impl HttpRequestError {
+    /// The transport failure, when the transport refused or failed the call.
+    #[must_use]
+    pub const fn transport_error(&self) -> Option<&HttpTransportError> {
+        match self {
+            Self::Transport { error, .. } => Some(error),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    /// Attempts dispatched before the failure; zero when none was.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        match self {
+            Self::Transport { attempts, .. } => *attempts,
+            Self::Unavailable(_) => 0,
+        }
+    }
 }
 
 impl fmt::Display for HttpRequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(e) => write!(f, "{e}"),
-            Self::Transport(e) => write!(f, "{e}"),
-            Self::TransportWithAttempts { error, .. } => write!(f, "{error}"),
+            Self::Transport { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -321,9 +343,10 @@ impl From<ServiceError> for HttpRequestError {
     }
 }
 
+/// A failure before dispatch, so with no attempts.
 impl From<HttpTransportError> for HttpRequestError {
-    fn from(e: HttpTransportError) -> Self {
-        Self::Transport(e)
+    fn from(error: HttpTransportError) -> Self {
+        Self::Transport { error, attempts: 0 }
     }
 }
 
@@ -361,7 +384,7 @@ pub(crate) fn start_request(
             deadline.instant(),
         )
         .await
-        .map_err(|(error, attempts)| HttpRequestError::TransportWithAttempts { error, attempts })
+        .map_err(|(error, attempts)| HttpRequestError::Transport { error, attempts })
     }))
 }
 
@@ -774,6 +797,43 @@ mod tests {
         );
         assert!(!uninstalled.http.is_available());
         assert!(!withheld.http.is_available());
+    }
+
+    #[tokio::test]
+    async fn transport_failures_report_attempts_and_refusals_report_none() {
+        let refused = HttpRequestError::from(HttpTransportError::Rejected("egress".to_owned()));
+        assert_eq!(refused.attempts(), 0, "a refusal dispatched nothing");
+        assert!(matches!(
+            refused.transport_error(),
+            Some(HttpTransportError::Rejected(_))
+        ));
+
+        let unavailable = HttpRequestError::from(ServiceError::NotInstalled { service: "http" });
+        assert_eq!(unavailable.attempts(), 0);
+        assert!(unavailable.transport_error().is_none());
+
+        let slot = HttpTransportSlot::installed(Arc::new(
+            crate::http_testing::FakeTransport::new()
+                .fail("/x", HttpTransportError::Connect("refused".to_owned())),
+        ));
+        let failed = run_request(
+            &slot,
+            HttpRequest::get("https://idp.test/x"),
+            RetryPolicy::idempotent(),
+        )
+        .await
+        .expect_err("connect failure");
+        assert!(
+            matches!(
+                failed,
+                HttpRequestError::Transport {
+                    error: HttpTransportError::Connect(_),
+                    ..
+                }
+            ),
+            "execution failures stay in the one transport variant: {failed:?}"
+        );
+        assert!(failed.attempts() > 1, "retries are counted: {failed:?}");
     }
 
     #[test]

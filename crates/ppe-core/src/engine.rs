@@ -11007,10 +11007,7 @@ routes:
                 )
                 .await
             {
-                Ok(_)
-                | Err(
-                    HttpRequestError::Transport(_) | HttpRequestError::TransportWithAttempts { .. },
-                ) => Ok(true),
+                Ok(_) | Err(HttpRequestError::Transport { .. }) => Ok(true),
                 Err(HttpRequestError::Unavailable(ServiceError::NotPermitted { .. })) => Ok(false),
                 Err(HttpRequestError::Unavailable(ServiceError::NotInstalled { .. })) => Err(()),
             };
@@ -11271,10 +11268,7 @@ routes:
             )
             .await
         {
-            Ok(_)
-            | Err(
-                HttpRequestError::Transport(_) | HttpRequestError::TransportWithAttempts { .. },
-            ) => Ok(true),
+            Ok(_) | Err(HttpRequestError::Transport { .. }) => Ok(true),
             Err(HttpRequestError::Unavailable(ServiceError::NotPermitted { .. })) => Ok(false),
             Err(HttpRequestError::Unavailable(ServiceError::NotInstalled { .. })) => Err(()),
         }

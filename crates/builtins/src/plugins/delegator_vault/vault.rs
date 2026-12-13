@@ -342,15 +342,7 @@ fn auth_failure_violation(status: u16, method: &str) -> PluginViolation {
 
 fn violation_for_transport(operation: &str, err: &HttpRequestError) -> PluginViolation {
     match err {
-        HttpRequestError::Unavailable(_) => PluginViolation::new(
-            "delegation.no_transport",
-            format!(
-                "no HTTP transport available for Vault {operation} — \
-                 host has not installed one, or this plugin lacks perform_http"
-            ),
-        ),
-        HttpRequestError::Transport(te)
-        | HttpRequestError::TransportWithAttempts { error: te, .. } => match te {
+        HttpRequestError::Transport { error: te, .. } => match te {
             HttpTransportError::Timeout => PluginViolation::new(
                 "delegation.vault_timeout",
                 format!("Vault {operation} timed out"),
@@ -368,6 +360,13 @@ fn violation_for_transport(operation: &str, err: &HttpRequestError) -> PluginVio
                 format!("Vault {operation} failed — transport error"),
             ),
         },
+        _ => PluginViolation::new(
+            "delegation.no_transport",
+            format!(
+                "no HTTP transport available for Vault {operation} — \
+                 host has not installed one, or this plugin lacks perform_http"
+            ),
+        ),
     }
 }
 

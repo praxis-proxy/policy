@@ -382,7 +382,10 @@ impl Default for CalloutMetrics {
 }
 
 /// Snapshot of [`CalloutMetrics`] counters.
+///
+/// `#[non_exhaustive]` so a counter can be added without breaking hosts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct CalloutMetricsSnapshot {
     /// Number of completed callouts.
     pub total: u64,

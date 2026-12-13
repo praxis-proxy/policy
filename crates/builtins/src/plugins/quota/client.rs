@@ -129,18 +129,11 @@ impl LimitadorClient {
 fn classify(err: &HttpRequestError) -> BackendErrorKind {
     match err {
         HttpRequestError::Unavailable(_) => BackendErrorKind::Unavailable,
-        HttpRequestError::Transport(HttpTransportError::Rejected(_))
-        | HttpRequestError::TransportWithAttempts {
+        HttpRequestError::Transport {
             error: HttpTransportError::Rejected(_),
             ..
         } => BackendErrorKind::EgressDenied,
-        HttpRequestError::Transport(
-            HttpTransportError::Timeout
-            | HttpTransportError::Connect(_)
-            | HttpTransportError::Io(_)
-            | HttpTransportError::ResponseTooLarge { .. },
-        )
-        | HttpRequestError::TransportWithAttempts {
+        HttpRequestError::Transport {
             error:
                 HttpTransportError::Timeout
                 | HttpTransportError::Connect(_)
@@ -150,9 +143,7 @@ fn classify(err: &HttpRequestError) -> BackendErrorKind {
         } => BackendErrorKind::Transport,
         // A malformed request (permanent local fault) and any variant this
         // crate does not yet model both fail closed.
-        HttpRequestError::Transport(_) | HttpRequestError::TransportWithAttempts { .. } => {
-            BackendErrorKind::Unavailable
-        },
+        _ => BackendErrorKind::Unavailable,
     }
 }
 

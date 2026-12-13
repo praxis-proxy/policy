@@ -948,7 +948,9 @@ impl MetadataHttp {
         };
         for url in std::iter::once(resource.as_str()).chain(token_endpoint) {
             let probe = HttpRequest::get(url).tls_profile(profile);
-            if let Err(HttpRequestError::Transport(error)) = ext.validate_http_request(&probe) {
+            if let Err(HttpRequestError::Transport { error, .. }) =
+                ext.validate_http_request(&probe)
+            {
                 return Err(format!(
                     "`request.tls_profile` refused by the host: {error}"
                 ));
@@ -1195,49 +1197,29 @@ const fn auth_failed() -> CalloutFailure {
 }
 
 fn map_transport_error(error: HttpRequestError) -> CalloutFailure {
-    let (error, attempts) = match error {
-        HttpRequestError::TransportWithAttempts { error, attempts } => {
-            (HttpRequestError::Transport(error), attempts)
-        },
-        HttpRequestError::Unavailable(error) => (HttpRequestError::Unavailable(error), 0),
-        HttpRequestError::Transport(error) => (HttpRequestError::Transport(error), 0),
-    };
-    let (code, transient, status) = match error {
-        HttpRequestError::Unavailable(_) => (MetadataCalloutErrorCode::UpstreamError, false, None),
-        HttpRequestError::Transport(HttpTransportError::Timeout) => {
-            (MetadataCalloutErrorCode::Timeout, true, None)
-        },
-        HttpRequestError::Transport(HttpTransportError::ResponseTooLarge { .. }) => {
+    let attempts = error.attempts();
+    let unauthorized = Some(StatusCode::UNAUTHORIZED.as_u16());
+    let (code, transient, status) = match error.transport_error() {
+        None => (MetadataCalloutErrorCode::UpstreamError, false, None),
+        Some(HttpTransportError::Timeout) => (MetadataCalloutErrorCode::Timeout, true, None),
+        Some(HttpTransportError::ResponseTooLarge { .. }) => {
             (MetadataCalloutErrorCode::ResponseTooLarge, false, None)
         },
-        HttpRequestError::Transport(HttpTransportError::UnauthorizedResponseTooLarge {
-            ..
-        }) => (
+        Some(HttpTransportError::UnauthorizedResponseTooLarge { .. }) => (
             MetadataCalloutErrorCode::ResponseTooLarge,
             false,
-            Some(StatusCode::UNAUTHORIZED.as_u16()),
+            unauthorized,
         ),
-        HttpRequestError::Transport(HttpTransportError::UnauthorizedIo(_)) => (
-            MetadataCalloutErrorCode::UpstreamError,
-            false,
-            Some(StatusCode::UNAUTHORIZED.as_u16()),
-        ),
-        HttpRequestError::Transport(HttpTransportError::Rejected(_)) => {
+        Some(HttpTransportError::UnauthorizedIo(_)) => {
+            (MetadataCalloutErrorCode::UpstreamError, false, unauthorized)
+        },
+        Some(HttpTransportError::Rejected(_)) => {
             (MetadataCalloutErrorCode::RejectedDestination, false, None)
         },
-        HttpRequestError::Transport(HttpTransportError::InvalidRequest(_)) => {
+        Some(HttpTransportError::InvalidRequest(_)) => {
             (MetadataCalloutErrorCode::BadResponse, false, None)
         },
-        HttpRequestError::Transport(HttpTransportError::Connect(_) | HttpTransportError::Io(_)) => {
-            (MetadataCalloutErrorCode::UpstreamError, true, None)
-        },
-        HttpRequestError::Transport(_) => (MetadataCalloutErrorCode::UpstreamError, true, None),
-        // Normalization above removes this variant; keep the match
-        // defensive if another caller constructs it concurrently with an
-        // API extension.
-        HttpRequestError::TransportWithAttempts { .. } => {
-            (MetadataCalloutErrorCode::UpstreamError, true, None)
-        },
+        Some(_) => (MetadataCalloutErrorCode::UpstreamError, true, None),
     };
     let failure = status
         .map_or_else(
@@ -1706,7 +1688,7 @@ mod tests {
 
     #[test]
     fn failed_retry_errors_retain_the_attempt_count() {
-        let failure = map_transport_error(HttpRequestError::TransportWithAttempts {
+        let failure = map_transport_error(HttpRequestError::Transport {
             error: HttpTransportError::Connect("refused".to_owned()),
             attempts: 3,
         });

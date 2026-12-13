@@ -85,6 +85,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
   so a caller can still retire the refused credential. Neither is retried.
 
+- **Breaking: `HttpRequestError` is `#[non_exhaustive]` and reports
+  attempts.** `Transport(HttpTransportError)` is now
+  `Transport { error, attempts }`, where `attempts` counts dispatched
+  attempts and is zero for a request refused before dispatch. Every transport
+  failure, retried or not, uses this one variant. New `transport_error()` and
+  `attempts()` accessors read it without matching. Migration: replace
+  `HttpRequestError::Transport(e)` patterns with
+  `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
+  values with `HttpRequestError::from(HttpTransportError)`.
+
 - **Breaking Rust API addition.** `OAuthDelegatorConfig` adds
   `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
   previous behaviour.
