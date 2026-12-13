@@ -206,9 +206,10 @@ expressed today only by separate routes, and is out of scope here.
   when narrowing leaves exactly one of those rows.
 - R8. PPE configuration owns presentation: `Authorization: Bearer <secret>`,
   or the raw secret in a named header (default `x-api-key`). Bearer always
-  targets `authorization`. Reserved prefixes, transport-controlled and
-  hop-by-hop names, and `authorization` as an API-key header are refused at
-  load.
+  targets `authorization`. Transport-controlled and hop-by-hop names, and
+  `authorization` as an API-key header, are refused at PPE load. Each host
+  refuses its own reserved prefixes (Praxis: `x-praxis-`, `x-mcp-`) when it
+  builds the filter, since PPE cannot know every host's prefixes.
 - R9. The router's strategy is a checked claim. When it disagrees with the
   configured presentation, bind denies.
 - R10. Policy can narrow the selectable set per route or per caller, never

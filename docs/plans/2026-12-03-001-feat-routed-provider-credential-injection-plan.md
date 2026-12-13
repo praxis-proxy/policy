@@ -1161,7 +1161,9 @@ document configuration, host obligations and migration.
   - `docs/content/guides/provider-credentials.md`, the migration note: every
     `credential_inject` field (`name`, `namespace`, `key`, `strategy`,
     `header`, `file`, `env_var`, `value`, the built-in strip, the header rules,
-    503) mapped to its PPE or Praxis equivalent, or the reason it is dropped
+    503) mapped to its PPE or Praxis equivalent, or the reason it is dropped.
+    `projected_credential_mount_base` is listed as dropped: PPE refuses an
+    undeclared reference, so a new reference needs a PPE config reload
 - Test: the suites above, plus `crates/ppe/tests/docs_examples/main.rs`, which
   automatically loads the new YAML fences
 
@@ -1581,8 +1583,10 @@ migration note.
   swap a mounted credential file and wait for that secret's successful refresh.
   A subsequent bind carries the new header bytes, without a restart.
 
-**Verification:** No example chain uses `credential_inject`. The #380
-acceptance criteria hold end to end.
+**Verification:** No example chain uses `credential_inject`, except
+`intelligent-route-projected-credentials.yaml`, which keeps it until PPE can
+onboard a reference without a reload. The #380 acceptance criteria hold end
+to end.
 
 ---
 
@@ -1649,7 +1653,9 @@ acceptance criteria hold end to end.
   2. Praxis release (U5-U6); U7 already on main. praxis-ai can take U5 from
      Praxis main earlier.
   3. praxis-ai (U8-U9).
-  4. Delete `credential_inject` one praxis-ai release later.
+  4. Delete `credential_inject` one praxis-ai release later, and not before
+     PPE can onboard a reference without a reload, which the projected-mount
+     example still needs.
 
 ---
 
