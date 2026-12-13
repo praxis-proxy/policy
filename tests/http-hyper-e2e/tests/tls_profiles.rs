@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
-use praxis_policy::{HyperTransport, TlsProfile};
+use praxis_policy::{HyperTransport, PolicyEngine, TlsProfile};
+use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::http::{HttpRequest, HttpTransport as _, HttpTransportError};
+use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -100,6 +102,82 @@ async fn spawn_tls_server(
         serve_one(&listener, &acceptor).await
     });
     (format!("https://localhost:{port}"), task)
+}
+
+async fn spawn_json_server(
+    config: rustls::ServerConfig,
+) -> (String, tokio::task::JoinHandle<Result<(), String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let port = listener.local_addr().expect("TLS address").port();
+    let task = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (socket, _) = listener.accept().await.map_err(|error| error.to_string())?;
+        let mut stream = acceptor
+            .accept(socket)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut request = [0_u8; 4096];
+        let _ = stream
+            .read(&mut request)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 15\r\n\r\n{\"active\":true}",
+            )
+            .await
+            .map_err(|error| error.to_string())
+    });
+    (format!("https://localhost:{port}"), task)
+}
+
+async fn metadata_engine(
+    url: &str,
+    profile: Option<&str>,
+    transport: HyperTransport,
+) -> Arc<PolicyEngine> {
+    let tls_profile = profile.map_or_else(String::new, |name| format!(", tls_profile: {name}"));
+    let policy = format!(
+        r#"
+engine_settings: {{ dispatch: hooks }}
+plugins:
+  - name: account_status
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http]
+    config:
+      require_authenticated: false
+      request: {{ method: GET, url: "{url}/resource"{tls_profile} }}
+"#
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    praxis_policy::install_builtins(&engine);
+    assert!(
+        engine.set_http_transport(Arc::new(transport)),
+        "no transport is installed yet"
+    );
+    engine.load_config_yaml(&policy).expect("policy loads");
+    engine.initialize().await.expect("source initializes");
+    engine
+}
+
+async fn fetch_error_code(engine: &PolicyEngine) -> Option<String> {
+    let (result, _background) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            Extensions::default(),
+            None,
+        )
+        .await;
+    MetadataFetchRequest::from_pipeline_result(&result)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("metadata facts")
+        .error_code()
+        .map(str::to_owned)
 }
 
 async fn serve_one(listener: &TcpListener, acceptor: &TlsAcceptor) -> Result<(), String> {
@@ -223,15 +301,68 @@ async fn a_profile_is_refused_for_a_destination_it_is_not_bound_to() {
 }
 
 #[tokio::test]
+async fn a_profile_ca_certificate_for_another_name_is_refused() {
+    let fixture = tls_fixture(false);
+    let ca = fixture.ca.clone();
+    let (url, server_task) = spawn_tls_server(fixture.server_config).await;
+    let by_address = url.replace("localhost", "127.0.0.1");
+    let error = local_transport()
+        .with_tls_profile("private-ca", ca_profile(&ca, &by_address))
+        .execute(HttpRequest::get(format!("{by_address}/health")).tls_profile("private-ca"))
+        .await
+        .expect_err("the certificate names localhost, not 127.0.0.1");
+    assert!(
+        matches!(
+            error,
+            HttpTransportError::Io(_) | HttpTransportError::Connect(_)
+        ),
+        "{error:?}"
+    );
+    assert!(server_task.await.expect("server task").is_err());
+}
+
+#[tokio::test]
+async fn engine_metadata_source_uses_the_profile_through_the_hyper_transport() {
+    let fixture = tls_fixture(true);
+    let (ca, client) = (fixture.ca.clone(), fixture.client);
+    let (url, server_task) = spawn_json_server(fixture.server_config.clone()).await;
+    let transport = local_transport().with_tls_profile("mtls", mtls_profile(&ca, &client, &url));
+    let engine = metadata_engine(&url, Some("mtls"), transport).await;
+    assert_eq!(
+        fetch_error_code(&engine).await,
+        None,
+        "the mTLS callout succeeds"
+    );
+    server_task
+        .await
+        .expect("server task")
+        .expect("mTLS server");
+
+    let (url, server_task) = spawn_json_server(fixture.server_config).await;
+    let engine = metadata_engine(&url, None, local_transport()).await;
+    assert_eq!(
+        fetch_error_code(&engine).await.as_deref(),
+        Some("metadata.upstream_error"),
+        "without the profile the private CA is untrusted"
+    );
+    assert!(server_task.await.expect("server task").is_err());
+}
+
+#[tokio::test]
 async fn profile_rotation_drops_old_pools_and_uses_new_trust_material() {
     let first = tls_fixture(false);
     let first_ca = first.ca.clone();
+    let (stale_url, stale_task) = spawn_tls_server(first.server_config.clone()).await;
     let (first_url, first_task) = spawn_tls_server(first.server_config).await;
     let first_profile = ca_profile(&first_ca, &first_url);
     let second = tls_fixture(false);
     let second_ca = second.ca.clone();
     let (second_url, second_task) = spawn_tls_server(second.server_config).await;
-    let second_profile = ca_profile(&second_ca, &second_url);
+    let second_profile =
+        TlsProfile::for_destinations([authority(&second_url), authority(&stale_url)])
+            .expect("destinations")
+            .with_roots(vec![second_ca])
+            .expect("valid CA");
     let transport = local_transport().with_tls_profile("rotating", first_profile);
     transport
         .execute(HttpRequest::get(format!("{first_url}/health")).tls_profile("rotating"))
@@ -248,6 +379,18 @@ async fn profile_rotation_drops_old_pools_and_uses_new_trust_material() {
         .execute(HttpRequest::get(format!("{second_url}/health")).tls_profile("rotating"))
         .await
         .expect("rotated profile must use the new CA");
+    let error = transport
+        .execute(HttpRequest::get(format!("{stale_url}/health")).tls_profile("rotating"))
+        .await
+        .expect_err("the replaced CA must no longer be trusted");
+    assert!(
+        matches!(
+            error,
+            HttpTransportError::Io(_) | HttpTransportError::Connect(_)
+        ),
+        "{error:?}"
+    );
+    assert!(stale_task.await.expect("stale server task").is_err());
     first_task
         .await
         .expect("first server task")
