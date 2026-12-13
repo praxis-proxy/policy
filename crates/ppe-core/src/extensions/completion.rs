@@ -24,9 +24,10 @@ pub enum StopReason {
 /// Token usage statistics.
 ///
 /// `input_tokens` includes `cached_input_tokens` when the host populates both.
-/// `reasoning_tokens` may be nested inside `output_tokens` (OpenAI, Anthropic)
-/// or additive (Google), depending on the provider; the host states which in
-/// `reasoning_in_output`.
+/// For a provider that reports cache reads apart from input (Anthropic), the
+/// host adds them into `input_tokens`. `reasoning_tokens` may be nested inside
+/// `output_tokens` (OpenAI, Anthropic) or additive (Google), depending on the
+/// provider; the host states which in `reasoning_in_output`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TokenUsage {
     /// Input tokens consumed (inclusive of `cached_input_tokens`).
@@ -52,8 +53,9 @@ pub struct TokenUsage {
     /// Whether `reasoning_tokens` is already counted in `output_tokens`.
     ///
     /// The counts alone cannot tell the two provider conventions apart, so
-    /// the host sets this alongside `reasoning_tokens`. Consumers that charge
-    /// per token type treat `None` as `Some(false)`, which never undercounts.
+    /// the host sets this alongside `reasoning_tokens`. A consumer that charges
+    /// per token type should read `None` as `Some(false)`, which never
+    /// undercounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_in_output: Option<bool>,
 }
