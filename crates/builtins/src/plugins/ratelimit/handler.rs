@@ -9,7 +9,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cel::{Context as CelContext, ExecutionError, Value};
 use limitador::limit::{Context, Expression, Limit, Namespace, Predicate};
 use limitador::{CheckResult, RateLimiter};
 use praxis_policy_apl_cmf::constants::{
@@ -94,14 +93,13 @@ pub(super) struct RateLimit {
     check_failure_log: IntervalLog,
     check_lock: Mutex<()>,
     config: PluginConfig,
-    condition_rules: Vec<Vec<ConditionCheck>>,
     computed_rules: Vec<ComputedCounterRule>,
     crypto_failure_log: IntervalLog,
-    has_limit_conditions: bool,
     limiter: RateLimiter,
     accounting: Accounting,
     missing_usage_log: IntervalLog,
     mode: Mode,
+    limits: Vec<Limit>,
     namespace: Namespace,
     unbound_log: IntervalLog,
 }
@@ -110,11 +108,6 @@ pub(super) struct RateLimit {
 struct ComputedCounterRule {
     index: usize,
     variables: Vec<Expression>,
-}
-
-struct ConditionCheck {
-    predicate: Predicate,
-    with_limit: Option<cel::IdedExpr>,
 }
 
 impl RateLimit {
@@ -137,28 +130,26 @@ impl RateLimit {
 
         let namespace: Namespace = typed.namespace.into();
         let limiter = RateLimiter::new(typed.counter_capacity);
-        let mut condition_rules = Vec::with_capacity(typed.limits.len());
+        let mut limits = Vec::with_capacity(typed.limits.len());
         let mut computed_rules = Vec::new();
-        let mut has_limit_conditions = false;
         let mut referenced = BTreeSet::new();
         let mut counter_keys = BTreeSet::new();
         for (index, entry) in typed.limits.iter().enumerate() {
             let mut conditions = Vec::with_capacity(entry.conditions.len());
-            let mut checks = BTreeMap::new();
+            let mut variables = Vec::with_capacity(entry.variables.len());
             for (source, is_condition) in entry
                 .conditions
                 .iter()
                 .map(|source| (source, true))
                 .chain(entry.variables.iter().map(|source| (source, false)))
             {
-                let expression = cel::parser::Parser::new().parse(source).map_err(|error| {
+                // Limitador's parser, so validation sees the free names it will.
+                let expression = Expression::parse(source).map_err(|error| {
                     config_error(name, format!("limits[{index}] invalid CEL: {error}"))
                 })?;
-                let references = expression.references();
-                let mut variables = references.variables();
-                variables.sort_unstable();
-                let mut references_limit = false;
-                for variable in variables {
+                let mut names = expression.variables();
+                names.sort_unstable();
+                for variable in names {
                     if variable == "limit" {
                         if !is_condition {
                             return Err(config_error(
@@ -169,44 +160,27 @@ impl RateLimit {
                                 ),
                             ));
                         }
-                        references_limit = true;
                         continue;
                     }
-                    if !typed.bindings.contains_key(variable) {
+                    if !typed.bindings.contains_key(&variable) {
                         return Err(config_error(
                             name,
                             format!("limits[{index}] references unbound CEL variable '{variable}'"),
                         ));
                     }
                     if !is_condition {
-                        counter_keys.insert(variable.to_owned());
+                        counter_keys.insert(variable.clone());
                     }
-                    referenced.insert(variable.to_owned());
+                    referenced.insert(variable);
                 }
                 if is_condition {
-                    let predicate = Predicate::try_from(source.as_str()).map_err(|error| {
+                    conditions.push(Predicate::try_from(source.as_str()).map_err(|error| {
                         config_error(name, format!("limits[{index}] invalid condition: {error}"))
-                    })?;
-                    conditions.push(predicate.clone());
-                    has_limit_conditions |= references_limit;
-                    checks.insert(
-                        source.as_str(),
-                        ConditionCheck {
-                            predicate,
-                            with_limit: references_limit.then_some(expression),
-                        },
-                    );
+                    })?);
+                } else {
+                    variables.push(expression);
                 }
             }
-            condition_rules.push(checks.into_values().collect());
-            let variables: Vec<Expression> = entry
-                .variables
-                .iter()
-                .map(|variable| variable.as_str().try_into())
-                .collect::<Result<_, _>>()
-                .map_err(|error| {
-                    config_error(name, format!("limits[{index}] invalid variable: {error}"))
-                })?;
             // A direct bound name is present in every checked context. CEL
             // expressions can still fail to resolve even when all bindings exist.
             let computed_variables: Vec<Expression> = variables
@@ -227,6 +201,7 @@ impl RateLimit {
                     format!("limits[{index}] duplicates an earlier limit"),
                 ));
             }
+            limits.push(limit);
             if !computed_variables.is_empty() {
                 computed_rules.push(ComputedCounterRule {
                     index,
@@ -248,74 +223,33 @@ impl RateLimit {
             check_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             check_lock: Mutex::new(()),
             config,
-            condition_rules,
             computed_rules,
             crypto_failure_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
-            has_limit_conditions,
             limiter,
             accounting,
             missing_usage_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             mode,
+            limits,
             namespace,
             unbound_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
         })
     }
 
-    /// Refuse a matching rule that cannot form every configured counter key.
-    fn matching_conditions(
-        &self,
-        context: &Context<'_>,
-        values: Option<&HashMap<String, String>>,
-    ) -> Result<Vec<bool>, String> {
-        let mut cel_context = None;
-        let mut matches = Vec::with_capacity(self.condition_rules.len());
-        for (index, conditions) in self.condition_rules.iter().enumerate() {
-            let mut matched = true;
-            for condition in conditions {
-                let result = if let Some(expression) = &condition.with_limit {
-                    let Some(values) = values else {
-                        return Err("limit condition context is unavailable".to_owned());
-                    };
-                    let scoped = cel_context.get_or_insert_with(|| {
-                        let mut scoped = CelContext::default();
-                        for (name, value) in values {
-                            scoped.add_variable_from_value(name.clone(), value.clone());
-                        }
-                        scoped.add_variable_from_value(
-                            "limit",
-                            Value::Map(cel::objects::Map::from(HashMap::from([
-                                ("name", Value::Null),
-                                ("id", Value::Null),
-                            ]))),
-                        );
-                        scoped
-                    });
-                    match scoped.resolve(expression) {
-                        Ok(Value::Bool(value)) => Ok(value),
-                        Ok(value) => Err(format!("unexpected condition value: {value:?}")),
-                        Err(ExecutionError::NoSuchKey(_)) => Ok(false),
-                        Err(error) => Err(error.to_string()),
-                    }
-                } else {
-                    condition
-                        .predicate
-                        .test(context)
-                        .map_err(|error| error.to_string())
-                };
-                match result {
-                    Ok(true) => {},
-                    Ok(false) => {
-                        matched = false;
-                        break;
-                    },
-                    Err(error) => return Err(format!("limits[{index}] condition failed: {error}")),
-                }
-            }
-            matches.push(matched);
-        }
-        Ok(matches)
+    /// Whether each rule applies, as Limitador decides it, naming the rule
+    /// whose condition fails to evaluate.
+    fn matching_conditions(&self, context: &Context<'_>) -> Result<Vec<bool>, String> {
+        self.limits
+            .iter()
+            .enumerate()
+            .map(|(index, limit)| {
+                limit
+                    .applies(context)
+                    .map_err(|error| format!("limits[{index}] condition failed: {error}"))
+            })
+            .collect()
     }
 
+    /// Refuse a matching rule that cannot form every configured counter key.
     fn check_computed_counter_keys(
         &self,
         context: &Context<'_>,
@@ -455,7 +389,7 @@ impl RateLimit {
             .with_proto_error_code(STATUS_TOO_MANY_REQUESTS)
     }
 
-    /// Resolve every bound attribute, plus the macro-local placeholders, into
+    /// Resolve every bound attribute into
     /// the flat variable map Limitador's context is built from.
     fn resolve_values(
         &self,
@@ -496,28 +430,16 @@ impl RateLimit {
         &self,
         values: HashMap<String, String>,
     ) -> Result<Context<'_>, Box<PluginViolation>> {
-        let cel_values = self.has_limit_conditions.then(|| values.clone());
         let context: Context<'_> = values.into();
-        let matching_conditions = match self.matching_conditions(&context, cel_values.as_ref()) {
+        let matching_conditions = match self.matching_conditions(&context) {
             Ok(matched) => matched,
             Err(error) => return Err(Box::new(self.deny_check_failed(&error))),
         };
         // Limitador treats a missing key inside a counter expression as no
         // counter, even when the rule's conditions match. Deny before any
         // counter changes, including when another matching rule has a key.
-        if !self.computed_rules.is_empty() {
-            let resolved = catch_unwind(AssertUnwindSafe(|| {
-                self.check_computed_counter_keys(&context, &matching_conditions)
-            }));
-            match resolved {
-                Ok(Ok(())) => {},
-                Ok(Err(error)) => return Err(Box::new(self.deny_check_failed(&error))),
-                Err(_) => {
-                    return Err(Box::new(
-                        self.deny_check_failed(&"Limitador condition evaluation panicked"),
-                    ));
-                },
-            }
+        if let Err(error) = self.check_computed_counter_keys(&context, &matching_conditions) {
+            return Err(Box::new(self.deny_check_failed(&error)));
         }
         Ok(context)
     }
@@ -558,20 +480,13 @@ impl RateLimit {
         // built.
         let checked = {
             let _guard = self.check_lock.lock().await;
-            // Limitador 0.14 unwraps condition evaluation errors. Contain that panic
-            // here so it denies instead of reaching the executor, where `on_error:
-            // ignore` would admit the request. The limiter's locks are released
-            // before conditions run, so no state is left poisoned.
-            catch_unwind(AssertUnwindSafe(|| {
-                self.limiter
-                    .check_rate_limited_and_update(&self.namespace, &context, 1)
-            }))
+            self.limiter
+                .check_rate_limited_and_update(&self.namespace, &context, 1)
         };
         match checked {
-            Ok(Ok(mut result)) if result.limited => Err(self.deny_exceeded(&mut result)),
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(self.deny_check_failed(&error)),
-            Err(_) => Err(self.deny_check_failed(&"Limitador condition evaluation panicked")),
+            Ok(mut result) if result.limited => Err(self.deny_exceeded(&mut result)),
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.deny_check_failed(&error)),
         }
     }
 }

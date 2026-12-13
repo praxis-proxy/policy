@@ -122,7 +122,6 @@ experimental-ratelimit = [
   "_engine-apl-cmf",
   "_plugins",
   "dep:limitador",
-  "dep:cel",
 ]
 # Each PDP's factory implements the runtime's `PdpFactory`, so every PDP
 # feature reaches the runtime.
