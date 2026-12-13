@@ -166,7 +166,10 @@ expressed today only by separate routes, and is out of scope here.
   filters. Before credential injection, Praxis verifies that the decision,
   `ctx.cluster` and any `BoundUpstream` agree; a mismatch rejects.
 - R3. The credential requirement distinguishes "this route needs no
-  credential" from "no routing decision exists".
+  credential" from "no routing decision exists". When a decision requires a
+  credential on a route whose policy did not opt in, the `policy` filter
+  strips caller credentials and rejects with `credential.route_not_enabled`
+  (503), so a caller credential never reaches the provider there.
 - R4. The credential reference is a typed value whose only variant today is a
   Kubernetes secret locator (name, namespace, key). The publisher validates it
   once, with bounded lengths and the respective Kubernetes rules for Secret
@@ -215,9 +218,8 @@ expressed today only by separate routes, and is out of scope here.
   provider credentials its callers reach.
 - R11. Caller credential headers (a configured strip set, any header a
   presentation targets, and `authorization` always) are removed before
-  injection, whether bind succeeds,
-  denies, or the decision itself denied. The upstream request carries exactly
-  one provider credential header.
+  injection, whether bind succeeds, denies, or the decision itself denied.
+  The upstream request carries exactly one provider credential header.
 - R12. A model-matched route can name its secret directly (static mode), with
   the same presentation, strip and secrecy rules, and no bind step.
 
@@ -242,8 +244,9 @@ expressed today only by separate routes, and is out of scope here.
   bind through. `audit` and `fire_and_forget` steps observe only; the
   executor does not enforce their violations, so a plugin meant to deny must
   run as `concurrent`. No APL phase runs on the hook.
-- R15. A plan binds against the policy snapshot it was decided on, even if the
-  policy or secret declarations reload between decide and bind.
+- R15. A plan binds against the policy snapshot it was decided on, including
+  its `credential_bind:` steps, even if the policy or secret declarations
+  reload between decide and bind.
 - R16. A host that already knows the reference when it evaluates (plain HTTP
   routes, other hosts) can bind in the same call.
 - R17. Bind denials carry documented codes that separate configuration faults
@@ -296,7 +299,9 @@ expressed today only by separate routes, and is out of scope here.
   claims `apikey`, bind denies.
 - AE5. **Covers R3, R17.** Given a route that declares a routed credential,
   when no routing decision is published, the request is denied. Given a route
-  with no credential entry, the request proceeds unchanged.
+  with no credential entry, the request proceeds unchanged unless the router
+  publishes a decision that requires a credential, which is rejected with
+  `credential.route_not_enabled` after caller credentials are stripped.
 - AE6. **Covers R2, R6.** Given a `json_body` filter configured to extract a
   body field into `intelligent_route.credential.name`, the bound credential
   is unaffected: bind reads only the typed record.
