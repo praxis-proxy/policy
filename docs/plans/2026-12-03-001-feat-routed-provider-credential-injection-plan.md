@@ -258,7 +258,8 @@ These are carried from the origin:
     to Implementation).
 - **Bind is the built-in step of an unphased `credential.bind` hook.** One
   async engine method takes the plan, the selector and the request's context
-  table; nothing else comes from the host. It runs on the plan's pinned
+  table; nothing else comes from the host. That method is only how the host
+  starts `credential.bind`, not a second way to bind. It runs on the plan's pinned
   snapshot, as `check_revocation` dispatches `revocation.check` on the
   snapshot of the dispatch it checks, so a reload between decide and bind
   changes neither the table nor the `credential_bind:` steps. It resolves
