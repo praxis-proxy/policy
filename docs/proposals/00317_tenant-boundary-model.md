@@ -1045,10 +1045,17 @@ open are one operation, bound to the descriptor. The engine opens the
 path beneath an allowed prefix (the `base_dir` mechanism: `openat2` with
 `RESOLVE_BENEATH` on Linux, a component-by-component walk with symlink
 checks elsewhere) and reads only from that descriptor, so a symlink
-swapped after the open cannot redirect the read. The open itself must be
-harmless: it uses `O_NONBLOCK` (and `O_NOCTTY`), and the engine checks
-with `fstat` that the descriptor is a regular file before reading,
-refusing FIFOs, devices and sockets, which can block or act on open. The
+swapped after the open cannot redirect the read. The type check is part of
+the beneath-open rule and comes before any open for I/O, because opening a
+device (`/dev/watchdog`, a tape drive) or a FIFO can act or block on the
+open itself, and a later `fstat` is too late. The engine first obtains a
+descriptor that does no I/O on the target, an `O_PATH` handle on Linux, or
+elsewhere `fstatat` with `AT_SYMLINK_NOFOLLOW` relative to the verified
+parent directory handle, and checks that it is a regular file. Only then
+does it open for reading (relative to the same handle, `O_NOFOLLOW`,
+`O_NONBLOCK`, `O_NOCTTY`) and confirm with `fstat` that device and inode
+match what it checked; a mismatch is a refusal. FIFOs, devices and sockets
+are refused without being opened for I/O. The
 mechanism belongs to runtime enforcement (#367); the requirement here is
 the binding, with no check-then-open window. This covers the Vault login
 re-reads, any provider without its own `base_dir` discipline, and mounts
@@ -1061,8 +1068,18 @@ open time, and the effect-log compaction is the in-tree case, opening
 its recovery temp with `create+truncate`. So the write open is performed
 relative to an allowed directory descriptor (or component-wise with
 symlink refusal), and a file is only ever created or truncated at a path
-already verified inside the boundary. The regression test: swap a path
-component and verify that no outside file is created or truncated.
+already verified inside the boundary. The same holds for the rename that
+ends a compaction: today it re-resolves both path strings
+(`std::fs::rename` in `effect.rs`), so a parent component swapped after
+the temp open could make it replace a file outside the boundary. A
+tenant-bound engine renames with `renameat` (or `renameat2`) relative to
+the directory handle it opened the temp file under, for both source and
+destination, and syncs that same handle. Where no descriptor-relative
+rename exists (Windows), a tenant-bound engine does not compact: the log
+keeps growing and the load raises an alarm saying so (proposal
+decision). The regression tests: swap a path component, before the temp
+open and before the rename, and verify that no outside file is created,
+truncated or replaced.
 
 **The PIP's rendered paths.** The choke-point check applies the path
 normal form to the rendered path, and an interpolated segment value that
