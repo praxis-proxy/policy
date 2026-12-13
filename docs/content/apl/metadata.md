@@ -135,9 +135,22 @@ those; do not template them.
 For HTTPS callouts, `request.tls_profile` optionally names a TLS profile owned
 by the host. The profile name selects host-managed trust and optional mTLS
 material; CA bundles, certificates, and private keys never belong in policy
-configuration. The host rejects unknown or unauthorized names before network
-dispatch and rejects a profile that conflicts with TLS settings on a
-host-managed destination.
+configuration.
+
+The host decides where each profile may be used. With the bundled transport,
+the host binds every profile to the HTTPS destinations it serves, as `host` or
+`host:port`:
+
+```rust
+let profile = TlsProfile::for_destinations(["billing.internal"])?
+    .with_roots(vec![billing_ca_der])
+    .with_client_identity(vec![client_cert_der], client_key_pkcs8)?;
+let transport = HyperTransport::new().with_tls_profile("billing-mtls", profile);
+```
+
+A source that names an unknown profile, or a profile not bound to its URL's
+host and port, fails to load. The transport checks again before every request,
+so a policy cannot present a registered client identity to any other server.
 
 Profiles are additive to the default Web-PKI roots. Replacing host profile
 material drops pools for that profile before new requests use the replacement;

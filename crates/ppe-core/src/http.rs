@@ -104,11 +104,10 @@ pub struct HttpRequest {
 
     /// Host-managed TLS profile to use for this request.
     ///
-    /// The name is an opaque authorization reference. Policy never carries
-    /// trust roots or private key material; the host resolves the name and
-    /// must reject unknown or unauthorized profiles before network dispatch.
-    /// A host-managed destination with its own TLS configuration must reject
-    /// a conflicting request profile rather than silently layering settings.
+    /// The name is an opaque reference. Policy never carries trust roots or
+    /// private key material; the host resolves the name and must reject,
+    /// before network dispatch, a profile it does not know or has not
+    /// authorized for this request's destination.
     pub tls_profile: Option<String>,
 
     /// Overall deadline covering connect and I/O. Exceeding it is
@@ -766,9 +765,11 @@ pub trait HttpTransport: Send + Sync + fmt::Debug {
     /// Validate host-owned request capabilities before any network work.
     ///
     /// Hosts that support named TLS profiles override this method to resolve
-    /// and authorize the opaque profile name. The fail-closed default keeps a
+    /// the opaque profile name and check that it is authorized for the
+    /// request's destination. The fail-closed default keeps a
     /// policy-selected profile from being silently ignored by transports that
-    /// do not implement the feature.
+    /// do not implement the feature. Plugins may call it at load through
+    /// `InitExtensions::validate_http_request`.
     ///
     /// # Errors
     ///

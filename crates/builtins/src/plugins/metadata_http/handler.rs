@@ -14,7 +14,7 @@ use praxis_policy_core::error::PluginError;
 use praxis_policy_core::extensions::{Extensions, MetadataCacheDisposition};
 use praxis_policy_core::hooks::{HookHandler, PluginResult};
 use praxis_policy_core::host::{HostServices as _, HttpRequestError, InitExtensions};
-use praxis_policy_core::http::{HttpResponse, HttpTransportError, form_urlencode};
+use praxis_policy_core::http::{HttpRequest, HttpResponse, HttpTransportError, form_urlencode};
 use praxis_policy_core::http_retry::RetryPolicy;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult};
 use praxis_policy_core::metadata_callout::{
@@ -931,6 +931,22 @@ impl MetadataHttp {
         Ok((result, ttl.is_some()))
     }
 
+    /// Refuse at load a profile the installed host transport would refuse at
+    /// run time. Without a permitted transport the call fails at run time.
+    fn check_tls_profile(&self, ext: &InitExtensions) -> Result<(), String> {
+        let Some(profile) = self.compiled.request.tls_profile() else {
+            return Ok(());
+        };
+        let probe = HttpRequest::get(format!("https://{}/", self.compiled.request.authority()))
+            .tls_profile(profile);
+        match ext.validate_http_request(&probe) {
+            Err(HttpRequestError::Transport(error)) => Err(format!(
+                "`request.tls_profile` refused by the host: {error}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn reject_oauth_token(&self, rejected: &CachedToken) {
         let invalidated = self
             .oauth
@@ -1016,6 +1032,12 @@ impl Plugin for MetadataHttp {
     }
 
     async fn initialize_with(&self, ext: &InitExtensions) -> Result<(), Box<PluginError>> {
+        self.check_tls_profile(ext).map_err(|error| {
+            PluginError::Config {
+                message: format!("metadata/http plugin `{}` {error}", self.config.name),
+            }
+            .boxed()
+        })?;
         if let Some(observer) = ext.callout_observer() {
             let _ = self.host_observer.set(Arc::clone(observer));
         }

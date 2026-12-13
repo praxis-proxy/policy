@@ -530,6 +530,35 @@ impl InitExtensions {
         self
     }
 
+    /// Ask the host transport whether it would accept `req`, without sending it.
+    ///
+    /// Lets a plugin refuse at load a request the host will refuse at run
+    /// time, such as a TLS profile the host has not bound to the destination.
+    /// The same capability gate applies as for sending.
+    ///
+    /// ```
+    /// use praxis_policy_core::host::{HttpRequestError, InitExtensions};
+    /// use praxis_policy_core::http::HttpRequest;
+    ///
+    /// let ext = InitExtensions::new();
+    /// let probe = HttpRequest::get("https://billing.internal/").tls_profile("billing");
+    /// assert!(matches!(
+    ///     ext.validate_http_request(&probe),
+    ///     Err(HttpRequestError::Unavailable(_))
+    /// ));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`HttpRequestError::Unavailable`] when no transport is installed or the
+    /// plugin lacks `perform_http`, and [`HttpRequestError::Transport`] when
+    /// the transport refuses the request.
+    pub fn validate_http_request(&self, req: &HttpRequest) -> Result<(), HttpRequestError> {
+        let transport = self.http.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?;
+        transport.validate_request(req)?;
+        Ok(())
+    }
+
     /// Exchange the name of a declared secret for a handle to its value.
     ///
     /// The plugin's entry must hold `read_secret:<name>`, and `secrets.values`

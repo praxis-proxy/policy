@@ -119,9 +119,13 @@ async fn documented_tls_profile_is_authorized_and_unknown_profiles_fail_closed()
     impl HttpTransport for ProfileTransport {
         fn validate_request(&self, request: &HttpRequest) -> Result<(), HttpTransportError> {
             match request.tls_profile.as_deref() {
-                None | Some("metadata-ca") => Ok(()),
+                None => Ok(()),
+                Some("metadata-ca") if request.url.starts_with("https://metadata.example/") => {
+                    Ok(())
+                },
                 Some(profile) => Err(HttpTransportError::Rejected(format!(
-                    "unknown test TLS profile `{profile}`"
+                    "TLS profile `{profile}` is not authorized for {}",
+                    request.url
                 ))),
             }
         }
@@ -156,9 +160,20 @@ async fn documented_tls_profile_is_authorized_and_unknown_profiles_fail_closed()
 
     let unknown_profile = documented_profile.replace("metadata-ca", "unknown-profile");
     let denied_transport = Arc::new(ProfileTransport::default());
-    let denied_engine = engine(&unknown_profile, &denied_transport).await;
-    let denied = evaluate(&denied_engine, extensions()).await;
-    assert!(!denied.continue_processing, "unknown profile is denied");
+    let error = try_engine(&unknown_profile, &denied_transport)
+        .await
+        .err()
+        .expect("an unknown profile must be refused at load");
+    assert!(error.contains("tls_profile"), "{error}");
+    assert_eq!(denied_transport.calls.load(Ordering::Relaxed), 0);
+
+    let unbound_destination =
+        documented_profile.replace("https://metadata.example", "https://other.example");
+    let error = try_engine(&unbound_destination, &denied_transport)
+        .await
+        .err()
+        .expect("a profile not bound to the destination must be refused at load");
+    assert!(error.contains("not authorized"), "{error}");
     assert_eq!(denied_transport.calls.load(Ordering::Relaxed), 0);
 }
 

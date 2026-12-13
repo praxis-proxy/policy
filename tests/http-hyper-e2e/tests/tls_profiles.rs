@@ -123,26 +123,32 @@ fn local_transport() -> HyperTransport {
     HyperTransport::new().with_allow_private_destinations()
 }
 
-fn ca_profile(fixture: &TlsFixture) -> TlsProfile {
-    TlsProfile::with_roots(vec![fixture.ca.clone()])
+fn authority(url: &str) -> &str {
+    url.trim_start_matches("https://")
+        .split('/')
+        .next()
+        .expect("authority")
 }
 
-fn mtls_profile(fixture: &TlsFixture) -> TlsProfile {
-    ca_profile(fixture)
-        .with_client_identity(
-            vec![fixture.client.certificate.clone()],
-            fixture.client.key.clone(),
-        )
+fn ca_profile(ca: &[u8], url: &str) -> TlsProfile {
+    TlsProfile::for_destinations([authority(url)])
+        .expect("destination")
+        .with_roots(vec![ca.to_vec()])
+}
+
+fn mtls_profile(ca: &[u8], client: &TestIdentity, url: &str) -> TlsProfile {
+    ca_profile(ca, url)
+        .with_client_identity(vec![client.certificate.clone()], client.key.clone())
         .expect("matching client identity")
 }
 
 #[tokio::test]
 async fn a_named_profile_is_required_for_a_private_ca() {
     let fixture = tls_fixture(false);
-    let profile = ca_profile(&fixture);
+    let ca = fixture.ca.clone();
     let (url, server_task) = spawn_tls_server(fixture.server_config).await;
     let response = local_transport()
-        .with_tls_profile("private-ca", profile)
+        .with_tls_profile("private-ca", ca_profile(&ca, &url))
         .execute(HttpRequest::get(format!("{url}/health")).tls_profile("private-ca"))
         .await
         .expect("the selected CA profile must authenticate the server");
@@ -165,10 +171,10 @@ async fn a_named_profile_is_required_for_a_private_ca() {
 #[tokio::test]
 async fn m_tls_requires_the_selected_client_identity() {
     let fixture = tls_fixture(true);
-    let profile = mtls_profile(&fixture);
+    let (ca, client) = (fixture.ca.clone(), fixture.client);
     let (url, server_task) = spawn_tls_server(fixture.server_config).await;
     let response = local_transport()
-        .with_tls_profile("mtls", profile)
+        .with_tls_profile("mtls", mtls_profile(&ca, &client, &url))
         .execute(HttpRequest::get(format!("{url}/health")).tls_profile("mtls"))
         .await
         .expect("the selected client identity must authenticate");
@@ -179,10 +185,10 @@ async fn m_tls_requires_the_selected_client_identity() {
         .expect("mTLS server");
 
     let fixture = tls_fixture(true);
-    let profile = ca_profile(&fixture);
+    let ca = fixture.ca.clone();
     let (url, server_task) = spawn_tls_server(fixture.server_config).await;
     let error = local_transport()
-        .with_tls_profile("ca-only", profile)
+        .with_tls_profile("ca-only", ca_profile(&ca, &url))
         .execute(HttpRequest::get(format!("{url}/health")).tls_profile("ca-only"))
         .await
         .expect_err("mTLS without a client identity must fail");
@@ -194,13 +200,37 @@ async fn m_tls_requires_the_selected_client_identity() {
 }
 
 #[tokio::test]
+async fn a_profile_is_refused_for_a_destination_it_is_not_bound_to() {
+    let fixture = tls_fixture(true);
+    let (ca, client) = (fixture.ca.clone(), fixture.client);
+    let (url, server_task) = spawn_tls_server(fixture.server_config).await;
+    let bound_elsewhere = mtls_profile(&ca, &client, "https://billing.internal");
+    let error = local_transport()
+        .with_tls_profile("billing-mtls", bound_elsewhere)
+        .execute(HttpRequest::get(format!("{url}/health")).tls_profile("billing-mtls"))
+        .await
+        .expect_err("the identity must not be presented to an unbound destination");
+    assert!(
+        matches!(error, HttpTransportError::Rejected(_)),
+        "refused before connecting: {error:?}"
+    );
+    server_task.abort();
+    assert!(
+        server_task.await.is_err_and(|join| join.is_cancelled()),
+        "the server must never have completed a handshake"
+    );
+}
+
+#[tokio::test]
 async fn profile_rotation_drops_old_pools_and_uses_new_trust_material() {
     let first = tls_fixture(false);
-    let first_profile = ca_profile(&first);
+    let first_ca = first.ca.clone();
     let (first_url, first_task) = spawn_tls_server(first.server_config).await;
+    let first_profile = ca_profile(&first_ca, &first_url);
     let second = tls_fixture(false);
-    let second_profile = ca_profile(&second);
+    let second_ca = second.ca.clone();
     let (second_url, second_task) = spawn_tls_server(second.server_config).await;
+    let second_profile = ca_profile(&second_ca, &second_url);
     let transport = local_transport().with_tls_profile("rotating", first_profile);
     transport
         .execute(HttpRequest::get(format!("{first_url}/health")).tls_profile("rotating"))
@@ -230,12 +260,13 @@ async fn profile_rotation_drops_old_pools_and_uses_new_trust_material() {
 #[tokio::test]
 async fn profile_pools_are_isolated_for_the_same_authority() {
     let fixture = tls_fixture(true);
-    let mtls = mtls_profile(&fixture);
-    let ca_only = ca_profile(&fixture);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("TLS listener");
     let port = listener.local_addr().expect("TLS address").port();
+    let url = format!("https://localhost:{port}/health");
+    let mtls = mtls_profile(&fixture.ca, &fixture.client, &url);
+    let ca_only = ca_profile(&fixture.ca, &url);
     let acceptor = TlsAcceptor::from(Arc::new(fixture.server_config));
     let server_task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.map_err(|error| error.to_string())?;
@@ -276,7 +307,6 @@ async fn profile_pools_are_isolated_for_the_same_authority() {
             }
         }
     });
-    let url = format!("https://localhost:{port}/health");
     let transport = local_transport()
         .with_tls_profile("mtls", mtls)
         .with_tls_profile("ca-only", ca_only);
@@ -299,12 +329,14 @@ async fn profile_pools_are_isolated_for_the_same_authority() {
 
 #[test]
 fn client_identity_material_is_validated_before_profile_installation() {
-    let empty = TlsProfile::with_roots(Vec::new()).with_client_identity(Vec::new(), vec![1]);
+    let empty = TlsProfile::for_destinations(["localhost"])
+        .expect("destination")
+        .with_client_identity(Vec::new(), vec![1]);
     assert!(matches!(empty, Err(HttpTransportError::InvalidRequest(_))));
 
     let first = tls_fixture(false);
     let second = tls_fixture(false);
-    let mismatched = TlsProfile::with_roots(vec![first.ca.clone()]).with_client_identity(
+    let mismatched = ca_profile(&first.ca, "https://localhost").with_client_identity(
         vec![first.client.certificate.clone()],
         second.client.key.clone(),
     );
@@ -313,7 +345,7 @@ fn client_identity_material_is_validated_before_profile_installation() {
         Err(HttpTransportError::InvalidRequest(_))
     ));
 
-    let profile = mtls_profile(&first);
+    let profile = mtls_profile(&first.ca, &first.client, "https://localhost");
     let debug = format!("{profile:?}");
     assert!(debug.contains("has_client_identity: true"));
     assert!(!debug.contains("private key"));

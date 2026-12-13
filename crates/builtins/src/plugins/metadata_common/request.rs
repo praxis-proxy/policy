@@ -504,6 +504,10 @@ impl CompiledRequest {
         self.base_url.scheme()
     }
 
+    pub(crate) fn tls_profile(&self) -> Option<&str> {
+        self.tls_profile.as_deref()
+    }
+
     pub(crate) const fn uses_credential_interpolation(&self) -> bool {
         self.credential_interpolation
     }

@@ -64,8 +64,23 @@ type HyperClient = Client<HttpsConnector<HttpConnector<EgressResolver>>, Full<By
 /// Policy configuration carries only the profile name. Certificate and key
 /// bytes are supplied by the host and never enter policy YAML, requests, or
 /// audit records. Client keys must be PKCS#8 DER.
+///
+/// A profile is bound to the HTTPS destinations the host names for it. A
+/// request selecting the profile for any other destination is rejected
+/// before dispatch, so registering an mTLS identity does not let policy
+/// present it to an arbitrary server.
+///
+/// ```
+/// use praxis_policy::TlsProfile;
+///
+/// let profile = TlsProfile::for_destinations(["billing.internal", "idp.internal:8443"])
+///     .expect("valid destinations");
+/// assert!(format!("{profile:?}").contains("destination_count: 2"));
+/// ```
 #[derive(Clone)]
 pub struct TlsProfile {
+    /// HTTPS destinations this profile may be used for, as lowercase host and port.
+    destinations: Vec<(String, u16)>,
     /// Additional trust anchors, encoded as DER certificates.
     root_certificates: Vec<Vec<u8>>,
     /// A validated client certificate chain and matching private key.
@@ -82,6 +97,7 @@ impl std::fmt::Debug for TlsProfile {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TlsProfile")
+            .field("destination_count", &self.destinations.len())
             .field("root_certificate_count", &self.root_certificates.len())
             .field(
                 "client_certificate_count",
@@ -96,13 +112,41 @@ impl std::fmt::Debug for TlsProfile {
 }
 
 impl TlsProfile {
-    /// A profile containing additional trust anchors but no client identity.
-    #[must_use]
-    pub const fn with_roots(root_certificates: Vec<Vec<u8>>) -> Self {
-        Self {
-            root_certificates,
-            client_identity: None,
+    /// A profile usable only for the given HTTPS destinations.
+    ///
+    /// Each destination is `host` or `host:port`; the port defaults to 443.
+    /// Hosts compare case-insensitively and the port must match exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when the list is empty
+    /// or an entry is not a bare authority.
+    pub fn for_destinations<I, S>(destinations: I) -> Result<Self, HttpTransportError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let destinations = destinations
+            .into_iter()
+            .map(|destination| parse_destination(destination.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if destinations.is_empty() {
+            return Err(HttpTransportError::InvalidRequest(
+                "TLS profile must name at least one destination".to_owned(),
+            ));
         }
+        Ok(Self {
+            destinations,
+            root_certificates: Vec::new(),
+            client_identity: None,
+        })
+    }
+
+    /// Add trust anchors, encoded as DER certificates, to the Web-PKI roots.
+    #[must_use]
+    pub fn with_roots(mut self, root_certificates: Vec<Vec<u8>>) -> Self {
+        self.root_certificates = root_certificates;
+        self
     }
 
     /// Add a client identity after validating its nonempty chain and matching
@@ -120,6 +164,12 @@ impl TlsProfile {
     ) -> Result<Self, HttpTransportError> {
         self.client_identity = Some(ClientIdentity::new(certificates, private_key)?);
         Ok(self)
+    }
+
+    fn permits(&self, host: &str, port: u16) -> bool {
+        self.destinations.iter().any(|(allowed, allowed_port)| {
+            *allowed_port == port && allowed.eq_ignore_ascii_case(host)
+        })
     }
 }
 
@@ -227,9 +277,10 @@ impl HyperTransport {
     /// requests cannot reuse connections authenticated with old material.
     #[must_use]
     pub fn with_tls_profile(mut self, name: impl Into<String>, profile: TlsProfile) -> Self {
-        if let Ok(mut profiles) = self.tls_profiles.lock() {
-            profiles.insert(name.into(), profile);
-        }
+        self.tls_profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.into(), profile);
         self.clients = Arc::new(Mutex::new(HashMap::new()));
         self
     }
@@ -597,17 +648,31 @@ impl Service<Name> for EgressResolver {
 #[async_trait]
 impl HttpTransport for HyperTransport {
     fn validate_request(&self, req: &HttpRequest) -> Result<(), HttpTransportError> {
-        if let Some(profile) = req.tls_profile.as_deref() {
-            let profiles = self.tls_profiles.lock().map_err(|_error| {
-                HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
-            })?;
-            if !profiles.contains_key(profile) {
-                return Err(HttpTransportError::Rejected(format!(
-                    "unknown or unauthorized TLS profile `{profile}`"
-                )));
-            }
+        let Some(profile) = req.tls_profile.as_deref() else {
+            return Ok(());
+        };
+        let uri: http::Uri = req
+            .url
+            .parse()
+            .map_err(|e| HttpTransportError::InvalidRequest(format!("url '{}': {e}", req.url)))?;
+        let (Some("https"), Some(host)) = (uri.scheme_str(), uri.host()) else {
+            return Err(HttpTransportError::Rejected(format!(
+                "TLS profile `{profile}` requires an HTTPS URL with a host"
+            )));
+        };
+        let port = uri.port_u16().unwrap_or(443);
+        let profiles = self.tls_profiles.lock().map_err(|_error| {
+            HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
+        })?;
+        match profiles.get(profile) {
+            None => Err(HttpTransportError::Rejected(format!(
+                "unknown TLS profile `{profile}`"
+            ))),
+            Some(tls) if !tls.permits(host, port) => Err(HttpTransportError::Rejected(format!(
+                "TLS profile `{profile}` is not authorized for {host}:{port}"
+            ))),
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
 
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
@@ -622,6 +687,7 @@ impl HttpTransport for HyperTransport {
                 req.url
             )));
         }
+        self.validate_request(&req)?;
 
         // Build the pool even when the destination is later refused, so
         // a refused first request still lands the client on the runtime
@@ -715,6 +781,24 @@ impl HttpTransport for HyperTransport {
     }
 }
 
+/// Parse a profile destination, `host` or `host:port`, into a lowercase host
+/// and port. Only a bare authority is accepted: no scheme, path, or userinfo.
+fn parse_destination(destination: &str) -> Result<(String, u16), HttpTransportError> {
+    let invalid = || {
+        HttpTransportError::InvalidRequest(format!(
+            "TLS profile destination `{destination}` must be `host` or `host:port`"
+        ))
+    };
+    let authority: http::uri::Authority = destination.parse().map_err(|_error| invalid())?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(invalid());
+    }
+    Ok((
+        authority.host().to_ascii_lowercase(),
+        authority.port_u16().unwrap_or(443),
+    ))
+}
+
 fn default_port(uri: &http::Uri) -> u16 {
     if uri.scheme() == Some(&http::uri::Scheme::HTTP) {
         80
@@ -753,7 +837,9 @@ mod tests {
     #[test]
     fn tls_profile_debug_redacts_certificate_and_key_bytes() {
         let marker = b"private-material-marker".to_vec();
-        let profile = TlsProfile::with_roots(vec![marker.clone()]);
+        let profile = TlsProfile::for_destinations(["example.test"])
+            .expect("destination")
+            .with_roots(vec![marker.clone()]);
         let debug = format!("{profile:?}");
         assert!(!debug.contains("private-material-marker"));
         assert!(debug.contains("has_client_identity: false"));
@@ -1061,16 +1147,89 @@ mod tests {
     }
 
     #[test]
-    fn profile_authorization_is_fail_closed_and_pool_keys_are_isolated() {
-        let t = HyperTransport::new()
-            .with_tls_profile("private-ca", TlsProfile::with_roots(vec![vec![1, 2, 3]]));
-        t.validate_request(&HttpRequest::get("https://example.test").tls_profile("private-ca"))
-            .expect("registered profile is authorized");
-        assert!(matches!(
-            t.validate_request(&HttpRequest::get("https://example.test").tls_profile("missing")),
-            Err(HttpTransportError::Rejected(_))
-        ));
-        t.validate_request(&HttpRequest::get("https://example.test"))
-            .expect("default profile is authorized");
+    fn a_profile_is_authorized_only_for_its_bound_destinations() {
+        let t = HyperTransport::new().with_tls_profile(
+            "private-ca",
+            TlsProfile::for_destinations(["Billing.Internal", "idp.internal:8443"])
+                .expect("destinations"),
+        );
+        for url in [
+            "https://billing.internal/v1",
+            "https://BILLING.internal:443/v1",
+            "https://idp.internal:8443/token",
+        ] {
+            t.validate_request(&HttpRequest::get(url).tls_profile("private-ca"))
+                .unwrap_or_else(|error| panic!("{url} is bound: {error}"));
+        }
+        for url in [
+            "https://other.internal/v1",
+            "https://billing.internal:8443/v1",
+            "https://idp.internal/token",
+            "http://billing.internal/v1",
+        ] {
+            assert!(
+                matches!(
+                    t.validate_request(&HttpRequest::get(url).tls_profile("private-ca")),
+                    Err(HttpTransportError::Rejected(_))
+                ),
+                "{url} must be refused for an unbound destination or scheme"
+            );
+        }
+        assert!(
+            matches!(
+                t.validate_request(
+                    &HttpRequest::get("https://billing.internal").tls_profile("missing")
+                ),
+                Err(HttpTransportError::Rejected(_))
+            ),
+            "an unknown profile must be refused"
+        );
+        t.validate_request(&HttpRequest::get("https://anywhere.test"))
+            .expect("no profile means default Web-PKI");
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_profile_for_an_unbound_destination_before_connecting() {
+        let t = HyperTransport::new().with_tls_profile(
+            "private-ca",
+            TlsProfile::for_destinations(["billing.internal"]).expect("destination"),
+        );
+        let error = t
+            .execute(HttpRequest::get("https://127.0.0.1:1/x").tls_profile("private-ca"))
+            .await
+            .expect_err("unbound destination");
+        assert!(
+            matches!(error, HttpTransportError::Rejected(_)),
+            "execute must enforce the binding itself: {error:?}"
+        );
+        assert!(
+            t.clients.lock().expect("client lock").is_empty(),
+            "no pool is built for a refused profile"
+        );
+    }
+
+    #[test]
+    fn profile_destinations_must_be_bare_authorities() {
+        for destination in [
+            "",
+            "https://billing.internal",
+            "user@billing.internal",
+            "a/b",
+        ] {
+            assert!(
+                matches!(
+                    TlsProfile::for_destinations([destination]),
+                    Err(HttpTransportError::InvalidRequest(_))
+                ),
+                "{destination:?} must be refused"
+            );
+        }
+        assert!(
+            matches!(
+                TlsProfile::for_destinations(Vec::<String>::new()),
+                Err(HttpTransportError::InvalidRequest(_))
+            ),
+            "a profile bound to nothing must be refused"
+        );
     }
 }
