@@ -465,8 +465,9 @@ impl CalloutMetrics {
     }
 
     /// Render the stable metric names defined by the metadata callout
-    /// contract. `instance` is escaped as a label value; no request or
-    /// response data is accepted here.
+    /// contract for one instance, in Prometheus text format with `# HELP`
+    /// and `# TYPE` lines. `instance` is escaped as a label value; no request
+    /// or response data is accepted here.
     #[must_use]
     pub fn prometheus(&self, instance: &str) -> String {
         let (instance_label, snapshot) = self
@@ -483,62 +484,24 @@ impl CalloutMetrics {
                 },
                 |counters| (counters.instance_label.clone(), counters.snapshot()),
             );
-        let success = snapshot.successes;
-        let errors = snapshot.errors;
-        let mut output = format!(
-            "ppe_metadata_callout_total{{instance=\"{instance_label}\",outcome=\"success\"}} {success}\n\
-             ppe_metadata_callout_total{{instance=\"{instance_label}\",outcome=\"error\"}} {errors}\n"
-        );
-        let buckets = [
-            ("0.01", snapshot.duration_le_10ms),
-            ("0.05", snapshot.duration_le_50ms),
-            ("0.1", snapshot.duration_le_100ms),
-            ("0.25", snapshot.duration_le_250ms),
-            ("0.5", snapshot.duration_le_500ms),
-            ("1", snapshot.duration_le_1000ms),
-            ("+Inf", snapshot.total),
-        ];
-        for (bound, count) in buckets {
-            output.push_str(&format!(
-                "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{instance_label}\",le=\"{bound}\"}} {count}\n"
-            ));
-        }
-        output.push_str(&format!(
-            "ppe_metadata_callout_duration_seconds_count{{instance=\"{instance_label}\"}} {}\n\
-             ppe_metadata_callout_duration_seconds_sum{{instance=\"{instance_label}\"}} {}.{:03}\n",
-            snapshot.total,
-            snapshot.duration_millis / 1_000,
-            snapshot.duration_millis % 1_000,
-        ));
-        for (result, count) in [
-            ("hit", snapshot.cache_hit),
-            ("miss", snapshot.cache_miss),
-            ("disabled", snapshot.cache_disabled),
-            ("revalidated", snapshot.cache_revalidated),
-            ("stale", snapshot.cache_stale),
-        ] {
-            output.push_str(&format!(
-                "ppe_metadata_cache_total{{instance=\"{instance_label}\",result=\"{result}\"}} {count}\n"
-            ));
-        }
-        output
+        render_families(&[(instance_label, snapshot)])
     }
 
     /// Render all configured source instances in Prometheus text format.
+    ///
+    /// Each metric family appears once, with its `# HELP` and `# TYPE` lines
+    /// followed by the samples of every instance.
     #[must_use]
     pub fn prometheus_all(&self) -> String {
         let mut instances: Vec<_> = self
             .instances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
+            .values()
+            .map(|counters| (counters.instance_label.clone(), counters.snapshot()))
             .collect();
-        instances.sort_unstable();
-        instances
-            .iter()
-            .map(|instance| self.prometheus(instance))
-            .collect()
+        instances.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        render_families(&instances)
     }
 
     fn counters_for(&self, instance: &str) -> Option<Arc<CalloutMetricCounters>> {
@@ -558,6 +521,65 @@ impl CalloutMetrics {
             }),
         ))
     }
+}
+
+/// Render the three metric families, each grouped across `instances`.
+fn render_families(instances: &[(String, CalloutMetricsSnapshot)]) -> String {
+    let mut output = String::from(
+        "# HELP ppe_metadata_callout_total Completed metadata callouts by outcome.\n\
+         # TYPE ppe_metadata_callout_total counter\n",
+    );
+    for (label, snapshot) in instances {
+        output.push_str(&format!(
+            "ppe_metadata_callout_total{{instance=\"{label}\",outcome=\"success\"}} {}\n\
+             ppe_metadata_callout_total{{instance=\"{label}\",outcome=\"error\"}} {}\n",
+            snapshot.successes, snapshot.errors,
+        ));
+    }
+    output.push_str(
+        "# HELP ppe_metadata_callout_duration_seconds Metadata callout latency.\n\
+         # TYPE ppe_metadata_callout_duration_seconds histogram\n",
+    );
+    for (label, snapshot) in instances {
+        for (bound, count) in [
+            ("0.01", snapshot.duration_le_10ms),
+            ("0.05", snapshot.duration_le_50ms),
+            ("0.1", snapshot.duration_le_100ms),
+            ("0.25", snapshot.duration_le_250ms),
+            ("0.5", snapshot.duration_le_500ms),
+            ("1", snapshot.duration_le_1000ms),
+            ("+Inf", snapshot.total),
+        ] {
+            output.push_str(&format!(
+                "ppe_metadata_callout_duration_seconds_bucket{{instance=\"{label}\",le=\"{bound}\"}} {count}\n"
+            ));
+        }
+        output.push_str(&format!(
+            "ppe_metadata_callout_duration_seconds_sum{{instance=\"{label}\"}} {}.{:03}\n\
+             ppe_metadata_callout_duration_seconds_count{{instance=\"{label}\"}} {}\n",
+            snapshot.duration_millis / 1_000,
+            snapshot.duration_millis % 1_000,
+            snapshot.total,
+        ));
+    }
+    output.push_str(
+        "# HELP ppe_metadata_cache_total Metadata cache results.\n\
+         # TYPE ppe_metadata_cache_total counter\n",
+    );
+    for (label, snapshot) in instances {
+        for (result, count) in [
+            ("hit", snapshot.cache_hit),
+            ("miss", snapshot.cache_miss),
+            ("disabled", snapshot.cache_disabled),
+            ("revalidated", snapshot.cache_revalidated),
+            ("stale", snapshot.cache_stale),
+        ] {
+            output.push_str(&format!(
+                "ppe_metadata_cache_total{{instance=\"{label}\",result=\"{result}\"}} {count}\n"
+            ));
+        }
+    }
+    output
 }
 
 fn bounded_instance(instance: &str) -> String {
@@ -999,6 +1021,66 @@ mod tests {
             }),
             "failed audits must not claim that an upstream status was accepted"
         );
+    }
+
+    #[test]
+    fn prometheus_all_groups_each_family_once_across_instances() {
+        let metrics = CalloutMetrics::default();
+        let authority: Authority = "metadata.example".parse().expect("authority");
+        for name in ["beta", "alpha"] {
+            metrics.observe(
+                &MetadataCalloutAuditEvent::success(
+                    name,
+                    &authority,
+                    MetadataCacheDisposition::Miss,
+                )
+                .with_operation("GET", 4, 0),
+            );
+        }
+        let exposition = metrics.prometheus_all();
+        let families: Vec<&str> = exposition
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let name = line.split('{').next().expect("sample name");
+                name.strip_suffix("_bucket")
+                    .or_else(|| name.strip_suffix("_sum"))
+                    .or_else(|| name.strip_suffix("_count"))
+                    .unwrap_or(name)
+            })
+            .collect();
+        let mut seen: Vec<&str> = families.clone();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [
+                "ppe_metadata_callout_total",
+                "ppe_metadata_callout_duration_seconds",
+                "ppe_metadata_cache_total",
+            ],
+            "each family must be contiguous:\n{exposition}"
+        );
+        for (family, kind) in [
+            ("ppe_metadata_callout_total", "counter"),
+            ("ppe_metadata_callout_duration_seconds", "histogram"),
+            ("ppe_metadata_cache_total", "counter"),
+        ] {
+            assert_eq!(
+                exposition
+                    .matches(&format!("# TYPE {family} {kind}\n"))
+                    .count(),
+                1,
+                "one TYPE line for {family}"
+            );
+            assert_eq!(
+                exposition.matches(&format!("# HELP {family} ")).count(),
+                1,
+                "one HELP line for {family}"
+            );
+        }
+        let alpha = exposition.find(&bounded_instance("alpha")).expect("alpha");
+        let beta = exposition.find(&bounded_instance("beta")).expect("beta");
+        assert!(alpha < beta, "instances are sorted by label");
     }
 
     #[test]
