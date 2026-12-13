@@ -208,22 +208,31 @@ route the declared claims into a group surface (`subject.roles` or
 `subject.teams`, either, not both; which one is the mapper's business, and
 this is what makes the shipped presets usable). A source that leaves a
 declared claim unmapped is a load error naming the plugin and the claim.
-Second, **the declared claims are not raw-exposed**: whatever exposes unmapped
-claims to policy (`claims: {include:}` on JWT sources, per role; the
-record-field exposure on introspection sources) MUST be disjoint from the
-declared claims, so this issuer's group values reach policy only through the
-ceiling-checked surfaces. Authored mappers are admissible for ceilinged
-issuers: the declaration, not mapper curation, is what the ceiling keys on.
-Working configs for the expected IdPs: Keycloak `groups: {claims:
+Second, **the declared claims are not raw-exposed**: every route by which an
+unmapped claim reaches policy MUST be disjoint from the declared claims. That
+covers the default claims bag (which keeps every claim the mapper did not
+consume whole), `claims: {include:}` on JWT sources, per role, and the
+record-field exposure on introspection sources, so this issuer's group values
+reach policy only through the ceiling-checked surfaces. The bag is keyed by
+top-level claim name, and a mapper path that traverses a claim
+(`realm_access.roles`) consumes nothing: the parent stays in the bag, and
+`claim.realm_access.roles` stays readable. A declared path therefore overlaps
+its parent and its children, and a source whose bag still holds any of them is
+a load error naming the plugin and the claim. The fix is `claims: {exclude:
+[<top-level name>]}`. Authored mappers are admissible for ceilinged issuers:
+the declaration, not mapper curation, is what the ceiling keys on. Working
+configs for the expected IdPs: Keycloak `groups: {claims:
 [realm_access.roles], allow: [...]}` (the keycloak preset maps it to
-`subject.roles`); Cognito `groups: {claims: [cognito:groups], allow: [...]}`
-(the cognito preset maps it to `subject.teams`); Auth0 mints no groups claim
-by default, so an Auth0 issuer has no ceiling unless the tenant adds a custom
-claim, which the declaration then names. Honest residual, stated: the author
-could declare the wrong claims, the same trust level as the ceiling list
-itself (D7); the declaration makes the ceiling's coverage explicit and
-checkable, not author-proof. A per-source group ceiling for directories joins
-the open questions: v1 directories have none.
+`subject.roles`) with `claims: {exclude: [realm_access]}` on the source, since
+the preset's path traverses `realm_access` and leaves it in the bag; Cognito
+`groups: {claims: [cognito:groups], allow: [...]}` (the cognito preset maps it
+to `subject.teams`); Auth0 mints no groups claim by default, so an Auth0
+issuer has no ceiling unless the tenant adds a custom claim, which the
+declaration then names. Honest residual, stated: the author could declare the
+wrong claims, the same trust level as the ceiling list itself (D7); the
+declaration makes the ceiling's coverage explicit and checkable, not
+author-proof. A per-source group ceiling for directories joins the open
+questions: v1 directories have none.
 
 Rejected: re-declaring the trusted set in two places (the copies drift,
 and an issuer list that falls back is not a boundary); replacing the
