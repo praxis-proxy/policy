@@ -15,12 +15,12 @@ graduation_criteria:
   - The worked fixture loads cold in `tests/integration/fixtures/`
     through the reference host's real config walk, and its live-gated tier
     exercises the boundary against real backends.
-  - Every row of the reference inventory names its checking layer — the
-    coverage map across the admission scan, the structural checks, the
-    run-time choke points, and resolve-time checks — with the honesty
+  - Every row of the reference inventory names its checking layer, giving
+    the coverage map across the admission scan, the structural checks, the
+    run-time choke points, and resolve-time checks, with the honesty
     rows documented as governed at the checked transport or as host-side
     seams.
-  - The boundary has no fail-open path — every relaxation is named, the
+  - The boundary has no fail-open path: every relaxation is named, the
     binding claim stays visible under any mapping, and a group-ceiling
     declaration whose claims the document's mapping cannot carry fails
     the load.
@@ -78,14 +78,14 @@ A tenant gathers the organisation-level constraints that define its
 boundary: trusted sources of identity, authorised PIPs, authorised
 secrets, and compliance constraints. The load-bearing rule: every
 reference a policy makes must be validated as contained within the
-tenant's boundary — at admission time and, for dynamically resolved
+tenant's boundary, at admission time and, for dynamically resolved
 references, at runtime. A policy must not delegate API-key validation to
 an external validator the tenant does not trust; PPE must refuse such a
 policy at load and such a call at runtime.
 
 This matters even for single-tenant gateways. With one tenant per
 gateway, enforcement is admission control on the policy document itself:
-a tenant admin — or a mis-generated control-plane lowering — pointing
+a tenant admin (or a mis-generated control-plane lowering) pointing
 identity validation, delegation, a PDP, or a PIP at an untrusted endpoint
 is exactly the violation to prevent, before any shared-gateway story
 exists. The same primitive extends to shared gateways later, keyed per
@@ -108,23 +108,23 @@ resolved tenant.
   document-to-tenant binding.
 - Kong splits the calling identity (Consumer) from the administrative
   tenant (Workspace; AI Gateway 2.x instance), allows a single OIDC
-  issuer per 2.x gateway, and its decK `_workspace:` field — one mis-set
-  field lands config in the wrong tenant — is the cautionary tale for
+  issuer per 2.x gateway, and its decK `_workspace:` field (one mis-set
+  field lands config in the wrong tenant) is the cautionary tale for
   naming conventions as boundaries.
 
 ## Decisions
 
-### D1 — Representation: a top-level `tenant:` section plus a typed context extension
+### D1. Representation: a top-level `tenant:` section plus a typed context extension
 
-Both, split by question. A new top-level `tenant:` section — a seventh
-top-level key — declares the boundary: *what is permitted*. A new typed
+Both, split by question. A new top-level `tenant:` section (a seventh
+top-level key) declares the boundary: *what is permitted*. A new typed
 context extension, bridged into the attribute bag as `tenant.id`, carries
 the resolved tenant identity at runtime: *who this is*.
 
 The tenant is the frame of the document: everything in it is inside the
 boundary, the section is never inherited (no level exists above the
 document) and never scoped narrower than the document. `global:` cannot
-host it — it is the top of a four-level inheritance stack and the home of
+host it; it is the top of a four-level inheritance stack and the home of
 process-global wiring, and nesting there would promise exactly the
 semantics a frame must not have: that a route or group could narrow,
 `replace_inherited`, or opt out. Admission validation also needs a
@@ -132,27 +132,27 @@ declared boundary *in the document*, and the every-key-is-known contract
 makes a new top-level key deliberate and reviewable.
 
 Rejected: `global.tenant:` (frame semantics do not survive nesting);
-context extension only (no admission check — agentgateway's shape);
+context extension only (no admission check, agentgateway's shape);
 section only (no runtime identity for the binding to match or
 observability to attribute).
 
-### D2 — Relationship to `meta.scope`: separate, with the evolution documented
+### D2. Relationship to `meta.scope`: separate, with the evolution documented
 
 Keep separate. The tenant is never derived from `meta.scope`; routes may
 carry scopes freely; the boundary check does not read scope; documents
 exercising scope values `tenant-a`/`tenant-b` today are unaffected. Scope
 is host-supplied route grouping whose matching semantics are routing
-conveniences — a scoped request falls back to unscoped routes — and that
+conveniences (a scoped request falls back to unscoped routes) and that
 fallback is a deny-shaped hole if scope values become security
 assertions: overloading a routing mechanism with security meaning turns
 every host bug in scope assignment into a tenant-confusion bug. The
 boundary is a document property, not a route attribute. The
 shared-gateway evolution stays open through a future `tenants:` map
 ([phasing](#the-37-honesty-limit-and-phasing)); whenever it lands,
-per-request tenant resolution MUST be fail-closed — an unresolved tenant
+per-request tenant resolution MUST be fail-closed: an unresolved tenant
 denies, never falls back to a default entry.
 
-### D3 — Trusted-set shape: an allowlist contract, not a re-declaration
+### D3. Trusted-set shape: an allowlist contract, not a re-declaration
 
 The `tenant:` section carries what is *permitted*; the existing sections
 carry what *exists*; admission validation fails the load when
@@ -163,12 +163,12 @@ URL-shaped names that are never fetched (the admission scan, Load time);
 `tenant.trusted.files` holds permitted
 file-path prefixes; `tenant.secrets.allowed` holds permitted secret names
 (D4). Each allowlist defaults to empty, and empty means *nothing
-permitted*: there is no "absent allowlist = unconstrained" spelling — the
+permitted*: there is no "absent allowlist = unconstrained" spelling; the
 boundary is fail-closed and non-negotiable.
 
 The group dimension: an issuer may be trusted for `team-x` groups and not
 for `platform-admin`. A map entry names the issuer in `issuer:` and MAY
-carry `groups:` — a **declaration** of where this issuer keeps its group
+carry `groups:`, a **declaration** of where this issuer keeps its group
 values and which it may assert: `claims:` (the exact claim names that
 carry this issuer's group values) and `allow:` (the exact group names
 permitted), both required when `groups` is present. An identity resolved
@@ -191,58 +191,57 @@ The cost is that `allow` must list every role and team name the issuer
 may assert onto either surface, not only its group names. Omitted
 `groups` = no ceiling;
 `allow: []` = none. The ceiling keys by issuer string, whichever surface
-resolved the identity (JWT or introspection). Duplicate issuer entries —
-across either form — are a load error, not last-one-wins: a coexisting
+resolved the identity (JWT or introspection). Duplicate issuer entries
+(across either form) are a load error, not last-one-wins: a coexisting
 string and map entry for one issuer leaves the ceiling ambiguous, and a
 mis-generated lowering must fail at the seam, not silently drop it.
 
-**Ceiling load rules — the declaration supplies the knowledge.** The
-declaration names the claims that carry this issuer's group values, so
-the load needs no list of curated mappers. Such a list would not work
-with the shipped presets: Keycloak maps `subject.roles` only, Cognito
-maps `subject.teams` only, and Auth0 maps neither. When a `trusted.issuers` entry carries `groups:`, two load
-rules hold for every identity source that resolves that issuer's
-identities. First, **the declared claims are mapped** — the source's
-mapping, a preset or an authored `claim_map`/`record_map` alike, MUST
-route the declared claims into a group surface (`subject.roles` OR
-`subject.teams` — either, not both: which one is the mapper's business,
-and this is what makes the shipped presets usable); a source that leaves
-a declared claim unmapped is a load error naming the plugin and the
-claim. Second, **the declared claims are not raw-exposed** — whatever
-exposes unmapped claims to policy (`claims: {include:}` on JWT sources,
-per role; the record-field exposure on introspection sources) MUST be
-disjoint from the declared claims, so this issuer's group values reach
-policy only through the ceiling-checked surfaces. Authored mappers are
-admissible for ceilinged issuers — the declaration, not mapper curation,
-is what the ceiling keys on. Working configs for the expected IdPs:
-Keycloak `groups: {claims: [realm_access.roles], allow: [...]}` (the
-keycloak preset maps it to `subject.roles`); Cognito
-`groups: {claims: [cognito:groups], allow: [...]}` (the cognito preset
-maps it to `subject.teams`); Auth0 mints no groups claim by default, so
-an Auth0 issuer has no ceiling unless the tenant adds a custom claim,
-which the declaration then names. Honest residual, stated: the author
-could declare the wrong claims — the same trust level as the ceiling
-list itself (D7); the declaration makes the ceiling's coverage explicit
-and checkable, not author-proof. A per-source group ceiling for
-directories joins the open questions — v1 directories have none.
+**Ceiling load rules: the declaration supplies the knowledge.** The
+declaration names the claims that carry this issuer's group values, so the
+load needs no list of curated mappers. Such a list would not work with the
+shipped presets: Keycloak maps `subject.roles` only, Cognito maps
+`subject.teams` only, and Auth0 maps neither. When a `trusted.issuers` entry
+carries `groups:`, two load rules hold for every identity source that resolves
+that issuer's identities. First, **the declared claims are mapped**: the
+source's mapping, a preset or an authored `claim_map`/`record_map` alike, MUST
+route the declared claims into a group surface (`subject.roles` or
+`subject.teams`, either, not both; which one is the mapper's business, and
+this is what makes the shipped presets usable). A source that leaves a
+declared claim unmapped is a load error naming the plugin and the claim.
+Second, **the declared claims are not raw-exposed**: whatever exposes unmapped
+claims to policy (`claims: {include:}` on JWT sources, per role; the
+record-field exposure on introspection sources) MUST be disjoint from the
+declared claims, so this issuer's group values reach policy only through the
+ceiling-checked surfaces. Authored mappers are admissible for ceilinged
+issuers: the declaration, not mapper curation, is what the ceiling keys on.
+Working configs for the expected IdPs: Keycloak `groups: {claims:
+[realm_access.roles], allow: [...]}` (the keycloak preset maps it to
+`subject.roles`); Cognito `groups: {claims: [cognito:groups], allow: [...]}`
+(the cognito preset maps it to `subject.teams`); Auth0 mints no groups claim
+by default, so an Auth0 issuer has no ceiling unless the tenant adds a custom
+claim, which the declaration then names. Honest residual, stated: the author
+could declare the wrong claims, the same trust level as the ceiling list
+itself (D7); the declaration makes the ceiling's coverage explicit and
+checkable, not author-proof. A per-source group ceiling for directories joins
+the open questions: v1 directories have none.
 
 Rejected: re-declaring the trusted set in two places (the copies drift,
 and an issuer list that falls back is not a boundary); replacing the
 declarations (breaking, and plugin configs carry operational detail the
 boundary has no business owning).
 
-### D4 — Unit of secret ownership: an allowlist of names, strongest rule
+### D4. Unit of secret ownership: an allowlist of names, strongest rule
 
-The unit is the `secrets.values` name — the logical unit; the physical
+The unit is the `secrets.values` name, the logical unit; the physical
 units are the existing containments (the file provider's `base_dir` rule;
 the values map as the reachable set). When a `tenant:` section is present,
-the document MUST satisfy the reduced rule — **declared values ⊆ allowed,
-providers inside the boundary**: every *declared* `secrets.values` key —
-not only referenced ones — must be within `tenant.secrets.allowed`
+the document MUST satisfy the reduced rule, **declared values ⊆ allowed,
+providers inside the boundary**: every *declared* `secrets.values` key
+(not only referenced ones) must be within `tenant.secrets.allowed`
 (permitted-but-unused entries are fine: subset, not equality), and every
 provider the values name must itself be within the boundary (its address
 in `trusted.endpoints`, its `base_dir` in `trusted.files`). Env-provider
-`ref`s remain governed — the environment-variable name must be allowed
+`ref`s remain governed: the environment-variable name must be allowed
 too, so an env-backed value needs *both* its value name and its `ref`
 allowed; the ref is the boundary on process-environment reads.
 `secrets.allowed` governs every **name-shaped** secret reference, however
@@ -250,25 +249,25 @@ spelled: `secrets.values` keys and the values-name forms below; env
 provider `ref`s; capability grants `read_secret:<name>`; assertion
 sources `secret.<name>`; `metadata/http` `auth.secret` and
 `auth.client_secret`; Valkey store
-passwords `password: { env: NAME }` (session and CIBA stores — the
+passwords `password: { env: NAME }` (session and CIBA stores, the
 environment variable name).
 
-**Values-only for plugin secrets.** Tenant-bound documents name plugin
-secrets only through `secrets.values`. The per-plugin direct sources —
-`client_secret_source` and the AppRole `role_id_source`/`secret_id_source`
-of `kind: env_var | file | literal` — are **load errors** in tenant-bound
+**Values-only for plugin secrets.** Tenant-bound documents name plugin secrets
+only through `secrets.values`. The per-plugin direct sources
+(`client_secret_source` and the AppRole `role_id_source`/`secret_id_source` of
+`kind: env_var | file | literal`) are **load errors** in tenant-bound
 documents. The OAuth-family plugins (`delegator/oauth`, `elicitation/ciba`,
-`oauth/introspection`, `delegator/vault`) gain a values-name reference
-form — `client_secret: <values-name>`, and the AppRole
-`role_id:`/`secret_id:` equivalents — matching `metadata/http`'s
-`auth.secret` and `auth.client_secret` idiom: a plain values name where the credential is read.
+`oauth/introspection`, `delegator/vault`) gain a values-name reference form
+(`client_secret: <values-name>`, and the AppRole `role_id:`/`secret_id:`
+equivalents), matching `metadata/http`'s `auth.secret` and
+`auth.client_secret` idiom: a plain values name where the credential is read.
 NEW config, implementation in #366; this proposal fixes the shape.
 
-**The provider bootstrap carve-out.** The secret providers' own auth
-cannot route through the values map they implement — the Vault provider's
-Kubernetes `token_path` and AppRole `secret_id` remain direct references:
-file paths in `trusted.files` (defaults resolved — a reference field with
-a default is checked at its effective value, load time), env var names in
+**The provider bootstrap carve-out.** The secret providers' own auth cannot
+route through the values map they implement, so the Vault provider's
+Kubernetes `token_path` and AppRole `secret_id` remain direct references: file
+paths in `trusted.files` (defaults resolved: a reference field with a default
+is checked at its effective value, load time), env var names in
 `secrets.allowed`, literal refused. (`role_id` is Vault's public role
 identifier, not credential material, and stays a plain string.)
 
@@ -284,52 +283,52 @@ is refused even when its target is inside. The prefix itself may be a
 symlink.
 Vault-backed secrets are governed at the **address** level only
 (`trusted.endpoints`); within-Vault path isolation remains Vault policy's
-job, which PPE cannot inspect or repair — an out-of-tenant Vault `ref`
+job, which PPE cannot inspect or repair; an out-of-tenant Vault `ref`
 passes both checks and is stopped by Vault policy at read time, which
 stops startup: fail-closed at initialization, not rejection at admission.
 
-**Inline secret material — narrowed to what is actually secret.** The
+**Inline secret material, narrowed to what is actually secret.** The
 inline refusal covers **secret key material**: private keys, symmetric
-(HS-family) keys, and credentials — `kind: literal` on the credential
+(HS-family) keys, and credentials: `kind: literal` on the credential
 sources, a bare string `password:` on the Valkey stores, credentials in a
 `redis://`/`rediss://` endpoint's userinfo, the Vault provider's dev-only
 `literal` auth, and `decoding_key: {kind: secret}`. A tenant-bound
-document using any of these fails the load, with no override —
+document using any of these fails the load, with no override:
 `allow_insecure_literal` buys nothing here. **Inline public verification
 keys are permitted**: an inline PEM or JWK decoding key is trust material,
-not credential material — the same class as the issuer allowlist itself,
-and JWKS is public by design — parsed and restricted at load to public
+not credential material (the same class as the issuer allowlist itself,
+and JWKS is public by design), parsed and restricted at load to public
 fields only: a JWK carrying `d`, `k`, `p` or any private member is
 refused, and a PEM must parse as a `SubjectPublicKeyInfo`, not a private
-key. The refusal's rationale — referenced, never copied into config — is
+key. The refusal's rationale (referenced, never copied into config) is
 about credentials, which the narrowing restores; the symmetric-key
 refusal keeps its teeth, which is where the actual leakage hazard lives.
 
 **One name, every spelling.** `secrets.allowed` is one flat namespace by
-design: a granted name authorizes *every* mechanism that spells it — a
+design: a granted name authorizes *every* mechanism that spells it (a
 `secrets.values` key, an env provider `ref`, a `read_secret:<name>` grant,
-an assertion `secret.<name>`, a Valkey `password: {env:}` name — so the
+an assertion `secret.<name>`, a Valkey `password: {env:}` name), so the
 control plane's `secretRef.name` grant is mechanism-scoped in appearance
-only. The per-mechanism split was declined: its threat — one of this
-tenant's names authorizing this tenant's other spelling of it — is
+only. The per-mechanism split was declined: its threat (one of this
+tenant's names authorizing this tenant's other spelling of it) is
 intra-tenant, decided by the document's own author, not tenancy. The
-collision strengthening is taken: a **declared collision** — a
+collision strengthening is taken: a **declared collision** (a
 `secrets.values` key and an env-provider `ref` (or a legacy source name)
-spelling the same name — **is a load error**, not a warning; the operator
+spelling the same name) **is a load error**, not a warning; the operator
 who needs both spellings renames one, and the ambiguity was never doing
 anyone a favor.
 
-Rejected: the Kubernetes namespace — PPE is host-agnostic and runs
-embedded anywhere. A naming convention — a soft boundary enforceable only
+Rejected: the Kubernetes namespace, because PPE is host-agnostic and runs
+embedded anywhere. A naming convention: a soft boundary enforceable only
 by discipline; Kong's `_workspace:` field and LiteLLM's caller-controlled
-`user` field are the drift tales. Referenced-only checking — a
+`user` field are the drift tales. Referenced-only checking: a
 declared-but-unreferenced value is still reachable, so only declaration
 checking makes the reachable set equal the allowlist.
 
-### D5 — Identity binding: reserved config shape, exact match in v1
+### D5. Identity binding: reserved config shape, exact match in v1
 
 Enforcement is [identity binding (#368)][issue-368]'s; this proposal fixes
-the shape and the v1 semantics — the mechanics are what is deferred, not
+the shape and the v1 semantics; the mechanics are what is deferred, not
 the behaviour. The claim is named per trusted issuer and read per role
 (`claim.<name>` for user identities, `client.claim.<name>` for client
 identities); the check runs on each verified identity at resolution time,
@@ -344,60 +343,59 @@ Rejected for v1: a translation table mapping issuer-specific values to
 the canonical id. It is another trust root to own and audit, and a wrong
 row silently re-binds tenants. It stays an open question, not a knob.
 
-### D6 — Compliance: require a profile, attest it, refuse what breaks it
+### D6. Compliance: require a profile, attest it, refuse what breaks it
 
 `tenant.compliance.profiles` is a list; v1 recognises exactly one value,
 `fips`; unknown values are load errors. When a profile is required, the
 engine MUST fail the load if it cannot attest the profile from its
-build-time crypto posture — the same report hosts already consult at
-startup — and plugin kinds that break the profile are refused by the
+build-time crypto posture (the same report hosts already consult at
+startup), and plugin kinds that break the profile are refused by the
 existing machinery (HMAC/EdDSA under `jwt-openssl-fips`; keyed content
 provenance under `fips`; `identity/basic`, whose password verification is
 not attestable on any build). The declaration's value: the load fails even
-when no crypto-touching config would otherwise trip — a document with no
+when no crypto-touching config would otherwise trip: a document with no
 JWT plugins on a non-FIPS build loads fine today; with `profiles: [fips]`
 it must not.
 
 Honesty: PPE can enforce at load (crypto-backend attestation, algorithm
 policy, plugin-kind/profile compatibility); can check only with the
 host's help (that the OpenSSL FIPS provider was loaded before
-`initialize()`); cannot check at all (the supply chain, host posture —
+`initialize()`); cannot check at all (the supply chain, host posture;
 the FIPS documentation says so explicitly). No free-text compliance
-strings: if PPE cannot check it, the document cannot assert it — an
+strings: if PPE cannot check it, the document cannot assert it; an
 unchecked `compliance: [pci-dss]` string is audit theatre. A future seam,
 named not built: per-plugin profile attestation at registration.
 
-### D7 — Trust anchor: the document, and the config channel that authors it
+### D7. Trust anchor: the document, and the config channel that authors it
 
-The boundary definition comes from the document itself: whoever can
-author and load the document defines the boundary. In 3.7 that actor is
-**the operator, directly rather than controller-mediated** — the same
-trust, one less layer. Where a control plane with a `Tenant` kind is
-deployed (not 3.7), it is the **provenance layer**: the controller lowers
-the `Tenant` resource into the document, RBAC-per-layer keeps a Tenant Admin off the proxy/PPE kinds
-the controller generates, and the document reaches the engine only
-through that channel. The isolation property is *cross-tenant*: no
-tenant-bound document's references may reach another tenant's secrets,
-files, endpoints or issuers, because the allowlists are what the platform
-lowers and the resources a tenant can name are the ones materialised
-inside its own deployment. A tenant admin widening their *own* boundary
-is self-inflicted and within their own authority: the Tenant Admin owns
-their `Tenant`'s authorized-credentials list, which the controller lowers
-into that tenant's `secrets.allowed` and nothing else, so the widening
-cannot cross tenants; the identity, endpoint, file and compliance
-dimensions carry no Tenant-Admin surface in the CRD. PPE's contribution:
-the boundary is explicit (one section), total (every reference kind
-inventoried), and fail-closed (load time).
+The boundary definition comes from the document itself: whoever can author and
+load the document defines the boundary. In 3.7 that actor is **the operator,
+directly rather than controller-mediated**: the same trust, one less layer.
+Where a control plane with a `Tenant` kind is deployed (not 3.7), it is the
+**provenance layer**: the controller lowers the `Tenant` resource into the
+document, RBAC-per-layer keeps a Tenant Admin off the proxy/PPE kinds the
+controller generates, and the document reaches the engine only through that
+channel. The isolation property is *cross-tenant*: no tenant-bound document's
+references may reach another tenant's secrets, files, endpoints or issuers,
+because the allowlists are what the platform lowers and the resources a tenant
+can name are the ones materialised inside its own deployment. A tenant admin
+widening their *own* boundary is self-inflicted and within their own
+authority: the Tenant Admin owns their `Tenant`'s authorized-credentials list,
+which the controller lowers into that tenant's `secrets.allowed` and nothing
+else, so the widening cannot cross tenants; the identity, endpoint, file and
+compliance dimensions carry no Tenant-Admin surface in the CRD. PPE's
+contribution: the boundary is explicit (one section), total (every reference
+kind inventoried), and fail-closed (load time).
 
 **The delivery-channel-integrity ladder.** The embedded `tenant:` section
 trusts the config channel as the operator manages it; the signed record
 (below) protects the channel against every party except the signer; the
 authority ties the record to an attested workload at runtime. None of the
 rungs binds the *author*, because the author is the platform in all three
-— the signer is the platform, the authority is platform-run; the rungs
+: the signer is the platform, the authority is platform-run; the rungs
 differ in how much of the channel they verify. The guarantee is unchanged
 by the ladder: the boundary holds **as strongly as the config channel's
-authorship control** — in the control-plane deployment that is controller
+authorship control**; in the control-plane deployment that is controller
 ownership plus RBAC, a real control, not an absence of one; in a
 hand-operated deployment it is the operator's own authority over their
 config, which is the deployment's choice to make.
@@ -429,30 +427,30 @@ This changes wording only; no rule in this proposal depends on the
 choice.
 
 **The expected-tenant pin.** The host can pin an expected tenant id
-alongside the document — a host API parameter at `initialize` or a
+alongside the document: a host API parameter at `initialize` or a
 host-config value, **never a document key** (the document cannot supply
 its own expectation). The engine refuses the load when a tenant-bound
 document names a different tenant, or when the pin is set and the
-document is unbound. The pin's source is the deploying party — the
+document is unbound. The pin's source is the deploying party: the
 control-plane controller where deployed, which is the same party that
 authors the document, so pin and document come from one trusted channel;
-the operator otherwise. The pin adds the deployment-consistency check —
-the wrong document on the wrong gateway, the mis-generated lowering —
+the operator otherwise. The pin adds the deployment-consistency check
+(the wrong document on the wrong gateway, the mis-generated lowering),
 inherited for free when the controller sets it.
 
 **One source per engine (invariant, operative from phase 2).** A document
 carrying a `tenant:` section while the host supplies an external record
-fails the load — never two answers to which tenant this is. No external
+fails the load; never two answers to which tenant this is. No external
 record exists in v1; the invariant is stated now so the phase-2 design
 cannot violate it.
 
-**The signed record — the designed phase-2 path (recorded, not built).**
+**The signed record, the designed phase-2 path (recorded, not built).**
 For the deployments where the embedded section really is self-asserted
-with nothing out of band — standalone operators — the next rung is a
+with nothing out of band (standalone operators), the next rung is a
 **signed tenant record**: a record shape of `id`, `boundary` (this
 proposal's fields and matching rules, unchanged), `issuer` (who asserts
 it; absent for embedded), `version` (increases per change), `state`
-(`active` | `suspended`) and `valid_until` (an expiry) — signed by the
+(`active` | `suspended`) and `valid_until` (an expiry), signed by the
 platform (JWS), delivered as a ConfigMap or file. PPE verifies it against
 keys in **host config**, never from the record or the document (nothing
 vouches for itself), and `tenant_source_minimum` gains `signed` (below).
@@ -461,36 +459,35 @@ contained → swap in; narrower and no longer contained → stop serving the
 document, fail closed, report; refresh failure → keep serving until
 `valid_until`, then fail closed; `suspended` → deny immediately.
 `version`/`state`/`valid_until` are kept in the shape now so the
-**authority source** — phase 3, the only source tying a tenant to a
-gateway at runtime, the shared-gateway era — fits later without a format
+**authority source** (phase 3, the only source tying a tenant to a
+gateway at runtime, the shared-gateway era) fits later without a format
 change; it is referenced, not designed.
 
-The host-side floor is the **minimum source**: an enum, default `none`,
-of `none` | `embedded`. A tenant source weaker than the minimum fails
-the load — with `embedded`, a document without a `tenant:` section
-fails, naming the setting, the direct analogue of `require_revocation`
-failing routes that authenticate without a checker. v1 accepts only
-these two values; `signed` and `authority` are reserved for the later
-phases. A host setting naming them is refused when the engine is
-configured, naming the valid values and the phase that will add them,
-fail-closed rather than silently accepted. AI-Gateway-style hosts set `embedded`, general-purpose
-embedders leave `none`. The pin is the stronger per-deployment form: a
-pinned host refuses both unbound and wrong-tenant documents, whatever
-the minimum.
+The host-side floor is the **minimum source**: an enum, default `none`, of
+`none` | `embedded`. A tenant source weaker than the minimum fails the load:
+with `embedded`, a document without a `tenant:` section fails, naming the
+setting, the direct analogue of `require_revocation` failing routes that
+authenticate without a checker. v1 accepts only these two values; `signed` and
+`authority` are reserved for the later phases. A host setting naming them is
+refused when the engine is configured, naming the valid values and the phase
+that will add them, fail-closed rather than silently accepted.
+AI-Gateway-style hosts set `embedded`, general-purpose embedders leave `none`.
+The pin is the stronger per-deployment form: a pinned host refuses both
+unbound and wrong-tenant documents, whatever the minimum.
 
 The minimum is **host-controlled, never a document key**: it is supplied
 and enforced by the host, through the same channel as the pin. A
-document-side setting would be self-assertion — an unbound replacement
+document-side setting would be self-assertion: an unbound replacement
 document could omit it and default to `none`, weakening a host that
 relies on `embedded`. A document cannot set, remove, or weaken the
 host's minimum; `tenant_source_minimum` is not a document key at all,
 and a key of that name under `engine_settings:` is a load error naming
 the setting as host-controlled.
 
-### D8 — Non-declared runtime resources: the hard honesty limit
+### D8. Non-declared runtime resources: the hard honesty limit
 
 The 3.7 PPE tenant boundary ends at the **declared surface of the policy
-document** — the references inventoried below — plus the runtime-resolved
+document** (the references inventoried below) plus the runtime-resolved
 references the runtime enforcement re-checks. Non-declared per-process
 resources are shared and outside this boundary: the single host
 `HttpTransport` and its connection pool; in-process caches (the PDP
@@ -505,13 +502,13 @@ reference, and a tenant-bound document may point that write only inside
 and this proposal must not be read as claiming it does. One tenant per
 gateway is the deployment model that makes the non-declared surface safe;
 declared-surface enforcement exists independent of it and is the part that
-extends to shared gateways — see [the honesty limit and
+extends to shared gateways; see [the honesty limit and
 phasing](#the-37-honesty-limit-and-phasing).
 
 **Process consistency (a host requirement).** A host MUST refuse to run
 documents with differing tenant ids in one process when any declares one.
-The engine cannot see across engines — each document's boundary checks
-its own references — but the host builds them, and with the
+The engine cannot see across engines (each document's boundary checks
+its own references), but the host builds them, and with the
 expected-tenant pin (D7) the check is trivial. The rationale is this
 decision's own: the shared non-declared surface (transport, pools,
 caches) is exactly what a mixed-tenant process would violate.
@@ -521,34 +518,34 @@ composition by include stays deliberately undesigned (D1's frame
 semantics, D7's trust anchor) and shares its seam with the signed record
 (D7) if ever revisited.
 
-### D9 — Origin of the designated tenant
+### D9. Origin of the designated tenant
 
 The designated tenant is the document's `tenant.id`. The host binds the
 gateway to its tenant by loading that document; runtime enforcement checks
 references against it; the binding matches claims against it. It is a
 non-empty string constrained at load to the lowercase RFC 1123 subdomain
-shape — dot-separated segments, each a lowercase label
+shape (dot-separated segments, each a lowercase label
 (`[a-z0-9]([a-z0-9-]*[a-z0-9])?`, 1–63 characters), at most 253 characters
-in total — which is the shape a Kubernetes `metadata.name` accepts for a
+in total), which is the shape a Kubernetes `metadata.name` accepts for a
 custom resource, so header, metric, log and CRD rendering are safe by
 construction rather than by auditing each consumer: the shape excludes
 whitespace and control characters outright, and dots are safe in every one
 of those consumers. A single label remains the common case, and the dot is
 what admits the qualified `name.namespace` spelling a namespaced `Tenant`
 CRD lowers from (see [control-plane
-agreement](#control-plane-agreement)) — a label-only charset would block
+agreement](#control-plane-agreement)): a label-only charset would block
 exactly that. It SHOULD be a stable identifier unique within the
-operator's estate; for the control plane, the Tenant's canonical id —
+operator's estate; for the control plane, the Tenant's canonical id:
 `metadata.name` where Tenants are cluster-scoped, a qualified or explicit
 estate-unique form where they are namespaced. Exposed to the host through
 an accessor in the style of the existing engine accessors,
 `PolicyEngine::tenant_id()` returning an owned value (`Option<String>`)
-or an `Arc<str>`-backed handle — not a `&str` borrowed from the
-ArcSwap-replaced config, which would dangle across a reload — `None` when
+or an `Arc<str>`-backed handle (not a `&str` borrowed from the
+ArcSwap-replaced config, which would dangle across a reload), `None` when
 the loaded document carries no `tenant:` section; exposed to the bag as
 `tenant.id`, engine-written, immutable, on every invocation of a
 tenant-bound document. It does not originate from `meta.scope` (D2) and
-never from client input — which makes "tenant identity never derived from
+never from client input, which makes "tenant identity never derived from
 unauthenticated client headers" true by construction on the PPE side.
 
 ## Configuration surface
@@ -557,7 +554,7 @@ unauthenticated client headers" true by construction on the PPE side.
 
 <!-- validate: fragment -->
 ```yaml
-tenant:                                # NEW (issue #317) — top-level, optional
+tenant:                                # NEW (issue #317): top-level, optional
   id: team-alpha                       # REQUIRED when tenant: is present; RFC 1123 subdomain
   trusted:
     issuers:                           # exact issuer strings or maps; default []
@@ -578,7 +575,7 @@ tenant:                                # NEW (issue #317) — top-level, optiona
   secrets:
     allowed:                           # list of secret names; default []
       - llmd-api-key
-  identity_binding:                    # optional; absent = no binding — see below
+  identity_binding:                    # optional; absent = no binding; see below
   compliance:
     profiles: []                       # list; v1 recognises: fips; default []
 ```
@@ -587,40 +584,40 @@ tenant:                                # NEW (issue #317) — top-level, optiona
 
 | Field | Type | Default | Optionality | Meaning |
 |---|---|---|---|---|
-| `tenant.id` | string | — | REQUIRED (with `tenant:`) | designated tenant; RFC 1123 subdomain (dot-separated labels), ≤253 chars; bag key `tenant.id`; engine accessor |
+| `tenant.id` | string | none | REQUIRED (with `tenant:`) | designated tenant; RFC 1123 subdomain (dot-separated labels), ≤253 chars; bag key `tenant.id`; engine accessor |
 | `tenant.trusted.issuers` | list[string \| map] | `[]` | optional | exact issuer strings; map form adds a group ceiling (D3); duplicate issuer entries, either form, are load errors |
-| `…trusted.issuers[].issuer` | string | — | REQUIRED (per map entry) | the issuer this entry admits |
+| `…trusted.issuers[].issuer` | string | none | REQUIRED (per map entry) | the issuer this entry admits |
 | `…trusted.issuers[].groups` | map | absent | optional | the ceiling declaration: `claims` (exact claim names carrying the issuer's group values) and `allow` (exact group names permitted), both required when present; the issuer's sources must map the declared claims into a group surface and not raw-expose them (load rules, D3) |
 | `tenant.trusted.endpoints` | list[string] | `[]` | optional | permitted outbound endpoints (URL prefix or authority form); the only list that grants egress |
 | `tenant.trusted.identifiers` | list[string] | `[]` | optional | exact URL-shaped strings that name something and are never fetched (audiences, namespaced claim names); satisfies the admission scan only, grants no egress |
 | `tenant.trusted.files` | list[string] | `[]` | optional | permitted file-path prefixes, opened beneath as `base_dir` is |
 | `tenant.secrets.allowed` | list[string] | `[]` | optional | permitted secret names, however spelled (D4) |
 | `tenant.identity_binding` | map | absent | optional | reserves the binding enforcement shape (D5) |
-| `…binding.claim` | string | — | REQUIRED (with binding) | default tenant-identifying claim |
+| `…binding.claim` | string | none | REQUIRED (with binding) | default tenant-identifying claim |
 | `…binding.on_absent` | `deny`\|`allow` | `deny` | optional | behaviour when the claim is absent (issuer-named sources only, D5) |
-| `…binding.issuers[]` | list[map] | `[]` | optional | per-issuer overrides; one entry per issuer — duplicates are load errors |
-| `…binding.issuers[].issuer` | string | — | REQUIRED (per entry) | the issuer this entry overrides |
-| `…binding.issuers[].claim` | string | — | REQUIRED (per entry) | this issuer's claim name |
+| `…binding.issuers[]` | list[map] | `[]` | optional | per-issuer overrides; one entry per issuer: duplicates are load errors |
+| `…binding.issuers[].issuer` | string | none | REQUIRED (per entry) | the issuer this entry overrides |
+| `…binding.issuers[].claim` | string | none | REQUIRED (per entry) | this issuer's claim name |
 | `…binding.issuers[].on_absent` | `deny`\|`allow` | `deny` | optional | per-issuer absence behaviour |
 | `tenant.compliance.profiles` | list[enum] | `[]` | optional | required profiles; v1: `fips` |
 
 ### Matching rules
 
-**URLs — one grammar, both sides.** Entries and URL-shaped references
+**URLs: one grammar, both sides.** Entries and URL-shaped references
 parse under one strict grammar, mirroring PPE's own OIDC surface: absolute,
 ASCII, `http(s)` scheme, host present, no userinfo, no fragment, no
 backslash, numeric port where one is given. An entry that fails to parse
 is a load error; a reference that fails to parse is a violation.
 Normalisation is pinned and applied identically to both sides: scheme and
 host lowercased; default ports elided per scheme (`https://h` ≡
-`https://h:443`, `http` ≡ `:80`); query and fragment ignored — containment
+`https://h:443`, `http` ≡ `:80`); query and fragment ignored: containment
 is decided on scheme + authority + path, so a reference carrying a query is
 contained by a queryless entry, and an entry carrying a query or fragment
 is a load error (the boundary does not govern queries). An entry with no
 path prefix admits every path on its scheme and authority; an entry with a
 path prefix admits references whose path equals it or extends it **on
-segment boundaries** — a `https://host/api` entry does not admit
-`https://host/apiary` — and no entry's host is extended by a suffix (a
+segment boundaries** (a `https://host/api` entry does not admit
+`https://host/apiary`), and no entry's host is extended by a suffix (a
 `https://good.example.com` entry does not admit
 `https://good.example.com.evil.net`). IPv6 authorities use the bracketed
 literal and compare after the normalisations above.
@@ -630,21 +627,21 @@ literal and compare after the normalisations above.
 `http::Uri`, and the two disagree exactly on the spellings the grammar
 above refuses (userinfo, backslash, non-ASCII/IDNA). The contract:
 admission and runtime enforcement MUST decide containment on a parse that
-agrees with what the outbound request connects to — the same parser the
-transport uses, or a spelling rejected as parser-dependent. A URL that
+agrees with what the outbound request connects to: the transport's own
+parser, or refusal of any spelling on which the parsers disagree. A URL that
 checks as contained under one grammar and fetches elsewhere under another
 is a boundary bypass, not a spelling difference.
 
-**Paths — normal form.** Segment-prefix matching operates on the path **as
+**Paths: normal form.** Segment-prefix matching operates on the path **as
 written and decoded**, and refuses anything normalization can move. The
 check inspects the path before any parser can rewrite it, because the
 parsers do not preserve the evidence: `url::Url` 2.5.9 (WHATWG semantics;
-the repo's lockfile) *resolves* encoded dot segments during parsing —
-`/api/foo/%2e%2e/admin` parses to `/api/admin` — while the transport's
+the repo's lockfile) *resolves* encoded dot segments during parsing
+(`/api/foo/%2e%2e/admin` parses to `/api/admin`) while the transport's
 `http::Uri` sends the spelling as written; a checker that read the parsed
 path would approve what the wire still carries. A segment, on either
 side, is therefore a load error (entry) or a violation (reference) when
-it is — or percent-decodes to — `.` or `..`; when it contains, literally
+it is (or percent-decodes to) `.` or `..`; when it contains, literally
 or after decoding, `/` or `\` (a decoding would change segmentation);
 when it contains `;` (path parameters: servlet-style containers strip
 them before resolving dot segments, so `/api/..;x/admin` reaches
@@ -652,33 +649,33 @@ them before resolving dot segments, so `/api/..;x/admin` reaches
 (a further encoding layer: `/api/%252e%252e/admin` decodes once to
 `/api/%2e%2e/admin`, which would match the prefix while a downstream
 second decode traverses); and when the path contains an **empty interior
-segment** — `//` between content: a merging destination (NGINX with the
+segment** (`//` between content). A merging destination (NGINX with the
 default `merge_slashes on`) serves the collapsed path, so the admitted
-and served paths differ — the merge cannot leave the granted prefix, but
+and served paths differ; the merge cannot leave the granted prefix, but
 the contract is that the decided path equals the served path. Trailing
 empty segments are dropped before matching: a trailing slash is not
 significant to containment, and any number of trailing slashes equals
 none. The stated cost: boundary paths cannot carry a literal `%` or `;`
 after decoding, or an interior `//`. Containment then compares decoded
-segments on boundaries — a `https://host/api` entry does not admit
-`https://host/apiary` — and the no-differential contract above is
+segments on boundaries (a `https://host/api` entry does not admit
+`https://host/apiary`), and the no-differential contract above is
 thereby extended from *which host the request reaches* to *which path
 the destination resolves*: every spelling a decoding, parameter-
 stripping, slash-merging, normalizing destination could move has
 already been refused.
 
 **Authorities.** An authority-shaped reference (Valkey endpoints) is
-contained only by an exact authority-shaped entry — never by a URL entry's
+contained only by an exact authority-shaped entry, never by a URL entry's
 host. Session-store endpoints in URL form (`redis://`/`rediss://`) never
 take the http(s) grammar above: they are matched by their **authority**
 against authority-form entries, and their userinfo is refused as inline
-material (D4) — so a tenant-bound document's store endpoints are always
+material (D4), so a tenant-bound document's store endpoints are always
 authority-matched, fail-closed.
 
 **Files.** A file reference is contained when the *resolved* path (lexical
 `..` resolution plus symlink resolution, before matching) has the entry's
 components as its **leading path components**: `/etc/ppe/team-alpha`
-admits `/etc/ppe/team-alpha/x` but not `/etc/ppe/team-alpha-other/x` — the
+admits `/etc/ppe/team-alpha/x` but not `/etc/ppe/team-alpha-other/x`, by the
 same segment-boundary rule as URLs and the same directory rule `base_dir`
 enforces.
 
@@ -686,9 +683,9 @@ enforces.
 
 - The document scope's accept set gains `tenant`; all other scopes are
   unchanged.
-- New scopes with their own accept sets — `tenant:`, `tenant.trusted:`,
+- New scopes with their own accept sets (`tenant:`, `tenant.trusted:`,
   `tenant.secrets:`, `tenant.identity_binding:`, `…issuers[]`,
-  `tenant.compliance:` — and unknown keys in any of them are load errors
+  `tenant.compliance:`), and unknown keys in any of them are load errors
   naming the scope and its set.
 - `tenant:` is legal under both dispatch modes: it is a frame, not a
   policy scope, so `dispatch: hooks` (which rejects `routes:`, `groups:`,
@@ -696,14 +693,14 @@ enforces.
 - The assertions source grammar gains `tenant.id`; the attribute bag gains
   the `tenant.*` namespace.
 - The minimum source is host-side, following the pin's channel: it is
-  not a document key, and `engine_settings:` does not gain one — a key
+  not a document key, and `engine_settings:` does not gain one: a key
   of that name is a load error naming the setting as host-controlled
   (D7 carries the full rule, the pin, and the reserved values).
 
 ## Reference inventory
 
 Every reference kind a PPE document can make today, each naming the layer
-that checks it — the graduation criterion: every row names its checking
+that checks it. This is the graduation criterion: every row names its checking
 layer. The vocabulary: **`scan`** = the admission URL scan (load time);
 **`structural`** = the admission structural checks (load time); **`choke
 point`** = the runtime checks at the engine's seams (Runtime); **`resolve
@@ -725,7 +722,7 @@ enforcement][issue-367] build on.
 | 3 | OIDC discovery document | `decoding_key: {kind: oidc_discovery}` (+ `discovery_url`) | scan; choke point | `trusted.endpoints` |
 | 4 | Discovered `jwks_uri` | runtime-resolved from the discovery document | choke point | `trusted.endpoints` |
 | 5 | PEM key file | `trusted_issuers[].decoding_key: {kind: pem_file, path}` | structural; choke point | `trusted.files` |
-| 6 | Inline decoding keys | `trusted_issuers[].decoding_key: {kind: pem \| jwk}` | structural | permitted: public verification keys only, parsed at load — a JWK with `d`/`k`/`p` or any private member refused, a PEM must parse as a `SubjectPublicKeyInfo`; `{kind: secret}` (symmetric) refused (D4) |
+| 6 | Inline decoding keys | `trusted_issuers[].decoding_key: {kind: pem \| jwk}` | structural | permitted: public verification keys only, parsed at load (a JWK with `d`/`k`/`p` or any private member refused, a PEM must parse as a `SubjectPublicKeyInfo`); `{kind: secret}` (symmetric) refused (D4) |
 | 7 | API-key validation service | `identity/api-key` `provider: {kind: http, url}` | scan; choke point | `trusted.endpoints` |
 | 8 | API-key file directory | `identity/api-key` `provider: {kind: file, path}` | structural; choke point | `trusted.files` |
 | 9 | Basic directory file | `identity/basic` `provider: {kind: user_file \| htpasswd, path}` | structural; choke point | `trusted.files` |
@@ -740,7 +737,7 @@ enforcement][issue-367] build on.
 | 18 | Introspection endpoint | `oauth/introspection` `introspection_endpoint` | scan; choke point | `trusted.endpoints` |
 | 19 | Introspection client credential | `oauth/introspection` `client_secret: <values-name>` (NEW, #366) | structural | as #13 |
 | 20 | Kubernetes TokenReview API server | `identity/kubernetes-token-review` `config.api_server.url` + `config.api_server.reviewer_token` (`{kind: env, name}` \| `{kind: file, path}`) | scan; structural; choke point | `trusted.endpoints`; env name → `secrets.allowed`, path → `trusted.files` |
-| 21 | In-process PDP policy (inline) | `global.pdp[]` `kind: cel` (block accepts only `kind`/`on_error` — policy lives in route-step expressions); `cedar-direct` `policy_text`/`schema_text`; `opa` inline `modules:`/`data:` | — (no external reference; row for totality) | — |
+| 21 | In-process PDP policy (inline) | `global.pdp[]` `kind: cel` (block accepts only `kind`/`on_error`: policy lives in route-step expressions); `cedar-direct` `policy_text`/`schema_text`; `opa` inline `modules:`/`data:` | none (no external reference; row for totality) | none |
 | 22 | In-process PDP policy files (cedar-direct) | `global.pdp[]` `kind: cedar-direct` `policy_file` / `schema_file` | structural; choke point | `trusted.files` |
 | 23 | In-process PDP modules/data (opa) | `global.pdp[]` `kind: opa` `module_files[]` / `data_files[]` | structural; choke point | `trusted.files` |
 | 24 | Remote PDP (kubernetes-sar) | `global.pdp[]` `kind: kubernetes-sar` `api_server.url` + `api_server.reviewer_token` | scan; structural; choke point (the checked engine transport: the PDP calls `PdpHostServices.http` directly, not `HostServices`) | as #20 |
@@ -751,40 +748,38 @@ enforcement][issue-367] build on.
 | 29 | Static attribute files | `global.attribute_files[]` | structural; choke point | `trusted.files` |
 | 30 | Session store | `global.session_store: {kind: valkey, endpoint, tls, username, password, key_prefix}` | structural; choke point | `trusted.endpoints` (authority or URL form; credentials in a URL endpoint's userinfo are inline → refused, D4); `password: {env: NAME}` → `secrets.allowed`, `{file: PATH}` → `trusted.files`, bare string refused (D4); the prefix is the canonical `taint:{tenant.id}:v1`, never the default `taint:v1`; any other explicit value is a load error (Load time, Valkey key prefixes) |
 | 31 | Vault secret provider | `secrets.providers.<n>: {kind: vault, address}` | scan; choke point | `trusted.endpoints` |
-| 32 | Vault provider dev literal | `secrets.providers.<n>` auth `secret_id: {literal: …}` (+ `allow_insecure_literal`) | load error (refused) | D4 — no override |
+| 32 | Vault provider dev literal | `secrets.providers.<n>` auth `secret_id: {literal: …}` (+ `allow_insecure_literal`) | load error (refused) | D4: no override |
 | 33 | File secret provider `base_dir` | `secrets.providers.<n>: {kind: file, base_dir}` | structural; choke point | `trusted.files` |
-| 34 | Secrets values (the reachable set) | `secrets.values.<name>` | structural | `secrets.allowed` — declared ⊆ allowed |
-| 35 | Content-provenance key | `engine_settings.content_provenance_key` (name of a `secrets.values` entry; required when `capture_content_provenance` is on) | structural | `secrets.allowed` — MUST hold, transitively via #34; the `plain` sentinel selects unkeyed SHA-256, names nothing, and is exempt (the engine itself refuses a values entry spelled `plain`, so the sentinel cannot shadow a name) |
+| 34 | Secrets values (the reachable set) | `secrets.values.<name>` | structural | `secrets.allowed`: declared ⊆ allowed |
+| 35 | Content-provenance key | `engine_settings.content_provenance_key` (name of a `secrets.values` entry; required when `capture_content_provenance` is on) | structural | `secrets.allowed`: MUST hold, transitively via #34; the `plain` sentinel selects unkeyed SHA-256, names nothing, and is exempt (the engine itself refuses a values entry spelled `plain`, so the sentinel cannot shadow a name) |
 | 36 | Effect log | `engine_settings.effect_log_path` (a declared *write* path) | structural; choke point (re-checked at open/create) | `trusted.files` |
 | 37 | Plugin secret grant | `plugins[].capabilities: [read_secret:<name>]` | structural | `secrets.allowed` |
 | 38 | Secret assertion source | `assertions.*.headers[].from: secret.<name>` | structural | `secrets.allowed` |
 | 39 | Vault delegation address | `delegator/vault` `config.vault_addr` | scan; choke point | `trusted.endpoints` |
 | 40 | Vault delegation AppRole credentials | `delegator/vault` `role_id: / secret_id: <values-name>` (NEW, #366) | structural | `secrets.allowed`; the direct `role_id_source`/`secret_id_source` forms are load errors in tenant-bound documents (D4) |
 | 41 | `perform_http` on host-registered plugins | capability in `plugins[].capabilities`; targets live in plugin code | choke point | governed at the checked engine transport: every call's full URL is checked against `trusted.endpoints` before the fetch (Runtime), covering plugins whose targets never appear in config, including initialization-time calls; plugins that bring their own transport or touch the filesystem directly remain host policy |
-| 42 | Delegation targets | `delegate(name, target:)` / `restrict` — steps that name a host-router backend by label; the destination is resolved host-side and the label is also a cache key | — (the destination is host-resolved) | honesty row: the label is document-visible, the address is not |
-| 43 | TLS client certificates | not document-representable: `ca_bundle`, `client_cert` and `client_key` are refused at load by design — TLS trust roots and client certificates belong to the host transport | — (not document-representable) | honesty row — the refusal *is* the control |
-| 44 | Vault provider Kubernetes-auth token | `secrets.providers.<n>` `auth: {method: kubernetes, token_path}` (defaults to the projected service-account path) | structural; choke point (re-read at login) | `trusted.files`, checked at the effective value with the default resolved (load time) — the bootstrap carve-out (D4) |
-| 45 | Vault provider AppRole `secret_id` | `secrets.providers.<n>` `auth: {method: approle, secret_id: {env: NAME} \| {file: PATH}}` | structural; choke point | env name → `secrets.allowed`, file path → `trusted.files`, `{literal}` refused (D4) — the bootstrap carve-out (D4) |
+| 42 | Delegation targets | `delegate(name, target:)` / `restrict`: steps that name a host-router backend by label; the destination is resolved host-side and the label is also a cache key | none (the destination is host-resolved) | honesty row: the label is document-visible, the address is not |
+| 43 | TLS client certificates | not document-representable: `ca_bundle`, `client_cert` and `client_key` are refused at load by design, because TLS trust roots and client certificates belong to the host transport | none (not document-representable) | honesty row: the refusal *is* the control |
+| 44 | Vault provider Kubernetes-auth token | `secrets.providers.<n>` `auth: {method: kubernetes, token_path}` (defaults to the projected service-account path) | structural; choke point (re-read at login) | `trusted.files`, checked at the effective value with the default resolved (load time); the bootstrap carve-out (D4) |
+| 45 | Vault provider AppRole `secret_id` | `secrets.providers.<n>` `auth: {method: approle, secret_id: {env: NAME} \| {file: PATH}}` | structural; choke point | env name → `secrets.allowed`, file path → `trusted.files`, `{literal}` refused; the bootstrap carve-out (D4) |
 | 46 | Metadata PIP OAuth token endpoint | `metadata/http` `config.auth: {kind: oauth2_client_credentials, token_endpoint}` | scan; choke point | `trusted.endpoints` |
 | 47 | Metadata PIP OAuth client secret | `metadata/http` `config.auth.client_secret` (a `secrets.values` name, with its `read_secret:` grant) | structural | `secrets.allowed` |
 
-On the honesty rows: #25 and #41 are **upgraded, not exempt**. Every
-outbound HTTP call made with the transport the engine hands out carries
-its full URL past a seam the engine owns (the checked transport,
-Runtime), so host-registered resolvers and custom plugins are governed
-regardless of what their config declares. The honesty narrows to code
-that brings its own transport or touches the filesystem directly, which
-is host policy by construction: layer 4's code discipline keeps the
-builtins on the engine's seams, and a host-granted bypass is outside the
-engine's sight. #42 remains the epic's "dynamic
-delegation targets" case: PPE sees the label, the host router owns the
-address, so the requirement that the intended provider receives the
-correct authorization for the calling tenant is evidenced at the host
-router, not in PPE — the isolation evidence (#370) must know where to look. #43
-closes the inventory against the issue's "client certificates" bullet:
-PPE refuses them in plugin config precisely because they are
-host-transport material, so nothing a tenant document can spell reaches
-them.
+On the honesty rows: #25 and #41 are **upgraded, not exempt**. Every outbound
+HTTP call made with the transport the engine hands out carries its full URL
+past a seam the engine owns (the checked transport, Runtime), so
+host-registered resolvers and custom plugins are governed regardless of what
+their config declares. The honesty narrows to code that brings its own
+transport or touches the filesystem directly, which is host policy by
+construction: layer 4's code discipline keeps the builtins on the engine's
+seams, and a host-granted bypass is outside the engine's sight. #42 remains
+the epic's "dynamic delegation targets" case: PPE sees the label, the host
+router owns the address, so the requirement that the intended provider
+receives the correct authorization for the calling tenant is evidenced at the
+host router, not in PPE, and the isolation evidence (#370) must know where to
+look. #43 closes the inventory against the issue's "client certificates"
+bullet: PPE refuses them in plugin config precisely because they are
+host-transport material, so nothing a tenant document can spell reaches them.
 
 ## Semantics
 
@@ -792,7 +787,7 @@ them.
 
 When a `tenant:` section is present, the document is **tenant-bound** and
 the load MUST fail, naming the offending reference, its value, where it is
-declared, and the allowlist field that rejected it — the same style as
+declared, and the allowlist field that rejected it, in the same style as
 PPE's existing errors. Illustrative shapes, final wording is the
 validator's:
 
@@ -939,18 +934,18 @@ control-plane agreement carries the note).
 declarations without replacing policy, so a replacement `SecretsConfig`
 presented to a tenant-bound engine MUST satisfy the loaded document's
 `secrets.allowed` and `trusted.files`/`trusted.endpoints` constraints,
-else the reload is refused. This names both secrets-reload entry points —
-`reload_secrets` and `reload_secrets_with_key` — including the latter's
+else the reload is refused. This names both secrets-reload entry points
+(`reload_secrets` and `reload_secrets_with_key`), including the latter's
 pre-`initialize()` window, where the replacement is resolved and validated
 before any plugin initializes: the check applies from the moment a
 tenant-bound document is loaded. The allowlist lives in the document, and
 a secrets-only reload MUST NOT widen the boundary. A replacement
 *document* presented to `load_config()` is bound by the same rules plus
-one: **the engine's tenant is fixed at first load** — a replacement
+one: **the engine's tenant is fixed at first load**. A replacement
 that changes `tenant.id`, that drops the `tenant:` section of a bound
 engine, or that adds one to an engine that started unbound, is refused;
 bound stays bound to the same tenant, unbound stays unbound, and any
-change requires a new engine — regardless of whether a pin or minimum
+change requires a new engine, regardless of whether a pin or minimum
 is set. This closes the authenticate-under-A-continue-under-B reload
 window the same way the secrets rules close theirs: a secrets-only reload
 cannot widen the boundary; a config reload cannot move it.
@@ -1063,31 +1058,31 @@ component and verify that no outside file is created or truncated.
 **The PIP's rendered paths.** The choke-point check applies the path
 normal form to the rendered path, and an interpolated segment value that
 contains `/` or `\`, a `.`/`..` segment, or any percent-encoding that
-decodes to any of those, is refused before the fetch — an interpolated
+decodes to any of those, is refused before the fetch, because an interpolated
 value is one segment, not a path.
 
 **Delegation targets.** `delegate(name, target:)` names a symbolic
 backend label; the destination is resolved by the host router and is
-document-visible only as the label — honesty row #42, the one surface no
+document-visible only as the label. This is honesty row #42, the one surface no
 layer sees (the router, not PPE, makes the call).
 
 The contract: a runtime-resolved reference that falls outside the
-boundary MUST be refused — deny, not silently follow — with a violation
+boundary MUST be refused (deny, not silently follow), with a violation
 code in a `tenant.*` namespace distinct from policy denies; the exact
 code is the runtime issue's. Whether an out-of-boundary JWKS refresh
 leaves held keys verifying mirrors the existing egress precedent (tokens
 that verify against the keys already held keep passing); the runtime
 issue decides, and this proposal fixes only that the fetch itself is
-refused. Hot-path cost in 3.7: the choke-point checks — one containment
-comparison per outbound call, one path re-resolution per governed read —
+refused. Hot-path cost in 3.7: the choke-point checks (one containment
+comparison per outbound call, one path re-resolution per governed read),
 plus the bag-key write; the admission layers are load-time.
 
 ### The tenant in the attribute bag
 
 A typed tenant extension (one field in v1: the designated tenant id) is
 bridged into the bag as `tenant.id`, following the fourteen-slot pattern:
-**engine-written only** — no plugin write capability exists for it, so no
-plugin and no client input can establish tenant identity — and
+**engine-written only** (no plugin write capability exists for it, so no
+plugin and no client input can establish tenant identity), and
 **immutable**. Access is unrestricted like `meta.*`: tenant attribution is
 what every downstream filter should see, and it carries no credential. When
 the document is not tenant-bound, the slot is absent and no `tenant.*` keys
@@ -1097,7 +1092,7 @@ same change.
 The asserted claim value remains visible as `claim.<name>` per the
 existing claims surface; no new key duplicates it. `tenant.id` is the
 authoritative designated tenant; `claim.<name>` is what the identity
-asserted — with binding enabled and the request allowed, they agree. v1
+asserted; with binding enabled and the request allowed, they agree. v1
 carries exactly one `tenant.*` key: attribution downstream (metering,
 quotas, logs, traces, metrics) needs the canonical id and nothing else, and
 a binding-state or issuer key would duplicate what `claim.iss` and the deny
@@ -1106,7 +1101,7 @@ already say.
 ### The wire
 
 `tenant.id` becomes a legal `assertions:` source in both directions
-(`from: tenant.id`), engine-originated like `secret.<name>` — the request
+(`from: tenant.id`), engine-originated like `secret.<name>`, so the request
 direction's trust model holds unchanged. Client-supplied
 tenant-attribution headers MUST NOT survive under a name the gateway
 asserts: every header an entry targets is removed from the corresponding
@@ -1114,13 +1109,13 @@ wire map before injection, whether or not the source resolved, so absence
 never leaves a wire value in place. Legacy spellings no entry targets are
 removed by operator `strip:` entries, which union across levels; omission
 at a subordinate level cannot narrow them, but an explicit
-`replace_inherited: true` can — it reaches operator-authored `headers:`
+`replace_inherited: true` can: it reaches operator-authored `headers:`
 and `strip:` content, and nothing else. That is why asserting `tenant.id`
 onto the attribution header, not strip alone, is the primary protection:
 the unconditional removal behind an entry's target is outside every flag.
 For tenant-bound documents the strip layer is pinned: **a level that sets
 `replace_inherited: true` must keep every inherited `strip:` entry in
-force** — the effective strip set at each level MUST be a superset of what
+force**: the effective strip set at each level MUST be a superset of what
 it inherited, and a narrowing is a load error naming the level and the
 dropped entries. A route that legitimately rewrites its inherited headers
 re-declares the strips it would otherwise drop.
@@ -1149,26 +1144,26 @@ tenant:
         on_absent: deny
 ```
 
-- `claim` MUST be explicit — no default claim name — following PPE's
+- `claim` MUST be explicit (no default claim name), following PPE's
   precedent for security-critical validation inputs (the engine refuses to
   load without an audience decision). A silent default is how a typo'd
   claim name quietly matches nothing. `issuers[]` overrides it per trusted
   issuer, so one issuer may use `org_id` while another uses `tenant_id`;
   two entries naming the same issuer are a load error, not last-one-wins.
   The claim source is **per role**: `claim.<name>` for user identities,
-  `client.claim.<name>` for client identities — the same per-issuer
+  `client.claim.<name>` for client identities. The same per-issuer
   override table applies to both, since both namespaces come from the
   same issuer's tokens.
 - **Per-identity checking.** The binding check runs on each verified
   identity at resolution time, before that identity participates in the
   merged subject: a user token from tenant A and a client credential from
   tenant B are each checked independently, and either failing denies.
-  This also fixes the `raw_claims` mutability concern — the check reads
+  This also fixes the `raw_claims` mutability concern: the check reads
   the identity's claims when that identity is verified, not from a record
   a later resolver can replace.
-- **Coverage — which sources the load walks.** When `identity_binding` is
+- **Coverage: which sources the load walks.** When `identity_binding` is
   present, the load MUST walk every plugin instance participating in
-  identity resolution — keyed on the **identity hooks**, not the
+  identity resolution, keyed on the **identity hooks**, not the
   `authentication:` chain, so `dispatch: hooks` (which has no
   `authentication:`) is covered the same way: any plugin registering on
   `identity.resolve` is an identity source for the walk. Exhaustively:
@@ -1179,48 +1174,48 @@ tenant:
   `identity/kubernetes-token-review` (also a directory source: the
   TokenReview `status.user` record mapped by `record_map`, with no issuer
   of its own). Issuer-named sources MUST have each of their issuers
-  covered by a claim — the top-level `claim` or that issuer's `issuers[]`
-  override — else the load fails: an unconfigured issuer would silently
+  covered by a claim (the top-level `claim` or that issuer's `issuers[]`
+  override), else the load fails: an unconfigured issuer would silently
   skip the check, a fail-open hole. Directory sources read the top-level
   `claim` from their mapped record fields; `identity/kubernetes-token-review`
   with the default `on_absent: deny` therefore denies every
-  service-account identity that carries no mapped claim — a documented
+  service-account identity that carries no mapped claim, a documented
   consequence, not a surprise. Per-source overrides for directories are
   an open question.
 - **Fail-closed on uncheckable sources.** When the binding (or a ceiling)
-  is enabled, an identity source the engine cannot check — a custom
+  is enabled, an identity source the engine cannot check (a custom
   plugin that does not expose its claims to the check surface, or a
-  workload identity with no mappable claim — is a **load error** unless
+  workload identity with no mappable claim) is a **load error** unless
   the document maps a checkable claim for it. Workload identity sources
   under binding therefore need a mapped tenant claim or they do not load;
   a documented consequence, not a surprise.
-- **Claim visibility.** The binding reads the *mapped* claims bag — the
-  same surface policy addresses as `claim.<name>` — never the raw token,
+- **Claim visibility.** The binding reads the *mapped* claims bag (the
+  same surface policy addresses as `claim.<name>`), never the raw token,
   so policy and binding see one identity surface. It follows that the
   document's mapping must keep the bound claim reachable: a
   `claims: {include:}` / `{exclude:}`, a preset, or a `record_map` that
   leaves the bound claim out of a source's claims bag is a **load error**
   naming the plugin and the claim. Without this check a mis-mapping still
-  fails closed — every identity from that source denies on the absent
-  claim — but indistinguishably from enforcement working, which is a
+  fails closed (every identity from that source denies on the absent
+  claim), but indistinguishably from enforcement working, which is a
   support trap, not a signal.
 - **Present but mismatched → deny. Always. No knob.** A token minted by a
-  trusted issuer but asserting a different tenant is rejected — the defence
-  this layer exists to provide.
+  trusted issuer but asserting a different tenant is rejected; that is the
+  defence this layer exists to provide.
 - **Absent → deny by default.** `on_absent: allow` (top level or per
   issuer) is the explicit, scoped relaxation for issuers whose tokens carry
-  no tenant claim — a trusted issuer dedicated to a single tenant, where
+  no tenant claim: a trusted issuer dedicated to a single tenant, where
   issuer-trust already settles the binding. It is not fail-open in the
   dangerous direction: identities that *do* carry the claim are still
   matched, and mismatch still denies.
 - **Absent means absent.** "Absent" is the mapped claim key not being
   present on the identity. A claim that is present but is not a JSON
-  string — `null`, an array, an object, a number, a boolean — is a
+  string (`null`, an array, an object, a number, a boolean) is a
   **mismatch**: it denies, and no `on_absent` relaxation applies (the
   relaxation exists for issuers that do not mint the claim, not for
   issuers that mint it with the wrong shape). The check reads the typed
-  value before any string conversion — not `claim_str()`'s coercion,
-  which would vanish `null` into absence and stringify a number — on the
+  value before any string conversion (not `claim_str()`'s coercion,
+  which would vanish `null` into absence and stringify a number), on the
   mapped record, per role.
 - **`on_absent: allow` is issuer-scoped in v1.** The relaxation exists for
   the issuer case above, so it applies to issuer-named sources only.
@@ -1237,22 +1232,22 @@ tenant:
 The maintainer comment on [issue 317][issue-317] asks four questions;
 each is answered by a part of this proposal.
 
-- *Per-issuer claim mapping* — yes: `tenant.identity_binding.issuers[]`
+- *Per-issuer claim mapping*: yes, `tenant.identity_binding.issuers[]`
   overrides the default claim per trusted issuer, and every issuer-named
   source must be covered or the load fails.
-- *Canonical ID downstream* — the bag carries `tenant.id` whenever a
+- *Canonical ID downstream*: the bag carries `tenant.id` whenever a
   `tenant:` section is present, binding or not: one canonical value for
   metering, quotas, and downstream filters, and a legal assertions source
   for the upstream attribution header.
-- *Translation in the first version* — exact match is enough: v1 checks
+- *Translation in the first version*: exact match is enough; v1 checks
   the verified claim value against `tenant.id` by exact match, and a
   translation table (another trust root; a wrong row silently re-binds
   tenants) remains an open question, not a v1 knob.
-- *One tenant per gateway* — it is the deployment model for 3.7, not a
+- *One tenant per gateway*: it is the deployment model for 3.7, not a
   requirement for isolation of the declared surface: declared-surface
   enforcement is what PPE provides regardless, one tenant per gateway is
   what makes the non-declared surface safe, and the `tenants:` map
-  evolution keeps the shared-gateway path open — see [the honesty limit
+  evolution keeps the shared-gateway path open; see [the honesty limit
   and phasing](#the-37-honesty-limit-and-phasing).
 
 ## Control-plane agreement
@@ -1265,12 +1260,12 @@ illustrative; the PPE side of each row is what this proposal fixes.
 
 | `Tenant` CRD | PPE document | Notes |
 |---|---|---|
-| the canonical tenant id | `tenant.id` | also the `tenant.id` bag key and the engine accessor; cluster-scoped Tenants: `metadata.name`; namespaced Tenants: an estate-unique form — see the canonical-id note below |
+| the canonical tenant id | `tenant.id` | also the `tenant.id` bag key and the engine accessor; cluster-scoped Tenants: `metadata.name`; namespaced Tenants: an estate-unique form (see the canonical-id note below) |
 | `spec.identity.issuers[].oidc.issuerURL` | `tenant.trusted.issuers` entry **and** the generated `identity/jwt` `trusted_issuers[].issuer` | boundary and operational declaration lowered from one source |
 | `spec.identity.issuers[].oidc.audiences` | generated `trusted_issuers[].audiences` | operational; not a boundary concern |
 | `spec.isolation.namespace` | no direct lowering | realised by deployment topology (one gateway per tenant); PPE is host-agnostic and knows no namespaces |
 | `spec.authorizedCredentials[].secretRef.name` | a `secrets.values` entry of that name **and** a `tenant.secrets.allowed` entry | Tenant-Admin-authored: the controller lowers it into this tenant's `secrets.allowed` only, so the self-widening D7 allows cannot cross tenants; declared ⊆ allowed is the lowering invariant |
-| `spec.revocation.store` (a store kind + `failClosed`) | the future Valkey-backed revocation checker ([#205][issue-205]); its store endpoint is governed by `trusted.endpoints` like any other reference | 3.7's lowering target is the store-backed checker, not introspection — the CRD field carries a store, not an issuer or endpoint; introspection-based revocation stays a separate PPE-side choice, governed like any other reference (rows #17/#18/#19) |
+| `spec.revocation.store` (a store kind + `failClosed`) | the future Valkey-backed revocation checker ([#205][issue-205]); its store endpoint is governed by `trusted.endpoints` like any other reference | 3.7's lowering target is the store-backed checker, not introspection, because the CRD field carries a store, not an issuer or endpoint; introspection-based revocation stays a separate PPE-side choice, governed like any other reference (rows #17/#18/#19) |
 | `governance.authentication` (AI Gateway level) | `authentication:` steps in the document | every issuer used must be within `tenant.trusted.issuers` |
 
 The allowlist contract is what makes the lowering checkable: the CRD's
@@ -1279,13 +1274,13 @@ operational plugin configs, and a mis-generated lowering that points an
 operational config outside the allowlist fails the load rather than
 silently widening the boundary. `proxyRef` escape-hatch deployments hand
 the document to an operator; the boundary travels with that document
-unchanged — the facade rule that an escape replaces, never layers.
+unchanged, by the facade rule that an escape replaces, never layers.
 
 **The canonical id and the Tenant CRD's scoping.** The control-plane
-draft does not pin whether `Tenant` is cluster- or namespace-scoped —
-its example is namespaced (a management namespace, with the isolation
+draft does not pin whether `Tenant` is cluster- or namespace-scoped.
+Its example is namespaced (a management namespace, with the isolation
 namespace a separate field), and `authorizedCredentials[].secretRef`
-referencing namespaced secrets pulls the same way — so the lowering keys
+referencing namespaced secrets pulls the same way. So the lowering keys
 on the canonical tenant id rather than the object's `metadata.name`: for
 cluster-scoped Tenants the name is the canonical id; for namespaced
 Tenants the controller must lower a form unique within the operator's
@@ -1293,14 +1288,14 @@ estate, either the qualified `name.namespace` (admitted by the subdomain
 charset, D9) or an explicit canonical-id field on the CRD. Homonymous
 namespaced tenants lowering their bare names would collide twice:
 `tenant.id` is the canonical metering and attribution key, so the two
-tenants' usage streams merge; and under an issuer shared by both — the
-binding's load-bearing case — exact match against identical ids
+tenants' usage streams merge; and under an issuer shared by both (the
+binding's load-bearing case), exact match against identical ids
 false-accepts the cross-tenant replay the binding exists to stop. The
 engine cannot detect the collision by construction (one document per
 gateway sees only its own tenant), so estate uniqueness is a lowering
 invariant this section carries, not an engine check. Where a binding runs
 against a shared issuer, the canonical id must equal the claim values that
-issuer mints (exact match, no translation in v1) — there the issuer's
+issuer mints (exact match, no translation in v1); there the issuer's
 claim-value space is the real uniqueness authority, a further argument for
 an explicit canonical-id field over derivation from object coordinates.
 The same holds across clusters under AI Grid, whose scope is the estate,
@@ -1310,13 +1305,13 @@ owners, and this row only has to hold under either outcome.
 **Provenance, the pin, and the session store.** Where the control plane
 is deployed it is the provenance layer (D7): the controller authors the
 document *and* sets the expected-tenant pin at deployment, so the
-engine's pin check — the wrong document on the wrong gateway, the
-mis-generated lowering — is inherited for free. On the session store:
+engine's pin check (the wrong document on the wrong gateway, the
+mis-generated lowering) is inherited for free. On the session store:
 PPE owns the key prefixes (canonical, derived from the tenant id, load
 time);
 the store's own access rules remain the store's layer, and
 shared-store-with-prefixes vs separate stores is this plane's deployment
-decision — the controller predicts the canonical prefixes
+decision. The controller predicts the canonical prefixes
 `taint:<tenant-id>:v1` and `ciba:<tenant-id>:v1` alongside the store
 endpoint, and the store's
 ACLs are configured to match: PPE owns what the engine addresses; the
@@ -1350,7 +1345,7 @@ store owns access control.
 
 ## The 3.7 honesty limit and phasing
 
-The boundary's declared surface — the reference inventory — is enforced by
+The boundary's declared surface (the reference inventory) is enforced by
 PPE regardless of deployment shape, and is the part that extends to shared
 gateways. The non-declared per-process surface (D8) is what
 one-tenant-per-gateway makes safe: per-process resources serve exactly one
@@ -1377,12 +1372,13 @@ tenants:
 ```
 
 Phase 2 then needs core-Praxis work this configuration must not pretend to
-cover: tenant-keyed caches and counters (every cache D8 lists), per-tenant or tenant-blind
-connection pools, tenant-attributed log outputs (the observability issue
-carries the log dimension). The metadata cache already partitions by
-scope, which is the shape to generalise. The `tenants:` map details — keyed
-by tenant id or by scope value, how the host delivers the resolved tenant
-— are parked until the per-request isolation prerequisite lands.
+cover: tenant-keyed caches and counters (every cache D8 lists), per-tenant or
+tenant-blind connection pools, tenant-attributed log outputs (the
+observability issue carries the log dimension). The metadata cache already
+partitions by scope, which is the shape to generalise. The `tenants:` map
+details (keyed by tenant id or by scope value, how the host delivers the
+resolved tenant) are parked until the per-request isolation prerequisite
+lands.
 
 ## Worked example
 
@@ -1400,14 +1396,14 @@ is the [validation plan](#validation-plan).
 ```yaml
 # Worked example: a tenant-bound document for gateway team-alpha-gw.
 # Paths are relative to tests/integration so the fixture loads cold (plan below); a
-# deployment lowers the same entries onto its own tree (e.g. /etc/ppe/team-alpha)
-# — only the prefix differs, not the arithmetic.
+# deployment lowers the same entries onto its own tree (e.g. /etc/ppe/team-alpha);
+# only the prefix differs, not the arithmetic.
 engine_settings:
   dispatch: policy                   # the minimum source and the expected-tenant pin are
                                       # host-side (D7), never document keys: the test host
                                       # sets tenant_source_minimum: embedded
 
-tenant:                           # NEW (issue #317) — the boundary (D1–D4)
+tenant:                           # NEW (issue #317): the boundary (D1-D4)
   id: team-alpha
   trusted:
     issuers:
@@ -1437,7 +1433,7 @@ tenant:                           # NEW (issue #317) — the boundary (D1–D4)
       - idp_client_secret                  #   a secrets.values name (NEW form below)
       - PPE_INTROSPECT_SECRET              #   the env provider's ref (both names, D4)
       - PPE_TAINT_VALKEY_PASSWORD          #   the session store's env password name
-  identity_binding:                        # NEW (D5) — enforcement is 6.4's
+  identity_binding:                        # NEW (D5): enforcement is 6.4's
     claim: tenant_id
     on_absent: deny
     issuers:
@@ -1458,8 +1454,8 @@ secrets:
         method: kubernetes                                     # bootstrap carve-out (D4): the
         role: ppe                                              # provider's own auth stays direct
         token_path: fixtures/team-alpha/sa-token          # NEW rule (load time): the default is the
-                                                               # projected SA path — outside the
-                                                               # allowed prefix — so the effective
+                                                               # projected SA path, outside the
+                                                               # allowed prefix, so the effective
                                                                # value is set explicitly; checked at
                                                                # the default-resolved value either way
   values:                                  # declared ⊆ secrets.allowed (D4)
@@ -1499,7 +1495,7 @@ plugins:
       record_map:
         subject: { id: username }           # the record's tenant_id field lands in
                                             # the claims bag by default (claim.tenant_id)
-                                            # — the binding's directory-sourced claim;
+                                            # as the binding's directory-sourced claim;
                                             # a record without it denies (on_absent: deny)
 
   - name: workday-oauth
@@ -1511,7 +1507,7 @@ plugins:
       client_id: ppe-gateway
       client_secret: idp_client_secret       # NEW (D4, #366): values-name form; the direct
                                               # client_secret_source forms are load errors in
-                                              # tenant-bound documents — the secret is named,
+                                              # tenant-bound documents; the secret is named,
                                               # resolved through the values map
 
   - name: kc-introspect
@@ -1557,15 +1553,15 @@ global:
     kind: valkey
     endpoint: valkey.internal:6379          # authority form ⊆ trusted.endpoints
     tls: true                               # TLS is mandatory off localhost; a rediss://
-                                            # URL would force credentials into userinfo —
-                                            # inline material D4 refuses — so bare endpoint
+                                            # URL would force credentials into userinfo,
+                                            # inline material D4 refuses, so bare endpoint
                                             # + tls + referenced password shows all three
                                             # rules at once
     username: ppe-taint                     # the tenant-isolated ACL shape (elicitation docs)
     password: { env: PPE_TAINT_VALKEY_PASSWORD }   # env name ⊆ secrets.allowed (D4)
     key_prefix: taint:team-alpha:v1         # NEW rule (load time): the canonical engine-derived
-                                              # prefix — a differing explicit prefix and the
-                                              # default are load errors; the ':' delimiter is
+                                              # prefix, also used when unset; any other value
+                                              # is a load error; the ':' delimiter is
                                               # unambiguous (the id charset excludes it), so a
                                               # shared Valkey's key spaces stay disjoint
                                               # across tenants by construction
@@ -1594,7 +1590,7 @@ routes:
   - http:
       path_prefix: /v1
     meta:
-      scope: team-alpha-edge                # host grouping only — NOT read by the boundary (D2)
+      scope: team-alpha-edge                # host grouping only, NOT read by the boundary (D2)
     authorization:
       pre_invocation:
         - "require(authenticated)"
@@ -1616,19 +1612,19 @@ Properties of the design:
 | Property | How it holds |
 |---|---|
 | allowlist contract | exists ⊄ permitted at load; every allowlist defaults empty and empty permits nothing; no "absent = unconstrained" spelling |
-| fail-closed defaults | absent claim denies; mismatch — including a non-string claim — denies with no knob; a runtime reference outside the boundary is refused, not followed; a secrets-only reload cannot widen the boundary; the tenant is fixed for an engine's lifetime |
+| fail-closed defaults | absent claim denies; mismatch (including a non-string claim) denies with no knob; a runtime reference outside the boundary is refused, not followed; a secrets-only reload cannot widen the boundary; the tenant is fixed for an engine's lifetime |
 | layered enforcement | the admission scan over-approximates without granting egress (only `trusted.endpoints` does) and runs over every effective config, step overrides included; the structural checks are exact; the run-time choke points are authoritative for the dynamic class; code discipline keeps the builtins on the choke points; a violation is an engine refusal no `on_error` setting touches |
 | engine-written bag key | no plugin write capability exists for `tenant.*`; client input cannot establish tenant identity; the id is never derived from `meta.scope` |
 | document-level binding | the boundary is a property of the document, not a route attribute; scope cannot narrow, replace, or opt out of it |
 | ingress auto-removal | every header an assertion entry targets is removed from the wire map before injection, whether or not the source resolved; the strip layer is pinned against narrowing |
-| declaration-checkable controls | the group-ceiling declaration and the binding claim each carry load rules — a mapping that leaves a declared claim unmapped or raw-exposed, or drops the bound claim, fails the load instead of silently voiding the control |
-| canonicalisation soundness | one grammar for entries and references, normalisation applied identically to both sides; no checker/transport differential — containment is decided on a parse that agrees with what the outbound request connects to; segment boundaries and the path normal form for prefixes; authority-form stores never matched by a URL entry's host |
+| declaration-checkable controls | the group-ceiling declaration and the binding claim each carry load rules: a mapping that leaves a declared claim unmapped or raw-exposed, or drops the bound claim, fails the load instead of silently voiding the control |
+| canonicalisation soundness | one grammar for entries and references, normalisation applied identically to both sides; no checker/transport differential: containment is decided on a parse that agrees with what the outbound request connects to; segment boundaries and the path normal form for prefixes; authority-form stores never matched by a URL entry's host |
 | total inventory | 47 rows covering every reference kind, each naming its checking layer, with the not-checkable kinds named as honesty rows rather than omitted |
 
 Residual limits, stated rather than papered over: the non-declared
 per-process surface is outside this boundary and is what the
 one-tenant-per-gateway deployment model covers (D8); within-Vault path
-isolation remains Vault policy's job — an out-of-tenant Vault `ref` passes
+isolation remains Vault policy's job; an out-of-tenant Vault `ref` passes
 both checks and is stopped by Vault policy at read time, which stops
 startup, i.e. fail-closed at initialization, not rejection at admission;
 the ceiling's declaration can name the wrong claims, the same trust level
@@ -1657,7 +1653,7 @@ frame is neither a default nor wiring.
 Rejected. The operational declarations (`trusted_issuers:` on the plugin)
 and a boundary copy would drift; LiteLLM's issuer list is documented as
 routing configuration rather than an allowlist, with unmatched issuers
-falling back to global settings — re-declaration without checking is
+falling back to global settings, and re-declaration without checking is
 worse than none. The allowlist contract instead gives the control plane a
 clean lowering target whose failures are loud.
 
@@ -1665,7 +1661,7 @@ clean lowering target whose failures are loud.
 
 Rejected. PPE is host-agnostic: it sees file, env, and vault references,
 not Kubernetes objects. A naming convention is a soft boundary
-enforceable only by discipline — Kong's decK `_workspace:` field and
+enforceable only by discipline: Kong's decK `_workspace:` field and
 LiteLLM's caller-controlled `user` field are the field's own evidence
 that conventions drift. Referenced-only checking was also rejected: a
 declared-but-unreferenced value is still reachable, so only declaration
@@ -1676,7 +1672,7 @@ checking makes the reachable set equal the allowlist.
 Rejected for v1. Mapping issuer-specific claim values to the canonical id
 is another trust root to own and audit, and a wrong row silently re-binds
 tenants. Per-issuer claim *names* plus exact match is already ahead of
-the field — LiteLLM resolves claims to pre-provisioned record IDs via
+the field: LiteLLM resolves claims to pre-provisioned record IDs via
 database lookups, agentgateway flattens claims with no per-issuer
 mapping, and Kong 2.x allows a single OIDC issuer per gateway.
 Translation stays an open question.
@@ -1784,15 +1780,15 @@ reference inventory.
 3. **Tenant-attribution header hygiene at load**: should the load alarm
    when a tenant-bound document neither asserts nor strips common
    tenant-attribution header names? A curated list would itself be a soft
-   boundary — the tension is the point.
+   boundary; the tension is the point.
 4. **`tenants:` map details** (D2): keyed by tenant id or by scope value;
    how the host delivers the resolved tenant. Parked until the
    per-request isolation prerequisite lands.
 5. **Canonical-id values outside DNS shapes**: where a binding must equal
    a shared issuer's claim values, those values may not be DNS-shaped at
    all (for example `ns-a/team-alpha`, with a slash). The v1 charset is a
-   rendering-safety rule — no whitespace or control characters, bounded
-   length — expressed as the RFC 1123 subdomain shape; if a real
+   rendering-safety rule (no whitespace or control characters, bounded
+   length), expressed as the RFC 1123 subdomain shape; if a real
    deployment needs claim-shaped ids beyond it, revisit defining the
    charset directly by the rendering rule rather than by the DNS shape
    (D9).
