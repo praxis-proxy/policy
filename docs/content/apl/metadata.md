@@ -154,9 +154,14 @@ profile not bound to its URL's or token endpoint's host and port, fails to
 load. The transport checks again before every request,
 so a policy cannot present a registered client identity to any other server.
 
-Profiles are additive to the default Web-PKI roots. Replacing host profile
-material drops pools for that profile before new requests use the replacement;
-in-flight requests are allowed to finish with the old material.
+Profile roots are added to the default Web-PKI roots; they do not pin. A
+server for a bound destination that presents a publicly trusted certificate is
+still accepted, and receives the profile's client identity. Bind profiles only
+to destinations whose names the host controls.
+
+`HyperTransport::replace_tls_profiles` rotates profile material. It drops every
+pooled connection, including those of the default pool, before new requests
+use the replacement; in-flight requests finish with the old material.
 
 A `credential_fields` entry names a destination as `request.query.<name>`,
 `request.headers.<name>`, `request.path_segments[<index>]`,

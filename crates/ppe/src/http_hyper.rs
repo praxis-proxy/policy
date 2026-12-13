@@ -294,8 +294,8 @@ impl HyperTransport {
 
     /// Add or replace a host-owned named TLS profile.
     ///
-    /// Replacing a profile drops every pool using that profile, so new
-    /// requests cannot reuse connections authenticated with old material.
+    /// Every existing pool is dropped, so new requests cannot reuse
+    /// connections authenticated with old material.
     #[must_use]
     pub fn with_tls_profile(mut self, name: impl Into<String>, profile: TlsProfile) -> Self {
         self.tls_profiles
@@ -307,6 +307,9 @@ impl HyperTransport {
     }
 
     /// Replace host-owned profiles during configuration rotation.
+    ///
+    /// Every pool, including the default one, is dropped; in-flight
+    /// requests finish on their existing connections.
     ///
     /// # Errors
     ///
