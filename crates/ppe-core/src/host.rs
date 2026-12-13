@@ -67,6 +67,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::extensions::RequestExtension;
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use crate::http_retry::RetryPolicy;
 use crate::metadata_callout::CalloutObserver;
@@ -356,19 +357,28 @@ pub(crate) async fn run_request(
     slot: &HttpTransportSlot,
     req: HttpRequest,
     retry: RetryPolicy,
+    parent: Option<&RequestExtension>,
 ) -> Result<HttpResponse, HttpRequestError> {
-    start_request(slot, req, retry)?.await
+    start_request(slot, req, retry, parent)?.await
 }
 
 /// Resolve the capability-gated transport now and bind it to one request.
 /// The resulting future owns no reusable transport accessor.
 pub(crate) fn start_request(
     slot: &HttpTransportSlot,
-    req: HttpRequest,
+    mut req: HttpRequest,
     retry: RetryPolicy,
+    parent: Option<&RequestExtension>,
 ) -> Result<HttpRequestFuture, HttpRequestError> {
     let transport = Arc::clone(slot.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?);
     transport.validate_request(&req)?;
+    let span = transport
+        .propagates_trace_context()
+        .then(|| outbound_span(parent));
+    req.apply_trace_context(
+        span.as_ref()
+            .map(|(span, sampled)| (span.trace_id.as_str(), span.span_id.as_str(), *sampled)),
+    );
     let deadline = slot.deadline;
     if deadline
         .remaining()
@@ -386,6 +396,34 @@ pub(crate) fn start_request(
         .await
         .map_err(|(error, attempts)| HttpRequestError::Transport { error, attempts })
     }))
+}
+
+/// Derive and record the client span for one outbound call.
+///
+/// The span is a child of a valid inbound context and inherits its sampled
+/// bit; otherwise it roots a new, unsampled trace. It is logged so the
+/// `traceparent` a peer receives names a span that exists in this process's
+/// telemetry.
+fn outbound_span(parent: Option<&RequestExtension>) -> (crate::decision::Span, bool) {
+    let span = crate::decision::Span::for_outbound_request(
+        parent.and_then(|request| request.trace_id.as_deref()),
+        parent.and_then(|request| request.span_id.as_deref()),
+    );
+    let sampled = span.parent_span_id.is_some()
+        && parent
+            .and_then(|request| request.trace_flags.as_deref())
+            .filter(|flags| crate::decision::valid_w3c_flags(flags))
+            .and_then(|flags| u8::from_str_radix(flags, 16).ok())
+            .is_some_and(|flags| flags & 0x01 == 0x01);
+    tracing::debug!(
+        target: "praxis_policy::outbound_trace",
+        trace_id = %span.trace_id,
+        span_id = %span.span_id,
+        parent_span_id = span.parent_span_id.as_deref(),
+        sampled,
+        "outbound callout span"
+    );
+    (span, sampled)
 }
 
 /// The host's HTTP transport as one carrier sees it.
@@ -662,7 +700,7 @@ impl HostServices for InitExtensions {
         req: HttpRequest,
         retry: RetryPolicy,
     ) -> Result<HttpResponse, HttpRequestError> {
-        run_request(&self.http, req, retry).await
+        run_request(&self.http, req, retry, None).await
     }
 }
 
@@ -820,6 +858,7 @@ mod tests {
             &slot,
             HttpRequest::get("https://idp.test/x"),
             RetryPolicy::idempotent(),
+            None,
         )
         .await
         .expect_err("connect failure");

@@ -235,6 +235,8 @@ pub struct HyperTransport {
     allow_private_destinations: bool,
     /// The private destinations permitted while the rest stay refused.
     private_destinations: Arc<PrivateDestinations>,
+    /// Whether PPE adds a `traceparent` to requests. Default is false.
+    propagate_trace_context: bool,
 }
 
 impl Default for HyperTransport {
@@ -261,6 +263,7 @@ impl Default for HyperTransport {
             http2: true,
             allow_private_destinations: false,
             private_destinations: Arc::default(),
+            propagate_trace_context: false,
         }
     }
 }
@@ -403,6 +406,19 @@ impl HyperTransport {
     pub fn with_allow_private_destinations(mut self) -> Self {
         self.allow_private_destinations = true;
         self.clients = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    /// Send a W3C `traceparent` on every request, so peers can correlate
+    /// their spans with the policy invocation.
+    ///
+    /// Off by default, because the identifiers then reach every destination
+    /// this transport serves, including third-party identity providers. The
+    /// outbound span is a child of the inbound context and inherits its
+    /// sampled flag; `tracestate` is never sent.
+    #[must_use]
+    pub const fn with_trace_context_propagation(mut self) -> Self {
+        self.propagate_trace_context = true;
         self
     }
 
@@ -647,6 +663,10 @@ impl Service<Name> for EgressResolver {
 
 #[async_trait]
 impl HttpTransport for HyperTransport {
+    fn propagates_trace_context(&self) -> bool {
+        self.propagate_trace_context
+    }
+
     fn validate_request(&self, req: &HttpRequest) -> Result<(), HttpTransportError> {
         let Some(profile) = req.tls_profile.as_deref() else {
             return Ok(());
@@ -1238,6 +1258,16 @@ mod tests {
         assert!(
             t.clients.lock().expect("client lock").is_empty(),
             "no pool is built for the rebound profile"
+        );
+    }
+
+    #[test]
+    fn trace_context_propagation_is_opt_in() {
+        assert!(!HyperTransport::new().propagates_trace_context());
+        assert!(
+            HyperTransport::new()
+                .with_trace_context_propagation()
+                .propagates_trace_context()
         );
     }
 

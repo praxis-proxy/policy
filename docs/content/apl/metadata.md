@@ -313,3 +313,12 @@ milliseconds, with `+Inf` equal to the total count; cache values are `hit`,
 `miss`, `disabled`, `revalidated`, and `stale`. Instance labels are bounded and
 sanitized. URLs, tenants, principals, credentials, response values, and raw
 errors are never labels.
+
+Outbound callouts carry no trace headers unless the host opts in, with
+`HyperTransport::with_trace_context_propagation()` or by returning `true` from
+`HttpTransport::propagates_trace_context` on its own transport. Opted in, each
+request carries a W3C `traceparent` for a new client span. The span is a child
+of a valid inbound `RequestExtension` context and inherits the sampled bit from
+`trace_flags`; otherwise it starts a new, unsampled trace. Each span is logged
+at debug level under `praxis_policy::outbound_trace`. Inbound `tracestate` is
+never forwarded, and a plugin cannot set `traceparent` or `tracestate` itself.

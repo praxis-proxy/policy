@@ -30,7 +30,9 @@ pub struct RequestExtension {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_id: Option<String>,
 
-    /// Validated W3C `tracestate` carried from the inbound request.
+    /// W3C `trace-flags` of the inbound `traceparent`, two lowercase hex
+    /// digits. Outbound callouts inherit its sampled bit; absent or
+    /// malformed flags mean not sampled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_state: Option<String>,
+    pub trace_flags: Option<String>,
 }

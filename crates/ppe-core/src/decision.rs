@@ -178,6 +178,14 @@ impl Span {
     }
 }
 
+/// Whether `value` is a W3C `trace-flags` field: two lowercase hex digits.
+pub(crate) fn valid_w3c_flags(value: &str) -> bool {
+    value.len() == 2
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 pub(crate) fn valid_w3c_id(value: &str, length: usize) -> bool {
     value.len() == length
         && value

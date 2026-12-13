@@ -115,13 +115,17 @@ async fn under_budget_check_allows() {
 
 #[tokio::test]
 async fn outbound_limitador_call_uses_framework_trace_context() {
-    let t = Arc::new(FakeTransport::new().json("/check", 200, ""));
+    let t = Arc::new(
+        FakeTransport::new()
+            .with_trace_context_propagation()
+            .json("/check", 200, ""),
+    );
     let handler = QuotaCheck::new(core("allow"));
     let mut extensions = ext_with_sub("bob", as_transport(&t));
     extensions.request = Some(Arc::new(RequestExtension {
         trace_id: Some("0123456789abcdef0123456789abcdef".into()),
         span_id: Some("fedcba9876543210".into()),
-        trace_state: Some("vendor=value".into()),
+        trace_flags: Some("01".into()),
         ..Default::default()
     }));
     let mut ctx = PluginContext::new();
@@ -140,10 +144,8 @@ async fn outbound_limitador_call_uses_framework_trace_context() {
         .expect("ASCII traceparent");
     assert!(traceparent.starts_with("00-0123456789abcdef0123456789abcdef-"));
     assert!(!traceparent.contains("-fedcba9876543210-"));
-    assert_eq!(
-        request.headers.get("tracestate").expect("tracestate"),
-        "vendor=value"
-    );
+    assert!(traceparent.ends_with("-01"), "inherits the sampled flag");
+    assert!(!request.headers.contains_key("tracestate"));
 }
 
 #[tokio::test]

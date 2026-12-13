@@ -285,34 +285,24 @@ impl HttpRequest {
         self
     }
 
-    /// Apply framework-owned W3C trace headers at the transport boundary.
+    /// Replace any `traceparent` or `tracestate` with the framework's own.
     ///
-    /// Plugin-provided values are deliberately overwritten. Invalid or
-    /// incomplete identifiers are omitted rather than emitting a malformed
-    /// trace context; the host remains responsible for validating inbound
-    /// context before populating `RequestExtension`.
-    pub fn apply_trace_context(
-        &mut self,
-        trace_id: Option<&str>,
-        span_id: Option<&str>,
-        trace_state: Option<&str>,
-    ) {
+    /// Plugin-provided values are always removed. `context` is the outbound
+    /// trace id, span id, and sampled flag; it is omitted when malformed.
+    /// No `tracestate` is ever sent: inbound vendor state stays inside the
+    /// trust boundary.
+    pub(crate) fn apply_trace_context(&mut self, context: Option<(&str, &str, bool)>) {
         self.headers.remove("traceparent");
         self.headers.remove("tracestate");
-        if let (Some(trace_id), Some(span_id)) = (trace_id, span_id)
+        if let Some((trace_id, span_id, sampled)) = context
             && crate::decision::valid_w3c_id(trace_id, 32)
             && crate::decision::valid_w3c_id(span_id, 16)
+            && let Ok(value) = http::HeaderValue::try_from(format!(
+                "00-{trace_id}-{span_id}-{}",
+                if sampled { "01" } else { "00" }
+            ))
         {
-            let value = format!("00-{trace_id}-{span_id}-01");
-            if let Ok(value) = http::HeaderValue::try_from(value) {
-                self.headers.insert("traceparent", value);
-            }
-            if let Some(state) = trace_state
-                && valid_tracestate(state)
-                && let Ok(value) = http::HeaderValue::try_from(state)
-            {
-                self.headers.insert("tracestate", value);
-            }
+            self.headers.insert("traceparent", value);
         }
     }
 
@@ -336,54 +326,6 @@ impl HttpRequest {
         self.max_response_bytes = max;
         self
     }
-}
-
-fn valid_tracestate(state: &str) -> bool {
-    if state.is_empty() || state.len() > 512 || !state.is_ascii() {
-        return false;
-    }
-    let mut keys = Vec::with_capacity(32);
-    for member in state.split(',') {
-        let member = member.trim_matches(|character| character == ' ' || character == '\t');
-        if member.is_empty() || keys.len() == 32 {
-            return false;
-        }
-        let Some((key, value)) = member.split_once('=') else {
-            return false;
-        };
-        if value.contains('=') || value.len() > 256 || !valid_tracestate_key(key) {
-            return false;
-        }
-        if !value
-            .bytes()
-            .all(|byte| (0x20..=0x7e).contains(&byte) && !matches!(byte, b',' | b'='))
-            || keys.contains(&key)
-        {
-            return false;
-        }
-        keys.push(key);
-    }
-    true
-}
-
-fn valid_tracestate_key(key: &str) -> bool {
-    if let Some((tenant, system)) = key.split_once('@') {
-        !system.contains('@')
-            && (1..=241).contains(&tenant.len())
-            && (1..=14).contains(&system.len())
-            && tenant
-                .bytes()
-                .all(|byte| valid_tracestate_key_byte(byte) || byte == b'/')
-            && system
-                .bytes()
-                .all(|byte| valid_tracestate_key_byte(byte) || byte == b'/')
-    } else {
-        (1..=256).contains(&key.len()) && key.bytes().all(valid_tracestate_key_byte)
-    }
-}
-
-fn valid_tracestate_key_byte(byte: u8) -> bool {
-    byte.is_ascii_digit() || byte.is_ascii_lowercase() || matches!(byte, b'_' | b'-' | b'*')
 }
 
 /// Encode `pairs` as an `application/x-www-form-urlencoded` body.
@@ -784,6 +726,17 @@ pub trait HttpTransport: Send + Sync + fmt::Debug {
         Ok(())
     }
 
+    /// Whether PPE may add a W3C `traceparent` to requests sent through
+    /// this transport.
+    ///
+    /// Off by default: trace identifiers reveal request correlation to the
+    /// peer, and a callout may leave the trust boundary. A host that wants
+    /// remote spans correlated opts in here. Either way a plugin cannot set
+    /// `traceparent` or `tracestate` itself.
+    fn propagates_trace_context(&self) -> bool {
+        false
+    }
+
     /// Perform one request and buffer the response.
     ///
     /// # Errors
@@ -1024,90 +977,51 @@ mod tests {
             .insert("traceparent", http::HeaderValue::from_static("malicious"));
         req.headers
             .insert("tracestate", http::HeaderValue::from_static("malicious"));
-        req.apply_trace_context(
-            Some("0123456789abcdef0123456789abcdef"),
-            Some("0123456789abcdef"),
-            Some("vendor=value"),
-        );
+        req.apply_trace_context(Some((
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            true,
+        )));
         assert_eq!(
-            req.headers
-                .get("traceparent")
-                .expect("traceparent")
-                .as_bytes(),
-            b"00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+            req.headers.get("traceparent").expect("traceparent"),
+            "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
         );
+        assert!(
+            !req.headers.contains_key("tracestate"),
+            "tracestate never leaves the trust boundary"
+        );
+    }
+
+    #[test]
+    fn an_unsampled_context_is_sent_unsampled() {
+        let mut req = HttpRequest::get("https://idp.example.com");
+        req.apply_trace_context(Some((
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            false,
+        )));
         assert_eq!(
-            req.headers
-                .get("tracestate")
-                .expect("tracestate")
-                .as_bytes(),
-            b"vendor=value"
+            req.headers.get("traceparent").expect("traceparent"),
+            "00-0123456789abcdef0123456789abcdef-0123456789abcdef-00"
         );
     }
 
     #[test]
-    fn invalid_trace_context_is_removed() {
-        let mut req = HttpRequest::get("https://idp.example.com");
-        req.headers
-            .insert("traceparent", http::HeaderValue::from_static("malicious"));
-        req.apply_trace_context(Some("invalid"), Some("invalid"), Some("bad"));
-        assert!(!req.headers.contains_key("traceparent"));
-        assert!(!req.headers.contains_key("tracestate"));
-    }
-
-    #[test]
-    fn uppercase_trace_identifiers_are_removed() {
-        let mut req = HttpRequest::get("https://idp.example.com");
-        req.apply_trace_context(
-            Some("ABCDEF0123456789ABCDEF0123456789"),
-            Some("fedcba9876543210"),
-            Some("vendor=value"),
-        );
-        assert!(!req.headers.contains_key("traceparent"));
-        assert!(!req.headers.contains_key("tracestate"));
-    }
-
-    #[test]
-    fn invalid_tracestate_is_removed_and_valid_state_is_preserved() {
-        for state in [
-            "vendor",
-            "vendor/name=value",
-            "vendor=one,vendor=two",
-            "=value",
-            "vendor=bad=value",
+    fn invalid_or_absent_trace_context_only_strips_plugin_headers() {
+        for context in [
+            Some(("invalid", "invalid", true)),
+            Some(("ABCDEF0123456789ABCDEF0123456789", "fedcba9876543210", true)),
+            None,
         ] {
             let mut req = HttpRequest::get("https://idp.example.com");
-            req.apply_trace_context(
-                Some("0123456789abcdef0123456789abcdef"),
-                Some("fedcba9876543210"),
-                Some(state),
-            );
-            assert!(req.headers.contains_key("traceparent"));
-            assert!(!req.headers.contains_key("tracestate"), "{state:?}");
+            req.headers
+                .insert("traceparent", http::HeaderValue::from_static("malicious"));
+            req.headers
+                .insert("tracestate", http::HeaderValue::from_static("malicious"));
+            req.apply_trace_context(context);
+            assert!(!req.headers.contains_key("traceparent"), "{context:?}");
+            assert!(!req.headers.contains_key("tracestate"), "{context:?}");
         }
-
-        let excessive = (0..33)
-            .map(|index| format!("vendor{index}=value"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut req = HttpRequest::get("https://idp.example.com");
-        req.apply_trace_context(
-            Some("0123456789abcdef0123456789abcdef"),
-            Some("fedcba9876543210"),
-            Some(&excessive),
-        );
-        assert!(!req.headers.contains_key("tracestate"));
-
-        let mut req = HttpRequest::get("https://idp.example.com");
-        req.apply_trace_context(
-            Some("0123456789abcdef0123456789abcdef"),
-            Some("fedcba9876543210"),
-            Some("vendor=value, tenant/one@system/value=other"),
-        );
-        assert_eq!(
-            req.headers.get("tracestate").expect("valid state"),
-            "vendor=value, tenant/one@system/value=other"
-        );
     }
 
     #[test]

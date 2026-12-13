@@ -95,6 +95,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
   values with `HttpRequestError::from(HttpTransportError)`.
 
+- **Breaking Rust API addition.** `RequestExtension` adds `trace_flags`, the
+  inbound W3C `trace-flags`. Struct literals must set it, or end with
+  `..Default::default()`.
+
 - **Breaking Rust API addition.** `OAuthDelegatorConfig` adds
   `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
   previous behaviour.
