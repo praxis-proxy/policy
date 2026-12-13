@@ -73,7 +73,7 @@ Requirements are carried from the origin. The IDs match the origin's.
 
 **Origin flows:** F1 (routed credential), F2 (static credential), F3 (rotation).
 
-**Origin acceptance examples:** AE1-AE11. Each one is covered by the unit test
+**Origin acceptance examples:** AE1-AE15. Each one is covered by the unit test
 scenarios below.
 
 ---
@@ -253,8 +253,9 @@ These are carried from the origin:
   and its context table. It runs on the plan's snapshot, as
   `check_revocation` dispatches `revocation.check` on the snapshot of the
   dispatch it checks. In order:
-  1. map the selector against the plan: the reference, the allowed set and
-     the strategy claim, raising the first three PPE deny codes;
+  1. map the selector against the plan: the reference, the allowed set, a
+     unique surviving row and the strategy claim, raising the first four PPE
+     deny codes;
   2. dispatch `credential.bind` with a payload naming the reference, the
      mapped secret name and the presentation. Plugins on the hook can deny;
      they never see the plan, its handles or any bytes;
@@ -302,6 +303,7 @@ These are carried from the origin:
   |---|---|---|
   | `credential.reference_undeclared` | 503 | PPE bind |
   | `credential.reference_not_allowed` | 403 | PPE bind |
+  | `credential.reference_ambiguous` (more than one row for the reference survives narrowing) | 503 | PPE bind |
   | `credential.strategy_mismatch` | 503 | PPE bind |
   | `credential.decision_missing` (no decision, or a decision whose credential requirement is none) | 503 | PPE bind |
   | `credential.secret_unavailable` | 503 | PPE bind |
@@ -358,6 +360,13 @@ These are carried from the origin:
   - Widening, redefining the table, or `replace_inherited` on the block is a
     load error.
   - Bind intersects all the sets.
+  - **Subscriptions select by narrowing.** Two rows may share a reference,
+    with different secrets and the same presentation. Bind takes the rows
+    for the router's reference, keeps those in the effective set, and binds
+    only if exactly one remains: none is `credential.reference_not_allowed`,
+    more than one is `credential.reference_ambiguous`. A subscription that
+    needs its own key for a provider therefore narrows to that row, and the
+    router stays unaware of subscriptions (origin AE15).
   - Per-caller facts include what the metadata phase fetched before
     authorization, such as a subscription resolved from an API key, so a
     subscription can narrow the set (origin R10, AE12).
@@ -477,6 +486,12 @@ These are carried from the origin:
 - **Can a subscription fetched in the metadata phase narrow the set?** Yes.
   External metadata is fetched before authorization, so an APL `restrict`
   credential set can depend on it. U2 tests it (AE12).
+- **Can a subscription choose between two keys for the same provider?** Yes,
+  by narrowing among rows that share a reference (see Opt-in binding and
+  narrowing). U2 and U3 test it (AE15).
+- **Is `RouteDecision` one per request?** Yes, and write-once. A future
+  filter with several callouts gets a per-destination record, never a second
+  `RouteDecision` (see Still Open).
 
 ### Deferred to Implementation
 
@@ -505,13 +520,16 @@ These are carried from the origin:
 These are in the origin's Outstanding Questions. None blocks U1-U4.
 - **Bind once per destination** for a filter with several callouts
   (praxis-proxy/ai#2191). Keep the selector `#[non_exhaustive]`; do not add a
-  destination field until there is a caller.
+  destination field until there is a caller. U3 keeps the shape open: bind
+  is an engine method over a plan the policy filter holds, so a
+  per-destination form is additive, and a callout filter would bind through
+  the policy filter, never by holding the plan. The broker's callouts run in
+  the pre-read, so the plan must be decided before them.
 - **Pre-read removals are pending** in Praxis until the pre-read ends, so a
-  later filter's pre-read hook still sees the caller's credential.
-- **Two credentials for one reference by subscription.** R7 maps a reference
-  to one secret. If subscriptions must pick different keys for the same
-  candidate, the router publishes distinct references or the table gains a
-  caller dimension.
+  later filter's pre-read hook still sees the caller's credential, and a
+  pre-read callout that copies request headers could forward it. Track the
+  fix in Praxis; U4's host guide and U6's docs say pre-read filters after
+  `policy` must not copy caller credential headers until then.
 
 ---
 
@@ -808,11 +826,15 @@ plus APL `restrict` credential sets.
     digits, `-`, `_` and `.`. Uppercase letters are allowed. Reject `.`, `..`
     and keys starting with `..`, following Kubernetes [IsConfigMapKey].
 - Every `mapping[].secret` must name a declared `secrets.values` entry.
-  Duplicate references or duplicate secrets in a table are refused.
+  A secret appears in at most one row. A reference may appear in several
+  rows only when they share a presentation; otherwise it is refused, since
+  the router's strategy claim is per reference.
 - When the mapped secret uses a `file` provider, load warns (decision log
   warning and `tracing::warn!`) if its provider ref does not end in
   `<name>/<key>` of the row's reference. It does not refuse: projected mounts
-  can use other layouts.
+  can use other layouts. Rows that share a reference skip the warning, since
+  at most one of their paths can follow it; the audit record is the control
+  there.
 - The first level that declares `credential.mapping` owns the table. Declaring
   the table binds nothing. A route or bundle opts in with `allow:`, which must
   be a subset of the effective set; lower levels may narrow further.
@@ -854,7 +876,11 @@ plus APL `restrict` credential sets.
   otherwise valid; one byte beyond each field's limit is refused, even below
   the general 256-byte cap. Keys containing `/`, whitespace or non-ASCII
   characters, and `.`, `..` or `..data`, are refused.
-- Error path: two table rows with the same reference fail to load.
+- Error path: two table rows with the same secret fail to load. Two rows
+  with the same reference and different presentations fail to load.
+- Happy path, Covers AE15: two rows share `openai-provider/token`, mapped to
+  `openai_basic` and `openai_premium`. Both load; the artifact lists both
+  under the reference.
 - Edge case, Covers AE14: a row whose reference is `openai-provider/token`
   and whose `file` ref is `anthropic-provider/api-key` loads with a warning
   naming the row. A row whose ref ends in `openai-provider/token` loads
@@ -940,6 +966,10 @@ coded denials.
   logs it. The provider ref is what makes a mispaired row visible.
 - The plan is single-use, because bind takes ownership of it. It is not
   `Clone` or `Serialize`, and its `Debug` is redacted.
+- Keep the bind API per-destination-callable. Bind is an engine method, not
+  a method on a type a filter can share, so a later form that binds once per
+  destination (the MCP broker, praxis-proxy/ai#2191) is additive and still
+  binds each destination at most once.
 
 **Execution note:** Implement the deny matrix test-first. Each code is a
 security outcome.
@@ -983,6 +1013,10 @@ security outcome.
   bytes (`Planted` leak check).
 - Error path, Covers AE13: a plugin on `credential.bind` denies one mapped
   secret name. Bind returns its violation and no set; another name binds.
+- Happy path, Covers AE15: with two rows for one reference, a plan narrowed
+  to `openai_premium` binds it. A plan narrowed to neither returns
+  `credential.reference_not_allowed`; a plan holding both returns
+  `credential.reference_ambiguous` (503) and no set.
 - Edge case: the `credential.bind` payload seen by a plugin carries the
   reference and the secret name, and no bytes (`Planted` leak check).
 - Edge case: a mapping failure (undeclared, not allowed, strategy mismatch)

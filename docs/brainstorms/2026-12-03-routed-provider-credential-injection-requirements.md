@@ -180,7 +180,10 @@ gateway that makes the final provider hop.
   OpenAI reference with the Anthropic key sends that key to OpenAI. The audit
   record therefore carries both the reference and the secret's provider ref,
   so a mispairing is visible afterwards. For `file` secrets, load warns when
-  the provider ref does not end in `<name>/<key>`.
+  the provider ref does not end in `<name>/<key>`. A reference may appear in
+  more than one row, each with its own secret and the same presentation, so
+  that per-caller narrowing (R10) chooses between them. Bind proceeds only
+  when narrowing leaves exactly one of those rows.
 - R8. PPE configuration owns presentation: `Authorization: Bearer <secret>`,
   or the raw secret in a named header (default `x-api-key`). Reserved prefixes,
   transport-controlled and hop-by-hop names, and `authorization` as an API-key
@@ -221,8 +224,10 @@ gateway that makes the final provider hop.
   routes, other hosts) can bind in the same call.
 - R17. Bind denials carry documented codes that separate configuration faults
   from authorization denials: reference not declared, reference outside the
-  caller's allowed set, strategy mismatch, routing decision missing when a
-  credential is required, secret unavailable. Nothing is forwarded on denial.
+  caller's allowed set, reference ambiguous after narrowing, strategy
+  mismatch, routing decision missing when a credential is required, secret
+  unavailable, and a `credential.bind` plugin's denial. Nothing is forwarded
+  on denial.
 
 **Rotation, secrecy, migration**
 
@@ -297,6 +302,12 @@ gateway that makes the final provider hop.
   `openai-provider/token` and whose `file` secret ref is
   `anthropic-provider/api-key`, load warns naming the row, and each bind's
   audit record shows both the reference and the provider ref.
+- AE15. **Covers R7, R10, R17.** Given two rows for `openai-provider/token`,
+  mapped to `openai_basic` and `openai_premium`, and APL that narrows by the
+  caller's subscription to one of them, a basic caller binds `openai_basic`
+  and a premium caller binds `openai_premium` for the same router choice. A
+  caller whose policy narrows to neither denies with the "outside allowed set"
+  code. A caller left with both denies as ambiguous.
 
 ---
 
@@ -370,6 +381,12 @@ gateway that makes the final provider hop.
     time, which the `credential.bind` hook payload can carry and a plan
     decided before routing cannot. R11's "exactly one provider credential
     header" then reads as "exactly one provider credential presentation".
+- **A subscription selects a credential by narrowing.** The router knows
+  the provider, not the caller's subscription, and PPE knows the
+  subscription after the metadata phase. So two rows may share a reference,
+  and per-caller narrowing picks the row: the router never needs to see
+  subscriptions, and the selectable set stays the finite table. When more
+  than one row survives narrowing, bind denies rather than guess.
 - **Bind in the `policy` filter's own `on_request`.** The same filter instance
   already runs in the pre-read and in the request phase, and `on_request`
   after the router is exactly where `credential_inject` works today. No new
@@ -461,20 +478,26 @@ gateway that makes the final provider hop.
 - [Affects R13, R14][Technical] **One bind per destination.** The MCP broker
   calls several servers in one request, during the body pre-read, each with
   its own credential (praxis-proxy/ai#2191). Not needed for this work, but the
-  API must not rule it out: the selector type stays `#[non_exhaustive]` so a
-  destination can be added, and the plan's single-use rule would become "once
-  per destination". On the Praxis side, `RouteDecision` is one per request;
-  a filter with several callouts would need one per callout.
+  API must not rule it out:
+  - the selector stays `#[non_exhaustive]`, so a destination can be added;
+  - bind stays an engine method that takes the plan, so a per-destination
+    form (bind once per destination, each destination at most once) is
+    additive and keeps single use per destination;
+  - the callout filter asks the `policy` filter to bind through a core API;
+    it never holds the plan, so R13 holds;
+  - the plan must exist before the first callout, so `policy` decides in
+    the pre-read ahead of the broker, and pipeline validation (R5) checks
+    that order.
+
+  On the Praxis side, `RouteDecision` stays one per request and write-once.
+  A filter with several callouts publishes one per-destination decision per
+  callout, never a second `RouteDecision`.
 - [Affects R11][Technical] **Pre-read removals are pending.** In Praxis,
   header removals made in the pre-read apply when it ends. A later filter's
   pre-read hook still sees the caller's credential in `ctx.request.headers`
-  (only `pending_header_value` shows the removal). Nothing is forwarded, but
-  in-process filters can read it. Decide whether that is acceptable or
-  whether Praxis applies removals immediately.
-- [Affects R7, R10][Product] **Choosing between credentials for one provider
-  by subscription.** R10 lets a subscription narrow which credentials are
-  reachable. If a deployment instead wants two subscriptions to reach the same
-  candidate with different keys, one reference would map to more than one
-  secret, which R7 refuses. Either the router publishes a distinct reference
-  per subscription, or the table gains a caller dimension. Confirm which case
-  the subscription use actually needs.
+  (only `pending_header_value` shows the removal). It never reaches the
+  provider upstream, but in-process filters can read it, and a pre-read
+  callout that copies request headers could send it to its destination.
+  Track in Praxis whether removals apply immediately or callouts read the
+  pending view; until then, document that pre-read filters after `policy`
+  must not forward the caller's credential headers.
