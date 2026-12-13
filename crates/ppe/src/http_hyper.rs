@@ -432,20 +432,20 @@ impl HyperTransport {
     }
 
     /// Return the shared client, building it on first use.
-    fn client(&self, profile: Option<&str>) -> Result<HyperClient, HttpTransportError> {
+    fn client(
+        &self,
+        profile: Option<&str>,
+        uri: &http::Uri,
+    ) -> Result<HyperClient, HttpTransportError> {
         let key = profile.map(str::to_owned);
         // Keep this guard while acquiring the client lock. Rotation acquires
-        // the same locks in this order, so a profile cannot be replaced
-        // between validation and publication of its pool.
+        // the same locks in this order, so the profile authorized here for
+        // this destination is the one whose pool is returned or built.
         let profiles = self.tls_profiles.lock().map_err(|_error| {
             HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
         })?;
         let tls_profile = profile
-            .map(|name| {
-                profiles.get(name).ok_or_else(|| {
-                    HttpTransportError::Rejected(format!("unknown TLS profile `{name}`"))
-                })
-            })
+            .map(|name| authorized_profile(&profiles, name, uri))
             .transpose()?;
         let mut clients = self.clients.lock().map_err(|_error| {
             HttpTransportError::Connect("HTTP client lock poisoned".to_owned())
@@ -655,24 +655,10 @@ impl HttpTransport for HyperTransport {
             .url
             .parse()
             .map_err(|e| HttpTransportError::InvalidRequest(format!("url '{}': {e}", req.url)))?;
-        let (Some("https"), Some(host)) = (uri.scheme_str(), uri.host()) else {
-            return Err(HttpTransportError::Rejected(format!(
-                "TLS profile `{profile}` requires an HTTPS URL with a host"
-            )));
-        };
-        let port = uri.port_u16().unwrap_or(443);
         let profiles = self.tls_profiles.lock().map_err(|_error| {
             HttpTransportError::Connect("TLS profile lock poisoned".to_owned())
         })?;
-        match profiles.get(profile) {
-            None => Err(HttpTransportError::Rejected(format!(
-                "unknown TLS profile `{profile}`"
-            ))),
-            Some(tls) if !tls.permits(host, port) => Err(HttpTransportError::Rejected(format!(
-                "TLS profile `{profile}` is not authorized for {host}:{port}"
-            ))),
-            Some(_) => Ok(()),
-        }
+        authorized_profile(&profiles, profile, &uri).map(drop)
     }
 
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
@@ -687,12 +673,11 @@ impl HttpTransport for HyperTransport {
                 req.url
             )));
         }
-        self.validate_request(&req)?;
 
         // Build the pool even when the destination is later refused, so
         // a refused first request still lands the client on the runtime
         // that served it.
-        let client = self.client(req.tls_profile.as_deref())?;
+        let client = self.client(req.tls_profile.as_deref(), &uri)?;
 
         if !self.allow_private_destinations
             && let Some(host) = uri.host()
@@ -778,6 +763,30 @@ impl HttpTransport for HyperTransport {
             // `Elapsed` carries no detail worth keeping; the deadline is
             // already on the request the caller built.
             .map_err(|_elapsed| HttpTransportError::Timeout)?
+    }
+}
+
+/// Resolve profile `name` from the locked map and check that it is bound to
+/// the HTTPS destination of `uri`.
+fn authorized_profile<'a>(
+    profiles: &'a HashMap<String, TlsProfile>,
+    name: &str,
+    uri: &http::Uri,
+) -> Result<&'a TlsProfile, HttpTransportError> {
+    let (Some("https"), Some(host)) = (uri.scheme_str(), uri.host()) else {
+        return Err(HttpTransportError::Rejected(format!(
+            "TLS profile `{name}` requires an HTTPS URL with a host"
+        )));
+    };
+    let port = uri.port_u16().unwrap_or(443);
+    match profiles.get(name) {
+        None => Err(HttpTransportError::Rejected(format!(
+            "unknown TLS profile `{name}`"
+        ))),
+        Some(profile) if !profile.permits(host, port) => Err(HttpTransportError::Rejected(
+            format!("TLS profile `{name}` is not authorized for {host}:{port}"),
+        )),
+        Some(profile) => Ok(profile),
     }
 }
 
@@ -1205,6 +1214,30 @@ mod tests {
         assert!(
             t.clients.lock().expect("client lock").is_empty(),
             "no pool is built for a refused profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rechecks_the_binding_when_the_profile_changes_after_validation() {
+        let t = HyperTransport::new().with_tls_profile(
+            "rotating",
+            TlsProfile::for_destinations(["127.0.0.1:1"]).expect("destination"),
+        );
+        let request = HttpRequest::get("https://127.0.0.1:1/x").tls_profile("rotating");
+        t.validate_request(&request).expect("bound before rotation");
+        t.replace_tls_profiles(HashMap::from([(
+            "rotating".to_owned(),
+            TlsProfile::for_destinations(["billing.internal"]).expect("destination"),
+        )]))
+        .expect("rotation");
+        let error = t.execute(request).await.expect_err("rebound elsewhere");
+        assert!(
+            matches!(error, HttpTransportError::Rejected(_)),
+            "the pool lookup must check the binding of the profile it resolves: {error:?}"
+        );
+        assert!(
+            t.clients.lock().expect("client lock").is_empty(),
+            "no pool is built for the rebound profile"
         );
     }
 
