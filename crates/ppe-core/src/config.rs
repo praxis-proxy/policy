@@ -2845,8 +2845,9 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 }
 
 /// Check every `rate_limits:` step: it names a declared plugin, that plugin
-/// declares a rate-limit hook, and a pre-identity plugin sits only where an
-/// HTTP request can reach it.
+/// declares a rate-limit hook, a pre-identity plugin sits only where an HTTP
+/// request can reach it, and an llm-input plugin sits only where an LLM
+/// request can reach it.
 fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     let plugins: HashMap<&str, &crate::plugin::PluginConfig> = config
         .plugins
@@ -2855,7 +2856,8 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
         .collect();
     let check = |block: &RouteRateLimitConfig,
                  context: &str,
-                 non_http_entity: Option<&str>|
+                 non_http_entity: Option<&str>,
+                 non_llm_entity: Option<&str>|
      -> Result<(), Box<PluginError>> {
         for step in &block.steps {
             let Some(plugin) = plugins.get(step.name.as_str()) else {
@@ -2866,11 +2868,14 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
             };
             let declares = |hook: &str| plugin.hooks.iter().any(|h| h == hook);
             let pre_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY);
-            if !pre_identity && !declares(crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY) {
+            let post_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY);
+            let llm_input = declares(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT);
+
+            if !pre_identity && !post_identity && !llm_input {
                 return Err(config_error(format!(
                     "{context} rate_limits lists plugin '{}', which declares no rate-limit hook, \
                      so nothing dispatches it from there; add `ratelimit.pre_identity` or \
-                     `ratelimit.post_identity` to its `hooks:`",
+                     `ratelimit.post_identity` or `ratelimit.llm_input` to its `hooks:`",
                     step.name
                 )));
             }
@@ -2883,20 +2888,31 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                     step.name
                 )));
             }
+            if llm_input && let Some(entity_type) = non_llm_entity {
+                return Err(config_error(format!(
+                    "{context} rate_limits lists plugin '{}', which declares \
+                     `ratelimit.llm_input`. That hook never reaches a {entity_type} route; \
+                     list the plugin under `global`, `global.defaults.llm` or an `llm:` \
+                     route instead",
+                    step.name
+                )));
+            }
         }
         Ok(())
     };
 
     for (scope, block) in step_list_blocks(config, &RATE_LIMITS_BLOCK) {
-        let (context, non_http) = match scope {
-            StepListScope::Global => ("global".to_owned(), None),
+        let (context, non_http, non_llm) = match scope {
+            StepListScope::Global => ("global".to_owned(), None, None),
             StepListScope::EntityDefault(entity_type) => (
                 format!("global.defaults.{entity_type}"),
                 (entity_type != ENTITY_HTTP).then(|| entity_type.to_owned()),
+                (entity_type != ENTITY_LLM).then(|| entity_type.to_owned()),
             ),
             StepListScope::Group(group_name) => (
                 format!("policy group '{group_name}'"),
-                group_only_entity_types(config, group_name),
+                group_unreachable_entity_types(config, group_name, ENTITY_HTTP),
+                group_unreachable_entity_types(config, group_name, ENTITY_LLM),
             ),
             StepListScope::Route(i, route) => (
                 format!("route {i}"),
@@ -2904,9 +2920,13 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                     .map(|(entity_type, _)| entity_type)
                     .filter(|entity_type| *entity_type != ENTITY_HTTP)
                     .map(str::to_owned),
+                route_entity_identity(route)
+                    .map(|(entity_type, _)| entity_type)
+                    .filter(|entity_type| *entity_type != ENTITY_LLM)
+                    .map(str::to_owned),
             ),
         };
-        check(block, &context, non_http.as_deref())?;
+        check(block, &context, non_http.as_deref(), non_llm.as_deref())?;
     }
     Ok(())
 }
@@ -2975,12 +2995,18 @@ fn validate_revocation(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     Ok(())
 }
 
-/// The non-HTTP entity types of the routes joining `group_name`, or `None`
-/// when an HTTP route joins it or no route does.
+/// The entity types of routes joining `group_name` that are not `reachable`,
+/// or `None` when a route of the `reachable` entity type joins the group or
+/// no route joins it at all.
 ///
-/// Narrow on purpose: a group that some HTTP route joins can still run a
-/// pre-identity step there, so only a group no HTTP request can reach is wrong.
-fn group_only_entity_types(config: &PolicyConfig, group_name: &str) -> Option<String> {
+/// Narrow on purpose: a group that some route of the required entity type
+/// joins can still run the hook there, so only a group no such request can
+/// reach is wrong.
+fn group_unreachable_entity_types(
+    config: &PolicyConfig,
+    group_name: &str,
+    reachable: &str,
+) -> Option<String> {
     let mut types: Vec<&str> = Vec::new();
     for route in config
         .routes
@@ -2990,7 +3016,7 @@ fn group_only_entity_types(config: &PolicyConfig, group_name: &str) -> Option<St
         let Some((entity_type, _)) = route_entity_identity(route) else {
             continue;
         };
-        if entity_type == ENTITY_HTTP {
+        if entity_type == reachable {
             return None;
         }
         if !types.contains(&entity_type) {
@@ -6042,6 +6068,7 @@ plugins:
   - { name: per-user, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: per-plan, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: per-tool, kind: builtin, hooks: [ratelimit.post_identity] }
+  - { name: model-limit, kind: builtin, hooks: [ratelimit.llm_input] }
   - { name: plain, kind: builtin, hooks: [http.request] }
 "#;
 
@@ -6208,8 +6235,9 @@ routes:
         assert!(
             err.contains("plugin 'plain'")
                 && err.contains("ratelimit.pre_identity")
-                && err.contains("ratelimit.post_identity"),
-            "the error must name the plugin and both hooks it could declare: {err}"
+                && err.contains("ratelimit.post_identity")
+                && err.contains("ratelimit.llm_input"),
+            "the error must name the plugin and all hooks it could declare: {err}"
         );
     }
 
@@ -6258,6 +6286,68 @@ routes:
             rate_limit_config(body)
                 .unwrap_or_else(|e| panic!("`{body}` places each stage where it runs: {e}"));
         }
+    }
+
+    #[test]
+    fn a_llm_input_plugin_loads_wherever_an_llm_request_reaches_it() {
+        for body in [
+            "global:\n  rate_limits: [model-limit]\n",
+            "global:\n  defaults:\n    llm:\n      rate_limits: [model-limit]\n",
+            "routes:\n  - llm: gpt\n    rate_limits: [model-limit]\n",
+            "groups:\n  llm-only:\n    rate_limits: [model-limit]\nroutes:\n  - llm: gpt\n    \
+             groups: llm-only\n",
+            "groups:\n  mixed:\n    rate_limits: [model-limit]\nroutes:\n  - llm: gpt\n    \
+             groups: mixed\n  - tool: t\n    groups: mixed\n",
+            "groups:\n  mixed:\n    rate_limits: [model-limit]\nroutes:\n  - llm: gpt\n    \
+             groups: mixed\n  - http: { path_prefix: /v1 }\n    groups: mixed\n",
+        ] {
+            rate_limit_config(body).unwrap_or_else(|e| {
+                panic!("`{body}` places llm-input where an llm request reaches it: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn a_llm_input_plugin_under_a_non_llm_scope_is_rejected() {
+        for (scope, body) in [
+            (
+                "route 0",
+                "routes:\n  - tool: t\n    rate_limits: [model-limit]\n",
+            ),
+            (
+                "route 0",
+                "routes:\n  - http: { path_prefix: /v1 }\n    rate_limits: [model-limit]\n",
+            ),
+            (
+                "global.defaults.http",
+                "global:\n  defaults:\n    http:\n      rate_limits: [model-limit]\n",
+            ),
+            (
+                "policy group 'tools'",
+                "groups:\n  tools:\n    rate_limits: [model-limit]\nroutes:\n  - tool: t\n    \
+                 groups: tools\n",
+            ),
+        ] {
+            let err = rate_limit_error(body);
+            assert!(
+                err.contains(&format!("{scope} rate_limits lists plugin 'model-limit'"))
+                    && err.contains("llm:"),
+                "an llm-input plugin at `{scope}` can never run there: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cmf_hook_plugin_under_rate_limits_is_rejected() {
+        let yaml = "plugins:\n  - { name: apl, kind: builtin, hooks: [cmf.llm_input] }\n\
+                    global:\n  rate_limits: [apl]\n";
+        let err = parse_config(yaml)
+            .expect_err("cmf.llm_input is not a rate-limit hook")
+            .to_string();
+        assert!(
+            err.contains("plugin 'apl'") && err.contains("ratelimit.llm_input"),
+            "the error must name the plugin and suggest the right hook: {err}"
+        );
     }
 
     #[test]

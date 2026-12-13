@@ -497,12 +497,20 @@ impl HttpTransport for HyperTransport {
             let body = match Limited::new(body, limit).collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
-                    return Err(HttpTransportError::ResponseTooLarge {
-                        actual: limit.saturating_add(1),
-                        limit,
+                    let actual = limit.saturating_add(1);
+                    return Err(if parts.status == http::StatusCode::UNAUTHORIZED {
+                        HttpTransportError::UnauthorizedResponseTooLarge { actual, limit }
+                    } else {
+                        HttpTransportError::ResponseTooLarge { actual, limit }
                     });
                 },
-                Err(e) => return Err(HttpTransportError::Io(e.to_string())),
+                Err(e) => {
+                    return Err(if parts.status == http::StatusCode::UNAUTHORIZED {
+                        HttpTransportError::UnauthorizedIo(e.to_string())
+                    } else {
+                        HttpTransportError::Io(e.to_string())
+                    });
+                },
             };
 
             Ok::<_, HttpTransportError>(

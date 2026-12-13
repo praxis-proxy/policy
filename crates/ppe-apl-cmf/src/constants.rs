@@ -183,6 +183,8 @@ pub const BAG_LLM_TEMPERATURE: &str = "llm.input.temperature";
 pub const BAG_LLM_TOP_P: &str = "llm.input.top_p";
 /// Bag key `llm.input.stream`.
 pub const BAG_LLM_STREAM: &str = "llm.input.stream";
+/// Bag key `llm.model.id`.
+pub const BAG_LLM_MODEL_ID: &str = "llm.model.id";
 /// Bag key `llm.input.instructions_digest`.
 pub const BAG_LLM_INSTRUCTIONS_DIGEST: &str = "llm.input.instructions_digest";
 // Violation `details` keys carrying a transpiled `denyWith` (custom HTTP

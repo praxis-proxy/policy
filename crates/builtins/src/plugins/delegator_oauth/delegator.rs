@@ -180,6 +180,17 @@ impl OAuthDelegator {
                 ),
             }));
         }
+        // The host writes the prefix into an HTTP field value, where a CR or
+        // LF would end the header early and anything after it would arrive
+        // as a header of its own.
+        if typed.scheme_prefix.chars().any(char::is_control) {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' ({KIND}): scheme_prefix must not contain control characters",
+                    cfg.name
+                ),
+            }));
+        }
 
         let secret = typed.client_secret_source.resolve().map_err(|e| {
             Box::new(PluginError::Config {
@@ -894,7 +905,8 @@ impl OAuthDelegator {
             audience.to_owned(),
             effective_scopes,
             expires_at,
-        );
+        )
+        .with_outbound_prefix(self.typed.scheme_prefix.as_str());
 
         Ok(Mint {
             token,
@@ -1493,6 +1505,33 @@ mod construction_tests {
         c["client_id"] = json!("");
         let err = err_of(c);
         assert!(err.contains("client_id must be non-empty"), "{err}");
+    }
+
+    #[test]
+    fn a_scheme_prefix_with_a_control_character_is_rejected() {
+        for prefix in [
+            "Bearer\r\nX-Injected: 1\r\n",
+            "Bearer\n",
+            "Bearer\0",
+            "Bearer\t",
+        ] {
+            let mut c = valid();
+            c["scheme_prefix"] = json!(prefix);
+            let err = err_of(c);
+            assert!(
+                err.contains("scheme_prefix must not contain control characters"),
+                "{prefix:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_or_custom_scheme_prefix_builds() {
+        for prefix in ["", "token ", "Bearer "] {
+            let mut c = valid();
+            c["scheme_prefix"] = json!(prefix);
+            OAuthDelegator::new(cfg(Some(c))).unwrap();
+        }
     }
 
     /// A secret sourced from an environment variable that is not set must fail

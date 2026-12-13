@@ -549,6 +549,7 @@ mod tests {
                 ("metadata.fetch", INTERNAL),
                 ("ratelimit.pre_identity", INTERNAL),
                 ("ratelimit.post_identity", INTERNAL),
+                ("ratelimit.llm_input", INTERNAL),
                 ("revocation.check", INTERNAL),
             ],
             "the revocation check points of the built-in hooks changed"

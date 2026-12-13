@@ -1,9 +1,10 @@
 # Embedded request rate limiter
 
 `ratelimit/limitador` uses in-process [Limitador] counters at the
-`ratelimit.pre_identity` and `ratelimit.post_identity` hooks. It lives in
-`praxis-policy-builtins` behind the `experimental-ratelimit` feature; the
-`builtins` feature does not enable it.
+`ratelimit.pre_identity`, `ratelimit.post_identity`, and
+`ratelimit.llm_input` hooks. It lives in `praxis-policy-builtins` behind
+the `experimental-ratelimit` feature; the `builtins` feature does not
+enable it.
 
 The [rate-limiting guide] covers policy examples, host integration,
 counter behavior, denials, and limits. The source is split across
