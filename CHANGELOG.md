@@ -64,6 +64,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   issuing STS nested, so treat a depth limit as best effort and enforce a hard
   limit at the STS.
 
+- **Cached-input and reasoning token counts.** `TokenUsage` adds
+  `cached_input_tokens`, `reasoning_tokens` and `reasoning_in_output`, and the
+  completion slot writes `llm.output.tokens.cached_input` and
+  `llm.output.tokens.reasoning` (aliases `completion.tokens.cached_input` and
+  `completion.tokens.reasoning`) when the host reports them. An unreported
+  count leaves its key absent; a reported zero is written.
+  ([#413](https://github.com/praxis-proxy/policy/issues/413))
+
 ### Changed
 
 - **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
@@ -89,6 +97,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
   previous behaviour.
   ([#139](https://github.com/praxis-proxy/policy/issues/139))
+
+- **Breaking Rust API addition.** `TokenUsage` adds `cached_input_tokens`,
+  `reasoning_tokens` and `reasoning_in_output`; struct literals must set them
+  or end with `..Default::default()`. Serialized usage without the new fields
+  still deserializes.
+  ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
 ### Fixed
 
