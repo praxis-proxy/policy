@@ -3309,7 +3309,6 @@ dependencies = [
 name = "praxis-policy-http-hyper-e2e"
 version = "0.8.0"
 dependencies = [
- "bytes",
  "praxis-policy",
  "praxis-policy-core",
  "rcgen",
