@@ -105,7 +105,7 @@ mod tests {
             "client_secret_source": { "kind": "literal", "secret": "s" },
         });
         if resolves {
-            config["identity"] = serde_json::json!({});
+            config["identity"] = serde_json::json!({ "audiences": ["api"] });
         }
         IntrospectionFactory.create(&PluginConfig {
             name: "introspect".into(),

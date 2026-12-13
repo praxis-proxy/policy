@@ -70,6 +70,9 @@ pub mod plugins;
 #[cfg(feature = "_token_lookup")]
 mod token_lookup;
 
+#[cfg(feature = "_actor_chain")]
+mod actor_chain;
+
 #[cfg(feature = "_kubernetes")]
 mod kubernetes;
 

@@ -459,17 +459,13 @@ impl MetadataHttp {
                 shared_flight: false,
             };
         };
-        let candidate = match cache.lookup(&key) {
-            CacheLookup::Fresh(response) => {
-                return Evaluation {
-                    cache: MetadataCacheDisposition::Hit,
-                    result: Ok(response),
-                    shared_flight: false,
-                };
-            },
-            CacheLookup::NeedsRefresh(candidate) => Some(candidate),
-            CacheLookup::Miss => None,
-        };
+        if let CacheLookup::Fresh(response) = cache.lookup(&key) {
+            return Evaluation {
+                cache: MetadataCacheDisposition::Hit,
+                result: Ok(response),
+                shared_flight: false,
+            };
+        }
         let can_repeat = self.compiled.request.method() == RequestMethod::Get
             || self.compiled.request.retry_policy().retry_delivered;
         let mut shared_flight = false;
@@ -502,22 +498,28 @@ impl MetadataHttp {
                     break waited;
                 },
                 FlightClaim::Leader(leader) => {
-                    if let CacheLookup::Fresh(response) = cache.lookup(&key) {
-                        let result = Ok(response);
-                        leader.complete(result.clone());
-                        return Evaluation {
-                            cache: MetadataCacheDisposition::Hit,
-                            result,
-                            shared_flight: false,
-                        };
-                    }
+                    // Read the entry again: an earlier leader may have refreshed
+                    // it, or dropped it on a refusal, while this call waited.
+                    let candidate = match cache.lookup(&key) {
+                        CacheLookup::Fresh(response) => {
+                            let result = Ok(response);
+                            leader.complete(result.clone());
+                            return Evaluation {
+                                cache: MetadataCacheDisposition::Hit,
+                                result,
+                                shared_flight: false,
+                            };
+                        },
+                        CacheLookup::NeedsRefresh(candidate) => Some(candidate),
+                        CacheLookup::Miss => None,
+                    };
                     let result = self
                         .fetch_uncached(
                             &bag,
                             snapshot.as_ref(),
                             extensions,
                             Some(key),
-                            candidate.clone(),
+                            candidate,
                             generation,
                         )
                         .await;
@@ -709,6 +711,17 @@ impl MetadataHttp {
                 updated
             };
         }
+        // A source that answered and refused, such as a 403 or an unparseable
+        // 2xx, has withdrawn the cached answer. Drop it, so a later 5xx or
+        // timeout cannot serve it stale.
+        if let Err(failure) = &result
+            && failure.status().is_some()
+            && !stale_eligible(failure)
+            && let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key.as_ref())
+        {
+            cache.forget(key);
+            candidate = None;
+        }
         if result.as_ref().is_err_and(stale_eligible)
             && let Some(mut stale) = self.stale(candidate.as_ref())
         {
@@ -771,11 +784,14 @@ impl MetadataHttp {
             },
             breaker_transition: None,
         });
-        if accepted_status != StatusCode::UNAUTHORIZED
-            && let (Some(cache), Some(key), Some(departure)) =
-                (&self.compiled.cache, cache_key, departure)
-        {
-            cache.insert(key, Arc::clone(&fetched), departure);
+        if let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key) {
+            if accepted_status == StatusCode::UNAUTHORIZED {
+                // An accepted 401 is still a refusal: drop the earlier answer
+                // rather than keep it for a later outage to serve stale.
+                cache.forget(&key);
+            } else if let Some(departure) = departure {
+                cache.insert(key, Arc::clone(&fetched), departure);
+            }
         }
         Ok(fetched)
     }
