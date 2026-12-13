@@ -235,9 +235,11 @@ expressed today only by separate routes, and is out of scope here.
   `when:` conditions. Steps run only in modes that cannot modify the payload
   (`concurrent`, `audit`, `fire_and_forget`), and load refuses `sequential`
   and `transform`: a serial chain hands a modification to the next plugin
-  before bind could reject it. A `concurrent` step must set `on_error: fail`,
-  so a plugin that faults denies rather than lets the bind through. No
-  APL phase runs on the hook.
+  before bind could reject it. Only `concurrent` steps can deny: each must
+  set `on_error: fail`, so a plugin that faults denies rather than lets the
+  bind through. `audit` and `fire_and_forget` steps observe only; the
+  executor does not enforce their violations, so a plugin meant to deny must
+  run as `concurrent`. No APL phase runs on the hook.
 - R15. A plan binds against the policy snapshot it was decided on, even if the
   policy or secret declarations reload between decide and bind.
 - R16. A host that already knows the reference when it evaluates (plain HTTP
@@ -313,8 +315,8 @@ expressed today only by separate routes, and is out of scope here.
   phase, to a subscription that APL narrows to `anthropic_provider`, when the
   router selects the OpenAI candidate, bind denies with the "outside allowed
   set" code. A caller on another subscription binds the OpenAI credential.
-- AE13. **Covers R14.** Given a plugin on `credential.bind` that denies one
-  mapped secret name, bind returns that plugin's violation and nothing is
+- AE13. **Covers R14.** Given a `concurrent` plugin on `credential.bind`
+  that denies one mapped secret name, bind returns that plugin's violation and nothing is
   injected. The plugin's payload carries no secret bytes or handles. A
   `credential_bind:` step in `sequential` or `transform` mode, or a
   `concurrent` step without `on_error: fail`, fails to load.

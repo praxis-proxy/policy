@@ -273,8 +273,10 @@ These are carried from the origin:
     steps in `sequential` or `transform` mode, because the serial executor
     hands an accepted modification to the next plugin before dispatch returns
     (`executor.rs`, the sequential chain). Only `concurrent`, `audit` and
-    `fire_and_forget` steps load, and none of them can modify. A `concurrent`
-    step must set `on_error: fail`, so a fault denies. The built-in step also
+    `fire_and_forget` steps load, and none of them can modify. Only
+    `concurrent` steps can deny, and each must set `on_error: fail`, so a
+    fault denies. `audit` and `fire_and_forget` steps observe only: the
+    executor does not enforce their violations. The built-in step also
     keeps its own copy of the reference and the mapped row.
   - **No APL phase.** Policy conditions on the caller go before routing, as
     a `when:` plus `restrict` narrowing (see Opt-in binding and narrowing).
@@ -839,9 +841,10 @@ plus APL `restrict` credential sets.
 - When the mapped secret uses a `file` provider, load warns (decision log
   warning and `tracing::warn!`) if its provider ref does not end in
   `<name>/<key>` of the row's reference. It does not refuse: projected mounts
-  can use other layouts. Rows that share a reference skip the warning, since
-  at most one of their paths can follow it; the audit record is the control
-  there.
+  can use other layouts. Each row is checked on its own, including rows
+  that share a reference: two shared rows can both follow the layout under
+  different parents, such as `basic/openai-provider/token` and
+  `premium/openai-provider/token`.
 - The first level that declares `credential.mapping` owns the table. Declaring
   the table binds nothing. A route or bundle opts in with `allow:`, which must
   be a subset of the effective set; lower levels may narrow further.
@@ -888,6 +891,9 @@ plus APL `restrict` credential sets.
 - Happy path, Covers AE15: two rows share `openai-provider/token`, mapped to
   `openai_basic` and `openai_premium`. Both load; the artifact lists both
   under the reference.
+- Edge case: two rows share `openai-provider/token`; one maps a `file` ref
+  `basic/openai-provider/token`, the other `anthropic-provider/api-key`. Load
+  warns for the second row only.
 - Edge case, Covers AE14: a row whose reference is `openai-provider/token`
   and whose `file` ref is `anthropic-provider/api-key` loads with a warning
   naming the row. A row whose ref ends in `openai-provider/token` loads
