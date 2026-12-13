@@ -814,17 +814,21 @@ fn authorized_profile<'a>(
     name: &str,
     uri: &http::Uri,
 ) -> Result<&'a TlsProfile, HttpTransportError> {
-    let (Some("https"), Some(host)) = (uri.scheme_str(), uri.host()) else {
+    let (Some("https"), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
         return Err(HttpTransportError::Rejected(format!(
             "TLS profile `{name}` requires an HTTPS URL with a host"
         )));
     };
-    let port = uri.port_u16().unwrap_or(443);
+    let (host, port) = parse_destination(authority.as_str()).map_err(|_error| {
+        HttpTransportError::Rejected(format!(
+            "TLS profile `{name}` requires a plain host and valid port"
+        ))
+    })?;
     match profiles.get(name) {
         None => Err(HttpTransportError::Rejected(format!(
             "unknown TLS profile `{name}`"
         ))),
-        Some(profile) if !profile.permits(host, port) => Err(HttpTransportError::Rejected(
+        Some(profile) if !profile.permits(&host, port) => Err(HttpTransportError::Rejected(
             format!("TLS profile `{name}` is not authorized for {host}:{port}"),
         )),
         Some(profile) => Ok(profile),
@@ -843,10 +847,18 @@ fn parse_destination(destination: &str) -> Result<(String, u16), HttpTransportEr
     if authority.as_str().contains('@') || authority.host().is_empty() {
         return Err(invalid());
     }
-    Ok((
-        authority.host().to_ascii_lowercase(),
-        authority.port_u16().unwrap_or(443),
-    ))
+    // `port()` is `None` both when absent and when out of range or not
+    // numeric, so look for the separator to tell them apart.
+    let explicit = authority
+        .as_str()
+        .strip_prefix(authority.host())
+        .is_some_and(|rest| !rest.is_empty());
+    let port = match (explicit, authority.port_u16()) {
+        (false, _) => 443,
+        (true, Some(port)) => port,
+        (true, None) => return Err(invalid()),
+    };
+    Ok((authority.host().to_ascii_lowercase(), port))
 }
 
 fn default_port(uri: &http::Uri) -> u16 {
@@ -1304,6 +1316,8 @@ mod tests {
             "https://billing.internal",
             "user@billing.internal",
             "a/b",
+            "billing.internal:65536",
+            "billing.internal:abc",
         ] {
             assert!(
                 matches!(
@@ -1319,6 +1333,23 @@ mod tests {
                 Err(HttpTransportError::InvalidRequest(_))
             ),
             "a profile bound to nothing must be refused"
+        );
+        let t = HyperTransport::new().with_tls_profile(
+            "explicit",
+            TlsProfile::for_destinations(["billing.internal:8443"]).expect("valid port"),
+        );
+        t.validate_request(
+            &HttpRequest::get("https://billing.internal:8443/").tls_profile("explicit"),
+        )
+        .expect("the explicit port is bound");
+        assert!(
+            matches!(
+                t.validate_request(
+                    &HttpRequest::get("https://billing.internal/").tls_profile("explicit")
+                ),
+                Err(HttpTransportError::Rejected(_))
+            ),
+            "an explicit port does not also bind 443"
         );
     }
 }
