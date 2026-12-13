@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use praxis_policy_apl_cmf::constants::DETAIL_HTTP_STATUS;
+use praxis_policy_apl_cmf::constants::{DETAIL_HTTP_HEADERS, DETAIL_HTTP_STATUS};
 use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
 use praxis_policy_builtins::plugins::ratelimit::{
     CODE_CHECK_FAILED, CODE_EXCEEDED, CODE_MISSING_ATTRIBUTE, CODE_NO_HTTP_METHOD,
@@ -944,6 +944,7 @@ async fn a_429_carries_only_client_safe_details() {
     assert_eq!(
         keys,
         vec![
+            DETAIL_HTTP_HEADERS,
             DETAIL_HTTP_STATUS,
             DETAIL_LIMIT,
             DETAIL_REMAINING,
@@ -979,6 +980,30 @@ async fn a_429_carries_only_client_safe_details() {
         (1..=60).contains(&retry_after),
         "retry_after_seconds is positive and within the window: {retry_after}"
     );
+    let headers = &violation.details[DETAIL_HTTP_HEADERS];
+    assert_eq!(
+        headers["X-RateLimit-Limit"],
+        serde_json::json!("1, 1;w=60"),
+        "the limit header is the draft-03 quota policy: {headers}"
+    );
+    assert_eq!(
+        headers["X-RateLimit-Remaining"],
+        serde_json::json!("0"),
+        "nothing remains on denial: {headers}"
+    );
+    let reset: u64 = headers["X-RateLimit-Reset"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .expect("X-RateLimit-Reset is whole seconds");
+    assert!(
+        reset <= retry_after,
+        "the reset is the counter's expiry, which `Retry-After` rounds up: {reset} > {retry_after}"
+    );
+    assert_eq!(
+        headers.as_object().map(serde_json::Map::len),
+        Some(3),
+        "only the three rate-limit headers are set: {headers}"
+    );
     let rendered = format!("{} {:?}", violation.reason, violation.details);
     for leaked in ["toystore", "subject_id", "read_subject", "read_headers"] {
         assert!(
@@ -1010,6 +1035,18 @@ async fn a_429_describes_the_most_restrictive_matched_counter() {
         violation.details[DETAIL_REMAINING],
         serde_json::json!(0),
         "the most restrictive counter has nothing left"
+    );
+    let headers = &violation.details[DETAIL_HTTP_HEADERS];
+    assert_eq!(
+        headers["X-RateLimit-Limit"],
+        serde_json::json!("1, 1;w=60, 2;w=60"),
+        "the limit header leads with the most restrictive counter and lists every matched \
+         one: {headers}"
+    );
+    assert_eq!(
+        headers["X-RateLimit-Remaining"],
+        serde_json::json!("0"),
+        "the remaining header is the most restrictive counter's: {headers}"
     );
 }
 
@@ -1048,6 +1085,21 @@ async fn a_429_on_two_exhausted_counters_waits_for_the_longer_window() {
     assert!(
         retry_after > 1,
         "retrying after the one-second window would be denied again: {retry_after}"
+    );
+    let headers = &violation.details[DETAIL_HTTP_HEADERS];
+    assert!(
+        headers["X-RateLimit-Limit"]
+            .as_str()
+            .is_some_and(|limit| limit.starts_with("1, 1;w=3600")),
+        "the headers describe the same counter as `retry_after_seconds`: {headers}"
+    );
+    let reset: u64 = headers["X-RateLimit-Reset"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .expect("X-RateLimit-Reset is whole seconds");
+    assert!(
+        reset > 1 && reset <= retry_after,
+        "the reset follows the hour counter, not the one-second one: {reset}"
     );
 }
 
@@ -1730,6 +1782,59 @@ routes:
     assert!(
         llm_verdict(&manager, "alice", "mini").await.0,
         "mini has its own counter, unaffected by gpt-4o exhaustion"
+    );
+}
+
+#[tokio::test]
+async fn an_llm_input_429_carries_the_rate_limit_headers() {
+    let policy = r#"
+plugins:
+  - name: model-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-requests
+      bindings:
+        model: llm.model.id
+        subject_id: subject.id
+      limits:
+        - { max: 1, seconds: 60, variables: [subject_id, model] }
+routes:
+  - llm: "*"
+    rate_limits: [model-limit]
+"#;
+    let manager = engine_with(policy).await;
+    let invoke = || {
+        manager.invoke_named::<CmfHook>(
+            HOOK_RATELIMIT_LLM_INPUT,
+            MessagePayload {
+                message: Message::text(Role::User, ""),
+            },
+            llm_request("alice", "gpt-4o"),
+            None,
+        )
+    };
+    let (allowed, _background) = invoke().await;
+    assert!(
+        allowed.continue_processing && allowed.violation.is_none(),
+        "an allowed request carries no rate-limit headers"
+    );
+
+    let (denied, _background) = invoke().await;
+    let violation = denied
+        .violation
+        .expect("the second request exceeds the limit");
+    assert_eq!(violation.proto_error_code, Some(429));
+    let headers = &violation.details[DETAIL_HTTP_HEADERS];
+    assert_eq!(headers["X-RateLimit-Limit"], serde_json::json!("1, 1;w=60"));
+    assert_eq!(headers["X-RateLimit-Remaining"], serde_json::json!("0"));
+    assert!(
+        headers["X-RateLimit-Reset"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|reset| reset <= 60),
+        "the reset is whole seconds within the window: {headers}"
     );
 }
 

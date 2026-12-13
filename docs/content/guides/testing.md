@@ -25,7 +25,7 @@ To assert on what a policy block compiles to, without an engine, use the
 
 ```toml
 [dev-dependencies]
-praxis-policy-apl-core = { version = "0.7.0", features = ["test-util"] }
+praxis-policy-apl-core = { version = "0.8.0", features = ["test-util"] }
 ```
 
 `compile_test_policy(source, yaml)` compiles a document with a `route:`
@@ -267,7 +267,7 @@ when its variables are unset, so `--include-ignored` stays green.
 | Variable | Selects |
 |----------|---------|
 | `VALKEY_TEST_URL` | Scenarios 08 and 09 with the Valkey session store |
-| `PPE_KEYCLOAK_URL` | Scenarios 01 to 06 and 12 against the `policy-demo` realm |
+| `PPE_KEYCLOAK_URL` | Scenarios 01 to 06 and 12, and an agent token revoked through introspection, against the `policy-demo` realm |
 | `PPE_CIBA_AUTO_APPROVE` | With `PPE_KEYCLOAK_URL`, scenario 11 through a CIBA channel that approves on its own |
 | `VAULT_ADDR`, `VAULT_ROLE_ID`, `VAULT_SECRET_ID` | The secret assertion read from Vault `secret/hr-mcp#api_key` |
 | `VALKEY_TEST_URL` with `PPE_KEYCLOAK_URL` and `PPE_CIBA_AUTO_APPROVE` | Scenario 11 across two hosts sharing a Valkey CIBA store |

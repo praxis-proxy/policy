@@ -142,8 +142,11 @@ pub struct MetadataCalloutAuditEvent {
     cache_key_exemptions: u32,
     credential_interpolation: bool,
     instance: String,
+    latency_milliseconds: u64,
+    method: String,
     rejected_key_count: u32,
     response_node_count: u32,
+    retry_count: u32,
     #[serde(flatten)]
     result: MetadataCalloutAuditResult,
     schema_version: u16,
@@ -228,6 +231,20 @@ impl MetadataCalloutAuditEvent {
         self
     }
 
+    /// Attach bounded operation telemetry. `retries` excludes the first attempt.
+    #[must_use]
+    pub fn with_operation(
+        mut self,
+        method: impl Into<String>,
+        latency_milliseconds: u64,
+        retries: u32,
+    ) -> Self {
+        self.method = method.into();
+        self.latency_milliseconds = latency_milliseconds;
+        self.retry_count = retries;
+        self
+    }
+
     /// Parsed source authority without path or query data.
     #[must_use]
     pub fn authority(&self) -> &str {
@@ -289,8 +306,11 @@ impl MetadataCalloutAuditEvent {
             cache_key_exemptions: 0,
             credential_interpolation: false,
             instance: instance.into(),
+            latency_milliseconds: 0,
+            method: String::new(),
             rejected_key_count: 0,
             response_node_count: 0,
+            retry_count: 0,
             result,
             schema_version: METADATA_CALLOUT_AUDIT_SCHEMA_VERSION,
             stale: cache == MetadataCacheDisposition::Stale,
@@ -397,7 +417,8 @@ mod tests {
         .with_breaker_transition(MetadataCircuitBreakerTransition::ClosedToOpen)
         .with_cache_key_exemptions(3)
         .with_credential_interpolation()
-        .with_response_counts(17, 2);
+        .with_response_counts(17, 2)
+        .with_operation("GET", 12, 1);
 
         let value = serde_json::to_value(event).expect("audit event should serialize");
 
@@ -411,9 +432,12 @@ mod tests {
                 "cache_key_exemptions": 3,
                 "credential_interpolation": true,
                 "instance": "account",
+                "latency_milliseconds": 12,
+                "method": "GET",
                 "outcome": "success",
                 "rejected_key_count": 2,
                 "response_node_count": 17,
+                "retry_count": 1,
                 "schema_version": 1,
                 "stale": false
             }),
@@ -454,9 +478,12 @@ mod tests {
                 "credential_interpolation": false,
                 "error_code": "metadata.timeout",
                 "instance": "account",
+                "latency_milliseconds": 0,
+                "method": "",
                 "outcome": "error",
                 "rejected_key_count": 0,
                 "response_node_count": 0,
+                "retry_count": 0,
                 "schema_version": 1,
                 "stale": false
             }),

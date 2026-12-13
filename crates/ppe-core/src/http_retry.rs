@@ -163,6 +163,9 @@ impl RetryPolicy {
             // The peer answered; we declined the answer. A repeat gets
             // the same oversized body.
             HttpTransportError::ResponseTooLarge { .. } => false,
+            // A refusal: the same credential is refused again.
+            HttpTransportError::UnauthorizedIo(_)
+            | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,
             other => self.retry_delivered || !other.may_have_reached_peer(),
         }
     }
@@ -303,7 +306,7 @@ pub(crate) async fn execute_with_retry_until(
             result = Err(HttpTransportError::Timeout);
         }
         let err = match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => return Ok(response.with_attempts(attempt)),
             Err(error) => error,
         };
 
@@ -403,6 +406,14 @@ mod tests {
             ),
             (
                 HttpTransportError::ResponseTooLarge {
+                    actual: 2,
+                    limit: 1,
+                },
+                1,
+            ),
+            (HttpTransportError::UnauthorizedIo("reset".to_owned()), 1),
+            (
+                HttpTransportError::UnauthorizedResponseTooLarge {
                     actual: 2,
                     limit: 1,
                 },

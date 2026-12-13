@@ -274,8 +274,28 @@ A 429 carries `http.status`, `limit`, `remaining`,
 `retry_after_seconds`, and `window_seconds` in `details`. The retry value
 is a whole number of seconds, at least 1. The limit name and namespace go
 to the operator log, not the response. Other plugin denials carry
-`http.status` alone. The host may map the 429 fields to `Retry-After` and
-RateLimit headers.
+`http.status` alone. The host maps `retry_after_seconds` to `Retry-After`.
+
+A 429 also carries the
+[draft-03](https://datatracker.ietf.org/doc/html/draft-polli-ratelimit-headers-03)
+rate-limit headers under `details["http.headers"]`, as Limitador builds
+them, for the host to render on the response:
+
+| Header | Value |
+| --- | --- |
+| `X-RateLimit-Limit` | the most restrictive counter's max, then every matched counter as `<max>;w=<window_seconds>`, such as `1, 1;w=60, 2;w=60` |
+| `X-RateLimit-Remaining` | that counter's remaining budget, `0` on denial |
+| `X-RateLimit-Reset` | whole seconds until that counter resets; absent when the counter has no expiry |
+
+The headers describe the same counter as `retry_after_seconds`: the one
+with the least remaining, then the latest reset. `X-RateLimit-Reset` rounds
+down and `retry_after_seconds` rounds up, so the reset is at most the retry.
+An allowed request carries none of these headers.
+
+Upgrading the engine alone does not put these headers on the response. The
+host has to render `http.headers` for a limiter denial, and Praxis does not
+yet: its 429 carries `Retry-After` only
+([#414](https://github.com/praxis-proxy/policy/issues/414)).
 
 The engine also logs these alarms:
 

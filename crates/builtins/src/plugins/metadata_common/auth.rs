@@ -6,7 +6,9 @@ use std::sync::{OnceLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_NONE_MATCH, TRANSFER_ENCODING,
+};
 use http::{HeaderName, HeaderValue};
 use praxis_policy_core::host::{InitExtensions, SecretAccessError, secret_capability};
 use praxis_policy_core::http::HttpRequest;
@@ -23,7 +25,13 @@ use super::request::RequestConfig;
 // -----------------------------------------------------------------------------
 
 /// Headers the transport or the request builder owns.
-const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING];
+const RESERVED_HEADERS: [HeaderName; 5] = [
+    CONTENT_LENGTH,
+    CONTENT_TYPE,
+    HOST,
+    IF_NONE_MATCH,
+    TRANSFER_ENCODING,
+];
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -33,6 +41,24 @@ const RESERVED_HEADERS: [HeaderName; 4] = [CONTENT_LENGTH, CONTENT_TYPE, HOST, T
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub(crate) enum AuthConfig {
     SharedSecret(SharedSecretConfig),
+    #[serde(rename = "oauth2_client_credentials")]
+    OAuth2ClientCredentials(OAuth2ClientCredentialsConfig),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuth2ClientCredentialsConfig {
+    pub(crate) token_endpoint: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: String,
+    #[serde(default)]
+    pub(crate) scopes: Vec<String>,
+    #[serde(default = "default_token_ttl_seconds")]
+    pub(crate) token_ttl_seconds: u64,
+}
+
+const fn default_token_ttl_seconds() -> u64 {
+    300
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -66,7 +92,9 @@ impl SharedSecretAuth {
         request: &RequestConfig,
         capabilities: &HashSet<String>,
     ) -> Result<Self, String> {
-        let AuthConfig::SharedSecret(config) = config;
+        let AuthConfig::SharedSecret(config) = config else {
+            return Err("OAuth2 authentication is compiled by metadata/http".to_owned());
+        };
         let (scheme, secret) = compile_scheme(config)?;
         if secret.trim().is_empty() {
             return Err("`auth.secret` must name a top-level secret value".to_owned());
@@ -374,6 +402,10 @@ mod tests {
             (
                 json!({"scheme": "header", "header": "transfer-encoding"}),
                 "transfer-encoding",
+            ),
+            (
+                json!({"scheme": "header", "header": "if-none-match"}),
+                "if-none-match",
             ),
             (json!({"scheme": "basic", "username": ""}), "nonempty"),
             (json!({"scheme": "basic", "username": "a:b"}), "colon"),
