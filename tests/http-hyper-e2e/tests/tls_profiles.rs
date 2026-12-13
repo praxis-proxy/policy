@@ -134,6 +134,7 @@ fn ca_profile(ca: &[u8], url: &str) -> TlsProfile {
     TlsProfile::for_destinations([authority(url)])
         .expect("destination")
         .with_roots(vec![ca.to_vec()])
+        .expect("valid CA")
 }
 
 fn mtls_profile(ca: &[u8], client: &TestIdentity, url: &str) -> TlsProfile {

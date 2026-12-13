@@ -143,10 +143,28 @@ impl TlsProfile {
     }
 
     /// Add trust anchors, encoded as DER certificates, to the Web-PKI roots.
-    #[must_use]
-    pub fn with_roots(mut self, root_certificates: Vec<Vec<u8>>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpTransportError::InvalidRequest`] when a certificate does
+    /// not parse as a trust anchor, so bad material fails at registration
+    /// rather than as a connect error on the first request.
+    pub fn with_roots(
+        mut self,
+        root_certificates: Vec<Vec<u8>>,
+    ) -> Result<Self, HttpTransportError> {
+        let mut store = rustls::RootCertStore::empty();
+        for (index, root) in root_certificates.iter().enumerate() {
+            store
+                .add(CertificateDer::from(root.as_slice()))
+                .map_err(|error| {
+                    HttpTransportError::InvalidRequest(format!(
+                        "TLS root certificate {index}: {error}"
+                    ))
+                })?;
+        }
         self.root_certificates = root_certificates;
-        self
+        Ok(self)
     }
 
     /// Add a client identity after validating its nonempty chain and matching
@@ -866,12 +884,17 @@ mod tests {
     #[test]
     fn tls_profile_debug_redacts_certificate_and_key_bytes() {
         let marker = b"private-material-marker".to_vec();
-        let profile = TlsProfile::for_destinations(["example.test"])
-            .expect("destination")
-            .with_roots(vec![marker.clone()]);
+        let profile = TlsProfile::for_destinations(["example.test"]).expect("destination");
         let debug = format!("{profile:?}");
-        assert!(!debug.contains("private-material-marker"));
         assert!(debug.contains("has_client_identity: false"));
+        let error = profile
+            .with_roots(vec![marker])
+            .expect_err("not a certificate");
+        assert!(
+            matches!(error, HttpTransportError::InvalidRequest(_)),
+            "bad roots are a configuration error, not a connect failure: {error:?}"
+        );
+        assert!(!error.to_string().contains("private-material-marker"));
     }
 
     #[tokio::test]

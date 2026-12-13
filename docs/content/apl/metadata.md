@@ -143,7 +143,7 @@ the host binds every profile to the HTTPS destinations it serves, as `host` or
 
 ```rust
 let profile = TlsProfile::for_destinations(["billing.internal"])?
-    .with_roots(vec![billing_ca_der])
+    .with_roots(vec![billing_ca_der])?
     .with_client_identity(vec![client_cert_der], client_key_pkcs8)?;
 let transport = HyperTransport::new().with_tls_profile("billing-mtls", profile);
 ```
