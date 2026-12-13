@@ -148,8 +148,10 @@ let profile = TlsProfile::for_destinations(["billing.internal"])?
 let transport = HyperTransport::new().with_tls_profile("billing-mtls", profile);
 ```
 
-A source that names an unknown profile, or a profile not bound to its URL's
-host and port, fails to load. The transport checks again before every request,
+The OAuth2 token request of a source uses the same profile, so bind it to the
+`token_endpoint` host as well. A source that names an unknown profile, or a
+profile not bound to its URL's or token endpoint's host and port, fails to
+load. The transport checks again before every request,
 so a policy cannot present a registered client identity to any other server.
 
 Profiles are additive to the default Web-PKI roots. Replacing host profile

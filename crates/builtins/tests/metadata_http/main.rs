@@ -449,6 +449,76 @@ async fn failed_oauth_callout_metrics_keep_attempts_from_the_initial_401() {
 }
 
 #[tokio::test]
+async fn oauth_token_request_uses_the_source_tls_profile() {
+    #[derive(Debug)]
+    struct BoundProfile {
+        bound: &'static [&'static str],
+        inner: FakeTransport,
+    }
+
+    #[async_trait]
+    impl HttpTransport for BoundProfile {
+        fn validate_request(&self, request: &HttpRequest) -> Result<(), HttpTransportError> {
+            match request.tls_profile.as_deref() {
+                None => Ok(()),
+                Some("internal-ca")
+                    if self
+                        .bound
+                        .iter()
+                        .any(|origin| request.url.starts_with(origin)) =>
+                {
+                    Ok(())
+                },
+                Some(profile) => Err(HttpTransportError::Rejected(format!(
+                    "TLS profile `{profile}` is not authorized for {}",
+                    request.url
+                ))),
+            }
+        }
+
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            self.inner.execute(request).await
+        }
+    }
+
+    let secrets = SecretDir::new("token");
+    let policy = secrets.oauth_policy("").replace(
+        "url: https://metadata.example/resource }",
+        "url: https://metadata.example/resource, tls_profile: internal-ca }",
+    );
+    let both = Arc::new(BoundProfile {
+        bound: &["https://metadata.example/", "https://idp.example/"],
+        inner: FakeTransport::new()
+            .json("/token", 200, &oauth_token("token"))
+            .respond("/resource", 200, r#"{"active":true}"#, json_headers()),
+    });
+    let engine = try_engine(&policy, &both)
+        .await
+        .expect("a profile bound to both endpoints loads");
+    let facts = fetch(&engine, subject("alice")).await;
+    assert_eq!(facts.error_code(), None, "the source succeeds");
+    let requests = both.inner.requests();
+    assert_eq!(requests.len(), 2, "one token and one source request");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.tls_profile.as_deref() == Some("internal-ca")),
+        "the token request must carry the source profile: {requests:?}"
+    );
+
+    let source_only = Arc::new(BoundProfile {
+        bound: &["https://metadata.example/"],
+        inner: FakeTransport::new(),
+    });
+    let error = try_engine(&policy, &source_only)
+        .await
+        .err()
+        .expect("a profile not bound to the token endpoint must be refused at load");
+    assert!(error.contains("idp.example"), "{error}");
+    assert_eq!(source_only.inner.call_count(), 0);
+}
+
+#[tokio::test]
 async fn etag_revalidation_and_bounded_stale_preserve_last_good_value() {
     let policy = "
 engine_settings: { dispatch: hooks }

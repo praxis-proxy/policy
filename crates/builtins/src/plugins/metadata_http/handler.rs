@@ -891,6 +891,9 @@ impl MetadataHttp {
             http::header::AUTHORIZATION,
             oauth_basic_authorization(&oauth.client_id, secret.value())?,
         );
+        if let Some(profile) = self.compiled.request.tls_profile() {
+            request = request.tls_profile(profile);
+        }
         let response = extensions
             .http_request(request, RetryPolicy::undelivered_only())
             .await
@@ -932,19 +935,26 @@ impl MetadataHttp {
     }
 
     /// Refuse at load a profile the installed host transport would refuse at
-    /// run time. Without a permitted transport the call fails at run time.
+    /// run time, for the source and for its OAuth token endpoint. Without a
+    /// permitted transport the call fails at run time instead.
     fn check_tls_profile(&self, ext: &InitExtensions) -> Result<(), String> {
         let Some(profile) = self.compiled.request.tls_profile() else {
             return Ok(());
         };
-        let probe = HttpRequest::get(format!("https://{}/", self.compiled.request.authority()))
-            .tls_profile(profile);
-        match ext.validate_http_request(&probe) {
-            Err(HttpRequestError::Transport(error)) => Err(format!(
-                "`request.tls_profile` refused by the host: {error}"
-            )),
-            _ => Ok(()),
+        let resource = format!("https://{}/", self.compiled.request.authority());
+        let token_endpoint = match self.compiled.auth_config.as_ref() {
+            Some(AuthConfig::OAuth2ClientCredentials(oauth)) => Some(oauth.token_endpoint.as_str()),
+            _ => None,
+        };
+        for url in std::iter::once(resource.as_str()).chain(token_endpoint) {
+            let probe = HttpRequest::get(url).tls_profile(profile);
+            if let Err(HttpRequestError::Transport(error)) = ext.validate_http_request(&probe) {
+                return Err(format!(
+                    "`request.tls_profile` refused by the host: {error}"
+                ));
+            }
         }
+        Ok(())
     }
 
     fn reject_oauth_token(&self, rejected: &CachedToken) {
