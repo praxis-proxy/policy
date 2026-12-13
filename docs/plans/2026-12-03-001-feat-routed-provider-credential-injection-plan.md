@@ -760,8 +760,10 @@ header) to secret-sourced entries, and refuse unsafe presentation targets.
 
 **Approach:**
 - `present:` is valid only on `from: secret.<name>` entries in the request
-  direction. Bearer renders the `Bearer ` prefix. `api_key` targets the
-  entry's header as is.
+  direction. Bearer renders the `Bearer ` prefix and requires the entry to
+  target `authorization`; any other target fails to load. `api_key` targets
+  the entry's header as is, and the entry also strips a caller's
+  `authorization`, so a static API-key route never forwards it.
 - Add a presentation-target refusal list next to `floor.rs`: hop-by-hop names,
   `proxy-authorization`, and `authorization` under `api_key`. It applies to
   `present:` entries and to the routed block (U2) only.
@@ -781,6 +783,10 @@ header) to secret-sourced entries, and refuse unsafe presentation targets.
 - Error path: `present:` on a non-secret source fails to load, naming the
   level and header.
 - Error path: `present:` in the response direction fails to load.
+- Error path: `present: bearer` on an entry targeting `x-api-key` fails to
+  load.
+- Edge case: a static `api_key` entry with a caller `Authorization` header:
+  the upstream receives the key and no `Authorization`.
 - Error path: the presentation target is `connection`, `te`, `upgrade` or
   `proxy-authorization` and fails to load. `authorization` under `api_key`
   also fails to load.
@@ -851,7 +857,9 @@ plus APL `restrict` credential sets.
   Redefining the table or using `replace_inherited` on it is refused at load.
 - Only opted-in routes contribute to the decision-time strip and produce a
   plan. The strip set is the configured `strip:` unioned with every `mapping`
-  entry's presentation header, and it is applied whatever the verdict. The
+  entry's presentation header and `authorization`, and it is applied
+  whatever the verdict. `authorization` is always in it, so an API-key-only
+  table with no `strip:` still removes the caller's bearer token. The
   routed block cannot target floor headers. Fold the strip set into the
   resolved contract's existing strip list, so the strip `apply_assertions`
   already performs on allow and on deny covers it.
@@ -960,7 +968,10 @@ coded denials.
 - Bind maps the selector against the plan and checks the strategy claim
   against the configured presentation. It then dispatches `credential.bind`
   on the plan's snapshot, with a payload of the reference, the mapped secret
-  name and the presentation. A plugin denial is returned as is. Otherwise
+  name and the presentation. A plugin denial is rewritten before it is
+  returned: the client sees only the plugin's code, `http.status` and a
+  generic reason, never `proto_error_code` or the plugin's details, which
+  go to the audit record. Otherwise
   bind reads the current bytes through the handle and returns the removals
   (the strip set plus the presentation header) and exactly one set.
 - The hook payload never holds the plan, a `SecretRef` or bytes. A plugin
@@ -974,6 +985,9 @@ coded denials.
   secret name go into the audit record only. No part carries bytes.
 - A "decision without a credential" selector on an opted-in route denies with
   `credential.decision_missing`.
+- Plugin denials follow the same rule. Test: a `concurrent` plugin denies
+  with `proto_error_code` set and details naming the reference and secret;
+  the client violation carries neither, and the audit record keeps both.
 - The audit record holds the secret name, the reference, the secret's
   provider kind and, for `env`, `file` and `vault`, its provider ref; for
   other kinds a SHA-256 fingerprint of the ref, since a custom ref can embed

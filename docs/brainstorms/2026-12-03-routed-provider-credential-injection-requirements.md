@@ -202,9 +202,10 @@ expressed today only by separate routes, and is out of scope here.
   that per-caller narrowing (R10) chooses between them. Bind proceeds only
   when narrowing leaves exactly one of those rows.
 - R8. PPE configuration owns presentation: `Authorization: Bearer <secret>`,
-  or the raw secret in a named header (default `x-api-key`). Reserved prefixes,
-  transport-controlled and hop-by-hop names, and `authorization` as an API-key
-  header are refused at load.
+  or the raw secret in a named header (default `x-api-key`). Bearer always
+  targets `authorization`. Reserved prefixes, transport-controlled and
+  hop-by-hop names, and `authorization` as an API-key header are refused at
+  load.
 - R9. The router's strategy is a checked claim. When it disagrees with the
   configured presentation, bind denies.
 - R10. Policy can narrow the selectable set per route or per caller, never
@@ -212,8 +213,9 @@ expressed today only by separate routes, and is out of scope here.
   facts include what the metadata phase fetched before authorization, such as
   a subscription resolved from an API key, so a subscription can limit which
   provider credentials its callers reach.
-- R11. Caller credential headers (a configured strip set plus any header a
-  presentation targets) are removed before injection, whether bind succeeds,
+- R11. Caller credential headers (a configured strip set, any header a
+  presentation targets, and `authorization` always) are removed before
+  injection, whether bind succeeds,
   denies, or the decision itself denied. The upstream request carries exactly
   one provider credential header.
 - R12. A model-matched route can name its secret directly (static mode), with
@@ -259,7 +261,11 @@ expressed today only by separate routes, and is out of scope here.
   set and each presentation.
 - R19. With the Praxis host, a rotated mounted-file credential is used by
   requests binding after a successful refresh of that secret in the engine
-  that binds, without restart or disruption of already-bound requests. A host
+  that binds, without restart or disruption of already-bound requests. The
+  guarantee covers the handle a plan holds: after `reload_secrets` repoints a
+  secret, a plan decided before the reload keeps the old handle (R15) and
+  binds its bytes, and only plans decided after the reload see the new
+  source. A host
   that runs more than one engine refreshes each one, and a refresh in one
   engine says nothing about another's copy (#420). Binds between the file swap and
   that refresh may use the last good value. The host registers the `file`
