@@ -63,6 +63,9 @@ pub(crate) trait MetadataCacheStore: Send + Sync {
     /// Drop every response fetched with credential `generation`, and keep none
     /// that departed before this.
     fn refuse(&self, generation: u64);
+
+    /// Drop the response under `key`, so a later failure cannot serve it stale.
+    fn forget(&self, key: &CacheKey);
 }
 
 #[derive(Clone)]
@@ -270,6 +273,10 @@ impl MetadataCacheStore for InProcessStore {
         let mut state = self.state();
         state.refusals = state.refusals.saturating_add(1);
         state.remove_where(|candidate| candidate == generation);
+    }
+
+    fn forget(&self, key: &CacheKey) {
+        self.state().remove(key);
     }
 }
 

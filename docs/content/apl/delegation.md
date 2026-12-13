@@ -52,11 +52,21 @@ plugins:
         kind: file
         path: /etc/ppe-secrets/client-secret
       default_outbound_header: "Authorization"
+      scheme_prefix: "Bearer "
 ```
 
 It exchanges the caller's inbound token for one scoped to `audience` with the
 requested `permissions`, and attaches it to the outbound request. The result
 populates delegation attributes that later rules read.
+
+The host writes `scheme_prefix` and then the minted token into
+`default_outbound_header`. The default, `"Bearer "`, is the
+[RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750#section-2.1)
+presentation. Set `""` for a downstream that reads the bare token, such as an
+`X-Api-Key` header, or another scheme followed by its space, such as
+`"token "`. A prefix containing a control character fails the load. Unlike
+`delegator/vault`, where an unset `scheme_prefix` sends the credential bare,
+an unset prefix here keeps `Bearer `.
 
 The bundled `delegator/vault` plugin resolves an existing PAT or API key from
 Vault KV v2 instead of minting an OAuth token. It requires
@@ -219,8 +229,25 @@ context:
 | `delegation.actor_subject_id` | The acting subject for this hop. |
 
 These let policy reason about the chain itself, for example
-`require(delegation.depth <= 1)` to refuse deeply nested delegation, or the
-post-check above to enforce least privilege on what was actually granted.
+`require(!delegated)` to refuse delegated calls, `require(delegation.actor_subject_id == "agent-a")`
+to admit one actor, or the post-check above to enforce least privilege on what
+was actually granted. `delegated` and `delegation.actor_subject_id` come from
+top-level claims.
+
+> **Warning: `delegation.depth` is informational.** The value counts nested
+> `act` claims, which RFC 8693 section 4.1 calls informational only and not to
+> be considered in access control decisions. It reflects only what the issuing
+> STS chose to nest, so it can understate the real chain and is never
+> overstated: an STS that does not nest the prior `act` mints a depth-1 token
+> for a three-hop delegation. A depth limit is a best-effort guard, not a hop
+> limit. Enforce a hard limit at the STS that mints the tokens.
+
+A depth limit is a secondary guard under that warning. A direct call has no
+`delegation.depth`, so the `!delegated` guard keeps it from being refused:
+
+```text
+require(!delegated | delegation.depth <= 1)
+```
 
 ## Pipeline integration
 
