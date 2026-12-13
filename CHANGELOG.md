@@ -29,6 +29,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   upstream load, and identical misses share one call. Callout audit events
   report the method, latency and retry count.
 
+- **Shared outbound callout TLS, tracing and metrics.** A `metadata/http`
+  source may name a host-owned `request.tls_profile`; its OAuth token request
+  uses the same profile. With the bundled transport, `TlsProfile` holds extra
+  trust roots and an optional mTLS identity and is bound to the HTTPS
+  destinations it may serve; an unknown profile, or one not bound to the
+  source or token endpoint, fails the load and is refused again before every
+  request. Pools are kept apart per profile, and `replace_tls_profiles`
+  rotates material. Hosts may opt in to W3C `traceparent` propagation with
+  `HyperTransport::with_trace_context_propagation()`; outbound spans inherit
+  the inbound sampled flag and `tracestate` is never sent.
+  `PolicyEngine::set_callout_observer` installs a `CalloutObserver`, and the
+  bundled `CalloutMetrics` keeps bounded per-source counters with Prometheus
+  text output. `InitExtensions::validate_http_request` lets a plugin check a
+  request against the host transport at load.
+  ([#256](https://github.com/praxis-proxy/policy/issues/256),
+  [#257](https://github.com/praxis-proxy/policy/issues/257),
+  [#260](https://github.com/praxis-proxy/policy/issues/260))
+
 - **Rate-limit headers on 429.** A `ratelimit/limitador` denial now carries
   Limitador's draft-03 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
   `X-RateLimit-Reset` under `details["http.headers"]`, describing the same
