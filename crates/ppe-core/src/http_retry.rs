@@ -300,16 +300,19 @@ pub(crate) async fn execute_with_retry_until_counted(
                 .map(|connect| connect.min(remaining));
         }
 
-        attempt += 1;
         let now = Instant::now();
         let attempt_deadline = now.checked_add(attempt_req.timeout).unwrap_or(now);
         let attempt_deadline = deadline.map_or(attempt_deadline, |invocation| {
             invocation.min(attempt_deadline)
         });
-        let mut result = match execute_at_deadline(transport, attempt_req, attempt_deadline).await {
-            Ok(result) => result,
-            Err(_) => Err(HttpTransportError::Timeout),
-        };
+        // Counted only once the transport is actually called.
+        if now >= attempt_deadline {
+            return Err((HttpTransportError::Timeout, attempt));
+        }
+        attempt += 1;
+        let mut result = tokio::time::timeout_at(attempt_deadline, transport.execute(attempt_req))
+            .await
+            .unwrap_or(Err(HttpTransportError::Timeout));
         if Instant::now() >= attempt_deadline {
             if let Err(error) = &result
                 && !policy.should_retry(error)
@@ -340,19 +343,6 @@ pub(crate) async fn execute_with_retry_until_counted(
     }
 }
 
-async fn execute_at_deadline(
-    transport: &dyn HttpTransport,
-    req: HttpRequest,
-    deadline: Instant,
-) -> Result<Result<HttpResponse, HttpTransportError>, ()> {
-    if Instant::now() >= deadline {
-        return Err(());
-    }
-    tokio::time::timeout_at(deadline, transport.execute(req))
-        .await
-        .map_err(|_timeout_error| ())
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -367,6 +357,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
+
+    #[tokio::test]
+    async fn an_attempt_that_never_starts_is_not_counted() {
+        let transport = crate::http_testing::FakeTransport::new().json("/x", 200, "{}");
+        let failed = execute_with_retry_until_counted(
+            &transport,
+            HttpRequest::get("https://idp.test/x").timeout(Duration::ZERO),
+            RetryPolicy::none(),
+            None,
+        )
+        .await
+        .expect_err("no time for an attempt");
+        assert_eq!(
+            failed,
+            (HttpTransportError::Timeout, 0),
+            "nothing was dispatched"
+        );
+        assert_eq!(transport.call_count(), 0, "the transport was never called");
+    }
 
     #[tokio::test]
     async fn late_transport_errors_are_classified_as_timeouts() {
