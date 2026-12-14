@@ -19,7 +19,8 @@ use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{
     PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver, StructuredInputAvailability,
 };
-use praxis_policy_core::engine::PolicyEngine;
+
+use crate::engine::PolicyEngine;
 
 use super::config::DecisionCacheConfig;
 use super::key::CacheKey;
@@ -242,7 +243,8 @@ mod tests {
     use praxis_policy_apl_core::attributes::AttributeBag;
     use praxis_policy_apl_core::evaluator::Decision;
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
-    use praxis_policy_core::engine::PolicyEngine;
+
+    use crate::engine::PolicyEngine;
 
     use super::super::config::DecisionCacheConfig;
     use super::super::key::CacheKey;

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hashbrown::HashMap;
+use praxis_policy_apl_core::step::PdpResolver;
 use tracing::{error, info, trace, warn};
 
 use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
@@ -925,6 +926,11 @@ struct RuntimeSnapshot {
     /// Parsed PPE config (when loaded from file). Used for route resolution.
     policy_config: Option<PolicyConfig>,
 
+    /// The decision points of the load that built this snapshot: the host's
+    /// resolvers and the `global.pdp[]` set. Committed with the routes that
+    /// call it, so a request never pairs one load's policy with another's.
+    pdp_router: Arc<crate::pdp::PdpRouter>,
+
     /// Maximum number of entries the route cache will hold. Once reached,
     /// new resolutions are computed normally but not memoized (reject-on-full).
     route_cache_max_entries: usize,
@@ -1194,6 +1200,14 @@ pub struct PolicyEngine {
     /// install handlers via `annotate_route`. Empty by default — the
     /// `load_config(PolicyConfig)` path skips visitors entirely.
     visitors: RwLock<Vec<Arc<dyn crate::visitor::ConfigVisitor>>>,
+
+    /// The PDP factories a host registered, by `kind`. A YAML load builds each
+    /// `global.pdp[]` entry through the factory its `kind:` names.
+    pdp_factories: RwLock<HashMap<String, Arc<dyn crate::pdp::PdpFactory>>>,
+
+    /// The PDP resolvers a host built in code, at most one per dialect. Every
+    /// load's router carries them, ahead of the `global.pdp[]` set.
+    pdp_resolvers: RwLock<Vec<Arc<dyn PdpResolver>>>,
 
     /// The host's outbound HTTP transport, if one was installed.
     ///
@@ -1695,6 +1709,7 @@ fn snapshot_from_config(
     factory_context: &crate::factory::FactoryContext,
     step_overrides: StepOverrides,
     secrets: Option<Arc<crate::secrets::SecretStore>>,
+    pdp_router: Arc<crate::pdp::PdpRouter>,
 ) -> RuntimeSnapshot {
     let mut executor = Executor::new(ExecutorConfig {
         timeout_seconds: policy_config.engine_settings.plugin_timeout,
@@ -1792,6 +1807,7 @@ fn snapshot_from_config(
         executor,
         factory_context: factory_context.clone(),
         policy_config: Some(policy_config),
+        pdp_router,
         route_cache_max_entries,
         route_annotations: HashMap::new(),
         http_routes_declaring_authentication,
@@ -1807,6 +1823,49 @@ fn snapshot_from_config(
         declares_glob_named_routes,
         secrets,
     }
+}
+
+/// Build one `global.pdp[]` entry through the factory its `kind:` names,
+/// wrapped in a decision cache when the entry declares `cache:`.
+///
+/// `index` appears in every error, so an operator reads which entry failed.
+fn build_pdp_entry(
+    entry: &serde_yaml::Value,
+    index: usize,
+    factories: &HashMap<String, Arc<dyn crate::pdp::PdpFactory>>,
+    services: &crate::pdp::PdpHostServices,
+    engine: &std::sync::Weak<PolicyEngine>,
+) -> Result<Arc<dyn PdpResolver>, Box<PluginError>> {
+    let map = entry.as_mapping().ok_or_else(|| {
+        config_error(format!(
+            "global.pdp[{index}] must be a mapping with a `kind:` field"
+        ))
+    })?;
+    let kind = map
+        .get(serde_yaml::Value::String("kind".to_owned()))
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or_else(|| {
+            config_error(format!(
+                "global.pdp[{index}] missing required `kind:` field"
+            ))
+        })?;
+    let factory = factories.get(kind).ok_or_else(|| {
+        config_error(format!(
+            "global.pdp[{index}] declared kind='{kind}' but no factory is registered for that \
+             kind; add one to `AplOptions.pdp_factories` before calling `register_apl`"
+        ))
+    })?;
+    let (backend_entry, cache_config) = crate::pdp::split_cache_block(entry)
+        .map_err(|e| config_error(format!("global.pdp[{index}] (kind='{kind}') {e}")))?;
+    let resolver = factory.build(&backend_entry, services).map_err(|e| {
+        config_error(format!(
+            "global.pdp[{index}] (kind='{kind}') failed to build: {e}"
+        ))
+    })?;
+    Ok(match cache_config {
+        Some(config) => crate::pdp::CachedPdpResolver::wrap(resolver, config, engine.clone()),
+        None => resolver,
+    })
 }
 
 /// Re-derive the executor's audit sinks from the registry.
@@ -1829,6 +1888,7 @@ impl PolicyEngine {
             executor: Executor::new(config.executor),
             factory_context: crate::factory::FactoryContext::default(),
             policy_config: None,
+            pdp_router: Arc::new(crate::pdp::PdpRouter::new()),
             route_cache_max_entries: config.route_cache_max_entries,
             route_annotations: HashMap::new(),
             http_routes_declaring_authentication: Arc::from(Vec::new()),
@@ -1865,6 +1925,8 @@ impl PolicyEngine {
             runtime_write: Mutex::new(()),
             task_tracker: tokio_util::task::TaskTracker::new(),
             visitors: RwLock::new(Vec::new()),
+            pdp_factories: RwLock::new(HashMap::new()),
+            pdp_resolvers: RwLock::new(Vec::new()),
             http_transport: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
@@ -2150,7 +2212,14 @@ impl PolicyEngine {
     /// snapshot is left in place, so a failed load does not disturb in-flight
     /// requests.
     pub fn load_config(&self, policy_config: PolicyConfig) -> Result<(), Box<PluginError>> {
-        self.load_config_with(policy_config, &crate::factory::FactoryContext::default())
+        // A typed config carries no `global.pdp`, so the router holds only the
+        // host's own resolvers.
+        let pdp_router = self.build_pdp_router(&[], std::sync::Weak::new())?;
+        self.load_config_with(
+            policy_config,
+            &crate::factory::FactoryContext::default(),
+            pdp_router,
+        )
     }
 
     /// Replace the loaded document's secret declarations.
@@ -2220,10 +2289,13 @@ impl PolicyEngine {
         self.reload_secrets_with(secrets, Some(key)).await
     }
 
+    /// Build and commit one snapshot from `policy_config`, with `pdp_router`
+    /// as this load's decision points.
     fn load_config_with(
         &self,
         policy_config: PolicyConfig,
         context: &crate::factory::FactoryContext,
+        pdp_router: Arc<crate::pdp::PdpRouter>,
     ) -> Result<(), Box<PluginError>> {
         // Warn before validating: an operator whose config both sets an inactive
         // knob and fails validation should see both, not just the refusal.
@@ -2316,6 +2388,7 @@ impl PolicyEngine {
                 context,
                 Arc::clone(&step_overrides),
                 self.installed_secrets(),
+                pdp_router,
             )));
             // Same generation bump as mutate_runtime — load_config doesn't
             // go through that helper because it has to swap registry + executor
@@ -2619,6 +2692,18 @@ impl PolicyEngine {
         let parsed_routes: Vec<crate::config::RouteEntry> = policy_config.routes.clone();
         let parsed_plugins: Vec<crate::plugin::PluginConfig> = policy_config.plugins.clone();
 
+        // This load's decision points, built before anything is committed so a
+        // bad `global.pdp[]` entry leaves the running config in place. A value
+        // that is not a list is refused rather than read as none: skipping it
+        // would quietly drop the decision points the document meant to keep.
+        let pdp_entries: &[serde_yaml::Value] = match raw.get("global").and_then(|g| g.get("pdp")) {
+            None => &[],
+            Some(value) => value
+                .as_sequence()
+                .ok_or_else(|| config_error("global.pdp must be a list".to_owned()))?,
+        };
+        let pdp_router = self.build_pdp_router(pdp_entries, Arc::downgrade(self))?;
+
         // Existing plugin-instantiation path, with the global blocks a plugin
         // may reference.
         let context = crate::factory::FactoryContext::with_session_store(
@@ -2626,7 +2711,7 @@ impl PolicyEngine {
                 .and_then(|g| g.get("session_store"))
                 .cloned(),
         );
-        self.load_config_with(policy_config, &context)?;
+        self.load_config_with(policy_config, &context, pdp_router)?;
 
         // Visitor walk. No-op when no visitors registered — the common
         // case for hosts that don't use the orchestrator extension point.
@@ -2790,6 +2875,7 @@ impl PolicyEngine {
             &crate::factory::FactoryContext::default(),
             step_overrides,
             None,
+            Arc::new(crate::pdp::PdpRouter::new()),
         )));
 
         Ok(engine)
@@ -2947,11 +3033,117 @@ impl PolicyEngine {
     /// [`set_http_transport`](Self::set_http_transport) installs one.
     ///
     /// For engine components that are not plugins, such as a policy
-    /// decision point the APL visitor builds from config. Plugins reach the
-    /// transport through their capability-gated host services instead.
+    /// decision point built from `global.pdp`. Plugins reach the transport
+    /// through their capability-gated host services instead.
     #[must_use]
     pub fn http_transport(&self) -> Option<Arc<dyn crate::http::HttpTransport>> {
         self.http_transport.get().cloned()
+    }
+
+    /// Register a PDP factory by its [`kind`](crate::pdp::PdpFactory::kind).
+    ///
+    /// A YAML load builds each `global.pdp[]` entry through the factory its
+    /// `kind:` names. A later registration of the same kind replaces the
+    /// earlier one, and takes effect at the next load.
+    ///
+    /// Hosts normally set `AplOptions.pdp_factories` instead, and
+    /// `register_apl` calls this for each one.
+    pub fn register_pdp_factory(&self, factory: Arc<dyn crate::pdp::PdpFactory>) {
+        self.pdp_factories
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(factory.kind().to_owned(), factory);
+    }
+
+    /// Register a PDP resolver the host built in code.
+    ///
+    /// The first registration per dialect wins; a later one is dropped with a
+    /// warning. Every load's router carries it, and a `global.pdp` entry for
+    /// the same dialect is not installed. Takes effect at the next load.
+    ///
+    /// Hosts normally set `AplOptions.pdps` instead, and `register_apl` calls
+    /// this for each one.
+    pub fn register_pdp_resolver(&self, resolver: Arc<dyn PdpResolver>) {
+        let mut resolvers = self
+            .pdp_resolvers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dialect = resolver.dialect();
+        if resolvers.iter().any(|r| r.dialect() == dialect) {
+            warn!(
+                dialect = ?dialect,
+                "a PDP resolver for this dialect is already registered; keeping the first",
+            );
+            return;
+        }
+        resolvers.push(resolver);
+    }
+
+    /// The decision points of the loaded config: the host's resolvers and the
+    /// `global.pdp[]` set, as one router.
+    #[must_use]
+    pub fn pdp_router(&self) -> Arc<crate::pdp::PdpRouter> {
+        Arc::clone(&self.load_runtime().pdp_router)
+    }
+
+    /// Build one load's router from the host's resolvers and `entries`, the
+    /// document's `global.pdp[]`.
+    ///
+    /// Every entry builds before the router exists, so one bad entry fails the
+    /// load and leaves the running router in place. A duplicate dialect keeps
+    /// the first entry, and a dialect the host registered in code keeps the
+    /// host's resolver. `engine` lets a `cache:` wrapper drop its entries when
+    /// the config generation moves.
+    fn build_pdp_router(
+        &self,
+        entries: &[serde_yaml::Value],
+        engine: std::sync::Weak<Self>,
+    ) -> Result<Arc<crate::pdp::PdpRouter>, Box<PluginError>> {
+        let mut router = crate::pdp::PdpRouter::new();
+        for resolver in self
+            .pdp_resolvers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            router.register(Arc::clone(resolver));
+        }
+        // Cloned out so no factory runs under the lock.
+        let factories = self
+            .pdp_factories
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let services = match self.http_transport() {
+            Some(http) => crate::pdp::PdpHostServices::default().with_http(http),
+            None => crate::pdp::PdpHostServices::default(),
+        };
+        let mut built: std::collections::HashMap<_, Arc<dyn PdpResolver>> =
+            std::collections::HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let resolver = build_pdp_entry(entry, index, &factories, &services, &engine)?;
+            let dialect = resolver.dialect();
+            if built.contains_key(&dialect) {
+                warn!(
+                    dialect = ?dialect,
+                    index,
+                    "duplicate global.pdp dialect; keeping the first entry",
+                );
+                continue;
+            }
+            if router.has_code_resolver(&dialect) {
+                warn!(
+                    dialect = ?dialect,
+                    index,
+                    "global.pdp dialect already registered from code; keeping the code-supplied \
+                     resolver",
+                );
+                continue;
+            }
+            built.insert(dialect, resolver);
+        }
+        router.set_config_resolvers(built);
+        Ok(Arc::new(router))
     }
 
     /// Register the secret-provider factories this build carries.

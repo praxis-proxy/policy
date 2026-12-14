@@ -100,14 +100,13 @@ use praxis_policy_apl_core::plugin_decl::{EffectivePlugin, PluginDeclaration, Pl
 use praxis_policy_apl_core::rules::{CompiledRoute, DenyResponse, Effect};
 use praxis_policy_apl_core::step::PdpResolver;
 
-use crate::decision_cache::{CachedPdpResolver, split_cache_block};
 use crate::dispatch_plan::{DispatchCache, walk_effects};
 use crate::envelope_checks::{
     reject_field_stages_without_fields, reject_unknown_field_paths,
     reject_writes_to_read_only_fields,
 };
 use crate::message_projection::Projection;
-use crate::pdp_factory::{PdpFactory, PdpHostServices};
+use crate::pdp_factory::PdpFactory;
 use crate::pdp_router::PdpRouter;
 use crate::route_handler::{AplRouteHandler, HookFamily, Phase};
 use crate::session_store::{SessionStore, SessionStoreFactory};
@@ -144,9 +143,7 @@ pub fn hook_pair_for_entity(entity_type: &str) -> Option<(&'static str, &'static
 /// Interior state accumulated as the engine walks the visitor.
 /// `plugin_registry` is populated by `visit_plugins` (called once per
 /// load); the layer fields are populated as the visitor walks
-/// `global` / `defaults` / `policies` / `routes`; `pdp_router` holds
-/// code-supplied resolvers (`register_pdp`) and the config-supplied set
-/// rebuilt from `global.pdp[]` on each `visit_global`.
+/// `global` / `defaults` / `policies` / `routes`.
 #[derive(Default)]
 struct VisitorState {
     plugin_registry: PluginRegistry,
@@ -156,7 +153,6 @@ struct VisitorState {
     global_assertions: Option<AssertionsConfig>,
     default_assertions: HashMap<String, AssertionsConfig>,
     tag_assertions: HashMap<String, AssertionsConfig>,
-    pdp_router: PdpRouter,
     /// Each declared plugin's name against the hooks its own `hooks:` names.
     /// Filled by `visit_plugins`, which runs before any section is walked.
     declared_plugin_hooks: HashMap<String, Vec<String>>,
@@ -176,22 +172,10 @@ struct VisitorState {
 /// store, engine handle) and register with `PolicyEngine::register_visitor`
 /// before calling `load_config_yaml`.
 ///
-/// PDPs come from two sources, both feeding the same internal
-/// [`PdpRouter`], in two layers:
-///
-/// 1. **Code-supplied** via `register_pdp` (or `AplOptions.pdps`) —
-///    the host built the resolver in code and hands it in. The first
-///    registration per dialect wins, and a config reload does not
-///    replace it.
-/// 2. **Config-supplied** via `global.pdp[]` blocks in the unified
-///    config — the visitor sees the block, looks up a factory by
-///    `kind`, and rebuilds this set during every `visit_global`. A
-///    dialect the new config omits is dropped. A dialect the host
-///    already registered is left on the code layer.
-///
-/// Factories are registered up front by `kind` name (`"cedar-direct"`,
-/// `"opa"`, …). The visitor knows nothing about specific PDP
-/// backends; everything dispatches through `PdpFactory`.
+/// The engine builds the decision points: each load turns `global.pdp[]` into
+/// a [`PdpRouter`] beside the host's own resolvers and commits it with the
+/// routes. The visitor's route handlers take that router from the engine, and
+/// `register_pdp` and `register_pdp_factory` forward to the engine.
 pub struct AplConfigVisitor {
     state: RwLock<VisitorState>,
     dispatch_cache: Arc<DispatchCache>,
@@ -217,10 +201,6 @@ pub struct AplConfigVisitor {
     /// when no plugins are referenced. Hosts that want strict gating
     /// can set this to an empty set.
     base_capabilities: std::collections::HashSet<String>,
-    /// Factories the visitor consults when it encounters a
-    /// `global.pdp[]` entry. Keyed by the factory's `kind()` —
-    /// matches the `kind:` field in the YAML block.
-    pdp_factories: HashMap<String, Arc<dyn PdpFactory>>,
     /// Factories the visitor consults for a `global.session_store`
     /// block. Keyed by the factory's `kind()`. Empty by default, in
     /// which case the constructor-supplied store (typically
@@ -242,20 +222,25 @@ impl AplConfigVisitor {
             attribute_tree: RwLock::new(Arc::new(AttributeTree::empty())),
             engine,
             base_capabilities: default_base_capabilities(),
-            pdp_factories: HashMap::new(),
             session_store_factories: HashMap::new(),
         }
     }
 
-    /// Register a code-supplied PDP resolver. The first registration per
-    /// dialect wins. A later `global.pdp` entry for that dialect is not
-    /// installed, and a config reload does not replace this resolver.
+    /// Register a code-supplied PDP resolver on the engine. The first
+    /// registration per dialect wins. A later `global.pdp` entry for that
+    /// dialect is not installed, and a config reload does not replace this
+    /// resolver. See [`PolicyEngine::register_pdp_resolver`].
     pub fn register_pdp(&self, resolver: Arc<dyn PdpResolver>) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pdp_router.register(resolver);
+        if let Some(engine) = self.engine.upgrade() {
+            engine.register_pdp_resolver(resolver);
+        }
+    }
+
+    /// The decision points of the engine's loaded config.
+    fn pdp_router(&self) -> Arc<PdpRouter> {
+        self.engine
+            .upgrade()
+            .map_or_else(|| Arc::new(PdpRouter::new()), |engine| engine.pdp_router())
     }
 
     /// Install the static `data.*` attribute tree. Call after
@@ -272,12 +257,13 @@ impl AplConfigVisitor {
         *slot = Arc::new(tree);
     }
 
-    /// Register a PDP factory by its `kind()`. Called during
-    /// `register_apl` setup; the visitor uses these to instantiate
-    /// resolvers from `global.pdp[]` config blocks.
+    /// Register a PDP factory by its `kind()` on the engine, which builds
+    /// `global.pdp[]` entries through it. See
+    /// [`PolicyEngine::register_pdp_factory`].
     pub fn register_pdp_factory(&mut self, factory: Arc<dyn PdpFactory>) {
-        self.pdp_factories
-            .insert(factory.kind().to_owned(), factory);
+        if let Some(engine) = self.engine.upgrade() {
+            engine.register_pdp_factory(factory);
+        }
     }
 
     /// Register a `SessionStoreFactory` by its `kind()`. Called during
@@ -383,103 +369,13 @@ impl AplConfigVisitor {
         self
     }
 
-    /// Parse one entry from `global.pdp[]` into a resolver. Does not
-    /// install it: [`Self::install_config_pdps`] swaps the whole
-    /// config-owned set after every entry has built, so one bad entry
-    /// leaves the previous set in place.
-    ///
-    /// `index` is used only for diagnostics — operators see "the third
-    /// pdp entry failed" rather than a generic "a pdp entry failed."
-    fn build_pdp_from_config(
-        &self,
-        entry: &serde_yaml::Value,
-        index: usize,
-    ) -> Result<Arc<dyn PdpResolver>, VisitorError> {
-        let map = entry
-            .as_mapping()
-            .ok_or_else(|| format!("global.pdp[{index}] must be a mapping with a `kind:` field"))?;
-        let kind = map
-            .get(serde_yaml::Value::String("kind".to_owned()))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("global.pdp[{index}] missing required `kind:` field"))?;
-        let factory = self.pdp_factories.get(kind).ok_or_else(|| {
-            format!(
-                "global.pdp[{index}] declared kind='{kind}' but no factory is registered for that kind — \
-                 host must call register_pdp_factory(...) before load_config_yaml"
-            )
-        })?;
-        let (backend_entry, cache_config) = split_cache_block(entry)
-            .map_err(|e| format!("global.pdp[{index}] (kind='{kind}') {e}"))?;
-        let resolver = factory
-            .build(&backend_entry, &self.pdp_host_services())
-            .map_err(|e| format!("global.pdp[{index}] (kind='{kind}') failed to build: {e}"))?;
-        let resolver = match cache_config {
-            Some(config) => CachedPdpResolver::wrap(resolver, config, self.engine.clone()),
-            None => resolver,
-        };
-        Ok(resolver)
-    }
-
-    /// The host services the engine has installed, for a PDP factory to
-    /// take what its resolver needs.
-    fn pdp_host_services(&self) -> PdpHostServices {
-        let http = self
-            .engine
-            .upgrade()
-            .and_then(|engine| engine.http_transport());
-        PdpHostServices { http }
-    }
-
-    /// Rebuild the config-owned PDP set from this load's `global.pdp[]`.
-    ///
-    /// The map is swapped once, after every entry has built. Duplicate
-    /// dialects keep the first entry. A dialect already registered from
-    /// code is not installed. An empty `entries` drops every config-owned
-    /// resolver and leaves code-supplied ones in place.
-    fn install_config_pdps(&self, entries: &[serde_yaml::Value]) -> Result<(), VisitorError> {
-        let mut built = HashMap::new();
-        for (i, entry) in entries.iter().enumerate() {
-            let resolver = self.build_pdp_from_config(entry, i)?;
-            let dialect = resolver.dialect();
-            if built.contains_key(&dialect) {
-                tracing::warn!(
-                    dialect = ?dialect,
-                    index = i,
-                    "APL visitor: duplicate global.pdp dialect — keeping the first entry",
-                );
-                continue;
-            }
-            let code_owns = {
-                let state = self
-                    .state
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.pdp_router.has_code_resolver(&dialect)
-            };
-            if code_owns {
-                tracing::warn!(
-                    dialect = ?dialect,
-                    index = i,
-                    "APL visitor: global.pdp dialect already registered from code — keeping the code-supplied resolver",
-                );
-                continue;
-            }
-            built.insert(dialect, resolver);
-        }
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pdp_router.set_config_resolvers(built);
-        Ok(())
-    }
-
     /// Snapshot the request-time dispatch state — plugin registry, PDP
     /// router, and active session store — each `Arc`-wrapped for a handler
     /// to capture. Reads the visitor's `RwLock`s once through a single
     /// poison-recovery path shared by both handler-install sites
     /// (`visit_global`'s entity-less HTTP handler and `visit_route`'s
-    /// per-entity handlers) so the policy can't diverge between them.
+    /// per-entity handlers) so the policy can't diverge between them. The
+    /// router is the engine's, from the load being walked.
     fn snapshot_dispatch_state(
         &self,
     ) -> (
@@ -487,16 +383,14 @@ impl AplConfigVisitor {
         Arc<dyn PdpResolver>,
         Arc<dyn SessionStore>,
     ) {
-        let (plugin_registry, pdp_router_arc) = {
+        let plugin_registry = {
             let state = self
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                Arc::new(state.plugin_registry.clone()),
-                Arc::new(state.pdp_router.clone()),
-            )
+            Arc::new(state.plugin_registry.clone())
         };
+        let pdp_router_arc: Arc<dyn PdpResolver> = self.pdp_router();
         let session_store = self
             .session_store
             .read()
@@ -515,10 +409,7 @@ impl AplConfigVisitor {
         scope: &str,
         compiled: &CompiledRoute,
     ) -> Result<(), VisitorError> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let router = self.pdp_router();
         for (phase, effects) in [
             ("pre_invocation", &compiled.pre_invocation),
             ("post_invocation", &compiled.post_invocation),
@@ -527,7 +418,7 @@ impl AplConfigVisitor {
             walk_effects(effects, &mut |effect| {
                 if failure.is_none()
                     && let Effect::Pdp { call, .. } = effect
-                    && let Err(msg) = state.pdp_router.validate_call(call)
+                    && let Err(msg) = router.validate_call(call)
                 {
                     failure = Some(format!(
                         "{scope}: {phase}: invalid {:?} step: {msg}",
@@ -549,10 +440,7 @@ impl AplConfigVisitor {
         compiled: &CompiledRoute,
         input: praxis_policy_apl_core::step::StructuredInputAvailability,
     ) -> Result<(), VisitorError> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let router = self.pdp_router();
         for (phase, effects) in [
             ("pre_invocation", &compiled.pre_invocation),
             ("post_invocation", &compiled.post_invocation),
@@ -561,7 +449,7 @@ impl AplConfigVisitor {
             walk_effects(effects, &mut |effect| {
                 if failure.is_none()
                     && let Effect::Pdp { call, .. } = effect
-                    && let Err(msg) = state.pdp_router.validate_call_with_input(call, input)
+                    && let Err(msg) = router.validate_call_with_input(call, input)
                 {
                     failure = Some(format!(
                         "{scope}: {phase}: invalid {:?} step: {msg}",
@@ -1071,9 +959,6 @@ impl ConfigVisitor for AplConfigVisitor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .global_assertions = global_assertions.clone();
         let Some(apl_block) = apl_subblock(yaml) else {
-            // No policy term, so this load declares no PDPs. Drop config-owned
-            // resolvers from the previous load; code-supplied ones stay.
-            self.install_config_pdps(&[])?;
             // No policy term on the section — there is nothing to compile or
             // install. But a bare `global: { response: {...} }` (a denyWith
             // with no accompanying policy) would otherwise be dropped here
@@ -1090,22 +975,9 @@ impl ConfigVisitor for AplConfigVisitor {
             return Ok(());
         };
 
-        // Process `global.pdp[]` before stacking the pre/post-invocation
-        // layer — route handlers that reference PDPs need them
-        // resolvable by the time `visit_route` runs. Absence of the key
-        // clears config-owned resolvers. A value that is not a list is
-        // an error, same as `global.attribute_files`: skipping it would
-        // leave the previous load's resolvers, including cache wrappers,
-        // answering requests under the new config.
-        match apl_block.get("pdp") {
-            Some(value) => {
-                let entries = value
-                    .as_sequence()
-                    .ok_or_else(|| "global.pdp must be a list".to_owned())?;
-                self.install_config_pdps(entries)?;
-            },
-            None => self.install_config_pdps(&[])?,
-        }
+        // `global.pdp[]` is the engine's: it built this load's decision points
+        // before committing the config, so route handlers take them from the
+        // engine.
 
         // Process an optional `global.session_store` block: swap the
         // active store before `visit_route` clones it into handlers.
@@ -3257,18 +3129,20 @@ routes:
         }
     }
 
+    /// An engine with the APL visitor registered, for loading documents that
+    /// declare `global.pdp`.
+    fn engine_with_apl() -> Arc<PolicyEngine> {
+        let engine = Arc::new(PolicyEngine::default());
+        crate::register_apl(&engine, crate::AplOptions::in_process());
+        engine
+    }
+
     async fn resolver_label(
-        visitor: &AplConfigVisitor,
+        engine: &PolicyEngine,
         dialect: PdpDialect,
     ) -> Result<String, PdpError> {
-        let router = {
-            let state = visitor
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pdp_router.clone()
-        };
-        let decision = router
+        let decision = engine
+            .pdp_router()
             .evaluate(
                 &PdpCall {
                     dialect,
@@ -3286,17 +3160,12 @@ routes:
 
     #[tokio::test]
     async fn pdp_factory_receives_the_engine_http_transport() {
-        let engine = Arc::new(PolicyEngine::default());
-        let mut visitor = AplConfigVisitor::new(
-            Arc::new(DispatchCache::new()),
-            Arc::new(MemorySessionStore::new()),
-            Arc::downgrade(&engine),
-        );
-        visitor.register_pdp_factory(Arc::new(HttpNeedingFactory));
-        let config = yaml("pdp:\n  - kind: needs-http\n");
+        let engine = engine_with_apl();
+        engine.register_pdp_factory(Arc::new(HttpNeedingFactory));
+        let config = "global:\n  pdp:\n    - kind: needs-http\n";
 
-        let without = visitor
-            .visit_global(&engine, &config)
+        let without = engine
+            .load_config_yaml(config)
             .expect_err("a factory needing HTTP must fail the load without a transport");
         assert!(
             without.to_string().contains("no HTTP transport installed"),
@@ -3306,11 +3175,11 @@ routes:
         engine.set_http_transport(Arc::new(
             praxis_policy_core::http_testing::FakeTransport::new(),
         ));
-        visitor
-            .visit_global(&engine, &config)
+        engine
+            .load_config_yaml(config)
             .expect("the installed transport must reach the factory");
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Custom("needs-http".to_owned()))
+            resolver_label(&engine, PdpDialect::Custom("needs-http".to_owned()))
                 .await
                 .unwrap(),
             "has-http",
@@ -3320,89 +3189,123 @@ routes:
 
     /// Code-supplied resolvers stay across reloads. Config-owned ones are
     /// rebuilt as a set: a duplicate keeps the first entry, a removed dialect
-    /// is gone, and dropping the policy block clears the config layer.
+    /// is gone, and a document without `global.pdp` clears the config layer.
     #[tokio::test]
     async fn config_pdps_reload_without_replacing_a_code_supplied_resolver() {
-        let engine = Arc::new(PolicyEngine::default());
-        let mut visitor = AplConfigVisitor::new(
-            Arc::new(DispatchCache::new()),
-            Arc::new(MemorySessionStore::new()),
-            Arc::downgrade(&engine),
-        );
-        visitor.register_pdp_factory(Arc::new(LabeledFactory {
+        let engine = engine_with_apl();
+        engine.register_pdp_factory(Arc::new(LabeledFactory {
             kind: "marked",
             dialect: PdpDialect::Cedar,
         }));
-        visitor.register_pdp_factory(Arc::new(LabeledFactory {
+        engine.register_pdp_factory(Arc::new(LabeledFactory {
             kind: "other",
             dialect: PdpDialect::Opa,
         }));
-        visitor.register_pdp(Arc::new(LabeledPdp {
+        engine.register_pdp_resolver(Arc::new(LabeledPdp {
             dialect: PdpDialect::Cedar,
             label: "from-code".to_owned(),
         }));
 
-        visitor
-            .visit_global(
-                &engine,
-                &yaml(
-                    "pdp:\n  - kind: marked\n    label: from-config\n  - kind: other\n    label: opa-a\n  - kind: other\n    label: opa-b\n",
-                ),
+        engine
+            .load_config_yaml(
+                "global:\n  pdp:\n    - kind: marked\n      label: from-config\n    - kind: other\n      label: opa-a\n    - kind: other\n      label: opa-b\n",
             )
             .expect("first load");
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Cedar).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Cedar).await.unwrap(),
             "from-code"
         );
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Opa).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Opa).await.unwrap(),
             "opa-a",
             "duplicate config entries keep the first"
         );
 
-        visitor
-            .visit_global(&engine, &yaml("pdp:\n  - kind: other\n    label: opa-c\n"))
+        engine
+            .load_config_yaml("global:\n  pdp:\n    - kind: other\n      label: opa-c\n")
             .expect("reload");
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Cedar).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Cedar).await.unwrap(),
             "from-code",
             "reload must not replace the code-supplied resolver"
         );
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Opa).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Opa).await.unwrap(),
             "opa-c"
         );
 
-        visitor
-            .visit_global(&engine, &yaml("attribute_files: []\n"))
-            .expect("a policy block with no pdp key clears config resolvers");
+        engine
+            .load_config_yaml("global:\n  attribute_files: []\n")
+            .expect("a document with no pdp key clears config resolvers");
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Cedar).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Cedar).await.unwrap(),
             "from-code"
         );
-        let missing = resolver_label(&visitor, PdpDialect::Opa)
+        let missing = resolver_label(&engine, PdpDialect::Opa)
             .await
             .expect_err("opa was removed with the pdp key");
         assert!(matches!(missing, PdpError::NoResolver(_)));
 
-        visitor
-            .visit_global(&engine, &yaml("pdp:\n  - kind: other\n    label: opa-d\n"))
+        engine
+            .load_config_yaml("global:\n  pdp:\n    - kind: other\n      label: opa-d\n")
             .expect("config layer can be installed again");
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Opa).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Opa).await.unwrap(),
             "opa-d"
         );
 
-        visitor
-            .visit_global(&engine, &serde_yaml::Value::Null)
-            .expect("no policy block");
-        let missing = resolver_label(&visitor, PdpDialect::Opa)
+        engine
+            .load_config_yaml("routes: []\n")
+            .expect("no global block");
+        let missing = resolver_label(&engine, PdpDialect::Opa)
             .await
-            .expect_err("dropping the policy block drops config resolvers");
+            .expect_err("a document without global.pdp drops config resolvers");
         assert!(matches!(missing, PdpError::NoResolver(_)));
         assert_eq!(
-            resolver_label(&visitor, PdpDialect::Cedar).await.unwrap(),
+            resolver_label(&engine, PdpDialect::Cedar).await.unwrap(),
             "from-code"
+        );
+    }
+
+    /// A `global.pdp` entry that fails to build fails the load before
+    /// anything is committed, so the running config and its decision points
+    /// stay as they were.
+    #[tokio::test]
+    async fn a_pdp_entry_that_fails_to_build_leaves_the_running_config_live() {
+        let engine = engine_with_apl();
+        engine.register_pdp_factory(Arc::new(LabeledFactory {
+            kind: "other",
+            dialect: PdpDialect::Opa,
+        }));
+        engine
+            .load_config_yaml(
+                "global:\n  pdp:\n    - kind: other\n      label: running\n  \
+                 authorization:\n    pre_invocation:\n      - \"require(role.first)\"\n",
+            )
+            .expect("first load");
+        let generation = engine.config_generation();
+
+        let refused = engine
+            .load_config_yaml(
+                "global:\n  pdp:\n    - kind: other\n  authorization:\n    pre_invocation:\n      \
+                 - \"require(role.second)\"\n",
+            )
+            .expect_err("an entry its factory refuses must fail the load");
+        assert!(
+            refused
+                .to_string()
+                .contains("labeled factory requires `label`"),
+            "{refused}"
+        );
+        assert_eq!(
+            engine.config_generation(),
+            generation,
+            "nothing may be committed when a decision point fails to build"
+        );
+        assert_eq!(
+            resolver_label(&engine, PdpDialect::Opa).await.unwrap(),
+            "running",
+            "the running config's decision points stay in place"
         );
     }
 

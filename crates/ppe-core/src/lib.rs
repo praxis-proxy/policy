@@ -105,6 +105,9 @@ pub mod identity;
 pub mod metadata;
 /// Stable errors and value-free observations for metadata callouts.
 pub mod metadata_callout;
+/// Decision points built from `global.pdp`, the router that dispatches to
+/// them, and the optional decision cache.
+pub mod pdp;
 /// The `Plugin` trait and its trusted configuration.
 pub mod plugin;
 /// Curated re-exports for plugin authors.
