@@ -4,15 +4,19 @@
 //! The entries of an `authentication:` block, and their parser.
 //!
 //! An entry runs identity resolvers. It is a resolver on its own, a
-//! `when:`/`do:` step that runs its resolvers when an APL condition holds, or
-//! a `first_applicable:` group that runs the first branch whose condition
-//! holds. The `when:`/`do:` shape is the one `authorization:` takes, so a step
-//! that runs resolvers with `run(name)` reads the same in both blocks.
+//! `when:`/`do:` step that runs its resolvers when a condition holds, or a
+//! `first_applicable:` group that runs the first branch whose condition holds.
+//! The `when:`/`do:` shape is the one `authorization:` takes, so a step that
+//! runs resolvers with `run(name)` reads the same in both blocks.
 //!
+//! A condition is an APL predicate string, or a map naming the decision point
+//! that evaluates it, such as `{ cel: "<expr>" }`.
 //! Conditions run before identity is resolved, so they may read only the HTTP
-//! request attributes [`condition_key_allowed`] names, and they are evaluated
-//! with [`evaluate_condition`](crate::evaluate_condition), which never lets
-//! `&`, `|` or `!` hide an error.
+//! request attributes [`condition_key_allowed`] names. An APL condition is
+//! checked against them here and evaluated with
+//! [`evaluate_condition`](crate::evaluate_condition), which never lets `&`,
+//! `|` or `!` hide an error. A decision point checks and evaluates its own
+//! conditions, so this module passes them through as written.
 //!
 //! The engine that runs these entries lives in praxis-policy-core. This module
 //! owns only their syntax, so a step parses the same way wherever it appears.
@@ -20,9 +24,9 @@
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::parser::parse_predicate;
+use crate::parser::{parse_pdp_condition, parse_predicate};
 use crate::rules::{Condition, Expression};
-use crate::step::Step;
+use crate::step::{PdpCall, Step};
 
 /// The keys of the HTTP bag a condition may read, besides the request headers
 /// under [`REQUEST_HEADERS_PREFIX`].
@@ -112,26 +116,38 @@ impl ResolverStep {
     }
 }
 
-/// A parsed `when:` condition, with the text it was parsed from.
+/// A parsed `when:` condition.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AuthenticationCondition {
-    /// The predicate as written.
-    pub source: String,
+pub enum AuthenticationCondition {
+    /// An APL predicate, written as a string.
+    Apl {
+        /// The predicate as written.
+        source: String,
+        /// The parsed predicate.
+        expression: Expression,
+    },
 
-    /// The parsed predicate.
-    pub expression: Expression,
+    /// A condition a decision point evaluates through
+    /// [`PdpResolver::evaluate_condition`](crate::step::PdpResolver::evaluate_condition),
+    /// written as a map from its dialect to the condition, such as
+    /// `{ cel: "<expr>" }`.
+    Pdp(PdpCall),
 }
 
 impl AuthenticationCondition {
     /// The request headers the condition reads, lowercased, each once. The
-    /// parsed `Authorization` keys read the `authorization` header.
+    /// parsed `Authorization` keys read the `authorization` header. `None` for
+    /// a decision point's condition, which may read any header.
     ///
     /// A header the request carries under two spellings is ambiguous, and a
     /// condition reading one is an error to evaluate: the bag would hold
     /// whichever value it wrote last, which is not a value a resolver reads.
-    pub fn request_headers_read(&self) -> Vec<&str> {
+    pub fn request_headers_read(&self) -> Option<Vec<&str>> {
+        let Self::Apl { expression, .. } = self else {
+            return None;
+        };
         let mut headers: Vec<&str> = Vec::new();
-        for key in expression_keys(&self.expression) {
+        for key in expression_keys(expression) {
             let header = if key.starts_with(AUTHORIZATION_PREFIX) {
                 "authorization"
             } else if let Some(name) = key.strip_prefix(REQUEST_HEADERS_PREFIX) {
@@ -143,7 +159,7 @@ impl AuthenticationCondition {
                 headers.push(header);
             }
         }
-        headers
+        Some(headers)
     }
 }
 
@@ -405,11 +421,15 @@ fn parse_when_do(map: &serde_yaml::Mapping) -> Result<WhenDo, String> {
     };
     let condition = match map_get(map, "when") {
         None => None,
-        Some(value) => {
-            let source = value
-                .as_str()
-                .ok_or_else(|| "`when:` must be an APL predicate string".to_owned())?;
-            Some(parse_condition(source)?)
+        Some(serde_yaml::Value::String(source)) => Some(parse_condition(source)?),
+        Some(serde_yaml::Value::Mapping(map)) => {
+            Some(AuthenticationCondition::Pdp(parse_pdp_condition(map)?))
+        },
+        Some(_) => {
+            return Err(
+                "`when:` must be an APL predicate string or a map such as `{ cel: \"<expr>\" }`"
+                    .to_owned(),
+            );
         },
     };
     let body =
@@ -437,7 +457,7 @@ fn parse_when_do(map: &serde_yaml::Mapping) -> Result<WhenDo, String> {
     Ok(WhenDo { id, condition, run })
 }
 
-/// Parse a condition and check that it reads only request attributes.
+/// Parse an APL condition and check that it reads only request attributes.
 fn parse_condition(source: &str) -> Result<AuthenticationCondition, String> {
     let expression = parse_predicate(source).map_err(|e| format!("`when:` {e}"))?;
     if let Some(key) = expression_keys(&expression)
@@ -450,7 +470,7 @@ fn parse_condition(source: &str) -> Result<AuthenticationCondition, String> {
              `http.authorization.credentials`, `http.path`, `http.method` and `http.host`"
         ));
     }
-    Ok(AuthenticationCondition {
+    Ok(AuthenticationCondition::Apl {
         source: source.to_owned(),
         expression,
     })
@@ -610,6 +630,19 @@ impl Serialize for ResolverStep {
     }
 }
 
+impl Serialize for AuthenticationCondition {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Apl { source, .. } => serializer.serialize_str(source),
+            Self::Pdp(call) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(call.dialect.key(), &call.args)?;
+                map.end()
+            },
+        }
+    }
+}
+
 impl Serialize for AuthenticationEntry {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -659,7 +692,7 @@ fn serialize_when_do<S: Serializer>(
         map.serialize_entry("id", id)?;
     }
     if let Some(condition) = condition {
-        map.serialize_entry("when", &condition.source)?;
+        map.serialize_entry("when", condition)?;
     }
     map.serialize_entry("do", run)?;
     map.end()
@@ -682,6 +715,7 @@ impl<'de> Deserialize<'de> for AuthenticationEntry {
 )]
 mod tests {
     use super::*;
+    use crate::step::PdpDialect;
 
     fn parse(yaml: &str) -> Result<AuthenticationEntry, AuthenticationParseError> {
         let value: serde_yaml::Value = serde_yaml::from_str(yaml).expect("test YAML parses");
@@ -730,13 +764,44 @@ mod tests {
             panic!("a when/do map is a conditional entry");
         };
         assert_eq!(id.as_deref(), Some("keys"));
-        assert_eq!(
-            condition.source,
-            "exists(http.request_headers['x-api-key'])"
-        );
+        let AuthenticationCondition::Apl { source, .. } = condition else {
+            panic!("a string condition is APL");
+        };
+        assert_eq!(source, "exists(http.request_headers['x-api-key'])");
         assert_eq!(run.len(), 2);
         assert_eq!(run[0], ResolverStep::bare("maas-key"));
         assert_eq!(run[1].name, "audit-key");
+    }
+
+    #[test]
+    fn a_map_condition_is_a_call_to_the_decision_point_it_names() {
+        let expr = "'x-api-key' in http.request_headers";
+        let when = format!("{{ when: {{ cel: \"{expr}\" }}, do: [a] }}");
+
+        for yaml in [
+            when.clone(),
+            format!("first_applicable: {{ steps: [ {when} ] }}"),
+        ] {
+            let condition = match parse(&yaml).unwrap() {
+                AuthenticationEntry::When { condition, .. } => condition,
+                AuthenticationEntry::FirstApplicable(mut group) => {
+                    group.branches.remove(0).condition.unwrap()
+                },
+                other => panic!("not a conditional entry: {other:?}"),
+            };
+            assert_eq!(
+                condition.request_headers_read(),
+                None,
+                "a decision point's condition may read any header"
+            );
+            assert_eq!(
+                condition,
+                AuthenticationCondition::Pdp(PdpCall {
+                    dialect: PdpDialect::Cel,
+                    args: expr.into(),
+                })
+            );
+        }
     }
 
     #[test]
@@ -753,7 +818,10 @@ mod tests {
             panic!("authentication reads the step as a conditional entry");
         };
 
-        assert_eq!(condition.expression, rule.condition);
+        let AuthenticationCondition::Apl { expression, .. } = condition else {
+            panic!("a string condition is APL");
+        };
+        assert_eq!(expression, rule.condition);
         let plugins: Vec<&str> = rule
             .effects
             .iter()
@@ -864,9 +932,15 @@ mod tests {
                 "`on_error`",
             ),
             ("{ name: a, on_error: deny }", "unknown key `on_error`"),
+            ("{ when: 3, do: [a] }", "APL predicate string or a map"),
+            ("{ when: {}, do: [a] }", "has one key"),
             (
-                "{ when: { cel: \"true\" }, do: [a] }",
-                "APL predicate string",
+                "{ when: { cel: \"true\", on_error: allow }, do: [a] }",
+                "has one key",
+            ),
+            (
+                "{ when: { cell: \"true\" }, do: [a] }",
+                "unknown key `cell`",
             ),
             ("\"\"", "cannot be empty"),
         ] {
@@ -892,6 +966,8 @@ mod tests {
             "{ id: keys, when: \"exists(http.request_headers['x-api-key'])\", do: [a, b] }",
             "first_applicable: { fills: caller_workload, steps: [ { when: \"http.method == \
              'GET'\", do: [a] }, b ] }",
+            "{ when: { cel: \"'x-api-key' in http.request_headers\" }, do: [a] }",
+            "{ when: { authzen: { action: read } }, do: [a] }",
         ] {
             let entry = parse(yaml).unwrap();
             let written = serde_yaml::to_value(&entry).unwrap();
@@ -905,6 +981,7 @@ mod tests {
         let reads = |yaml: &str| match parse(yaml).unwrap() {
             AuthenticationEntry::When { condition, .. } => condition
                 .request_headers_read()
+                .expect("an APL condition names the headers it reads")
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),

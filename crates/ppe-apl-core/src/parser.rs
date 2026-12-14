@@ -2004,6 +2004,37 @@ fn unknown_step_map_key(key: &str) -> ParseError {
     }
 }
 
+/// Parse a `when: { <dialect>: <condition> }` map into the call its decision
+/// point evaluates, such as `{ cel: "<expr>" }`.
+///
+/// The condition is passed through as written: what it may be, and whether the
+/// dialect evaluates conditions at all, is the resolver's to say.
+///
+/// # Errors
+///
+/// Returns why the map does not name one built-in dialect.
+pub(crate) fn parse_pdp_condition(map: &serde_yaml::Mapping) -> Result<PdpCall, String> {
+    let mut entries = map.iter();
+    let (Some((key, args)), None) = (entries.next(), entries.next()) else {
+        return Err(
+            "a `when:` map has one key, the decision point that evaluates the condition, such as \
+             `{ cel: \"<expr>\" }`"
+                .to_owned(),
+        );
+    };
+    let key = key.as_str().unwrap_or("");
+    let dialect = PdpDialect::from_builtin_key(key).ok_or_else(|| {
+        format!(
+            "`when:` has unknown key `{key}`; a `when:` map names a decision point, such as `{{ \
+             cel: \"<expr>\" }}`"
+        )
+    })?;
+    Ok(PdpCall {
+        dialect,
+        args: args.clone(),
+    })
+}
+
 /// Parse the canonical `- when: X` `do: Y` rule form. `Y`
 /// may be a single effect string (`do: deny`) or a list of effect
 /// entries (`do: [run(audit), taint(X), deny('msg')]`). Map-form

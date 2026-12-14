@@ -175,6 +175,21 @@ impl PdpResolver for CachedPdpResolver {
         self.inner.validate_call_with_input(call, input)
     }
 
+    fn condition_variables(&self, call: &PdpCall) -> Result<Vec<String>, String> {
+        self.inner.condition_variables(call)
+    }
+
+    /// Never cached: an authentication condition reads request headers, so
+    /// its key would be derived from the caller's credentials.
+    async fn evaluate_condition(
+        &self,
+        call: &PdpCall,
+        bag: &AttributeBag,
+        structured: &StructuredInput,
+    ) -> Result<bool, PdpError> {
+        self.inner.evaluate_condition(call, bag, structured).await
+    }
+
     async fn evaluate(&self, call: &PdpCall, bag: &AttributeBag) -> Result<PdpDecision, PdpError> {
         self.evaluate_structured(call, bag, &StructuredInput::default())
             .await
@@ -242,13 +257,14 @@ mod tests {
     use async_trait::async_trait;
     use praxis_policy_apl_core::attributes::AttributeBag;
     use praxis_policy_apl_core::evaluator::Decision;
+    use praxis_policy_apl_core::route::StructuredInput;
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
 
     use crate::engine::PolicyEngine;
 
     use super::super::config::DecisionCacheConfig;
     use super::super::key::CacheKey;
-    use super::{CachedPdpResolver, Lookup};
+    use super::{CachedPdpResolver, DecisionCacheStats, Lookup};
 
     fn config() -> DecisionCacheConfig {
         DecisionCacheConfig::new(Duration::from_secs(60), NonZeroUsize::MIN).expect("positive ttl")
@@ -287,6 +303,55 @@ mod tests {
                 diagnostics: Vec::new(),
             })
         }
+
+        fn condition_variables(&self, _call: &PdpCall) -> Result<Vec<String>, String> {
+            Ok(vec!["http".to_owned()])
+        }
+
+        async fn evaluate_condition(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn conditions_reach_the_inner_resolver_every_time() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let cache = CachedPdpResolver::wrap(
+            Arc::new(CountingResolver {
+                calls: Arc::clone(&calls),
+            }),
+            config(),
+            Default::default(),
+        );
+
+        assert_eq!(
+            cache.condition_variables(&call()),
+            Ok(vec!["http".to_owned()])
+        );
+        for _ in 0..2 {
+            let holds = cache
+                .evaluate_condition(
+                    &call(),
+                    &AttributeBag::default(),
+                    &StructuredInput::default(),
+                )
+                .await
+                .expect("the inner resolver evaluates conditions");
+            assert!(holds);
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a condition is never cached"
+        );
+        assert_eq!(cache.stats(), DecisionCacheStats::default());
     }
 
     #[test]

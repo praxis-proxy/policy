@@ -107,8 +107,13 @@ fn condition_holds(
     http: Option<&HttpExtension>,
     bag: &AttributeBag,
 ) -> Result<bool, ConditionError> {
+    let AuthenticationCondition::Apl { expression, .. } = condition else {
+        return Err(ConditionError::new(
+            "decision point conditions are not evaluated in authentication",
+        ));
+    };
     if let Some(http) = http {
-        for header in condition.request_headers_read() {
+        for header in condition.request_headers_read().unwrap_or_default() {
             if let Err(ExtractionError::Ambiguous) = single_header_ci(&http.request_headers, header)
             {
                 return Err(ConditionError::new(format!(
@@ -117,7 +122,7 @@ fn condition_holds(
             }
         }
     }
-    evaluate_condition(&condition.expression, bag)
+    evaluate_condition(expression, bag)
 }
 
 /// A route's `authentication:` entries with the handlers each runs, in the
@@ -628,7 +633,7 @@ mod tests {
     /// A condition that cannot be evaluated: a method has no order.
     const ERRS: &str = "http.method > 1";
 
-    fn condition(predicate: &str) -> AuthenticationCondition {
+    fn condition(predicate: impl Into<serde_yaml::Value>) -> AuthenticationCondition {
         let yaml = serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
             ("when".into(), predicate.into()),
             ("do".into(), serde_yaml::Value::Sequence(vec!["a".into()])),
@@ -832,5 +837,18 @@ mod tests {
             assert_eq!(note.code(), "authentication.condition_error");
             assert!(note.fields()["reason"].contains("http.method"));
         }
+    }
+
+    #[test]
+    fn a_decision_point_condition_denies_rather_than_being_skipped() {
+        let cel = serde_yaml::Mapping::from_iter([("cel".into(), "true".into())]);
+        let mut plan = AuthenticationPlan::default();
+        plan.push_when(None, condition(cel), Vec::new());
+        plan.push_always(Vec::new());
+
+        let Err(refusal) = select(&plan) else {
+            panic!("a condition nothing evaluates denies");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
     }
 }

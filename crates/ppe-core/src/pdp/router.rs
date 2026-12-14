@@ -198,6 +198,26 @@ impl PdpResolver for PdpRouter {
             resolver.validate_call_with_input(call, input)
         })
     }
+
+    /// Unlike [`Self::validate_call`], a dialect with no resolver is refused: a
+    /// condition nothing can evaluate would deny every request that reaches it.
+    fn condition_variables(&self, call: &PdpCall) -> Result<Vec<String>, String> {
+        self.resolver(&call.dialect)
+            .ok_or_else(|| PdpError::NoResolver(call.dialect.clone()).to_string())?
+            .condition_variables(call)
+    }
+
+    async fn evaluate_condition(
+        &self,
+        call: &PdpCall,
+        bag: &AttributeBag,
+        structured: &StructuredInput,
+    ) -> Result<bool, PdpError> {
+        let resolver = self
+            .resolver(&call.dialect)
+            .ok_or_else(|| PdpError::NoResolver(call.dialect.clone()))?;
+        resolver.evaluate_condition(call, bag, structured).await
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +352,89 @@ mod tests {
             config_only.validate_call(&call(PdpDialect::Cedar)),
             Err("args required".to_owned())
         );
+    }
+
+    struct ConditionPdp;
+
+    #[async_trait]
+    impl PdpResolver for ConditionPdp {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            Err(PdpError::Dispatch("not a condition".to_owned()))
+        }
+
+        fn condition_variables(&self, _call: &PdpCall) -> Result<Vec<String>, String> {
+            Ok(vec!["http".to_owned()])
+        }
+
+        async fn evaluate_condition(
+            &self,
+            _call: &PdpCall,
+            bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            Ok(bag.contains("http.method"))
+        }
+    }
+
+    #[tokio::test]
+    async fn conditions_forward_by_dialect() {
+        let mut router = PdpRouter::new();
+        router.register(Arc::new(ConditionPdp));
+        let call = PdpCall {
+            dialect: PdpDialect::Cel,
+            args: "has(http.method)".into(),
+        };
+        let mut bag = AttributeBag::new();
+        let structured = StructuredInput::default();
+
+        assert_eq!(
+            router.condition_variables(&call),
+            Ok(vec!["http".to_owned()])
+        );
+        assert!(
+            !router
+                .evaluate_condition(&call, &bag, &structured)
+                .await
+                .unwrap()
+        );
+        bag.set("http.method", "GET");
+        assert!(
+            router
+                .evaluate_condition(&call, &bag, &structured)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_condition_is_refused_without_a_resolver_that_evaluates_conditions() {
+        let mut router = PdpRouter::new();
+        router.register(allow(PdpDialect::Cedar));
+        for (dialect, says) in [
+            (PdpDialect::Cedar, "does not evaluate `when:` conditions"),
+            (PdpDialect::Cel, "no PDP resolver registered"),
+        ] {
+            let call = PdpCall {
+                dialect,
+                args: serde_yaml::Value::Null,
+            };
+            let at_load = router.condition_variables(&call).unwrap_err();
+            assert!(at_load.contains(says), "{at_load}");
+            let per_request = router
+                .evaluate_condition(&call, &AttributeBag::new(), &StructuredInput::default())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(per_request.contains(says), "{per_request}");
+        }
     }
 
     #[tokio::test]
