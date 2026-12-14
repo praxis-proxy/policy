@@ -688,6 +688,24 @@ These are carried from the origin:
   one request still binds once. U6 stores one plan per request; admission runs
   once, and a later plan would replace it.
 
+- Choices settled while building U8 and U9:
+  - A credential mapping does not govern header names by itself. Only an
+    opted-in route or a header assertion does, so a delegated token on another
+    route keeps its place.
+  - The cloud filters that set their own credential (`azure_ad`, `gcp_adc`,
+    `aws_sigv4_sign`) declare it, so a chain with one of them and a binding
+    policy is refused at load, like `credential_inject`.
+  - The translator reads the reference and strategy only from the decision. A
+    custom router that writes just the legacy metadata must now publish one.
+  - The migrated examples keep their policy in a `.ppe.yaml` file next to the
+    config. The fallback and the two selected-provider fixtures share one, with
+    a checked-in dummy key. Tests and the replay harness run a copy of it with
+    an absolute key directory, and replay admits no other credential policy.
+  - The migrated example tests need the `policy-engine` feature. FIPS builds
+    skip them and have no replacement for `credential_inject` yet.
+  - The AE9 test swaps the key file for a pipe, so the refresh blocks while
+    requests still bind the last key.
+
 ### Still Open
 
 These are in the origin's Outstanding Questions. None blocks U1-U4.
