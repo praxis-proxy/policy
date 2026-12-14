@@ -202,7 +202,8 @@ expressed today only by separate routes, and is out of scope here.
   embed a token, so for other kinds the record carries a SHA-256 fingerprint
   of the ref instead, which still shows a mispairing by comparison. For
   `file` secrets, load warns when the provider ref does not end in
-  `<name>/<key>`. A reference may appear in
+  `<name>/<key>`. Each row also lists the clusters its credential may be sent
+  to, and bind denies any other destination. A reference may appear in
   more than one row, each with its own secret and the same presentation, so
   that per-caller narrowing (R10) chooses between them. Bind proceeds only
   when narrowing leaves exactly one of those rows.
@@ -220,9 +221,12 @@ expressed today only by separate routes, and is out of scope here.
   a subscription resolved from an API key, so a subscription can limit which
   provider credentials its callers reach.
 - R11. Caller credential headers (a configured strip set, any header a
-  presentation targets, and `authorization` always) are removed before
+  presentation targets, and `authorization` and `x-api-key` always) are
+  removed before
   injection, whether bind succeeds, denies, or the decision itself denied.
-  The upstream request carries exactly one provider credential header.
+  The upstream request carries exactly one provider credential header, or
+  none when the route allows uncredentialed candidates and the router picks one
+  (off by default).
 - R12. A model-matched route can name its secret directly (static mode), with
   the same presentation, strip and secrecy rules, and no bind step.
 
@@ -254,11 +258,11 @@ expressed today only by separate routes, and is out of scope here.
   routes, other hosts) can bind in the same call.
 - R17. Bind denials carry documented codes that separate configuration faults
   from authorization denials: reference not declared, reference outside the
-  caller's allowed set, reference ambiguous after narrowing, strategy
-  mismatch, routing decision missing when a credential is required, secret
-  unavailable, a `credential.bind` plugin's denial, and a blocking
-  `credential.bind` plugin that failed or did not run. Nothing is forwarded
-  on denial.
+  caller's allowed set, reference ambiguous after narrowing, destination
+  cluster not allowed for the credential, strategy mismatch, routing decision
+  missing when a credential is required, secret unavailable, a
+  `credential.bind` plugin's denial, and a blocking `credential.bind` plugin
+  that failed or did not run. Nothing is forwarded on denial.
 
 **Rotation, secrecy, migration**
 
@@ -282,7 +286,9 @@ expressed today only by separate routes, and is out of scope here.
   Praxis equivalent or records why it is not carried over. `credential_inject`
   is removed from the example chains, except those that resolve references
   from a projected mount, which keep it until PPE can onboard a reference
-  without a reload.
+  without a reload, and an iterative router step that cannot run `policy`. Its
+  source also stays until the praxis-ai FIPS build, which excludes the
+  `policy` filter, has a replacement.
 
 ---
 

@@ -20,7 +20,6 @@ The work lands in three ordered phases.
    credential block. An allow decision returns a sealed credential plan that
    holds live secret handles. Bind, the built-in step of a new
    `credential.bind` hook, turns it into header changes or a coded denial.
-   This phase ships as a PPE release.
 2. **Praxis core.** It adds a typed, write-once `RouteDecision`, with pipeline
    checks integrated with upstream binding. In pipelines using both records,
    one core API publishes the decision and `BoundUpstream` for the same
@@ -30,8 +29,8 @@ The work lands in three ordered phases.
    ahead of this plan by praxis#1737 and praxis#1738; see U7).
 3. **praxis-ai.** The routers publish the typed decision. The Anthropic
    translator moves off the string keys. `credential_inject` is deprecated
-   and refused alongside a binding policy; its source is deleted one release
-   later.
+   and refused alongside a binding policy. This plan does not delete it (see
+   Deferred to Follow-Up Work).
 
 ---
 
@@ -112,8 +111,14 @@ These are carried from the origin:
   credential: the U5 check refuses it.
 - **Deleting the `credential_inject` source.** This plan deprecates it and
   removes it from every example and guide that does not need projected mounts
-  (see U9). Deleting the code follows one
-  praxis-ai release later.
+  (see U9). Delete the code at least one praxis-ai release later, and only
+  when both hold:
+  - PPE can onboard a reference without a reload, which the projected-mount
+    examples need;
+  - the praxis-ai FIPS build has a replacement. It excludes the `policy`
+    filter today and includes `credential_inject`.
+
+  Until then the routers keep writing the legacy keys.
 - **Credentials in a chain that shares one upstream binding with an
   `iterative_request_router` (IRR).** The parent owns the binding and a step may
   not publish one, so a step cannot publish a joint record. U5 refuses the
@@ -298,8 +303,8 @@ These are carried from the origin:
   those steps from the plan's recorded route and dispatches with the plan's
   recorded extensions. In order:
   1. map the selector against the plan: the reference, the allowed set, a
-     unique surviving row and the strategy claim, raising the first four PPE
-     deny codes;
+     unique surviving row, the row's `clusters:` and the strategy claim,
+     raising the matching deny code;
   2. dispatch `credential.bind` with a payload naming the reference, the
      mapped secret name and the presentation. Plugins on the hook can deny;
      they never see the plan, its handles or any bytes;
@@ -341,12 +346,13 @@ These are carried from the origin:
     and headers once it is added, which a plan decided before routing cannot
     carry.
 - **The selector is tri-state:** no decision, decision without a credential, or
-  a reference with a strategy claim. PPE owns every deny code its built-in
-  step raises, so those codes stay uniform across hosts; a `credential.bind`
-  plugin's denial keeps the plugin's own code. The Praxis policy filter raises
-  only `credential.cluster_mismatch` and `credential.route_not_enabled`, in
-  the same code namespace, because PPE does not know clusters and produces no
-  plan for a route that did not opt in.
+  a reference with a strategy claim and a destination cluster. PPE owns every
+  deny code its built-in step raises, so those codes stay uniform across hosts;
+  a `credential.bind` plugin's denial keeps the plugin's own code. The Praxis
+  policy filter raises only `credential.cluster_mismatch` and
+  `credential.route_not_enabled`, in the same code namespace, because only the
+  host sees its own cluster state and PPE produces no plan for a route that did
+  not opt in.
 - **Deny codes and statuses.** Status is set only through
   `details["http.status"]`, which `deny_with_rejection` honours on both the
   HTTP and `llm:` paths. An MCP denial is a JSON-RPC error in an HTTP 200
@@ -364,7 +370,8 @@ These are carried from the origin:
   | `credential.reference_not_allowed` | 403 | PPE bind |
   | `credential.reference_ambiguous` (more than one row for the reference survives narrowing) | 503 | PPE bind |
   | `credential.strategy_mismatch` | 503 | PPE bind |
-  | `credential.decision_missing` (no decision, or a decision whose credential requirement is none) | 503 | PPE bind |
+  | `credential.decision_missing` (no decision, or a decision whose credential requirement is none on a route without `allow_uncredentialed`) | 503 | PPE bind |
+  | `credential.destination_not_allowed` (the router's cluster is not in the bound row's `clusters:`) | 503 | PPE bind |
   | `credential.secret_unavailable` (the handle's current value is empty, or fails the CR, LF and NUL header check once presented) | 503 | PPE bind |
   | `credential.bind_unavailable` (a selected `concurrent` step did not run, or failed) | 503 | PPE bind |
   | The plugin's own code (a `concurrent` `credential.bind` step denies) | the plugin's `http.status` | `credential.bind` plugin; the client sees only the code, status and a generic reason, and the details go to the audit record |
@@ -375,13 +382,14 @@ These are carried from the origin:
   `BoundUpstream`; it runs before PPE bind and before credential injection.
 - **Strip happens twice, by design.**
   - At decision time, the strip set is applied whatever the verdict, as
-    `strip:` is today. The strip set is the union of the configured `strip:`
-    and the presentation header of every `mapping` entry, so an operator cannot
-    leave a caller's `x-api-key` standing next to an injected bearer token. On
-    an opted-in route a caller credential therefore never survives, even if a
-    host never calls bind. A route that did not opt in strips nothing at
-    decision time; if a router still requires a credential there, the Praxis
-    policy filter strips and rejects (`credential.route_not_enabled`).
+    `strip:` is today. The strip set is the union of the configured `strip:`,
+    `authorization`, `x-api-key` and the presentation header of every `mapping`
+    entry, so a caller's key never stands next to an injected one.
+    `credential_inject` strips the same two headers by default. On an opted-in
+    route a caller credential in any of them never survives, even if a host
+    never calls bind. A route that did not opt in strips nothing at decision
+    time; if a router still requires a credential there, the Praxis policy
+    filter strips and rejects (`credential.route_not_enabled`).
   - At bind time, the result removes the presentation header again before
     setting it, which guarantees exactly one credential header.
 - **The routed credential is a new direction-block key, `request.credential`.**
@@ -404,6 +412,11 @@ These are carried from the origin:
     credential on one; the binder then rejects it (see the deny-code table).
   - Least privilege is therefore the default: a new route gets no provider
     credential until it names one.
+  - **Models with keyless and keyed candidates.** A route may set
+    `allow_uncredentialed: true` beside `allow:`. A decision that requires no
+    credential then binds as strip-only: the caller's credentials are removed
+    and nothing is set. The default is `false`, which denies. A missing
+    decision denies either way.
   - Per-caller narrowing comes from an APL `restrict` credential set, folded
     the way candidate constraints are. The proposed form is a new
     `allow_credentials` field on `restrict`, naming declared secrets:
@@ -417,15 +430,17 @@ These are carried from the origin:
             - restrict: { allow_credentials: [anthropic_provider] }
     ```
 
-    `restrict`'s set fields accept a literal list or a `data.*` reference
-    today. Reading the set straight from a fetched record
-    (`metadata.subscription.credentials`) needs `metadata.*` references too;
-    the `when:` form above works without them.
+    `restrict`'s set fields accept a literal list or a reference to a `data.*`
+    or `metadata.*` attribute today, and `allow_credentials` keeps both forms.
+    `allow_credentials: metadata.subscription.credentials` reads the set
+    straight from the fetched record, with no rule per tier. A reference that
+    does not resolve yields the empty set, so bind denies.
   - The folded credential set travels in its own ppe-core `Extensions` slot,
-    separate from `CandidateConstraintExtension`, so `allow_credentials`
-    never reaches the host through the candidate constraint. Only the APL
-    route handler writes the slot; no plugin capability can write or remove
-    it, and a merge only intersects. The plan reads it at decision time.
+    separate from `CandidateConstraintExtension`, so `allow_credentials` never
+    reaches the host through the candidate constraint. Only the APL route
+    handler writes the slot, through a framework-only capability no configured
+    plugin can hold, and a merge only intersects. The plan reads it at decision
+    time.
   - Widening, redefining the table, or `replace_inherited` on the block is a
     load error.
   - Bind intersects all the sets.
@@ -436,6 +451,10 @@ These are carried from the origin:
     more than one is `credential.reference_ambiguous`. A subscription that
     needs its own key for a provider therefore narrows to that row, and the
     router stays unaware of subscriptions (origin AE15).
+  - **Narrowing denies, it does not steer.** No router reads the allowed set.
+    When one model spans providers and a caller may use only some, a pick
+    outside the set is a 403, and session affinity can repeat it. Give each
+    caller an allowed row for every candidate of the models they use.
   - Per-caller facts include what the metadata phase fetched before
     authorization, such as a subscription resolved from an API key, so a
     subscription can narrow the set (origin R10, AE12).
@@ -444,12 +463,20 @@ These are carried from the origin:
   own provider ref (a file path, an env var, a Vault path). PPE cannot prove
   they name the same credential, and a swapped row would send one provider's
   key to the other while every bind check passes. So:
-  - the audit record carries the reference and the secret's provider ref, so
-    a mispairing is visible afterwards;
+  - the audit record carries the reference and the secret's provider ref, or
+    its SHA-256 fingerprint for a custom provider kind, so a mispairing is
+    visible afterwards;
   - for `file` secrets, load warns when the provider ref does not end in
     `<name>/<key>`. Namespace is not in the path, so this narrows the gap
     rather than closing it;
   - the guide says plainly that the pairing is unverified.
+- **A credential is bound to its destination.** The routing overlay sets each
+  candidate's cluster and reference together, so a bad pairing would send one
+  provider's key to another's cluster. Every `mapping` row therefore requires
+  a `clusters:` list. The selector carries the decision's cluster as an opaque
+  destination name, and bind denies with `credential.destination_not_allowed`
+  when the surviving row does not list it. PPE compares names only; the host
+  still checks that the decision and its own cluster state agree.
 - **Room for cloud provider credentials.** #381 and #382 stay out of scope,
   but neither should need a second mechanism:
   - A row's credential is a tagged source. `secret:` is the only variant
@@ -519,7 +546,7 @@ These are carried from the origin:
       limits and callouts run again on a loop. A policy ahead of the IRR must
       not strip the credential the step's policy authenticates.
   - Each filter declares its role through new trait capability methods: the
-    publisher, and the credential binder.
+    publisher, the credential binder, and any other credential injector.
   - Pipeline checks, in a chain with a binder:
     - exactly one publisher;
     - when upstream binding is used, that same filter is its sole publisher;
@@ -540,19 +567,23 @@ These are carried from the origin:
   guarantee; file watching (`notify`) is a best-effort fast path and requires
   the timer. Dropping the filter signals the thread and returns without
   joining. Refresh never runs on the request path. Implemented in U7.
-- **Cross-repo dependency.** Praxis takes PPE from crates.io. Only U6 needs a
-  PPE release, one that contains U1-U4. U7 is already on Praxis main against
-  PPE 0.8.0. During development a local `[patch.crates-io]` path override is
-  used and never committed.
-  praxis-ai tracks Praxis `branch = "main"`, so it picks up U5 through a
-  `Cargo.lock` update, without waiting for a Praxis release. Once U6 moves
-  Praxis to the new PPE, praxis-ai must raise its own `ppe` requirement in the
-  same update, because `token_quota` registers PPE types into the Praxis policy
-  filter.
-- **No mixed migration chains.** Constructing a chain that contains both
-  `credential_inject` and a policy filter that declares the binder capability
-  is refused. Otherwise `credential_inject` could override the typed binding
-  from forgeable metadata.
+- **Cross-repo dependency.** Praxis takes PPE from crates.io, and praxis-ai
+  takes Praxis from its `main` branch and PPE from crates.io. This plan cuts no
+  release: the repos are wired together with Cargo `[patch]` entries (see
+  Execution and cross-repo wiring). All PPE crates stay at 0.8.0, so the patches
+  satisfy the existing version requirements. praxis-ai needs its own PPE patch:
+  Cargo ignores a dependency's `[patch]`, and `token_quota` must register the
+  same PPE types as the Praxis policy filter.
+- **No second injector beside a binder.** Praxis core refuses a pipeline or
+  IRR step, branches included, that has a credential binder and either of:
+  - `credential_inject`, which could override the typed binding from forgeable
+    metadata;
+  - core `credential_injection`, whose header is applied after the policy
+    filter's, so it would replace or join the credential PPE audited.
+
+  A filter cannot see its neighbours, so both declare a new capability,
+  `injects_upstream_credential`, and U5 checks it. Separate IRR steps may
+  still use different injectors.
 
 ---
 
@@ -624,12 +655,12 @@ These are carried from the origin:
 
 These are in the origin's Outstanding Questions. None blocks U1-U4.
 - **Bind once per destination** for a filter with several callouts
-  (praxis-proxy/ai#2191). Keep the selector `#[non_exhaustive]`; do not add a
-  destination field until there is a caller. U3 keeps the shape open: bind
-  is an engine method over a plan the policy filter holds, so a
-  per-destination form is additive, and a callout filter would bind through
-  the policy filter, never by holding the plan. The broker's callouts run in
-  the pre-read, so the plan must be decided before them.
+  (praxis-proxy/ai#2191). Keep the selector `#[non_exhaustive]`. Its
+  destination names the one routed cluster, not a list. U3 keeps the shape
+  open: bind is an engine method over a plan the policy filter holds, so a
+  per-destination form is additive, and a callout filter would bind through the
+  policy filter, never by holding the plan. The broker's callouts run in the
+  pre-read, so the plan must be decided before them.
 - **Pre-read removals are pending** in Praxis until the pre-read ends, so a
   later filter's pre-read hook still sees the caller's credential, and a
   pre-read callout that copies request headers could forward it. Tracked by
@@ -664,7 +695,7 @@ sequenceDiagram
     Note over R,PF: executor freezes any published upstream binding
     PF->>PF: check decision, cluster and any binding agree
     PF->>PPE: bind(plan, selector from decision)
-    PPE->>PPE: map reference, check allowed set and strategy
+    PPE->>PPE: map reference, check allowed set, destination and strategy
     PPE->>PPE: credential.bind hook plugins (no handles, no bytes)
     PPE-->>PF: header changes + audit record, or coded denial
     PF->>U: exactly one provider credential header
@@ -687,9 +718,11 @@ global:
         mapping:
           - ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }
             secret: openai_provider
+            clusters: [openai]
             present: bearer
           - ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid-demo, key: api-key } }
             secret: anthropic_provider
+            clusters: [anthropic]
             present: { api_key: x-api-key }
 routes:
   - llm: mock-model
@@ -710,7 +743,7 @@ Unit dependency graph:
 ```mermaid
 flowchart LR
   U1 --> U2 --> U3 --> U4
-  U4 -->|PPE release| U6
+  U4 -->|local PPE patch| U6
   U5 --> U6
   U5 --> U8
   U6 --> U9
@@ -732,7 +765,41 @@ repo-specific rule win over a shared one.
 | praxis | `AGENTS.md`, `docs/developing/conventions.md` |
 | praxis-ai | `AGENTS.md`, `.claude/CLAUDE.md`, the shared conventions it links |
 
-### Commits and pull requests
+### Execution and cross-repo wiring
+
+- **Run the plan straight through.** Work U1, U2, U3, U4, U5, U6, U8, U9 in that
+  order, without stopping between units for approval, a release or a merge. A
+  red gate is fixed before the next unit starts.
+- **Branch.** Work on `feat/credential_injection` in all three repos, from the
+  baselines in Context & Research. Do not rebase onto newer upstream during the
+  run.
+- **Push only to the `faraujo` remote.** Push the branch after each unit's gate
+  passes, with the remote and branch spelled out:
+  `git push faraujo feat/credential_injection`. Never push to `origin` or any
+  other remote, never force-push, and do not set `origin` as the branch's
+  upstream. Open no PR or issue and post no comment. Publish nothing.
+- **Wiring.** Iterate with path patches, which stay uncommitted:
+  - Praxis: `[patch.crates-io]` with `praxis-policy` at
+    `../praxis-policy/crates/ppe`;
+  - praxis-ai: the same PPE patch, and `make patch-praxis` for `../praxis`. Put
+    the PPE patch above the block that target adds, because `make
+    unpatch-praxis` deletes from there to the end of the file.
+
+  Before pushing, replace the paths with git patches to the `araujof` forks, on
+  `branch = "feat/credential_injection"`, and update `Cargo.lock`. Push PPE
+  first, then Praxis, then praxis-ai, so each ref exists when it is locked.
+- **Keep the wiring in its own commit** in Praxis and praxis-ai, such as
+  `build: use fork branches for the credential work`. It holds only the
+  `[patch]` entries, the lock and a temporary `allow-git` entry in `deny.toml`,
+  without which `make audit` refuses the fork. Drop it before any upstream PR.
+- **When something is open.** Settle each Deferred to Implementation item with
+  the guidance it gives, record the choice in the plan, and continue. Stop and
+  ask only when:
+  - a security invariant in this plan cannot be met;
+  - the work would need a requirement or a config shape this plan does not have;
+  - it would need an upstream push, a PR, a release or any other outward action.
+
+### Commits
 
 - **Commit subjects** are short Conventional Commits:
   - the form is `type(scope): summary`;
@@ -747,13 +814,8 @@ repo-specific rule win over a shared one.
   similar).
 - **One unit, one commit.** Each implementation unit lands as one or more
   focused commits. Do not mix units in one commit.
-- **Size limit.** In praxis, a PR adds at most 500 lines of production code.
-  Tests, docs, examples and `Cargo.toml`/`Cargo.lock` do not count. Split U5
-  and U6 into a stack if they exceed it.
-- **Review feedback.** In praxis-ai, address review feedback with new commits
-  and never amend; PRs are squash-merged.
-- **Confirm first.** Do not push, open a PR, or publish a release without
-  explicit confirmation.
+- **No size limit.** The repos' PR size limits do not apply to this work. Do
+  not split a unit to meet one.
 - **CHANGELOG.** A user-visible change adds an entry under `[Unreleased]` in
   that repo's `CHANGELOG.md`.
 
@@ -828,8 +890,16 @@ repo-specific rule win over a shared one.
 
 - **Per unit.** Run `make check` (or `cargo check --workspace --all-targets`)
   plus `cargo nextest run` scoped to the touched crates.
-- **Checkpoints.** Run the full `make ci`, `make doc` and the docs examples
-  every third unit, and before any push.
+- **Before each commit.** Format, and run clippy on the touched crates. No
+  checkout has the pre-commit hook installed, so nothing does this for you.
+- **Checkpoints.** Run the full gate for the repo at the end of U3, U4, U5, U6,
+  U8 and U9: in praxis-policy `make ci`, `make doc` and the docs examples; in
+  praxis and praxis-ai `make lint`, `make test`, `make doc` and the touched
+  integration suites. A push after U1 or U2 needs only the per-unit gate.
+- **What cannot run here.** Report any suite the machine cannot run, such as the
+  FIPS targets or tests that need a live service, as not run.
+- **Final gate.** After U9, run all three repos' gates again on the git-patched
+  wiring, from clean checkouts of the pushed branches.
 - **Two test passes.** Keep both passes: default features, then
   `WORKSPACE_TEST_FEATURES`. `make test` stays on `cargo test`, because
   nextest skips doctests.
@@ -865,11 +935,12 @@ header) to secret-sourced entries, and refuse unsafe presentation targets.
   - inline tests in `render.rs` and `config.rs`
 
 **Approach:**
-- `present:` is valid only on `from: secret.<name>` entries in the request
-  direction. Bearer renders the `Bearer ` prefix and requires the entry to
-  target `authorization`; any other target fails to load. `api_key` targets
-  the entry's header as is, and the entry also strips a caller's
-  `authorization`, so a static API-key route never forwards it.
+- On an assertion entry, `present:` is valid only with `from: secret.<name>` in
+  the request direction. U2 reuses it on `mapping` rows. Bearer renders the
+  `Bearer ` prefix and requires the entry to target `authorization`; any other
+  target fails to load. `api_key` targets the entry's header as is, and the
+  entry also strips a caller's `authorization`, so a static API-key route never
+  forwards it.
 - Add a presentation-target refusal list next to `floor.rs`: hop-by-hop names,
   `proxy-authorization`, and `authorization` under `api_key`. It applies to
   `present:` entries and to the routed block (U2) only.
@@ -931,11 +1002,16 @@ plus APL `restrict` credential sets.
     credential set) and its resolution
   - `crates/ppe-apl-runtime/src/candidate_constraint.rs`, or a sibling fold for
     the credential `restrict` set
-  - `crates/ppe-core/src/extensions/container.rs` (the credential-set slot
-    and its write check)
+  - `crates/ppe-core/src/extensions/{container,filter}.rs` (the credential-set
+    slot, its write check and its pass-through)
+  - `crates/ppe-core/src/executor.rs` (the framework-only write gate)
+  - `crates/ppe-apl-runtime/src/visitor.rs` (grants it to the route handler)
   - `crates/ppe-core/src/extensions/routing.rs` (the slot's type, beside
     `CandidateConstraintExtension`)
   - `crates/ppe-apl-runtime/src/route_handler.rs` (writes the folded set)
+  - `crates/ppe-apl-runtime/src/dispatch_plan.rs` (`restrict_uses_metadata`
+    lists each set field, so add `allow_credentials` or a metadata-backed set
+    is not recognised as needing metadata)
 - Test:
   - `crates/ppe-core/tests/assertions_e2e.rs` (new `mod routed_credential`)
   - `crates/ppe-core/tests/config_key_sets.rs`
@@ -955,6 +1031,11 @@ plus APL `restrict` credential sets.
   A secret appears in at most one row. A reference may appear in several
   rows only when they share a presentation; otherwise it is refused, since
   the router's strategy claim is per reference.
+- Every row requires a nonempty `clusters:` list of distinct cluster names.
+  PPE cannot check that the clusters exist; the Praxis docs say they must match
+  the load balancer's names.
+- `allow_uncredentialed` is valid only beside `allow:`. A lower level may turn
+  it off but not on.
 - When the mapped secret uses a `file` provider, load warns (decision log
   warning and `tracing::warn!`) if its provider ref does not end in
   `<name>/<key>` of the row's reference. It does not refuse: projected mounts
@@ -968,17 +1049,21 @@ plus APL `restrict` credential sets.
   Redefining the table or using `replace_inherited` on it is refused at load.
 - Only opted-in routes contribute to the decision-time strip and produce a
   plan. The strip set is the configured `strip:` unioned with every `mapping`
-  entry's presentation header and `authorization`, and it is applied
-  whatever the verdict. `authorization` is always in it, so an API-key-only
-  table with no `strip:` still removes the caller's bearer token. The
+  entry's presentation header, `authorization` and `x-api-key`, and it is
+  applied whatever the verdict. The last two are always in it, so a table with
+  no `strip:` still removes the caller's bearer token and API key. Any other
+  caller credential header, such as `api-key`, needs `strip:`. The
   routed block cannot target floor headers. Fold the strip set into the
   resolved contract's existing strip list, so the strip `apply_assertions`
   already performs on allow and on deny covers it.
 - The APL `allow_credentials` set folds into a dedicated `Extensions` slot,
   not into `CandidateConstraintExtension`, which reaches the host. Only the
-  APL route handler writes it. Unlike `candidate_constraint`, no plugin
-  capability grants write or removal: the executor rejects any plugin
-  modification that changes the slot. Folds and merges only intersect.
+  APL route handler writes it. The executor sees that handler as a plugin, so
+  gate the write as metadata publication is gated
+  (`CAP_FRAMEWORK_PUBLISH_METADATA`): a framework-only capability on a
+  framework-registered handler. A change by any other plugin is rejected.
+  `filter_extensions` passes the slot through read-only, or an unrelated change
+  by a later plugin looks like a removal. Folds and merges only intersect.
 - The artifact lists the selectable set per route: reference, then secret
   name, then presentation.
 
@@ -999,6 +1084,11 @@ plus APL `restrict` credential sets.
 - Edge case: `strip:` omitted, one bearer and one `api_key` entry. A
   caller's `Authorization` and `x-api-key` are both stripped on an opted-in
   route.
+- Edge case: `strip:` omitted and only bearer rows. A caller's `x-api-key` is
+  still stripped on an opted-in route.
+- Error path: a row without `clusters:`, or with an empty list, fails to load.
+- Error path: `allow_uncredentialed` without `allow:` fails to load, and so
+  does a lower level that turns it on.
 - Error path: a route `allow:` naming a secret outside the inherited set fails
   to load, naming the route.
 - Error path: a route redefining `mapping` under an inherited block fails to
@@ -1030,6 +1120,8 @@ plus APL `restrict` credential sets.
   subscription before authorization, and a `restrict` credential set keyed on
   it narrows the plan to `anthropic_provider`. A caller on another
   subscription keeps both.
+- Integration: `allow_credentials: metadata.subscription.credentials` narrows
+  to the fetched set. When the attribute is missing, the effective set is empty.
 - Edge case: a bundle and a route both narrow. The effective set is their
   intersection.
 - Error path: a plugin that tries to clear or replace the credential-set
@@ -1080,7 +1172,8 @@ coded denials.
 **Approach:**
 - On allow, on a route that opts in to a routed credential, the plan captures:
   - the effective selectable set, after the config and APL narrowing;
-  - for each entry, its `SecretRef` handle and presentation;
+  - for each entry, its `SecretRef` handle, presentation and `clusters:`;
+  - whether the route allows uncredentialed candidates;
   - the strip set;
   - the matched route's name and the decision's extensions;
   - the `Arc<RuntimeSnapshot>` the decision ran on, threaded from the
@@ -1116,11 +1209,18 @@ coded denials.
   `fire_and_forget` steps never block a bind.
 - A step may carry a `config:` override, as `revocation:` steps do. Add the
   block to `OVERRIDABLE_STEP_LISTS`, or an override loads and is ignored.
+- Keep `credential.bind` out of the route cache, as `filter_entries_by_route`
+  does for rate limits and revocation. Bind runs on older snapshots by design,
+  and the cache is shared across snapshots.
+- Bind returns the request's context table on success and on denial, as
+  `check_revocation` does. A host that loses it cannot run later hooks.
 - A denial's client-visible details carry the code, `http.status` and a
   generic reason only. It never sets `proto_error_code`. The reference and the
   secret name go into the audit record only. No part carries bytes.
 - A "decision without a credential" selector on an opted-in route denies with
-  `credential.decision_missing`.
+  `credential.decision_missing`. With `allow_uncredentialed`, bind returns the
+  removals and no set, records its own audit outcome, and dispatches no
+  `credential.bind` step, since there is no credential to judge.
 - Plugin denials follow the same rule. Test: a `concurrent` plugin denies
   with `proto_error_code` set and details naming the reference and secret;
   the client violation carries neither, and the audit record keeps both.
@@ -1160,6 +1260,10 @@ security outcome.
 - Error path, Covers AE5: the "no decision" selector, on an opted-in
   route, returns `credential.decision_missing`. The "no credential" selector
   on that route also denies. A route without a block produces no plan.
+- Happy path: with `allow_uncredentialed`, the "no credential" selector returns
+  the removals and no set, and the "no decision" selector still denies.
+- Error path: the OpenAI reference with the Anthropic cluster returns
+  `credential.destination_not_allowed` (503) and no set.
 - Error path: refresh a `file` secret to a value containing LF, then bind.
   Bind returns `credential.secret_unavailable` (503) and no set.
 - Edge case, Covers AE8: a policy deny produces no plan, the strip set is
@@ -1174,7 +1278,10 @@ security outcome.
   binds the new ones.
 - Integration: decide, then reload the config with different
   `credential_bind:` steps, then bind. The old steps run, and the audit
-  record carries the old generation.
+  record carries the old generation. Then decide and bind again: only the new
+  steps run.
+- Integration: the context table bind returns, on success and on denial, works
+  in a later hook.
 - Error path: every `credential.*` denial carries no `proto_error_code`, and
   its client-visible details contain neither the reference nor the secret
   name.
@@ -1244,7 +1351,10 @@ document configuration, host obligations and migration.
     `header`, `file`, `env_var`, `value`, the built-in strip, the header rules,
     503) mapped to its PPE or Praxis equivalent, or the reason it is dropped.
     `projected_credential_mount_base` is listed as dropped: PPE refuses an
-    undeclared reference, so a new reference needs a PPE config reload
+    undeclared reference, so a new reference needs a PPE config reload. The
+    note also covers token whitespace: `credential_inject` trims all of it,
+    PPE's `file` provider removes one trailing newline, and a file with more
+    denies with `credential.secret_unavailable`
 - Test: the suites above, plus `crates/ppe/tests/docs_examples/main.rs`, which
   automatically loads the new YAML fences
 
@@ -1258,12 +1368,22 @@ document configuration, host obligations and migration.
   - apply the removals, then the set;
   - log the audit record;
   - map statuses.
+- The `provider-credentials` guide also says that:
+  - narrowing denies rather than steers routing;
+  - `allow_credentials: metadata.<path>` is the recommended form for
+    subscriptions. With `when:` rules, a caller no rule matches keeps every
+    credential the route allows;
+  - FIPS builds of praxis-ai keep `credential_inject` for now.
 - Docs examples load as full documents, or carry a `<!-- validate: ... -->` marker.
 
 **Test scenarios:**
 - Integration, Covers AE1: the reference host forwards two calls with
   different references and observes the provider header on each. The caller's
   `Authorization` is never forwarded.
+- Integration, Covers AE15: two callers make the same request and the router
+  picks the same reference for both. Their fetched subscriptions narrow to
+  different secrets, and the upstream sees a different key for each. A
+  subscription that allows neither key, or both, forwards nothing.
 - Integration, Covers AE2 and AE3: denials surface their violation code and
   status through `Outcome`.
 - Security: secret bytes never appear in the decision log, the audit record,
@@ -1285,7 +1405,7 @@ publication, the trait capabilities, and the build-time ordering checks.
 
 **Requirements:** R1, R2, R3, R4, R5
 
-**Dependencies:** None (independent of the PPE release)
+**Dependencies:** None
 
 **Files:**
 - Create: `praxis: crates/filter/src/route_decision.rs`
@@ -1299,6 +1419,8 @@ publication, the trait capabilities, and the build-time ordering checks.
   - `praxis: crates/filter/src/pipeline/http.rs` (freeze integration, if needed)
   - `praxis: crates/filter/src/builtins/http/traffic_management/iterative_request_router/{mod,streaming}.rs`
     (clear the decision at each iteration boundary)
+  - `praxis: crates/filter/src/builtins/http/security/credential_injection/filter.rs`
+    (declare `injects_upstream_credential`)
   - `praxis: crates/filter/src/lib.rs`
   - `praxis: docs/architecture/upstream-binding.md`
 - Test:
@@ -1341,6 +1463,9 @@ publication, the trait capabilities, and the build-time ordering checks.
     is refused;
   - a `selects_cluster` filter, or a ReEnter edge back to the publisher,
     reachable after the binder is refused.
+  - a filter that declares `injects_upstream_credential` is refused anywhere
+    in the pipeline, before or after the binder. Core `credential_injection`
+    declares it here; `credential_inject` declares it in U8;
   - an IRR reachable after the binder is refused. The IRR does not report
     `selects_cluster`, so the previous check does not cover it.
 - Run the same checks on each IRR step pipeline, through
@@ -1350,13 +1475,14 @@ publication, the trait capabilities, and the build-time ordering checks.
   both say that only the built-in `router` may publish a binding. Update both.
 - Gating invariant, shared with U6: after bind, every re-dispatch (retry,
   hedge, endpoint reselection, `intelligent_route` session failover) keeps
-  the bound cluster, is refused, or re-runs bind for the new cluster. U5 does
-  not merge until a test shows each path holds it:
+  the bound cluster, is refused, or re-runs bind for the new cluster. U5 is
+  not done until a test shows each path holds it:
   - retry and hedge: `praxis: crates/protocol/src/http/pingora/handler/{retry.rs,request_filter/hedge.rs}`
     and the `EndpointReselector` they use;
   - IRR steps: `praxis: .../iterative_request_router/{mod,streaming}.rs`;
-  - `fallback_cluster`, if praxis#1717 has merged: extend its load-time check
-    and its runtime refusal to the credential binder.
+  - `fallback_cluster` (praxis#1717) is not in the baseline. Whichever lands
+    second upstream must extend its load-time check and its runtime refusal to
+    the credential binder. List it in the final handoff.
 
 **Patterns to follow:**
 - `publish_bound_upstream` and `freeze_bound_upstream`
@@ -1386,6 +1512,8 @@ publication, the trait capabilities, and the build-time ordering checks.
   selector fails to build, because it could repoint a bound request.
 - Error path: a publisher and a binder followed by an IRR fail to build. So
   does a binder in an IRR step whose only publisher is in the parent.
+- Error path: a binder and core `credential_injection` in one pipeline fail to
+  build, in either order and inside a branch. In separate IRR steps they build.
 - Integration: an IRR step that publishes runs twice. Both publications
   succeed, and each iteration reads its own decision.
 - Integration: an IRR step publishes, and the next step does not. The next step
@@ -1408,7 +1536,7 @@ denial.
 
 **Requirements:** R3, R9, R11, R13, R14, R16, R17, R18; F1
 
-**Dependencies:** U5, and a PPE release containing U1-U4
+**Dependencies:** U4 and U5, with PPE taken from the local patch
 
 **Files:**
 - Modify:
@@ -1419,7 +1547,8 @@ denial.
   - `praxis: crates/filter/src/builtins/http/security/policy/error.rs`
   - `praxis: crates/filter/src/builtins/http/security/policy/config.rs`
   - `praxis: crates/filter/src/builtins/http/security/policy/llm.rs`
-  - `praxis: Cargo.toml` (the PPE version)
+  - `praxis: crates/filter/src/builtins/http/security/policy/response_rules.rs`
+  - `praxis: Cargo.toml` and `Cargo.lock` (the PPE patch, in the wiring commit)
 - Create:
   - `praxis: examples/configs/security/policy-routed-credential.yaml`
   - its example test under `praxis: tests/integration/tests/suite/examples/`
@@ -1428,9 +1557,11 @@ denial.
   - `praxis: tests/integration/tests/suite/examples/policy_routed_credential.rs`
 
 **Approach:**
-- The filter declares `binds_route_credential` when any route in its policy
-  opts in to a routed credential. That requires a publisher earlier in the
-  chain (U5).
+- The filter declares `binds_route_credential` when its policy has any
+  `request.credential` block, even a table with no opted-in route. Otherwise a
+  half-migrated policy would skip step 2 and forward the caller's credential.
+  Such a policy requires a publisher earlier in the chain (U5), so a chain
+  without a router needs a policy without the block.
 - Wherever evaluation runs (head, StreamBuffer pre-read, `admit_http_fallback`
   or `on_request`), the plan is stored in `filter_state`, with the reply format
   (plain HTTP, `llm:` or JSON-RPC) and the JSON-RPC request id, which the
@@ -1440,17 +1571,22 @@ denial.
   1. reads `RouteDecision`;
   2. if the decision requires a credential and no plan was stored, removes
      the policy's union credential strip set (every level's strip set and
-     every `mapping` presentation header, with `authorization`) and rejects
+     every `mapping` presentation header, with `authorization` and
+     `x-api-key`) and rejects
      with `credential.route_not_enabled` (503). Without this, the caller's
      credential would reach the provider on a route that did not opt in;
   3. checks that `RouteDecision`, `ctx.cluster` and any `BoundUpstream` agree,
      raising `credential.cluster_mismatch` before bind on a mismatch;
-  4. builds the selector;
-  5. calls bind with the plan, the selector and the request's context table;
+  4. builds the selector, with the decision's cluster as the destination;
+  5. takes the request's context table, calls bind with the plan, the selector
+     and the table, and restores the returned table before acting on the
+     outcome;
   6. applies the removals, then the set, through `request_headers`;
   7. records the audit record in its decision logging.
 - A denial in `on_request` is rendered in the stored reply format:
   `http_authz_rejection`, `llm_deny_rejection` or `json_rpc_error_rejection`.
+- `filter_policy_block` also removes `credential_bind`. The metadata-only
+  response engine drops the plugins those steps name, and it never binds.
 - To run inside an IRR step, the filter declares `repeats_request_head` in every
   head admission mode whose work the later phases repeat. Confirm the `Gate` and
   `Defer` modes separately. Land this as its own commit.
@@ -1459,7 +1595,7 @@ denial.
   `..Default::default()`. Read the PPE CHANGELOG for config that now fails to
   load, such as `identity/jwt` outside `mode: sequential`.
 - praxis#1592 and praxis#1729 (both open) change `filter.rs`, and praxis#1729
-  also changes `request_state.rs`. Rebase on whichever merges first.
+  also changes `request_state.rs`. Expect conflicts when this goes upstream.
 - Gating invariant, shared with U5: after bind, a retry, hedge, endpoint
   reselection or `intelligent_route` session failover keeps the bound
   cluster, is refused, or re-runs bind for the new cluster. A re-dispatch
@@ -1483,6 +1619,11 @@ denial.
   caller's `Authorization` is absent.
 - Error path, Covers AE5: no publisher runs on the request, so it is rejected
   with `credential.decision_missing`.
+- Integration: one model has a keyless and a keyed candidate, on a route with
+  `allow_uncredentialed`. Each upstream sees no caller credential, and only the
+  keyed one sees a provider credential.
+- Error path: a decision pairs one provider's cluster with another's reference.
+  The request is rejected with `credential.destination_not_allowed`.
 - Error path: the decision's cluster differs from `ctx.cluster` (changed by a
   later filter), so it is rejected with `credential.cluster_mismatch`.
 - Error path, Covers AE11: `ctx.cluster` matches the decision but an existing
@@ -1498,6 +1639,9 @@ denial.
 - Integration: `policy` in an IRR step loads and binds in each head admission
   mode it supports. Identity and the pre-identity limit each run once per step
   execution.
+- Integration: a response hook runs after a successful bind.
+- Integration: a policy with a `credential_bind:` step and a metadata-only
+  `post_invocation` rule loads.
 - Integration: an IRR falls back from one provider step to another. Each
   upstream sees only its own credential.
 - Covers AE6: a `json_body` filter writing `intelligent_route.credential.name`
@@ -1513,6 +1657,7 @@ denial.
   opt in. The request is rejected with `credential.route_not_enabled` (503),
   the caller's `Authorization` and `x-api-key` are stripped, and nothing is
   forwarded.
+- Error path: the same, with a mapping table and no opted-in route anywhere.
 - Error path: after bind, a failover, retry or hedge to a different cluster
   never sends the first provider's credential; it is refused or re-bound
   for the new cluster.
@@ -1602,7 +1747,7 @@ keep the legacy keys as a dual write.
 
 **Requirements:** R1, R4, R6
 
-**Dependencies:** U5, available through the Praxis git dependency
+**Dependencies:** U5, taken from the local Praxis patch
 
 **Files:**
 - Modify:
@@ -1610,8 +1755,11 @@ keep the legacy keys as a dual write.
   - `praxis-ai: filters/src/routing/descriptor.rs` (`validate_credential`)
   - `praxis-ai: filters/src/routing/intelligent_route.rs`
   - `praxis-ai: filters/src/routing/provider_route.rs`
-  - `praxis-ai: Cargo.lock` (update the Praxis crates; `Cargo.toml` already
-    tracks Praxis `branch = "main"`)
+  - `praxis-ai: filters/src/routing/credential_inject.rs` (declare
+    `injects_upstream_credential`)
+  - `praxis-ai: CHANGELOG.md`
+  - `praxis-ai: Cargo.toml` and `Cargo.lock` (the Praxis and PPE patches, in the
+    wiring commit)
 - Test: the inline tests in those files, and
   `praxis-ai: tests/integration/tests/suite/examples/{intelligent_route_*,provider_route}.rs`
 
@@ -1634,6 +1782,12 @@ keep the legacy keys as a dual write.
   a config with a mismatch now fails to load. Record both refusals in the
   CHANGELOG.
 - Both routers declare `publishes_route_decision`.
+- `credential_inject` declares `injects_upstream_credential`, so the refusal is
+  active before praxis-ai takes a Praxis that can bind (U6).
+- The Kubernetes name rules are stricter than today's check and apply even to
+  users who never adopt policy binding. Record them in the CHANGELOG as a
+  breaking change: rename the reference in both the candidate and the
+  `credential_inject` entry.
 - Both implement `enable_upstream_binding` and declare `binds_upstream` when
   given a cluster catalog. They use the shared core publication API for the
   decision, `ctx.cluster` and optional `BoundUpstream`, before writing legacy
@@ -1647,8 +1801,11 @@ keep the legacy keys as a dual write.
   "preserved, publish nothing" behaviour. A chain that binds credentials must
   therefore not pre-set the cluster. U5's "no non-publishing cluster selector
   before the publisher" check refuses that configuration at build time.
-- The management `skip_paths` branch publishes nothing. That is safe because
-  only opted-in routes bind, and management paths do not opt in.
+- The management `skip_paths` branch publishes nothing in a credential-only
+  pipeline. That is safe because management paths do not opt in. When upstream
+  binding is enabled and `management_cluster` is set, it publishes a decision
+  that requires no credential, so `BoundUpstream` exists. Without one, a load
+  balancer that reads the binding fails the request.
 
 **Test scenarios:**
 - Happy path: each router publishes a record whose cluster, candidate and
@@ -1661,6 +1818,8 @@ keep the legacy keys as a dual write.
   same name is refused at config load.
 - Error path: a `provider_route` cluster that no load balancer serves fails to
   load.
+- Integration: in a pipeline using upstream binding, a management request
+  reaches `management_cluster`.
 - Edge case: an overlay-mode decision carries the serving overlay revision.
 - Integration: the existing router examples pass unchanged, because the legacy
   keys are still written.
@@ -1668,8 +1827,8 @@ keep the legacy keys as a dual write.
   publishes matching records, is frozen before branches run, and supplies the
   same cluster to policy bind and the bound-consuming load balancer.
 
-**Verification:** Both routers publish the record. Their behaviour is otherwise
-unchanged.
+**Verification:** Both routers publish the record. Request-time behaviour is
+otherwise unchanged. Each new load-time refusal is in the CHANGELOG.
 
 ---
 
@@ -1688,13 +1847,13 @@ migration note.
   - `praxis-ai: apis/src/anthropic/openai_chat_completions_to_anthropic/mod.rs`
     (`validate_profile_credential`)
   - `praxis-ai: filters/src/routing/credential_inject.rs` (deprecation warning
-    at construction; refuse a chain that also has a credential binder)
+    at construction, naming FIPS builds and projected mounts as cases with no
+    replacement yet)
   - `praxis-ai: examples/configs/provider-route.yaml`
   - `praxis-ai: examples/configs/openai-selected-provider-{legacy-fixture,version-fixture}.yaml`
   - `praxis-ai: examples/configs/inference/fallback-with-provider-translation.yaml`
-    (`policy` goes inside the fallback step)
+    (`policy` goes inside the fallback step, if U6 confirms its head mode)
   - `praxis-ai: tests/integration/fixtures/anthropic/chat-to-anthropic-live.yaml`
-  - `praxis-ai: Cargo.toml` (the `ppe` version, matching Praxis)
   - `praxis-ai: .coderabbit.yaml` (its routing rule says only
     `credential_inject` may consume the credential reference)
   - `praxis-ai: docs/filters/providers/credential_inject.md` (deprecated; links
@@ -1731,14 +1890,15 @@ migration note.
   that binds credentials fails to build.
 - Integration: the fallback example with `policy` in the fallback step. After
   the primary fails, the Anthropic backend sees only its own `x-api-key`.
+- Resilience, Covers AE9: bind's built-in step performs no request-time I/O
+  during refresh.
 - Integration, Covers AE9 composed: under the `provider-route` example chain,
   swap a mounted credential file and wait for that secret's successful refresh.
   A subsequent bind carries the new header bytes, without a restart.
 
 **Verification:** No example chain uses `credential_inject`, except the two
-projected-mount examples, which keep it until PPE can onboard a reference
-without a reload. The #380 acceptance criteria hold end
-to end.
+projected-mount examples, and the fallback example if U6 finds that `policy`
+cannot run in its step. The #380 acceptance criteria hold end to end.
 
 ---
 
@@ -1746,7 +1906,7 @@ to end.
 
 - **Interaction graph:**
   - The PPE result gains a plan.
-  - The Praxis context gains a decision slot and two filter capabilities.
+  - The Praxis context gains a decision slot and three filter capabilities.
   - The policy filter's `on_request` gains a bind step.
   - The routers gain a publish call.
 - **Error propagation:**
@@ -1766,7 +1926,12 @@ to end.
   - Existing `secret.<name>` entries without `present:` render byte-identical
     output.
   - Existing `strip:` semantics and the request floor are unchanged.
-  - Router behaviour is unchanged apart from the publish call.
+  - Router request-time behaviour is unchanged apart from the publish call.
+- **New load-time refusals in praxis-ai** (U8), for existing configs:
+  - a credential reference that is not a valid Kubernetes name or key;
+  - a `provider_route` cluster that no load balancer serves;
+  - a second binding publisher, or one in a branch or IRR step, in a chain that
+    reads a binding.
 
 ---
 
@@ -1774,18 +1939,21 @@ to end.
 
 | Risk | Mitigation |
 |------|------------|
-| The PPE release cadence blocks U6 | U5 and U8 proceed in parallel. A local path override is used for U6 development |
+| Work reaches an upstream repo by mistake | Push only to `faraujo`, always naming the remote |
+| The fork wiring leaks into an upstream PR | It sits in its own commit, dropped first |
 | Pre-setting the cluster makes `intelligent_route` skip publishing | U5 refuses a non-publishing cluster selector reachable before the publisher |
 | A filter between the router and the policy changes `ctx.cluster` | The cluster-consistency check in U6 denies it |
 | A filter after the policy changes `ctx.cluster` once the credential is bound | U5 refuses any cluster selector, or ReEnter edge to the publisher, reachable after the binder |
 | A retry, hedge or failover moves a bound request to another cluster | Gating invariant for U5 and U6: keep the cluster, refuse, or re-bind. `fallback_cluster` (praxis#1717) needs its credential guards extended to the binder |
 | An IRR step reuses the previous step's decision, or a looping step cannot publish | The IRR clears the decision at each iteration boundary (U5) |
 | An IRR step refuses `policy` because of its request-head phase | `policy` declares `repeats_request_head` (U6). Otherwise the fallback example keeps `credential_inject` |
-| Praxis and praxis-ai end up on different PPE versions | Raise both requirements in the same praxis-ai update (U9) |
+| Praxis and praxis-ai end up on different PPE versions | Both patch PPE to the same branch, and U8 checks that the lock holds one PPE source |
 | A router requires a credential on a route that did not opt in | The policy filter strips and rejects with `credential.route_not_enabled` (U6) |
-| `credential_inject` overrides the typed binding during migration | A chain containing both is refused (U9) |
+| `credential_inject` overrides the typed binding during migration | Praxis core refuses a chain containing both (U5, U8) |
+| Core `credential_injection` replaces or joins the bound credential | Praxis core refuses a pipeline containing both (U5) |
+| A routing overlay pairs a cluster with another provider's reference | Each mapping row lists its `clusters:`, and bind denies any other (U2, U3) |
 | Hosts mishandle the two-step API | The host guide (U4), and the plan being single-use and not `Clone` |
-| A mapping row pairs one provider's reference with another provider's secret | Unverifiable in general. The audit record carries both the reference and the provider ref, and `file` rows warn at load when the path does not follow the reference (U2, U3) |
+| A mapping row pairs one provider's reference with another provider's secret | Unverifiable in general. The audit record carries the reference and the provider ref (a fingerprint for custom kinds), and `file` rows warn at load when the path does not follow the reference (U2, U3) |
 
 ---
 
@@ -1803,14 +1971,12 @@ to end.
 - **praxis-ai:**
   - the deprecated `credential_inject` doc
   - the routing-facts and guide updates
-- **Rollout order:**
-  1. PPE release (U1-U4).
-  2. Praxis release (U5-U6); U7 already on main. praxis-ai can take U5 from
-     Praxis main earlier. Taking U6 also means raising its `ppe` version.
-  3. praxis-ai (U8-U9).
-  4. Delete `credential_inject` one praxis-ai release later, and not before
-     PPE can onboard a reference without a reload, which the two
-     projected-mount examples still need.
+- **Going upstream** is separate work, after this plan:
+  1. Drop the wiring commits.
+  2. PPE lands and is released first. Praxis then raises its `ppe` version, and
+     praxis-ai updates Praxis and raises `ppe` in the same change.
+  3. Delete `credential_inject` once the conditions in Deferred to Follow-Up
+     Work hold.
 
 ---
 
