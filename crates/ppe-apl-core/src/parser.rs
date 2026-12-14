@@ -3284,6 +3284,15 @@ fn compile_apl_blocks(source: &str, raw: RouteYaml) -> Result<CompiledRoute, Par
                 msg: "`fetch(...)` is allowed only in authorization.pre_invocation".into(),
             });
         }
+        if effect.restricts_credentials() {
+            return Err(ParseError::Rule {
+                rule: format!("{source}.post_invocation[{i}]"),
+                msg: "`restrict.allow_credentials` is allowed only in \
+                      authorization.pre_invocation; the credential is already bound by the \
+                      response phase"
+                    .into(),
+            });
+        }
         route.post_invocation.push(effect);
     }
     for (half, entries, out) in [
@@ -5052,6 +5061,21 @@ route:
 "#;
         let error = compile_test_route("metadata", yaml).unwrap_err();
         assert_rejected(error, "allowed only in authorization.pre_invocation");
+    }
+
+    #[test]
+    fn credential_narrowing_is_rejected_after_invocation() {
+        let restrict = "restrict: { allow_credentials: [openai_provider] }";
+        for step in [
+            format!("- {restrict}"),
+            format!("- when: role.agent\n        do:\n          - {restrict}"),
+        ] {
+            let yaml =
+                |phase: &str| format!("\nroute:\n  authorization:\n    {phase}:\n      {step}\n");
+            compile_test_route("chat", &yaml("pre_invocation")).expect("the request phase loads");
+            let error = compile_test_route("chat", &yaml("post_invocation")).unwrap_err();
+            assert_rejected(error, "allowed only in authorization.pre_invocation");
+        }
     }
 
     #[test]

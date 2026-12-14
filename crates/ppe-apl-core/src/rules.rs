@@ -367,6 +367,31 @@ impl Effect {
         }
     }
 
+    /// Whether any `restrict:` in this subtree narrows provider credentials.
+    pub(crate) fn restricts_credentials(&self) -> bool {
+        match self {
+            Effect::Restrict { spec } => spec.allow_credentials.is_some(),
+            Effect::Sequential(effects) | Effect::Parallel(effects) => {
+                effects.iter().any(Effect::restricts_credentials)
+            },
+            Effect::When { body, .. } => body.iter().any(Effect::restricts_credentials),
+            Effect::Pdp {
+                on_allow, on_deny, ..
+            } => on_allow
+                .iter()
+                .chain(on_deny)
+                .any(Effect::restricts_credentials),
+            Effect::Allow
+            | Effect::Deny { .. }
+            | Effect::Plugin { .. }
+            | Effect::Taint { .. }
+            | Effect::FieldOp { .. }
+            | Effect::Delegate(_)
+            | Effect::Elicit(_)
+            | Effect::Fetch(_) => false,
+        }
+    }
+
     /// Append every syntactic metadata source name in this subtree.
     pub fn collect_fetch_names(&self, names: &mut Vec<String>) {
         match self {

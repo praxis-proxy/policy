@@ -140,7 +140,8 @@ routes:
 
 It is not a backend attribute. The engine enforces it when the credential is
 bound, so no router reads it, `on_empty` does not apply, and an empty set always
-refuses.
+refuses. It belongs under `pre_invocation:`; under `post_invocation:` it fails
+the load.
 
 ## Gating happens at the composition layer
 

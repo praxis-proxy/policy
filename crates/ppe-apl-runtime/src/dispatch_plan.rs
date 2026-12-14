@@ -1248,20 +1248,27 @@ mod cache_tests {
             "a subscript directly under the metadata root needs the grant"
         );
 
-        let mut restrict_route = CompiledRoute::new("tool:restrict");
-        restrict_route.pre_invocation.push(Effect::Restrict {
-            spec: RestrictSpec {
-                allow_regions: Some(StringSetSpec::Ref(
-                    "metadata.account.allowed_regions".to_owned(),
-                )),
+        let reference = || Some(StringSetSpec::Ref("metadata.account.allowed".to_owned()));
+        for spec in [
+            RestrictSpec {
+                allow_regions: reference(),
                 on_empty: OnEmpty::Fallback,
                 ..RestrictSpec::default()
             },
-        });
-        assert!(
-            route_uses_metadata(&restrict_route, true, None),
-            "metadata-backed routing restrictions need the grant"
-        );
+            RestrictSpec {
+                allow_credentials: reference(),
+                ..RestrictSpec::default()
+            },
+        ] {
+            let mut restrict_route = CompiledRoute::new("tool:restrict");
+            restrict_route
+                .pre_invocation
+                .push(Effect::Restrict { spec });
+            assert!(
+                route_uses_metadata(&restrict_route, true, None),
+                "a metadata-backed restriction needs the grant"
+            );
+        }
 
         for (dialect, expression) in [
             (PdpDialect::Cel, "metadata.account.active == true"),
