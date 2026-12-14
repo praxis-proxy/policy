@@ -154,8 +154,10 @@ expressed today only by separate routes, and is out of scope here.
   narrow, trust-relevant set: selected cluster, candidate identifier,
   credential requirement, which router decided, and the overlay revision when
   one exists. It is extensible without breaking existing writers.
-- R2. The record is write-once per request, and publishing it also sets the
-  selected cluster, so the upstream and its credential come from one record.
+- R2. The record is write-once per pipeline run, and publishing it also sets
+  the selected cluster, so the upstream and its credential come from one
+  record. A request is one run, except that each step of an
+  `iterative_request_router` is its own run and starts without a decision.
   It is not addressable by name through generic filter metadata, so no
   config-driven filter can write or overwrite it. In a pipeline using upstream
   binding, one core publication API also publishes `BoundUpstream` for the
@@ -371,7 +373,7 @@ expressed today only by separate routes, and is out of scope here.
 - Presentation scheme for delegated tokens (#139).
 - AWS SigV4 (#381) and cloud-provider access tokens (#382). See "Room for
   cloud provider credentials" under Key Decisions for how they attach later.
-- More than one provider credential per request, including a filter that
+- More than one provider credential per pipeline run, including a filter that
   calls several destinations in one request, such as the MCP broker's
   `tools/list` fan-out (praxis-proxy/ai#2191). See Outstanding Questions.
 - Retiring or reshaping `provider_route`.
@@ -523,7 +525,8 @@ expressed today only by separate routes, and is out of scope here.
     the pre-read ahead of the broker, and pipeline validation (R5) checks
     that order.
 
-  On the Praxis side, `RouteDecision` stays one per request and write-once.
+  On the Praxis side, `RouteDecision` stays write-once, one per pipeline run
+  (R2).
   A filter with several callouts publishes one per-destination decision per
   callout, never a second `RouteDecision`.
 - [Affects R11][Technical] **Pre-read removals are pending.** In Praxis,
