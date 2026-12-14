@@ -256,7 +256,8 @@ expressed today only by separate routes, and is out of scope here.
   from authorization denials: reference not declared, reference outside the
   caller's allowed set, reference ambiguous after narrowing, strategy
   mismatch, routing decision missing when a credential is required, secret
-  unavailable, and a `credential.bind` plugin's denial. Nothing is forwarded
+  unavailable, a `credential.bind` plugin's denial, and a blocking
+  `credential.bind` plugin that failed or did not run. Nothing is forwarded
   on denial.
 
 **Rotation, secrecy, migration**
@@ -279,7 +280,9 @@ expressed today only by separate routes, and is out of scope here.
   off the request path.
 - R20. A migration note maps every `credential_inject` field to its PPE and
   Praxis equivalent or records why it is not carried over. `credential_inject`
-  is removed from the example chains.
+  is removed from the example chains, except those that resolve references
+  from a projected mount, which keep it until PPE can onboard a reference
+  without a reload.
 
 ---
 
