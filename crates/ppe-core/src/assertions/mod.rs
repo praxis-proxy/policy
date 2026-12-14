@@ -26,6 +26,8 @@ pub mod apply;
 pub mod artifact;
 /// The typed `assertions:` block and its validation.
 pub mod config;
+/// The routed provider credential block.
+pub mod credential;
 /// The response headers a `strip:` entry can never remove.
 pub mod floor;
 /// Turning a resolved contract and request state into header values.
@@ -40,6 +42,10 @@ pub use artifact::effective_policy;
 pub use config::{
     AssertionsConfig, AuthoredSource, CALLER_CREDENTIAL_HEADERS, DirectionBlock, Encoding,
     HeaderEntry, OnMissing, Presentation, StripPattern,
+};
+pub use credential::{
+    CredentialBlock, CredentialMapping, CredentialReference, CredentialReferenceError,
+    KubernetesSecretRef, ResolvedCredential,
 };
 pub use floor::{
     FloorEntry, PRESENTATION_REFUSED, REQUEST_FLOOR, RESPONSE_FLOOR, floor_for,

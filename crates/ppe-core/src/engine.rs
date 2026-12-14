@@ -1436,6 +1436,18 @@ fn warn_on_assertions_findings(cfg: &PolicyConfig) {
     for gap in crate::config::assertions_reachability_gaps(cfg) {
         warn!(alarm = "assertions_route_needs_the_request_line", "{gap}");
     }
+    warn_on_unpaired_credentials(&crate::config::unpaired_credential_references(cfg));
+    for (level, rows) in crate::assertions::artifact::credential_tables(cfg) {
+        for row in rows {
+            warn!(
+                alarm = "assertion_credential_target_configured",
+                level = %level,
+                header = %row.present.header(),
+                source = %format_args!("secret.{}", row.secret),
+                "a routed credential is configured to replace a credential-bearing header"
+            );
+        }
+    }
     for finding in crate::config::dropped_inherited_assertions(cfg) {
         warn!(
             alarm = "assertions_replaced_above_the_route",
@@ -1449,6 +1461,26 @@ fn warn_on_assertions_findings(cfg: &PolicyConfig) {
              `strip:` covered. The route's own block does not show the drop, and the section is \
              shared, so every route under it loses the same content. Move the flag onto the route \
              if only that route meant to opt out, or remove it if the section meant to add",
+        );
+    }
+}
+
+/// Report every credential row whose file secret does not follow the mount
+/// layout its reference suggests.
+fn warn_on_unpaired_credentials(
+    findings: &[(String, crate::assertions::credential::UnpairedReference)],
+) {
+    for (level, finding) in findings {
+        warn!(
+            alarm = "credential_reference_unpaired",
+            row = %level,
+            reference = %finding.reference,
+            secret = %finding.secret,
+            provider_ref = %finding.provider_ref,
+            expected_suffix = %finding.expected_suffix,
+            "a credential row maps a reference to a file secret whose path does not end in the \
+             reference's name and key. If the two name different credentials, every request routed \
+             to this reference sends the wrong provider's key",
         );
     }
 }
@@ -2412,6 +2444,7 @@ impl PolicyEngine {
             && policy_config.engine_settings.content_key_source()
                 == Some(ContentKeySource::Unkeyed);
         let warning_config = warn_unkeyed.then(|| policy_config.clone());
+        let unpaired = crate::config::unpaired_credential_references(&policy_config);
         replacement.policy_config = Some(policy_config);
         replacement.secrets = installed.clone();
         if let Some(store) = baseline.as_ref() {
@@ -2435,6 +2468,7 @@ impl PolicyEngine {
         if let Some(cfg) = warning_config {
             warn_on_inactive_settings(&cfg);
         }
+        warn_on_unpaired_credentials(&unpaired);
         Ok(())
     }
 

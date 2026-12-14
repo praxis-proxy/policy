@@ -952,7 +952,7 @@ fn the_assertions_tables_are_the_accept_sets() {
     );
     assert_eq!(
         names(ConfigScope::AssertionsDirection),
-        vec!["headers", "strip", "replace_inherited"],
+        vec!["headers", "strip", "credential", "replace_inherited"],
         "an assertions direction's accept set changed"
     );
     assert_eq!(
@@ -973,6 +973,26 @@ fn the_assertions_tables_are_the_accept_sets() {
         vec!["api_key"],
         "a credential presentation's accept set changed"
     );
+    assert_eq!(
+        names(ConfigScope::AssertionCredential),
+        vec!["mapping", "allow", "allow_uncredentialed", "strip"],
+        "a routed credential block's accept set changed"
+    );
+    assert_eq!(
+        names(ConfigScope::CredentialMapping),
+        vec!["ref", "secret", "clusters", "present"],
+        "a credential mapping row's accept set changed"
+    );
+    assert_eq!(
+        names(ConfigScope::CredentialReference),
+        vec!["kubernetes_secret"],
+        "the accepted credential reference kinds changed"
+    );
+    assert_eq!(
+        names(ConfigScope::KubernetesSecretReference),
+        vec!["name", "namespace", "key"],
+        "a kubernetes_secret reference's accept set changed"
+    );
 }
 
 /// praxis-policy-core reads every key of the block, so none of it travels into
@@ -984,6 +1004,10 @@ fn the_assertions_keys_belong_to_core() {
         ConfigScope::AssertionsDirection,
         ConfigScope::AssertionHeader,
         ConfigScope::CredentialPresentation,
+        ConfigScope::AssertionCredential,
+        ConfigScope::CredentialMapping,
+        ConfigScope::CredentialReference,
+        ConfigScope::KubernetesSecretReference,
     ] {
         for key in scope.keys() {
             assert_eq!(
@@ -1045,6 +1069,33 @@ fn a_misspelled_assertions_key_is_rejected_at_every_nested_scope() {
             "global:\n  assertions:\n    request:\n      headers:\n        - name: x-a\n          \
              from: secret.a\n          present: { api_kye: x-a }\n",
             "api_kye",
+        ),
+        (
+            "a routed credential block",
+            "global:\n  assertions:\n    request:\n      credential: { maping: [] }\n",
+            "maping",
+        ),
+        (
+            "a routed credential block",
+            "global:\n  assertions:\n    request:\n      credential: { replace_inherited: true }\n",
+            "replace_inherited",
+        ),
+        (
+            "a credential mapping row",
+            "global:\n  assertions:\n    request:\n      credential: { mapping: [{ cluster: [a] }] }\n",
+            "cluster",
+        ),
+        (
+            "a credential reference",
+            "global:\n  assertions:\n    request:\n      credential: { mapping: [{ ref: { vault: \
+             {} }, secret: a, clusters: [a], present: bearer }] }\n",
+            "vault",
+        ),
+        (
+            "a kubernetes_secret reference",
+            "global:\n  assertions:\n    request:\n      credential: { mapping: [{ ref: { \
+             kubernetes_secret: { nmae: a } }, secret: a, clusters: [a], present: bearer }] }\n",
+            "nmae",
         ),
     ] {
         let err = praxis_policy_core::config::parse_config(yaml)

@@ -9,6 +9,7 @@
 
 use super::AssertionLevel;
 use super::config::{CALLER_CREDENTIAL_HEADERS, Encoding, OnMissing, Presentation, StripPattern};
+use super::credential::ResolvedCredential;
 use super::source::SourcePath;
 
 /// An entry's source, with its slot paths parsed.
@@ -93,6 +94,10 @@ pub struct ResolvedHeader {
 /// One direction's accumulated contract.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContract {
+    /// The routed provider credential, when the route opted in to one. Its
+    /// caller headers are already in [`Self::strip`].
+    pub credential: Option<ResolvedCredential>,
+
     /// The headers to assert, in the order the levels contributed them. A
     /// repeated name keeps its first position and takes the later level's
     /// entry whole.
@@ -134,7 +139,7 @@ impl ResolvedContract {
     /// what it inherited and contribute nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.headers.is_empty() && self.strip.is_empty()
+        self.headers.is_empty() && self.strip.is_empty() && self.credential.is_none()
     }
 
     /// Whether a wire header is removed before injection.

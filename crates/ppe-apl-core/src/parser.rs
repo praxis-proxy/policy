@@ -2143,8 +2143,8 @@ fn parse_restrict_effect(body: &serde_yaml::Value, source: &str) -> Result<Effec
 /// error: the constraint is a fixed contract we ask the host's router to
 /// honor, and a typo'd field must never silently widen the eligible set.
 ///
-/// The string-set fields (`allow_models` / `deny_models` / `allow_regions`
-/// / `allow_sites`) accept either a literal YAML list **or** a bare
+/// The string-set fields (`allow_credentials` / `allow_models` /
+/// `deny_models` / `allow_regions` / `allow_sites`) accept either a literal YAML list **or** a bare
 /// scalar `data.*` reference resolved per request.
 fn parse_restrict_spec(
     body_val: &serde_yaml::Value,
@@ -2154,8 +2154,8 @@ fn parse_restrict_spec(
 
     let body = body_val.as_mapping().ok_or_else(|| ParseError::Rule {
         rule: source.to_owned(),
-        msg: "`restrict:` body must be a map of constraint fields (allow_models / \
-              deny_models / allow_regions / allow_sites / max_cost_tier / custom / \
+        msg: "`restrict:` body must be a map of constraint fields (allow_credentials / \
+              allow_models / deny_models / allow_regions / allow_sites / max_cost_tier / custom / \
               on_empty)"
             .to_owned(),
     })?;
@@ -2173,6 +2173,9 @@ fn parse_restrict_spec(
             msg: format!("`restrict.{}`: {}", key.trim(), msg),
         };
         match key.trim() {
+            "allow_credentials" => {
+                spec.allow_credentials = Some(parse_string_set_spec(v).map_err(&field_err)?);
+            },
             "allow_models" => {
                 spec.allow_models = Some(parse_string_set_spec(v).map_err(&field_err)?);
             },
@@ -2215,9 +2218,9 @@ fn parse_restrict_spec(
                 return Err(ParseError::Rule {
                     rule: source.to_owned(),
                     msg: format!(
-                        "unknown `restrict:` field `{other}` (allowed: allow_models, \
-                         deny_models, allow_regions, allow_sites, max_cost_tier, \
-                         custom, on_empty)"
+                        "unknown `restrict:` field `{other}` (allowed: allow_credentials, \
+                         allow_models, deny_models, allow_regions, allow_sites, \
+                         max_cost_tier, custom, on_empty)"
                     ),
                 });
             },
@@ -2230,7 +2233,7 @@ fn parse_restrict_spec(
         return Err(ParseError::Rule {
             rule: source.to_owned(),
             msg: "`restrict:` declares no constraint fields — it would restrict nothing; \
-                  remove it or add at least one of allow_models / deny_models / \
+                  remove it or add at least one of allow_credentials / allow_models / deny_models / \
                   allow_regions / allow_sites / max_cost_tier / custom"
                 .to_owned(),
         });

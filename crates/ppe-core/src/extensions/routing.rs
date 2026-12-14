@@ -12,7 +12,7 @@
 // narrows its candidate set accordingly. It is a routing directive, not
 // an access decision: it never picks a backend and never allows/denies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -204,6 +204,55 @@ impl CandidateConstraintExtension {
 /// capability; multi-writer composition should be monotonic (allow-sets
 /// intersect, deny-sets union) so no writer can weaken another's constraint.
 pub const CAP_WRITE_CANDIDATE_CONSTRAINT: &str = "write_candidate_constraint";
+
+/// Internal framework authority to narrow the request's credential set.
+///
+/// Honored only for a handler registered through
+/// `PolicyEngine::annotate_route`; naming it in a plugin's configuration grants
+/// nothing.
+#[doc(hidden)]
+pub const CAP_FRAMEWORK_NARROW_CREDENTIALS: &str = "__framework_narrow_credentials";
+
+/// The declared secrets policy lets this request bind as its routed credential.
+///
+/// Written by APL `restrict` effects and read when the engine builds a
+/// credential plan. An empty set allows none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialConstraintExtension {
+    allowed: BTreeSet<String>,
+}
+
+impl CredentialConstraintExtension {
+    /// Allow only these declared secrets.
+    ///
+    /// ```
+    /// use praxis_policy_core::extensions::CredentialConstraintExtension;
+    ///
+    /// let basic = CredentialConstraintExtension::new(["openai", "anthropic"]);
+    /// let narrowed = basic.intersect(&CredentialConstraintExtension::new(["openai", "other"]));
+    /// assert!(narrowed.allows("openai"));
+    /// assert!(!narrowed.allows("other"));
+    /// ```
+    pub fn new<S: Into<String>>(allowed: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            allowed: allowed.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether this request may bind a declared secret.
+    #[must_use]
+    pub fn allows(&self, secret: &str) -> bool {
+        self.allowed.contains(secret)
+    }
+
+    /// The secrets both sets allow.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            allowed: self.allowed.intersection(&other.allowed).cloned().collect(),
+        }
+    }
+}
 
 /// Well-known backend label keys the typed constraint fields match
 /// against. Everything else in a backend's label set is `custom`.

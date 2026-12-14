@@ -1799,6 +1799,10 @@ fn install_handler(
     // way it emits taints. No other plugin can overwrite or drop it without
     // this capability. See `praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT`.
     capabilities.insert(praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT.to_owned());
+    if phase == Phase::Pre {
+        capabilities
+            .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
+    }
 
     let plugin_config = PluginConfig {
         name: format!(

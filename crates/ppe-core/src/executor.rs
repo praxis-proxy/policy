@@ -1285,6 +1285,11 @@ impl Executor {
                                         && capabilities.contains(
                                             crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
                                         );
+                                let may_narrow_credentials =
+                                    entry.plugin_ref.is_framework_registered()
+                                        && capabilities.contains(
+                                            crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+                                        );
                                 let published_metadata = may_publish_metadata
                                     .then(|| owned.metadata.clone())
                                     .flatten();
@@ -1354,6 +1359,8 @@ impl Executor {
                                 // leaves it untouched passes (the common case).
                                 let constraint_ok =
                                     extensions.candidate_constraint_write_ok(&owned, &capabilities);
+                                let credentials_ok = extensions
+                                    .credential_constraint_write_ok(&owned, may_narrow_credentials);
 
                                 if !immutable_ok {
                                     warn!(
@@ -1376,7 +1383,18 @@ impl Executor {
                                          constraint. Extension changes rejected.",
                                         phase_label, plugin_name
                                     );
+                                } else if !credentials_ok {
+                                    warn!(
+                                        "{} plugin '{}' attempted to modify the set of \
+                                         credentials policy allows this request. Extension \
+                                         changes rejected.",
+                                        phase_label, plugin_name
+                                    );
                                 } else {
+                                    if may_narrow_credentials {
+                                        extensions
+                                            .narrow_credentials(owned.credential_constraint.take());
+                                    }
                                     extensions.merge_owned(owned);
                                     if let Some(metadata) = published_metadata {
                                         extensions.metadata = Some(metadata);

@@ -4232,6 +4232,7 @@ values:
     }
     fn secret_assertion_contract(headers: &[(&str, &str)]) -> crate::assertions::ResolvedContract {
         crate::assertions::ResolvedContract {
+            credential: None,
             headers: headers
                 .iter()
                 .map(|(name, secret)| crate::assertions::ResolvedHeader {

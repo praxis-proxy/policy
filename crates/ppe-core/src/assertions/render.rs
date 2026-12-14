@@ -295,6 +295,7 @@ mod tests {
 
     fn contract(headers: Vec<ResolvedHeader>) -> ResolvedContract {
         ResolvedContract {
+            credential: None,
             headers,
             strip: Vec::new(),
         }

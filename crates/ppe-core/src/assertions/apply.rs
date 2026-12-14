@@ -108,6 +108,7 @@ mod tests {
 
     fn contract(targets: &[&str], strip: &[&str]) -> ResolvedContract {
         ResolvedContract {
+            credential: None,
             headers: targets.iter().map(|name| target(name)).collect(),
             strip: strip.iter().map(|p| StripPattern::new(*p)).collect(),
         }

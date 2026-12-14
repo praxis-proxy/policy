@@ -2500,3 +2500,597 @@ routes:
         );
     }
 }
+
+// =====================================================================
+// The routed provider credential
+// =====================================================================
+
+mod routed_credential {
+    use praxis_policy_core::assertions::{Direction, ResolvedCredential, effective_policy};
+    use praxis_policy_core::config::{MatchedRoute, resolve_assertions_for_route};
+    use praxis_policy_core::extensions::{
+        CAP_FRAMEWORK_NARROW_CREDENTIALS, CAP_WRITE_CANDIDATE_CONSTRAINT,
+        CredentialConstraintExtension,
+    };
+    use praxis_policy_core::secrets::{SecretProviderRegistry, SecretsConfig};
+
+    use super::*;
+
+    const OPENAI: &str = "sk-openai-live";
+    const OPENAI_PREMIUM: &str = "sk-openai-premium";
+    const ANTHROPIC: &str = "sk-ant-live";
+
+    const OPENAI_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [openai], present: bearer }";
+    const PREMIUM_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_premium, clusters: [openai], present: bearer }";
+    const ANTHROPIC_ROW: &str = "{ ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid-demo, key: api-key } }, secret: anthropic_provider, clusters: [anthropic], present: { api_key: x-api-key } }";
+
+    /// Provider secrets laid out as mounted Kubernetes Secrets.
+    struct Mounts {
+        dir: std::path::PathBuf,
+    }
+
+    impl Mounts {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ppe-routed-cred-{}", uuid::Uuid::new_v4()));
+            let mounts = Self { dir };
+            mounts.write("openai-provider/token", OPENAI);
+            mounts.write("premium/openai-provider/token", OPENAI_PREMIUM);
+            mounts.write("anthropic-provider/api-key", ANTHROPIC);
+            mounts
+        }
+
+        fn write(&self, reference: &str, contents: &str) {
+            let path = self.dir.join(reference);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("secret dir");
+            std::fs::write(path, contents).expect("write");
+        }
+
+        fn secrets(&self) -> String {
+            format!(
+                "  providers:
+    mounts: {{ kind: file, base_dir: {} }}
+  values:
+    openai_provider: {{ provider: mounts, ref: openai-provider/token }}
+    openai_premium: {{ provider: mounts, ref: premium/openai-provider/token }}
+    anthropic_provider: {{ provider: mounts, ref: anthropic-provider/api-key }}
+",
+                self.dir.display()
+            )
+        }
+
+        /// A document over these mounts, from a global credential block and
+        /// whatever follows it.
+        fn document(&self, global: &str, rest: &str) -> String {
+            format!(
+                "
+engine_settings: {{ dispatch: policy }}
+secrets:
+{}global:
+  assertions:
+    request:
+      credential: {global}
+{rest}",
+                self.secrets()
+            )
+        }
+    }
+
+    impl Drop for Mounts {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn table(rows: &[&str]) -> String {
+        format!("{{ mapping: [{}] }}", rows.join(", "))
+    }
+
+    fn route(tool: &str, credential: &str) -> String {
+        format!(
+            "  - {{ tool: {tool}, assertions: {{ request: {{ credential: {credential} }} }} }}\n"
+        )
+    }
+
+    fn refused(yaml: &str) -> String {
+        config::parse_config(yaml)
+            .expect_err("the config must not load")
+            .to_string()
+    }
+
+    fn resolved(yaml: &str, tool: &str) -> Option<ResolvedCredential> {
+        let config = config::parse_config(yaml).expect("the config loads");
+        let matched: MatchedRoute<'_> =
+            config::resolve_route(&config, config::RouteQuery::named("tool", tool))
+                .expect("the route matches");
+        resolve_assertions_for_route(&config, Some(&matched), None, Direction::Request)
+            .and_then(|contract| contract.credential)
+    }
+
+    fn selectable(yaml: &str, tool: &str) -> Vec<String> {
+        resolved(yaml, tool)
+            .expect("the route opted in")
+            .selectable()
+            .map(|row| row.secret.clone())
+            .collect()
+    }
+
+    async fn engine_over(yaml: &str) -> Arc<PolicyEngine> {
+        let engine = Arc::new(PolicyEngine::default());
+        engine
+            .load_config(config::parse_config(yaml).expect("the config loads"))
+            .expect("the config installs");
+        assert!(
+            engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()),
+            "no providers are installed yet"
+        );
+        engine.initialize().await.expect("initialize");
+        engine
+    }
+
+    #[test]
+    fn a_route_narrows_the_table_to_what_it_allows() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}{}",
+                route("chat", "{ allow: [openai_provider, anthropic_provider] }"),
+                route("claude", "{ allow: [anthropic_provider] }"),
+            ),
+        );
+        assert_eq!(
+            selectable(&yaml, "chat"),
+            ["openai_provider", "anthropic_provider"]
+        );
+        assert_eq!(selectable(&yaml, "claude"), ["anthropic_provider"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_that_did_not_opt_in_strips_nothing() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            "routes:\n  - tool: models\n",
+        );
+        assert!(resolved(&yaml, "models").is_none());
+
+        let engine = engine_over(&yaml).await;
+        let sent = [("authorization", "Bearer caller"), ("x-api-key", "caller")];
+        let ext = Wire::request(&sent).onto(tool_meta("models"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        assert_eq!(request_headers(&result).len(), sent.len());
+    }
+
+    #[tokio::test]
+    async fn an_opted_in_route_always_strips_both_caller_credentials() {
+        let mounts = Mounts::new();
+        for rows in [&[OPENAI_ROW, ANTHROPIC_ROW][..], &[OPENAI_ROW][..]] {
+            let yaml = mounts.document(
+                &table(rows),
+                &format!(
+                    "routes:\n{}",
+                    route("chat", "{ allow: [openai_provider], strip: [Api-Key] }")
+                ),
+            );
+            let engine = engine_over(&yaml).await;
+            let ext = Wire::request(&[
+                ("Authorization", "Bearer caller"),
+                ("x-api-key", "caller"),
+                ("api-key", "caller"),
+                ("accept", "*/*"),
+            ])
+            .onto(tool_meta("chat"), alice());
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+            assert!(result.continue_processing);
+            assert_eq!(
+                request_headers(&result),
+                HashMap::from([("accept".to_owned(), "*/*".to_owned())])
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_row_is_refused_naming_its_level_and_position() {
+        let mounts = Mounts::new();
+        let reference = "ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }";
+        for (row, expected) in [
+            (
+                format!("{{ {reference}, secret: openai_provider, present: bearer }}"),
+                "`clusters:`",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [], present: bearer }}"),
+                "clusters is empty",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a, a], present: bearer }}"),
+                "twice",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a] }}"),
+                "`present:`",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a], present: {{ api_key: connection }} }}"),
+                "connection",
+            ),
+            (
+                "{ ref: { kubernetes_secret: { name: OpenAI, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [a], present: bearer }".to_owned(),
+                "`name`",
+            ),
+            (
+                "{ ref: { kubernetes_secret: { name: a, key: token } }, secret: openai_provider, clusters: [a], present: bearer }".to_owned(),
+                "`namespace:`",
+            ),
+        ] {
+            let error = refused(&mounts.document(&table(&[&row]), ""));
+            assert!(
+                error.contains(expected) && error.contains("mapping[0]"),
+                "{row}: {error}"
+            );
+        }
+        let error = refused(&mounts.document(
+            &table(&[&format!(
+                "{{ {reference}, secret: undeclared, clusters: [a], present: bearer }}"
+            )]),
+            "",
+        ));
+        assert!(
+            error.contains("global")
+                && error.contains("mapping[0]")
+                && error.contains("undeclared"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rows_may_share_a_reference_but_not_a_secret_or_a_mixed_presentation() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [openai_provider, openai_premium] }")
+            ),
+        );
+        assert_eq!(
+            selectable(&yaml, "chat"),
+            ["openai_provider", "openai_premium"]
+        );
+        let artifact = effective_policy(&config::parse_config(&yaml).expect("loads"));
+        let route = artifact
+            .split("tool:chat")
+            .last()
+            .expect("the route's scope");
+        let reference = route
+            .find("kubernetes_secret grid-demo/openai-provider/token")
+            .expect("the reference is listed");
+        for secret in ["secret.openai_provider", "secret.openai_premium"] {
+            assert!(
+                route.find(secret).is_some_and(|at| at > reference),
+                "{secret} is listed under the reference: {artifact}"
+            );
+        }
+        assert_eq!(route.matches("kubernetes_secret grid-demo").count(), 1);
+
+        let same_secret = PREMIUM_ROW.replace("openai_premium", "openai_provider");
+        let error = refused(&mounts.document(&table(&[OPENAI_ROW, &same_secret]), ""));
+        assert!(error.contains("already maps"), "{error}");
+
+        let mixed = PREMIUM_ROW.replace("present: bearer", "present: api_key");
+        let error = refused(&mounts.document(&table(&[OPENAI_ROW, &mixed]), ""));
+        assert!(error.contains("share a presentation"), "{error}");
+    }
+
+    #[test]
+    fn every_widening_path_is_a_load_error() {
+        let mounts = Mounts::new();
+        let both = table(&[OPENAI_ROW, ANTHROPIC_ROW]);
+        let group = "groups:\n  ai: { assertions: { request: { credential: { allow: [anthropic_provider] } } } }\n";
+        let in_group = |credential: &str| {
+            format!(
+                "{group}routes:\n  - {{ tool: chat, groups: ai, assertions: {{ request: {{ credential: {credential} }} }} }}\n"
+            )
+        };
+        for (rest, expected) in [
+            (
+                format!("routes:\n{}", route("chat", "{ allow: [openai_premium] }")),
+                "outside the set",
+            ),
+            (in_group("{ allow: [openai_provider] }"), "outside the set"),
+            (
+                in_group("{ allow: [anthropic_provider], allow_uncredentialed: true }"),
+                "only turn it off",
+            ),
+            (
+                format!("routes:\n{}", route("chat", &table(&[PREMIUM_ROW]))),
+                "one level owns",
+            ),
+            (
+                format!(
+                    "routes:\n{}",
+                    route("chat", "{ allow_uncredentialed: true }")
+                ),
+                "`allow:`",
+            ),
+        ] {
+            let error = refused(&mounts.document(&both, &rest));
+            assert!(
+                error.contains(expected) && error.contains("chat"),
+                "{rest}: {error}"
+            );
+        }
+
+        let error = refused(&mounts.document(
+            &format!("{{ mapping: [{OPENAI_ROW}], allow: [openai_provider] }}"),
+            "",
+        ));
+        assert!(error.contains("every route it reaches"), "{error}");
+
+        let error = refused(&mounts.document(
+            &both,
+            &format!(
+                "routes:\n{}",
+                route(
+                    "chat",
+                    "{ allow: [openai_provider], replace_inherited: true }"
+                )
+            ),
+        ));
+        assert!(error.contains("`replace_inherited`"), "{error}");
+
+        let error = refused(&mounts.document(
+            "{ strip: [x-old] }",
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ));
+        assert!(error.contains("no level above it"), "{error}");
+    }
+
+    #[test]
+    fn replacing_inherited_headers_leaves_the_credential_in_force() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW]),
+            "routes:
+  - tool: chat
+    assertions:
+      request: { replace_inherited: true, credential: { allow: [openai_provider] } }
+",
+        );
+        assert_eq!(selectable(&yaml, "chat"), ["openai_provider"]);
+    }
+
+    #[test]
+    fn a_bundle_and_a_route_both_narrow() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW, ANTHROPIC_ROW]),
+            "groups:
+  a: { assertions: { request: { credential: { allow: [openai_provider, openai_premium], allow_uncredentialed: true } } } }
+  b: { assertions: { request: { credential: { allow: [openai_premium, anthropic_provider] } } } }
+routes:
+  - { tool: one, groups: a, assertions: { request: { credential: { allow: [openai_provider] } } } }
+  - { tool: two, groups: [a, b] }
+  - { tool: off, groups: a, assertions: { request: { credential: { allow: [openai_provider], allow_uncredentialed: false } } } }
+",
+        );
+        assert_eq!(selectable(&yaml, "one"), ["openai_provider"]);
+        assert_eq!(selectable(&yaml, "two"), ["openai_premium"]);
+        for (tool, keyless) in [("one", true), ("two", false), ("off", false)] {
+            assert_eq!(
+                resolved(&yaml, tool)
+                    .expect("opted in")
+                    .allow_uncredentialed(),
+                keyless,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_strip_names_exact_removable_headers() {
+        let mounts = Mounts::new();
+        for (name, expected) in [
+            ("x-*", "pattern"),
+            ("host", "floor"),
+            ("bad name", "field name"),
+        ] {
+            let error = refused(&mounts.document(
+                &format!("{{ mapping: [{OPENAI_ROW}], strip: ['{name}'] }}"),
+                "",
+            ));
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_response_contract_accepts_no_credential() {
+        let error = refused(
+            "global:\n  assertions:\n    response:\n      credential: { strip: [x-api-key] }\n",
+        );
+        assert!(error.contains("never to the client"), "{error}");
+    }
+
+    #[test]
+    fn the_artifact_shows_the_table_and_each_narrowed_set_without_bytes() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}",
+                route(
+                    "claude",
+                    "{ allow: [anthropic_provider], allow_uncredentialed: true }"
+                )
+            ),
+        );
+        let artifact = effective_policy(&config::parse_config(&yaml).expect("loads"));
+        let (tables, scopes) = artifact
+            .split_once("Effective contract per scope")
+            .expect("both sections");
+        assert!(tables.contains("secret.openai_provider present: bearer clusters: openai"));
+        assert!(tables.contains("secret.anthropic_provider present: api_key in x-api-key"));
+        assert!(scopes.contains("secret.anthropic_provider"), "{scopes}");
+        assert!(!scopes.contains("secret.openai_provider"), "{scopes}");
+        assert!(scopes.contains("requiring no credential may proceed"));
+        for bytes in [OPENAI, ANTHROPIC, OPENAI_PREMIUM] {
+            assert!(!artifact.contains(bytes), "{artifact}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_dropping_a_mapped_secret_is_refused() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ))
+        .await;
+        let mut secrets: SecretsConfig =
+            serde_yaml::from_str(&mounts.secrets()).expect("the block parses");
+        secrets.values.remove("anthropic_provider");
+
+        let error = engine
+            .reload_secrets(secrets)
+            .await
+            .expect_err("a table row would name nothing")
+            .to_string();
+        assert!(error.contains("anthropic_provider"), "{error}");
+
+        let ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta("chat"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        assert!(
+            result.continue_processing && request_headers(&result).is_empty(),
+            "the old policy keeps serving"
+        );
+    }
+
+    /// A plugin that returns whatever credential set it was built with.
+    struct Meddler {
+        cfg: PluginConfig,
+        replacement: Option<CredentialConstraintExtension>,
+    }
+
+    #[async_trait]
+    impl Plugin for Meddler {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for Meddler {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let mut owned = extensions.cow_copy();
+            owned.credential_constraint = self.replacement.clone();
+            Ok(erase_result(
+                PluginResult::<MessagePayload>::modify_extensions(owned),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "cmf"
+        }
+    }
+
+    #[tokio::test]
+    async fn no_configured_plugin_can_change_the_credential_set() {
+        let narrowed = CredentialConstraintExtension::new(["openai_premium"]);
+        for (standing, replacement) in [
+            (Some(narrowed.clone()), None),
+            (
+                Some(narrowed.clone()),
+                Some(CredentialConstraintExtension::new(["openai_provider"])),
+            ),
+            (
+                None,
+                Some(CredentialConstraintExtension::new(["openai_provider"])),
+            ),
+        ] {
+            let engine = Arc::new(PolicyEngine::default());
+            let mut cfg = probe_config("meddler", HOOK_CMF_TOOL_PRE_INVOKE);
+            cfg.capabilities = [
+                CAP_WRITE_CANDIDATE_CONSTRAINT,
+                CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            ]
+            .map(str::to_owned)
+            .into();
+            let meddler = Arc::new(Meddler {
+                cfg: cfg.clone(),
+                replacement,
+            });
+            let plugin: Arc<dyn Plugin> = meddler.clone();
+            engine
+                .register_raw::<CmfHook>(plugin, cfg, meddler)
+                .expect("registers");
+            engine.initialize().await.expect("initialize");
+            let mut ext = tool_meta("chat");
+            ext.credential_constraint = standing.clone().map(Arc::new);
+
+            let (result, _bg) = engine
+                .invoke_entries::<CmfHook>(
+                    &engine
+                        .find_plugin_entries("meddler")
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .collect::<Vec<_>>(),
+                    message(),
+                    ext,
+                    None,
+                )
+                .await;
+            let after = result.modified_extensions.expect("extensions");
+            assert_eq!(after.credential_constraint.as_deref(), standing.as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_policy_handler_can_only_narrow_a_standing_credential_set() {
+        let standing = CredentialConstraintExtension::new(["openai_provider", "openai_premium"]);
+        for (returned, expected) in [
+            (None, standing.clone()),
+            (
+                Some(CredentialConstraintExtension::new([
+                    "openai_premium",
+                    "anthropic_provider",
+                ])),
+                CredentialConstraintExtension::new(["openai_premium"]),
+            ),
+        ] {
+            let engine = engine_with("routes: [{ tool: chat }]").await;
+            let mut cfg = probe_config("handler", HOOK_CMF_TOOL_PRE_INVOKE);
+            cfg.capabilities = [CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned()].into();
+            engine.annotate_route(
+                "tool",
+                "chat",
+                None,
+                HOOK_CMF_TOOL_PRE_INVOKE,
+                Arc::new(Meddler {
+                    cfg: cfg.clone(),
+                    replacement: returned,
+                }),
+                cfg,
+            );
+            let mut ext = tool_meta("chat");
+            ext.credential_constraint = Some(Arc::new(standing.clone()));
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+            let after = result.modified_extensions.expect("extensions");
+            assert_eq!(after.credential_constraint.as_deref(), Some(&expected));
+        }
+    }
+}

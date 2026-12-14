@@ -8,7 +8,9 @@
 // extension slot, the same role `apply_session_taints` plays for taints.
 
 use praxis_policy_apl_core::constraint::{CandidateConstraint, OnEmpty as AplOnEmpty};
-use praxis_policy_core::extensions::{CandidateConstraintExtension, OnEmpty};
+use praxis_policy_core::extensions::{
+    CandidateConstraintExtension, CredentialConstraintExtension, OnEmpty,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,7 +71,9 @@ pub fn fold_candidate_constraints(
     // lands on `Deny` in the common case.
     let mut on_empty = OnEmpty::Fallback;
 
-    for c in constraints {
+    // A credential-only `restrict` says nothing about backends, so its default
+    // `on_empty` must not tighten another one's.
+    for c in constraints.iter().filter(|c| c.restricts_candidates()) {
         intersect_into(&mut allow_models, c.allow_models.as_deref());
         intersect_into(&mut allow_regions, c.allow_regions.as_deref());
         intersect_into(&mut allow_sites, c.allow_sites.as_deref());
@@ -108,6 +112,18 @@ pub fn fold_candidate_constraints(
     } else {
         Ok(Some(folded))
     }
+}
+
+/// Intersect the request's `allow_credentials` sets, or `None` when no
+/// `restrict` narrowed the credentials.
+pub(crate) fn fold_credential_constraints(
+    constraints: &[CandidateConstraint],
+) -> Option<CredentialConstraintExtension> {
+    constraints
+        .iter()
+        .filter_map(|c| c.allow_credentials.as_ref())
+        .map(|allowed| CredentialConstraintExtension::new(allowed.iter().cloned()))
+        .reduce(|a, b| a.intersect(&b))
 }
 
 /// The stricter of two `on_empty` policies — `Deny` beats `Fallback`.

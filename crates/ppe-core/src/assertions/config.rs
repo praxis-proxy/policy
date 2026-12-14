@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{Direction, floor, source::SourcePath};
+use super::{Direction, credential::CredentialBlock, floor, source::SourcePath};
 use crate::config::{ConfigScope, Pattern, unknown_keys_in, unknown_keys_message};
 use crate::secrets::SecretsConfig;
 
@@ -50,6 +50,10 @@ pub struct AssertionsConfig {
 /// One direction's contract: what to assert, and what to remove beyond it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DirectionBlock {
+    /// The routed provider credential, in the request direction only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialBlock>,
+
     /// The headers this level asserts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderEntry>,
@@ -60,6 +64,7 @@ pub struct DirectionBlock {
     pub strip: Vec<StripPattern>,
 
     /// Drop what accumulated from the levels above, for this direction only.
+    /// A routed credential is not dropped: levels may only narrow it.
     #[serde(default)]
     pub replace_inherited: bool,
 }
@@ -109,6 +114,17 @@ pub enum Presentation {
 }
 
 impl Presentation {
+    /// Whether two presentations write the same header in the same form.
+    /// Header names compare case-insensitively.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bearer, Self::Bearer) => true,
+            (Self::ApiKey(a), Self::ApiKey(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Bearer, Self::ApiKey(_)) | (Self::ApiKey(_), Self::Bearer) => false,
+        }
+    }
+
     /// The header this presentation writes, as configured.
     #[must_use]
     pub fn header(&self) -> &str {
@@ -326,7 +342,8 @@ fn parse_direction(
     let label = direction.label();
     let Some(map) = raw.as_mapping() else {
         return Err(format!(
-            "`{label}` must be a mapping carrying `headers:`, `strip:`, or `replace_inherited:`"
+            "`{label}` must be a mapping carrying `headers:`, `strip:`, `credential:`, or \
+             `replace_inherited:`"
         ));
     };
     // Before either list is read, so a block with both a typo and a bad
@@ -379,7 +396,22 @@ fn parse_direction(
         },
     }
 
+    let credential = match map.get("credential") {
+        None => None,
+        Some(_) if direction == Direction::Response => {
+            return Err(format!(
+                "`{label}.credential` is not accepted; a provider credential is presented to the \
+                 upstream, never to the client"
+            ));
+        },
+        Some(value) => Some(CredentialBlock::parse(
+            value,
+            &format!("`{label}.credential`"),
+        )?),
+    };
+
     Ok(DirectionBlock {
+        credential,
         headers,
         strip,
         replace_inherited,
@@ -517,7 +549,7 @@ fn parse_entry(raw: &serde_yaml::Value, index: usize, label: &str) -> Result<Hea
 ///
 /// A name outside the token set cannot be emitted, so a config carrying one
 /// declares a projection that could never happen.
-fn field_name_defect(name: &str) -> Option<&'static str> {
+pub(crate) fn field_name_defect(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("is empty");
     }
@@ -783,6 +815,10 @@ fn validate_block(
                 }
             },
         }
+    }
+
+    if let Some(credential) = &block.credential {
+        credential.validate(&format!("{level}: `{label}.credential`"), secrets)?;
     }
 
     // `strip:` removes headers the engine did not originate and cannot

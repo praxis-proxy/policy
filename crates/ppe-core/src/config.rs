@@ -1606,6 +1606,7 @@ const ASSERTIONS_KEYS: &[ConfigKey] = &[
 const ASSERTIONS_DIRECTION_KEYS: &[ConfigKey] = &[
     structural_key("headers", KeyOwner::Core),
     structural_key("strip", KeyOwner::Core),
+    structural_key("credential", KeyOwner::Core),
     structural_key("replace_inherited", KeyOwner::Core),
 ];
 
@@ -1622,6 +1623,33 @@ const ASSERTION_HEADER_KEYS: &[ConfigKey] = &[
     structural_key("encode", KeyOwner::Core),
     structural_key("allow_credential_target", KeyOwner::Core),
     structural_key("present", KeyOwner::Core),
+];
+
+/// The keys a routed `credential:` block carries.
+const ASSERTION_CREDENTIAL_KEYS: &[ConfigKey] = &[
+    structural_key("mapping", KeyOwner::Core),
+    structural_key("allow", KeyOwner::Core),
+    structural_key("allow_uncredentialed", KeyOwner::Core),
+    structural_key("strip", KeyOwner::Core),
+];
+
+/// The keys one `credential.mapping` row carries.
+const CREDENTIAL_MAPPING_KEYS: &[ConfigKey] = &[
+    structural_key("ref", KeyOwner::Core),
+    structural_key("secret", KeyOwner::Core),
+    structural_key("clusters", KeyOwner::Core),
+    structural_key("present", KeyOwner::Core),
+];
+
+/// The reference kinds a `credential.mapping` row accepts.
+const CREDENTIAL_REFERENCE_KEYS: &[ConfigKey] =
+    &[structural_key("kubernetes_secret", KeyOwner::Core)];
+
+/// The keys a `kubernetes_secret` credential reference carries.
+const KUBERNETES_SECRET_REFERENCE_KEYS: &[ConfigKey] = &[
+    structural_key("name", KeyOwner::Core),
+    structural_key("namespace", KeyOwner::Core),
+    structural_key("key", KeyOwner::Core),
 ];
 
 /// The keys the mapping form of a credential `present:` carries.
@@ -1677,11 +1705,23 @@ pub enum ConfigScope {
 
     /// The mapping form of a credential `present:`, at any scope.
     CredentialPresentation,
+
+    /// A routed `credential:` block of an `assertions:` request, at any scope.
+    AssertionCredential,
+
+    /// One row of a `credential.mapping` table.
+    CredentialMapping,
+
+    /// A `credential.mapping` row's reference.
+    CredentialReference,
+
+    /// A `kubernetes_secret` credential reference.
+    KubernetesSecretReference,
 }
 
 impl ConfigScope {
     /// Every scope, for a walk over the whole key model.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 20] = [
         Self::Document,
         Self::Global,
         Self::EntityDefault,
@@ -1698,6 +1738,10 @@ impl ConfigScope {
         Self::AssertionsDirection,
         Self::AssertionHeader,
         Self::CredentialPresentation,
+        Self::AssertionCredential,
+        Self::CredentialMapping,
+        Self::CredentialReference,
+        Self::KubernetesSecretReference,
     ];
 
     /// The scope's YAML path, for a diagnostic.
@@ -1720,6 +1764,10 @@ impl ConfigScope {
             Self::AssertionsDirection => "an assertions request or response block",
             Self::AssertionHeader => "an assertions header entry",
             Self::CredentialPresentation => "a credential presentation",
+            Self::AssertionCredential => "a routed credential block",
+            Self::CredentialMapping => "a credential mapping row",
+            Self::CredentialReference => "a credential reference",
+            Self::KubernetesSecretReference => "a kubernetes_secret credential reference",
         }
     }
 
@@ -1761,6 +1809,10 @@ impl ConfigScope {
             Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
             Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
             Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[]),
+            Self::AssertionCredential => (ASSERTION_CREDENTIAL_KEYS, &[], &[], &[]),
+            Self::CredentialMapping => (CREDENTIAL_MAPPING_KEYS, &[], &[], &[]),
+            Self::CredentialReference => (CREDENTIAL_REFERENCE_KEYS, &[], &[], &[]),
+            Self::KubernetesSecretReference => (KUBERNETES_SECRET_REFERENCE_KEYS, &[], &[], &[]),
         };
         structural.iter().chain(terms).chain(fields).chain(wiring)
     }
@@ -4370,9 +4422,11 @@ pub fn resolve_assertions_for_route(
     request_entity_type: Option<&str>,
     direction: crate::assertions::Direction,
 ) -> Option<crate::assertions::ResolvedContract> {
-    use crate::assertions::{AssertionLevel, ResolvedContract, ResolvedHeader};
+    use crate::assertions::credential::CredentialAccumulator;
+    use crate::assertions::{AssertionLevel, ResolvedContract, ResolvedHeader, StripPattern};
 
     let mut contract = ResolvedContract::default();
+    let mut credential = CredentialAccumulator::default();
     let mut declared = false;
     for layer in assertions_layers(config, matched.map(|m| m.route), request_entity_type) {
         let Some(block) = direction.block_of(layer.config) else {
@@ -4385,6 +4439,13 @@ pub fn resolve_assertions_for_route(
         }
         let level = layer.source.level();
         let declared_in = layer.source.label();
+        if let Some(block) = &block.credential
+            && let Err(cause) = credential.add(block, level, &declared_in)
+        {
+            // Load runs the same accumulation, so this is unreachable. The
+            // block keeps what the levels above allowed.
+            warn!(level = %declared_in, %cause, "a credential block was refused after config load accepted it");
+        }
         for entry in &block.headers {
             let lowercase = entry.name.to_lowercase();
             let resolved = ResolvedHeader {
@@ -4443,6 +4504,13 @@ pub fn resolve_assertions_for_route(
         }
     }
     contract.strip_caller_credentials_beside_presented();
+    contract.credential = credential.finish();
+    if let Some(credential) = contract.credential.take() {
+        for name in credential.removals() {
+            contract.add_strip(&StripPattern::new(name));
+        }
+        contract.credential = Some(credential);
+    }
     declared.then_some(contract)
 }
 
@@ -4622,7 +4690,107 @@ fn validate_assertions(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                 .map_err(fail)?;
         }
     }
-    reject_bundle_assertion_conflicts(config)
+    reject_bundle_assertion_conflicts(config)?;
+    validate_credential_layering(config)
+}
+
+/// Refuse a `credential:` block that redefines or widens what a level above it
+/// declared, at every scope a request can resolve to.
+///
+/// A bundle is also checked on its own beneath the global level, so one no
+/// route joins yet is still refused where it was written.
+fn validate_credential_layering(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::assertions::credential::CredentialAccumulator;
+    use crate::assertions::{AssertionLevel, CredentialBlock};
+
+    fn credential_of(
+        assertions: Option<&crate::assertions::AssertionsConfig>,
+    ) -> Option<&CredentialBlock> {
+        assertions?.request.as_ref()?.credential.as_ref()
+    }
+    let refused = |scope: &str, declared_in: &str, cause: String| {
+        let at = if declared_in == scope || declared_in == "the route" {
+            scope.to_owned()
+        } else {
+            format!("{scope}: {declared_in}")
+        };
+        Box::new(PluginError::Config {
+            message: format!("{at} {cause}"),
+        })
+    };
+
+    let global = credential_of(config.global.assertions.as_ref());
+    let mut sections: Vec<(String, AssertionLevel, Option<&CredentialBlock>)> =
+        vec![("global".to_owned(), AssertionLevel::Global, None)];
+    sections.extend(config.global.defaults.iter().map(|(entity, section)| {
+        (
+            format!("global.defaults.{entity}"),
+            AssertionLevel::EntityDefault,
+            credential_of(section.assertions.as_ref()),
+        )
+    }));
+    sections.extend(config.global.bundles.iter().filter_map(|(name, section)| {
+        // A bundle may narrow a table only its routes' entity default declares,
+        // so without a global table only the per-route check can judge `allow:`.
+        let block = credential_of(section.assertions.as_ref())?;
+        (global.is_some_and(|global| global.mapping.is_some()) || block.mapping.is_some()).then(
+            || {
+                (
+                    format!("groups.{name}"),
+                    AssertionLevel::Bundle,
+                    Some(block),
+                )
+            },
+        )
+    }));
+    sections.sort_by(|a, b| a.0.cmp(&b.0));
+    for (label, level, block) in sections {
+        let mut held = CredentialAccumulator::default();
+        if let Some(global) = global {
+            held.add(global, AssertionLevel::Global, "global")
+                .map_err(|cause| refused("global", "global", cause))?;
+        }
+        if let Some(block) = block {
+            held.add(block, level, &label)
+                .map_err(|cause| refused(&label, &label, cause))?;
+        }
+    }
+
+    for (i, route) in config.routes.iter().enumerate() {
+        let label = route_display_name(route, i);
+        let mut held = CredentialAccumulator::default();
+        for layer in assertions_layers(config, Some(route), None) {
+            let Some(block) = credential_of(Some(layer.config)) else {
+                continue;
+            };
+            let declared_in = layer.source.label();
+            held.add(block, layer.source.level(), &declared_in)
+                .map_err(|cause| refused(&format!("route {label}"), &declared_in, cause))?;
+        }
+    }
+    Ok(())
+}
+
+/// Every credential row whose `file` secret does not follow the mount layout
+/// its reference suggests.
+pub(crate) fn unpaired_credential_references(
+    config: &PolicyConfig,
+) -> Vec<(String, crate::assertions::credential::UnpairedReference)> {
+    crate::assertions::artifact::credential_tables(config)
+        .into_iter()
+        .flat_map(|(level, rows)| {
+            rows.iter().enumerate().filter_map(move |(i, row)| {
+                crate::assertions::credential::unpaired_reference(row, &config.secrets).map(
+                    |finding| {
+                        (
+                            format!("{level}: `assertions.request.credential`.mapping[{i}]"),
+                            finding,
+                        )
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Refuse a route joining two bundles that assert the same header in the same

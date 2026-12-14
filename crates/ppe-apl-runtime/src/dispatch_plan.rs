@@ -671,6 +671,7 @@ fn field_op_runs_in_half(path: &str, request_half: bool) -> bool {
 
 fn restrict_uses_metadata(spec: &RestrictSpec) -> bool {
     [
+        spec.allow_credentials.as_ref(),
         spec.allow_models.as_ref(),
         spec.deny_models.as_ref(),
         spec.allow_regions.as_ref(),
