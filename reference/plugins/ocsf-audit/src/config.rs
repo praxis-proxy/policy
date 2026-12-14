@@ -105,9 +105,8 @@ pub struct OcsfAuditConfig {
 
     /// Key identifier (JWKS `kid`) stamped at `unmapped.signature_key_id`,
     /// so a verifier can resolve the public key from the authority's
-    /// published key set. Rides in `unmapped`, outside the hashed bytes
-    /// like the signature itself, because `digital_signature` has no
-    /// member for signature material.
+    /// published key set. Rides in `unmapped`, outside the hashed bytes,
+    /// because `digital_signature` has no key-id member.
     pub signing_key_id: Option<String>,
 
     /// OCSF `attestation.authority_uid`: the authority the signing

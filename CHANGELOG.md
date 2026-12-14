@@ -92,6 +92,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking for `audit/ocsf` record consumers:** records declare OCSF
+  `1.10.0`, and a signed record carries its signature at
+  `attestation_list[0].signatures[0].value` instead of
+  `unmapped.signature_b64`. The key id stays at `unmapped.signature_key_id`.
+  The signing rule is unchanged, and `sign::signature_value` reads either
+  location, so earlier records still verify.
+  ([#400](https://github.com/praxis-proxy/policy/issues/400))
+
 - **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
   mode now fails to load, as every other identity resolver already does. In
   `transform` a refused token, such as a bad signature or a malformed `act`,
