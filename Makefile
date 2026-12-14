@@ -227,6 +227,11 @@ assert_no_tokio = status=0; out="$$($(1) -i tokio 2>&1)" || status=$$?; \
 # behaviour (detached work, cancelling timeouts, overlapping branches) is
 # gated on `tokio`, and everything else runs on the calling thread.
 NO_TOKIO_SELECTION := --no-default-features --features praxis-policy/crypto-rustcrypto
+# The builtins the execution-modes guide lists as Tokio-free, each built alone
+# without defaults: the workspace build above selects none of them, and
+# `check-features` keeps defaults on.
+TOKIO_FREE_BUILTINS := cedar cel opa api-key oauth oauth-introspection elicitation-ciba \
+	experimental-quota
 
 .PHONY: check-no-tokio
 check-no-tokio:
@@ -237,6 +242,11 @@ check-no-tokio:
 	@$(CARGO) test --locked -p praxis-policy-orchestration --no-default-features
 	@$(CARGO) test --locked -p praxis-policy-core --no-default-features \
 		--features crypto-rustcrypto,test-util
+	@for f in $(TOKIO_FREE_BUILTINS); do \
+		$(CARGO) check --locked -p praxis-policy-builtins --lib --no-default-features \
+			--features crypto-rustcrypto,$$f || exit 1; \
+		$(call assert_no_tokio,$(CARGO) tree --locked -p praxis-policy-builtins --no-default-features --features crypto-rustcrypto$(,)$$f -e normal$(,)build,Cargo.lock); \
+	done
 	@echo "Workspace builds without Tokio in its normal and build graph"
 
 # A plain synchronous host outside the workspace's feature unification. Its
