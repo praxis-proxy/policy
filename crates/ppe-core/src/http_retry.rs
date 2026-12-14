@@ -310,14 +310,16 @@ pub(crate) async fn execute_with_retry_until_counted(
             return Err((HttpTransportError::Timeout, attempt));
         }
         attempt += 1;
+        // On the calling thread the transport runs to completion and a late
+        // result reaches the deadline check below, which keeps its retry
+        // classification. Only a call the runtime cancelled has no result.
         let budget = attempt_deadline.saturating_duration_since(now);
-        let mut result = praxis_policy_orchestration::timeout(
-            budget,
-            || Duration::ZERO,
-            transport.execute(attempt_req),
-        )
-        .await
-        .unwrap_or(Err(HttpTransportError::Timeout));
+        let mut returned = None;
+        let _elapsed = praxis_policy_orchestration::timeout(budget, || Duration::ZERO, async {
+            returned = Some(transport.execute(attempt_req).await);
+        })
+        .await;
+        let mut result = returned.unwrap_or(Err(HttpTransportError::Timeout));
         if Instant::now() >= attempt_deadline {
             if let Err(error) = &result
                 && !policy.should_retry(error)
@@ -423,7 +425,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn late_terminal_errors_do_not_become_retryable_timeouts() {
         for (error, expected_attempts) in [
