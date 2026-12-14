@@ -1588,27 +1588,32 @@ routes:
     }
 
     #[tokio::test]
-    async fn an_api_key_presentation_also_removes_the_callers_bearer() {
-        let fixture = Fixture::new("sk-live-abc123\n");
-        let engine = engine_reading_secrets(&fixture.config(PRESENTED_API_KEY)).await;
-        let ext = Wire::request(&[
-            ("authorization", "Bearer caller"),
-            ("x-api-key", "spoofed"),
-            ("accept", "*/*"),
-        ])
-        .onto(tool_meta("search"), alice());
-
-        let (result, _bg) = engine
-            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
-            .await;
-
-        assert_eq!(
-            request_headers(&result),
-            HashMap::from([
-                ("x-api-key".to_owned(), "sk-live-abc123".to_owned()),
-                ("accept".to_owned(), "*/*".to_owned()),
+    async fn a_presented_secret_is_the_only_credential_forwarded() {
+        for (assertions, expected) in [
+            (PRESENTED_API_KEY, ("x-api-key", "sk-live-abc123")),
+            (BEARER_KEY, ("Authorization", "Bearer sk-live-abc123")),
+        ] {
+            let fixture = Fixture::new("sk-live-abc123\n");
+            let engine = engine_reading_secrets(&fixture.config(assertions)).await;
+            let ext = Wire::request(&[
+                ("authorization", "Bearer caller"),
+                ("X-Api-Key", "spoofed"),
+                ("accept", "*/*"),
             ])
-        );
+            .onto(tool_meta("search"), alice());
+
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+
+            assert_eq!(
+                request_headers(&result),
+                HashMap::from([
+                    (expected.0.to_owned(), expected.1.to_owned()),
+                    ("accept".to_owned(), "*/*".to_owned()),
+                ])
+            );
+        }
     }
 
     #[test]

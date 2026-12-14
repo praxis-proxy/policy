@@ -8,7 +8,7 @@
 // so neither sees the layering.
 
 use super::AssertionLevel;
-use super::config::{BEARER_HEADER, Encoding, OnMissing, Presentation, StripPattern};
+use super::config::{CALLER_CREDENTIAL_HEADERS, Encoding, OnMissing, Presentation, StripPattern};
 use super::source::SourcePath;
 
 /// An entry's source, with its slot paths parsed.
@@ -103,18 +103,16 @@ pub struct ResolvedContract {
 }
 
 impl ResolvedContract {
-    /// Strip the caller's `authorization` when a static entry presents an API
-    /// key, so the upstream never receives both credentials.
+    /// Strip the caller's own credentials when an entry presents a declared
+    /// secret, so the upstream never receives both.
     ///
     /// Run after accumulation: an entry a later level replaced contributes
     /// nothing.
-    pub(crate) fn strip_bearer_beside_api_key(&mut self) {
-        if self
-            .headers
-            .iter()
-            .any(|header| matches!(header.present, Some(Presentation::ApiKey(_))))
-        {
-            self.add_strip(&StripPattern::new(BEARER_HEADER));
+    pub(crate) fn strip_caller_credentials_beside_presented(&mut self) {
+        if self.headers.iter().any(|header| header.present.is_some()) {
+            for name in CALLER_CREDENTIAL_HEADERS {
+                self.add_strip(&StripPattern::new(name));
+            }
         }
     }
 

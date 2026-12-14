@@ -28,6 +28,10 @@ pub(crate) const API_KEY_HEADER: &str = "x-api-key";
 /// The header a bearer presentation writes.
 pub(crate) const BEARER_HEADER: &str = "authorization";
 
+/// The caller credential headers removed wherever a provider credential is
+/// presented.
+pub const CALLER_CREDENTIAL_HEADERS: [&str; 2] = [BEARER_HEADER, API_KEY_HEADER];
+
 /// What a request or response contract asserts and removes.
 ///
 /// Both directions are optional and independent: a level may declare one and

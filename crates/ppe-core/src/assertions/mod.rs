@@ -38,8 +38,8 @@ pub mod source;
 pub use apply::apply;
 pub use artifact::effective_policy;
 pub use config::{
-    AssertionsConfig, AuthoredSource, DirectionBlock, Encoding, HeaderEntry, OnMissing,
-    Presentation, StripPattern,
+    AssertionsConfig, AuthoredSource, CALLER_CREDENTIAL_HEADERS, DirectionBlock, Encoding,
+    HeaderEntry, OnMissing, Presentation, StripPattern,
 };
 pub use floor::{
     FloorEntry, PRESENTATION_REFUSED, REQUEST_FLOOR, RESPONSE_FLOOR, floor_for,

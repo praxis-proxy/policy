@@ -4442,7 +4442,7 @@ pub fn resolve_assertions_for_route(
             contract.add_strip(pattern);
         }
     }
-    contract.strip_bearer_beside_api_key();
+    contract.strip_caller_credentials_beside_presented();
     declared.then_some(contract)
 }
 
