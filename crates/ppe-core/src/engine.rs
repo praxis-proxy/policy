@@ -1866,6 +1866,22 @@ impl<'a> ShutdownAdmission<'a> {
         Self(engine)
     }
 
+    /// Close admission only if no detached work is pending, counted in the
+    /// same step: a shutdown cancelled meanwhile sees this one in flight and
+    /// leaves admission closed. On refusal nothing changes.
+    fn close_if_idle(engine: &'a PolicyEngine) -> Option<Self> {
+        let mut state = engine.lock_shutdown_state();
+        if !engine.task_tracker.close_if_idle() {
+            return None;
+        }
+        state.in_flight = state.in_flight.saturating_add(1);
+        drop(state);
+        // Already refusing work; this also lets the drain see the tracker
+        // closed, which it waits for along with the tracker emptying.
+        engine.task_tracker.close();
+        Some(Self(engine))
+    }
+
     /// Record that plugins are about to be shut down, which only a completed
     /// shutdown followed by a successful `initialize` undoes.
     fn begin_teardown(&self) {
@@ -3596,10 +3612,10 @@ impl PolicyEngine {
     /// closed until the engine is next initialized successfully, as after
     /// [`Self::shutdown`].
     pub fn shutdown_blocking(&self) -> Result<(), BlockingShutdownRefused> {
-        if !self.task_tracker.close_if_idle() {
-            return Err(BlockingShutdownRefused);
+        let admission = ShutdownAdmission::close_if_idle(self).ok_or(BlockingShutdownRefused)?;
+        if self.initialized.load(Ordering::Acquire) {
+            praxis_policy_orchestration::block_on(self.shut_down_under(admission));
         }
-        praxis_policy_orchestration::block_on(self.shutdown());
         Ok(())
     }
 
@@ -3652,14 +3668,19 @@ impl PolicyEngine {
             return;
         }
 
+        self.shut_down_under(ShutdownAdmission::close(self)).await;
+    }
+
+    /// The body of [`Self::shutdown`], once `admission` has closed admission
+    /// and counted this call.
+    async fn shut_down_under(&self, admission: ShutdownAdmission<'_>) {
         info!("Shutting down PolicyEngine");
 
         // Drain in-flight fire-and-forget tasks BEFORE tearing down
         // plugins — otherwise audit/telemetry tasks that depend on the
         // plugin being alive (or the runtime being up) get cancelled
-        // mid-flight. Admission closes first, so no dispatch racing this
+        // mid-flight. Admission is already closed, so no dispatch racing this
         // call can start a callback against a plugin being torn down.
-        let admission = ShutdownAdmission::close(self);
         self.task_tracker.wait().await;
         admission.begin_teardown();
 
@@ -8006,6 +8027,26 @@ plugins:
             Arc::ptr_eq(&tracked[0], &current),
             "the current instance is still tracked"
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_cancelled_shutdown_cannot_reopen_admission_a_blocking_shutdown_closed() {
+        let engine = PolicyEngine::default();
+        engine.initialize().await.expect("initialize");
+
+        // A: an async shutdown parked in its drain. B: a blocking shutdown
+        // that has just closed admission on an idle tracker.
+        let async_shutdown = ShutdownAdmission::close(&engine);
+        let blocking_shutdown =
+            ShutdownAdmission::close_if_idle(&engine).expect("nothing is tracked");
+        drop(async_shutdown);
+
+        assert!(
+            engine.task_tracker.spawn(async {}).is_err(),
+            "cancelling A must not reopen admission B closed before it drains"
+        );
+        drop(blocking_shutdown);
     }
 
     #[test]
