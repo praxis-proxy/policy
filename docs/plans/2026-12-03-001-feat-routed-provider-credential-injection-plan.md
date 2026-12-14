@@ -645,9 +645,22 @@ These are carried from the origin:
   when the head phase did not, but every head admission mode needs a test that
   proves it. Owned by U6. If a mode cannot, the IRR example keeps
   `credential_inject`.
-- **How `RouteDecision` handles branch chains** in the reachability check, and
-  whether the new checks share the `upstream-binding` feature gate. Settle
-  when wiring U5 against the existing binding checks.
+- ~~How `RouteDecision` handles branch chains, and whether the new checks share
+  the `upstream-binding` feature gate.~~ Settled in U5:
+  - The publisher must be at the top level. A binder in a branch stands where
+    its host does, and filters in the host's branches count as later from the
+    binder onward, or all of them when a branch there can loop.
+  - A publisher with conditions counts as one a request can skip, as the
+    binding checks treat a conditional router.
+  - The record, the publisher handle and the checks are in every build. Only
+    binding the upstream in the same publication needs `upstream-binding`.
+  - A router takes part through one trait method, `route_decision_publisher`,
+    returning its `RouteDecisionPublisher`. It replaces a separate
+    `publishes_route_decision` flag, and the default `binds_upstream` and
+    `enable_upstream_binding` delegate to it.
+  - The decision is cleared and restored by the nested pipeline scope that
+    already shadows `BoundUpstream`, not in the IRR loop. That covers outbound
+    callouts as well as buffered and streaming steps.
 - ~~Retries, hedging, endpoint reselection and `intelligent_route` session
   failover.~~ Now a gating invariant for U5 and U6 (see `RouteDecision`
   lives in `praxis-filter`).
