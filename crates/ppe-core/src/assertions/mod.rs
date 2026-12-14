@@ -39,10 +39,11 @@ pub use apply::apply;
 pub use artifact::effective_policy;
 pub use config::{
     AssertionsConfig, AuthoredSource, DirectionBlock, Encoding, HeaderEntry, OnMissing,
-    StripPattern,
+    Presentation, StripPattern,
 };
 pub use floor::{
-    FloorEntry, REQUEST_FLOOR, RESPONSE_FLOOR, floor_for, glob_would_match_floor, is_floor,
+    FloorEntry, PRESENTATION_REFUSED, REQUEST_FLOOR, RESPONSE_FLOOR, floor_for,
+    glob_would_match_floor, is_floor, presentation_refusal,
 };
 pub use render::{MissingSource, render};
 pub use resolved::{ResolvedContract, ResolvedHeader, ResolvedSource};

@@ -99,6 +99,7 @@ mod tests {
             on_missing: OnMissing::Omit,
             encode: None,
             allow_credential_target: false,
+            present: None,
             declared_in: "global".to_owned(),
             level: AssertionLevel::Global,
             overrode: None,

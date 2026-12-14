@@ -435,6 +435,9 @@ fn encoding_note(header: &super::resolved::ResolvedHeader) -> String {
                 .trim_matches('"')
         );
     }
+    if let Some(present) = &header.present {
+        let _ = write!(note, " present: {present}");
+    }
     if header.on_missing == super::config::OnMissing::Deny {
         note.push_str(" on_missing: deny");
     }

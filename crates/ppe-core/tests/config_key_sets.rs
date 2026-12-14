@@ -964,8 +964,14 @@ fn the_assertions_tables_are_the_accept_sets() {
             "on_missing",
             "encode",
             "allow_credential_target",
+            "present",
         ],
         "an assertions header entry's accept set changed"
+    );
+    assert_eq!(
+        names(ConfigScope::CredentialPresentation),
+        vec!["api_key"],
+        "a credential presentation's accept set changed"
     );
 }
 
@@ -977,6 +983,7 @@ fn the_assertions_keys_belong_to_core() {
         ConfigScope::Assertions,
         ConfigScope::AssertionsDirection,
         ConfigScope::AssertionHeader,
+        ConfigScope::CredentialPresentation,
     ] {
         for key in scope.keys() {
             assert_eq!(
@@ -1032,6 +1039,12 @@ fn a_misspelled_assertions_key_is_rejected_at_every_nested_scope() {
             "global:\n  assertions:\n    request:\n      headers:\n        - name: x-a\n          \
              from: subject.id\n          on_mising: deny\n",
             "on_mising",
+        ),
+        (
+            "a credential presentation",
+            "global:\n  assertions:\n    request:\n      headers:\n        - name: x-a\n          \
+             from: secret.a\n          present: { api_kye: x-a }\n",
+            "api_kye",
         ),
     ] {
         let err = praxis_policy_core::config::parse_config(yaml)

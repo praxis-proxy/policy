@@ -1557,6 +1557,75 @@ routes:
         );
     }
 
+    const BEARER_KEY: &str = "    request:
+      headers:
+        - name: Authorization
+          from: secret.legacy_api_key
+          present: bearer
+          allow_credential_target: true
+";
+
+    const PRESENTED_API_KEY: &str = "    request:
+      headers:
+        - name: x-api-key
+          from: secret.legacy_api_key
+          present: { api_key: x-api-key }
+";
+
+    #[tokio::test]
+    async fn a_bearer_presentation_replaces_the_callers_bearer_and_is_redacted() {
+        let audited = audited_invocation(BEARER_KEY, &["read_headers"]).await;
+        assert_eq!(
+            audited.wire.get("Authorization").map(String::as_str),
+            Some("Bearer sk-live-abc123"),
+        );
+        let seen = audited.sink_view.expect("a header view");
+        assert_eq!(
+            seen.get("Authorization").map(String::as_str),
+            Some("<redacted secret.legacy_api_key>"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_api_key_presentation_also_removes_the_callers_bearer() {
+        let fixture = Fixture::new("sk-live-abc123\n");
+        let engine = engine_reading_secrets(&fixture.config(PRESENTED_API_KEY)).await;
+        let ext = Wire::request(&[
+            ("authorization", "Bearer caller"),
+            ("x-api-key", "spoofed"),
+            ("accept", "*/*"),
+        ])
+        .onto(tool_meta("search"), alice());
+
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+
+        assert_eq!(
+            request_headers(&result),
+            HashMap::from([
+                ("x-api-key".to_owned(), "sk-live-abc123".to_owned()),
+                ("accept".to_owned(), "*/*".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_artifact_shows_the_presentation_and_no_value() {
+        let fixture = Fixture::new("sk-live-abc123\n");
+        for (assertions, expected) in [
+            (BEARER_KEY, "present: bearer"),
+            (PRESENTED_API_KEY, "present: api_key in x-api-key"),
+        ] {
+            let parsed =
+                config::parse_config(&fixture.config(assertions)).expect("the config loads");
+            let artifact = praxis_policy_core::assertions::effective_policy(&parsed);
+            assert!(artifact.contains(expected), "{artifact}");
+            assert!(!artifact.contains("sk-live-abc123"), "{artifact}");
+        }
+    }
+
     /// A consumer that copies the value out at startup would pass every test
     /// with a static secret and silently never rotate. Driving a real refresh
     /// and re-invoking is what tells the two apart.

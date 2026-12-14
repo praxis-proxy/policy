@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use serde_json::Value;
 use tracing::warn;
 
-use super::config::{Encoding, OnMissing};
+use super::config::{Encoding, OnMissing, Presentation};
 use super::resolved::{ResolvedContract, ResolvedHeader, ResolvedSource};
 use crate::extensions::Extensions;
 use crate::secrets::SecretStore;
@@ -112,7 +112,7 @@ fn render_one(
     match &header.source {
         ResolvedSource::From(path) => match path.resolve_borrowed(ext, secrets) {
             Some(value) => match encode(value.as_ref(), header.encode) {
-                Some(text) => emit(&header.name, text),
+                Some(text) => emit(&header.name, present(header, text)),
                 None => Rendered::Skip,
             },
             None => Rendered::Missing(path.authored()),
@@ -163,6 +163,14 @@ fn render_one(
             );
             Rendered::Skip
         },
+    }
+}
+
+/// Write a rendered secret in its configured presentation.
+fn present(header: &ResolvedHeader, text: String) -> String {
+    match header.present.as_ref().map(Presentation::prefix) {
+        None | Some("") => text,
+        Some(prefix) => format!("{prefix}{text}"),
     }
 }
 
@@ -254,6 +262,7 @@ mod tests {
             on_missing: OnMissing::Omit,
             encode: None,
             allow_credential_target: false,
+            present: None,
             declared_in: "global".to_owned(),
             level: AssertionLevel::Global,
             overrode: None,
@@ -575,6 +584,51 @@ mod tests {
             rendered,
             vec![("X-API-Key".to_owned(), "sk-live-abc123".to_owned())]
         );
+    }
+
+    fn presented(name: &str, present: Presentation) -> ResolvedHeader {
+        ResolvedHeader {
+            present: Some(present),
+            ..from(name, "secret.provider")
+        }
+    }
+
+    #[test]
+    fn a_presentation_decides_the_form_of_a_secret() {
+        let store = crate::secrets::store::fixed("provider", "sk-live-abc123");
+        let rendered = render(
+            &contract(vec![
+                presented("Authorization", Presentation::Bearer),
+                presented("x-api-key", Presentation::ApiKey("x-api-key".to_owned())),
+            ]),
+            &Extensions::default(),
+            Some(&store),
+        )
+        .expect("nothing denies");
+        assert_eq!(
+            rendered,
+            vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer sk-live-abc123".to_owned()
+                ),
+                ("x-api-key".to_owned(), "sk-live-abc123".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_presentation_prefix_does_not_mask_a_wire_defect() {
+        for value in ["sk\rlive", "sk\nlive", "\nsk", "sk\0live"] {
+            let store = crate::secrets::store::fixed("provider", value);
+            let rendered = render(
+                &contract(vec![presented("Authorization", Presentation::Bearer)]),
+                &Extensions::default(),
+                Some(&store),
+            )
+            .expect("nothing denies");
+            assert!(rendered.is_empty(), "{value:?} must not reach the wire");
+        }
     }
 
     /// A secret sits alongside request state rather than replacing it, so one

@@ -4243,6 +4243,7 @@ values:
                     lowercase: name.to_lowercase(),
                     on_missing: crate::assertions::OnMissing::Deny,
                     overrode: None,
+                    present: None,
                     source: crate::assertions::ResolvedSource::From(
                         crate::assertions::source::SourcePath::parse(&format!("secret.{secret}"))
                             .expect("secret source"),

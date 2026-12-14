@@ -8,7 +8,7 @@
 // so neither sees the layering.
 
 use super::AssertionLevel;
-use super::config::{Encoding, OnMissing, StripPattern};
+use super::config::{BEARER_HEADER, Encoding, OnMissing, Presentation, StripPattern};
 use super::source::SourcePath;
 
 /// An entry's source, with its slot paths parsed.
@@ -75,6 +75,9 @@ pub struct ResolvedHeader {
     /// Whether this exact entry acknowledged a credential-bearing target.
     pub allow_credential_target: bool,
 
+    /// How a declared secret is written into the header.
+    pub present: Option<Presentation>,
+
     /// The level that declared this entry, as a diagnostic names it.
     pub declared_in: String,
 
@@ -100,6 +103,33 @@ pub struct ResolvedContract {
 }
 
 impl ResolvedContract {
+    /// Strip the caller's `authorization` when a static entry presents an API
+    /// key, so the upstream never receives both credentials.
+    ///
+    /// Run after accumulation: an entry a later level replaced contributes
+    /// nothing.
+    pub(crate) fn strip_bearer_beside_api_key(&mut self) {
+        if self
+            .headers
+            .iter()
+            .any(|header| matches!(header.present, Some(Presentation::ApiKey(_))))
+        {
+            self.add_strip(&StripPattern::new(BEARER_HEADER));
+        }
+    }
+
+    /// Add a removal pattern unless one with the same folded spelling is held.
+    pub(crate) fn add_strip(&mut self, pattern: &StripPattern) {
+        let folded = pattern.as_str().to_lowercase();
+        if !self
+            .strip
+            .iter()
+            .any(|held| held.as_str().to_lowercase() == folded)
+        {
+            self.strip.push(pattern.clone());
+        }
+    }
+
     /// Whether the contract asserts nothing and removes nothing beyond it.
     ///
     /// An empty contract is not the same as no contract: a level can clear

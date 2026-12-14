@@ -1621,7 +1621,11 @@ const ASSERTION_HEADER_KEYS: &[ConfigKey] = &[
     structural_key("on_missing", KeyOwner::Core),
     structural_key("encode", KeyOwner::Core),
     structural_key("allow_credential_target", KeyOwner::Core),
+    structural_key("present", KeyOwner::Core),
 ];
+
+/// The keys the mapping form of a credential `present:` carries.
+const CREDENTIAL_PRESENTATION_KEYS: &[ConfigKey] = &[structural_key("api_key", KeyOwner::Core)];
 
 /// A config scope: one mapping shape the loader reads, with one key table each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1670,11 +1674,14 @@ pub enum ConfigScope {
 
     /// One `headers:` entry of an `assertions:` direction, at any scope.
     AssertionHeader,
+
+    /// The mapping form of a credential `present:`, at any scope.
+    CredentialPresentation,
 }
 
 impl ConfigScope {
     /// Every scope, for a walk over the whole key model.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Document,
         Self::Global,
         Self::EntityDefault,
@@ -1690,6 +1697,7 @@ impl ConfigScope {
         Self::Assertions,
         Self::AssertionsDirection,
         Self::AssertionHeader,
+        Self::CredentialPresentation,
     ];
 
     /// The scope's YAML path, for a diagnostic.
@@ -1711,6 +1719,7 @@ impl ConfigScope {
             Self::Assertions => "an assertions block",
             Self::AssertionsDirection => "an assertions request or response block",
             Self::AssertionHeader => "an assertions header entry",
+            Self::CredentialPresentation => "a credential presentation",
         }
     }
 
@@ -1751,6 +1760,7 @@ impl ConfigScope {
             Self::Assertions => (ASSERTIONS_KEYS, &[], &[], &[]),
             Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
             Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
+            Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[]),
         };
         structural.iter().chain(terms).chain(fields).chain(wiring)
     }
@@ -4384,6 +4394,7 @@ pub fn resolve_assertions_for_route(
                 on_missing: entry.on_missing,
                 encode: entry.encode,
                 allow_credential_target: entry.allow_credential_target,
+                present: entry.present.clone(),
                 declared_in: declared_in.clone(),
                 level,
                 overrode: None,
@@ -4428,16 +4439,10 @@ pub fn resolve_assertions_for_route(
             // `x-auth-*` at another are one entry rather than two that remove
             // the same headers. The first level to declare it sets the spelling
             // the artifact shows.
-            let folded = pattern.as_str().to_lowercase();
-            if !contract
-                .strip
-                .iter()
-                .any(|held| held.as_str().to_lowercase() == folded)
-            {
-                contract.strip.push(pattern.clone());
-            }
+            contract.add_strip(pattern);
         }
     }
+    contract.strip_bearer_beside_api_key();
     declared.then_some(contract)
 }
 

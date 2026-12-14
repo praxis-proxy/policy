@@ -135,6 +135,56 @@ pub const RESPONSE_FLOOR: &[FloorEntry] = &[
     },
 ];
 
+/// Request headers no credential presentation may write, beyond the request
+/// floor.
+///
+/// The hop-by-hop fields of [RFC 9110 Section 7.6.1] are consumed or rewritten
+/// by the next hop, so a credential written there is lost or changes framing.
+/// `proxy-authorization` authenticates to the next proxy, not to the provider.
+///
+/// [RFC 9110 Section 7.6.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-7.6.1
+pub const PRESENTATION_REFUSED: &[FloorEntry] = &[
+    FloorEntry {
+        name: "connection",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+    FloorEntry {
+        name: "keep-alive",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+    FloorEntry {
+        name: "proxy-authorization",
+        reason: "it authenticates to the next proxy rather than to the provider",
+    },
+    FloorEntry {
+        name: "proxy-connection",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+    FloorEntry {
+        name: "te",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+    FloorEntry {
+        name: "trailer",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+    FloorEntry {
+        name: "upgrade",
+        reason: "a hop-by-hop header, consumed by the next hop",
+    },
+];
+
+/// Why a credential may not be presented in this header, or `None` when it may.
+/// Covers the request floor as well as [`PRESENTATION_REFUSED`].
+#[must_use]
+pub fn presentation_refusal(name: &str) -> Option<&'static str> {
+    PRESENTATION_REFUSED
+        .iter()
+        .chain(REQUEST_FLOOR)
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .map(|entry| entry.reason)
+}
+
 /// One direction's floor, for a validation error and for the
 /// effective-policy artifact.
 #[must_use]
