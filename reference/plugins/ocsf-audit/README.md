@@ -205,7 +205,8 @@ rule, which [`src/sign.rs`](src/sign.rs) implements as `signing_input`:
    verifier needs `serde_json`'s `float_roundtrip` feature, which this
    workspace enables.
 4. SHA-256 of those bytes is `fingerprint.value`; the DSSE signature in
-   `signatures[0].value` verifies over `"DSSEv1" SP 31 SP
+   `signatures[0].value` (for a 1.9.0 record, the `unmapped.signature_b64`
+   value saved before step 2) verifies over `"DSSEv1" SP 31 SP
    application/vnd.ocsf.event+json SP LEN(bytes) SP bytes`.
 
 Because `prev_event` and the attestation's own identity are inside the
