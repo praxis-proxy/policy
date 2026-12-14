@@ -148,9 +148,36 @@ impl FileDirectoryConfig {
     }
 }
 
+/// How long one lookup waits for a request-path reload before answering from
+/// the records already loaded.
+///
+/// A stalled read, such as a hung network mount or a blocking pool with no
+/// free thread, would otherwise hold every lookup that waits on it. Past this
+/// bound a lookup answers from what is loaded, which past the ceiling is a
+/// directory failure. The running reload keeps the refresh slot, so a lookup
+/// that gives up starts no duplicate read, and one that completes in time
+/// serves every waiter the new records.
+///
+/// Fixed rather than configurable, matching the Basic file backends: a healthy
+/// reload is a whole-file read and parse, which this comfortably covers.
+const RELOAD_WAIT: Duration = Duration::from_secs(2);
+
 /// Records read from a file, indexed by digest.
 #[derive(Debug)]
 pub struct FileDirectory {
+    /// Everything a reload touches, shared so a blocking task can own a clone.
+    ///
+    /// Behind an `Arc` because the request-triggered reload runs through
+    /// [`praxis_policy_orchestration::blocking`], whose closure must be
+    /// `'static`. On a runtime that is a blocking task a dropped future does
+    /// not cancel, so the state has to outlive the caller's future rather than
+    /// be borrowed from it.
+    state: Arc<ReloadState>,
+}
+
+/// The records, timers and counters a reload reads and publishes.
+#[derive(Debug)]
+struct ReloadState {
     config: FileDirectoryConfig,
 
     /// The current record set.
@@ -169,14 +196,64 @@ pub struct FileDirectory {
 
     /// When the next reload becomes due, in milliseconds since `started`.
     ///
-    /// Claimed by one lookup at a time. Whoever moves it forward does the read;
-    /// everyone else answers from the index already loaded, so a burst of
-    /// requests costs one file read rather than one each.
+    /// Moved forward by the reload that holds `refreshing`, once it finishes,
+    /// so a burst of requests costs one file read rather than one each.
     next_attempt_ms: AtomicU64,
 
     /// When the records last loaded successfully, in milliseconds since
     /// `started`. What the staleness ceiling measures.
     loaded_at_ms: AtomicU64,
+
+    /// Serializes the read-parse-publish sequence in [`Self::reload`].
+    ///
+    /// Without it two reloads can read opposite sides of a file replacement
+    /// and publish in the reverse order, which restores a revoked record and
+    /// stamps it fresh until the next refresh.
+    ///
+    /// [`Self::reload`]: ReloadState::reload
+    publishing: std::sync::Mutex<()>,
+
+    /// Held by the lookup running a request-path reload, until it completes.
+    ///
+    /// Async, because a lookup that finds the records past their ceiling
+    /// awaits it to learn when the in-flight reload has published.
+    refreshing: Arc<futures::lock::Mutex<()>>,
+
+    /// The number of request-path reload attempts, for regression tests.
+    reload_attempts: AtomicU64,
+
+    /// The most reloads ever observed inside [`Self::reload`] at once.
+    ///
+    /// Exists so a test can assert the serialization rather than infer it from
+    /// a timing window it cannot control.
+    ///
+    /// [`Self::reload`]: ReloadState::reload
+    peak_concurrent_reloads: AtomicU64,
+
+    /// How many reloads are inside [`Self::reload`] right now.
+    ///
+    /// [`Self::reload`]: ReloadState::reload
+    reloads_in_flight: AtomicU64,
+}
+
+/// Tracks how many reloads are in flight, and the most ever at once.
+struct ReloadGuard<'a> {
+    in_flight: &'a AtomicU64,
+}
+
+impl<'a> ReloadGuard<'a> {
+    /// Record one more reload in flight, raising the peak if this is a new one.
+    fn enter(in_flight: &'a AtomicU64, peak: &AtomicU64) -> Self {
+        let now = in_flight.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        peak.fetch_max(now, Ordering::AcqRel);
+        Self { in_flight }
+    }
+}
+
+impl Drop for ReloadGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Read and index the file named by `config`.
@@ -260,71 +337,24 @@ impl FileDirectory {
             .refresh_secs
             .map_or(u64::MAX, |secs| secs.saturating_mul(1000));
         Ok(Self {
-            config,
-            records: ArcSwap::from_pointee(index),
-            started,
-            next_attempt_ms: AtomicU64::new(first_attempt),
-            loaded_at_ms: AtomicU64::new(0),
+            state: Arc::new(ReloadState {
+                config,
+                records: ArcSwap::from_pointee(index),
+                started,
+                next_attempt_ms: AtomicU64::new(first_attempt),
+                loaded_at_ms: AtomicU64::new(0),
+                publishing: std::sync::Mutex::new(()),
+                refreshing: Arc::new(futures::lock::Mutex::new(())),
+                reload_attempts: AtomicU64::new(0),
+                peak_concurrent_reloads: AtomicU64::new(0),
+                reloads_in_flight: AtomicU64::new(0),
+            }),
         })
-    }
-
-    /// Milliseconds since this directory was built.
-    fn now_ms(&self) -> u64 {
-        self.started
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX)
-    }
-
-    /// Reload if the record set is due, at most once per interval.
-    ///
-    /// Blocking, on the request path, and deliberately so. The read is of a
-    /// local file and happens once per `refresh_secs` rather than once per
-    /// request, so the cost lands on one caller per interval. The alternative
-    /// is a spawned task, and a spawned task does not survive every host: see
-    /// `refresh_secs`.
-    fn refresh_if_due(&self) {
-        let Some(interval) = self.config.refresh_secs else {
-            return;
-        };
-        let now = self.now_ms();
-        let due = self.next_attempt_ms.load(Ordering::Acquire);
-        if now < due {
-            return;
-        }
-
-        // Claim the slot before reading. Losing the exchange means another
-        // request is already reloading. Moving the marker forward even when the
-        // read then fails is what keeps an unreadable file from being retried on
-        // every request until it comes back.
-        let next = now.saturating_add(interval.saturating_mul(1000));
-        if self
-            .next_attempt_ms
-            .compare_exchange(due, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-
-        if let Err(error) = self.reload() {
-            tracing::warn!(
-                path = %self.config.path.display(),
-                %error,
-                "api key record file could not be reloaded; the previous records are still serving",
-            );
-        }
-    }
-
-    /// How stale the loaded records are.
-    fn staleness(&self) -> Duration {
-        let loaded = self.loaded_at_ms.load(Ordering::Acquire);
-        Duration::from_millis(self.now_ms().saturating_sub(loaded))
     }
 
     /// How many records the running index holds.
     pub fn len(&self) -> usize {
-        self.records.load().len()
+        self.state.records.load().len()
     }
 
     /// Whether the running index holds no records.
@@ -332,28 +362,28 @@ impl FileDirectory {
         self.len() == 0
     }
 
+    /// The number of request-path reload attempts, for regression tests.
+    pub fn reload_attempts(&self) -> u64 {
+        self.state.reload_attempts.load(Ordering::Relaxed)
+    }
+
+    /// The most reloads ever in flight at once, for regression tests.
+    pub fn peak_concurrent_reloads(&self) -> u64 {
+        self.state.peak_concurrent_reloads.load(Ordering::Relaxed)
+    }
+
     /// Re-read the file, keeping the previous records if it fails.
+    ///
+    /// Blocking and I/O-bound: call it from a blocking context, or let the
+    /// refresh interval drive it from a lookup, which runs it off the async
+    /// worker.
     ///
     /// # Errors
     ///
     /// Whatever made the read or the parse fail. The caller signals it; the
     /// index is unchanged either way.
     pub fn reload(&self) -> Result<(), String> {
-        // The whole next index is built before anything is published, so a
-        // read or parse that fails leaves the running records serving. Emptying
-        // the index on a transient error would turn a blip into an
-        // authentication outage, and the records already loaded are still the
-        // best answer available.
-        let index = read_index(&self.config)?;
-        // Records first, then the timestamp, and not the other way round. The
-        // two are not published together, so a lookup can land between them:
-        // this order shows it new records under an old timestamp, which reads
-        // as stale and denies. Stamping the time first would show old records
-        // under a fresh one, which is a staleness ceiling that passes while
-        // serving exactly what it exists to stop serving.
-        self.records.store(Arc::new(index));
-        self.loaded_at_ms.store(self.now_ms(), Ordering::Release);
-        Ok(())
+        self.state.reload().map(|_loaded_at_ms| ())
     }
 
     /// The digest of a presented credential, in the file's index format.
@@ -364,7 +394,7 @@ impl FileDirectory {
     /// only value compared is a digest the caller would have to invert SHA-256
     /// to choose.
     fn digest(&self, presented: &PresentedKey) -> Result<String, DirectoryError> {
-        match self.config.index {
+        match self.state.config.index {
             IndexKind::Sha256 => {
                 let digest = hash_credential(presented, INDEX_HASH)?;
                 let mut out = String::with_capacity("sha256:".len() + SHA256_HEX_LEN);
@@ -380,11 +410,188 @@ impl FileDirectory {
     }
 }
 
+impl ReloadState {
+    /// Milliseconds since this directory was built.
+    fn now_ms(&self) -> u64 {
+        self.started
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// How stale the loaded records are.
+    fn staleness(&self) -> Duration {
+        let loaded = self.loaded_at_ms.load(Ordering::Acquire);
+        Duration::from_millis(self.now_ms().saturating_sub(loaded))
+    }
+
+    /// Whether the loaded records are past the staleness ceiling. Never, when
+    /// no ceiling is configured.
+    fn is_stale(&self) -> bool {
+        self.config
+            .max_staleness()
+            .is_some_and(|ceiling| self.staleness() > ceiling)
+    }
+
+    /// Re-read the file, keeping the previous records if it fails.
+    ///
+    /// Returns the load time it stamped on the published records.
+    ///
+    /// # Errors
+    ///
+    /// Whatever made the read or the parse fail.
+    fn reload(&self) -> Result<u64, String> {
+        // Read, parse and publish under one lock: two reloads straddling a
+        // file replacement could otherwise publish in reverse order and
+        // restore a revoked record. Never held across an `.await`. A poisoned
+        // lock still guards the last published records, so it is recovered.
+        let _publishing = self
+            .publishing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // A guard, because `read_index` returns early on any error.
+        let _in_flight = ReloadGuard::enter(&self.reloads_in_flight, &self.peak_concurrent_reloads);
+
+        // A failed read or parse leaves the running records serving.
+        let index = read_index(&self.config)?;
+        // Records before the timestamp: a lookup in between then sees new
+        // records as stale, never old records as fresh.
+        self.records.store(Arc::new(index));
+        let loaded_at_ms = self.now_ms();
+        self.loaded_at_ms.store(loaded_at_ms, Ordering::Release);
+        Ok(loaded_at_ms)
+    }
+
+    /// Reload if the record set is due, at most once per interval, waiting
+    /// for it at most until `deadline`.
+    ///
+    /// The reload runs on a blocking thread. A lookup that finds a reload
+    /// already in flight returns at once; [`ReloadState::await_reload`] is how
+    /// it waits for that reload when the records are past their ceiling.
+    ///
+    /// Returns whether this call started a reload, whether or not it finished
+    /// before `deadline`.
+    ///
+    /// Driven by lookups rather than a timer, because a spawned ticker does
+    /// not survive every host: see `refresh_secs`.
+    async fn refresh_if_due(
+        state: &Arc<Self>,
+        deadline: praxis_policy_orchestration::Instant,
+    ) -> bool {
+        let Some(interval) = state.config.refresh_secs else {
+            return false;
+        };
+        if state.now_ms() < state.next_attempt_ms.load(Ordering::Acquire) {
+            return false;
+        }
+
+        // Another lookup is reloading; past the ceiling `lookup` waits for it.
+        let Some(slot) = state.refreshing.try_lock_owned() else {
+            return false;
+        };
+
+        // A reload that finished between the due check above and the slot
+        // claim has already moved the marker.
+        if state.now_ms() < state.next_attempt_ms.load(Ordering::Acquire) {
+            return false;
+        }
+
+        state.reload_attempts.fetch_add(1, Ordering::Relaxed);
+
+        // Off the async worker, so a slow read stalls no other task; without a
+        // runtime it runs inline. The slot and the marker move inside the
+        // task: a dropped future does not cancel a blocking task, and waiters
+        // must not be released before it publishes.
+        // The marker advances on failure too, so a bad file is not retried
+        // per request, and counts from the load stamp on success, so the
+        // refresh falls due no later than the records go stale.
+        let interval_ms = interval.saturating_mul(1000);
+        let reloading = Arc::clone(state);
+        let task = praxis_policy_orchestration::blocking(move || {
+            let _slot = slot;
+            let outcome = reloading.reload();
+            let from = match &outcome {
+                Ok(loaded_at_ms) => *loaded_at_ms,
+                Err(_) => reloading.now_ms(),
+            };
+            let next = from.saturating_add(interval_ms);
+            reloading.next_attempt_ms.store(next, Ordering::Release);
+            if let Err(error) = outcome {
+                reloading.warn_reload_failed(&error);
+            }
+        });
+
+        let budget =
+            deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now());
+        match praxis_policy_orchestration::timeout(budget, || Duration::ZERO, task).await {
+            Ok(Ok(())) => {},
+            Ok(Err(_join_failed)) => state.warn_reload_failed("the reload task did not complete"),
+            Err(_elapsed) => tracing::debug!(
+                path = %state.config.path.display(),
+                "the api key record reload did not finish in time; it keeps the refresh slot \
+                 until it does",
+            ),
+        }
+
+        true
+    }
+
+    /// Wait for a request-path reload already in flight, if there is one, at
+    /// most until `deadline`.
+    ///
+    /// Returns at once when the refresh slot is free: no reload is coming, so
+    /// the records this lookup sees are the ones it has to answer from.
+    async fn await_reload(&self, deadline: praxis_policy_orchestration::Instant) {
+        if self.refreshing.try_lock().is_none() {
+            tracing::debug!(
+                path = %self.config.path.display(),
+                "api key records past their ceiling; waiting for the in-flight reload",
+            );
+            let budget =
+                deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now());
+            if praxis_policy_orchestration::timeout(
+                budget,
+                || Duration::ZERO,
+                self.refreshing.lock(),
+            )
+            .await
+            .is_err()
+            {
+                tracing::debug!(
+                    path = %self.config.path.display(),
+                    "the in-flight reload did not finish in time; answering from the loaded \
+                     records",
+                );
+            }
+        }
+    }
+
+    /// Log a failed request-path reload.
+    ///
+    /// Rate limited by the refresh interval itself: only the holder of the
+    /// refresh slot reloads, so this runs once per interval rather than once
+    /// per request.
+    fn warn_reload_failed(&self, error: &str) {
+        tracing::warn!(
+            path = %self.config.path.display(),
+            %error,
+            "api key record file could not be reloaded; the previous records are still serving",
+        );
+    }
+}
+
 #[async_trait::async_trait]
 impl KeyDirectory for FileDirectory {
     /// The file index needs no egress, so `services` goes unread: a
     /// deployment on a records file must not be made to declare
     /// `perform_http` for a call this backend never makes.
+    ///
+    /// A lookup that finds the records past their ceiling while a reload is in
+    /// flight waits for that reload and answers from what it publishes. The
+    /// wait is bounded, so a stalled read denies as a directory failure rather
+    /// than holding the lookup.
     async fn lookup(
         &self,
         presented: &PresentedKey,
@@ -394,26 +601,35 @@ impl KeyDirectory for FileDirectory {
             return Ok(None);
         }
 
-        self.refresh_if_due();
+        let deadline = praxis_policy_orchestration::Instant::now() + RELOAD_WAIT;
+        let attempted = ReloadState::refresh_if_due(&self.state, deadline).await;
 
-        // Past the ceiling the loaded records are not an answer this backend
-        // stands behind, so it says it cannot answer. That denies as a
-        // directory failure rather than as an unknown credential, which is the
-        // difference between an operator seeing an outage and seeing a wave of
-        // bad keys.
-        if let Some(ceiling) = self.config.max_staleness()
-            && self.staleness() > ceiling
-        {
-            return Err(DirectoryError::Unavailable(format!(
-                "the records at {} are {}s stale, past the {}s ceiling",
-                self.config.path.display(),
-                self.staleness().as_secs(),
-                ceiling.as_secs(),
-            )));
+        // Past the ceiling, deny as a directory failure, not an unknown key.
+        // Wait for an in-flight reload first, so a burst after a quiet period
+        // does not deny against records about to be replaced. The due check
+        // repeats because the records can cross the interval and the ceiling
+        // between clock reads. Unlike Basic, `refresh_secs: 0` is allowed
+        // here, so a lookup that already reloaded skips the repeat rather
+        // than read the file twice.
+        if self.state.is_stale() {
+            if !attempted {
+                ReloadState::refresh_if_due(&self.state, deadline).await;
+            }
+            self.state.await_reload(deadline).await;
+            if let Some(ceiling) = self.state.config.max_staleness()
+                && self.state.staleness() > ceiling
+            {
+                return Err(DirectoryError::Unavailable(format!(
+                    "the records at {} are {}s stale, past the {}s ceiling",
+                    self.state.config.path.display(),
+                    self.state.staleness().as_secs(),
+                    ceiling.as_secs(),
+                )));
+            }
         }
 
         let digest = self.digest(presented)?;
-        Ok(self.records.load().get(&digest).cloned())
+        Ok(self.state.records.load().get(&digest).cloned())
     }
 
     fn kind(&self) -> &'static str {

@@ -816,7 +816,7 @@ Omitting `scheme_prefix` deliberately produces the bare `X-API-Key` value.
 | `secret_path_template` | Required logical KV path. `{{identity}}` is mandatory when any caller-scoped auth entry is configured. Do not include the KV v2 `data/` segment. |
 | `secret_field` | String field containing the downstream credential; default `token`. |
 | `outbound_header` | Header used by the downstream transport; default `Authorization`. |
-| `scheme_prefix` | Optional exact prefix the host prepends when constructing the outbound header value, such as `"token "` or `"Bearer "`. Unset means bare. |
+| `scheme_prefix` | Optional exact prefix the host prepends when constructing the outbound header value, such as `"token "` or `"Bearer "`. Unset means bare. A control character fails the load. |
 | `timeout_seconds` | Timeout for each Vault request; default `5`. |
 | `insecure_http` | Permit `http://` for development; default `false`. |
 | `auth.<subject>` | One entry for each allowed `user`, `client`, `caller_workload`, or `this_workload` subject. Missing entries deny. |
@@ -830,12 +830,11 @@ Omitting `scheme_prefix` deliberately produces the bare `X-API-Key` value.
 | `cache.max_entries` | Maximum entries when enabled; default `10000`. |
 
 > **Praxis host compatibility:** `RawDelegatedToken` carries the exact
-> `outbound_prefix`, and this repository's reference host honors it. The
-> separately maintained Praxis proxy filter currently hard-codes `Bearer`
-> followed by a space when attaching delegated tokens. Bare values and prefixes
-> such as `token` followed by a space are therefore deferred until that consumer
-> reads `outbound_prefix`; do not deploy those configurations through the
-> Praxis filter yet.
+> `outbound_prefix`, set from `scheme_prefix` by both `delegator/vault` and
+> `delegator/oauth`. This repository's reference host and the Praxis policy
+> filter from Praxis v0.8.0 write it in front of the token. Earlier Praxis
+> releases always write `Bearer` followed by a space, so bare values and other
+> schemes such as `token` need Praxis v0.8.0 or later.
 
 #### Vault delegation denial codes
 
@@ -1194,12 +1193,21 @@ checker's; see [The introspection checker](#the-introspection-checker).
 | `prefix` | `"Bearer "` | what the value must start with; the auth scheme is removed before the token is sent. `null` accepts any value |
 | `record_map` | `identity/jwt`'s `standard` map | response fields onto the slot, as in [Reading claims](#reading-claims-the-way-your-idp-writes-them) |
 | `claims` | keep all | which response fields the identity's claims bag keeps |
-| `audiences` | none | when set, the response's `aud` must name one of them |
+| `audiences` | required | the response's `aud` must name one of them |
+| `skip_audience_validation` | `false` | accept any `aud`, for an issuer that omits it; refused together with `audiences` |
 | `leeway_seconds` | `0` | clock-skew tolerance for `exp` and `nbf` |
 
 The resolver accepts the token only if the issuer answers `active: true`,
 `exp` has not passed, and `nbf` has been reached. An `iss` in the answer must
-match `issuer`, and an `aud` must name one of `audiences` when they are set.
+match `issuer`, and the answer's `aud` must name one of `audiences`; an answer
+with no `aud` is refused.
+
+`audiences` is required, as it is for `identity/jwt`. An active answer only
+says the issuer minted the token, not that it was minted for this service, so
+without an audience a token the same issuer minted for any other client is
+accepted. RFC 7662 makes `aud` optional, and some issuers never send it. For
+those, set `skip_audience_validation: true` to accept the answer whatever its
+audience. The load fails if the block sets neither, or both.
 The standard map reads `sub` into `subject.id` and `scope` into
 `subject.permissions`, and `client_id` into `client.client_id` for
 `role: client`.
@@ -1737,9 +1745,10 @@ request, and the same proof in it is a replay. The table is request-scoped
 host state. Never build it from client input, such as a header or a cookie:
 a forged record would let a captured proof be replayed.
 
-Only the serial modes, `sequential` and `transform`, commit context back to
-the table. A resolver with `DPoP` turned on in any other mode is refused at
-load.
+Every identity resolver runs in `mode: sequential`, which commits context
+back to the table, so the record survives. Any other mode is refused at load:
+`transform` cannot refuse a token, so a refused one would leave the request
+running without that identity.
 
 Another plugin in the same pipeline can also write `global_state`. A plugin
 that writes a forged record could make the resolver skip the replay guard for

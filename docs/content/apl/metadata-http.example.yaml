@@ -16,6 +16,8 @@ plugins:
       request:
         method: GET
         url: https://metadata.example
+        # Optional host-managed TLS profile; material is never in this file.
+        # tls_profile: metadata-ca
         path_segments: [v1, accounts, "{meta.entity_name}"]
         query:
           resource: "{meta.entity_name}"

@@ -67,8 +67,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::extensions::RequestExtension;
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use crate::http_retry::RetryPolicy;
+use crate::metadata_callout::CalloutObserver;
 use crate::secrets::SecretRef;
 
 // -----------------------------------------------------------------------------
@@ -288,19 +290,49 @@ pub trait HostServices: Send + Sync {
 /// available to this plugin at all, or it was and the call failed. An
 /// operator fixes the first in config or host wiring and the second at
 /// the peer, so collapsing them would send them to the wrong place.
+///
+/// `#[non_exhaustive]`: match `Transport { error, .. }` and keep a fallback
+/// arm, so a new failure class cannot silently land in the wrong one.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpRequestError {
     /// No transport is installed, or this plugin may not use it.
     Unavailable(ServiceError),
-    /// The transport ran and the call failed.
-    Transport(HttpTransportError),
+    /// The transport refused or failed the call.
+    Transport {
+        /// The final transport failure.
+        error: HttpTransportError,
+        /// Attempts dispatched before the final failure. Zero when the
+        /// request was refused before dispatch.
+        attempts: u32,
+    },
+}
+
+impl HttpRequestError {
+    /// The transport failure, when the transport refused or failed the call.
+    #[must_use]
+    pub const fn transport_error(&self) -> Option<&HttpTransportError> {
+        match self {
+            Self::Transport { error, .. } => Some(error),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    /// Attempts dispatched before the failure; zero when none was.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        match self {
+            Self::Transport { attempts, .. } => *attempts,
+            Self::Unavailable(_) => 0,
+        }
+    }
 }
 
 impl fmt::Display for HttpRequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(e) => write!(f, "{e}"),
-            Self::Transport(e) => write!(f, "{e}"),
+            Self::Transport { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -313,9 +345,10 @@ impl From<ServiceError> for HttpRequestError {
     }
 }
 
+/// A failure before dispatch, so with no attempts.
 impl From<HttpTransportError> for HttpRequestError {
-    fn from(e: HttpTransportError) -> Self {
-        Self::Transport(e)
+    fn from(error: HttpTransportError) -> Self {
+        Self::Transport { error, attempts: 0 }
     }
 }
 
@@ -325,18 +358,28 @@ pub(crate) async fn run_request(
     slot: &HttpTransportSlot,
     req: HttpRequest,
     retry: RetryPolicy,
+    parent: Option<&RequestExtension>,
 ) -> Result<HttpResponse, HttpRequestError> {
-    start_request(slot, req, retry)?.await
+    start_request(slot, req, retry, parent)?.await
 }
 
 /// Resolve the capability-gated transport now and bind it to one request.
 /// The resulting future owns no reusable transport accessor.
 pub(crate) fn start_request(
     slot: &HttpTransportSlot,
-    req: HttpRequest,
+    mut req: HttpRequest,
     retry: RetryPolicy,
+    parent: Option<&RequestExtension>,
 ) -> Result<HttpRequestFuture, HttpRequestError> {
     let transport = Arc::clone(slot.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?);
+    transport.validate_request(&req)?;
+    let span = transport
+        .propagates_trace_context()
+        .then(|| outbound_span(parent));
+    req.apply_trace_context(
+        span.as_ref()
+            .map(|(span, sampled)| (span.trace_id.as_str(), span.span_id.as_str(), *sampled)),
+    );
     let deadline = slot.deadline;
     if deadline
         .remaining()
@@ -345,15 +388,43 @@ pub(crate) fn start_request(
         return Err(HttpTransportError::Timeout.into());
     }
     Ok(Box::pin(async move {
-        crate::http_retry::execute_with_retry_until(
+        crate::http_retry::execute_with_retry_until_counted(
             transport.as_ref(),
             req,
             retry,
             deadline.instant(),
         )
         .await
-        .map_err(HttpRequestError::Transport)
+        .map_err(|(error, attempts)| HttpRequestError::Transport { error, attempts })
     }))
+}
+
+/// Derive and record the client span for one outbound call.
+///
+/// The span is a child of a valid inbound context and inherits its sampled
+/// bit; otherwise it roots a new, unsampled trace. It is logged so the
+/// `traceparent` a peer receives names a span that exists in this process's
+/// telemetry.
+fn outbound_span(parent: Option<&RequestExtension>) -> (crate::decision::Span, bool) {
+    let span = crate::decision::Span::for_outbound_request(
+        parent.and_then(|request| request.trace_id.as_deref()),
+        parent.and_then(|request| request.span_id.as_deref()),
+    );
+    let sampled = span.parent_span_id.is_some()
+        && parent
+            .and_then(|request| request.trace_flags.as_deref())
+            .filter(|flags| crate::decision::valid_w3c_flags(flags))
+            .and_then(|flags| u8::from_str_radix(flags, 16).ok())
+            .is_some_and(|flags| flags & 0x01 == 0x01);
+    tracing::debug!(
+        target: "praxis_policy::outbound_trace",
+        trace_id = %span.trace_id,
+        span_id = %span.span_id,
+        parent_span_id = span.parent_span_id.as_deref(),
+        sampled,
+        "outbound callout span"
+    );
+    (span, sampled)
 }
 
 /// The host's HTTP transport as one carrier sees it.
@@ -482,6 +553,7 @@ impl HttpTransportSlot {
 #[derive(Debug, Default)]
 pub struct InitExtensions {
     http: HttpTransportSlot,
+    callout_observer: Option<CalloutObserverSlot>,
 
     /// The secrets this plugin's entry grants, by name.
     ///
@@ -490,12 +562,63 @@ pub struct InitExtensions {
     secrets: HashMap<String, Option<SecretRef>>,
 }
 
+#[derive(Clone)]
+struct CalloutObserverSlot(Arc<dyn CalloutObserver>);
+
+impl fmt::Debug for CalloutObserverSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CalloutObserverSlot")
+    }
+}
+
 impl InitExtensions {
     /// An empty set of services, as a host that installed nothing would
     /// produce. Also the shape a test wants when the plugin under test
     /// needs none.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The optional host-owned consumer for metadata callout observations.
+    #[must_use]
+    pub fn callout_observer(&self) -> Option<&Arc<dyn CalloutObserver>> {
+        self.callout_observer.as_ref().map(|slot| &slot.0)
+    }
+
+    /// Attach the host's observer for metadata callout observations.
+    #[must_use]
+    pub fn with_callout_observer(mut self, observer: Arc<dyn CalloutObserver>) -> Self {
+        self.callout_observer = Some(CalloutObserverSlot(observer));
+        self
+    }
+
+    /// Ask the host transport whether it would accept `req`, without sending it.
+    ///
+    /// Lets a plugin refuse at load a request the host will refuse at run
+    /// time, such as a TLS profile the host has not bound to the destination.
+    /// The same capability gate applies as for sending.
+    ///
+    /// ```
+    /// use praxis_policy_core::host::{HttpRequestError, InitExtensions};
+    /// use praxis_policy_core::http::HttpRequest;
+    ///
+    /// let ext = InitExtensions::new();
+    /// let probe = HttpRequest::get("https://billing.internal/").tls_profile("billing");
+    /// assert!(matches!(
+    ///     ext.validate_http_request(&probe),
+    ///     Err(HttpRequestError::Unavailable(_))
+    /// ));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`HttpRequestError::Unavailable`] when no transport is installed or the
+    /// plugin lacks `perform_http`, and [`HttpRequestError::Transport`] when
+    /// the transport refuses the request.
+    pub fn validate_http_request(&self, req: &HttpRequest) -> Result<(), HttpRequestError> {
+        let transport = self.http.slot().get(HTTP_SERVICE, HTTP_CAPABILITY)?;
+        transport.validate_request(req)?;
+        Ok(())
     }
 
     /// Exchange the name of a declared secret for a handle to its value.
@@ -578,7 +701,7 @@ impl HostServices for InitExtensions {
         req: HttpRequest,
         retry: RetryPolicy,
     ) -> Result<HttpResponse, HttpRequestError> {
-        run_request(&self.http, req, retry).await
+        run_request(&self.http, req, retry, None).await
     }
 }
 
@@ -713,6 +836,44 @@ mod tests {
         );
         assert!(!uninstalled.http.is_available());
         assert!(!withheld.http.is_available());
+    }
+
+    #[tokio::test]
+    async fn transport_failures_report_attempts_and_refusals_report_none() {
+        let refused = HttpRequestError::from(HttpTransportError::Rejected("egress".to_owned()));
+        assert_eq!(refused.attempts(), 0, "a refusal dispatched nothing");
+        assert!(matches!(
+            refused.transport_error(),
+            Some(HttpTransportError::Rejected(_))
+        ));
+
+        let unavailable = HttpRequestError::from(ServiceError::NotInstalled { service: "http" });
+        assert_eq!(unavailable.attempts(), 0);
+        assert!(unavailable.transport_error().is_none());
+
+        let slot = HttpTransportSlot::installed(Arc::new(
+            crate::http_testing::FakeTransport::new()
+                .fail("/x", HttpTransportError::Connect("refused".to_owned())),
+        ));
+        let failed = run_request(
+            &slot,
+            HttpRequest::get("https://idp.test/x"),
+            RetryPolicy::idempotent(),
+            None,
+        )
+        .await
+        .expect_err("connect failure");
+        assert!(
+            matches!(
+                failed,
+                HttpRequestError::Transport {
+                    error: HttpTransportError::Connect(_),
+                    ..
+                }
+            ),
+            "execution failures stay in the one transport variant: {failed:?}"
+        );
+        assert!(failed.attempts() > 1, "retries are counted: {failed:?}");
     }
 
     #[test]

@@ -1205,6 +1205,10 @@ pub struct PolicyEngine {
     /// naming the omission — see `crate::host::ServiceError`.
     http_transport: std::sync::OnceLock<Arc<dyn crate::http::HttpTransport>>,
 
+    /// Optional sink for metadata callout observations, installed before
+    /// plugin initialization and retained by the embedding host as needed.
+    callout_observer: std::sync::OnceLock<Arc<dyn crate::metadata_callout::CalloutObserver>>,
+
     /// The secret-provider factories a host registered, by `kind`.
     ///
     /// Installed once during wiring like the transport, and for the same
@@ -1940,6 +1944,7 @@ impl PolicyEngine {
             task_tracker: praxis_policy_orchestration::Background::default(),
             visitors: RwLock::new(Vec::new()),
             http_transport: std::sync::OnceLock::new(),
+            callout_observer: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
             shutdown_state: Mutex::default(),
@@ -3042,6 +3047,22 @@ impl PolicyEngine {
         self.http_transport.get().cloned()
     }
 
+    /// Install a host-owned consumer for completed metadata callout events.
+    ///
+    /// For example, retain an `Arc<CalloutMetrics>` in the host and install a
+    /// clone here to expose its snapshots or Prometheus text from the host's
+    /// existing metrics endpoint. PPE does not choose or start an exporter.
+    /// Install before loading and initializing the policy.
+    ///
+    /// Set-once, matching the lifecycle of plugin initialization. Returns
+    /// `false` when an observer is already installed.
+    pub fn set_callout_observer(
+        &self,
+        observer: Arc<dyn crate::metadata_callout::CalloutObserver>,
+    ) -> bool {
+        self.callout_observer.set(observer).is_ok()
+    }
+
     /// Register the secret-provider factories this build carries.
     ///
     /// Call before `initialize()`. A document declaring a provider `kind` with
@@ -3225,6 +3246,10 @@ impl PolicyEngine {
         capabilities: &std::collections::HashSet<String>,
     ) -> crate::host::InitExtensions {
         let ext = crate::host::InitExtensions::new();
+        let ext = match self.callout_observer.get() {
+            Some(observer) => ext.with_callout_observer(Arc::clone(observer)),
+            None => ext,
+        };
         let mut ext = match self.http_transport.get() {
             None => ext,
             Some(t) => {
@@ -11915,7 +11940,7 @@ routes:
                 )
                 .await
             {
-                Ok(_) | Err(HttpRequestError::Transport(_)) => Ok(true),
+                Ok(_) | Err(HttpRequestError::Transport { .. }) => Ok(true),
                 Err(HttpRequestError::Unavailable(ServiceError::NotPermitted { .. })) => Ok(false),
                 Err(HttpRequestError::Unavailable(ServiceError::NotInstalled { .. })) => Err(()),
             };
@@ -12176,7 +12201,7 @@ routes:
             )
             .await
         {
-            Ok(_) | Err(HttpRequestError::Transport(_)) => Ok(true),
+            Ok(_) | Err(HttpRequestError::Transport { .. }) => Ok(true),
             Err(HttpRequestError::Unavailable(ServiceError::NotPermitted { .. })) => Ok(false),
             Err(HttpRequestError::Unavailable(ServiceError::NotInstalled { .. })) => Err(()),
         }

@@ -509,12 +509,12 @@ impl CredentialDirectory for HttpUserDirectory {
                 .http_request(request, policy)
                 .await
                 .map_err(|error| match error {
-                    HttpRequestError::Unavailable(detail) => DirectoryError::Unavailable(format!(
-                        "no HTTP transport for the verification service: {detail}"
-                    )),
-                    HttpRequestError::Transport(error) => {
+                    HttpRequestError::Transport { error, .. } => {
                         DirectoryError::Unavailable(format!("{UNREACHABLE}: {error}"))
                     },
+                    detail => DirectoryError::Unavailable(format!(
+                        "no HTTP transport for the verification service: {detail}"
+                    )),
                 })?;
 
         match response.status {

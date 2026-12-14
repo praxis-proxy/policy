@@ -132,6 +132,37 @@ headers. A source cannot see which other headers or query parameters the
 deployment authenticates with, so `read_headers` and `read_query` alone release
 those; do not template them.
 
+For HTTPS callouts, `request.tls_profile` optionally names a TLS profile owned
+by the host. The profile name selects host-managed trust and optional mTLS
+material; CA bundles, certificates, and private keys never belong in policy
+configuration.
+
+The host decides where each profile may be used. With the bundled transport,
+the host binds every profile to the HTTPS destinations it serves, as `host` or
+`host:port`:
+
+```rust
+let profile = TlsProfile::for_destinations(["billing.internal"])?
+    .with_roots(vec![billing_ca_der])?
+    .with_client_identity(vec![client_cert_der], client_key_pkcs8)?;
+let transport = HyperTransport::new().with_tls_profile("billing-mtls", profile);
+```
+
+The OAuth2 token request of a source uses the same profile, so bind it to the
+`token_endpoint` host as well. A source that names an unknown profile, or a
+profile not bound to its URL's or token endpoint's host and port, fails to
+load. The transport checks again before every request,
+so a policy cannot present a registered client identity to any other server.
+
+Profile roots are added to the default Web-PKI roots; they do not pin. A
+server for a bound destination that presents a publicly trusted certificate is
+still accepted, and receives the profile's client identity. Bind profiles only
+to destinations whose names the host controls.
+
+`HyperTransport::replace_tls_profiles` rotates profile material. It drops every
+pooled connection, including those of the default pool, before new requests
+use the replacement; in-flight requests finish with the old material.
+
 A `credential_fields` entry names a destination as `request.query.<name>`,
 `request.headers.<name>`, `request.path_segments[<index>]`,
 `request.form.<name>`, or `request.json` followed by `.<key>` and `[<index>]`
@@ -198,7 +229,9 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
   response only for that bounded interval after freshness expires, and only
   for timeout, transport, upstream 5xx, overload, or open-circuit failures.
   Stale use reports `$cache: stale` and `$stale: true`. Volatile sources cannot
-  enable stale serving.
+  enable stale serving. A response the source refuses outright, such as a 403
+  or an unparseable 2xx, drops the cached answer, so a later outage cannot
+  serve what the source withdrew.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
   used responses make room, and one larger than `max_bytes` is not kept. The bytes
   counted are the values and their spare capacity, without map or allocator
@@ -269,3 +302,28 @@ raw upstream error text. Schema version `1` is serialized in every event. The
 builtin emits one event for each completed source operation through its
 observer, including the credential-interpolation marker when that escape hatch
 was used.
+
+Hosts can install a `CalloutObserver` with
+`PolicyEngine::set_callout_observer` before initialization. The bundled
+`CalloutMetrics` observer exposes `ppe_metadata_callout_total`, the latency
+histogram `ppe_metadata_callout_duration_seconds`, and
+`ppe_metadata_cache_total`. Keep its `Arc` in the host and read snapshots or
+Prometheus text from the host's existing metrics endpoint; PPE does not select
+an exporter. Metrics can be disabled by omitting the observer or using
+`CalloutMetrics::disabled()`.
+
+Metric labels contain only the configured source instance and fixed
+outcome/cache values. Latency buckets are 10, 50, 100, 250, 500, and 1000
+milliseconds, with `+Inf` equal to the total count; cache values are `hit`,
+`miss`, `disabled`, `revalidated`, and `stale`. Instance labels are bounded and
+sanitized. URLs, tenants, principals, credentials, response values, and raw
+errors are never labels.
+
+Outbound callouts carry no trace headers unless the host opts in, with
+`HyperTransport::with_trace_context_propagation()` or by returning `true` from
+`HttpTransport::propagates_trace_context` on its own transport. Opted in, each
+request carries a W3C `traceparent` for a new client span. The span is a child
+of a valid inbound `RequestExtension` context and inherits the sampled bit from
+`trace_flags`; otherwise it starts a new, unsampled trace. Each span is logged
+at debug level under `praxis_policy::outbound_trace`. Inbound `tracestate` is
+never forwarded, and a plugin cannot set `traceparent` or `tracestate` itself.

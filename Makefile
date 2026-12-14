@@ -19,7 +19,8 @@ WORKSPACE_TEST_FEATURES := \
 	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit \
 	ppe-benches/dhat-heap \
 	praxis-policy-test-utils/experimental-ratelimit \
-	praxis-policy-tests-integration/experimental-ratelimit,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit
+	praxis-policy-tests-integration/experimental-ratelimit,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit \
+	praxis-policy-http-hyper-e2e/suite
 
 # Nightly is needed only for the optional ThreadSanitizer target below.
 NIGHTLY ?= nightly
