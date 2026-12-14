@@ -187,7 +187,9 @@ Cedar, CEL, OPA, `api-key`, `oauth`, `oauth-introspection`,
 `elicitation-ciba` and the experimental quota build without Tokio, and
 `make check-no-tokio` builds each of them alone to check it. On the calling
 thread, an `api-key` file reload that falls due runs inline and to
-completion, even past the two seconds a lookup waits for it under Tokio.
+completion, even past the two seconds a lookup waits for it under Tokio. A
+lookup on another thread that waits for that reload still gives up after two
+seconds, and denies if the records are past their ceiling.
 
 The builtins that do network or file I/O, refresh caches or renew sessions are
 written against Tokio, and enabling one of them enables `tokio`:
