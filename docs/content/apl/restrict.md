@@ -122,6 +122,26 @@ missing `subject.id` — the field resolves to the empty set: nothing
 qualifies, so `on_empty` decides (deny by default). An unknown caller is never
 silently unconstrained. (`max_cost_tier` and `custom` are literal-only.)
 
+## Provider credentials
+
+`allow_credentials` narrows which [routed provider
+credentials](../guides/provider-credentials.md) the request may use. It names
+declared secrets, and takes the same literal or reference forms as the fields
+above, including a `metadata.*` path from a fetched record:
+
+```yaml
+routes:
+  - llm: "*"
+    authorization:
+      pre_invocation:
+        - restrict:
+            allow_credentials: "data.agents[subject.id].credentials"
+```
+
+It is not a backend attribute. The engine enforces it when the credential is
+bound, so no router reads it, `on_empty` does not apply, and an empty set always
+refuses.
+
 ## Gating happens at the composition layer
 
 `restrict` has no `when:` field of its own. Whether it fires is handled by APL's

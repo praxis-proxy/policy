@@ -33,6 +33,8 @@
 //!    `cmf.tool_pre_invoke` with identity, meta, HTTP attributes and the
 //!    `X-Session-Id` session. On allow: delegated tokens, then request
 //!    assertions, then the rewritten arguments into the body.
+//!    When the decision carries a credential plan, the routing decision the
+//!    test gave the [`Call`] is bound before the request is forwarded.
 //! 3. The [`Upstream`] stand-in answers.
 //! 4. Response headers: `http.response` and response assertions, when the
 //!    policy has either.
@@ -56,6 +58,9 @@
 //!   two-worker runtime by `max(2 * plugin_timeout, 1s)`. This driver awaits
 //!   it directly. Both hosts await `http.response` directly.
 //!
+//! - The praxis commit above binds no routed credential. This driver does, as
+//!   `docs/content/guides/host-integration-guide.md` requires of a host.
+//!
 //! # Host-owned behavior not reproduced
 //!
 //! Each lives in praxis and is tested there:
@@ -67,6 +72,8 @@
 //!   `gateway.response_rewrite_overflow` deny when a rewrite grows;
 //! - JSON-RPC parsing of an invalid body, and classifier metadata;
 //! - body size ceilings;
+//! - routing, and the check that a routing decision, the selected cluster and
+//!   the request's route agree before a credential is bound;
 //! - comma-joining duplicate header lines, and header name and value
 //!   validity on the wire;
 //! - policy validation for `result:` field rules on `prompt:` and
@@ -92,6 +99,7 @@ use praxis_policy_core::cmf::constants::{
 use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload};
 use praxis_policy_core::config::{PolicyConfig, parse_config};
 use praxis_policy_core::context::{PluginContext, PluginContextTable};
+use praxis_policy_core::credential_plan::{CredentialAudit, CredentialBinding, CredentialSelector};
 use praxis_policy_core::error::{PluginError, PluginErrorRecord, PluginViolation};
 use praxis_policy_core::executor::{BackgroundTasks, PipelineResult};
 use praxis_policy_core::extensions::{Credential, Extensions, HttpExtension, MetaExtension};
@@ -310,6 +318,18 @@ impl Queued {
         let before = self.set.len();
         self.set.retain(|(name, _)| name != lowercase);
         self.set.len() != before
+    }
+
+    /// Replace every caller credential with the bound one.
+    fn bind(&mut self, binding: &CredentialBinding) {
+        for name in binding.removals() {
+            self.purge(name);
+            self.remove.push(name.clone());
+        }
+        if let Some((name, value)) = binding.header() {
+            self.purge(name);
+            self.set.push((name.to_owned(), value.to_owned()));
+        }
     }
 
     fn forwarded(&self, inbound: &HashMap<String, String>) -> HashMap<String, String> {
@@ -563,6 +583,7 @@ pub struct Call {
     args: Value,
     headers: Vec<(String, String)>,
     client_address: Option<String>,
+    routing: CredentialSelector,
 }
 
 impl Call {
@@ -589,7 +610,16 @@ impl Call {
             args: json!({}),
             headers: Vec::new(),
             client_address: None,
+            routing: CredentialSelector::NoDecision,
         }
+    }
+
+    /// The credential the router's chosen candidate needs, bound when the
+    /// decision carries a plan. Without this, no decision was published.
+    #[must_use]
+    pub fn routed(mut self, routing: CredentialSelector) -> Self {
+        self.routing = routing;
+        self
     }
 
     /// The client address the host takes from the TCP peer or a trusted
@@ -680,6 +710,8 @@ pub enum Stage {
     PostIdentityRateLimit,
     /// `cmf.tool_pre_invoke`. The upstream was not called.
     Request,
+    /// The credential bind, after routing. The upstream was not called.
+    Credential,
     /// The response phase. The upstream was called.
     Response,
 }
@@ -692,6 +724,8 @@ pub struct Outcome {
     pub denied_at: Option<Stage>,
     /// The deny's violation, as praxis would put it on the wire.
     pub violation: Option<PluginViolation>,
+    /// The bind's audit record, when the decision carried a plan.
+    pub credential_audit: Option<CredentialAudit>,
     /// The request the upstream received, when it was called.
     pub upstream: Option<UpstreamRequest>,
     /// The JSON-RPC body the client receives after the response phase, when
@@ -759,6 +793,12 @@ impl Outcome {
             planted.assert_absent_json(
                 "the violation",
                 &serde_json::to_value(v).unwrap_or_default(),
+            );
+        }
+        if let Some(audit) = &self.credential_audit {
+            planted.assert_absent_json(
+                "the credential audit record",
+                &serde_json::to_value(audit).unwrap_or_default(),
             );
         }
         for error in &self.errors {
@@ -983,6 +1023,12 @@ impl RefHost {
         &self.ciba
     }
 
+    /// The started engine, for a test that refreshes or inspects it.
+    #[must_use]
+    pub fn engine(&self) -> &PolicyEngine {
+        &self.engine
+    }
+
     /// The upstream stand-in and its request log.
     #[must_use]
     pub fn upstream(&self) -> &Upstream {
@@ -1074,6 +1120,7 @@ impl RefHost {
             issued_tokens: self.issued_tokens.clone(),
             denied_at: None,
             violation: None,
+            credential_audit: None,
             upstream: None,
             response: None,
             response_headers: BTreeMap::new(),
@@ -1154,7 +1201,7 @@ impl RefHost {
             )
             .await;
         wait_background(bg).await;
-        let pre = trace.keep(pre);
+        let mut pre = trace.keep(pre);
         if !pre.continue_processing {
             return deny(outcome, Stage::Request, pre.violation, trace);
         }
@@ -1171,6 +1218,22 @@ impl RefHost {
             Some(message) => rewrite_request(body, message),
             None => body,
         };
+
+        // Routed. Bind what the chosen candidate needs.
+        if let Some(plan) = pre.credential_plan.take() {
+            let bound = self
+                .engine
+                .bind_credential(plan, call.routing.clone(), trace.context())
+                .await;
+            trace.context = Some(bound.context_table);
+            outcome.credential_audit = Some(bound.audit);
+            match bound.outcome {
+                Ok(binding) => queued.bind(&binding),
+                Err(violation) => {
+                    return deny(outcome, Stage::Credential, Some(violation), trace);
+                },
+            }
+        }
 
         // The upstream.
         let forwarded = queued.forwarded(&inbound);

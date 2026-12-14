@@ -20,12 +20,15 @@
 use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use praxis_policy_core::http::HttpResponse;
 use praxis_policy_core::http_testing::FakeTransport;
 use praxis_policy_test_utils::capture::{self, CapturingRuntime};
-use praxis_policy_test_utils::fixtures::{CLIENT_SECRET, Fixture};
+use praxis_policy_test_utils::fixtures::{
+    CLIENT_SECRET, Fixture, ProviderKeys, ROUTED_CREDENTIAL, routed_to_openai,
+};
 use praxis_policy_test_utils::host::{Call, Outcome, RefHost, Stage};
 use praxis_policy_test_utils::idp::{
     self, CibaPoll, GATEWAY_AUDIENCE, Persona, TOKEN_EXCHANGE_URL,
@@ -972,6 +975,83 @@ fn concurrent_calls_from_one_subject_never_exceed_its_limit() {
             host.upstream().requests().len(),
             limit,
             "seed={}: the upstream saw exactly the allowed calls",
+            k.seed
+        );
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Provider credentials
+// -----------------------------------------------------------------------------
+
+/// Two Vault values alternating under a refresh loop.
+const ROTATING: [&str; 2] = ["sk-old-short", "sk-new-considerably-longer-than-before"];
+
+#[test]
+fn binds_during_a_refresh_loop_see_one_whole_value() {
+    let k = knobs("credential");
+    let runtime = capture::multi_thread(k.workers);
+    runtime.block_on(async {
+        let turn = Arc::new(AtomicU64::new(0));
+        let served = Arc::clone(&turn);
+        let rotating = FakeTransport::new().respond_with("/team-a/openai-provider", move |_| {
+            let at = usize::from(served.load(Ordering::Acquire) % 2 == 1);
+            let body = json!({ "data": { "data": { "token": ROTATING[at] } } });
+            Ok(HttpResponse::new(200, body.to_string().into()))
+        });
+        let host = RefHost::builder()
+            .transport(ProviderKeys::PLANTED.install(rotating, &[]))
+            .start(ROUTED_CREDENTIAL)
+            .await
+            .expect("the routed credential fixture starts");
+        let host = Arc::new(host);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let refresher = {
+            let (done, host, turn) = (Arc::clone(&done), Arc::clone(&host), Arc::clone(&turn));
+            tokio::spawn(async move {
+                while !done.load(Ordering::Acquire) {
+                    turn.fetch_add(1, Ordering::AcqRel);
+                    let report = host.engine().refresh_secrets().await;
+                    assert!(report.is_ok(), "the refresh reads every value");
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let tasks: Vec<_> = std::iter::repeat_with(|| Arc::clone(&host))
+            .take(k.tasks)
+            .map(|host| async move {
+                let mut seen = Vec::new();
+                for _ in 0..k.ops {
+                    let call = Call::new(Persona::Bob, "search_repos").routed(routed_to_openai());
+                    let out = host.call(call).await;
+                    assert!(out.allowed(), "{:?}", out.violation);
+                    let sent = out.upstream.expect("the upstream was called");
+                    seen.push(sent.headers["authorization"].clone());
+                }
+                seen
+            })
+            .collect();
+        let seen: Vec<String> = join_all(k.seed, tasks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        done.store(true, Ordering::Release);
+        refresher.await.expect("the refresher did not panic");
+
+        let whole = ROTATING.map(|key| format!("Bearer {key}"));
+        for value in &seen {
+            assert!(
+                whole.contains(value),
+                "seed={}: a bind sent neither value whole",
+                k.seed
+            );
+        }
+        let turns = turn.load(Ordering::Acquire);
+        assert!(
+            turns > 1,
+            "seed={}: the secret rotated {turns} times",
             k.seed
         );
     });

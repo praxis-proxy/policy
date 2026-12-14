@@ -19,6 +19,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Routed provider credentials.** A route can bind the credential of the
+  provider its router chose. `assertions.request.credential` maps the router's
+  Kubernetes Secret reference to a declared secret, limits it to named clusters,
+  and presents it as a bearer token or an API key. Routes opt in with `allow:`,
+  and `restrict: { allow_credentials: ... }` narrows the set per caller, for
+  example from a fetched subscription. An allow then carries
+  `PipelineResult::credential_plan`, which a host passes to the new
+  `PolicyEngine::bind_credential` once it has routed. The caller's
+  `authorization` and `x-api-key` never travel with a bound credential.
+
+- **`credential.bind` hook.** `credential_bind:` lists plugins to ask once the
+  provider is known, on `global:`, entity defaults, groups and routes. They see
+  names, never the key, and a `concurrent` step that fails refuses the request.
+
+- **`present:` on `secret.<name>` header entries.** `bearer` or
+  `{ api_key: <header> }` writes a static secret the way its provider expects,
+  removes the caller's credentials beside it, and denies when the secret cannot
+  be sent.
+
 - **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate

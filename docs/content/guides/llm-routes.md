@@ -193,6 +193,8 @@ llm.input.forced_tool not in data.approved_tools: deny`.
   provider aliases such as `max_completion_tokens` into the effective
   `llm.input.max_tokens` cap; preserve instruction roles and order.
 - Set `CompletionExtension` on `cmf.llm_output`.
+- Bind the [provider credential](provider-credentials.md) after routing, when
+  the decision carries a plan.
 - Carry history as CMF messages in `AgentExtension.conversation.history` if a
   history plugin is configured.
 
@@ -243,6 +245,8 @@ A model outside `gpt-4*` matches no route here, so none of this applies to it.
 
 ## Next
 
+- [Provider credentials](provider-credentials.md): give each request the key of
+  the provider that serves it.
 - [Extensions](../concepts/extensions.md): every namespace and the capability
   behind it.
 - [Common Message Format](../concepts/cmf.md): the message both hooks carry.

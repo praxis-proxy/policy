@@ -20,6 +20,7 @@ global:
     request:                 # toward the upstream, on a pre-phase hook
       headers: [...]
       strip: [...]
+      credential: {...}      # the routed provider's credential
     response:                # toward the client, on a post-phase hook
       headers: [...]
       strip: [...]
@@ -177,6 +178,34 @@ the store at the point of use rather than copied out once, a
 [rotation](configuration.md#the-secrets-block) reaches the wire on the next
 request after a refresh.
 
+#### Presenting a static secret
+
+`present:` writes the secret the way a provider expects it:
+
+```yaml
+secrets:
+  providers:
+    local: { kind: file, base_dir: /etc/ppe }
+  values:
+    openai_key: { provider: local, ref: openai.key }
+
+global:
+  assertions:
+    request:
+      headers:
+        - name: Authorization
+          from: secret.openai_key
+          present: bearer
+          allow_credential_target: true
+```
+
+`bearer` writes `Bearer <secret>` under `Authorization`. `{ api_key: <header> }`
+writes the bare secret under that header, which must be the entry's own `name`.
+Such an entry also removes the caller's `authorization` and `x-api-key`, so the
+two never travel together. A secret that is empty or cannot be a header value
+denies the request whatever `on_missing` says. `present:` needs a
+`secret.<name>` source.
+
 There is no capability that grants a plugin a read of this slot, and the
 artifact says so rather than naming one.
 
@@ -212,6 +241,41 @@ The two refusals carry different messages.
 
 The embedding host's response-phase HTTP view is tracked separately in
 `praxis-proxy/praxis#1367`; it does not change these assertion source rules.
+
+## Routed provider credentials
+
+`request.credential` binds the credential of the provider a router chose. The
+router names a reference. The block maps it to a declared secret, says which
+requests may use it, and says how it is written.
+[Provider credentials](../guides/provider-credentials.md) has the worked
+configuration and the denial codes.
+
+| Key | Meaning |
+|---|---|
+| `mapping:` | The table, one row per reference and secret |
+| `mapping[].ref` | The router's reference: `kubernetes_secret:` with `name`, `namespace` and `key` |
+| `mapping[].secret` | A `secrets.values` name |
+| `mapping[].clusters` | The clusters this secret may be sent to. At least one |
+| `mapping[].present` | `bearer`, or `{ api_key: <header> }` |
+| `allow:` | The secrets requests at this level may use |
+| `allow_uncredentialed:` | Whether a candidate that needs no credential may proceed. Default `false` |
+| `strip:` | More caller headers to remove on a route that opted in |
+
+The first level to declare `mapping:` owns it, and no other level may declare
+one. Declaring the table binds nothing. A route or a group opts in with
+`allow:`. Deeper levels can only narrow: an `allow:` naming a secret outside the
+inherited set fails the load, and so does `replace_inherited:` on a level that
+would drop an inherited credential. Policy can narrow further for one request
+with [`restrict: { allow_credentials: ... }`](../apl/restrict.md#provider-credentials).
+
+On a route that opted in, the caller's `authorization`, `x-api-key`, every
+header the table presents on and every `strip:` name are removed when the
+request is decided, whatever the verdict. The credential itself is set later,
+when the host binds it. A host that never binds forwards no credential at all.
+
+The secret is read when it is bound, so a refresh between the decision and the
+bind is picked up. A configuration reload in between is not: the request keeps
+the table and the steps it was decided on.
 
 ## The two removal mechanisms
 

@@ -191,8 +191,43 @@ routes:
           do: "result.content | redact"
 ```
 
+## Provider credentials
+
+An allow on a route that opted in to a [routed
+credential](provider-credentials.md) returns
+`PipelineResult::credential_plan`. A host that routes to providers must:
+
+1. **Keep the plan** with the request, and the context table. The plan cannot
+   be copied or inspected, only passed back.
+2. **Bind after routing.** Call `PolicyEngine::bind_credential` in the first
+   host hook that runs after the router publishes its choice, whichever phase
+   evaluated the policy.
+3. **Say what the router chose.** `CredentialSelector::credential` takes the
+   reference, whether the provider expects a bearer token or an API key, and the
+   cluster. Use `NotRequired` for a candidate that needs no credential and
+   `NoDecision` when nothing was published. Never infer one from a header the
+   caller can set.
+4. **Check the cluster.** Refuse when the router's cluster and the one the
+   request will be sent to differ. PPE compares names only.
+5. **Apply the removals, then set the header.** Apply them after every other
+   header change, and treat the value as a secret: redact it from logs, traces
+   and any response that echoes it.
+6. **Log the audit record**, on success and on denial. The engine does not log
+   it.
+7. **Render a denial** from its code and `details["http.status"]`. The violation
+   is safe to show a client; the audit record is not.
+
+Bind once per routing decision. A host that routes the request again, to a
+different provider, must evaluate it again and bind the new plan. Dropping a
+plan forwards no credential.
+
+Refuse a request whose router requires a credential when the decision carries no
+plan: its route did not opt in.
+
 ## Related pages
 
+- [Provider credentials](provider-credentials.md): the configuration behind the
+  plan, and its denial codes.
 - [Common Message Format](../concepts/cmf.md): message structure.
 - [CMF extensions and attributes](../concepts/cmf-extensions.md): attribute
   names and absent-value behavior.
