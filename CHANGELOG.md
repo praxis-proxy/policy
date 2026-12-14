@@ -23,10 +23,29 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate
   with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
-  last-good value for `max_stale_seconds` after a transient failure. A
+  last-good value for `max_stale_seconds` after a transient failure; a
+  definitive refusal, such as a 403, drops that value first. A
   per-source concurrency limit and rolling-window circuit breaker bound
   upstream load, and identical misses share one call. Callout audit events
   report the method, latency and retry count.
+
+- **Shared outbound callout TLS, tracing and metrics.** A `metadata/http`
+  source may name a host-owned `request.tls_profile`; its OAuth token request
+  uses the same profile. With the bundled transport, `TlsProfile` holds extra
+  trust roots and an optional mTLS identity and is bound to the HTTPS
+  destinations it may serve; an unknown profile, or one not bound to the
+  source or token endpoint, fails the load and is refused again before every
+  request. Pools are kept apart per profile, and `replace_tls_profiles`
+  rotates material. Hosts may opt in to W3C `traceparent` propagation with
+  `HyperTransport::with_trace_context_propagation()`; outbound spans inherit
+  the inbound sampled flag and `tracestate` is never sent.
+  `PolicyEngine::set_callout_observer` installs a `CalloutObserver`, and the
+  bundled `CalloutMetrics` keeps bounded per-source counters with Prometheus
+  text output. `InitExtensions::validate_http_request` lets a plugin check a
+  request against the host transport at load.
+  ([#256](https://github.com/praxis-proxy/policy/issues/256),
+  [#257](https://github.com/praxis-proxy/policy/issues/257),
+  [#260](https://github.com/praxis-proxy/policy/issues/260))
 
 - **Rate-limit headers on 429.** A `ratelimit/limitador` denial now carries
   Limitador's draft-03 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
@@ -69,6 +88,40 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `aid.notes` under `unmapped`.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Delegated token scheme for `delegator/oauth`.** `scheme_prefix` sets the
+  text the host writes before the minted token in `default_outbound_header`,
+  as `delegator/vault` already allows. It defaults to `"Bearer "`, so existing
+  configurations are unchanged; `""` sends the token bare, for headers such as
+  `X-Api-Key`. A prefix containing a control character fails the load, in
+  both `delegator/oauth` and `delegator/vault`.
+  ([#139](https://github.com/praxis-proxy/policy/issues/139))
+
+- **Delegation chain from the `act` claim.** A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver reads an RFC 8693 `act` claim, from the token
+  or the introspection answer, into the delegation chain, so
+  `delegation.depth`, `delegated`, `delegation.origin_subject_id`,
+  `delegation.actor_subject_id` and `delegation.age_seconds` carry real values
+  instead of being constant. The chain is taken as presented and its depth is
+  never capped. A malformed `act` (not an object, or naming no actor `sub`; JSON
+  `null` counts as absent), and a `client` or `caller_workload` credential that
+  carries `act`, is denied with `auth.mapping_failed` rather than passing as a
+  direct call. A `role: user` resolver that sets the subject replaces any chain
+  an earlier resolver left; `identity/api-key`, `identity/basic` and
+  `identity/kubernetes-token-review` clear it. `IdentityPayload::merge` and
+  `apply_to_extensions` bind the chain to the subject the same way: a payload
+  with a subject replaces the chain, clearing it when the subject has none. `delegation.depth` counts nested
+  `act` claims that RFC 8693 calls informational and only reflects what the
+  issuing STS nested, so treat a depth limit as best effort and enforce a hard
+  limit at the STS.
+
+- **Cached-input and reasoning token counts.** `TokenUsage` adds
+  `cached_input_tokens`, `reasoning_tokens` and `reasoning_in_output`, and the
+  completion slot writes `llm.output.tokens.cached_input` and
+  `llm.output.tokens.reasoning` (aliases `completion.tokens.cached_input` and
+  `completion.tokens.reasoning`) when the host reports them. An unreported
+  count leaves its key absent; a reported zero is written.
+  ([#413](https://github.com/praxis-proxy/policy/issues/413))
+
 ### Changed
 
 - **Breaking authentication config types.** `RouteIdentityConfig.steps` is a
@@ -88,10 +141,74 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   which `extract_http` now calls, so an authentication condition and an
   authorization rule read the same values. The keys and values are unchanged.
 
+- **Breaking for `audit/ocsf` record consumers:** records declare OCSF
+  `1.10.0`, and a signed record carries its signature at
+  `attestation_list[0].signatures[0].value` instead of
+  `unmapped.signature_b64`. The key id stays at `unmapped.signature_key_id`.
+  The signing rule is unchanged, and `sign::signature_value` reads either
+  location, so earlier records still verify.
+  ([#400](https://github.com/praxis-proxy/policy/issues/400))
+
+- **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
+  mode now fails to load, as every other identity resolver already does. In
+  `transform` a refused token, such as a bad signature or a malformed `act`,
+  was ignored and the request went on without that identity, making
+  authentication silently optional; the other modes could not fill the
+  identity at all. Migration: set `mode: sequential`, or omit `mode`.
+
+- **`oauth/introspection` requires an audience.** The `identity:` block must
+  list `audiences` or set the new `skip_audience_validation: true`, as
+  `identity/jwt` already requires; a block with neither, or both, fails to
+  load. Without an audience, a token the issuer minted for any other client was
+  accepted. Migration: add the audiences this service accepts, or set
+  `skip_audience_validation: true` for an issuer whose answers carry no `aud`.
+
 - **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
   `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
   and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
   so a caller can still retire the refused credential. Neither is retried.
+
+- **Breaking: `HttpRequestError` is `#[non_exhaustive]` and reports
+  attempts.** `Transport(HttpTransportError)` is now
+  `Transport { error, attempts }`, where `attempts` counts dispatched
+  attempts and is zero for a request refused before dispatch. Every transport
+  failure, retried or not, uses this one variant. New `transport_error()` and
+  `attempts()` accessors read it without matching. Migration: replace
+  `HttpRequestError::Transport(e)` patterns with
+  `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
+  values with `HttpRequestError::from(HttpTransportError)`.
+
+- **Breaking Rust API addition.** `RequestExtension` adds `trace_flags`, the
+  inbound W3C `trace-flags`. Struct literals must set it, or end with
+  `..Default::default()`.
+
+- **Breaking Rust API addition.** `OAuthDelegatorConfig` adds
+  `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
+  previous behaviour.
+  ([#139](https://github.com/praxis-proxy/policy/issues/139))
+
+- **Breaking Rust API addition.** `TokenUsage` adds `cached_input_tokens`,
+  `reasoning_tokens` and `reasoning_in_output`; struct literals must set them
+  or end with `..Default::default()`. Serialized usage without the new fields
+  still deserializes.
+  ([#413](https://github.com/praxis-proxy/policy/issues/413))
+
+### Fixed
+
+- **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
+  declares a `kid` now verifies tokens whose header names that `kid`; they
+  were denied as `auth.unknown_kid`. Tokens without a `kid` still verify, and
+  any other `kid` is still refused.
+  ([#190](https://github.com/praxis-proxy/policy/issues/190))
+
+- **API key file reloads.** The `identity/api-key` `file` provider now reads,
+  parses and publishes a reload under one lock, so two reloads straddling a
+  file replacement can no longer publish in reverse order and restore a revoked
+  key. The request-path reload runs on the blocking pool instead of the async
+  worker. After an idle period past `max_staleness_secs`, a burst of lookups
+  waits for the one in-flight reload, at most two seconds, rather than denying
+  as `auth.directory_unavailable` against the records it is about to replace.
+  ([#347](https://github.com/praxis-proxy/policy/issues/347))
 
 ## [0.8.0] - 2026-12-04
 

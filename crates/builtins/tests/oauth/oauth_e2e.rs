@@ -151,6 +151,14 @@ async fn build_manager_with_rules(
         json!(strict_response_validation);
     cfg.config.as_mut().expect("delegator config")["allowed_extra_scopes"] =
         json!(allowed_extra_scopes);
+    build_manager_with_config(http, cfg).await
+}
+
+/// An engine running a delegator built from `cfg`, wired to `http`.
+async fn build_manager_with_config(
+    http: &Arc<FakeTransport>,
+    cfg: PluginConfig,
+) -> Arc<PolicyEngine> {
     let delegator = OAuthDelegator::new(cfg.clone()).expect("delegator constructs");
     let mgr = Arc::new(PolicyEngine::default());
     mgr.register_handler_for_names::<TokenDelegateHook, _>(
@@ -325,6 +333,56 @@ async fn happy_path_mints_delegated_token() {
         sent.headers.contains_key("authorization"),
         "client credentials ride in the Authorization header"
     );
+}
+
+#[tokio::test]
+async fn the_configured_scheme_prefix_travels_with_the_minted_token() {
+    for (prefix, expected) in [
+        (None, "Bearer "),
+        (Some(""), ""),
+        (Some("token "), "token "),
+    ] {
+        let http = idp(
+            200,
+            &json!({
+                "access_token": "minted-downstream-jwt",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "expires_in": 300,
+                "scope": "read:compensation audit",
+            })
+            .to_string(),
+        );
+        let mut cfg = plugin_config(&token_endpoint());
+        let config = cfg.config.as_mut().expect("delegator config");
+        config["default_outbound_header"] = json!("X-Api-Key");
+        if let Some(prefix) = prefix {
+            config["scheme_prefix"] = json!(prefix);
+        }
+        let mgr = build_manager_with_config(&http, cfg).await;
+        let payload = build_payload(
+            "get_compensation",
+            "https://hr.example.com",
+            &["read:compensation"],
+        );
+
+        let result = invoke(&mgr, payload).await;
+        assert!(
+            result.continue_processing,
+            "{prefix:?}: {:?}",
+            result.violation
+        );
+        let minted = DelegationPayload::from_pipeline_result(&result).expect("a minted payload");
+        let token = minted.delegated_token.expect("a delegated token");
+        assert_eq!(
+            token.outbound_prefix, expected,
+            "configured prefix {prefix:?}"
+        );
+        assert_eq!(token.outbound_header, "X-Api-Key");
+        assert_eq!(
+            &*token.token, "minted-downstream-jwt",
+            "the prefix never enters the token bytes"
+        );
+    }
 }
 
 /// `IdP` returns a 400 with the standard `error` / `error_description`

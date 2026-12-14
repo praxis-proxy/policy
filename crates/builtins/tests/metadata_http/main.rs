@@ -26,7 +26,7 @@ use praxis_policy_core::error::PluginError;
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
     AcquiredFacts, Extensions, MetaExtension, MetadataCacheDisposition, MetadataOutcome,
-    SecurityExtension, SubjectExtension,
+    RequestExtension, SecurityExtension, SubjectExtension,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
@@ -38,6 +38,7 @@ use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
+use praxis_policy_core::metadata_callout::{CalloutMetrics, CalloutObserver};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::secrets::{
     SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
@@ -104,6 +105,129 @@ async fn documented_source_fetches_and_publishes_before_the_next_predicate() {
         request.url,
         "https://metadata.example/v1/accounts/check_account?resource=check_account"
     );
+}
+
+#[tokio::test]
+async fn engine_callouts_carry_trace_context_only_when_the_transport_opts_in() {
+    for propagate in [true, false] {
+        for (body, allowed) in [(r#"{"active":true}"#, true), (r#"{"active":false}"#, false)] {
+            let transport = if propagate {
+                FakeTransport::new().with_trace_context_propagation()
+            } else {
+                FakeTransport::new()
+            };
+            let http = Arc::new(transport.respond_with("/v1/accounts/", move |_| {
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", "application/json".parse().expect("header"));
+                Ok(HttpResponse::new(200, Bytes::from_static(body.as_bytes()))
+                    .with_headers(headers))
+            }));
+            let mut inbound = extensions();
+            inbound.request = Some(Arc::new(RequestExtension {
+                trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+                span_id: Some("fedcba9876543210".into()),
+                trace_flags: Some("01".into()),
+                ..Default::default()
+            }));
+
+            let result = evaluate(&engine(POLICY, &http).await, inbound).await;
+
+            assert_eq!(
+                result.continue_processing, allowed,
+                "propagate={propagate}: the fetched fact decides the route"
+            );
+            let request = http.last_request().expect("one outbound request");
+            let traceparent = request
+                .headers
+                .get("traceparent")
+                .map(|value| value.to_str().expect("ASCII"));
+            if propagate {
+                let traceparent = traceparent.expect("opted-in transport gets a traceparent");
+                assert!(
+                    traceparent.starts_with("00-0123456789abcdef0123456789abcdef-")
+                        && traceparent.ends_with("-01")
+                        && !traceparent.contains("-fedcba9876543210-"),
+                    "a sampled child of the inbound trace: {traceparent}"
+                );
+            } else {
+                assert_eq!(traceparent, None, "no trace context without opt-in");
+            }
+            assert!(
+                !request.headers.contains_key("tracestate"),
+                "tracestate is never sent"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn documented_tls_profile_is_authorized_and_unknown_profiles_fail_closed() {
+    #[derive(Debug, Default)]
+    struct ProfileTransport {
+        calls: AtomicUsize,
+        profile_was_used: AtomicBool,
+    }
+
+    #[async_trait]
+    impl HttpTransport for ProfileTransport {
+        fn validate_request(&self, request: &HttpRequest) -> Result<(), HttpTransportError> {
+            match request.tls_profile.as_deref() {
+                None => Ok(()),
+                Some("metadata-ca") if request.url.starts_with("https://metadata.example/") => {
+                    Ok(())
+                },
+                Some(profile) => Err(HttpTransportError::Rejected(format!(
+                    "TLS profile `{profile}` is not authorized for {}",
+                    request.url
+                ))),
+            }
+        }
+
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.profile_was_used.store(
+                request.tls_profile.as_deref() == Some("metadata-ca"),
+                Ordering::Relaxed,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().expect("header"));
+            Ok(
+                HttpResponse::new(200, Bytes::from_static(br#"{"active":true}"#))
+                    .with_headers(headers),
+            )
+        }
+    }
+
+    let documented_profile =
+        POLICY.replace("# tls_profile: metadata-ca", "tls_profile: metadata-ca");
+    let authorized_transport = Arc::new(ProfileTransport::default());
+    let authorized_engine = engine(&documented_profile, &authorized_transport).await;
+    let authorized = evaluate(&authorized_engine, extensions()).await;
+    assert!(authorized.continue_processing, "authorized profile is used");
+    assert_eq!(authorized_transport.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        authorized_transport
+            .profile_was_used
+            .load(Ordering::Relaxed)
+    );
+
+    let unknown_profile = documented_profile.replace("metadata-ca", "unknown-profile");
+    let denied_transport = Arc::new(ProfileTransport::default());
+    let error = try_engine(&unknown_profile, &denied_transport)
+        .await
+        .err()
+        .expect("an unknown profile must be refused at load");
+    assert!(error.contains("tls_profile"), "{error}");
+    assert_eq!(denied_transport.calls.load(Ordering::Relaxed), 0);
+
+    let unbound_destination =
+        documented_profile.replace("https://metadata.example", "https://other.example");
+    let error = try_engine(&unbound_destination, &denied_transport)
+        .await
+        .err()
+        .expect("a profile not bound to the destination must be refused at load");
+    assert!(error.contains("not authorized"), "{error}");
+    assert_eq!(denied_transport.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -203,6 +327,9 @@ plugins:
     let engine = Arc::new(PolicyEngine::default());
     engine.register_factory(KIND, Box::new(MetadataHttpFactory));
     assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+    let metrics = Arc::new(CalloutMetrics::default());
+    let observer: Arc<dyn CalloutObserver> = metrics.clone();
+    assert!(engine.set_callout_observer(observer));
     let transport: Arc<dyn HttpTransport> = http.clone();
     assert!(engine.set_http_transport(transport));
     engine
@@ -243,6 +370,11 @@ plugins:
         http.call_count(),
         4,
         "token, source 401, one token refresh, and one source retry"
+    );
+    assert_eq!(
+        metrics.snapshot_for("oauth_source").retries,
+        1,
+        "a shared-flight follower must not count the leader's retry again"
     );
     let requests = http.requests();
     let source_authorization: Vec<_> = requests
@@ -313,6 +445,130 @@ plugins:
         "recovery failed with {:?}",
         recovered.error_code()
     );
+}
+
+#[tokio::test]
+async fn failed_oauth_callout_metrics_keep_attempts_from_the_initial_401() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets.oauth_policy("");
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().expect("header"));
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"first-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .respond("/resource", 401, "{}", headers.clone())
+            .json(
+                "/token",
+                200,
+                r#"{"access_token":"second-token","token_type":"Bearer","expires_in":300}"#,
+            )
+            .fail("/resource", HttpTransportError::Timeout),
+    );
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(MetadataHttpFactory));
+    assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+    let metrics = Arc::new(CalloutMetrics::default());
+    let observer: Arc<dyn CalloutObserver> = metrics.clone();
+    assert!(engine.set_callout_observer(observer));
+    let transport: Arc<dyn HttpTransport> = http.clone();
+    assert!(engine.set_http_transport(transport));
+    engine
+        .load_config_yaml(&policy)
+        .expect("OAuth policy loads");
+    engine.initialize().await.expect("OAuth source initializes");
+
+    let (result, _background) = engine
+        .invoke_named::<MetadataFetchHook>(
+            "metadata.fetch",
+            MetadataFetchRequest::new(),
+            subject("alice"),
+            None,
+        )
+        .await;
+    let facts = MetadataFetchRequest::from_pipeline_result(&result)
+        .and_then(MetadataFetchRequest::facts)
+        .expect("failed source facts");
+    assert_eq!(facts.error_code(), Some("metadata.timeout"));
+    assert_eq!(http.call_count(), 6, "four source and two token attempts");
+    assert_eq!(
+        metrics.snapshot_for("account_status").retries,
+        3,
+        "one 401 followed by three connection attempts is four total attempts"
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_request_uses_the_source_tls_profile() {
+    #[derive(Debug)]
+    struct BoundProfile {
+        bound: &'static [&'static str],
+        inner: FakeTransport,
+    }
+
+    #[async_trait]
+    impl HttpTransport for BoundProfile {
+        fn validate_request(&self, request: &HttpRequest) -> Result<(), HttpTransportError> {
+            match request.tls_profile.as_deref() {
+                None => Ok(()),
+                Some("internal-ca")
+                    if self
+                        .bound
+                        .iter()
+                        .any(|origin| request.url.starts_with(origin)) =>
+                {
+                    Ok(())
+                },
+                Some(profile) => Err(HttpTransportError::Rejected(format!(
+                    "TLS profile `{profile}` is not authorized for {}",
+                    request.url
+                ))),
+            }
+        }
+
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            self.inner.execute(request).await
+        }
+    }
+
+    let secrets = SecretDir::new("token");
+    let policy = secrets.oauth_policy("").replace(
+        "url: https://metadata.example/resource }",
+        "url: https://metadata.example/resource, tls_profile: internal-ca }",
+    );
+    let both = Arc::new(BoundProfile {
+        bound: &["https://metadata.example/", "https://idp.example/"],
+        inner: FakeTransport::new()
+            .json("/token", 200, &oauth_token("token"))
+            .respond("/resource", 200, r#"{"active":true}"#, json_headers()),
+    });
+    let engine = try_engine(&policy, &both)
+        .await
+        .expect("a profile bound to both endpoints loads");
+    let facts = fetch(&engine, subject("alice")).await;
+    assert_eq!(facts.error_code(), None, "the source succeeds");
+    let requests = both.inner.requests();
+    assert_eq!(requests.len(), 2, "one token and one source request");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.tls_profile.as_deref() == Some("internal-ca")),
+        "the token request must carry the source profile: {requests:?}"
+    );
+
+    let source_only = Arc::new(BoundProfile {
+        bound: &["https://metadata.example/"],
+        inner: FakeTransport::new(),
+    });
+    let error = try_engine(&policy, &source_only)
+        .await
+        .err()
+        .expect("a profile not bound to the token endpoint must be refused at load");
+    assert!(error.contains("idp.example"), "{error}");
+    assert_eq!(source_only.inner.call_count(), 0);
 }
 
 #[tokio::test]
@@ -1329,6 +1585,96 @@ async fn a_lost_revalidation_refetches_with_the_current_token() {
     assert_eq!(
         refused_token_calls, 2,
         "only alice's first fetch and bob's refused call carry the first token"
+    );
+}
+
+/// A source that answered and refused has withdrawn the cached answer, so a
+/// later 5xx cannot serve it stale.
+#[tokio::test]
+async fn a_definitive_refusal_drops_the_answer_a_later_outage_would_serve() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 60
+";
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 403, "{}", json_headers())
+            .respond("/resource", 503, "{}", json_headers()),
+    );
+    let engine = engine(policy, &http).await;
+
+    let cached = fetch(&engine, subject("alice")).await;
+    assert_eq!(cached.value(), Some(&serde_json::json!({"active": true})));
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(refused.value(), None, "a 403 is not served stale");
+    let outage = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        outage.value(),
+        None,
+        "the answer the 403 withdrew is not served stale after it"
+    );
+    assert_eq!(http.call_count_for("/resource"), 3);
+}
+
+/// An accepted 401 is still a refusal, so it drops the earlier answer too.
+#[tokio::test]
+async fn an_accepted_401_drops_the_answer_a_later_outage_would_serve() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource }
+      response: { accepted_statuses: [401] }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 60
+";
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 401, r#"{"active":false}"#, json_headers())
+            .respond("/resource", 503, "{}", json_headers()),
+    );
+    let engine = engine(policy, &http).await;
+
+    fetch(&engine, subject("alice")).await;
+    let refused = fetch(&engine, subject("alice")).await;
+    assert_eq!(refused.value(), Some(&serde_json::json!({"active": false})));
+    let outage = fetch(&engine, subject("alice")).await;
+    assert_eq!(
+        outage.value(),
+        None,
+        "the answer the 401 withdrew is not served stale after it"
     );
 }
 

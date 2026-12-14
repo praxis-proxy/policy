@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+# praxis-policy-http-hyper-e2e: the bundled hyper transport against real TLS
+# servers, directly and through the engine.
+#
+# Runs only in the `make test` second pass. The one test target requires
+# `suite`, so the default pass builds nothing here and unifies neither
+# `http-hyper` nor a builtin into the facade. The facade's default features
+# select the RustCrypto backend, so `--features suite` builds on its own.
+
+[package]
+name = "praxis-policy-http-hyper-e2e"
+description = "PPE hyper transport TLS end-to-end tests."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+suite = ["praxis-policy/http-hyper", "praxis-policy/metadata-http"]
+
+[dev-dependencies]
+praxis-policy = { workspace = true }
+praxis-policy-core = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util"] }
+tokio-rustls = { workspace = true }
+
+[[test]]
+name = "tls_profiles"
+path = "tests/tls_profiles.rs"
+required-features = ["suite"]
+
+[lints]
+workspace = true

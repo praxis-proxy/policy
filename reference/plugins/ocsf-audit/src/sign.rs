@@ -242,11 +242,11 @@ pub fn fingerprint_value(canonical_bytes: &[u8]) -> String {
 ///
 /// 1. remove `attestation_list[0].fingerprint` and `.signatures` (the
 ///    schema's own exclusions);
-/// 2. remove `unmapped.signature_b64` / `unmapped.signature_key_id`: the
-///    signature bytes have no `digital_signature` home, so they ride in
-///    `unmapped`. Being derived from the hash, they cannot be hashed
-///    themselves. Drop `unmapped` entirely if this leaves it empty, since
-///    an empty object was never emitted before signing;
+/// 2. remove `unmapped.signature_key_id`, added after hashing because
+///    `digital_signature` has no key-id member, and
+///    `unmapped.signature_b64`, where records emitted under OCSF 1.9.0
+///    carry the signature bytes. Drop `unmapped` entirely if this leaves it
+///    empty, since an empty object was never emitted before signing;
 /// 3. canonicalize (JCS).
 ///
 /// Then `fingerprint_value(bytes)` must equal the attestation's
@@ -274,6 +274,18 @@ pub fn signing_input(event: &Value) -> Vec<u8> {
     canonical_bytes(&ev)
 }
 
+/// The base64 signature bytes of an emitted record.
+///
+/// Reads `attestation_list[0].signatures[0].value`, falling back to
+/// `unmapped.signature_b64` so records emitted under OCSF 1.9.0 still
+/// verify.
+pub fn signature_value(event: &Value) -> Option<&str> {
+    event
+        .pointer("/attestation_list/0/signatures/0/value")
+        .or_else(|| event.pointer("/unmapped/signature_b64"))
+        .and_then(Value::as_str)
+}
+
 /// DSSE payload type for an OCSF event's canonical bytes.
 pub const DSSE_PAYLOAD_TYPE: &str = "application/vnd.ocsf.event+json";
 
@@ -298,9 +310,9 @@ pub fn dsse_pae(payload: &[u8]) -> Vec<u8> {
 
 /// Result of signing: the detached signature bytes (base64 DER) and the
 /// OCSF `digital_signature` descriptor to embed in
-/// `attestation.signatures`. `key_id` (the JWKS `kid`) rides beside the
-/// bytes at `unmapped.signature_key_id` because the schema has no field
-/// for them.
+/// `attestation.signatures`, where the bytes go to `value`. `key_id` (the
+/// JWKS `kid`) rides at `unmapped.signature_key_id` because
+/// `digital_signature` has no key-id member.
 pub struct Signed {
     /// The DER signature, base64 (standard alphabet, padded).
     pub signature: String,

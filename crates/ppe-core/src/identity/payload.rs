@@ -351,6 +351,8 @@ impl IdentityPayload {
     ///
     /// A token `other` carried over for a slot it gave a different identity
     /// is dropped; see [`supply_inbound_token`](Self::supply_inbound_token).
+    /// A `subject` from `other` brings `other`'s `delegation` with it, even
+    /// when that is `None`, so a chain never outlives the subject it describes.
     pub fn merge(&mut self, other: IdentityPayload) {
         let after = Slots {
             subject: other.subject.as_ref().or(self.subject.as_ref()),
@@ -417,17 +419,19 @@ impl IdentityPayload {
     /// The field-by-field overlay [`merge`](Self::merge) applies.
     fn merge_fields(&mut self, other: IdentityPayload) {
         self.credential_declined |= other.credential_declined;
+        // The chain describes the subject it was read with, so a new subject
+        // brings its own chain, or none, and never inherits the earlier one.
         if other.subject.is_some() {
             self.subject = other.subject;
+            self.delegation = other.delegation;
+        } else if other.delegation.is_some() {
+            self.delegation = other.delegation;
         }
         if other.client.is_some() {
             self.client = other.client;
         }
         if other.caller_workload.is_some() {
             self.caller_workload = other.caller_workload;
-        }
-        if other.delegation.is_some() {
-            self.delegation = other.delegation;
         }
         if other.raw_credentials.is_some() {
             self.raw_credentials = other.raw_credentials;
@@ -477,8 +481,10 @@ impl IdentityPayload {
     ///   the payload. Wholesale rather than merged because handlers
     ///   produce the complete set of inbound tokens for this request;
     ///   the host's pre-invoke Extensions wouldn't normally carry one.
-    /// - **`delegation`** — replaced wholesale when populated.
-    ///   Initial chain from `act` claims in the inbound credential.
+    /// - **`delegation`**: bound to the subject. A payload with a subject
+    ///   replaces the chain, clearing it when the subject has none; without
+    ///   a subject, a populated chain replaces it. Initial chain from `act`
+    ///   claims in the inbound credential.
     ///
     /// Input fields on the payload (`raw_token`, `headers`, …) are
     /// **not** copied into Extensions — they're the resolver's
@@ -512,7 +518,11 @@ impl IdentityPayload {
             ext.raw_credentials = Some(Arc::new(rc.clone()));
         }
 
-        if let Some(d) = &self.delegation {
+        // A new subject brings its own chain or none: an earlier chain would
+        // describe someone else.
+        if self.subject.is_some() {
+            ext.delegation = self.delegation.clone().map(Arc::new);
+        } else if let Some(d) = &self.delegation {
             ext.delegation = Some(Arc::new(d.clone()));
         }
 
@@ -749,6 +759,72 @@ mod tests {
         base.merge(overlay);
         assert_eq!(base.subject.as_ref().unwrap().id.as_deref(), Some("alice"));
         assert!(base.caller_workload.is_some());
+    }
+
+    /// A subject carrying `chain`, as a resolver would leave it.
+    fn subject_with_chain(id: &str, chain: Option<&str>) -> IdentityPayload {
+        let mut payload = IdentityPayload::new("tok", TokenSource::Bearer);
+        payload.subject = Some(SubjectExtension {
+            id: Some(id.into()),
+            ..Default::default()
+        });
+        payload.delegation = chain.map(|actor| DelegationExtension {
+            delegated: true,
+            depth: 1,
+            actor_subject_id: Some(actor.into()),
+            origin_subject_id: Some(id.into()),
+            ..Default::default()
+        });
+        payload
+    }
+
+    #[test]
+    fn merging_a_direct_subject_clears_the_earlier_chain() {
+        let mut base = subject_with_chain("alice", Some("trusted-agent"));
+        base.merge(subject_with_chain("bob", None));
+        assert_eq!(base.subject.as_ref().unwrap().id.as_deref(), Some("bob"));
+        assert!(
+            base.delegation.is_none(),
+            "alice's chain must not describe bob"
+        );
+    }
+
+    #[test]
+    fn merging_without_a_subject_keeps_the_subject_and_its_chain() {
+        let mut base = subject_with_chain("alice", Some("trusted-agent"));
+        let mut overlay = IdentityPayload::new("tok", TokenSource::Bearer);
+        overlay.caller_workload = Some(WorkloadIdentity::default());
+        base.merge(overlay);
+        assert!(
+            base.delegation.is_some(),
+            "no new subject, so the chain stays"
+        );
+    }
+
+    #[test]
+    fn publishing_a_direct_subject_clears_the_earlier_chain() {
+        let earlier = subject_with_chain("alice", Some("trusted-agent"))
+            .apply_to_extensions(Extensions::default());
+        assert!(earlier.delegation.is_some());
+
+        let published = subject_with_chain("bob", None).apply_to_extensions(earlier);
+
+        assert!(
+            published.delegation.is_none(),
+            "alice's chain must not describe bob"
+        );
+    }
+
+    #[test]
+    fn publishing_without_a_subject_keeps_the_earlier_chain() {
+        let earlier = subject_with_chain("alice", Some("trusted-agent"))
+            .apply_to_extensions(Extensions::default());
+        let mut workload_only = IdentityPayload::new("tok", TokenSource::Bearer);
+        workload_only.caller_workload = Some(WorkloadIdentity::default());
+
+        let published = workload_only.apply_to_extensions(earlier);
+
+        assert!(published.delegation.is_some());
     }
 
     // -------------------------------------------------------------------------
