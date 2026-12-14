@@ -59,7 +59,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Synchronous engine without Tokio.** `PolicyEngine::initialize_blocking`,
   `invoke_blocking`, `invoke_named_blocking` and `shutdown_blocking` run the
   engine to completion on the calling thread. A build of `praxis-policy` with
-  `default-features = false` links no Tokio. It also drops the default crypto
+  `default-features = false` links no Tokio unless a selected builtin needs
+  it: `jwt`, `basic` and `metadata-http`, among others, enable `tokio`. It
+  also drops the default crypto
   backend, so select one: `features = ["crypto-rustcrypto"]`, or `fips` for a
   FIPS host. The plugin, PDP, session store and
   route interfaces are unchanged. On the calling thread, concurrent plugins and

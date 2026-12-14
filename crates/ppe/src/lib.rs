@@ -101,9 +101,9 @@
 //!
 //! With the default `tokio` feature, each call runs its plugins, PDPs and route
 //! branches on the Tokio runtime driving it. A host with no async runtime sets
-//! `default-features = false` (no Tokio is linked) and drives the same engine
-//! through the blocking methods, which run every call inline on the calling
-//! thread:
+//! `default-features = false` (no Tokio is linked unless a selected builtin
+//! needs it) and drives the same engine through the blocking methods, which
+//! run every call inline on the calling thread:
 //!
 //! ```
 //! use std::sync::Arc;

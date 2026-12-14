@@ -14,12 +14,13 @@ change which outcome a call reaches, in the cases listed under
 | Concurrent plugins, `parallel:` | Run concurrently | Run one at a time, in order |
 | Per-plugin and PDP timeouts | Cancel the call at its deadline | Checked when the call returns |
 | `fire_and_forget` plugins | Run detached, drained by `shutdown()` | Refused at `initialize` |
-| Tokio in the dependency graph | Yes | No |
 
 `tokio` is a default feature of `praxis-policy`, so a host that keeps the
 defaults gets Tokio mode, as before. A host that sets
 `default-features = false` gets caller-thread mode unless it also names
-`tokio`.
+`tokio` or selects a builtin that enables it (see [Builtins](#builtins)).
+Either way, the `*_blocking` methods run on the calling thread, even in a
+build that links Tokio.
 
 ## A synchronous host
 
@@ -183,8 +184,12 @@ engine does not enforce. A synchronous host that needs one runs
 ## Builtins
 
 Cedar, CEL, OPA, `api-key`, `oauth`, `oauth-introspection`,
-`elicitation-ciba` and the experimental quota build without Tokio. The
-builtins that do network or file I/O, refresh caches or renew sessions are
+`elicitation-ciba` and the experimental quota build without Tokio, and
+`make check-no-tokio` builds each of them alone to check it. On the calling
+thread, an `api-key` file reload that falls due runs inline and to
+completion, even past the two seconds a lookup waits for it under Tokio.
+
+The builtins that do network or file I/O, refresh caches or renew sessions are
 written against Tokio, and enabling one of them enables `tokio`:
 
 - `jwt` and `jwt-openssl-fips`
@@ -196,6 +201,13 @@ written against Tokio, and enabling one of them enables `tokio`:
 - `secrets-vault`
 - `experimental-ratelimit`
 - `http-hyper`
+
+These builtins also need a Tokio runtime to drive the call: linking Tokio
+does not give them one. On a thread without a runtime they can panic when
+they create a timer, for example `jwt` on a required JWKS refresh and
+`metadata-http` on a timed cache wait. The engine contains the panic and
+applies the step's `on_error` policy. A host that uses them awaits the async
+methods on a Tokio runtime.
 
 ## Migrating a manifest that disables defaults
 
