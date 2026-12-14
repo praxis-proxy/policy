@@ -156,6 +156,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
   values with `HttpRequestError::from(HttpTransportError)`.
 
+- **Breaking Rust API addition.** Routed provider credentials add public
+  fields, so struct literals must set them or end with `..Default::default()`
+  where the type has one: `credential_bind` on `GlobalConfig`, `PolicyGroup`
+  and `RouteEntry`; `credential` on `DirectionBlock` and `ResolvedContract`;
+  `present` on `HeaderEntry` and `ResolvedHeader`; `credential_constraint` on
+  `Extensions` and `OwnedExtensions`; `allow_credentials` on
+  `CandidateConstraint` and `RestrictSpec`. Exhaustive matches must handle
+  `RouteResolutionError::CredentialBindUnavailable` and the new `ConfigScope`
+  variants.
+
 - **Breaking Rust API addition.** `RequestExtension` adds `trace_flags`, the
   inbound W3C `trace-flags`. Struct literals must set it, or end with
   `..Default::default()`.

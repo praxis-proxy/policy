@@ -1021,8 +1021,9 @@ fn binds_during_a_refresh_loop_see_one_whole_value() {
         let tasks: Vec<_> = std::iter::repeat_with(|| Arc::clone(&host))
             .take(k.tasks)
             .map(|host| async move {
-                let mut seen = Vec::new();
-                for _ in 0..k.ops {
+                let mut seen: Vec<String> = Vec::new();
+                // Past `ops`, keep binding until a rotation was observed.
+                while seen.len() < k.ops || seen.iter().all(|value| *value == seen[0]) {
                     let call = Call::new(Persona::Bob, "search_repos").routed(routed_to_openai());
                     let out = host.call(call).await;
                     assert!(out.allowed(), "{:?}", out.violation);
@@ -1032,11 +1033,13 @@ fn binds_during_a_refresh_loop_see_one_whole_value() {
                 seen
             })
             .collect();
-        let seen: Vec<String> = join_all(k.seed, tasks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        let seen: Vec<String> =
+            tokio::time::timeout(std::time::Duration::from_secs(60), join_all(k.seed, tasks))
+                .await
+                .expect("every task observes a rotation")
+                .into_iter()
+                .flatten()
+                .collect();
         done.store(true, Ordering::Release);
         refresher.await.expect("the refresher did not panic");
 

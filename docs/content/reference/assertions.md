@@ -202,8 +202,8 @@ global:
 `bearer` writes `Bearer <secret>` under `Authorization`. `{ api_key: <header> }`
 writes the bare secret under that header, which must be the entry's own `name`.
 Such an entry also removes the caller's `authorization` and `x-api-key`, so the
-two never travel together. A secret that is empty or cannot be a header value
-denies the request whatever `on_missing` says. `present:` needs a
+two never travel together. A secret that is absent, blank or not a legal header
+value denies the request whatever `on_missing` says. `present:` needs a
 `secret.<name>` source.
 
 There is no capability that grants a plugin a read of this slot, and the
@@ -264,8 +264,9 @@ configuration and the denial codes.
 The first level to declare `mapping:` owns it, and no other level may declare
 one. Declaring the table binds nothing. A route or a group opts in with
 `allow:`. Deeper levels can only narrow: an `allow:` naming a secret outside the
-inherited set fails the load, and so does `replace_inherited:` on a level that
-would drop an inherited credential. Policy can narrow further for one request
+inherited set fails the load. `request: { replace_inherited: true }` replaces
+headers and `strip:`, not the credential, which stays in force. To give up what
+an outer level allowed, set `credential: { allow: [] }`. Policy can narrow further for one request
 with [`restrict: { allow_credentials: ... }`](../apl/restrict.md#provider-credentials).
 
 On a route that opted in, the caller's `authorization`, `x-api-key`, every
