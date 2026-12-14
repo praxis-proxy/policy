@@ -16,13 +16,59 @@ use futures::FutureExt as _;
 
 /// The clock every deadline in the engine is measured on.
 ///
-/// Tokio's clock under `tokio`, so a paused test runtime moves deadlines too.
-#[cfg(feature = "tokio")]
-pub type Instant = tokio::time::Instant;
+/// One type whichever features are on, so code that names it compiles the
+/// same when another dependency enables `tokio`. Under `tokio` it reads
+/// Tokio's clock, so a paused test runtime moves deadlines too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant(Clock);
 
-/// The clock every deadline in the engine is measured on.
+#[cfg(feature = "tokio")]
+type Clock = tokio::time::Instant;
 #[cfg(not(feature = "tokio"))]
-pub type Instant = std::time::Instant;
+type Clock = std::time::Instant;
+
+impl Instant {
+    /// The current instant.
+    #[must_use]
+    pub fn now() -> Self {
+        Self(Clock::now())
+    }
+
+    /// Time since this instant, zero if it is in the future.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    /// Time from `earlier` to this instant, zero if `earlier` is later.
+    #[must_use]
+    pub fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        self.0.saturating_duration_since(earlier.0)
+    }
+
+    /// This instant plus `duration`, or `None` past what the clock represents.
+    #[must_use]
+    pub fn checked_add(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_add(duration).map(Self)
+    }
+
+    #[cfg(feature = "tokio")]
+    const fn into_tokio(self) -> tokio::time::Instant {
+        self.0
+    }
+}
+
+impl std::ops::Add<Duration> for Instant {
+    type Output = Self;
+
+    /// # Panics
+    ///
+    /// When the result is past what the clock represents, as for
+    /// [`std::time::Instant`]; [`Instant::checked_add`] does not panic.
+    fn add(self, duration: Duration) -> Self {
+        Self(self.0 + duration)
+    }
+}
 
 /// Work that ended without producing its output.
 #[derive(Debug)]
@@ -108,7 +154,7 @@ pub async fn timeout<F: Future>(
             let Some(deadline) = start.checked_add(budget.saturating_add(extension())) else {
                 return Ok(future.await);
             };
-            if let Ok(output) = tokio::time::timeout_at(deadline, &mut future).await {
+            if let Ok(output) = tokio::time::timeout_at(deadline.into_tokio(), &mut future).await {
                 return Ok(output);
             }
             if start
