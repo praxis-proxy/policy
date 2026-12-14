@@ -41,6 +41,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   removes the caller's credentials beside it, and denies when the secret cannot
   be sent.
 
+- **Shared Redis rate-limit counters.** `ratelimit/limitador` defaults to
+  `storage: memory`. To share request counters across engines, enable the
+  `experimental-ratelimit-redis` feature, register the host's provider with
+  `RateLimitFactory::with_redis_provider`, and configure `storage: redis`
+  with the `check_persistent_ratelimit` capability.
+
 - **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate
@@ -243,6 +249,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   are written by `praxis_policy_core::identity::extract_request_attributes`,
   which `extract_http` now calls, so an authentication condition and an
   authorization rule read the same values. The keys and values are unchanged.
+
+- **Host API for rate limiting.** Hosts constructing `Extensions` with a
+  full struct literal must supply the new `check_persistent_ratelimit`
+  field. Hosts matching `Capability` exhaustively must handle
+  `Capability::CheckPersistentRatelimit`.
 
 - **Breaking for `audit/ocsf` record consumers:** records declare OCSF
   `1.10.0`, and a signed record carries its signature at
