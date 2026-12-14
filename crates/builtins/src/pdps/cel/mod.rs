@@ -92,6 +92,13 @@
 // compare explicitly (`has(role.reader) && role.reader`) so the result is
 // always a real boolean.
 //
+// # Conditions
+//
+// `when: { cel: "..." }` uses the same language over the same vocabulary, but
+// its value is the bare expression string and its result chooses whether steps
+// run rather than allowing or denying. Anything other than `true` or `false`
+// is an error, and `on_error: allow` does not change that.
+//
 // # CEL vs Cedar (which backend?)
 //
 // Reach for **cel** when the decision is a self-contained boolean
