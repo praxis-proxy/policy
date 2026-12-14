@@ -55,6 +55,10 @@ const AUTH_POLICY: &str =
 const CACHE_POLICY: &str =
     include_str!("../../../../docs/content/apl/metadata-http-cache.example.yaml");
 
+#[cfg(feature = "valkey")]
+const SHARED_CACHE_POLICY: &str =
+    include_str!("../../../../docs/content/apl/metadata-http-cache-shared.example.yaml");
+
 const AUTHENTICATED_POLICY: &str = r#"
 engine_settings:
   dispatch: policy
@@ -944,6 +948,431 @@ async fn documented_cache_serves_a_repeat_and_reports_how() {
         assert_eq!(disposition(&result), expected);
         assert_eq!(http.call_count(), calls);
     }
+    let result = evaluate(&engine, subject("alice")).await;
+    let facts = result
+        .modified_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.metadata.as_deref())
+        .and_then(|metadata| metadata.get("account_status"))
+        .expect("projected cache result");
+    assert_eq!(
+        facts.value(),
+        Some(&serde_json::json!({"active": true})),
+        "the example publishes only its selected response field"
+    );
+}
+
+#[tokio::test]
+async fn a_projection_can_make_an_oversized_response_cacheable() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace(
+            "projection: [/active]",
+            "projection: [/active]\n        max_string_bytes: 16384",
+        )
+        .replace(
+            "        max_entry_bytes: 1048576",
+            "        max_entry_bytes: 2048",
+        );
+    let padding = "x".repeat(15_000);
+    let response = serde_json::json!({
+        "active": true,
+        "large_a": padding,
+        "large_b": "y".repeat(15_000),
+        "large_c": "z".repeat(15_000),
+    })
+    .to_string();
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", move |_| Ok(json_response(&response))),
+    );
+    let engine = engine(&policy, &http).await;
+
+    for (expected, calls) in [
+        (MetadataCacheDisposition::Miss, 1),
+        (MetadataCacheDisposition::Hit, 1),
+    ] {
+        let result = evaluate(&engine, subject("alice")).await;
+        assert!(result.continue_processing, "{:?}", result.violation);
+        assert_eq!(disposition(&result), expected);
+        let facts = result
+            .modified_extensions
+            .as_ref()
+            .and_then(|extensions| extensions.metadata.as_deref())
+            .and_then(|metadata| metadata.get("account_status"))
+            .expect("source result");
+        assert_eq!(facts.value(), Some(&serde_json::json!({"active": true})));
+        assert_eq!(http.call_count(), calls);
+    }
+}
+
+#[tokio::test]
+async fn both_oversize_modes_are_visible_and_counted() {
+    let secrets = SecretDir::new("token");
+    let response = format!(r#"{{"active":true,"padding":"{}"}}"#, "x".repeat(2_000));
+
+    for (behavior, allowed, expected_code) in [
+        ("bypass_cache", true, None),
+        ("reject", false, Some("metadata.response_too_large")),
+    ] {
+        let policy = secrets
+            .policy_from(CACHE_POLICY)
+            .replace("projection: [/active]", "projection: [/active, /padding]")
+            .replace(
+                "        max_entry_bytes: 1048576",
+                "        max_entry_bytes: 1024",
+            )
+            .replace(
+                "on_oversize: bypass_cache",
+                &format!("on_oversize: {behavior}"),
+            );
+        let response = response.clone();
+        let http = Arc::new(
+            FakeTransport::new()
+                .respond_with("/v1/accounts/", move |_| Ok(json_response(&response))),
+        );
+        let metrics = Arc::new(CalloutMetrics::default());
+        let observer: Arc<dyn CalloutObserver> = metrics.clone();
+        let result = try_engine_with_observer(&policy, &http, Some(observer))
+            .await
+            .expect("oversize policy loads");
+
+        for expected_calls in 1..=2 {
+            let pipeline = evaluate(&result, subject("alice")).await;
+            assert_eq!(pipeline.continue_processing, allowed, "{behavior}");
+            if let Some(code) = expected_code {
+                assert_eq!(pipeline.violation.expect("reject mode denies").code, code);
+            } else {
+                assert_eq!(
+                    disposition(&pipeline),
+                    MetadataCacheDisposition::Oversize,
+                    "bypass mode publishes the full value with an explicit disposition"
+                );
+            }
+            assert_eq!(
+                http.call_count(),
+                expected_calls,
+                "{behavior} repeats the call"
+            );
+        }
+        assert_eq!(
+            metrics.snapshot_for("account_status").cache_oversize,
+            2,
+            "each oversize result reaches telemetry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_rejects_a_policy_read_outside_its_projection() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets.policy_from(CACHE_POLICY).replace(
+        "metadata.account_status.active",
+        "metadata.account_status.plan",
+    );
+    let error = load_error(&policy).await;
+    assert!(error.contains("projects no value"), "{error}");
+    assert!(error.contains("metadata.account_status.plan"), "{error}");
+}
+
+#[tokio::test]
+async fn load_rejects_a_parent_read_when_only_a_child_is_projected() {
+    let secrets = SecretDir::new("token");
+    let policy = secrets
+        .policy_from(CACHE_POLICY)
+        .replace("projection: [/active]", "projection: [/profile/name]")
+        .replace(
+            "metadata.account_status.active",
+            "metadata.account_status.profile",
+        );
+    let error = load_error(&policy).await;
+    assert!(error.contains("projects no value"), "{error}");
+    assert!(error.contains("metadata.account_status.profile"), "{error}");
+}
+
+#[cfg(feature = "valkey")]
+#[tokio::test]
+async fn shared_cache_failure_bypasses_without_publishing_partial_data() {
+    let secrets = SecretDir::new("token");
+    secrets.write_named("metadata-cache.hmac", &"h".repeat(64));
+    let policy = shared_store_policy(
+        &secrets,
+        "redis://127.0.0.1:1",
+        &format!("metadata:test:{}", uuid::Uuid::new_v4()),
+    )
+    .replace("tls: true", "tls: false")
+    .replace("connect_timeout_ms: 250", "connect_timeout_ms: 10")
+    .replace("command_timeout_ms: 500", "command_timeout_ms: 10");
+    let http = upstream("application/json", r#"{"active":true,"hidden":"value"}"#);
+    let engine = engine(&policy, &http).await;
+
+    for calls in 1..=2 {
+        let result = evaluate(&engine, subject("alice")).await;
+        assert!(
+            result.continue_processing,
+            "backend failure must fetch source data"
+        );
+        assert_eq!(disposition(&result), MetadataCacheDisposition::Disabled);
+        let facts = result
+            .modified_extensions
+            .as_ref()
+            .and_then(|extensions| extensions.metadata.as_deref())
+            .and_then(|metadata| metadata.get("account_status"))
+            .expect("complete source record");
+        assert_eq!(facts.value(), Some(&serde_json::json!({"active": true})));
+        assert_eq!(http.call_count(), calls);
+    }
+}
+
+#[cfg(feature = "valkey")]
+#[tokio::test]
+async fn documented_shared_cache_example_loads_without_a_backend_connection() {
+    let secrets = SecretDir::new("token");
+    secrets.write_named("metadata-cache.hmac", &"e".repeat(64));
+    let policy = shared_store_policy(
+        &secrets,
+        "rediss://valkey.example:6379",
+        &format!("metadata:example:{}", uuid::Uuid::new_v4()),
+    );
+    let http = upstream("application/json", r#"{"active":true}"#);
+    let _engine = engine(&policy, &http).await;
+    assert_eq!(http.call_count(), 0, "the example is only loaded");
+}
+
+#[cfg(feature = "valkey")]
+#[tokio::test]
+async fn shared_cache_backend_failure_still_enforces_oversize_reject() {
+    let secrets = SecretDir::new("token");
+    secrets.write_named("metadata-cache.hmac", &"h".repeat(64));
+    let policy = shared_store_policy(
+        &secrets,
+        "redis://127.0.0.1:1",
+        &format!("metadata:test:{}", uuid::Uuid::new_v4()),
+    )
+    .replace("tls: true", "tls: false")
+    .replace("connect_timeout_ms: 250", "connect_timeout_ms: 10")
+    .replace("command_timeout_ms: 500", "command_timeout_ms: 10")
+    .replace("projection: [/active]", "projection: [/active, /padding]")
+    .replace("max_entry_bytes: 1048576", "max_entry_bytes: 1024")
+    .replace("on_oversize: bypass_cache", "on_oversize: reject");
+    let body = serde_json::json!({"active": true, "padding": "x".repeat(2_000)}).to_string();
+    let http = Arc::new(
+        FakeTransport::new().respond_with("/v1/accounts/", move |_| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().expect("header"));
+            Ok(HttpResponse::new(200, Bytes::from(body.clone())).with_headers(headers))
+        }),
+    );
+    let engine = engine(&policy, &http).await;
+
+    let result = evaluate(&engine, subject("alice")).await;
+
+    assert!(!result.continue_processing);
+    assert_eq!(
+        result.violation.expect("oversize reject denies").code,
+        "metadata.response_too_large"
+    );
+    assert_eq!(http.call_count(), 1);
+}
+
+#[cfg(feature = "valkey")]
+#[tokio::test]
+#[ignore = "requires VALKEY_TEST_URL"]
+async fn shared_cache_is_shared_across_engines_and_separates_credentials_and_tenants() {
+    let Ok(endpoint) = std::env::var("VALKEY_TEST_URL") else {
+        assert_eq!(
+            std::env::var("VALKEY_TESTS_OPTIONAL").as_deref(),
+            Ok("1"),
+            "set VALKEY_TEST_URL or VALKEY_TESTS_OPTIONAL=1"
+        );
+        return;
+    };
+    let namespace = format!("metadata:test:{}", uuid::Uuid::new_v4());
+    let secrets = SecretDir::new("same-token");
+    secrets.write_named("metadata-cache.hmac", &"c".repeat(64));
+    let shared = shared_store_policy(&secrets, &endpoint, &namespace)
+        .replace(
+            "tenant:\n            invariant: true\n            reason: account identifiers are unique across tenants",
+            "tenant: meta.scope",
+        )
+        .replace("connect_timeout_ms: 250", "connect_timeout_ms: 5000")
+        .replace("command_timeout_ms: 500", "command_timeout_ms: 5000");
+    let first_http = upstream("application/json", r#"{"active":true}"#);
+    let second_http = upstream("application/json", r#"{"active":false}"#);
+    let first = engine(&shared, &first_http).await;
+    let second = engine(&shared, &second_http).await;
+
+    let scope = |principal: &str, tenant: &str| Extensions {
+        meta: Some(Arc::new(MetaExtension {
+            entity_type: Some("tool".to_owned()),
+            entity_name: Some("check_account".to_owned()),
+            scope: Some(tenant.to_owned()),
+            ..MetaExtension::default()
+        })),
+        ..subject(principal)
+    };
+    let miss = evaluate(&first, scope("alice", "acme")).await;
+    assert!(miss.continue_processing);
+    assert_eq!(disposition(&miss), MetadataCacheDisposition::Miss);
+    let cross_engine_hit = evaluate(&second, scope("alice", "acme")).await;
+    assert!(
+        cross_engine_hit.continue_processing,
+        "shared value must match miss"
+    );
+    assert_eq!(
+        disposition(&cross_engine_hit),
+        MetadataCacheDisposition::Hit
+    );
+    let miss_value = miss
+        .modified_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.metadata.as_deref())
+        .and_then(|metadata| metadata.get("account_status"))
+        .and_then(AcquiredFacts::value);
+    let hit_value = cross_engine_hit
+        .modified_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.metadata.as_deref())
+        .and_then(|metadata| metadata.get("account_status"))
+        .and_then(AcquiredFacts::value);
+    assert_eq!(miss_value, hit_value, "shared hit equals miss");
+    assert_eq!(first_http.call_count(), 1);
+    assert_eq!(second_http.call_count(), 0);
+
+    let principal_miss = evaluate(&second, scope("bob", "acme")).await;
+    assert!(!principal_miss.continue_processing);
+    assert_eq!(
+        second_http.call_count(),
+        1,
+        "the other principal required a source call"
+    );
+
+    let tenant_miss = evaluate(&second, scope("alice", "other-tenant")).await;
+    assert!(!tenant_miss.continue_processing);
+    assert_eq!(
+        second_http.call_count(),
+        2,
+        "the other tenant required a source call"
+    );
+
+    let bounded = shared.replace("max_entries: 10000", "max_entries: 2");
+    let bounded_first_http = upstream("application/json", r#"{"active":true}"#);
+    let bounded_second_http = upstream("application/json", r#"{"active":false}"#);
+    let bounded_first = engine(&bounded, &bounded_first_http).await;
+    let bounded_second = engine(&bounded, &bounded_second_http).await;
+    for principal in ["alice", "bob"] {
+        let result = evaluate(&bounded_first, scope(principal, "acme")).await;
+        assert!(result.continue_processing);
+        assert_eq!(disposition(&result), MetadataCacheDisposition::Miss);
+    }
+    assert_eq!(
+        disposition(&evaluate(&bounded_second, scope("alice", "acme")).await),
+        MetadataCacheDisposition::Hit,
+        "a shared lookup refreshes the LRU position"
+    );
+    assert!(
+        evaluate(&bounded_first, scope("charlie", "acme"))
+            .await
+            .continue_processing
+    );
+    let evicted = evaluate(&bounded_second, scope("bob", "acme")).await;
+    assert!(!evicted.continue_processing);
+    assert_eq!(
+        bounded_second_http.call_count(),
+        1,
+        "the least recent entry was evicted"
+    );
+
+    let expiring = shared.replace("ttl_seconds: 30", "ttl_seconds: 1");
+    let expiring_first_http = upstream("application/json", r#"{"active":true}"#);
+    let expiring_second_http = upstream("application/json", r#"{"active":false}"#);
+    let expiring_first = engine(&expiring, &expiring_first_http).await;
+    let expiring_second = engine(&expiring, &expiring_second_http).await;
+    assert!(
+        evaluate(&expiring_first, scope("alice", "acme"))
+            .await
+            .continue_processing
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let expired = evaluate(&expiring_second, scope("alice", "acme")).await;
+    assert!(!expired.continue_processing);
+    assert_eq!(
+        expiring_second_http.call_count(),
+        1,
+        "expiry refetches source"
+    );
+
+    let rotated = SecretDir::new("rotated-token");
+    rotated.write_named("metadata-cache.hmac", &"c".repeat(64));
+    let rotated_policy = shared_store_policy(&rotated, &endpoint, &namespace)
+        .replace(
+            "tenant:\n            invariant: true\n            reason: account identifiers are unique across tenants",
+            "tenant: meta.scope",
+        )
+        .replace("connect_timeout_ms: 250", "connect_timeout_ms: 5000")
+        .replace("command_timeout_ms: 500", "command_timeout_ms: 5000");
+    let rotated_http = upstream("application/json", r#"{"active":false}"#);
+    let rotated_engine = engine(&rotated_policy, &rotated_http).await;
+    let credential_miss = evaluate(&rotated_engine, scope("alice", "acme")).await;
+    assert!(!credential_miss.continue_processing);
+    assert_eq!(rotated_http.call_count(), 1);
+
+    let race_namespace = format!("metadata:race:{}", uuid::Uuid::new_v4());
+    let race_policy = shared_store_policy(&secrets, &endpoint, &race_namespace)
+        .replace("connect_timeout_ms: 250", "connect_timeout_ms: 5000")
+        .replace("command_timeout_ms: 500", "command_timeout_ms: 5000");
+    let warm_http = upstream("application/json", r#"{"active":true}"#);
+    let warm_engine = engine(&race_policy, &warm_http).await;
+    let warm = evaluate(&warm_engine, scope("carol", "acme")).await;
+    assert!(warm.continue_processing);
+    assert_eq!(disposition(&warm), MetadataCacheDisposition::Miss);
+
+    let gated = Arc::new(GatedTransport::new(
+        |_| true,
+        FakeTransport::new()
+            .respond_with("/v1/accounts/", |_| Ok(json_response(r#"{"active":true}"#))),
+    ));
+    let filling_engine = engine(&race_policy, &gated).await;
+    let filling = {
+        let filling_engine = Arc::clone(&filling_engine);
+        tokio::spawn(async move { evaluate(&filling_engine, subject("alice")).await })
+    };
+    gated.arrived.notified().await;
+
+    let refusing_http = Arc::new(FakeTransport::new().respond_with("/v1/accounts/", |_| {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().expect("header"));
+        Ok(HttpResponse::new(401, Bytes::from_static(b"{}")).with_headers(headers))
+    }));
+    let refusing_engine = engine(&race_policy, &refusing_http).await;
+    let refusal = evaluate(&refusing_engine, subject("bob")).await;
+    assert!(
+        !refusal.continue_processing,
+        "the source refused the credential"
+    );
+    assert_eq!(refusing_http.call_count(), 1);
+
+    gated.release.notify_one();
+    let completed_fill = filling.await.expect("fill task");
+    assert!(completed_fill.continue_processing);
+    assert_eq!(gated.inner.call_count(), 1);
+
+    let verify_http = upstream("application/json", r#"{"active":true}"#);
+    let verify_engine = engine(&race_policy, &verify_http).await;
+    for principal in ["carol", "alice"] {
+        let after_refusal = evaluate(&verify_engine, subject(principal)).await;
+        assert!(after_refusal.continue_processing);
+        assert_eq!(
+            disposition(&after_refusal),
+            MetadataCacheDisposition::Miss,
+            "refusal invalidates old shared hits and blocks pre-refusal fills"
+        );
+    }
+    assert_eq!(
+        verify_http.call_count(),
+        2,
+        "neither the previous entry nor the in-flight result was retained"
+    );
 }
 
 #[tokio::test]
@@ -1256,9 +1685,10 @@ async fn a_refused_credential_drops_what_it_fetched() {
 #[tokio::test]
 async fn an_oversized_refusal_still_drops_what_the_credential_fetched() {
     let secrets = SecretDir::new("token");
-    let policy = secrets
-        .policy_from(CACHE_POLICY)
-        .replace("      auth:", "        max_response_bytes: 64\n      auth:");
+    let policy = secrets.policy_from(CACHE_POLICY).replace(
+        "        method: GET",
+        "        method: GET\n        max_response_bytes: 64",
+    );
     for (status, calls) in [(200, 2), (401, 3)] {
         let http = Arc::new(
             FakeTransport::new().respond_with("/v1/accounts/", move |request| {
@@ -2032,7 +2462,7 @@ async fn an_etag_counts_against_the_cache_byte_limit() {
         .replace("max_bytes: 67108864", "max_bytes: 4096");
     for (length, kept) in [
         (8, MetadataCacheDisposition::Hit),
-        (8192, MetadataCacheDisposition::Miss),
+        (8192, MetadataCacheDisposition::Oversize),
     ] {
         let etag = format!("\"{}\"", "e".repeat(length));
         let http = Arc::new(
@@ -2160,7 +2590,11 @@ plugins:
     }
 
     fn write(&self, token: &str) {
-        std::fs::write(self.0.join("account-api.token"), token).expect("write the secret");
+        self.write_named("account-api.token", token);
+    }
+
+    fn write_named(&self, name: &str, value: &str) {
+        std::fs::write(self.0.join(name), value).expect("write the secret");
     }
 }
 
@@ -2235,6 +2669,14 @@ async fn try_engine<T: HttpTransport + 'static>(
     policy: &str,
     http: &Arc<T>,
 ) -> Result<Arc<PolicyEngine>, String> {
+    try_engine_with_observer(policy, http, None).await
+}
+
+async fn try_engine_with_observer<T: HttpTransport + 'static>(
+    policy: &str,
+    http: &Arc<T>,
+    observer: Option<Arc<dyn CalloutObserver>>,
+) -> Result<Arc<PolicyEngine>, String> {
     let engine = Arc::new(PolicyEngine::default());
     let mut providers = SecretProviderRegistry::with_builtin_backends();
     providers.register(Box::new(AliasedFactory));
@@ -2245,6 +2687,12 @@ async fn try_engine<T: HttpTransport + 'static>(
     engine.register_factory(KIND, Box::new(MetadataHttpFactory));
     engine.register_factory("test/identity", Box::new(ResolverFactory));
     register_apl(&engine, AplOptions::in_process());
+    if let Some(observer) = observer {
+        assert!(
+            engine.set_callout_observer(observer),
+            "the callout observer is installed before config load"
+        );
+    }
     let transport: Arc<dyn HttpTransport> = http.clone();
     assert!(
         engine.set_http_transport(transport),
@@ -2258,6 +2706,26 @@ async fn try_engine<T: HttpTransport + 'static>(
         .await
         .map_err(|error| error.to_string())?;
     Ok(engine)
+}
+
+#[cfg(feature = "valkey")]
+fn shared_store_policy(secrets: &SecretDir, endpoint: &str, namespace: &str) -> String {
+    let tls = endpoint.starts_with("rediss://");
+    let endpoint = serde_yaml::to_string(endpoint)
+        .expect("endpoint string")
+        .trim()
+        .to_owned();
+    secrets
+        .policy_from(SHARED_CACHE_POLICY)
+        .replace(
+            "endpoint: rediss://valkey.internal:6379",
+            &format!("endpoint: {endpoint}"),
+        )
+        .replace("tls: true", &format!("tls: {tls}"))
+        .replace(
+            "key_prefix: metadata:v1",
+            &format!("key_prefix: {namespace}"),
+        )
 }
 
 async fn evaluate(engine: &Arc<PolicyEngine>, extensions: Extensions) -> PipelineResult {

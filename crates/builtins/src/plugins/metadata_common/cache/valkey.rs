@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{TimeZone as _, Utc};
+use praxis_policy_core::extensions::{AcquiredFacts, MetadataCacheDisposition, MetadataOutcome};
+use redis::{AsyncCommands as _, Script};
+use serde::{Deserialize, Serialize};
+
+use super::config::CacheConfig;
+use super::key::CacheKey;
+use super::store::{CacheLookup, Departure, MetadataCacheStore, RefreshCandidate};
+use crate::plugins::metadata_common::response::ParsedResponse;
+use crate::plugins::metadata_common::{Fetched, ResponseCounts};
+use crate::session::valkey::connection::Valkey;
+use crate::session::valkey::{BuildError, ValkeyConfig};
+
+const INDEX_LUA: &str = "
+local function clean(now)
+  local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now, 'LIMIT', 0, 256)
+  for _, entry in ipairs(expired) do
+    local size = tonumber(redis.call('HGET', KEYS[4], entry) or '0')
+    redis.call('DEL', entry)
+    redis.call('HDEL', KEYS[4], entry)
+    redis.call('HDEL', KEYS[6], entry)
+    redis.call('ZREM', KEYS[2], entry)
+    redis.call('ZREM', KEYS[3], entry)
+    if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+  end
+end
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+clean(now)
+local value = redis.call('GET', KEYS[1])
+if not value then return {false, false} end
+local refusal_epoch = redis.call('HGET', KEYS[6], KEYS[1])
+local current_epoch = redis.call('GET', KEYS[7])
+if not refusal_epoch or not current_epoch or refusal_epoch ~= current_epoch then
+  local size = tonumber(redis.call('HGET', KEYS[4], KEYS[1]) or '0')
+  redis.call('DEL', KEYS[1])
+  redis.call('HDEL', KEYS[4], KEYS[1])
+  redis.call('HDEL', KEYS[6], KEYS[1])
+  redis.call('ZREM', KEYS[2], KEYS[1])
+  redis.call('ZREM', KEYS[3], KEYS[1])
+  if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+  return {false, false}
+end
+redis.call('ZADD', KEYS[2], now, KEYS[1])
+return {value, refusal_epoch}
+";
+
+const INSERT_LUA: &str = "
+local function clean(now)
+  local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now, 'LIMIT', 0, 256)
+  for _, entry in ipairs(expired) do
+    local size = tonumber(redis.call('HGET', KEYS[4], entry) or '0')
+    redis.call('DEL', entry)
+    redis.call('HDEL', KEYS[4], entry)
+    redis.call('HDEL', KEYS[6], entry)
+    redis.call('ZREM', KEYS[2], entry)
+    redis.call('ZREM', KEYS[3], entry)
+    if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+  end
+end
+local function remove(entry)
+  local size = tonumber(redis.call('HGET', KEYS[4], entry) or '0')
+  redis.call('DEL', entry)
+  redis.call('HDEL', KEYS[4], entry)
+  redis.call('HDEL', KEYS[6], entry)
+  redis.call('ZREM', KEYS[2], entry)
+  redis.call('ZREM', KEYS[3], entry)
+  if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+end
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+clean(now)
+if redis.call('GET', KEYS[7]) ~= ARGV[7] then return 0 end
+remove(KEYS[1])
+local payload_size = tonumber(ARGV[3])
+if payload_size > tonumber(ARGV[5]) then return -1 end
+local size = payload_size + 256
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('HSET', KEYS[4], KEYS[1], size)
+redis.call('HSET', KEYS[6], KEYS[1], ARGV[7])
+redis.call('ZADD', KEYS[2], now, KEYS[1])
+redis.call('ZADD', KEYS[3], now + tonumber(ARGV[2]), KEYS[1])
+redis.call('INCRBY', KEYS[5], size)
+while redis.call('ZCARD', KEYS[2]) > tonumber(ARGV[4])
+  or tonumber(redis.call('GET', KEYS[5]) or '0') > tonumber(ARGV[6]) do
+  local oldest = redis.call('ZRANGE', KEYS[2], 0, 0)
+  if #oldest == 0 then break end
+  remove(oldest[1])
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
+return 0
+";
+
+const REVALIDATE_LUA: &str = "
+local function clean(now)
+  local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now, 'LIMIT', 0, 256)
+  for _, entry in ipairs(expired) do
+    local size = tonumber(redis.call('HGET', KEYS[4], entry) or '0')
+    redis.call('DEL', entry)
+    redis.call('HDEL', KEYS[4], entry)
+    redis.call('HDEL', KEYS[6], entry)
+    redis.call('ZREM', KEYS[2], entry)
+    redis.call('ZREM', KEYS[3], entry)
+    if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+  end
+end
+local function remove(entry)
+  local size = tonumber(redis.call('HGET', KEYS[4], entry) or '0')
+  redis.call('DEL', entry)
+  redis.call('HDEL', KEYS[4], entry)
+  redis.call('HDEL', KEYS[6], entry)
+  redis.call('ZREM', KEYS[2], entry)
+  redis.call('ZREM', KEYS[3], entry)
+  if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+end
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+clean(now)
+if redis.call('GET', KEYS[7]) ~= ARGV[8]
+  or redis.call('HGET', KEYS[6], KEYS[1]) ~= ARGV[8]
+  or redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+remove(KEYS[1])
+local payload_size = tonumber(ARGV[4])
+if payload_size > tonumber(ARGV[6]) then return -1 end
+local size = payload_size + 256
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+redis.call('HSET', KEYS[4], KEYS[1], size)
+redis.call('HSET', KEYS[6], KEYS[1], ARGV[8])
+redis.call('ZADD', KEYS[2], now, KEYS[1])
+redis.call('ZADD', KEYS[3], now + tonumber(ARGV[3]), KEYS[1])
+redis.call('INCRBY', KEYS[5], size)
+while redis.call('ZCARD', KEYS[2]) > tonumber(ARGV[5])
+  or tonumber(redis.call('GET', KEYS[5]) or '0') > tonumber(ARGV[7]) do
+  local oldest = redis.call('ZRANGE', KEYS[2], 0, 0)
+  if #oldest == 0 then break end
+  remove(oldest[1])
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
+return 0
+";
+
+const REMOVE_LUA: &str = "
+local size = tonumber(redis.call('HGET', KEYS[4], KEYS[1]) or '0')
+redis.call('DEL', KEYS[1])
+redis.call('HDEL', KEYS[4], KEYS[1])
+redis.call('HDEL', KEYS[6], KEYS[1])
+redis.call('ZREM', KEYS[2], KEYS[1])
+redis.call('ZREM', KEYS[3], KEYS[1])
+if size > 0 then redis.call('DECRBY', KEYS[5], size) end
+return 1
+";
+
+const EPOCH_LUA: &str = "
+local epoch = redis.call('GET', KEYS[1])
+if not epoch then
+  redis.call('SET', KEYS[1], ARGV[1], 'NX')
+  epoch = redis.call('GET', KEYS[1])
+end
+return epoch
+";
+
+pub(super) struct ValkeyMetadataStore {
+    valkey: Valkey,
+    scripts: Scripts,
+    max_bytes: usize,
+    max_entries: usize,
+    max_entry_bytes: usize,
+    ttl: Duration,
+    max_stale: Duration,
+    respect_cache_control: bool,
+}
+
+struct Scripts {
+    lookup: Script,
+    insert: Script,
+    revalidate: Script,
+    remove: Script,
+    epoch: Script,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEntry {
+    accepted_status: u16,
+    counts: ResponseCounts,
+    etag: Option<String>,
+    facts: AcquiredFacts,
+    generation: Option<u64>,
+    kept_millis: i64,
+    max_age_millis: Option<u64>,
+    stale_millis: u64,
+    ttl_millis: u64,
+}
+
+impl ValkeyMetadataStore {
+    pub(super) fn new(config: &CacheConfig, namespace: &str) -> Result<Self, String> {
+        let raw = config
+            .store
+            .as_ref()
+            .ok_or_else(|| "missing `cache.store` configuration".to_owned())?;
+        let valkey_config = ValkeyConfig::from_value(raw)
+            .map_err(|error| format!("invalid metadata cache Valkey config: {error}"))?;
+        let prefix = raw
+            .get("key_prefix")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or("metadata:v1");
+        if prefix.trim().is_empty() {
+            return Err("`cache.store.key_prefix` must not be empty".to_owned());
+        }
+        let valkey = Valkey::new(&valkey_config, format!("{prefix}:{namespace}:")).map_err(
+            |error: BuildError| format!("invalid metadata cache Valkey config: {error}"),
+        )?;
+        Ok(Self {
+            valkey,
+            scripts: Scripts {
+                lookup: Script::new(INDEX_LUA),
+                insert: Script::new(INSERT_LUA),
+                revalidate: Script::new(REVALIDATE_LUA),
+                remove: Script::new(REMOVE_LUA),
+                epoch: Script::new(EPOCH_LUA),
+            },
+            max_bytes: config.max_bytes,
+            max_entries: config.max_entries,
+            max_entry_bytes: config.max_entry_bytes.min(config.max_bytes),
+            ttl: Duration::from_secs(config.ttl_seconds()),
+            max_stale: Duration::from_secs(config.max_stale_seconds),
+            respect_cache_control: config.respect_cache_control,
+        })
+    }
+
+    fn keys(&self, key: &CacheKey) -> [String; 7] {
+        [
+            self.valkey.key(&format!("entry:{}", key.hex())),
+            self.valkey.key("metadata-index:lru"),
+            self.valkey.key("metadata-index:expiry"),
+            self.valkey.key("metadata-index:sizes"),
+            self.valkey.key("metadata-index:bytes"),
+            self.valkey.key("metadata-index:refusal-epochs"),
+            self.valkey.key("metadata-index:refusal-epoch"),
+        ]
+    }
+
+    fn refusal_epoch_key(&self) -> String {
+        self.valkey.key("metadata-index:refusal-epoch")
+    }
+
+    async fn lookup_value(&self, key: &CacheKey) -> Result<Option<(Vec<u8>, u128)>, String> {
+        let keys = self.keys(key);
+        let mut conn = self.valkey.conn().await?;
+        let mut invocation = self.scripts.lookup.key(&keys[0]);
+        for key in &keys[1..] {
+            invocation.key(key);
+        }
+        let (value, refusal_epoch): (Option<Vec<u8>>, Option<String>) = self
+            .valkey
+            .timed("metadata cache lookup", invocation.invoke_async(&mut conn))
+            .await?;
+        match (value, refusal_epoch) {
+            (Some(value), Some(epoch)) => Ok(Some((
+                value,
+                epoch
+                    .parse()
+                    .map_err(|_error| "metadata cache refusal epoch is invalid".to_owned())?,
+            ))),
+            (None, None) => Ok(None),
+            _ => Err("metadata cache lookup returned an invalid record".to_owned()),
+        }
+    }
+
+    async fn insert_value(
+        &self,
+        key: &CacheKey,
+        value: &[u8],
+        retention: Duration,
+        refusal_epoch: u128,
+    ) -> Result<bool, String> {
+        let keys = self.keys(key);
+        let retention_ms = millis(retention)?;
+        let size = i64::try_from(value.len())
+            .map_err(|_error| "metadata cache entry exceeds Valkey's integer range".to_owned())?;
+        let mut conn = self.valkey.conn().await?;
+        let mut invocation = self.scripts.insert.key(&keys[0]);
+        for key in &keys[1..] {
+            invocation.key(key);
+        }
+        invocation
+            .arg(
+                std::str::from_utf8(value).map_err(|_error| {
+                    "metadata cache entry did not serialize as UTF-8".to_owned()
+                })?,
+            )
+            .arg(retention_ms)
+            .arg(size)
+            .arg(self.max_entries)
+            .arg(self.max_entry_bytes)
+            .arg(self.max_bytes)
+            .arg(refusal_epoch.to_string());
+        let result: i64 = self
+            .valkey
+            .timed("metadata cache insert", invocation.invoke_async(&mut conn))
+            .await?;
+        match result {
+            1 => Ok(true),
+            0 => Ok(false),
+            -1 => Err("serialized metadata cache entry exceeds its configured bound".to_owned()),
+            _ => Err("metadata cache insert returned an invalid result".to_owned()),
+        }
+    }
+
+    async fn remove_value(&self, key: &CacheKey) -> Result<(), String> {
+        let keys = self.keys(key);
+        let mut conn = self.valkey.conn().await?;
+        let mut invocation = self.scripts.remove.key(&keys[0]);
+        for key in &keys[1..] {
+            invocation.key(key);
+        }
+        let _: i64 = self
+            .valkey
+            .timed("metadata cache removal", invocation.invoke_async(&mut conn))
+            .await?;
+        Ok(())
+    }
+
+    fn encode(
+        &self,
+        response: &Fetched,
+        generation: Option<u64>,
+        kept_millis: i64,
+    ) -> Result<(Vec<u8>, Duration), String> {
+        let ttl = if self.respect_cache_control {
+            response
+                .max_age
+                .map_or(self.ttl, |max_age| self.ttl.min(max_age))
+        } else {
+            self.ttl
+        };
+        let facts = response
+            .response
+            .facts
+            .clone()
+            .with_cache(MetadataCacheDisposition::Disabled);
+        if facts.outcome() != MetadataOutcome::Success {
+            return Err("metadata cache accepts successful records only".to_owned());
+        }
+        let entry = StoredEntry {
+            accepted_status: response.accepted_status.as_u16(),
+            counts: response.response.counts,
+            etag: response.etag.clone(),
+            facts,
+            generation,
+            kept_millis,
+            max_age_millis: response
+                .max_age
+                .map(|duration| millis(duration).unwrap_or(u64::MAX)),
+            stale_millis: millis(self.max_stale)?,
+            ttl_millis: millis(ttl)?,
+        };
+        let value = serde_json::to_vec(&entry)
+            .map_err(|_error| "metadata cache entry could not be serialized".to_owned())?;
+        let retain_for = ttl.saturating_add(if response.etag.is_some() {
+            self.max_stale.max(Duration::from_secs(86_400))
+        } else {
+            self.max_stale
+        });
+        Ok((value, retain_for))
+    }
+
+    fn decode(key: &CacheKey, value: Vec<u8>, refusal_epoch: u128) -> Result<CacheLookup, String> {
+        let entry: StoredEntry = serde_json::from_slice(&value)
+            .map_err(|_error| "metadata cache entry is corrupt".to_owned())?;
+        if entry.facts.outcome() != MetadataOutcome::Success || entry.facts.validate().is_err() {
+            return Err("metadata cache entry is not a successful record".to_owned());
+        }
+        let status = http::StatusCode::from_u16(entry.accepted_status)
+            .map_err(|_error| "metadata cache entry has an invalid HTTP status".to_owned())?;
+        let kept_wall = Utc
+            .timestamp_millis_opt(entry.kept_millis)
+            .single()
+            .ok_or_else(|| "metadata cache entry has an invalid timestamp".to_owned())?;
+        let ttl = Duration::from_millis(entry.ttl_millis);
+        let stale_for = Duration::from_millis(entry.stale_millis);
+        let response = Arc::new(Fetched {
+            accepted_status: status,
+            response: ParsedResponse {
+                counts: entry.counts,
+                facts: entry.facts.with_cache(MetadataCacheDisposition::Disabled),
+            },
+            etag: entry.etag.clone(),
+            max_age: entry.max_age_millis.map(Duration::from_millis),
+            attempts: 0,
+            cache: MetadataCacheDisposition::Disabled,
+            breaker_transition: None,
+        });
+        let age = (Utc::now() - kept_wall).to_std().unwrap_or(Duration::ZERO);
+        if age < ttl {
+            return Ok(CacheLookup::Fresh(response));
+        }
+        if age >= ttl.saturating_add(stale_for) && entry.etag.is_none() {
+            return Ok(CacheLookup::Miss);
+        }
+        Ok(CacheLookup::NeedsRefresh(RefreshCandidate::from_shared(
+            *key,
+            response,
+            entry.etag,
+            entry.generation,
+            kept_wall,
+            ttl,
+            stale_for,
+            refusal_epoch,
+            Arc::new(value),
+        )))
+    }
+}
+
+#[async_trait::async_trait]
+impl MetadataCacheStore for ValkeyMetadataStore {
+    fn entry_sizes(
+        &self,
+        response: &Fetched,
+        generation: Option<u64>,
+    ) -> Result<(usize, usize), String> {
+        let (value, _) = self.encode(response, generation, Utc::now().timestamp_millis())?;
+        let total = value.len().saturating_add(256);
+        Ok((value.len(), total))
+    }
+
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
+    fn get(&self, _key: &CacheKey) -> Option<Arc<Fetched>> {
+        None
+    }
+
+    async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
+        match self.lookup_value(key).await? {
+            Some((value, refusal_epoch)) => match Self::decode(key, value, refusal_epoch) {
+                Ok(lookup) => Ok(lookup),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "praxis_policy::metadata_callout",
+                        error = %error,
+                        "discarding a corrupt shared metadata cache entry"
+                    );
+                    self.remove_value(key).await?;
+                    Ok(CacheLookup::Miss)
+                },
+            },
+            None => Ok(CacheLookup::Miss),
+        }
+    }
+
+    async fn depart(&self, generation: Option<u64>) -> Result<Departure, String> {
+        let key = self.refusal_epoch_key();
+        let mut conn = self.valkey.conn().await?;
+        let initial_epoch = new_epoch()?;
+        let mut invocation = self.scripts.epoch.key(&key);
+        invocation.arg(initial_epoch);
+        let refusal_epoch: String = self
+            .valkey
+            .timed(
+                "metadata cache departure",
+                invocation.invoke_async(&mut conn),
+            )
+            .await?;
+        let refusal_epoch = refusal_epoch
+            .parse()
+            .map_err(|_error| "metadata cache refusal epoch is invalid".to_owned())?;
+        Ok(Departure::shared(generation, refusal_epoch))
+    }
+
+    async fn insert(
+        &self,
+        key: CacheKey,
+        response: Arc<Fetched>,
+        departure: Departure,
+    ) -> Result<(), String> {
+        let kept_millis = Utc::now().timestamp_millis();
+        let (value, retain_for) = self.encode(&response, departure.generation(), kept_millis)?;
+        let refusal_epoch = departure
+            .shared_epoch()
+            .ok_or_else(|| "shared metadata departure has no refusal epoch".to_owned())?;
+        let _ = self
+            .insert_value(&key, &value, retain_for, refusal_epoch)
+            .await?;
+        Ok(())
+    }
+
+    async fn revalidate(
+        &self,
+        key: CacheKey,
+        candidate: &RefreshCandidate,
+        max_age: Option<Duration>,
+    ) -> Result<bool, String> {
+        if candidate.shared_key() != Some(key) {
+            return Ok(false);
+        }
+        let Some(expected) = candidate.shared_value() else {
+            return Ok(false);
+        };
+        let mut response = Fetched::clone(&candidate.response());
+        response.max_age = max_age.or(response.max_age);
+        response.etag = candidate.etag().map(str::to_owned);
+        let kept_millis = Utc::now().timestamp_millis();
+        let (value, retention) = self.encode(&response, candidate.generation(), kept_millis)?;
+        let keys = self.keys(&key);
+        let size = i64::try_from(value.len())
+            .map_err(|_error| "metadata cache entry exceeds Valkey's integer range".to_owned())?;
+        let mut conn = self.valkey.conn().await?;
+        let mut invocation = self.scripts.revalidate.key(&keys[0]);
+        for key in &keys[1..] {
+            invocation.key(key);
+        }
+        invocation
+            .arg(
+                std::str::from_utf8(expected)
+                    .map_err(|_error| "cached metadata record was not UTF-8".to_owned())?,
+            )
+            .arg(
+                std::str::from_utf8(&value).map_err(|_error| {
+                    "metadata cache entry did not serialize as UTF-8".to_owned()
+                })?,
+            )
+            .arg(millis(retention)?)
+            .arg(size)
+            .arg(self.max_entries)
+            .arg(self.max_entry_bytes)
+            .arg(self.max_bytes)
+            .arg(
+                candidate
+                    .shared_epoch()
+                    .ok_or_else(|| "shared metadata candidate has no refusal epoch".to_owned())?
+                    .to_string(),
+            );
+        let result: i64 = self
+            .valkey
+            .timed(
+                "metadata cache revalidation",
+                invocation.invoke_async(&mut conn),
+            )
+            .await?;
+        match result {
+            1 => Ok(true),
+            0 => Ok(false),
+            -1 => Err("serialized metadata cache entry exceeds its configured bound".to_owned()),
+            _ => Err("metadata cache revalidation returned an invalid result".to_owned()),
+        }
+    }
+
+    async fn stale(&self, candidate: &RefreshCandidate) -> Result<Option<Arc<Fetched>>, String> {
+        let Some(key) = candidate.shared_key() else {
+            return Ok(None);
+        };
+        let Some(expected) = candidate.shared_value() else {
+            return Ok(None);
+        };
+        let Some((current, refusal_epoch)) = self.lookup_value(&key).await? else {
+            return Ok(None);
+        };
+        if current != expected || Some(refusal_epoch) != candidate.shared_epoch() {
+            return Ok(None);
+        }
+        let kept_wall = candidate.kept_wall();
+        let age = (Utc::now() - kept_wall).to_std().unwrap_or(Duration::ZERO);
+        Ok((age < candidate.ttl().saturating_add(candidate.stale_for())
+            && !candidate.stale_for().is_zero())
+        .then(|| candidate.response()))
+    }
+
+    fn retire_before(&self, _next: u64) {
+        // Credential generations are part of every shared cache key, so a
+        // rotated generation cannot address entries from the previous one.
+    }
+
+    async fn refuse(&self, _generation: u64) -> Result<(), String> {
+        let key = self.refusal_epoch_key();
+        let mut conn = self.valkey.conn().await?;
+        let next_epoch = new_epoch()?;
+        let _: () = self
+            .valkey
+            .timed("metadata cache refusal", conn.set(&key, next_epoch))
+            .await?;
+        Ok(())
+    }
+
+    async fn forget(&self, key: &CacheKey) -> Result<(), String> {
+        self.remove_value(key).await
+    }
+}
+
+fn millis(duration: Duration) -> Result<u64, String> {
+    u64::try_from(duration.as_millis())
+        .map_err(|_error| "metadata cache duration exceeds Valkey's range".to_owned())
+}
+
+fn new_epoch() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    praxis_policy_core::crypto::random_bytes(&mut bytes)
+        .map_err(|_error| "metadata cache refusal epoch could not be generated".to_owned())?;
+    Ok(u128::from_be_bytes(bytes).to_string())
+}
+
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
+#[expect(clippy::expect_used, reason = "shared cache record tests")]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::plugins::metadata_common::cache::tests::cache_config;
+
+    #[test]
+    fn corrupt_or_invalid_shared_records_are_rejected() {
+        let key = CacheKey::test(1);
+        assert!(
+            ValkeyMetadataStore::decode(&key, b"not-json".to_vec(), 0).is_err(),
+            "corrupt bytes cannot become a cache hit"
+        );
+
+        let invalid = StoredEntry {
+            accepted_status: 200,
+            counts: ResponseCounts::default(),
+            etag: None,
+            facts: AcquiredFacts::error(
+                "metadata.upstream_error",
+                MetadataCacheDisposition::Disabled,
+            ),
+            generation: Some(0),
+            kept_millis: Utc::now().timestamp_millis(),
+            max_age_millis: None,
+            stale_millis: 0,
+            ttl_millis: 30_000,
+        };
+        assert!(
+            ValkeyMetadataStore::decode(&key, serde_json::to_vec(&invalid).expect("serialize"), 0)
+                .is_err(),
+            "error records cannot enter the success cache"
+        );
+    }
+
+    #[test]
+    fn valid_shared_records_restore_the_complete_projected_value() {
+        let key = CacheKey::test(2);
+        let entry = StoredEntry {
+            accepted_status: 200,
+            counts: ResponseCounts {
+                nodes: 3,
+                rejected_keys: 0,
+            },
+            etag: Some("\"v1\"".to_owned()),
+            facts: AcquiredFacts::success(
+                json!({"active": true}),
+                Utc::now(),
+                MetadataCacheDisposition::Disabled,
+            ),
+            generation: Some(0),
+            kept_millis: Utc::now().timestamp_millis(),
+            max_age_millis: None,
+            stale_millis: 0,
+            ttl_millis: 30_000,
+        };
+        let bytes = serde_json::to_vec(&entry).expect("serialize");
+        let response =
+            match ValkeyMetadataStore::decode(&key, bytes, 0).expect("valid cache record") {
+                CacheLookup::Fresh(response) => Some(response),
+                CacheLookup::Miss | CacheLookup::NeedsRefresh(_) => None,
+            }
+            .expect("fresh record should be a hit");
+        assert_eq!(
+            response.response.facts.value(),
+            Some(&json!({"active": true}))
+        );
+        assert_eq!(response.etag.as_deref(), Some("\"v1\""));
+    }
+
+    #[test]
+    fn serialized_size_over_the_entry_limit_is_reported_for_oversize_policy() {
+        let config = cache_config(&json!({
+            "max_entry_bytes": 16,
+            "store": {
+                "kind": "valkey",
+                "endpoint": "redis://127.0.0.1:6379",
+                "tls": false,
+                "hmac_secret": "metadata-cache-hmac"
+            }
+        }));
+        let store = ValkeyMetadataStore::new(&config, "test-namespace")
+            .expect("a lazy Valkey pool accepts the local endpoint");
+        let response = Fetched {
+            accepted_status: http::StatusCode::OK,
+            response: ParsedResponse {
+                counts: ResponseCounts::default(),
+                facts: AcquiredFacts::success(
+                    json!({"active": true}),
+                    Utc::now(),
+                    MetadataCacheDisposition::Disabled,
+                ),
+            },
+            etag: None,
+            max_age: None,
+            attempts: 1,
+            cache: MetadataCacheDisposition::Disabled,
+            breaker_transition: None,
+        };
+
+        let (entry_bytes, retained_bytes) = store
+            .entry_sizes(&response, Some(0))
+            .expect("size computation must leave policy to classify oversize");
+        assert!(entry_bytes > store.max_entry_bytes);
+        assert!(retained_bytes > entry_bytes);
+    }
+}

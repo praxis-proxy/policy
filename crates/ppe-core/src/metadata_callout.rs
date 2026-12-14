@@ -363,6 +363,7 @@ struct CalloutMetricCounters {
     cache_disabled: AtomicU64,
     cache_revalidated: AtomicU64,
     cache_stale: AtomicU64,
+    cache_oversize: AtomicU64,
     duration_le_10ms: AtomicU64,
     duration_le_50ms: AtomicU64,
     duration_le_100ms: AtomicU64,
@@ -407,6 +408,8 @@ pub struct CalloutMetricsSnapshot {
     pub cache_revalidated: u64,
     /// Number of stale cache serves.
     pub cache_stale: u64,
+    /// Number of complete responses bypassed because they exceeded the cache entry bound.
+    pub cache_oversize: u64,
     /// Callouts completed within each latency bucket, in milliseconds.
     pub duration_le_10ms: u64,
     /// Callouts completed in at most 50 milliseconds.
@@ -579,6 +582,7 @@ fn render_families(instances: &[(String, CalloutMetricsSnapshot)]) -> String {
             ("disabled", snapshot.cache_disabled),
             ("revalidated", snapshot.cache_revalidated),
             ("stale", snapshot.cache_stale),
+            ("oversize", snapshot.cache_oversize),
         ] {
             output.push_str(&format!(
                 "ppe_metadata_cache_total{{instance=\"{label}\",result=\"{result}\"}} {count}\n"
@@ -664,6 +668,9 @@ impl CalloutObserver for CalloutMetrics {
                 counters.cache_revalidated.fetch_add(1, Ordering::Relaxed)
             },
             MetadataCacheDisposition::Stale => counters.cache_stale.fetch_add(1, Ordering::Relaxed),
+            MetadataCacheDisposition::Oversize => {
+                counters.cache_oversize.fetch_add(1, Ordering::Relaxed)
+            },
         };
     }
 }
@@ -682,6 +689,7 @@ impl CalloutMetricCounters {
             cache_disabled: load(&self.cache_disabled),
             cache_revalidated: load(&self.cache_revalidated),
             cache_stale: load(&self.cache_stale),
+            cache_oversize: load(&self.cache_oversize),
             duration_le_10ms: load(&self.duration_le_10ms),
             duration_le_50ms: load(&self.duration_le_50ms),
             duration_le_100ms: load(&self.duration_le_100ms),
@@ -705,6 +713,7 @@ impl CalloutMetricsSnapshot {
         self.cache_disabled += other.cache_disabled;
         self.cache_revalidated += other.cache_revalidated;
         self.cache_stale += other.cache_stale;
+        self.cache_oversize += other.cache_oversize;
         self.duration_le_10ms += other.duration_le_10ms;
         self.duration_le_50ms += other.duration_le_50ms;
         self.duration_le_100ms += other.duration_le_100ms;
@@ -751,47 +760,58 @@ mod tests {
             MetadataCacheDisposition::Disabled,
         )
         .with_operation("GET", 1_001, 0);
+        let oversize = MetadataCalloutAuditEvent::success(
+            "source",
+            &authority,
+            MetadataCacheDisposition::Oversize,
+        )
+        .with_operation("GET", 5, 0);
         metrics.observe(&success);
         metrics.observe(&error);
         metrics.observe(&breaker_fast_fail);
         metrics.observe(&slow);
+        metrics.observe(&oversize);
         assert_eq!(
             metrics.snapshot(),
             CalloutMetricsSnapshot {
-                total: 4,
-                successes: 2,
+                total: 5,
+                successes: 3,
                 errors: 2,
-                duration_millis: 1_022,
+                duration_millis: 1_027,
                 retries: 3,
                 cache_hit: 1,
                 cache_miss: 1,
                 cache_disabled: 1,
                 cache_revalidated: 0,
                 cache_stale: 1,
-                duration_le_10ms: 2,
-                duration_le_50ms: 3,
-                duration_le_100ms: 3,
-                duration_le_250ms: 3,
-                duration_le_500ms: 3,
-                duration_le_1000ms: 3,
+                cache_oversize: 1,
+                duration_le_10ms: 3,
+                duration_le_50ms: 4,
+                duration_le_100ms: 4,
+                duration_le_250ms: 4,
+                duration_le_500ms: 4,
+                duration_le_1000ms: 4,
                 duration_over_1000ms: 1,
             }
         );
         let source_label = bounded_instance("source");
         let exposition = metrics.prometheus("source");
         assert!(exposition.contains(&format!(
-            "ppe_metadata_callout_total{{instance=\"{source_label}\",outcome=\"success\"}} 2"
+            "ppe_metadata_callout_total{{instance=\"{source_label}\",outcome=\"success\"}} 3"
         )));
         assert!(exposition.contains(&format!(
             "ppe_metadata_cache_total{{instance=\"{source_label}\",result=\"hit\"}} 1"
         )));
+        assert!(exposition.contains(&format!(
+            "ppe_metadata_cache_total{{instance=\"{source_label}\",result=\"oversize\"}} 1"
+        )));
         assert!(exposition.contains("ppe_metadata_callout_duration_seconds_bucket"));
-        assert!(exposition.contains("le=\"+Inf\"} 4"));
+        assert!(exposition.contains("le=\"+Inf\"} 5"));
         let other =
             MetadataCalloutAuditEvent::success("other", &authority, MetadataCacheDisposition::Miss)
                 .with_operation("GET", 4, 0);
         metrics.observe(&other);
-        assert_eq!(metrics.snapshot_for("source").total, 4);
+        assert_eq!(metrics.snapshot_for("source").total, 5);
         assert_eq!(metrics.snapshot_for("other").total, 1);
         let bounded = metrics.prometheus("tenant/with unsafe label and a very long suffix");
         let label = bounded

@@ -39,6 +39,8 @@ pub enum MetadataCacheDisposition {
     Revalidated,
     /// The acquisition used an explicitly permitted stale value.
     Stale,
+    /// The value was returned but exceeded the configured cache entry limit.
+    Oversize,
 }
 
 impl MetadataCacheDisposition {
@@ -51,6 +53,7 @@ impl MetadataCacheDisposition {
             Self::Hit => "hit",
             Self::Revalidated => "revalidated",
             Self::Stale => "stale",
+            Self::Oversize => "oversize",
         }
     }
 }
@@ -273,6 +276,21 @@ impl AcquiredFacts {
     pub const fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
+    }
+
+    /// Replace a successful value with a validated projection of that value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetadataInstallError`] when the selected value is outside
+    /// the metadata record's accepted shape or numeric domain.
+    pub fn with_projected_value(mut self, value: Value) -> Result<Self, MetadataInstallError> {
+        validate_keys(&value, true, false)?;
+        self.value = Some(value);
+        self.numbers_validated = false;
+        validate_record(&self)?;
+        self.numbers_validated = true;
+        Ok(self)
     }
 
     /// State how this evaluation obtained the record.
@@ -1704,6 +1722,7 @@ mod tests {
             (MetadataCacheDisposition::Hit, "hit"),
             (MetadataCacheDisposition::Revalidated, "revalidated"),
             (MetadataCacheDisposition::Stale, "stale"),
+            (MetadataCacheDisposition::Oversize, "oversize"),
         ] {
             assert_eq!(disposition.as_str(), spelling);
             assert_eq!(

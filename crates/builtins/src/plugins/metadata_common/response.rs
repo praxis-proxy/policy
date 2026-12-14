@@ -55,6 +55,10 @@ pub(crate) struct ResponseConfig {
     pub(crate) accepted_statuses: Vec<u16>,
     #[serde(default)]
     pub(crate) expose_status: bool,
+    /// JSON Pointer paths retained in the published value. An empty list
+    /// keeps the full response.
+    #[serde(default)]
+    pub(crate) projection: Vec<String>,
     #[serde(default = "default_max_depth")]
     pub(crate) max_depth: usize,
     #[serde(default = "default_max_nodes")]
@@ -71,6 +75,7 @@ impl Default for ResponseConfig {
             response_type: ResponseType::Json,
             accepted_statuses: Vec::new(),
             expose_status: false,
+            projection: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_nodes: DEFAULT_MAX_NODES,
             max_key_bytes: DEFAULT_MAX_KEY_BYTES,
@@ -79,7 +84,7 @@ impl Default for ResponseConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ParsedResponse {
     pub(crate) counts: ResponseCounts,
     pub(crate) facts: AcquiredFacts,
@@ -115,6 +120,7 @@ impl ResponseParser {
         if unique.len() != config.accepted_statuses.len() {
             return Err("`response.accepted_statuses` contains a duplicate status".to_owned());
         }
+        validate_projection(&config.projection)?;
         Ok(Self {
             config: config.clone(),
         })
@@ -138,6 +144,34 @@ impl ResponseParser {
             ResponseType::Json => self.parse_json(&response.body)?,
             ResponseType::Text => self.parse_text(&response.body)?,
         };
+        if !self.config.projection.is_empty() {
+            let value = parsed.facts.value().cloned().ok_or_else(bad_response)?;
+            let object_root = value.is_object();
+            let empty_root = match &value {
+                Value::Array(_) => Value::Array(Vec::new()),
+                Value::Object(_) => Value::Object(serde_json::Map::new()),
+                _ => Value::Null,
+            };
+            let view = match value {
+                Value::Object(fields) => Value::Object(fields),
+                other => Value::Object(serde_json::Map::from_iter([("value".to_owned(), other)])),
+            };
+            let projected = project(&view, &self.config.projection)
+                .ok_or_else(|| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
+            let projected = if object_root {
+                projected
+            } else {
+                projected
+                    .as_object()
+                    .and_then(|fields| fields.get("value"))
+                    .cloned()
+                    .unwrap_or(empty_root)
+            };
+            parsed.facts = parsed
+                .facts
+                .with_projected_value(projected)
+                .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
+        }
         if self.config.expose_status {
             parsed.facts = parsed.facts.with_status(response.status);
         }
@@ -195,6 +229,124 @@ impl ResponseParser {
             ),
         })
     }
+}
+
+fn validate_projection(paths: &[String]) -> Result<(), String> {
+    let mut unique = HashSet::new();
+    for path in paths {
+        if !path.starts_with('/')
+            || path == "/"
+            || path
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part.contains('~') && !valid_pointer_escapes(part))
+        {
+            return Err(format!(
+                "`response.projection` path `{path}` must be a nonempty JSON Pointer"
+            ));
+        }
+        if !unique.insert(path) {
+            return Err(format!("`response.projection` repeats `{path}`"));
+        }
+    }
+    for path in paths {
+        if paths.iter().any(|other| {
+            other != path
+                && (other.starts_with(&format!("{path}/"))
+                    || path.starts_with(&format!("{other}/")))
+        }) {
+            return Err(format!(
+                "`response.projection` paths cannot select both a value and its child: `{path}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_pointer_escapes(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    while let Some(character) = chars.next() {
+        if character == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn project(value: &Value, paths: &[String]) -> Option<Value> {
+    let mut selected = match value {
+        Value::Object(_) => Value::Object(serde_json::Map::new()),
+        Value::Array(_) => Value::Array(Vec::new()),
+        _ => return None,
+    };
+    for path in paths {
+        let segments: Vec<_> = path
+            .split('/')
+            .skip(1)
+            .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        if pointer(value, &segments).is_some() {
+            insert_projection(value, &segments, &mut selected)?;
+        }
+    }
+    Some(selected)
+}
+
+fn pointer<'a>(mut value: &'a Value, segments: &[String]) -> Option<&'a Value> {
+    for segment in segments {
+        value = match value {
+            Value::Object(fields) => fields.get(segment)?,
+            Value::Array(items) => items.get(array_index(segment)?)?,
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+fn insert_projection(source: &Value, segments: &[String], target: &mut Value) -> Option<()> {
+    let Some((segment, tail)) = segments.split_first() else {
+        *target = source.clone();
+        return Some(());
+    };
+    match source {
+        Value::Object(fields) => {
+            let child = fields.get(segment)?;
+            let target = target.as_object_mut()?;
+            let selected = target
+                .entry(segment.clone())
+                .or_insert_with(|| projection_container(child));
+            insert_projection(child, tail, selected)
+        },
+        Value::Array(items) => {
+            let index = array_index(segment)?;
+            let child = items.get(index)?;
+            let target = target.as_array_mut()?;
+            if target.len() <= index {
+                target.resize_with(index.saturating_add(1), || Value::Null);
+            }
+            let selected = target.get_mut(index)?;
+            if selected.is_null() && !child.is_null() {
+                *selected = projection_container(child);
+            }
+            insert_projection(child, tail, selected)
+        },
+        _ => None,
+    }
+}
+
+fn projection_container(value: &Value) -> Value {
+    match value {
+        Value::Object(_) => Value::Object(serde_json::Map::new()),
+        Value::Array(_) => Value::Array(Vec::new()),
+        _ => Value::Null,
+    }
+}
+
+fn array_index(segment: &str) -> Option<usize> {
+    if segment.is_empty() || (segment.len() > 1 && segment.starts_with('0')) {
+        return None;
+    }
+    segment.parse().ok()
 }
 
 fn validate_limit(name: &str, value: usize, hard: usize) -> Result<(), String> {
@@ -413,6 +565,117 @@ mod tests {
                 .facts;
             assert_eq!(facts.value(), Some(&expected));
             assert_eq!(facts.status(), None);
+        }
+    }
+
+    #[test]
+    fn projection_publishes_only_selected_paths_and_skips_missing_paths() {
+        let parser = ResponseParser::compile(&ResponseConfig {
+            projection: vec![
+                "/account/id".to_owned(),
+                "/roles".to_owned(),
+                "/missing".to_owned(),
+            ],
+            ..ResponseConfig::default()
+        })
+        .expect("valid JSON Pointers");
+        let parsed = parser
+            .parse(&response(
+                "application/json",
+                200,
+                r#"{"account":{"id":"a-17","secret":"hidden"},"roles":["reader"],"other":true}"#,
+            ))
+            .expect("projected response");
+        assert_eq!(
+            parsed.facts.value(),
+            Some(&json!({"account": {"id": "a-17"}, "roles": ["reader"]})),
+            "unselected data never enters the published record"
+        );
+    }
+
+    #[test]
+    fn projection_uses_the_value_leaf_for_non_object_roots() {
+        let parser = ResponseParser::compile(&ResponseConfig {
+            projection: vec!["/value".to_owned()],
+            ..ResponseConfig::default()
+        })
+        .expect("projection");
+        let parsed = parser
+            .parse(&response("application/json", 200, r#"["a", "b"]"#))
+            .expect("projected array root");
+        assert_eq!(parsed.facts.value(), Some(&json!(["a", "b"])));
+    }
+
+    #[test]
+    fn a_non_object_projection_keeps_the_framework_value_leaf() {
+        let parser = ResponseParser::compile(&ResponseConfig {
+            projection: vec!["/value/1/name".to_owned()],
+            ..ResponseConfig::default()
+        })
+        .expect("projection");
+        let parsed = parser
+            .parse(&response(
+                "application/json",
+                200,
+                r#"[{"name":"reader"},{"name":"writer","secret":"hidden"}]"#,
+            ))
+            .expect("projected array root");
+        assert_eq!(
+            parsed.facts.value(),
+            Some(&json!([null, {"name": "writer"}]))
+        );
+    }
+
+    #[test]
+    fn projection_selects_nested_array_elements_with_json_pointer_indices() {
+        let parser = ResponseParser::compile(&ResponseConfig {
+            projection: vec!["/roles/1/name".to_owned()],
+            ..ResponseConfig::default()
+        })
+        .expect("array index is a JSON Pointer segment");
+        let parsed = parser
+            .parse(&response(
+                "application/json",
+                200,
+                r#"{"roles":[{"name":"reader"},{"name":"writer","secret":"hidden"}]}"#,
+            ))
+            .expect("projected response");
+        assert_eq!(
+            parsed.facts.value(),
+            Some(&json!({"roles": [null, {"name": "writer"}]})),
+            "array positions remain stable while unselected fields are removed"
+        );
+    }
+
+    #[test]
+    fn projection_keeps_higher_array_indices_when_paths_are_out_of_order() {
+        let source = json!({"items": [{"name": "zero"}, {"name": "one"}, {"name": "two"}]});
+        let projected = project(
+            &source,
+            &["/items/2/name".to_owned(), "/items/0/name".to_owned()],
+        )
+        .expect("both selected paths exist");
+        assert_eq!(
+            projected,
+            json!({"items": [{"name": "zero"}, null, {"name": "two"}]})
+        );
+    }
+
+    #[test]
+    fn projection_paths_are_unambiguous_json_pointers() {
+        for paths in [
+            vec!["/account".to_owned(), "/account/id".to_owned()],
+            vec!["/a~2b".to_owned()],
+            vec!["/account".to_owned(), "/account".to_owned()],
+        ] {
+            assert!(
+                ResponseParser::compile(&ResponseConfig {
+                    projection: paths,
+                    ..ResponseConfig::default()
+                })
+                .is_err(),
+                "ambiguous projection paths fail at load"
+            );
         }
     }
 

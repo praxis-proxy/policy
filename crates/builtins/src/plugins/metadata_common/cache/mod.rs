@@ -7,6 +7,8 @@ pub(crate) mod config;
 mod flight;
 mod key;
 mod store;
+#[cfg(feature = "valkey")]
+mod valkey;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +19,7 @@ use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
 use tokio::time::Instant;
 
-use self::config::CacheConfig;
+use self::config::{CacheConfig, OversizeBehavior};
 pub(crate) use self::flight::FlightClaim;
 use self::flight::Flights;
 use self::key::KeySpec;
@@ -33,6 +35,9 @@ pub(crate) struct MetadataCache {
     flights: Flights,
     keys: KeySpec,
     store: Arc<dyn MetadataCacheStore>,
+    max_entry_bytes: usize,
+    max_bytes: usize,
+    on_oversize: OversizeBehavior,
 }
 
 impl MetadataCache {
@@ -52,16 +57,45 @@ impl MetadataCache {
                 "cache key does not cover a template reference"
             );
         }
+        let store: Arc<dyn MetadataCacheStore> = if config.store.is_some() {
+            #[cfg(feature = "valkey")]
+            {
+                Arc::new(valkey::ValkeyMetadataStore::new(
+                    config,
+                    &keys.shared_namespace()?,
+                )?)
+            }
+            #[cfg(not(feature = "valkey"))]
+            {
+                return Err("`cache.store.kind: valkey` requires the `valkey` feature".to_owned());
+            }
+        } else {
+            Arc::new(InProcessStore::new(config))
+        };
         Ok(Self {
             flights: Flights::default(),
             keys,
-            store: Arc::new(InProcessStore::new(config)),
+            store,
+            max_entry_bytes: config.max_entry_bytes.min(config.max_bytes),
+            max_bytes: config.max_bytes,
+            on_oversize: config.on_oversize,
         })
     }
 
     /// The key for one request, or `None` when it must not be cached.
-    pub(crate) fn key(&self, bag: &AttributeBag, generation: Option<u64>) -> Option<CacheKey> {
-        self.keys.derive(bag, generation)
+    pub(crate) fn key(
+        &self,
+        bag: &AttributeBag,
+        generation: Option<u64>,
+        shared_hmac_secret: Option<&str>,
+        credential_value: Option<&str>,
+    ) -> Option<CacheKey> {
+        self.keys
+            .derive(bag, generation, shared_hmac_secret, credential_value)
+    }
+
+    pub(crate) fn shared_hmac_secret(&self) -> Option<&str> {
+        self.keys.shared_hmac_secret()
     }
 
     /// How many template references this source's keys do not cover.
@@ -69,66 +103,103 @@ impl MetadataCache {
         u32::try_from(self.keys.exempt().len()).unwrap_or(u32::MAX)
     }
 
-    pub(crate) fn lookup(&self, key: &CacheKey) -> CacheLookup {
-        self.store.lookup(key)
+    pub(crate) async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
+        self.store.lookup(key).await
     }
 
     pub(crate) fn claim(&self, key: CacheKey, deadline: Option<Instant>) -> FlightClaim {
         self.flights.claim(key, deadline)
     }
 
-    pub(crate) fn departure(&self, generation: Option<u64>) -> Departure {
-        self.store.depart(generation)
+    pub(crate) async fn departure(&self, generation: Option<u64>) -> Option<Departure> {
+        match self.store.depart(generation).await {
+            Ok(departure) => Some(departure),
+            Err(error) => {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    error = %error,
+                    "metadata cache departure failed; bypassing this cache write"
+                );
+                None
+            },
+        }
     }
 
-    pub(crate) fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
+    pub(crate) async fn insert(
+        &self,
+        key: CacheKey,
+        response: Arc<Fetched>,
+        departure: Departure,
+    ) -> Result<(), String> {
         let mut canonical = Fetched::clone(&response);
         canonical.cache = MetadataCacheDisposition::Disabled;
         canonical.breaker_transition = None;
         canonical.attempts = 0;
-        self.store.insert(key, Arc::new(canonical), departure);
+        self.store.insert(key, Arc::new(canonical), departure).await
     }
 
-    pub(crate) fn revalidate(
+    pub(crate) fn is_oversize(
+        &self,
+        response: &Fetched,
+        generation: Option<u64>,
+    ) -> Result<bool, String> {
+        let (entry_bytes, retained_bytes) = self.store.entry_sizes(response, generation)?;
+        Ok(entry_bytes > self.max_entry_bytes || retained_bytes > self.max_bytes)
+    }
+
+    pub(crate) const fn oversize_behavior(&self) -> OversizeBehavior {
+        self.on_oversize
+    }
+
+    pub(crate) async fn revalidate(
         &self,
         key: CacheKey,
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
-    ) -> Option<Arc<Fetched>> {
-        if !self.store.revalidate(key, candidate, max_age) {
-            return None;
+    ) -> Result<Option<Arc<Fetched>>, String> {
+        if !self.store.revalidate(key, candidate, max_age).await? {
+            return Ok(None);
         }
         let mut fetched = Fetched::clone(&candidate.response());
         fetched.accepted_status = http::StatusCode::NOT_MODIFIED;
         fetched.cache = MetadataCacheDisposition::Revalidated;
-        Some(Arc::new(fetched))
+        Ok(Some(Arc::new(fetched)))
     }
 
-    pub(crate) fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
-        self.store.stale(candidate).map(|response| {
+    pub(crate) async fn stale(
+        &self,
+        candidate: &RefreshCandidate,
+    ) -> Result<Option<Arc<Fetched>>, String> {
+        Ok(self.store.stale(candidate).await?.map(|response| {
             let mut fetched = Fetched::clone(&response);
             fetched.cache = MetadataCacheDisposition::Stale;
             Arc::new(fetched)
-        })
+        }))
     }
 
     /// Drop the response under `key` after the source refused it outright.
-    pub(crate) fn forget(&self, key: &CacheKey) {
-        self.store.forget(key);
+    pub(crate) async fn forget(&self, key: &CacheKey) -> Result<(), String> {
+        self.store.forget(key).await
     }
 
-    pub(crate) fn invalidate_generation(&self, generation: u64) {
-        self.store.refuse(generation);
+    pub(crate) async fn invalidate_generation(&self, generation: u64) -> Result<(), String> {
+        self.store.refuse(generation).await
     }
 
     /// Drop what a refused credential fetched.
-    pub(crate) fn observe(
+    pub(crate) async fn observe(
         &self,
         generation: Option<u64>,
         result: &Result<Arc<Fetched>, CalloutFailure>,
     ) {
-        if let Some(generation) = generation.filter(|_| credential_refused(result)) {
-            self.store.refuse(generation);
+        if let Some(generation) = generation.filter(|_| credential_refused(result))
+            && let Err(error) = self.store.refuse(generation).await
+        {
+            tracing::warn!(
+                target: "praxis_policy::metadata_callout",
+                error = %error,
+                "metadata cache refusal epoch could not be advanced"
+            );
         }
     }
 }
@@ -171,7 +242,12 @@ pub(crate) mod tests {
         let cache = cache();
         let mut response = Fetched::clone(&fetched(json!(1)));
         response.cache = MetadataCacheDisposition::Miss;
-        cache.insert(key(1), Arc::new(response), cache.departure(Some(0)));
+        futures::executor::block_on(cache.insert(
+            key(1),
+            Arc::new(response),
+            departure(&cache, Some(0)),
+        ))
+        .expect("cache insert");
 
         let first = fresh(&cache, 1);
         let second = fresh(&cache, 1);
@@ -203,10 +279,15 @@ pub(crate) mod tests {
             (Ok(refusal), false),
         ] {
             let cache = cache();
-            cache.insert(key(1), fetched(json!(1)), cache.departure(Some(0)));
-            cache.observe(None, &result);
+            futures::executor::block_on(cache.insert(
+                key(1),
+                fetched(json!(1)),
+                departure(&cache, Some(0)),
+            ))
+            .expect("cache insert");
+            futures::executor::block_on(cache.observe(None, &result));
             assert!(cache.retains(&key(1)), "no generation identifies it");
-            cache.observe(Some(0), &result);
+            futures::executor::block_on(cache.observe(Some(0), &result));
             assert_eq!(cache.retains(&key(1)), kept, "{result:?}");
         }
     }
@@ -240,7 +321,7 @@ pub(crate) mod tests {
     }
 
     fn fresh(cache: &MetadataCache, id: u8) -> Arc<Fetched> {
-        match cache.lookup(&key(id)) {
+        match futures::executor::block_on(cache.lookup(&key(id))).expect("cache lookup") {
             CacheLookup::Fresh(response) => Some(response),
             CacheLookup::NeedsRefresh(_) | CacheLookup::Miss => None,
         }
@@ -249,6 +330,10 @@ pub(crate) mod tests {
 
     pub(super) const fn key(id: u8) -> CacheKey {
         CacheKey::test(id)
+    }
+
+    fn departure(cache: &MetadataCache, generation: Option<u64>) -> Departure {
+        futures::executor::block_on(cache.departure(generation)).expect("cache departure")
     }
 
     pub(crate) fn fetched(value: Value) -> Arc<Fetched> {

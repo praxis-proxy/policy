@@ -2005,6 +2005,7 @@ fn validate_metadata_fetch_sources(
             )
             .into());
         };
+        validate_metadata_projection_reads(location, route, &name, &effective)?;
         let on_error = effective.on_error.unwrap_or("fail");
         if !on_error.eq_ignore_ascii_case("fail") && !on_error.eq_ignore_ascii_case("ignore") {
             return Err(format!(
@@ -2036,6 +2037,65 @@ fn validate_metadata_fetch_sources(
             return Err(format!(
                 "{location}: metadata source `{name}` uses mode `{mode}`; fetch sources must use \
                  `sequential` so their AcquiredFacts result can be awaited and published"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata_projection_reads(
+    location: &str,
+    route: &CompiledRoute,
+    name: &str,
+    plugin: &EffectivePlugin<'_>,
+) -> Result<(), VisitorError> {
+    if plugin.kind != "metadata/http" {
+        return Ok(());
+    }
+    let Some(projection) = plugin
+        .config
+        .and_then(|config| config.get("response"))
+        .and_then(|response| response.get("projection"))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return Ok(());
+    };
+    let selected: Vec<&str> = projection
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("metadata.{name}.");
+    let instance_prefix = prefix.trim_end_matches('.');
+    for reference in crate::dispatch_plan::metadata_read_paths(route) {
+        if reference == "metadata" || reference == instance_prefix {
+            return Err(format!(
+                "{location}: metadata source `{name}` is projected, but policy reads the whole metadata record"
+            )
+            .into());
+        }
+        let Some(path) = reference.strip_prefix(&prefix) else {
+            continue;
+        };
+        if path.starts_with('$') || path.contains('[') || path.is_empty() {
+            continue;
+        }
+        let pointer = format!(
+            "/{}",
+            path.split('.')
+                .map(|segment| segment.replace('~', "~0").replace('/', "~1"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let covered = selected
+            .iter()
+            .any(|selected| pointer == *selected || pointer.starts_with(&format!("{selected}/")));
+        if !covered {
+            return Err(format!(
+                "{location}: metadata source `{name}` projects no value for policy read `{reference}`"
             )
             .into());
         }

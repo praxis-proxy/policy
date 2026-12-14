@@ -42,6 +42,7 @@ pub(super) struct MetadataHttp {
     observer: Arc<dyn CalloutObserver>,
     host_observer: OnceLock<Arc<dyn CalloutObserver>>,
     oauth_secret: OnceLock<SecretRef>,
+    cache_hmac_secret: OnceLock<SecretRef>,
     concurrency: Arc<Semaphore>,
     breaker: Arc<StdMutex<Breaker>>,
     oauth: Arc<StdMutex<OAuthState>>,
@@ -399,6 +400,7 @@ impl MetadataHttp {
             observer,
             host_observer: OnceLock::new(),
             oauth_secret: OnceLock::new(),
+            cache_hmac_secret: OnceLock::new(),
             concurrency: Arc::new(Semaphore::new(max_concurrency)),
             breaker: Arc::new(StdMutex::new(breaker)),
             oauth: Arc::new(StdMutex::new(OAuthState::default())),
@@ -420,9 +422,15 @@ impl MetadataHttp {
             Err(failure) => return Evaluation::uncached(Err(failure)),
         };
         let oauth_snapshot = self.oauth_secret.get().map(SecretRef::snapshot);
+        let cache_hmac_snapshot = self.cache_hmac_secret.get().map(SecretRef::snapshot);
         let generation = match (&self.compiled.auth, &snapshot, &oauth_snapshot) {
             (Some(auth), Some(snapshot), _) => auth.generation(snapshot),
             (_, _, Some(snapshot)) if snapshot.tracks_rotation() => Some(snapshot.generation()),
+            _ => None,
+        };
+        let credential_value = match (&self.compiled.auth, &snapshot, &oauth_snapshot) {
+            (Some(_), Some(snapshot), _) => Some(snapshot.value()),
+            (_, _, Some(snapshot)) => Some(snapshot.value()),
             _ => None,
         };
         // Before any lookup: a retained answer must not reach an evaluation that
@@ -438,33 +446,59 @@ impl MetadataHttp {
         if let Err(failure) = authorization {
             return Evaluation::uncached(Err(failure));
         }
-        let cached = self
-            .compiled
-            .cache
-            .as_ref()
-            .and_then(|cache| Some((cache, cache.key(&bag, generation)?)));
+        let cached = self.compiled.cache.as_ref().and_then(|cache| {
+            Some((
+                cache,
+                cache.key(
+                    &bag,
+                    generation,
+                    cache_hmac_snapshot.as_ref().map(SecretSnapshot::value),
+                    credential_value,
+                )?,
+            ))
+        });
         let Some((cache, key)) = cached else {
             let result = self
                 .fetch_uncached(&bag, snapshot.as_ref(), extensions, None, None, generation)
                 .await;
             if let Some(cache) = &self.compiled.cache {
-                cache.observe(generation, &result);
+                cache.observe(generation, &result).await;
             }
-            let disposition = result
-                .as_ref()
-                .map_or(MetadataCacheDisposition::Disabled, |fetched| fetched.cache);
+            let disposition = result.as_ref().map_or_else(
+                |failure| {
+                    failure
+                        .cache_disposition()
+                        .unwrap_or(MetadataCacheDisposition::Disabled)
+                },
+                |fetched| fetched.cache,
+            );
             return Evaluation {
                 cache: disposition,
                 result,
                 shared_flight: false,
             };
         };
-        if let CacheLookup::Fresh(response) = cache.lookup(&key) {
-            return Evaluation {
-                cache: MetadataCacheDisposition::Hit,
-                result: Ok(response),
-                shared_flight: false,
-            };
+        match cache.lookup(&key).await {
+            Ok(CacheLookup::Fresh(response)) => {
+                return Evaluation {
+                    cache: MetadataCacheDisposition::Hit,
+                    result: Ok(response),
+                    shared_flight: false,
+                };
+            },
+            Ok(CacheLookup::NeedsRefresh(_) | CacheLookup::Miss) => {},
+            Err(error) => {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    instance = %self.config.name,
+                    error = %error,
+                    "metadata cache lookup failed; bypassing the cache"
+                );
+                let result = self
+                    .fetch_uncached(&bag, snapshot.as_ref(), extensions, None, None, generation)
+                    .await;
+                return Evaluation::uncached(result);
+            },
         }
         let can_repeat = self.compiled.request.method() == RequestMethod::Get
             || self.compiled.request.retry_policy().retry_delivered;
@@ -500,8 +534,8 @@ impl MetadataHttp {
                 FlightClaim::Leader(leader) => {
                     // Read the entry again: an earlier leader may have refreshed
                     // it, or dropped it on a refusal, while this call waited.
-                    let candidate = match cache.lookup(&key) {
-                        CacheLookup::Fresh(response) => {
+                    let (candidate, effective_key) = match cache.lookup(&key).await {
+                        Ok(CacheLookup::Fresh(response)) => {
                             let result = Ok(response);
                             leader.complete(result.clone());
                             return Evaluation {
@@ -510,15 +544,24 @@ impl MetadataHttp {
                                 shared_flight: false,
                             };
                         },
-                        CacheLookup::NeedsRefresh(candidate) => Some(candidate),
-                        CacheLookup::Miss => None,
+                        Ok(CacheLookup::NeedsRefresh(candidate)) => (Some(candidate), Some(key)),
+                        Ok(CacheLookup::Miss) => (None, Some(key)),
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "praxis_policy::metadata_callout",
+                                instance = %self.config.name,
+                                error = %error,
+                                "metadata cache lookup failed; bypassing this cache write"
+                            );
+                            (None, None)
+                        },
                     };
                     let result = self
                         .fetch_uncached(
                             &bag,
                             snapshot.as_ref(),
                             extensions,
-                            Some(key),
+                            effective_key,
                             candidate,
                             generation,
                         )
@@ -528,9 +571,14 @@ impl MetadataHttp {
                 },
             }
         };
-        let disposition = result
-            .as_ref()
-            .map_or(MetadataCacheDisposition::Miss, |fetched| fetched.cache);
+        let disposition = result.as_ref().map_or_else(
+            |failure| {
+                failure
+                    .cache_disposition()
+                    .unwrap_or(MetadataCacheDisposition::Miss)
+            },
+            |fetched| fetched.cache,
+        );
         Evaluation {
             cache: disposition,
             result,
@@ -569,7 +617,7 @@ impl MetadataHttp {
         let Some((breaker, admission_transition)) =
             BreakerLease::acquire(&self.breaker, StdInstant::now())
         else {
-            if let Some(stale) = self.stale(candidate.as_ref()) {
+            if let Some(stale) = self.stale(candidate.as_ref()).await {
                 return Ok(stale);
             }
             return Err(CalloutFailure::new(MetadataCalloutErrorCode::CircuitOpen));
@@ -578,7 +626,7 @@ impl MetadataHttp {
             Ok(permit) => permit,
             Err(_error) => {
                 drop(breaker);
-                if let Some(stale) = self.stale(candidate.as_ref()) {
+                if let Some(stale) = self.stale(candidate.as_ref()).await {
                     return Ok(stale);
                 }
                 return Err(CalloutFailure::new(MetadataCalloutErrorCode::Overloaded));
@@ -592,11 +640,10 @@ impl MetadataHttp {
         let mut request = self.render_request(bag, snapshot, extensions, validator.as_deref())?;
         // Taken before any token, so a refusal of that token while it is in
         // use keeps the answer out of the cache.
-        let mut departure = self
-            .compiled
-            .cache
-            .as_ref()
-            .map(|cache| cache.departure(generation));
+        let mut departure = match self.compiled.cache.as_ref() {
+            Some(cache) => cache.departure(generation).await,
+            None => None,
+        };
         let mut sent_token = None;
         if self.is_oauth() {
             let token = self.oauth_token(extensions, None).await?;
@@ -617,7 +664,23 @@ impl MetadataHttp {
             && let (Some(cache), Some(key), Some(current)) =
                 (self.compiled.cache.as_ref(), cache_key, candidate.as_ref())
         {
-            revalidated = Some(cache.revalidate(key, current, not_modified.cache_max_age()));
+            revalidated = Some(
+                match cache
+                    .revalidate(key, current, not_modified.cache_max_age())
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "praxis_policy::metadata_callout",
+                            instance = %self.config.name,
+                            error = %error,
+                            "metadata cache revalidation failed; fetching a complete response"
+                        );
+                        None
+                    },
+                },
+            );
         }
         if let Some(None) = revalidated {
             tracing::debug!(
@@ -626,11 +689,10 @@ impl MetadataHttp {
                 "cached response changed during revalidation, fetching it again"
             );
             candidate = None;
-            departure = self
-                .compiled
-                .cache
-                .as_ref()
-                .map(|cache| cache.departure(generation));
+            departure = match self.compiled.cache.as_ref() {
+                Some(cache) => cache.departure(generation).await,
+                None => None,
+            };
             let mut refetch = self
                 .render_request(bag, snapshot, extensions, None)
                 .map_err(|failure| failure.with_attempts(attempts))?;
@@ -656,14 +718,13 @@ impl MetadataHttp {
         if sent_token.is_some() && is_unauthorized(&response) {
             let rejected = sent_token.as_ref().map(|token| token.generation);
             if let Some(token) = sent_token.as_ref() {
-                self.reject_oauth_token(token);
+                self.reject_oauth_token(token).await;
             }
             candidate = None;
-            departure = self
-                .compiled
-                .cache
-                .as_ref()
-                .map(|cache| cache.departure(generation));
+            departure = match self.compiled.cache.as_ref() {
+                Some(cache) => cache.departure(generation).await,
+                None => None,
+            };
             let token = self
                 .oauth_token(extensions, rejected)
                 .await
@@ -684,18 +745,21 @@ impl MetadataHttp {
                     .map_or_else(CalloutFailure::attempts, HttpResponse::attempts),
             );
             if is_unauthorized(&response) {
-                self.reject_oauth_token(&token);
+                self.reject_oauth_token(&token).await;
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
         }
         let mut result = match revalidated.flatten() {
             Some(fetched) => Ok(fetched),
-            None => self.process_response(response, cache_key, departure),
+            None => {
+                self.process_response(response, cache_key, departure, generation)
+                    .await
+            },
         };
         if !self.is_oauth()
             && let Some(cache) = &self.compiled.cache
         {
-            cache.observe(generation, &result);
+            cache.observe(generation, &result).await;
         }
         drop(permit);
         let completion_transition = breaker.finish(StdInstant::now(), breaker_outcome(&result));
@@ -719,11 +783,18 @@ impl MetadataHttp {
             && !stale_eligible(failure)
             && let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key.as_ref())
         {
-            cache.forget(key);
+            if let Err(error) = cache.forget(key).await {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    instance = %self.config.name,
+                    error = %error,
+                    "metadata cache invalidation failed after a source refusal"
+                );
+            }
             candidate = None;
         }
         if result.as_ref().is_err_and(stale_eligible)
-            && let Some(mut stale) = self.stale(candidate.as_ref())
+            && let Some(mut stale) = self.stale(candidate.as_ref()).await
         {
             let served = Arc::make_mut(&mut stale);
             served.breaker_transition = completion_transition.or(admission_transition);
@@ -748,11 +819,12 @@ impl MetadataHttp {
         Ok((bag, snapshot))
     }
 
-    fn process_response(
+    async fn process_response(
         &self,
         response: Result<HttpResponse, CalloutFailure>,
         cache_key: Option<CacheKey>,
         departure: Option<crate::plugins::metadata_common::cache::Departure>,
+        generation: Option<u64>,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let response = response?;
         if response.is_not_modified() {
@@ -768,7 +840,7 @@ impl MetadataHttp {
         let parsed = self.compiled.response.parse(&response)?;
         let accepted_status = StatusCode::from_u16(response.status)
             .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
-        let fetched = Arc::new(Fetched {
+        let mut fetched = Arc::new(Fetched {
             accepted_status,
             response: parsed,
             etag: response
@@ -784,23 +856,87 @@ impl MetadataHttp {
             },
             breaker_transition: None,
         });
-        if let (Some(cache), Some(key)) = (&self.compiled.cache, cache_key) {
+        if let Some(cache) = &self.compiled.cache {
             if accepted_status == StatusCode::UNAUTHORIZED {
                 // An accepted 401 is still a refusal: drop the earlier answer
                 // rather than keep it for a later outage to serve stale.
-                cache.forget(&key);
-            } else if let Some(departure) = departure {
-                cache.insert(key, Arc::clone(&fetched), departure);
+                if let Some(key) = cache_key
+                    && let Err(error) = cache.forget(&key).await
+                {
+                    tracing::warn!(
+                        target: "praxis_policy::metadata_callout",
+                        instance = %self.config.name,
+                        error = %error,
+                        "metadata cache invalidation failed after an authorization refusal"
+                    );
+                }
+            } else {
+                let oversize = match cache.is_oversize(&fetched, generation) {
+                    Ok(oversize) => oversize,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "praxis_policy::metadata_callout",
+                            instance = %self.config.name,
+                            error = %error,
+                            "metadata cache could not size the record; bypassing the cache"
+                        );
+                        Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Disabled;
+                        false
+                    },
+                };
+                if oversize {
+                    if let Some(key) = cache_key
+                        && let Err(error) = cache.forget(&key).await
+                    {
+                        tracing::warn!(
+                            target: "praxis_policy::metadata_callout",
+                            instance = %self.config.name,
+                            error = %error,
+                            "metadata cache invalidation failed after an oversized response"
+                        );
+                    }
+                    if cache.oversize_behavior()
+                        == crate::plugins::metadata_common::cache::config::OversizeBehavior::Reject
+                    {
+                        return Err(CalloutFailure::new(
+                            MetadataCalloutErrorCode::ResponseTooLarge,
+                        )
+                        .with_status(response.status)
+                        .with_cache_disposition(MetadataCacheDisposition::Oversize));
+                    }
+                    Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Oversize;
+                } else if Arc::make_mut(&mut fetched).cache != MetadataCacheDisposition::Disabled
+                    && let Some(key) = cache_key
+                    && let Some(departure) = departure
+                    && let Err(error) = cache.insert(key, Arc::clone(&fetched), departure).await
+                {
+                    tracing::warn!(
+                        target: "praxis_policy::metadata_callout",
+                        instance = %self.config.name,
+                        error = %error,
+                        "metadata cache insertion failed; returning the complete response"
+                    );
+                    Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Disabled;
+                }
             }
         }
         Ok(fetched)
     }
 
-    fn stale(&self, candidate: Option<&RefreshCandidate>) -> Option<Arc<Fetched>> {
-        self.compiled
-            .cache
-            .as_ref()
-            .and_then(|cache| candidate.and_then(|candidate| cache.stale(candidate)))
+    async fn stale(&self, candidate: Option<&RefreshCandidate>) -> Option<Arc<Fetched>> {
+        let (cache, candidate) = self.compiled.cache.as_ref().zip(candidate)?;
+        match cache.stale(candidate).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    instance = %self.config.name,
+                    error = %error,
+                    "metadata cache stale lookup failed; not serving a retained value"
+                );
+                None
+            },
+        }
     }
 
     fn is_oauth(&self) -> bool {
@@ -959,7 +1095,7 @@ impl MetadataHttp {
         Ok(())
     }
 
-    fn reject_oauth_token(&self, rejected: &CachedToken) {
+    async fn reject_oauth_token(&self, rejected: &CachedToken) {
         let invalidated = self
             .oauth
             .lock()
@@ -967,8 +1103,17 @@ impl MetadataHttp {
             .token
             .take_if(|token| token.generation == rejected.generation)
             .map(|token| token.secret_generation);
-        if let Some(cache) = &self.compiled.cache {
-            cache.invalidate_generation(invalidated.unwrap_or(rejected.secret_generation));
+        if let Some(cache) = &self.compiled.cache
+            && let Err(error) = cache
+                .invalidate_generation(invalidated.unwrap_or(rejected.secret_generation))
+                .await
+        {
+            tracing::warn!(
+                target: "praxis_policy::metadata_callout",
+                instance = %self.config.name,
+                error = %error,
+                "metadata cache refusal epoch could not be advanced"
+            );
         }
     }
 
@@ -1074,7 +1219,21 @@ impl Plugin for MetadataHttp {
                 message: format!("metadata/http plugin `{}` {error}", self.config.name),
             }
             .boxed()
-        })
+        })?;
+        if let Some(name) = self
+            .compiled
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.shared_hmac_secret())
+        {
+            let secret = ext
+                .resolve_secret(name)
+                .map_err(|error| PluginError::Config {
+                    message: format!("metadata/http plugin `{}` {error}", self.config.name),
+                })?;
+            let _ = self.cache_hmac_secret.set(secret);
+        }
+        Ok(())
     }
 }
 
@@ -2135,9 +2294,13 @@ mod tests {
                 .expect("the secret is granted");
             let cache = source.compiled.cache.as_ref().expect("cache");
             let key = cache
-                .key(&AttributeBag::new(), Some(0))
+                .key(&AttributeBag::new(), Some(0), None, None)
                 .expect("nothing varies");
-            cache.insert(key, fetched(json!(1)), cache.departure(Some(0)));
+            let departure = cache.departure(Some(0)).await.expect("cache departure");
+            cache
+                .insert(key, fetched(json!(1)), departure)
+                .await
+                .expect("cache insert");
 
             store.refresh().await;
             assert!(cache.retains(&key), "an unchanged secret evicts nothing");
