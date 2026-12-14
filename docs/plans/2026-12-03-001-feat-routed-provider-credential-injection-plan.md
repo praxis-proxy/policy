@@ -640,11 +640,25 @@ These are carried from the origin:
 - ~~The default refresh interval for U7, and a bound on the thread join.~~
   Resolved in U7: 60 s default; drop does not join, so a slow read cannot
   stall a reload.
-- **Whether `policy` can declare `repeats_request_head`**, so that an IRR step
-  accepts it. Its later phases run the identity gate and the pre-identity limit
-  when the head phase did not, but every head admission mode needs a test that
-  proves it. Owned by U6. If a mode cannot, the IRR example keeps
-  `credential_inject`.
+- ~~Whether `policy` can declare `repeats_request_head`.~~ Settled in U6: it can,
+  in every head admission mode. Request state guards the work of `Gate` and
+  `Defer`, so a later phase runs it when no head phase did; `Off` has none.
+  - An IRR step after the first starts without the caller's headers, so its
+    policy cannot authenticate the caller. A chain authenticates in a `policy`
+    ahead of the IRR, and each step's policy only opts in to credentials. U9's
+    fallback example follows this.
+- **Choices made in U6:**
+  - A policy with an opted-in entity route always buffers the request body, so
+    the entity is decided before `on_request` binds.
+  - A route that declares only a credential registers no hook. The filter
+    counts it as an `llm:` or MCP route from the configuration instead.
+  - If the plugin context table is lost before bind, the request is refused
+    with `credential.bind_unavailable`.
+  - The Praxis example needs a router that only an embedder can register, so
+    the check that every example resolves skips it. Its own test runs it.
+  - The core reference constructor accepted any characters a Secret key may
+    hold in every field. It now applies the same Kubernetes rules as PPE to
+    each field, so U8 can refuse a bad name at load.
 - ~~How `RouteDecision` handles branch chains, and whether the new checks share
   the `upstream-binding` feature gate.~~ Settled in U5:
   - The publisher must be at the top level. A binder in a branch stands where
@@ -671,7 +685,8 @@ These are carried from the origin:
   route. Settled in U3: any request-direction allow on an opted-in route
   carries a plan, because a route belongs to one entity type and each entity
   type has one `Pre` hook. A host that gets a second plan drops the first, so
-  one request still binds once. U6 confirms the filter stores one.
+  one request still binds once. U6 stores one plan per request; admission runs
+  once, and a later plan would replace it.
 
 ### Still Open
 
