@@ -626,11 +626,17 @@ These are carried from the origin:
 
 ### Deferred to Implementation
 
-- **Final type and method names** for the plan, the selector and the bind
-  outcome, and the exact APL `restrict` syntax for credential sets. Fix them
-  while implementing U2-U3 against the existing builders.
-- **How the facade exposes the plan** so that only the host that received it
-  can bind it (origin R13). Owned by U3.
+- ~~Final type and method names.~~ Settled in U2-U3: `CredentialPlan` on
+  `PipelineResult::credential_plan`, `CredentialSelector` (`NoDecision`,
+  `NotRequired`, `Credential`), `CredentialStrategy`, and
+  `PolicyEngine::bind_credential(plan, selector, context_table)` returning a
+  `CredentialBindResult` (`outcome`, `audit`, `context_table`). The APL field
+  is `restrict: { allow_credentials: ... }`.
+- ~~How the facade exposes the plan.~~ Settled in U3: the facade re-exports
+  `CredentialPlan` as an opaque type with no constructor, `Clone` or
+  accessor, and `bind_credential` takes it by value. The plan keeps the
+  pinned snapshot and reads each `SecretRef` from that snapshot's store at
+  bind, which gives the same handles as copying them into the plan.
 - ~~The default refresh interval for U7, and a bound on the thread join.~~
   Resolved in U7: 60 s default; drop does not join, so a slow read cannot
   stall a reload.
@@ -649,7 +655,10 @@ These are carried from the origin:
   the policy filter can evaluate in the head, the pre-read or `on_request`.
   Attach the plan only on the request-direction hook the host admits on, and
   confirm no request evaluates two `Pre` hooks against the same opted-in
-  route. Owned by U3.
+  route. Settled in U3: any request-direction allow on an opted-in route
+  carries a plan, because a route belongs to one entity type and each entity
+  type has one `Pre` hook. A host that gets a second plan drops the first, so
+  one request still binds once. U6 confirms the filter stores one.
 
 ### Still Open
 

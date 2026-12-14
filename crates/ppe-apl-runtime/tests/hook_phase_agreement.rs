@@ -23,6 +23,7 @@
 )]
 
 use praxis_policy_apl_runtime::visitor::hook_pair_for_entity;
+use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
 use praxis_policy_core::hooks::builtin_hook_types;
 use praxis_policy_core::hooks::{HookPhase, lookup_hook_metadata};
 use praxis_policy_core::ratelimit_hook::RATELIMIT_HOOK_METADATA;
@@ -105,6 +106,23 @@ fn a_hook_the_visitor_never_installs_is_not_a_failure() {
             meta.phase,
             HookPhase::Unphased,
             "{hook} has no entity type, so no install site can give it a phase",
+        );
+    }
+}
+
+#[test]
+fn the_credential_bind_hook_is_dispatched_only_by_bind() {
+    let meta = lookup_hook_metadata(HOOK_CREDENTIAL_BIND).expect("registered");
+    assert_eq!(
+        meta.phase,
+        HookPhase::Unphased,
+        "a phased hook would be a wire boundary and apply assertions"
+    );
+    for entity_type in entity_types_in_the_authority() {
+        let (pre, post) = hook_pair_for_entity(entity_type).expect("a pair");
+        assert!(
+            ![pre, post].contains(&HOOK_CREDENTIAL_BIND),
+            "the visitor installs a policy handler on the bind hook for {entity_type}"
         );
     }
 }

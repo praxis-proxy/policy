@@ -191,7 +191,7 @@ fn emit(name: &str, value: String) -> Rendered {
 }
 
 /// Why a rendered value cannot go on the wire, or `None` when it can.
-fn wire_defect(value: &str) -> Option<&'static str> {
+pub(crate) fn wire_defect(value: &str) -> Option<&'static str> {
     if value.contains('\r') || value.contains('\n') {
         return Some("carries a carriage return or line feed");
     }

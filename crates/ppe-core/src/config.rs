@@ -364,6 +364,12 @@ pub struct GlobalConfig {
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
 
+    /// Global credential-bind steps (YAML key `credential_bind:`), the first
+    /// layer every route inherits. Same shapes and stacking as
+    /// `authentication:`.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
+
     /// What the engine asserts on the wire (YAML key `assertions:`), the
     /// first of the four levels a contract accumulates over. Every level
     /// stacks the way `authentication:` does, per direction.
@@ -410,6 +416,11 @@ pub struct PolicyGroup {
     /// `revocation:`), stacked where this section's `authentication:` is.
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
+
+    /// Credential-bind steps contributed by this section (YAML key
+    /// `credential_bind:`), stacked where this section's `authentication:` is.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
 
     /// What the engine asserts on the wire (YAML key `assertions:`), for
     /// every route this section covers. One field serves two of the four
@@ -600,6 +611,12 @@ pub struct RouteEntry {
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
 
+    /// Credential-bind steps for this route (YAML key `credential_bind:`),
+    /// the last layer of the stack. They run when the request's routed
+    /// provider credential is bound.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
+
     /// What the engine asserts on the wire for this route (YAML key
     /// `assertions:`), the most specific of the four levels. It stacks on
     /// what the route inherits unless the direction sets
@@ -618,6 +635,10 @@ pub type RouteRateLimitStep = crate::identity::RouteIdentityStep;
 /// A parsed `revocation:` block, with the same list and object forms as
 /// `authentication:`.
 pub type RouteRevocationConfig = crate::identity::RouteIdentityConfig;
+
+/// A parsed `credential_bind:` block, with the same list and object forms as
+/// `authentication:`.
+pub type RouteCredentialBindConfig = crate::identity::RouteIdentityConfig;
 
 /// A structural step-list block: its key names, its error labels, and where it
 /// sits at each of the four config levels.
@@ -670,6 +691,17 @@ pub(crate) const REVOCATION_BLOCK: StepListBlock = StepListBlock {
     step_scope: ConfigScope::RevocationStep,
 };
 
+/// The `credential_bind:` block.
+pub(crate) const CREDENTIAL_BIND_BLOCK: StepListBlock = StepListBlock {
+    key: "credential_bind",
+    from_bundle: |bundle| bundle.credential_bind.as_ref(),
+    from_global: |global| global.credential_bind.as_ref(),
+    from_route: |route| route.credential_bind.as_ref(),
+    scope: ConfigScope::CredentialBind,
+    step_label: "credential_bind step",
+    step_scope: ConfigScope::CredentialBindStep,
+};
+
 /// Deserialize the `authentication:` block in a `RouteEntry`. Accepts either a YAML
 /// list (treated as additive — `replace_inherited: false`) or a
 /// YAML map with `replace_inherited: bool?` + `steps: [...]`. Each
@@ -705,6 +737,17 @@ where
     D: serde::Deserializer<'de>,
 {
     deserialize_step_list(deserializer, &REVOCATION_BLOCK)
+}
+
+/// Deserialize a `credential_bind:` block, which takes the shapes
+/// `authentication:` does.
+fn deserialize_credential_bind<'de, D>(
+    deserializer: D,
+) -> Result<Option<RouteCredentialBindConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_step_list(deserializer, &CREDENTIAL_BIND_BLOCK)
 }
 
 fn deserialize_step_list<'de, D>(
@@ -1484,6 +1527,7 @@ const GLOBAL_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1501,6 +1545,7 @@ const BUNDLE_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1524,6 +1569,7 @@ const ROUTE_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1587,6 +1633,12 @@ const REVOCATION_STEP_KEYS: &[ConfigKey] = AUTHENTICATION_STEP_KEYS;
 
 /// The keys the object form of a `revocation:` block carries.
 const REVOCATION_KEYS: &[ConfigKey] = AUTHENTICATION_KEYS;
+
+/// The keys one map-form step of a `credential_bind:` block carries.
+const CREDENTIAL_BIND_STEP_KEYS: &[ConfigKey] = AUTHENTICATION_STEP_KEYS;
+
+/// The keys the object form of a `credential_bind:` block carries.
+const CREDENTIAL_BIND_KEYS: &[ConfigKey] = AUTHENTICATION_KEYS;
 
 /// The keys an `assertions:` block carries: one per direction.
 ///
@@ -1694,6 +1746,12 @@ pub enum ConfigScope {
     /// One map-form step of a `revocation:` block, at any scope.
     RevocationStep,
 
+    /// The object form of a `credential_bind:` block, at any scope.
+    CredentialBind,
+
+    /// One map-form step of a `credential_bind:` block, at any scope.
+    CredentialBindStep,
+
     /// An `assertions:` block, at any scope.
     Assertions,
 
@@ -1721,7 +1779,7 @@ pub enum ConfigScope {
 
 impl ConfigScope {
     /// Every scope, for a walk over the whole key model.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Document,
         Self::Global,
         Self::EntityDefault,
@@ -1734,6 +1792,8 @@ impl ConfigScope {
         Self::RateLimitsStep,
         Self::Revocation,
         Self::RevocationStep,
+        Self::CredentialBind,
+        Self::CredentialBindStep,
         Self::Assertions,
         Self::AssertionsDirection,
         Self::AssertionHeader,
@@ -1760,6 +1820,8 @@ impl ConfigScope {
             Self::RateLimitsStep => "a rate_limits step",
             Self::Revocation => "a revocation block",
             Self::RevocationStep => "a revocation step",
+            Self::CredentialBind => "a credential_bind block",
+            Self::CredentialBindStep => "a credential_bind step",
             Self::Assertions => "an assertions block",
             Self::AssertionsDirection => "an assertions request or response block",
             Self::AssertionHeader => "an assertions header entry",
@@ -1805,6 +1867,8 @@ impl ConfigScope {
             Self::RateLimitsStep => (RATE_LIMITS_STEP_KEYS, &[], &[], &[]),
             Self::Revocation => (REVOCATION_KEYS, &[], &[], &[]),
             Self::RevocationStep => (REVOCATION_STEP_KEYS, &[], &[], &[]),
+            Self::CredentialBind => (CREDENTIAL_BIND_KEYS, &[], &[], &[]),
+            Self::CredentialBindStep => (CREDENTIAL_BIND_STEP_KEYS, &[], &[], &[]),
             Self::Assertions => (ASSERTIONS_KEYS, &[], &[], &[]),
             Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
             Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
@@ -2391,7 +2455,8 @@ pub(crate) fn reject_policy_mode_with_nothing_to_dispatch(
         || !config.global.defaults.is_empty()
         || config.global.authentication.is_some()
         || config.global.rate_limits.is_some()
-        || config.global.revocation.is_some();
+        || config.global.revocation.is_some()
+        || config.global.credential_bind.is_some();
     if declares_a_policy_scope {
         return Ok(());
     }
@@ -2509,6 +2574,10 @@ fn reject_typed_policy_scopes(config: &PolicyConfig) -> Result<(), Box<PluginErr
         ),
         (config.global.rate_limits.is_some(), "global.rate_limits"),
         (config.global.revocation.is_some(), "global.revocation"),
+        (
+            config.global.credential_bind.is_some(),
+            "global.credential_bind",
+        ),
     ]
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
@@ -2901,6 +2970,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
         validate_rate_limits(config)?;
         validate_revocation(config)?;
+        validate_credential_bind(config)?;
     }
 
     Ok(())
@@ -3060,6 +3130,55 @@ fn validate_revocation(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                  `revocation: {{ steps: [], replace_inherited: true }}`",
                 uncovered.join(", ")
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Check every `credential_bind:` step.
+///
+/// A step sees the credential about to be bound and may only refuse it, so it
+/// runs in a mode that cannot modify. A `concurrent` step enforces, so its
+/// failure must deny.
+fn validate_credential_bind(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::credential_plan::HOOK_CREDENTIAL_BIND;
+    use crate::plugin::{OnError, PluginMode};
+
+    for (scope, block) in step_list_blocks(config, &CREDENTIAL_BIND_BLOCK) {
+        let context = scope.site_label();
+        for step in &block.steps {
+            let Some(plugin) = config.plugins.iter().find(|p| p.name == step.name) else {
+                return Err(config_error(format!(
+                    "{context} credential_bind references unknown plugin '{}'",
+                    step.name
+                )));
+            };
+            if !plugin.hooks.iter().any(|hook| hook == HOOK_CREDENTIAL_BIND) {
+                return Err(config_error(format!(
+                    "{context} credential_bind lists plugin '{}', which does not declare \
+                     `{HOOK_CREDENTIAL_BIND}`; add it to the plugin's `hooks:`",
+                    step.name
+                )));
+            }
+            match plugin.mode {
+                PluginMode::Concurrent if plugin.on_error != OnError::Fail => {
+                    return Err(config_error(format!(
+                        "{context} credential_bind lists plugin '{}' with `on_error: {}`; a \
+                         `concurrent` step must use `on_error: fail`, because a step that errors \
+                         must deny the request rather than let the credential through",
+                        step.name, plugin.on_error
+                    )));
+                },
+                PluginMode::Audit | PluginMode::Concurrent | PluginMode::FireAndForget => {},
+                PluginMode::Disabled | PluginMode::Sequential | PluginMode::Transform => {
+                    return Err(config_error(format!(
+                        "{context} credential_bind lists plugin '{}' in mode `{}`; a step cannot \
+                         change what is bound, so it runs `concurrent` to refuse a credential, or \
+                         `audit` or `fire_and_forget` to observe one",
+                        step.name, plugin.mode
+                    )));
+                },
+            }
         }
     }
     Ok(())
@@ -3861,8 +3980,8 @@ pub fn resolve_identity_plugins_for_route(
 /// it, so every route inheriting the step shares one instance.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct StepSite {
-    /// The block's key: `rate_limits` or `revocation`. Part of the key because
-    /// two blocks in one section number their steps independently.
+    /// The block's key: `rate_limits`, `revocation` or `credential_bind`. Part
+    /// of the key because two blocks in one section number their steps independently.
     pub(crate) block: &'static str,
 
     /// The step's position in that section's list.

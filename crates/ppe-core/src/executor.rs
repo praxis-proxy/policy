@@ -266,6 +266,13 @@ pub struct PipelineResult {
     /// next hook invocation to preserve per-plugin `local_state`.
     pub context_table: PluginContextTable,
 
+    /// What this request may bind once its upstream is known. `Some` only on
+    /// an allow, from a request-phase hook, on a route that opted in with
+    /// `credential: { allow: ... }`.
+    ///
+    /// Pass it to `PolicyEngine::bind_credential` after routing.
+    pub credential_plan: Option<crate::credential_plan::CredentialPlan>,
+
     /// What each plugin did and how the pipeline ruled. Built by the
     /// executor and handed to audit sinks; never reaches plugins through
     /// `PluginContext`.
@@ -288,6 +295,7 @@ impl PipelineResult {
             errors: Vec::new(),
             metadata: None,
             context_table,
+            credential_plan: None,
             decision_log: DecisionLog::new(),
         }
     }
@@ -315,6 +323,7 @@ impl PipelineResult {
             errors: Vec::new(),
             metadata: None,
             context_table,
+            credential_plan: None,
             decision_log: DecisionLog::new(),
         }
     }
@@ -322,6 +331,16 @@ impl PipelineResult {
     /// Attach the executor's decision log to a constructed result.
     pub fn with_decision_log(mut self, decision_log: DecisionLog) -> Self {
         self.decision_log = decision_log;
+        self
+    }
+
+    /// Attach the credential plan of an allowed request.
+    pub(crate) fn with_credential_plan(
+        mut self,
+        plan: crate::credential_plan::CredentialPlan,
+    ) -> Self {
+        self.decision_log.record_warning(plan.decision_warning());
+        self.credential_plan = Some(plan);
         self
     }
 

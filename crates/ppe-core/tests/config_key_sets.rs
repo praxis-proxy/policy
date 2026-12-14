@@ -73,6 +73,7 @@ fn the_route_table_is_the_accept_set() {
             "authentication",
             "rate_limits",
             "revocation",
+            "credential_bind",
             "assertions",
             "response",
             "authorization",
@@ -337,6 +338,7 @@ fn the_route_table_records_who_reads_each_key() {
             "authentication",
             "rate_limits",
             "revocation",
+            "credential_bind",
             "assertions",
         ],
         "the route keys praxis-policy-core reads are its typed fields"
@@ -878,6 +880,30 @@ fn the_revocation_tables_are_the_accept_sets() {
         names(ConfigScope::RevocationStep),
         vec!["name", "config"],
         "a revocation step accepts what a rate_limits step does"
+    );
+}
+
+#[test]
+fn every_section_scope_accepts_the_credential_bind_block() {
+    for scope in [
+        ConfigScope::Global,
+        ConfigScope::EntityDefault,
+        ConfigScope::Group,
+        ConfigScope::Route,
+    ] {
+        assert!(
+            names(scope).contains(&"credential_bind"),
+            "`credential_bind` sits beside `revocation` in the `{}` table",
+            scope.label()
+        );
+    }
+    assert_eq!(
+        names(ConfigScope::CredentialBind),
+        vec!["steps", "replace_inherited"]
+    );
+    assert_eq!(
+        names(ConfigScope::CredentialBindStep),
+        vec!["name", "config"]
     );
 }
 

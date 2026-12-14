@@ -85,6 +85,7 @@ use praxis_policy_core::cmf::constants::{
 use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
+use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
@@ -608,6 +609,12 @@ fn revocation_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
     step_list_names(yaml, "revocation")
 }
 
+/// The plugin names a `credential_bind:` block on a section lists, read the way
+/// `authentication:` is.
+fn credential_bind_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
+    step_list_names(yaml, "credential_bind")
+}
+
 /// The plugin names a step-list block under `key` lists.
 fn step_list_names(yaml: &serde_yaml::Value, key: &str) -> Vec<String> {
     let Some(block) = yaml.get(key) else {
@@ -646,12 +653,22 @@ fn is_revocation_hook(hook: &str) -> bool {
     hook == HOOK_REVOCATION_CHECK
 }
 
+/// Whether `hook` is the credential-bind hook.
+fn is_credential_bind_hook(hook: &str) -> bool {
+    hook == HOOK_CREDENTIAL_BIND
+}
+
 /// The step-list blocks whose plugins run at hooks no policy step installs
 /// under: the block's key, how an error names its hooks, and which hooks it
 /// owns.
-const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 2] = [
+const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 3] = [
     ("rate_limits", "rate-limit", is_rate_limit_hook),
     ("revocation", "revocation", is_revocation_hook),
+    (
+        "credential_bind",
+        "credential-bind",
+        is_credential_bind_hook,
+    ),
 ];
 
 /// Read-only baseline for APL predicates: enough to make
@@ -793,7 +810,7 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Tally the plugins a `rate_limits:` or `revocation:` block names, under
+    /// Tally the plugins one [`STEP_LIST_HOOK_FAMILIES`] block names, under
     /// the hooks of that block's family each declares. Those hooks are reached
     /// from the block, and no policy step installs under them.
     fn record_step_list_names(&self, names: &[String], owns_hook: fn(&str) -> bool) {
@@ -822,10 +839,9 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Refuse a `run(name)` step naming a plugin whose only hooks are rate-limit
-    /// hooks, or only the revocation hook. A policy step cannot dispatch one:
-    /// the plugin runs from its `rate_limits:` or `revocation:` block or not at
-    /// all.
+    /// Refuse a `run(name)` step naming a plugin whose only hooks belong to one
+    /// of [`STEP_LIST_HOOK_FAMILIES`]. A policy step cannot dispatch one: the
+    /// plugin runs from that family's block or not at all.
     fn reject_step_list_only_runs(
         &self,
         source: &str,
@@ -856,12 +872,13 @@ impl AplConfigVisitor {
         Ok(())
     }
 
-    /// Tally a section's structural lists: `authentication:`, `rate_limits:`
-    /// and `revocation:`.
+    /// Tally a section's structural lists: `authentication:`, `rate_limits:`,
+    /// `revocation:` and `credential_bind:`.
     fn record_structural_names(&self, yaml: &serde_yaml::Value) {
         self.record_authentication_names(&authentication_step_names(yaml));
         self.record_step_list_names(&rate_limit_step_names(yaml), is_rate_limit_hook);
         self.record_step_list_names(&revocation_step_names(yaml), is_revocation_hook);
+        self.record_step_list_names(&credential_bind_step_names(yaml), is_credential_bind_hook);
     }
 
     /// In policy dispatch, reject unreachable plugins and warn about unused hooks.
@@ -1322,6 +1339,14 @@ impl ConfigVisitor for AplConfigVisitor {
         if let Some(revocation) = parsed.revocation.as_ref() {
             let names: Vec<String> = revocation.steps.iter().map(|s| s.name.clone()).collect();
             self.record_step_list_names(&names, is_revocation_hook);
+        }
+        if let Some(credential_bind) = parsed.credential_bind.as_ref() {
+            let names: Vec<String> = credential_bind
+                .steps
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            self.record_step_list_names(&names, is_credential_bind_hook);
         }
 
         // Extract the route's APL block (if any) and the entity identity
