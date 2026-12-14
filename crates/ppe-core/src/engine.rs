@@ -1219,6 +1219,11 @@ pub struct PolicyEngine {
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
 
+    /// Held while a shutdown tears route instances down, so overlapping
+    /// shutdowns never call one instance's `shutdown` at once. Async, so a
+    /// waiting or dropped shutdown releases it without blocking a thread.
+    route_teardown: futures::lock::Mutex<()>,
+
     /// Where `shutdown` stands. Each call closes background admission, and
     /// the lock makes the last one out the one that decides whether it
     /// reopens.
@@ -1963,6 +1968,7 @@ impl PolicyEngine {
             callout_observer: std::sync::OnceLock::new(),
             secret_providers: std::sync::OnceLock::new(),
             route_instances: Mutex::new(Vec::new()),
+            route_teardown: futures::lock::Mutex::new(()),
             shutdown_state: Mutex::default(),
         }
     }
@@ -3706,7 +3712,10 @@ impl PolicyEngine {
             }
         }
         // Each instance stays tracked until its shutdown returns, so a call
-        // that replaces this dropped future still reaches the rest.
+        // that replaces this dropped future still reaches the rest. The gate
+        // is taken before an instance is picked, so a call that overlaps this
+        // one finds it already shut down and released.
+        let _teardown = self.route_teardown.lock().await;
         let lock_instances = || {
             self.route_instances
                 .lock()
@@ -8047,6 +8056,72 @@ plugins:
             "cancelling A must not reopen admission B closed before it drains"
         );
         drop(blocking_shutdown);
+    }
+
+    #[test]
+    fn overlapping_shutdowns_shut_each_route_instance_down_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Yields once inside `shutdown`, recording overlapping calls.
+        #[derive(Default)]
+        struct Calls {
+            total: AtomicUsize,
+            running: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        struct YieldsInShutdown(PluginConfig, Arc<Calls>);
+
+        #[async_trait]
+        impl Plugin for YieldsInShutdown {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                let calls = &self.1;
+                calls.total.fetch_add(1, Ordering::AcqRel);
+                let running = calls.running.fetch_add(1, Ordering::AcqRel) + 1;
+                calls.peak.fetch_max(running, Ordering::AcqRel);
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                calls.running.fetch_sub(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        praxis_policy_orchestration::block_on(engine.initialize()).expect("initialize");
+        let calls = Arc::new(Calls::default());
+        let instance: Arc<dyn Plugin> = Arc::new(YieldsInShutdown(
+            make_config("yields", 10, PluginMode::Sequential),
+            Arc::clone(&calls),
+        ));
+        engine.route_instances.lock().unwrap().push(instance);
+
+        praxis_policy_orchestration::block_on(async {
+            futures::join!(engine.shutdown(), engine.shutdown());
+        });
+
+        assert_eq!(
+            calls.peak.load(Ordering::Acquire),
+            1,
+            "no two shutdowns run at once"
+        );
+        assert_eq!(
+            calls.total.load(Ordering::Acquire),
+            1,
+            "the instance is shut down once, by whichever call reaches it first"
+        );
     }
 
     #[test]
