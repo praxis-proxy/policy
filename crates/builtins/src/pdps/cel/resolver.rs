@@ -42,7 +42,7 @@ use praxis_policy_apl_core::redact::{TypeLabel, payload_namespace};
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
 
-use crate::pdps::cel::activation::bag_to_context;
+use crate::pdps::cel::activation::{bag_to_context, condition_to_context};
 use crate::pdps::cel::error::BuildError;
 use crate::pdps::stack;
 
@@ -555,8 +555,11 @@ impl PdpResolver for CelResolver {
             .get_or_compile(expr)
             .map_err(|e| PdpError::Dispatch(e.to_string()))?;
         let structured = referenced_structured(&program, structured);
-        stack::guarded(|| self.execute(&program, bag, call, &structured))
-            .map_err(|e| PdpError::Dispatch(e.to_string()))
+        stack::guarded(|| {
+            let ctx = condition_to_context(bag, &structured);
+            self.execute(&program, ctx, bag, &structured)
+        })
+        .map_err(|e| PdpError::Dispatch(e.to_string()))
     }
 }
 
@@ -570,7 +573,8 @@ impl CelResolver {
         call: &PdpCall,
         structured: &StructuredInput,
     ) -> PdpDecision {
-        match self.execute(program, bag, call, structured) {
+        let ctx = bag_to_context(bag, &call.args, structured);
+        match self.execute(program, ctx, bag, structured) {
             Ok(true) => PdpDecision {
                 cacheable: true,
                 decision: Decision::Allow,
@@ -598,16 +602,17 @@ impl CelResolver {
         }
     }
 
-    /// Evaluate a compiled program to its boolean result. `on_error` is not
-    /// applied here: a step's decision applies it, and a condition never does.
+    /// Evaluate a compiled program in `ctx` to its boolean result. `bag` and
+    /// `structured` are what `ctx` was built from, and only describe an error.
+    /// `on_error` is not applied here: a step's decision applies it, and a
+    /// condition never does.
     fn execute(
         &self,
         program: &Program,
+        mut ctx: Context<'static, 'static>,
         bag: &AttributeBag,
-        call: &PdpCall,
         structured: &StructuredInput,
     ) -> Result<bool, ExecuteError> {
-        let mut ctx = bag_to_context(bag, &call.args, structured);
         for setup in &self.function_setups {
             setup(&mut ctx).map_err(|_error| ExecuteError::Registration)?;
         }

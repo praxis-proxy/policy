@@ -2311,6 +2311,7 @@ impl PolicyEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
         let policy_config = normalize_and_validate(policy_config, has_visitor)?;
+        crate::config::validate_authentication_conditions(&policy_config, pdp_router.as_ref())?;
         // Ahead of plugin instantiation: a document that cannot be applied
         // should not run factory code on its way to being refused, and a
         // factory is free to register things as it goes.
@@ -2842,6 +2843,9 @@ impl PolicyEngine {
         // knob and fails validation should see both, not just the refusal.
         warn_on_inactive_settings(&policy_config);
         let policy_config = normalize_and_validate(policy_config, false)?;
+        // Built with no decision points, so a condition naming one is refused.
+        let pdp_router = Arc::new(crate::pdp::PdpRouter::new());
+        crate::config::validate_authentication_conditions(&policy_config, pdp_router.as_ref())?;
         warn_on_dropped_inherited_authentication(&policy_config);
         warn_on_unreachable_authentication_branches(&policy_config);
         warn_on_dropped_inherited_rate_limits(&policy_config);
@@ -2880,7 +2884,7 @@ impl PolicyEngine {
             &crate::factory::FactoryContext::default(),
             step_overrides,
             None,
-            Arc::new(crate::pdp::PdpRouter::new()),
+            pdp_router,
         )));
 
         Ok(engine)
@@ -3888,22 +3892,24 @@ impl PolicyEngine {
         // request, and a cached choice would apply one request's to the next.
         let (entries, notes) = match entries {
             RouteEntries::Flat(entries) => (entries, Vec::new()),
-            RouteEntries::Authentication(plan) => match plan.select(&extensions) {
-                Ok(selection) => (Arc::new(selection.entries), selection.notes),
-                Err(refusal) => {
-                    let mut result = PipelineResult::denied(
-                        *refusal.violation,
-                        extensions,
-                        context_table.unwrap_or_default(),
-                    );
-                    record_notes(&mut result, refusal.notes);
-                    return Dispatched {
-                        result,
-                        tasks: BackgroundTasks::empty(),
-                        matched,
-                        refused: Some(payload),
-                    };
-                },
+            RouteEntries::Authentication(plan) => {
+                match plan.select(&extensions, snapshot.pdp_router.as_ref()).await {
+                    Ok(selection) => (Arc::new(selection.entries), selection.notes),
+                    Err(refusal) => {
+                        let mut result = PipelineResult::denied(
+                            *refusal.violation,
+                            extensions,
+                            context_table.unwrap_or_default(),
+                        );
+                        record_notes(&mut result, refusal.notes);
+                        return Dispatched {
+                            result,
+                            tasks: BackgroundTasks::empty(),
+                            matched,
+                            refused: Some(payload),
+                        };
+                    },
+                }
             },
         };
         if entries.is_empty() {

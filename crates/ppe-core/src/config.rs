@@ -1517,11 +1517,11 @@ const fn apl_term_key(name: &'static str) -> ConfigKey {
     }
 }
 
-const fn wiring_key(name: &'static str) -> ConfigKey {
+const fn wiring_key(name: &'static str, owner: KeyOwner) -> ConfigKey {
     ConfigKey {
         name,
         role: KeyRole::EngineWiring,
-        owner: KeyOwner::Apl,
+        owner,
     }
 }
 
@@ -1557,12 +1557,14 @@ const FIELD_STAGE_KEYS: &[ConfigKey] = &[apl_term_key("args"), apl_term_key("res
 /// declaration at another scope is a load error rather than a warning.
 ///
 /// They travel with [`SECTION_APL_KEYS`] into a section's policy block because
-/// that block is where the APL visitor reads them from; it strips them again
-/// before the policy compiler sees them.
+/// that block is where the APL visitor reads the last two from; it strips all
+/// of them again before the policy compiler sees them. `pdp` is core's: a load
+/// builds the decision points whether or not a visitor is registered, and
+/// `authentication:` conditions use them without one.
 const GLOBAL_WIRING_KEYS: &[ConfigKey] = &[
-    wiring_key("pdp"),
-    wiring_key("session_store"),
-    wiring_key("attribute_files"),
+    wiring_key("pdp", KeyOwner::Core),
+    wiring_key("session_store", KeyOwner::Apl),
+    wiring_key("attribute_files", KeyOwner::Apl),
 ];
 
 /// The keys a config document carries at top level, the [`PolicyConfig`]
@@ -4329,6 +4331,60 @@ fn authentication_sections(
         .chain(routes)
 }
 
+/// Check every decision point condition of an `authentication:` block against
+/// `pdps`, the decision points the document is loading with.
+///
+/// Parsing checks an APL condition whole, but only the decision point can read
+/// its own. This is separate from the rest of validation because the decision
+/// points exist only once a load has built them.
+///
+/// # Errors
+///
+/// Returns `PluginError::Config` naming the step, when no decision point
+/// evaluates the condition, when it does not compile, or when it reads a
+/// variable other than `http`: nothing else is known before identity is
+/// resolved.
+pub(crate) fn validate_authentication_conditions(
+    config: &PolicyConfig,
+    pdps: &dyn praxis_policy_apl_core::step::PdpResolver,
+) -> Result<(), Box<PluginError>> {
+    use crate::identity::{AuthenticationCondition, AuthenticationEntry};
+
+    let check = |condition: &AuthenticationCondition, at: &str| {
+        let AuthenticationCondition::Pdp(call) = condition else {
+            return Ok(());
+        };
+        let key = call.dialect.key();
+        let variables = pdps
+            .condition_variables(call)
+            .map_err(|e| config_error(format!("{at} `when: {{ {key} }}`: {e}")))?;
+        match variables.iter().find(|name| *name != "http") {
+            None => Ok(()),
+            Some(name) => Err(config_error(format!(
+                "{at} `when: {{ {key} }}` reads `{name}`; authentication conditions run before \
+                 identity is resolved, so they read only `http`"
+            ))),
+        }
+    };
+    for (section, block) in authentication_sections(config) {
+        for (i, entry) in block.steps.iter().enumerate() {
+            let at = format!("{section} authentication step [{i}]");
+            match entry {
+                AuthenticationEntry::Resolver(_) => {},
+                AuthenticationEntry::When { condition, .. } => check(condition, &at)?,
+                AuthenticationEntry::FirstApplicable(group) => {
+                    for (j, branch) in group.branches.iter().enumerate() {
+                        if let Some(condition) = &branch.condition {
+                            check(condition, &format!("{at} branch [{j}]"))?;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A `first_applicable:` branch that can never run, because an unconditional
 /// branch comes before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6160,7 +6216,11 @@ routes:
                 "authorization",
                 "global:\n  authorization:\n    pre_invocation: [\"deny\"]\n",
             ),
-            ("global", "pdp", "global:\n  pdp:\n    - kind: cel\n"),
+            (
+                "global",
+                "session_store",
+                "global:\n  session_store:\n    kind: memory\n",
+            ),
             (
                 "groups.hr",
                 "authorization",
@@ -6194,6 +6254,7 @@ routes:
             "routes:\n  - tool: t\n    authentication: [jwt]\n",
             "groups:\n  hr:\n    description: x\n",
             "global:\n  authentication: [jwt]\n",
+            "global:\n  pdp:\n    - kind: cel\n",
             "engine_settings:\n  dispatch: hooks\nplugins: []\n",
         ] {
             let raw: serde_yaml::Value = serde_yaml::from_str(yaml).expect("probe YAML parses");

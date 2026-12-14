@@ -203,7 +203,12 @@ impl PdpResolver for PdpRouter {
     /// condition nothing can evaluate would deny every request that reaches it.
     fn condition_variables(&self, call: &PdpCall) -> Result<Vec<String>, String> {
         self.resolver(&call.dialect)
-            .ok_or_else(|| PdpError::NoResolver(call.dialect.clone()).to_string())?
+            .ok_or_else(|| match &call.dialect {
+                PdpDialect::Cel => "no `cel` decision point is loaded; add `- kind: cel` under \
+                                    `global.pdp`, in a build with the `cel` feature"
+                    .to_owned(),
+                other => format!("no `{}` decision point is loaded", other.key()),
+            })?
             .condition_variables(call)
     }
 
@@ -418,22 +423,35 @@ mod tests {
     async fn a_condition_is_refused_without_a_resolver_that_evaluates_conditions() {
         let mut router = PdpRouter::new();
         router.register(allow(PdpDialect::Cedar));
-        for (dialect, says) in [
-            (PdpDialect::Cedar, "does not evaluate `when:` conditions"),
-            (PdpDialect::Cel, "no PDP resolver registered"),
+        for (dialect, load_says, request_says) in [
+            (
+                PdpDialect::Cedar,
+                "does not evaluate `when:` conditions",
+                "does not evaluate `when:` conditions",
+            ),
+            (
+                PdpDialect::Cel,
+                "add `- kind: cel` under `global.pdp`",
+                "no PDP resolver registered",
+            ),
+            (
+                PdpDialect::Opa,
+                "no `opa` decision point is loaded",
+                "no PDP resolver registered",
+            ),
         ] {
             let call = PdpCall {
                 dialect,
                 args: serde_yaml::Value::Null,
             };
             let at_load = router.condition_variables(&call).unwrap_err();
-            assert!(at_load.contains(says), "{at_load}");
+            assert!(at_load.contains(load_says), "{at_load}");
             let per_request = router
                 .evaluate_condition(&call, &AttributeBag::new(), &StructuredInput::default())
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(per_request.contains(says), "{per_request}");
+            assert!(per_request.contains(request_says), "{per_request}");
         }
     }
 

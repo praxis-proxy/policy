@@ -17,7 +17,8 @@
 //   StringSet → Value::List(of String)   (so `"x" in session.labels` works)
 //
 // If a key is both a leaf and a namespace prefix, the namespace wins
-// and the scalar is dropped with a warning.
+// and the scalar is dropped with a warning. A header name is never split, so
+// `http.request_headers['x.y']` reads the `x.y` header.
 //
 // Structured input is overlaid on the bag tree. Structured `args` replaces
 // the whole bag-derived `args` variable, and `llm.request` is added to the
@@ -94,6 +95,34 @@ pub fn bag_to_context(
     ctx
 }
 
+/// Build the evaluation context for a `when:` condition: the variables
+/// [`bag_to_context`] registers, with `http.request_headers` always present.
+///
+/// The map is empty when the request has no headers or is not HTTP, so
+/// `'x-api-key' in http.request_headers` is false there, as APL's `exists` is,
+/// rather than an error that denies the request.
+pub(crate) fn condition_to_context(
+    bag: &AttributeBag,
+    structured: &StructuredInput,
+) -> Context<'static, 'static> {
+    let mut root = build_tree(bag, structured.metadata().is_none());
+    overlay_structured(&mut root, structured);
+    let http = root
+        .entry("http".to_owned())
+        .or_insert_with(|| Node::Branch(BTreeMap::new()));
+    if let Node::Branch(children) = http {
+        children
+            .entry("request_headers".to_owned())
+            .or_insert_with(|| Node::Branch(BTreeMap::new()));
+    }
+
+    let mut ctx = Context::default();
+    for (name, node) in root {
+        ctx.add_variable_from_value(name, node_to_value(node));
+    }
+    ctx
+}
+
 /// Overlay structured input on the bag tree.
 fn overlay_structured(root: &mut BTreeMap<String, Node>, structured: &StructuredInput) {
     if let Some(metadata) = structured.metadata() {
@@ -144,10 +173,26 @@ fn build_tree(bag: &AttributeBag, include_metadata: bool) -> BTreeMap<String, No
         {
             continue;
         }
-        let segments: Vec<&str> = key.split('.').collect();
-        insert(&mut root, key, &segments, attr_to_value(value));
+        insert(&mut root, key, &segments(key), attr_to_value(value));
     }
     root
+}
+
+/// A bag key split into the maps it nests under.
+///
+/// A header name is one segment even when it contains a dot, which RFC 9110
+/// allows. Split, a client's `x-api-key.a` header would replace the value of
+/// `x-api-key` with a map, hiding a header a gateway may have set.
+fn segments(key: &str) -> Vec<&str> {
+    for (prefix, headers) in [
+        ("http.request_headers.", "request_headers"),
+        ("http.response_headers.", "response_headers"),
+    ] {
+        if let Some(name) = key.strip_prefix(prefix) {
+            return vec!["http", headers, name];
+        }
+    }
+    key.split('.').collect()
 }
 
 /// Insert a leaf at the dotted path, creating intermediate branches.
@@ -532,6 +577,37 @@ mod tests {
         bag.set("delegation", "scalar-value");
         bag.set("delegation.depth", 3_i64);
         assert!(truthy("delegation.depth == 3", &bag));
+    }
+
+    #[test]
+    fn a_dotted_header_name_does_not_hide_another_header() {
+        for headers in ["request_headers", "response_headers"] {
+            let mut bag = AttributeBag::new();
+            bag.set(format!("http.{headers}.x-api-key"), "k");
+            bag.set(format!("http.{headers}.x-api-key.a"), "other");
+            assert!(truthy(&format!("http.{headers}['x-api-key'] == 'k'"), &bag));
+            assert!(truthy(
+                &format!("http.{headers}['x-api-key.a'] == 'other'"),
+                &bag
+            ));
+        }
+    }
+
+    #[test]
+    fn a_condition_always_has_request_headers() {
+        let structured = StructuredInput::default();
+        let mut bag = AttributeBag::new();
+        let absent = "!('x-api-key' in http.request_headers)";
+        assert!(holds(absent, &condition_to_context(&bag, &structured)));
+
+        bag.set("http.method", "GET");
+        let ctx = condition_to_context(&bag, &structured);
+        assert!(holds(absent, &ctx));
+        assert!(holds("http.method == 'GET'", &ctx));
+
+        bag.set("http.request_headers.x-api-key", "k");
+        let ctx = condition_to_context(&bag, &structured);
+        assert!(holds("http.request_headers['x-api-key'] == 'k'", &ctx));
     }
 
     #[test]

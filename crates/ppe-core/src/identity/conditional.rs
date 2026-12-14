@@ -7,9 +7,10 @@
 // cache has always held. A route with a `when:`/`do:` step or a
 // `first_applicable:` group caches an `AuthenticationPlan` instead: its
 // entries in order, each holding the handlers it runs. Per request the engine
-// evaluates the conditions with APL's strict evaluator and runs the resolvers
-// they choose as one pipeline, so payload threading, declines and the
-// decision log work as they do for a plain list.
+// evaluates the conditions, APL's with its strict evaluator and a decision
+// point's through the loaded config's router, and runs the resolvers they
+// choose as one pipeline, so payload threading, declines and the decision log
+// work as they do for a plain list.
 //
 // A resolver in a group branch runs behind `FinalDecline`: once a branch is
 // chosen, its resolver's prefix decline ends the request rather than passing
@@ -25,6 +26,8 @@
 use std::sync::Arc;
 
 use praxis_policy_apl_core::authentication::{AuthenticationCondition, IdentitySlot};
+use praxis_policy_apl_core::route::StructuredInput;
+use praxis_policy_apl_core::step::PdpResolver;
 use praxis_policy_apl_core::{AttributeBag, ConditionError, evaluate_condition};
 
 use crate::context::PluginContext;
@@ -95,34 +98,82 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
     }
 }
 
-/// Whether `condition` holds for the request `http` describes, in APL's
-/// strict mode: an operand that cannot be evaluated is an error whatever the
-/// other operands say.
-///
-/// A header the request carries under two spellings is an error to read. The
-/// bag lowercases names, so it would hold whichever value it wrote last, and
-/// a condition must not choose a resolver from a value no resolver reads.
-fn condition_holds(
-    condition: &AuthenticationCondition,
-    http: Option<&HttpExtension>,
-    bag: &AttributeBag,
-) -> Result<bool, ConditionError> {
-    let AuthenticationCondition::Apl { expression, .. } = condition else {
-        return Err(ConditionError::new(
-            "decision point conditions are not evaluated in authentication",
-        ));
-    };
-    if let Some(http) = http {
-        for header in condition.request_headers_read().unwrap_or_default() {
-            if let Err(ExtractionError::Ambiguous) = single_header_ci(&http.request_headers, header)
-            {
-                return Err(ConditionError::new(format!(
-                    "the request carries the `{header}` header under more than one spelling"
-                )));
-            }
+/// What a request's conditions are evaluated against.
+struct ConditionInput<'a> {
+    http: Option<&'a HttpExtension>,
+    /// [`extract_request_attributes`] of `http`, and nothing else: conditions
+    /// run before identity is resolved. Built once for every condition the
+    /// request reaches.
+    bag: AttributeBag,
+    /// Evaluates decision point conditions.
+    pdps: &'a dyn PdpResolver,
+}
+
+impl<'a> ConditionInput<'a> {
+    fn new(extensions: &'a Extensions, pdps: &'a dyn PdpResolver) -> Self {
+        let http = extensions.http.as_deref();
+        let mut bag = AttributeBag::new();
+        if let Some(http) = http {
+            extract_request_attributes(http, &mut bag);
+        }
+        Self { http, bag, pdps }
+    }
+
+    /// Whether `condition` holds for the request.
+    ///
+    /// An APL condition is evaluated in strict mode: an operand that cannot be
+    /// evaluated is an error whatever the other operands say. A decision point
+    /// keeps its own language's rules, and an error it returns is an error here.
+    ///
+    /// A header the request carries under two spellings is an error to read. The
+    /// bag lowercases names, so it would hold whichever value it wrote last, and
+    /// a condition must not choose a resolver from a value no resolver reads.
+    /// What headers a decision point's condition reads is not known, so any such
+    /// header is an error for one.
+    async fn holds(&self, condition: &AuthenticationCondition) -> Result<bool, ConditionError> {
+        match condition {
+            AuthenticationCondition::Apl { expression, .. } => {
+                if let Some(http) = self.http {
+                    for header in condition.request_headers_read().unwrap_or_default() {
+                        if let Err(ExtractionError::Ambiguous) =
+                            single_header_ci(&http.request_headers, header)
+                        {
+                            return Err(ConditionError::new(format!(
+                                "the request carries the `{header}` header under more than one \
+                                 spelling"
+                            )));
+                        }
+                    }
+                }
+                evaluate_condition(expression, &self.bag)
+            },
+            AuthenticationCondition::Pdp(call) => {
+                // The client chose the name, so the reason does not repeat it.
+                if self.has_ambiguous_header() {
+                    return Err(ConditionError::new(
+                        "the request carries a header under more than one spelling",
+                    ));
+                }
+                self.pdps
+                    .evaluate_condition(call, &self.bag, &StructuredInput::default())
+                    .await
+                    .map_err(|error| ConditionError::new(error.to_string()))
+            },
         }
     }
-    evaluate_condition(expression, bag)
+
+    /// Whether two of the request's headers differ only in spelling, so the bag
+    /// holds fewer headers than the request does.
+    fn has_ambiguous_header(&self) -> bool {
+        self.http.is_some_and(|http| {
+            let in_bag = self
+                .bag
+                .iter()
+                .filter(|(key, _)| key.starts_with("http.request_headers."))
+                .count();
+            in_bag != http.request_headers.len()
+        })
+    }
 }
 
 /// A route's `authentication:` entries with the handlers each runs, in the
@@ -270,20 +321,18 @@ impl AuthenticationPlan {
     /// whose `when:`/`do:` steps all fail and that has no other entry is denied
     /// the same way, rather than running no resolver at all.
     ///
+    /// `pdps` evaluates the decision point conditions, such as `cel:`.
+    ///
     /// # Errors
     ///
     /// Returns a [`Refusal`] when a condition cannot be evaluated, when a group
     /// has no branch that holds, or when no entry applies.
-    pub(crate) fn select(&self, extensions: &Extensions) -> Result<Selection, Refusal> {
-        // Conditions read only the HTTP request, so the bag holds nothing
-        // else, and is built once for every condition the request reaches.
-        let http = extensions.http.as_deref();
-        let mut bag = AttributeBag::new();
-        if let Some(http) = http {
-            extract_request_attributes(http, &mut bag);
-        }
-        let evaluate = |condition: &AuthenticationCondition| condition_holds(condition, http, &bag);
-
+    pub(crate) async fn select(
+        &self,
+        extensions: &Extensions,
+        pdps: &dyn PdpResolver,
+    ) -> Result<Selection, Refusal> {
+        let input = ConditionInput::new(extensions, pdps);
         let mut selection = Selection::default();
         let mut applied = false;
         for (index, unit) in self.units.iter().enumerate() {
@@ -297,7 +346,7 @@ impl AuthenticationPlan {
                     condition,
                     entries,
                 } => {
-                    let holds = evaluate(condition).map_err(|error| {
+                    let holds = input.holds(condition).await.map_err(|error| {
                         condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
                     })?;
                     if holds {
@@ -310,7 +359,7 @@ impl AuthenticationPlan {
                     for (position, branch) in branches.iter().enumerate() {
                         let holds = match &branch.condition {
                             None => true,
-                            Some(condition) => evaluate(condition).map_err(|error| {
+                            Some(condition) => input.holds(condition).await.map_err(|error| {
                                 let label = branch_label(branch, position);
                                 condition_refusal(&mut selection.notes, index, Some(&label), &error)
                             })?,
@@ -623,6 +672,7 @@ mod tests {
     use std::collections::HashMap;
 
     use praxis_policy_apl_core::authentication::{AuthenticationEntry, parse_authentication_entry};
+    use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError};
 
     use super::*;
 
@@ -664,19 +714,53 @@ mod tests {
         request_with("GET", "/health", &[])
     }
 
+    /// A decision point whose condition is a bag key, which holds when the key
+    /// is present, or `error`, which cannot be evaluated.
+    struct FakeConditionPdp;
+
+    #[async_trait::async_trait]
+    impl PdpResolver for FakeConditionPdp {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            Err(PdpError::Dispatch("not a condition".to_owned()))
+        }
+
+        async fn evaluate_condition(
+            &self,
+            call: &PdpCall,
+            bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            match call.args.as_str().unwrap() {
+                "error" => Err(PdpError::Dispatch("no such key".to_owned())),
+                key => Ok(bag.contains(key)),
+            }
+        }
+    }
+
+    fn cel(source: &str) -> serde_yaml::Mapping {
+        serde_yaml::Mapping::from_iter([("cel".into(), source.into())])
+    }
+
     fn select(plan: &AuthenticationPlan) -> Result<Selection, Refusal> {
-        plan.select(&request())
+        futures::executor::block_on(plan.select(&request(), &FakeConditionPdp))
     }
 
     /// Whether `predicate` holds for `extensions`, read the way `select` reads
     /// it.
-    fn holds(predicate: &str, extensions: &Extensions) -> Result<bool, ConditionError> {
-        let http = extensions.http.as_deref();
-        let mut bag = AttributeBag::new();
-        if let Some(http) = http {
-            extract_request_attributes(http, &mut bag);
-        }
-        condition_holds(&condition(predicate), http, &bag)
+    fn holds(
+        predicate: impl Into<serde_yaml::Value>,
+        extensions: &Extensions,
+    ) -> Result<bool, ConditionError> {
+        let input = ConditionInput::new(extensions, &FakeConditionPdp);
+        futures::executor::block_on(input.holds(&condition(predicate)))
     }
 
     #[test]
@@ -840,15 +924,53 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_point_condition_denies_rather_than_being_skipped() {
-        let cel = serde_yaml::Mapping::from_iter([("cel".into(), "true".into())]);
+    fn a_decision_point_condition_chooses_a_branch() {
         let mut plan = AuthenticationPlan::default();
-        plan.push_when(None, condition(cel), Vec::new());
+        plan.push_group(
+            None,
+            vec![
+                PlanBranch::new(None, Some(condition(cel("http.host"))), Vec::new()),
+                PlanBranch::new(None, Some(condition(cel("http.method"))), Vec::new()),
+            ],
+        );
+        let Ok(selection) = select(&plan) else {
+            panic!("the second branch holds");
+        };
+        assert_eq!(selection.notes[0].fields()["branch"], "[1]");
+    }
+
+    #[test]
+    fn a_decision_point_condition_error_denies_rather_than_being_skipped() {
+        let mut plan = AuthenticationPlan::default();
+        plan.push_when(None, condition(cel("error")), Vec::new());
         plan.push_always(Vec::new());
 
         let Err(refusal) = select(&plan) else {
-            panic!("a condition nothing evaluates denies");
+            panic!("an error denies rather than moving on");
         };
         assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+        let note = refusal.notes.last().unwrap();
+        assert!(note.fields()["reason"].contains("no such key"));
+    }
+
+    /// Which headers the condition reads is not known, so it cannot be checked
+    /// against the ambiguous one alone.
+    #[test]
+    fn any_header_under_two_spellings_is_an_error_for_a_decision_point_condition() {
+        let ambiguous = request_with("GET", "/", &[("X-Tag", "a"), ("x-tag", "b"), ("x", "c")]);
+        let err = holds(cel("http.method"), &ambiguous).expect_err("ambiguous header");
+        assert!(err.reason.contains("more than one spelling"), "{err}");
+        assert!(
+            !err.reason.contains("x-tag"),
+            "the client chose the name: {err}"
+        );
+
+        let distinct = request_with("GET", "/", &[("X-Tag", "a"), ("x", "c")]);
+        assert_eq!(holds(cel("http.method"), &distinct), Ok(true));
+        assert_eq!(
+            holds(cel("http.method"), &Extensions::default()),
+            Ok(false),
+            "a request without an HTTP slot is not ambiguous"
+        );
     }
 }
