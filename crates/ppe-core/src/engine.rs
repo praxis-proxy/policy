@@ -53,7 +53,7 @@ pub const DEFAULT_ROUTE_CACHE_MAX_ENTRIES: usize = 10_000;
 pub const VIOLATION_UNREADABLE_REQUEST_PATH: &str = "unreadable_request_path";
 
 /// Violation code for a request an `assertions:` entry refused to forward
-/// because the state it asserts resolved to nothing. Stable, so a host can map
+/// because its source gave no value that can be sent. Stable, so a host can map
 /// it without matching on the reason text, and in the `auth.*` family beside
 /// the claim map's own denial, since it is the same kind of refusal: identity
 /// the configuration requires and the token did not carry.
@@ -260,8 +260,8 @@ fn deny_missing_assertion(
     let violation = crate::error::PluginViolation::new(
         VIOLATION_ASSERTION_MISSING,
         format!(
-            "`{}` asserts header `{}` from `{}`, which resolved to nothing, and the entry declares \
-             `on_missing: deny`",
+            "`{}` asserts header `{}` from `{}`, which gave no value that can be sent, and the \
+             entry requires one",
             direction.label(),
             missing.header,
             missing.source,

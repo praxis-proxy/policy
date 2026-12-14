@@ -175,6 +175,12 @@ impl Presentation {
     /// Refuse a target that cannot safely carry a credential.
     pub(crate) fn check_target(&self, where_: &str) -> Result<(), String> {
         let header = self.header();
+        // Legal in a header name, but a removal would read it as a wildcard.
+        if header.contains('*') {
+            return Err(format!(
+                "{where_}: `present:` header `{header}` must be one exact name, without `*`"
+            ));
+        }
         if let Some(refused) = floor::presentation_refusal(header) {
             return Err(format!(
                 "{where_}: `present:` cannot write `{header}`: {refused}"

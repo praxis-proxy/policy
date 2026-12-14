@@ -316,6 +316,8 @@ impl CredentialBlock {
     }
 
     /// Every header this block removes from a caller's request, lowercase.
+    ///
+    /// The Praxis `policy` filter reads it to check its pipeline at load.
     #[must_use]
     pub fn caller_headers(&self) -> BTreeSet<String> {
         self.strip

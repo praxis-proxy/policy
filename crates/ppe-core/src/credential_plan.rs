@@ -375,17 +375,7 @@ impl PlanState {
     /// cannot be sent.
     pub(crate) fn binding(&self, row: &CredentialMapping) -> Option<CredentialBinding> {
         let secret = self.snapshot.secret(&row.secret)?.get();
-        if secret.trim().is_empty() {
-            return None;
-        }
-        // Sized up front, so no reallocation leaves a copy behind.
-        let prefix = row.present.prefix();
-        let mut value = Zeroizing::new(String::with_capacity(prefix.len() + secret.len()));
-        value.push_str(prefix);
-        value.push_str(&secret);
-        if render::wire_defect(&value).is_some() {
-            return None;
-        }
+        let value = render::present_secret(&row.present, &secret)?;
         Some(CredentialBinding {
             header: Some((row.present.header().to_owned(), value)),
             removals: self.credential.removals().clone(),
@@ -440,7 +430,10 @@ impl PlanState {
 // -----------------------------------------------------------------------------
 
 /// The result of binding one request's credential.
+///
+/// A host must check `outcome`: on a denial nothing may be forwarded.
 #[derive(Debug)]
+#[must_use = "`outcome` may be a denial"]
 #[non_exhaustive]
 pub struct CredentialBindResult {
     /// What was bound or refused. The engine does not log it; the host does.
@@ -458,6 +451,7 @@ pub struct CredentialBindResult {
 /// The header changes that bind a credential.
 ///
 /// Apply every removal, then the header. The value is wiped on drop.
+#[must_use = "the credential is sent only if the host applies it"]
 pub struct CredentialBinding {
     header: Option<(String, Zeroizing<String>)>,
     removals: BTreeSet<String>,
@@ -552,11 +546,11 @@ pub(crate) fn skipped_steps(
 pub(crate) fn verdict(result: &mut PipelineResult) -> Option<(PluginViolation, PluginViolation)> {
     let raised = result.violation.take()?;
     // Only an enforcing step's own answer keeps its code. An error, a timeout,
-    // a panic and the engine's refusals all mean no answer was obtained.
+    // a panic and the engine's refusals all mean no answer was obtained. The
+    // violation is compared, not the plugin: one plugin may run as two steps.
     let answered = result.decision_log.steps().iter().any(|step| {
         step.phase == PluginMode::Concurrent
-            && raised.plugin_name.as_ref() == Some(&step.plugin_name)
-            && matches!(step.action, PluginAction::Denied(_))
+            && matches!(&step.action, PluginAction::Denied(answer) if **answer == raised)
     });
     let shown = if answered {
         let status = raised

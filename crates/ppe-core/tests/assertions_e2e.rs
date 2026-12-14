@@ -1667,6 +1667,25 @@ routes:
         );
     }
 
+    #[tokio::test]
+    async fn a_presented_secret_rotated_to_an_unsendable_value_denies() {
+        let fixture = Fixture::new("sk-live\n");
+        let engine = engine_reading_secrets(&fixture.config(BEARER_KEY)).await;
+        fixture.write("sk-live\n\n");
+        let report = engine.refresh_secrets().await;
+        assert!(report.is_ok(), "{report:?}");
+
+        let ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta("search"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        let violation = result.violation.as_ref().expect("the request is denied");
+        assert_eq!(violation.code, "auth.assertion_missing");
+        assert!(!format!("{violation:?}").contains("sk-live"));
+        assert!(request_headers(&result).is_empty());
+    }
+
     /// The artifact is what an operator and a security reviewer read to learn
     /// what crosses the boundary. It has to name the secret and never print it.
     #[test]
@@ -2682,12 +2701,19 @@ secrets:
     #[tokio::test]
     async fn an_opted_in_route_always_strips_both_caller_credentials() {
         let mounts = Mounts::new();
-        for rows in [&[OPENAI_ROW, ANTHROPIC_ROW][..], &[OPENAI_ROW][..]] {
+        for (rows, allowed) in [
+            (&[OPENAI_ROW, ANTHROPIC_ROW][..], "openai_provider"),
+            (&[OPENAI_ROW][..], "openai_provider"),
+            (&[ANTHROPIC_ROW][..], "anthropic_provider"),
+        ] {
             let yaml = mounts.document(
                 &table(rows),
                 &format!(
                     "routes:\n{}",
-                    route("chat", "{ allow: [openai_provider], strip: [Api-Key] }")
+                    route(
+                        "chat",
+                        &format!("{{ allow: [{allowed}], strip: [Api-Key] }}")
+                    )
                 ),
             );
             let engine = engine_over(&yaml).await;
@@ -2733,6 +2759,10 @@ secrets:
             (
                 format!("{{ {reference}, secret: openai_provider, clusters: [a], present: {{ api_key: connection }} }}"),
                 "connection",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a], present: {{ api_key: 'x-*' }} }}"),
+                "one exact name",
             ),
             (
                 "{ ref: { kubernetes_secret: { name: OpenAI, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [a], present: bearer }".to_owned(),
@@ -3451,13 +3481,21 @@ routes:
             &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
         ))
         .await;
-        let held = plan(&engine).await;
-        mounts.write("openai-provider/token", "sk-one\nx-injected: yes");
-        assert!(engine.refresh_secrets().await.is_ok());
+        for value in [
+            "sk-one\nx-injected: yes",
+            "   ",
+            "sk-\u{1b}one",
+            "sk-one\u{7f}",
+        ] {
+            let held = plan(&engine).await;
+            mounts.write("openai-provider/token", value);
+            let report = engine.refresh_secrets().await;
+            assert!(report.is_ok(), "{value:?}: {report:?}");
 
-        let bound = engine.bind_credential(held, to_openai(), None).await;
-        assert_refused(&bound, CREDENTIAL_SECRET_UNAVAILABLE_CODE, 503);
-        assert_eq!(bound.audit.secret.as_deref(), Some("openai_provider"));
+            let bound = engine.bind_credential(held, to_openai(), None).await;
+            assert_refused(&bound, CREDENTIAL_SECRET_UNAVAILABLE_CODE, 503);
+            assert_eq!(bound.audit.secret.as_deref(), Some("openai_provider"));
+        }
     }
 
     #[tokio::test]
@@ -3556,10 +3594,11 @@ routes:
             if self.setting("deny") != request.secret() {
                 return Ok(erase_result(PluginResult::<CredentialBindRequest>::allow()));
             }
-            let details = HashMap::from([
-                ("http.status".to_owned(), serde_json::json!(429)),
-                ("secret".to_owned(), serde_json::json!(request.secret())),
-            ]);
+            let mut details =
+                HashMap::from([("secret".to_owned(), serde_json::json!(request.secret()))]);
+            if let Ok(status) = self.setting("status").parse::<i64>() {
+                details.insert("http.status".to_owned(), serde_json::json!(status));
+            }
             Ok(erase_result(PluginResult::<CredentialBindRequest>::deny(
                 PluginViolation::new("quota.exhausted", request.reference().to_string())
                     .with_details(details)
@@ -3645,7 +3684,11 @@ routes:
         let mounts = Mounts::new();
         let (engine, calls) = judged_engine(
             &mounts,
-            &judge("quota", "concurrent", "{ deny: openai_provider }"),
+            &judge(
+                "quota",
+                "concurrent",
+                "{ deny: openai_provider, status: '429' }",
+            ),
             "",
             "[quota]",
         )
@@ -3684,6 +3727,37 @@ routes:
             assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
             assert!(bound.audit.refused_by.is_some(), "{act}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_step_denial_without_an_error_status_is_a_403() {
+        let mounts = Mounts::new();
+        for status in ["", ", status: '200'", ", status: '600'"] {
+            let config = format!("{{ deny: openai_provider{status} }}");
+            let (engine, _calls) = judged_engine(
+                &mounts,
+                &judge("quota", "concurrent", &config),
+                "",
+                "[quota]",
+            )
+            .await;
+            let bound = bind(&engine, to_openai()).await;
+            assert_refused(&bound, "quota.exhausted", 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_is_not_mistaken_for_another_steps_denial() {
+        let mounts = Mounts::new();
+        let (engine, _calls) = judged_engine(
+            &mounts,
+            &judge("quota", "concurrent", "{}"),
+            "",
+            "[{ name: quota, config: { act: error } }, { name: quota, config: { deny: openai_provider } }]",
+        )
+        .await;
+        let bound = bind(&engine, to_openai()).await;
+        assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
     }
 
     #[tokio::test]
@@ -3729,7 +3803,8 @@ routes:
             ),
         ] {
             let (engine, calls) = judged_engine(&mounts, &plugins, global, steps).await;
-            bind(&engine, to_openai()).await.outcome.expect("binds");
+            let bound = bind(&engine, to_openai()).await;
+            assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
             assert_eq!(tags(&calls), expected, "{steps}");
         }
     }
@@ -3784,12 +3859,12 @@ routes:
             .expect("the config reloads");
 
         let bound = engine.bind_credential(held, to_openai(), None).await;
-        bound.outcome.expect("binds");
+        assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
         assert_eq!(tags(&calls), ["old"]);
         assert_eq!(bound.audit.generation, decided_on);
 
         let bound = bind(&engine, to_openai()).await;
-        bound.outcome.expect("binds");
+        assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
         assert_eq!(tags(&calls), ["new"]);
         assert_eq!(bound.audit.generation, engine.config_generation());
     }
