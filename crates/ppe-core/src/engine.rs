@@ -3497,7 +3497,17 @@ impl PolicyEngine {
                 self.initialized.store(true, Ordering::Release);
             }
         }
-        info!("PolicyEngine initialized successfully");
+        // A host on Tokio that dropped the `tokio` feature shows up here as
+        // caller-thread mode with the feature off.
+        info!(
+            mode = if on_caller_thread {
+                "caller_thread"
+            } else {
+                "tokio"
+            },
+            tokio_feature = cfg!(feature = "tokio"),
+            "PolicyEngine initialized successfully",
+        );
         Ok(())
     }
 
@@ -3674,14 +3684,19 @@ impl PolicyEngine {
                 );
             }
         }
-        let route_instances = std::mem::take(
-            &mut *self
-                .route_instances
+        // Each instance stays tracked until its shutdown returns, so a call
+        // that replaces this dropped future still reaches the rest.
+        let lock_instances = || {
+            self.route_instances
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for plugin in route_instances {
-            shut_down_route_instance(plugin).await;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        loop {
+            let Some(plugin) = lock_instances().first().cloned() else {
+                break;
+            };
+            shut_down_route_instance(Arc::clone(&plugin)).await;
+            lock_instances().retain(|instance| !Arc::ptr_eq(instance, &plugin));
         }
 
         // A route cache entry outlives this call, and a later `initialize()`
@@ -7990,6 +8005,79 @@ plugins:
         assert!(
             Arc::ptr_eq(&tracked[0], &current),
             "the current instance is still tracked"
+        );
+    }
+
+    #[test]
+    fn a_dropped_shutdown_leaves_the_remaining_route_instances_to_the_next() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures::FutureExt as _;
+
+        /// Stays pending on its first `shutdown`, then completes.
+        struct StallsOnce(PluginConfig, AtomicUsize);
+
+        #[async_trait]
+        impl Plugin for StallsOnce {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                if self.1.fetch_add(1, Ordering::AcqRel) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        struct CountsShutdowns(PluginConfig, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Plugin for CountsShutdowns {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                self.1.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        praxis_policy_orchestration::block_on(engine.initialize()).expect("initialize");
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let stalls: Arc<dyn Plugin> = Arc::new(StallsOnce(
+            make_config("stalls", 10, PluginMode::Sequential),
+            AtomicUsize::new(0),
+        ));
+        let counts: Arc<dyn Plugin> = Arc::new(CountsShutdowns(
+            make_config("counts", 10, PluginMode::Sequential),
+            Arc::clone(&shutdowns),
+        ));
+        engine
+            .route_instances
+            .lock()
+            .unwrap()
+            .extend([stalls, counts]);
+
+        assert!(
+            engine.shutdown().now_or_never().is_none(),
+            "the first shutdown stalls on the first instance and is dropped there"
+        );
+        assert_eq!(shutdowns.load(Ordering::Acquire), 0, "not reached yet");
+
+        praxis_policy_orchestration::block_on(engine.shutdown());
+
+        assert_eq!(
+            shutdowns.load(Ordering::Acquire),
+            1,
+            "the next shutdown reaches the instance the dropped one did not"
+        );
+        assert!(
+            engine.route_instances.lock().unwrap().is_empty(),
+            "every instance is released once shut down"
         );
     }
 
