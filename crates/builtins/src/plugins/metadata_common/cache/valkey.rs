@@ -9,13 +9,13 @@ use praxis_policy_core::extensions::{AcquiredFacts, MetadataCacheDisposition, Me
 use redis::{AsyncCommands as _, Script};
 use serde::{Deserialize, Serialize};
 
-use super::config::CacheConfig;
+use super::config::{CacheConfig, CacheStoreConfig};
 use super::key::CacheKey;
 use super::store::{CacheLookup, Departure, MetadataCacheStore, RefreshCandidate};
 use crate::plugins::metadata_common::response::ParsedResponse;
 use crate::plugins::metadata_common::{Fetched, ResponseCounts};
+use crate::session::valkey::BuildError;
 use crate::session::valkey::connection::Valkey;
-use crate::session::valkey::{BuildError, ValkeyConfig};
 
 const INDEX_LUA: &str = "
 local function clean(now)
@@ -80,6 +80,7 @@ if redis.call('GET', KEYS[7]) ~= ARGV[7] then return 0 end
 remove(KEYS[1])
 local payload_size = tonumber(ARGV[3])
 if payload_size > tonumber(ARGV[5]) then return -1 end
+if tonumber(ARGV[2]) <= 0 then return 0 end
 local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 redis.call('HSET', KEYS[4], KEYS[1], size)
@@ -128,6 +129,7 @@ if redis.call('GET', KEYS[7]) ~= ARGV[8]
 remove(KEYS[1])
 local payload_size = tonumber(ARGV[4])
 if payload_size > tonumber(ARGV[6]) then return -1 end
+if tonumber(ARGV[3]) <= 0 then return 0 end
 local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 redis.call('HSET', KEYS[4], KEYS[1], size)
@@ -198,21 +200,28 @@ struct StoredEntry {
     ttl_millis: u64,
 }
 
+#[derive(Serialize)]
+struct StoredEntryRef<'a> {
+    accepted_status: u16,
+    counts: ResponseCounts,
+    etag: Option<&'a str>,
+    facts: &'a AcquiredFacts,
+    generation: Option<u64>,
+    kept_millis: i64,
+    max_age_millis: Option<u64>,
+    stale_millis: u64,
+    ttl_millis: u64,
+}
+
 impl ValkeyMetadataStore {
     pub(super) fn new(config: &CacheConfig, namespace: &str) -> Result<Self, String> {
-        let raw = config
+        let store = config
             .store
             .as_ref()
             .ok_or_else(|| "missing `cache.store` configuration".to_owned())?;
-        let valkey_config = ValkeyConfig::from_value(raw)
-            .map_err(|error| format!("invalid metadata cache Valkey config: {error}"))?;
-        let prefix = raw
-            .get("key_prefix")
-            .and_then(serde_yaml::Value::as_str)
-            .unwrap_or("metadata:v1");
-        if prefix.trim().is_empty() {
-            return Err("`cache.store.key_prefix` must not be empty".to_owned());
-        }
+        let CacheStoreConfig::Valkey(store) = store;
+        let valkey_config = store.valkey_config()?;
+        let prefix = store.key_prefix();
         let valkey = Valkey::new(&valkey_config, format!("{prefix}:{namespace}:")).map_err(
             |error: BuildError| format!("invalid metadata cache Valkey config: {error}"),
         )?;
@@ -340,18 +349,17 @@ impl ValkeyMetadataStore {
         } else {
             self.ttl
         };
-        let facts = response
-            .response
-            .facts
-            .clone()
-            .with_cache(MetadataCacheDisposition::Disabled);
+        let facts = &response.response.facts;
         if facts.outcome() != MetadataOutcome::Success {
             return Err("metadata cache accepts successful records only".to_owned());
         }
-        let entry = StoredEntry {
+        facts
+            .validate()
+            .map_err(|_error| "metadata cache entry is not a valid record".to_owned())?;
+        let entry = StoredEntryRef {
             accepted_status: response.accepted_status.as_u16(),
             counts: response.response.counts,
-            etag: response.etag.clone(),
+            etag: response.etag.as_deref(),
             facts,
             generation,
             kept_millis,
@@ -420,14 +428,20 @@ impl ValkeyMetadataStore {
 
 #[async_trait::async_trait]
 impl MetadataCacheStore for ValkeyMetadataStore {
-    fn entry_sizes(
+    fn prepare(
         &self,
         response: &Fetched,
         generation: Option<u64>,
-    ) -> Result<(usize, usize), String> {
-        let (value, _) = self.encode(response, generation, Utc::now().timestamp_millis())?;
-        let total = value.len().saturating_add(256);
-        Ok((value.len(), total))
+    ) -> Result<super::store::PreparedCacheEntry, String> {
+        let (value, retention) =
+            self.encode(response, generation, Utc::now().timestamp_millis())?;
+        let entry_bytes = value.len();
+        let retained_bytes = entry_bytes.saturating_add(256);
+        Ok(super::store::PreparedCacheEntry {
+            entry_bytes,
+            retained_bytes,
+            valkey_record: Some((value, retention)),
+        })
     }
 
     #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -437,17 +451,19 @@ impl MetadataCacheStore for ValkeyMetadataStore {
 
     async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
         match self.lookup_value(key).await? {
-            Some((value, refusal_epoch)) => match Self::decode(key, value, refusal_epoch) {
-                Ok(lookup) => Ok(lookup),
-                Err(error) => {
-                    tracing::warn!(
-                        target: "praxis_policy::metadata_callout",
-                        error = %error,
-                        "discarding a corrupt shared metadata cache entry"
-                    );
-                    self.remove_value(key).await?;
-                    Ok(CacheLookup::Miss)
-                },
+            Some((value, refusal_epoch)) => {
+                match Self::decode(key, value, refusal_epoch) {
+                    Ok(lookup) => Ok(lookup),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "praxis_policy::metadata_callout",
+                            error = %error,
+                            "discarding a corrupt shared metadata cache entry"
+                        );
+                        self.remove_value(key).await?;
+                        Err("corrupt shared record was removed; bypassing cache for this evaluation".to_owned())
+                    },
+                }
             },
             None => Ok(CacheLookup::Miss),
         }
@@ -475,11 +491,13 @@ impl MetadataCacheStore for ValkeyMetadataStore {
     async fn insert(
         &self,
         key: CacheKey,
-        response: Arc<Fetched>,
+        _response: Arc<Fetched>,
         departure: Departure,
+        prepared: super::store::PreparedCacheEntry,
     ) -> Result<(), String> {
-        let kept_millis = Utc::now().timestamp_millis();
-        let (value, retain_for) = self.encode(&response, departure.generation(), kept_millis)?;
+        let (value, retain_for) = prepared
+            .valkey_record
+            .ok_or_else(|| "shared cache entry was not prepared for Valkey".to_owned())?;
         let refusal_epoch = departure
             .shared_epoch()
             .ok_or_else(|| "shared metadata departure has no refusal epoch".to_owned())?;
@@ -705,10 +723,46 @@ mod tests {
             breaker_transition: None,
         };
 
-        let (entry_bytes, retained_bytes) = store
-            .entry_sizes(&response, Some(0))
+        let prepared = store
+            .prepare(&response, Some(0))
             .expect("size computation must leave policy to classify oversize");
-        assert!(entry_bytes > store.max_entry_bytes);
-        assert!(retained_bytes > entry_bytes);
+        assert!(prepared.entry_bytes > store.max_entry_bytes);
+        assert!(prepared.retained_bytes > prepared.entry_bytes);
+    }
+
+    #[test]
+    fn max_age_zero_prepares_a_no_store_value_without_a_zero_expiry() {
+        // RFC 9111 §5.2.2.1 defines max-age=0 as immediately stale.
+        let config = cache_config(&json!({
+            "store": {
+                "kind": "valkey",
+                "endpoint": "redis://127.0.0.1:6379",
+                "tls": false,
+                "hmac_secret": "metadata-cache-hmac"
+            }
+        }));
+        let store = ValkeyMetadataStore::new(&config, "test-namespace")
+            .expect("a lazy Valkey pool accepts the local endpoint");
+        let response = Fetched {
+            accepted_status: http::StatusCode::OK,
+            response: ParsedResponse {
+                counts: ResponseCounts::default(),
+                facts: AcquiredFacts::success(
+                    json!({"active": true}),
+                    Utc::now(),
+                    MetadataCacheDisposition::Disabled,
+                ),
+            },
+            etag: None,
+            max_age: Some(Duration::ZERO),
+            attempts: 1,
+            cache: MetadataCacheDisposition::Disabled,
+            breaker_transition: None,
+        };
+        let (_, retention) = store
+            .encode(&response, Some(0), Utc::now().timestamp_millis())
+            .expect("zero max-age is a valid no-store value");
+        assert_eq!(retention, Duration::ZERO);
+        assert!(INSERT_LUA.contains("if tonumber(ARGV[2]) <= 0 then return 0 end"));
     }
 }

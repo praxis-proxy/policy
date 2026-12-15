@@ -145,28 +145,13 @@ impl ResponseParser {
             ResponseType::Text => self.parse_text(&response.body)?,
         };
         if !self.config.projection.is_empty() {
-            let value = parsed.facts.value().cloned().ok_or_else(bad_response)?;
-            let object_root = value.is_object();
-            let empty_root = match &value {
-                Value::Array(_) => Value::Array(Vec::new()),
-                Value::Object(_) => Value::Object(serde_json::Map::new()),
-                _ => Value::Null,
-            };
-            let view = match value {
-                Value::Object(fields) => Value::Object(fields),
-                other => Value::Object(serde_json::Map::from_iter([("value".to_owned(), other)])),
-            };
-            let projected = project(&view, &self.config.projection)
-                .ok_or_else(|| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
-            let projected = if object_root {
-                projected
+            let value = parsed.facts.value().ok_or_else(bad_response)?;
+            let projected = if value.is_object() {
+                project(value, &self.config.projection)
             } else {
-                projected
-                    .as_object()
-                    .and_then(|fields| fields.get("value"))
-                    .cloned()
-                    .unwrap_or(empty_root)
-            };
+                project_non_object_root(value, &self.config.projection)
+            }
+            .ok_or_else(|| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
             parsed.facts = parsed
                 .facts
                 .with_projected_value(projected)
@@ -290,6 +275,26 @@ fn project(value: &Value, paths: &[String]) -> Option<Value> {
         }
     }
     Some(selected)
+}
+
+fn project_non_object_root(value: &Value, paths: &[String]) -> Option<Value> {
+    if paths.iter().any(|path| path == "/value") {
+        return Some(value.clone());
+    }
+    let paths: Vec<_> = paths
+        .iter()
+        .filter_map(|path| path.strip_prefix("/value/"))
+        .map(|path| format!("/{path}"))
+        .collect();
+    let empty_root = match value {
+        Value::Array(_) => Value::Array(Vec::new()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Value::Null,
+        Value::Object(_) => return None,
+    };
+    if paths.is_empty() {
+        return Some(empty_root);
+    }
+    project(value, &paths).or(Some(empty_root))
 }
 
 fn pointer<'a>(mut value: &'a Value, segments: &[String]) -> Option<&'a Value> {
@@ -645,6 +650,23 @@ mod tests {
             Some(&json!({"roles": [null, {"name": "writer"}]})),
             "array positions remain stable while unselected fields are removed"
         );
+    }
+
+    #[test]
+    fn projection_preserves_the_validated_exact_numeric_token() {
+        let parser = ResponseParser::compile(&ResponseConfig {
+            projection: vec!["/n".to_owned()],
+            ..ResponseConfig::default()
+        })
+        .expect("projection config");
+        let parsed = parser
+            .parse(&response(
+                "application/json",
+                200,
+                r#"{"n":0.1000000000000000055511151231257827021181583404541015625}"#,
+            ))
+            .expect("projection retains the source parser's numeric validation");
+        assert_eq!(parsed.facts.value(), Some(&json!({"n": 0.1})));
     }
 
     #[test]

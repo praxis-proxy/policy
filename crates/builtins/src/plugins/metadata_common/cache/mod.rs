@@ -23,7 +23,7 @@ use self::config::{CacheConfig, OversizeBehavior};
 pub(crate) use self::flight::FlightClaim;
 use self::flight::Flights;
 use self::key::KeySpec;
-pub(crate) use self::store::{CacheLookup, Departure, RefreshCandidate};
+pub(crate) use self::store::{CacheLookup, Departure, PreparedCacheEntry, RefreshCandidate};
 use self::store::{InProcessStore, MetadataCacheStore};
 use super::request::CompiledRequest;
 use super::{CalloutFailure, Fetched};
@@ -130,21 +130,21 @@ impl MetadataCache {
         key: CacheKey,
         response: Arc<Fetched>,
         departure: Departure,
+        prepared: PreparedCacheEntry,
     ) -> Result<(), String> {
-        let mut canonical = Fetched::clone(&response);
-        canonical.cache = MetadataCacheDisposition::Disabled;
-        canonical.breaker_transition = None;
-        canonical.attempts = 0;
-        self.store.insert(key, Arc::new(canonical), departure).await
+        self.store.insert(key, response, departure, prepared).await
     }
 
-    pub(crate) fn is_oversize(
+    pub(crate) fn prepare(
         &self,
         response: &Fetched,
         generation: Option<u64>,
-    ) -> Result<bool, String> {
-        let (entry_bytes, retained_bytes) = self.store.entry_sizes(response, generation)?;
-        Ok(entry_bytes > self.max_entry_bytes || retained_bytes > self.max_bytes)
+    ) -> Result<PreparedCacheEntry, String> {
+        self.store.prepare(response, generation)
+    }
+
+    pub(crate) fn is_oversize(&self, prepared: &PreparedCacheEntry) -> bool {
+        prepared.entry_bytes > self.max_entry_bytes || prepared.retained_bytes > self.max_bytes
     }
 
     pub(crate) const fn oversize_behavior(&self) -> OversizeBehavior {
@@ -242,10 +242,15 @@ pub(crate) mod tests {
         let cache = cache();
         let mut response = Fetched::clone(&fetched(json!(1)));
         response.cache = MetadataCacheDisposition::Miss;
+        let response = Arc::new(response);
+        let prepared = cache
+            .prepare(&response, Some(0))
+            .expect("prepare cache entry");
         futures::executor::block_on(cache.insert(
             key(1),
-            Arc::new(response),
+            response,
             departure(&cache, Some(0)),
+            prepared,
         ))
         .expect("cache insert");
 
@@ -279,10 +284,15 @@ pub(crate) mod tests {
             (Ok(refusal), false),
         ] {
             let cache = cache();
+            let response = fetched(json!(1));
+            let prepared = cache
+                .prepare(&response, Some(0))
+                .expect("prepare cache entry");
             futures::executor::block_on(cache.insert(
                 key(1),
-                fetched(json!(1)),
+                response,
                 departure(&cache, Some(0)),
+                prepared,
             ))
             .expect("cache insert");
             futures::executor::block_on(cache.observe(None, &result));

@@ -285,11 +285,15 @@ impl AcquiredFacts {
     /// Returns [`MetadataInstallError`] when the selected value is outside
     /// the metadata record's accepted shape or numeric domain.
     pub fn with_projected_value(mut self, value: Value) -> Result<Self, MetadataInstallError> {
-        validate_keys(&value, true, false)?;
+        let validated_numbers = self
+            .numbers_validated
+            .then(|| self.value.as_ref().map(collect_numbers))
+            .flatten();
+        validate_projected_numbers(&value, validated_numbers.as_deref())?;
+        validate_keys(&value, true, true)?;
         self.value = Some(value);
-        self.numbers_validated = false;
-        validate_record(&self)?;
         self.numbers_validated = true;
+        validate_record(&self)?;
         Ok(self)
     }
 
@@ -653,6 +657,55 @@ fn validate_keys(
         },
         Value::Number(number) if !numbers_validated => validate_number(number),
         _ => Ok(()),
+    }
+}
+
+fn collect_numbers(value: &Value) -> Vec<serde_json::Number> {
+    let mut numbers = Vec::new();
+    collect_numbers_into(value, &mut numbers);
+    numbers
+}
+
+fn collect_numbers_into(value: &Value, numbers: &mut Vec<serde_json::Number>) {
+    match value {
+        Value::Number(number) => numbers.push(number.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_numbers_into(item, numbers);
+            }
+        },
+        Value::Object(fields) => {
+            for child in fields.values() {
+                collect_numbers_into(child, numbers);
+            }
+        },
+        Value::Null | Value::Bool(_) | Value::String(_) => {},
+    }
+}
+
+fn validate_projected_numbers(
+    value: &Value,
+    validated_source_numbers: Option<&[serde_json::Number]>,
+) -> Result<(), MetadataInstallError> {
+    match value {
+        Value::Number(number)
+            if !validated_source_numbers.is_some_and(|numbers| numbers.contains(number)) =>
+        {
+            validate_number(number)
+        },
+        Value::Array(items) => {
+            for item in items {
+                validate_projected_numbers(item, validated_source_numbers)?;
+            }
+            Ok(())
+        },
+        Value::Object(fields) => {
+            for child in fields.values() {
+                validate_projected_numbers(child, validated_source_numbers)?;
+            }
+            Ok(())
+        },
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => Ok(()),
     }
 }
 

@@ -17,6 +17,14 @@ use super::config::CacheConfig;
 use super::key::CacheKey;
 use crate::plugins::metadata_common::Fetched;
 
+/// A response serialized once for size classification and cache insertion.
+pub(crate) struct PreparedCacheEntry {
+    pub(crate) entry_bytes: usize,
+    pub(crate) retained_bytes: usize,
+    #[cfg(feature = "valkey")]
+    pub(crate) valkey_record: Option<(Vec<u8>, Duration)>,
+}
+
 /// One reading of both clocks. The wall clock catches time a suspended host's
 /// monotonic clock did not count.
 #[derive(Clone, Copy, Debug)]
@@ -37,11 +45,11 @@ impl Now {
 /// Where successful responses are kept.
 #[async_trait]
 pub(crate) trait MetadataCacheStore: Send + Sync {
-    fn entry_sizes(
+    fn prepare(
         &self,
         response: &Fetched,
         generation: Option<u64>,
-    ) -> Result<(usize, usize), String>;
+    ) -> Result<PreparedCacheEntry, String>;
 
     /// The retained response, if it is still fresh.
     #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -59,6 +67,7 @@ pub(crate) trait MetadataCacheStore: Send + Sync {
         key: CacheKey,
         response: Arc<Fetched>,
         departure: Departure,
+        prepared: PreparedCacheEntry,
     ) -> Result<(), String>;
 
     async fn revalidate(
@@ -207,10 +216,6 @@ impl Departure {
     }
 
     #[cfg(feature = "valkey")]
-    pub(crate) const fn generation(self) -> Option<u64> {
-        self.generation
-    }
-
     #[cfg(feature = "valkey")]
     pub(crate) const fn shared_epoch(self) -> Option<u128> {
         self.shared_epoch
@@ -314,13 +319,18 @@ impl InProcessStore {
 
 #[async_trait]
 impl MetadataCacheStore for InProcessStore {
-    fn entry_sizes(
+    fn prepare(
         &self,
         response: &Fetched,
         _generation: Option<u64>,
-    ) -> Result<(usize, usize), String> {
+    ) -> Result<PreparedCacheEntry, String> {
         let bytes = retained_bytes(response);
-        Ok((bytes, bytes))
+        Ok(PreparedCacheEntry {
+            entry_bytes: bytes,
+            retained_bytes: bytes,
+            #[cfg(feature = "valkey")]
+            valkey_record: None,
+        })
     }
 
     #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -349,6 +359,7 @@ impl MetadataCacheStore for InProcessStore {
         key: CacheKey,
         response: Arc<Fetched>,
         departure: Departure,
+        _prepared: PreparedCacheEntry,
     ) -> Result<(), String> {
         let bytes = retained_bytes(&response);
         let mut state = self.state();
@@ -356,7 +367,17 @@ impl MetadataCacheStore for InProcessStore {
             state.remove(&key);
             return Ok(());
         }
-        self.keep(&mut state, key, response, bytes, departure.generation);
+        let mut canonical = Fetched::clone(&response);
+        canonical.cache = praxis_policy_core::extensions::MetadataCacheDisposition::Disabled;
+        canonical.breaker_transition = None;
+        canonical.attempts = 0;
+        self.keep(
+            &mut state,
+            key,
+            Arc::new(canonical),
+            bytes,
+            departure.generation,
+        );
         Ok(())
     }
 
@@ -435,8 +456,10 @@ impl InProcessStore {
     }
 
     fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
+        let prepared = <Self as MetadataCacheStore>::prepare(self, &response, departure.generation)
+            .expect("in-process entry preparation");
         futures::executor::block_on(<Self as MetadataCacheStore>::insert(
-            self, key, response, departure,
+            self, key, response, departure, prepared,
         ))
         .expect("in-process insert");
     }

@@ -434,10 +434,9 @@ mod tests {
                 "source-token-v1",
             ),
         ] {
-            assert!(
-                derive(fixture, hmac, credential) != Some(key),
-                "{name} changes the shared key"
-            );
+            let changed = derive(fixture, hmac, credential)
+                .expect("each valid rotation case derives a cache key");
+            assert!(changed != key, "{name} changes the shared key");
         }
     }
 

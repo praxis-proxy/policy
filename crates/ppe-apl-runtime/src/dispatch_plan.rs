@@ -634,9 +634,9 @@ pub(crate) fn route_uses_metadata(
     uses_metadata
 }
 
-/// Return metadata attribute paths that appear directly in compiled APL.
-/// Opaque PDP documents and computed subscript expressions are not statically
-/// inspectable here.
+/// Return metadata attribute paths that appear directly in compiled APL,
+/// including fixed metadata operands inside computed subscripts. Opaque PDP
+/// documents are not statically inspectable here.
 pub(crate) fn metadata_read_paths(route: &CompiledRoute) -> Vec<String> {
     let mut paths = HashSet::new();
     walk_effects(&route.pre_invocation, &mut |effect| {
@@ -731,6 +731,27 @@ fn collect_metadata_path(path: &str, paths: &mut HashSet<String>) {
     if path == "metadata" || path.starts_with("metadata.") || path.starts_with("metadata[") {
         paths.insert(path.to_owned());
     }
+    paths.extend(metadata_subscript_operands(path));
+}
+
+pub(crate) fn metadata_subscript_operands(path: &str) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut remaining = path;
+    while let Some(open) = remaining.find('[') {
+        let bracketed = &remaining[open + 1..];
+        let Some(close) = bracketed.find(']') else {
+            break;
+        };
+        let operand = &bracketed[..close];
+        if operand == "metadata"
+            || operand.starts_with("metadata.")
+            || operand.starts_with("metadata[")
+        {
+            operands.push(operand.to_owned());
+        }
+        remaining = &remaining[open + close + 2..];
+    }
+    operands
 }
 
 fn effect_uses_metadata(
@@ -1154,7 +1175,7 @@ struct CachedDispatchPlan {
 mod cache_tests {
     use super::{
         CompiledRoute, DispatchCache, PluginRegistry, PolicyEngine, collect_plugin_names,
-        collect_plugin_names_by_half, route_uses_metadata,
+        collect_plugin_names_by_half, metadata_read_paths, route_uses_metadata,
     };
     use std::sync::Arc;
 
@@ -1329,6 +1350,12 @@ mod cache_tests {
             route_uses_metadata(&interpolated_route, true, None),
             "metadata used to interpolate an attribute path needs the grant"
         );
+        assert!(
+            metadata_read_paths(&interpolated_route)
+                .iter()
+                .any(|path| path == "metadata.account.id"),
+            "projection validation must retain fixed metadata subscript operands"
+        );
 
         let mut metadata_source_route = CompiledRoute::new("tool:metadata-source");
         metadata_source_route.pre_invocation.push(Effect::When {
@@ -1344,6 +1371,19 @@ mod cache_tests {
         assert!(
             route_uses_metadata(&metadata_source_route, true, None),
             "a subscript directly under the metadata root needs the grant"
+        );
+        metadata_source_route.pre_invocation.push(Effect::When {
+            condition: Expression::Condition(Condition::IsTrue {
+                key: "metadata[metadata.account.index].suspended".to_owned(),
+            }),
+            body: vec![Effect::Allow],
+            source: "metadata-source-index".to_owned(),
+        });
+        assert!(
+            metadata_read_paths(&metadata_source_route)
+                .iter()
+                .any(|path| path == "metadata.account.index"),
+            "projection validation must collect operands under metadata-prefixed targets"
         );
 
         let mut restrict_route = CompiledRoute::new("tool:restrict");

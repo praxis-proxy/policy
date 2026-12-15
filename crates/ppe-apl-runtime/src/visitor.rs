@@ -1136,7 +1136,14 @@ impl ConfigVisitor for AplConfigVisitor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .plugin_registry
             .clone();
-        validate_metadata_fetch_sources("global", &compiled, &plugin_registry, mgr)?;
+        let assertion_layers = global_assertions.iter().collect::<Vec<_>>();
+        validate_metadata_fetch_sources(
+            "global",
+            &compiled,
+            &assertion_layers,
+            &plugin_registry,
+            mgr,
+        )?;
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
@@ -1555,7 +1562,13 @@ impl ConfigVisitor for AplConfigVisitor {
                 )
                 .into());
             }
-            validate_metadata_fetch_sources(&route_key, &effective, plugin_registry.as_ref(), mgr)?;
+            validate_metadata_fetch_sources(
+                &route_key,
+                &effective,
+                &assertion_layer_refs,
+                plugin_registry.as_ref(),
+                mgr,
+            )?;
             // Each half installs only when the effective route declares steps
             // for it, the way the global catch-all already decides.
             let installs_pre = declares_pre_phase(&effective);
@@ -1990,6 +2003,7 @@ fn on_error_to_string(on_err: &praxis_policy_core::plugin::OnError) -> String {
 fn validate_metadata_fetch_sources(
     location: &str,
     route: &CompiledRoute,
+    assertions: &[&AssertionsConfig],
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Result<(), VisitorError> {
@@ -2005,7 +2019,7 @@ fn validate_metadata_fetch_sources(
             )
             .into());
         };
-        validate_metadata_projection_reads(location, route, &name, &effective)?;
+        validate_metadata_projection_reads(location, route, assertions, &name, &effective)?;
         let on_error = effective.on_error.unwrap_or("fail");
         if !on_error.eq_ignore_ascii_case("fail") && !on_error.eq_ignore_ascii_case("ignore") {
             return Err(format!(
@@ -2047,6 +2061,7 @@ fn validate_metadata_fetch_sources(
 fn validate_metadata_projection_reads(
     location: &str,
     route: &CompiledRoute,
+    assertions: &[&AssertionsConfig],
     name: &str,
     plugin: &EffectivePlugin<'_>,
 ) -> Result<(), VisitorError> {
@@ -2070,7 +2085,20 @@ fn validate_metadata_projection_reads(
     }
     let prefix = format!("metadata.{name}.");
     let instance_prefix = prefix.trim_end_matches('.');
-    for reference in crate::dispatch_plan::metadata_read_paths(route) {
+    let mut references = crate::dispatch_plan::metadata_read_paths(route);
+    for direction in [Direction::Request, Direction::Response] {
+        for header in effective_assertion_headers(assertions, direction) {
+            let paths: Vec<&str> = match &header.source {
+                AuthoredSource::From(path) => vec![path],
+                AuthoredSource::Members(members) => members.values().map(String::as_str).collect(),
+            };
+            for path in paths {
+                references.push(path.to_owned());
+                references.extend(crate::dispatch_plan::metadata_subscript_operands(path));
+            }
+        }
+    }
+    for reference in references {
         if reference == "metadata" || reference == instance_prefix {
             return Err(format!(
                 "{location}: metadata source `{name}` is projected, but policy reads the whole metadata record"
@@ -2225,14 +2253,17 @@ mod tests {
         ENTITY_TOOL, HOOK_CMF_TOOL_PRE_INVOKE, HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, PluginConfig,
         PluginRouteRef, PolicyEngine, RouteEntry, apl_subblock, declares_post_phase,
         declares_pre_phase, displaced_plugin_chain, response_subblock,
+        validate_metadata_projection_reads,
     };
     use crate::pdp_factory::{PdpFactory, PdpHostServices};
     use crate::session_store::MemorySessionStore;
     use praxis_policy_apl_core::attributes::AttributeBag;
     use praxis_policy_apl_core::evaluator::Decision;
     use praxis_policy_apl_core::pipeline::{FieldRule, Pipeline, Stage, TypeCheck};
+    use praxis_policy_apl_core::plugin_decl::{CapsView, EffectivePlugin};
     use praxis_policy_apl_core::rules::{CompiledRoute, Effect};
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
+    use praxis_policy_core::assertions::AssertionsConfig;
     use praxis_policy_core::cmf::enums::Role;
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
     use praxis_policy_core::config::{HttpSelector, Pattern, StringOrList};
@@ -2261,6 +2292,44 @@ mod tests {
                 stages: vec![Stage::Type(TypeCheck::Str)],
             },
             source: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn projected_metadata_is_checked_against_effective_assertion_sources() {
+        let plugin_config = yaml("response:\n  projection: [/active]\n");
+        let hooks = Vec::new();
+        let capabilities = Vec::new();
+        let plugin = EffectivePlugin {
+            name: "account_status",
+            kind: "metadata/http",
+            hooks: &hooks,
+            capabilities: CapsView::Global(&capabilities),
+            config: Some(&plugin_config),
+            on_error: None,
+        };
+        let route = CompiledRoute::new("tool:check_account");
+
+        for source in [
+            "from: metadata.account_status.plan",
+            "members: {plan: metadata.account_status.plan}",
+        ] {
+            let assertions: AssertionsConfig = serde_yaml::from_str(&format!(
+                "request:\n  headers:\n    - name: x-account-plan\n      {source}\n"
+            ))
+            .expect("valid assertion source");
+            let error = validate_metadata_projection_reads(
+                "tool:check_account",
+                &route,
+                &[&assertions],
+                "account_status",
+                &plugin,
+            )
+            .expect_err("assertion reads outside the response projection fail at load");
+            assert!(
+                error.to_string().contains("metadata.account_status.plan"),
+                "{error}"
+            );
         }
     }
 
