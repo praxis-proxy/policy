@@ -675,9 +675,9 @@ impl HookHandler<CmfHook> for CheckHandler {
             core.limiter.is_rate_limited(&core.namespace, &context, 1)
         }));
         match checked {
-            Ok(Ok(result)) if result.limited => PluginResult::deny(
-                core.deny_exceeded(&result.counters, result.limit_name.as_deref()),
-            ),
+            Ok(Ok(mut result)) if result.limited => {
+                PluginResult::deny(core.deny_exceeded(&mut result))
+            },
             Ok(Ok(_)) => {
                 ctx.set_local(CONTEXT_KEY, stored);
                 PluginResult::allow()

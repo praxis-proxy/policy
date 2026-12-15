@@ -2147,6 +2147,24 @@ async fn an_exhausted_token_budget_denies_the_check_with_a_429() {
         retry_after.is_some_and(|seconds| (1..=60).contains(&seconds)),
         "the denial tells the client when to retry: {retry_after:?}"
     );
+    let headers = &violation.details[DETAIL_HTTP_HEADERS];
+    assert_eq!(
+        headers["X-RateLimit-Limit"],
+        serde_json::json!("100, 100;w=60"),
+        "the limit header is the draft-03 quota policy: {headers}"
+    );
+    assert_eq!(
+        headers["X-RateLimit-Remaining"],
+        serde_json::json!("0"),
+        "nothing remains on denial: {headers}"
+    );
+    assert!(
+        headers["X-RateLimit-Reset"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|reset| reset <= 60),
+        "the reset is whole seconds within the window: {headers}"
+    );
     assert!(
         stored_context(&check.table).is_none(),
         "a denied check leaves no context behind"
