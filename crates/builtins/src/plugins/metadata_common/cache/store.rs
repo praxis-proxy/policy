@@ -630,13 +630,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_retained_response_is_served_unchanged() {
+    fn a_retained_response_preserves_payload_and_clears_call_state() {
         let store = store(&json!({}));
         let response = fetched(json!({"active": true}));
         store.insert(key(1), Arc::clone(&response), sent(&store, None));
 
         let served = store.get(&key(1)).expect("retained");
-        assert!(Arc::ptr_eq(&served, &response), "the same record is served");
+        assert_eq!(served.accepted_status, response.accepted_status);
+        assert_eq!(served.response.counts, response.response.counts);
+        assert_eq!(
+            served.response.facts.value(),
+            response.response.facts.value(),
+            "the metadata payload is preserved"
+        );
+        assert_eq!(served.etag, response.etag);
+        assert_eq!(served.max_age, response.max_age);
+        assert_eq!(
+            served.attempts, 0,
+            "fetch attempts are not replayed on hits"
+        );
+        assert_eq!(
+            served.cache,
+            praxis_policy_core::extensions::MetadataCacheDisposition::Disabled,
+            "a cached record does not carry the previous evaluation's disposition"
+        );
+        assert_eq!(
+            served.breaker_transition, None,
+            "a cached record does not replay the previous breaker transition"
+        );
         assert!(store.get(&key(2)).is_none(), "another key misses");
     }
 

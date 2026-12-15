@@ -381,12 +381,14 @@ mod tests {
         assert!(!debug.contains("cache-key-secret"), "{debug}");
         assert!(!debug.contains("inline-secret"), "{debug}");
 
-        let CacheStoreConfig::Valkey(store) = config;
-        assert_eq!(store.key_prefix(), "metadata:v1");
         #[cfg(feature = "valkey")]
-        store
-            .valkey_config()
-            .expect("connection settings use Valkey's shared validation");
+        {
+            let CacheStoreConfig::Valkey(store) = config;
+            assert_eq!(store.key_prefix(), "metadata:v1");
+            store
+                .valkey_config()
+                .expect("connection settings use Valkey's shared validation");
+        }
     }
 
     #[test]
