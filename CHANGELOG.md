@@ -167,6 +167,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `pdp_router` paths still resolve.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Breaking: `Effect::WhenPdp`.** A `when: { cel: ... }` rule in
+  `authorization:` compiles to a new `Effect` variant, so a host that matches
+  `Effect` exhaustively must add an arm. Its `call.args` is the condition and
+  its `body` the `do:` list.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **Dotted header names in CEL.** A header whose name contains a dot is one
   key in CEL input, so a `cel:` step or the Kubernetes SubjectAccessReview
   decision point reads the `foo.bar` header as
