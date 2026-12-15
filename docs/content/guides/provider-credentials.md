@@ -78,12 +78,13 @@ plugins:
         path_segments: [v1, subscribers, "{subject.id}"]
       response: { type: json }
 
-routes:
-  - llm: "*"
-    authorization:
-      pre_invocation:
-        - "fetch(subscription)"
-        - restrict: { allow_credentials: metadata.subscription.credentials }
+global:
+  defaults:
+    llm:
+      authorization:
+        pre_invocation:
+          - "fetch(subscription)"
+          - restrict: { allow_credentials: metadata.subscription.credentials }
 ```
 
 Read the set from the subscription record, as above, when you can. A caller
@@ -91,10 +92,10 @@ whose record has no such field gets the empty set and is refused any provider
 that needs a credential. With `when:`
 rules instead, a caller no rule matches keeps every credential the route allows.
 
-Only one `llm:` route runs per request, and `*` loses to any name or pattern.
-A route such as `llm: "claude-*"` does not run these steps, so its callers
-could bind any key it allows. Put the steps under `global.defaults.llm`, which
-every `llm:` route stacks onto, or on every route that opts in.
+The steps sit under `global.defaults.llm`, which every `llm:` route stacks
+onto. Only one `llm:` route runs per request, and `*` loses to any name or
+pattern, so steps on `llm: "*"` alone would not run for `claude-*`, whose
+callers could then bind any key that route allows.
 
 Narrowing refuses, it does not steer. No router reads the allowed set, so a
 router that picks a provider outside it produces a 403, and session affinity can
