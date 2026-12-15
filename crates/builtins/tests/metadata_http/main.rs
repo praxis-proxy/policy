@@ -1375,6 +1375,115 @@ async fn shared_cache_is_shared_across_engines_and_separates_credentials_and_ten
     );
 }
 
+#[cfg(feature = "valkey")]
+#[tokio::test]
+#[ignore = "requires VALKEY_TEST_URL"]
+async fn shared_oauth_refusal_blocks_a_fill_waiting_for_token_selection() {
+    let Ok(endpoint) = std::env::var("VALKEY_TEST_URL") else {
+        assert_eq!(
+            std::env::var("VALKEY_TESTS_OPTIONAL").as_deref(),
+            Ok("1"),
+            "set VALKEY_TEST_URL or VALKEY_TESTS_OPTIONAL=1"
+        );
+        return;
+    };
+    let namespace = format!("metadata:oauth-race:{}", uuid::Uuid::new_v4());
+    let secrets = SecretDir::new("client-secret");
+    secrets.write_named("metadata-cache.hmac", &"c".repeat(64));
+    let tls = endpoint.starts_with("rediss://");
+    let endpoint = serde_yaml::to_string(&endpoint)
+        .expect("Valkey endpoint")
+        .trim()
+        .to_owned();
+    let extra = format!(
+        "      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant:
+            invariant: true
+            reason: single tenant
+          credential: secret.oauth-client
+        ttl_seconds: 30
+        max_entries: 1000
+        max_bytes: 67108864
+        max_entry_bytes: 1048576
+        on_oversize: bypass_cache
+        store:
+          kind: valkey
+          endpoint: {endpoint}
+          tls: {tls}
+          hmac_secret: metadata-cache-hmac
+          key_prefix: {namespace}
+          connect_timeout_ms: 5000
+          command_timeout_ms: 5000
+"
+    );
+    let policy = secrets
+        .oauth_policy(&extra)
+        .replace(
+            "    oauth-client: { provider: local, ref: account-api.token }",
+            "    oauth-client: { provider: local, ref: account-api.token }\n    metadata-cache-hmac: { provider: local, ref: metadata-cache.hmac }",
+        )
+        .replace(
+            "capabilities: [perform_http, read_subject, \"read_secret:oauth-client\"]",
+            "capabilities: [perform_http, read_subject, \"read_secret:oauth-client\", \"read_secret:metadata-cache-hmac\"]",
+        )
+        .replace(
+            "request: { method: GET, url: https://metadata.example/resource }",
+            "request: { method: GET, url: https://metadata.example/resource, query: { subject: \"{subject.id}\" } }",
+        );
+
+    let gated_http = Arc::new(GatedTransport::new(
+        |request| request.url.ends_with("/token"),
+        FakeTransport::new()
+            .json("/token", 200, &oauth_token("old-token"))
+            .respond_with("/resource", |_| Ok(json_response(r#"{"active":true}"#))),
+    ));
+    let refusing_http = Arc::new(
+        FakeTransport::new()
+            .json("/token", 200, &oauth_token("old-token"))
+            .json("/token", 200, &oauth_token("new-token"))
+            .respond_with("/resource", |request| {
+                if request.url.contains("subject=bob") {
+                    Ok(HttpResponse::new(401, Bytes::new()))
+                } else {
+                    Ok(json_response(r#"{"active":true}"#))
+                }
+            }),
+    );
+    let filling_engine = engine(&policy, &gated_http).await;
+    let refusing_engine = engine(&policy, &refusing_http).await;
+
+    assert_eq!(
+        fetch(&refusing_engine, subject("carol")).await.cache(),
+        MetadataCacheDisposition::Miss
+    );
+    let filling = {
+        let engine = Arc::clone(&filling_engine);
+        tokio::spawn(async move { fetch(&engine, subject("alice")).await })
+    };
+    gated_http.arrived.notified().await;
+
+    let refusal = fetch(&refusing_engine, subject("bob")).await;
+    assert_eq!(refusal.error_code(), Some("metadata.auth_failed"));
+
+    gated_http.release.notify_one();
+    let completed_fill = filling.await.expect("fill task");
+    assert_eq!(completed_fill.cache(), MetadataCacheDisposition::Miss);
+
+    assert_eq!(
+        fetch(&refusing_engine, subject("alice")).await.cache(),
+        MetadataCacheDisposition::Miss,
+        "a response fetched with a pre-refusal departure was not retained"
+    );
+    assert_eq!(
+        fetch(&refusing_engine, subject("carol")).await.cache(),
+        MetadataCacheDisposition::Miss,
+        "the refusal invalidated records stored under other request keys"
+    );
+}
+
 #[tokio::test]
 async fn one_principal_never_receives_anothers_answer() {
     let secrets = SecretDir::new("token");

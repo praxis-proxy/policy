@@ -336,6 +336,40 @@ impl ValkeyMetadataStore {
         Ok(())
     }
 
+    async fn advance_refusal_epoch(&self) -> Result<(), String> {
+        if retry_epoch_or_clear(
+            || async {
+                let key = self.refusal_epoch_key();
+                let mut conn = self.valkey.conn().await?;
+                let next_epoch = new_epoch()?;
+                let _: () = self
+                    .valkey
+                    .timed("metadata cache refusal", conn.set(&key, next_epoch))
+                    .await?;
+                Ok(())
+            },
+            || async {
+                // A missing namespace epoch makes old entries unreadable and
+                // rejects old fills; the next departure creates a new epoch.
+                let key = self.refusal_epoch_key();
+                let mut conn = self.valkey.conn().await?;
+                let _: i64 = self
+                    .valkey
+                    .timed("metadata cache refusal fence", conn.del(&key))
+                    .await?;
+                Ok(())
+            },
+        )
+        .await?
+        {
+            tracing::warn!(
+                target: "praxis_policy::metadata_callout",
+                "metadata cache refusal epoch could not be advanced; cleared its shared fence"
+            );
+        }
+        Ok(())
+    }
+
     fn encode(
         &self,
         response: &Fetched,
@@ -594,18 +628,54 @@ impl MetadataCacheStore for ValkeyMetadataStore {
     }
 
     async fn refuse(&self, _generation: u64) -> Result<(), String> {
-        let key = self.refusal_epoch_key();
-        let mut conn = self.valkey.conn().await?;
-        let next_epoch = new_epoch()?;
-        let _: () = self
-            .valkey
-            .timed("metadata cache refusal", conn.set(&key, next_epoch))
-            .await?;
-        Ok(())
+        self.advance_refusal_epoch().await
+    }
+
+    async fn invalidate_all(&self) -> Result<(), String> {
+        self.advance_refusal_epoch().await
     }
 
     async fn forget(&self, key: &CacheKey) -> Result<(), String> {
-        self.remove_value(key).await
+        retry_invalidation(|| self.remove_value(key)).await
+    }
+}
+
+async fn retry_invalidation<T, F, Fut>(mut operation: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let mut last_error = None;
+    for delay in [0_u64, 10, 25] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Err("metadata cache invalidation was not attempted".to_owned()),
+    }
+}
+
+async fn retry_epoch_or_clear<E, EFut, C, CFut>(advance: E, clear: C) -> Result<bool, String>
+where
+    E: FnMut() -> EFut,
+    EFut: Future<Output = Result<(), String>>,
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), String>>,
+{
+    match retry_invalidation(advance).await {
+        Ok(()) => Ok(false),
+        Err(advance_error) => match retry_invalidation(clear).await {
+            Ok(()) => Ok(true),
+            Err(clear_error) => Err(format!(
+                "metadata cache refusal epoch and shared fence could not be updated: {advance_error}; {clear_error}"
+            )),
+        },
     }
 }
 
@@ -624,10 +694,63 @@ fn new_epoch() -> Result<String, String> {
 #[cfg(all(test, feature = "crypto-rustcrypto"))]
 #[expect(clippy::expect_used, reason = "shared cache record tests")]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use serde_json::json;
 
     use super::*;
     use crate::plugins::metadata_common::cache::tests::cache_config;
+
+    #[tokio::test]
+    async fn invalidation_retries_a_transient_backend_failure() {
+        let attempts = AtomicUsize::new(0);
+        let result = retry_invalidation(|| async {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err("injected pre-execution failure".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn invalidation_reports_failure_after_all_retries() {
+        let attempts = AtomicUsize::new(0);
+        let result: Result<(), String> = retry_invalidation(|| async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("injected persistent failure".to_owned())
+        })
+        .await;
+
+        assert_eq!(result, Err("injected persistent failure".to_owned()));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_epoch_write_falls_back_to_clearing_the_shared_fence() {
+        let advance_attempts = AtomicUsize::new(0);
+        let clear_attempts = AtomicUsize::new(0);
+
+        let result = retry_epoch_or_clear(
+            || async {
+                advance_attempts.fetch_add(1, Ordering::Relaxed);
+                Err("injected epoch write failure".to_owned())
+            },
+            || async {
+                clear_attempts.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(true));
+        assert_eq!(advance_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(clear_attempts.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn corrupt_or_invalid_shared_records_are_rejected() {

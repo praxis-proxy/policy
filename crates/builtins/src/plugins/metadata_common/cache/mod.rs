@@ -11,12 +11,14 @@ mod store;
 mod valkey;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::MetadataCacheDisposition;
 use praxis_policy_core::plugin::PluginConfig;
 use praxis_policy_core::secrets::SecretRotationObserver;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tokio::time::Instant;
 
 use self::config::{CacheConfig, OversizeBehavior};
@@ -38,6 +40,9 @@ pub(crate) struct MetadataCache {
     max_entry_bytes: usize,
     max_bytes: usize,
     on_oversize: OversizeBehavior,
+    shared: bool,
+    invalidation: RwLock<()>,
+    fenced: AtomicBool,
 }
 
 impl MetadataCache {
@@ -79,6 +84,9 @@ impl MetadataCache {
             max_entry_bytes: config.max_entry_bytes.min(config.max_bytes),
             max_bytes: config.max_bytes,
             on_oversize: config.on_oversize,
+            shared: config.store.is_some(),
+            invalidation: RwLock::new(()),
+            fenced: AtomicBool::new(false),
         })
     }
 
@@ -104,6 +112,7 @@ impl MetadataCache {
     }
 
     pub(crate) async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
+        let _guard = self.cache_access().await?;
         self.store.lookup(key).await
     }
 
@@ -112,6 +121,17 @@ impl MetadataCache {
     }
 
     pub(crate) async fn departure(&self, generation: Option<u64>) -> Option<Departure> {
+        let _guard = match self.cache_access().await {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    error = %error,
+                    "metadata cache is fenced; bypassing this cache write"
+                );
+                return None;
+            },
+        };
         match self.store.depart(generation).await {
             Ok(departure) => Some(departure),
             Err(error) => {
@@ -132,6 +152,7 @@ impl MetadataCache {
         departure: Departure,
         prepared: PreparedCacheEntry,
     ) -> Result<(), String> {
+        let _guard = self.cache_access().await?;
         self.store.insert(key, response, departure, prepared).await
     }
 
@@ -157,6 +178,7 @@ impl MetadataCache {
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
     ) -> Result<Option<Arc<Fetched>>, String> {
+        let _guard = self.cache_access().await?;
         if !self.store.revalidate(key, candidate, max_age).await? {
             return Ok(None);
         }
@@ -170,6 +192,7 @@ impl MetadataCache {
         &self,
         candidate: &RefreshCandidate,
     ) -> Result<Option<Arc<Fetched>>, String> {
+        let _guard = self.cache_access().await?;
         Ok(self.store.stale(candidate).await?.map(|response| {
             let mut fetched = Fetched::clone(&response);
             fetched.cache = MetadataCacheDisposition::Stale;
@@ -179,11 +202,42 @@ impl MetadataCache {
 
     /// Drop the response under `key` after the source refused it outright.
     pub(crate) async fn forget(&self, key: &CacheKey) -> Result<(), String> {
-        self.store.forget(key).await
+        let guard = self.cache_access().await?;
+        match self.store.forget(key).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // The key may still be readable on another replica. Fence this
+                // process immediately, then advance the shared namespace epoch
+                // as a durable fallback before allowing reads again.
+                self.fenced.store(true, Ordering::Release);
+                drop(guard);
+                match self.invalidate_all().await {
+                    Ok(()) => {
+                        tracing::warn!(
+                            target: "praxis_policy::metadata_callout",
+                            error = %error,
+                            "per-key metadata cache withdrawal failed; invalidated the namespace"
+                        );
+                        Ok(())
+                    },
+                    Err(invalidation_error) => Err(format!(
+                        "metadata cache withdrawal and namespace invalidation failed: {error}; {invalidation_error}"
+                    )),
+                }
+            },
+        }
     }
 
     pub(crate) async fn invalidate_generation(&self, generation: u64) -> Result<(), String> {
-        self.store.refuse(generation).await
+        let _guard = self.invalidation.write().await;
+        self.fenced.store(true, Ordering::Release);
+        match self.store.refuse(generation).await {
+            Ok(()) => {
+                self.fenced.store(false, Ordering::Release);
+                Ok(())
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// Drop what a refused credential fetched.
@@ -192,14 +246,57 @@ impl MetadataCache {
         generation: Option<u64>,
         result: &Result<Arc<Fetched>, CalloutFailure>,
     ) {
-        if let Some(generation) = generation.filter(|_| credential_refused(result))
-            && let Err(error) = self.store.refuse(generation).await
+        if let Some(generation) = generation.filter(|_| credential_refused(result)) {
+            if let Err(error) = self.invalidate_generation(generation).await {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    error = %error,
+                    "metadata cache refusal could not be committed; cache remains fenced"
+                );
+                if let Err(fallback_error) = self.invalidate_all().await {
+                    tracing::warn!(
+                        target: "praxis_policy::metadata_callout",
+                        error = %fallback_error,
+                        "metadata cache namespace invalidation also failed"
+                    );
+                }
+            }
+        } else if self.shared && credential_refused(result) {
+            if let Err(error) = self.invalidate_all().await {
+                tracing::warn!(
+                    target: "praxis_policy::metadata_callout",
+                    error = %error,
+                    "metadata cache refusal could not be committed; cache remains fenced"
+                );
+            }
+        } else if self.fenced.load(Ordering::Acquire)
+            && let Err(error) = self.invalidate_all().await
         {
             tracing::warn!(
                 target: "praxis_policy::metadata_callout",
                 error = %error,
-                "metadata cache refusal epoch could not be advanced"
+                "metadata cache remains fenced after an invalidation failure"
             );
+        }
+    }
+
+    async fn cache_access(&self) -> Result<RwLockReadGuard<'_, ()>, String> {
+        let guard = self.invalidation.read().await;
+        if self.fenced.load(Ordering::Acquire) {
+            return Err("metadata cache remains fenced after an invalidation failure".to_owned());
+        }
+        Ok(guard)
+    }
+
+    async fn invalidate_all(&self) -> Result<(), String> {
+        let _guard = self.invalidation.write().await;
+        self.fenced.store(true, Ordering::Release);
+        match self.store.invalidate_all().await {
+            Ok(()) => {
+                self.fenced.store(false, Ordering::Release);
+                Ok(())
+            },
+            Err(error) => Err(error),
         }
     }
 }
@@ -236,6 +333,100 @@ pub(crate) mod tests {
     use super::*;
     use crate::plugins::metadata_common::ResponseCounts;
     use crate::plugins::metadata_common::response::ParsedResponse;
+
+    struct FaultStore {
+        inner: Arc<dyn MetadataCacheStore>,
+        fail_forget: AtomicBool,
+        fail_refuse: AtomicBool,
+        fail_invalidate_all: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataCacheStore for FaultStore {
+        fn prepare(
+            &self,
+            response: &Fetched,
+            generation: Option<u64>,
+        ) -> Result<PreparedCacheEntry, String> {
+            self.inner.prepare(response, generation)
+        }
+
+        fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>> {
+            self.inner.get(key)
+        }
+
+        async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
+            self.inner.lookup(key).await
+        }
+
+        async fn depart(&self, generation: Option<u64>) -> Result<Departure, String> {
+            self.inner.depart(generation).await
+        }
+
+        async fn insert(
+            &self,
+            key: CacheKey,
+            response: Arc<Fetched>,
+            departure: Departure,
+            prepared: PreparedCacheEntry,
+        ) -> Result<(), String> {
+            self.inner.insert(key, response, departure, prepared).await
+        }
+
+        async fn revalidate(
+            &self,
+            key: CacheKey,
+            candidate: &RefreshCandidate,
+            max_age: Option<Duration>,
+        ) -> Result<bool, String> {
+            self.inner.revalidate(key, candidate, max_age).await
+        }
+
+        async fn stale(
+            &self,
+            candidate: &RefreshCandidate,
+        ) -> Result<Option<Arc<Fetched>>, String> {
+            self.inner.stale(candidate).await
+        }
+
+        fn retire_before(&self, next: u64) {
+            self.inner.retire_before(next);
+        }
+
+        async fn refuse(&self, generation: u64) -> Result<(), String> {
+            if self.fail_refuse.load(Ordering::Relaxed) {
+                return Err("injected refusal failure".to_owned());
+            }
+            self.inner.refuse(generation).await
+        }
+
+        async fn invalidate_all(&self) -> Result<(), String> {
+            if self.fail_invalidate_all.load(Ordering::Relaxed) {
+                return Err("injected namespace invalidation failure".to_owned());
+            }
+            self.inner.invalidate_all().await
+        }
+
+        async fn forget(&self, key: &CacheKey) -> Result<(), String> {
+            if self.fail_forget.swap(false, Ordering::Relaxed) {
+                return Err("injected per-key withdrawal failure".to_owned());
+            }
+            self.inner.forget(key).await
+        }
+    }
+
+    fn inject_failures(cache: &mut MetadataCache) -> Arc<FaultStore> {
+        let store = Arc::new(FaultStore {
+            inner: Arc::clone(&cache.store),
+            fail_forget: AtomicBool::new(false),
+            fail_refuse: AtomicBool::new(false),
+            fail_invalidate_all: AtomicBool::new(false),
+        });
+        let erased_store = Arc::clone(&store);
+        let trait_store: Arc<dyn MetadataCacheStore> = erased_store;
+        cache.store = trait_store;
+        store
+    }
 
     #[test]
     fn a_kept_record_carries_no_evaluation_disposition() {
@@ -300,6 +491,150 @@ pub(crate) mod tests {
             futures::executor::block_on(cache.observe(Some(0), &result));
             assert_eq!(cache.retains(&key(1)), kept, "{result:?}");
         }
+    }
+
+    #[test]
+    fn shared_refusal_without_a_local_generation_invalidates_the_namespace() {
+        let mut cache = cache();
+        cache.shared = true;
+        let response = fetched(json!(1));
+        let prepared = cache.prepare(&response, None).expect("prepare cache entry");
+        futures::executor::block_on(cache.insert(
+            key(1),
+            response,
+            departure(&cache, None),
+            prepared,
+        ))
+        .expect("cache insert");
+        let refusal = Err(
+            CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed).with_credential_refused()
+        );
+
+        futures::executor::block_on(cache.observe(None, &refusal));
+
+        assert!(!cache.retains(&key(1)), "shared refusal clears all records");
+    }
+
+    #[test]
+    fn a_fenced_cache_bypasses_records_until_invalidation_succeeds() {
+        let cache = cache();
+        let response = fetched(json!(1));
+        let prepared = cache
+            .prepare(&response, Some(0))
+            .expect("prepare cache entry");
+        futures::executor::block_on(cache.insert(
+            key(1),
+            response,
+            departure(&cache, Some(0)),
+            prepared,
+        ))
+        .expect("cache insert");
+        cache.fenced.store(true, Ordering::Release);
+
+        assert!(
+            futures::executor::block_on(cache.lookup(&key(1))).is_err(),
+            "a failed invalidation fences the retained response"
+        );
+        assert!(
+            futures::executor::block_on(cache.departure(Some(0))).is_none(),
+            "fills cannot start while fenced"
+        );
+
+        futures::executor::block_on(cache.invalidate_all()).expect("retry invalidation");
+
+        assert!(matches!(
+            futures::executor::block_on(cache.lookup(&key(1))).expect("cache lookup"),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn failed_per_key_withdrawal_falls_back_to_namespace_invalidation() {
+        let mut cache = cache();
+        let response = fetched(json!(1));
+        let prepared = cache
+            .prepare(&response, Some(0))
+            .expect("prepare cache entry");
+        futures::executor::block_on(cache.insert(
+            key(1),
+            response,
+            departure(&cache, Some(0)),
+            prepared,
+        ))
+        .expect("cache insert");
+        let store = inject_failures(&mut cache);
+        store.fail_forget.store(true, Ordering::Relaxed);
+
+        futures::executor::block_on(cache.forget(&key(1))).expect("namespace fallback");
+
+        assert!(
+            !cache.retains(&key(1)),
+            "the withdrawn value is unavailable"
+        );
+        assert!(
+            !cache.fenced.load(Ordering::Acquire),
+            "successful fallback permits cache use again"
+        );
+    }
+
+    #[test]
+    fn failed_refusal_invalidation_keeps_the_cache_fenced_until_recovery() {
+        let mut cache = cache();
+        let response = fetched(json!(1));
+        let prepared = cache
+            .prepare(&response, Some(0))
+            .expect("prepare cache entry");
+        futures::executor::block_on(cache.insert(
+            key(1),
+            response,
+            departure(&cache, Some(0)),
+            prepared,
+        ))
+        .expect("cache insert");
+        let store = inject_failures(&mut cache);
+        store.fail_refuse.store(true, Ordering::Relaxed);
+        store.fail_invalidate_all.store(true, Ordering::Relaxed);
+        let refusal = Err(
+            CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed).with_credential_refused()
+        );
+
+        futures::executor::block_on(cache.observe(Some(0), &refusal));
+
+        assert!(cache.fenced.load(Ordering::Acquire));
+        assert!(futures::executor::block_on(cache.lookup(&key(1))).is_err());
+
+        store.fail_refuse.store(false, Ordering::Relaxed);
+        store.fail_invalidate_all.store(false, Ordering::Relaxed);
+        futures::executor::block_on(cache.observe(None, &Ok(fetched(json!(2)))));
+
+        assert!(!cache.fenced.load(Ordering::Acquire));
+        assert!(!cache.retains(&key(1)), "recovery clears the old value");
+    }
+
+    #[test]
+    fn failed_refusal_epoch_uses_namespace_invalidation_before_unfencing() {
+        let mut cache = cache();
+        let response = fetched(json!(1));
+        let prepared = cache
+            .prepare(&response, Some(0))
+            .expect("prepare cache entry");
+        futures::executor::block_on(cache.insert(
+            key(1),
+            response,
+            departure(&cache, Some(0)),
+            prepared,
+        ))
+        .expect("cache insert");
+        let store = inject_failures(&mut cache);
+        store.fail_refuse.store(true, Ordering::Relaxed);
+        let refusal = Err(
+            CalloutFailure::new(MetadataCalloutErrorCode::AuthFailed).with_credential_refused()
+        );
+
+        futures::executor::block_on(cache.observe(Some(0), &refusal));
+
+        assert!(!cache.fenced.load(Ordering::Acquire));
+        assert!(!cache.retains(&key(1)), "the fallback removed old records");
     }
 
     #[test]

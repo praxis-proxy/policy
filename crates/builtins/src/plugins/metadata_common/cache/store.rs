@@ -86,6 +86,9 @@ pub(crate) trait MetadataCacheStore: Send + Sync {
     /// that departed before this.
     async fn refuse(&self, generation: u64) -> Result<(), String>;
 
+    /// Drop every response and reject fills that departed before this.
+    async fn invalidate_all(&self) -> Result<(), String>;
+
     /// Drop the response under `key`, so a later failure cannot serve it stale.
     async fn forget(&self, key: &CacheKey) -> Result<(), String>;
 }
@@ -99,6 +102,7 @@ pub(crate) struct RefreshCandidate {
     ttl: Duration,
     stale_for: Duration,
     refusals: u64,
+    invalidations: u64,
     #[cfg(feature = "valkey")]
     shared_epoch: Option<u128>,
     #[cfg(feature = "valkey")]
@@ -112,6 +116,7 @@ impl RefreshCandidate {
         Departure {
             generation: self.generation,
             refusals: self.refusals,
+            invalidations: self.invalidations,
             #[cfg(feature = "valkey")]
             shared_epoch: self.shared_epoch,
         }
@@ -140,6 +145,7 @@ impl RefreshCandidate {
             ttl,
             stale_for,
             refusals: 0,
+            invalidations: 0,
             shared_epoch: Some(shared_epoch),
             shared_key: Some(key),
             shared_value: Some(value),
@@ -201,6 +207,7 @@ pub(crate) enum CacheLookup {
 pub(crate) struct Departure {
     generation: Option<u64>,
     refusals: u64,
+    invalidations: u64,
     #[cfg(feature = "valkey")]
     shared_epoch: Option<u128>,
 }
@@ -211,6 +218,7 @@ impl Departure {
         Self {
             generation,
             refusals: 0,
+            invalidations: 0,
             shared_epoch: Some(shared_epoch),
         }
     }
@@ -241,6 +249,7 @@ struct State {
     /// Keys by last use, oldest first.
     order: BTreeMap<u64, CacheKey>,
     refusals: u64,
+    invalidations: u64,
     retired_before: u64,
 }
 
@@ -305,6 +314,7 @@ impl InProcessStore {
             ttl: entry.ttl,
             stale_for: entry.stale_for,
             refusals: state.refusals,
+            invalidations: state.invalidations,
             #[cfg(feature = "valkey")]
             shared_epoch: None,
             #[cfg(feature = "valkey")]
@@ -346,9 +356,11 @@ impl MetadataCacheStore for InProcessStore {
     }
 
     async fn depart(&self, generation: Option<u64>) -> Result<Departure, String> {
+        let state = self.state();
         Ok(Departure {
             generation,
-            refusals: self.state().refusals,
+            refusals: state.refusals,
+            invalidations: state.invalidations,
             #[cfg(feature = "valkey")]
             shared_epoch: None,
         })
@@ -431,6 +443,17 @@ impl MetadataCacheStore for InProcessStore {
         let mut state = self.state();
         state.refusals = state.refusals.saturating_add(1);
         state.remove_where(|candidate| candidate == generation);
+        Ok(())
+    }
+
+    async fn invalidate_all(&self) -> Result<(), String> {
+        let mut state = self.state();
+        state.refusals = state.refusals.saturating_add(1);
+        state.invalidations = state.invalidations.saturating_add(1);
+        let keys: Vec<_> = state.entries.keys().copied().collect();
+        for key in keys {
+            state.remove(&key);
+        }
         Ok(())
     }
 
@@ -545,9 +568,10 @@ impl InProcessStore {
 impl State {
     /// Whether the credential was retired or refused while a call was away.
     fn has_outrun(&self, departure: Departure) -> bool {
-        departure.generation.is_some_and(|generation| {
-            generation < self.retired_before || departure.refusals < self.refusals
-        })
+        departure.invalidations < self.invalidations
+            || departure.generation.is_some_and(|generation| {
+                generation < self.retired_before || departure.refusals < self.refusals
+            })
     }
 
     fn touch(&mut self, key: &CacheKey) -> Option<Arc<Fetched>> {
@@ -851,6 +875,29 @@ mod tests {
             store.get(&key(1)).is_none(),
             "a call that departed before the refusal is not kept"
         );
+    }
+
+    #[test]
+    fn namespace_invalidation_evicts_all_records_and_rejects_old_fills() {
+        let store = store(&json!({}));
+        store.insert(key(1), fetched(json!(1)), sent(&store, None));
+        let departed_before_invalidation = sent(&store, None);
+
+        futures::executor::block_on(store.invalidate_all()).expect("namespace invalidation");
+        assert!(
+            store.get(&key(1)).is_none(),
+            "all existing records are removed"
+        );
+
+        store.insert(key(2), fetched(json!(2)), departed_before_invalidation);
+        assert!(
+            store.get(&key(2)).is_none(),
+            "a fill that departed before invalidation is rejected"
+        );
+
+        store.insert(key(3), fetched(json!(3)), sent(&store, None));
+        assert!(store.get(&key(3)).is_some(), "new fills remain available");
+        assert_consistent(&store, 1);
     }
 
     #[test]

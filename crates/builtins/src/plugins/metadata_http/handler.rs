@@ -702,6 +702,10 @@ impl MetadataHttp {
         let mut request = self.render_request(bag, snapshot, extensions, validator.as_deref())?;
         let mut effective_cache_key = cache_key;
         let mut sent_token = None;
+        let mut departure = match (&self.compiled.cache, effective_cache_key) {
+            (Some(cache), Some(_)) => cache.departure(generation).await,
+            (None, _) | (Some(_), None) => None,
+        };
         if self.is_oauth() {
             let token = self
                 .oauth_token_for_snapshot(extensions, None, oauth_snapshot)
@@ -710,16 +714,11 @@ impl MetadataHttp {
                 .is_some_and(|snapshot| token.secret_generation != snapshot.generation())
             {
                 effective_cache_key = None;
+                departure = None;
             }
             request = apply_bearer(request, &token.value)?;
             sent_token = Some(token);
         }
-        // The departure must describe the same credential snapshot as the
-        // cache key and the bearer token sent to the source.
-        let mut departure = match (&self.compiled.cache, effective_cache_key) {
-            (Some(cache), Some(_)) => cache.departure(generation).await,
-            (None, _) | (Some(_), None) => None,
-        };
         let mut response = extensions
             .http_request(request, self.compiled.request.retry_policy())
             .await
@@ -765,19 +764,25 @@ impl MetadataHttp {
             let mut refetch = self
                 .render_request(bag, snapshot, extensions, None)
                 .map_err(|failure| failure.with_attempts(attempts))?;
+            departure = match (&self.compiled.cache, effective_cache_key) {
+                (Some(cache), Some(_)) => cache.departure(generation).await,
+                (None, _) | (Some(_), None) => None,
+            };
             if self.is_oauth() {
                 let token = self
                     .oauth_token_for_snapshot(extensions, None, oauth_snapshot)
                     .await
                     .map_err(|failure| failure.with_attempts(attempts))?;
+                if oauth_snapshot
+                    .is_some_and(|snapshot| token.secret_generation != snapshot.generation())
+                {
+                    effective_cache_key = None;
+                    departure = None;
+                }
                 refetch = apply_bearer(refetch, &token.value)
                     .map_err(|failure| failure.with_attempts(attempts))?;
                 sent_token = Some(token);
             }
-            departure = match (&self.compiled.cache, effective_cache_key) {
-                (Some(cache), Some(_)) => cache.departure(generation).await,
-                (None, _) | (Some(_), None) => None,
-            };
             response = extensions
                 .http_request(refetch, self.compiled.request.retry_policy())
                 .await
@@ -794,6 +799,10 @@ impl MetadataHttp {
                 self.reject_oauth_token(token).await;
             }
             candidate = None;
+            departure = match (&self.compiled.cache, effective_cache_key) {
+                (Some(cache), Some(_)) => cache.departure(generation).await,
+                (None, _) | (Some(_), None) => None,
+            };
             let token = self
                 .oauth_token_for_snapshot(extensions, rejected, None)
                 .await
@@ -802,11 +811,8 @@ impl MetadataHttp {
                 .is_some_and(|snapshot| token.secret_generation != snapshot.generation())
             {
                 effective_cache_key = None;
+                departure = None;
             }
-            departure = match (&self.compiled.cache, effective_cache_key) {
-                (Some(cache), Some(_)) => cache.departure(generation).await,
-                (None, _) | (Some(_), None) => None,
-            };
             let retry = apply_bearer(
                 self.render_request(bag, snapshot, extensions, None)
                     .map_err(|failure| failure.with_attempts(attempts))?,
@@ -834,11 +840,6 @@ impl MetadataHttp {
                     .await
             },
         };
-        if !self.is_oauth()
-            && let Some(cache) = &self.compiled.cache
-        {
-            cache.observe(generation, &result).await;
-        }
         drop(permit);
         let completion_transition = breaker.finish(StdInstant::now(), breaker_outcome(&result));
         if let Ok(fetched) = &mut result {
@@ -870,6 +871,9 @@ impl MetadataHttp {
                 );
             }
             candidate = None;
+        }
+        if let Some(cache) = &self.compiled.cache {
+            cache.observe(generation, &result).await;
         }
         if result.as_ref().is_err_and(stale_eligible)
             && let Some(mut stale) = self.stale(candidate.as_ref()).await
