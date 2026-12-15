@@ -190,7 +190,10 @@ no groups still produces a tenant-scoped read, provided the document is
 tenant-bound. Every key also carries the resource hash, so each budget is
 per (subject, resource). A `group` subject's key is qualified with the
 `organization` subject's id (`{org}/{name}`), and a name already containing
-`/` is left as it is. Subject kinds are open in the crate; v1 binds only
+`/` is left as it is — so a token group named `b/c` in organization `a`
+would share its key with group `c` in organization `b`. The plugin
+therefore never sends a group name containing `/` (see
+[Identity subjects](#identity-subjects)). Subject kinds are open in the crate; v1 binds only
 the ADR's three request-time kinds. `Over` is not a denial — `over` is
 written only for budget policies configured with soft overage, and hard
 enforcement writes `deny` ([ADR, admission contract][adr-contract]). The
@@ -427,7 +430,11 @@ sent and no organization key is read.
 **Groups.** They pass as plain names, exactly as received from the token;
 the crate qualifies each key with the organization ([ADR, group and
 organization scoping][adr-scoping]), and the plugin never qualifies a name
-itself. Each group is one key per read, so groups are capped: a request
+itself. A group name containing `/` is rejected: the crate treats `/` as
+already qualified, so such a name would collide with another
+organization's group key. A rejected group is a rejected subject — not
+sent, counted (`budget.attribution_incomplete`), and the request still
+reads its other subjects and the tenant. Each group is one key per read, so groups are capped: a request
 carrying more than `max` groups (default 50) is denied with
 `budget.too_many_groups` and counted, rather than truncated — dropping
 groups would silently skip their budgets.
@@ -730,6 +737,7 @@ The parts land in this order; each is reviewable on its own.
 | A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
 | A typo'd source or an uncovered capability fails the load | validation tests naming the entry; the default `group` source without `read_teams` is refused |
 | Subjects reach the crate as the ADR expects | unit test: a user, two groups and an organization become four subjects; an absent organization adds none; groups pass unqualified and the crate's keys carry `{org}/{group}` |
+| Groups cannot collide across organizations | unit test: a group named `b/c` with organization `a` is not sent and is counted; group `c` with organization `b` still reads under the crate's `b/c` key |
 | The group cap holds | unit test: `max + 1` groups deny with `budget.too_many_groups`, counted; `max` groups read normally |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | A document configuring budget enforcement without a tenant section fails validation ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | load-validation test |
@@ -745,10 +753,15 @@ The parts land in this order; each is reviewable on its own.
 
 ## Open questions
 
-1. **Comma in group names.** The service's `X-MaaS-Group` header is
-   comma-separated, so a group containing a comma is ambiguous on that
-   path. Reject at projection (proposed), or should the service accept a
-   repeated header?
+1. **Separators in group names.** Two characters are ambiguous today. A
+   `/` collides across organizations in the crate's group keys, which
+   treat a name containing `/` as already qualified; the plugin rejects
+   such groups. A `,` forges an extra group in the comma-separated
+   `X-MaaS-Group` header; the projection rejects such groups. Rejecting
+   on our side only is a workaround: should the metering service and the
+   crate agree on an unambiguous encoding instead — escaping `/` in a
+   plain group name, and accepting a repeated header — so both sides
+   handle these names the same way?
 2. **Provider when one filter routes across providers.** The read runs at
    `ratelimit.llm_input`, which Praxis calls before routing with the same
    extensions as `cmf.llm_input`; Praxis sets the llm payload extension's
