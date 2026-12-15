@@ -79,8 +79,8 @@ pub use crate::metadata::{
     HOOK_METADATA_FETCH, MetadataFetchHook, MetadataFetchRequest, MetadataFetchResult,
 };
 pub use crate::metadata_callout::{
-    CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorClass,
-    MetadataCalloutErrorCode, MetadataCircuitBreakerTransition,
+    CalloutMetrics, CalloutMetricsSnapshot, CalloutObserver, MetadataCalloutAuditEvent,
+    MetadataCalloutErrorClass, MetadataCalloutErrorCode, MetadataCircuitBreakerTransition,
 };
 
 // Construction. A plugin implements `PluginFactory` and returns a

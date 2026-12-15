@@ -158,6 +158,7 @@ fn fully_populated() -> Extensions {
         timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
         trace_id: Some("tid".to_owned()),
         span_id: Some("sid".to_owned()),
+        trace_flags: None,
     };
     let http = HttpExtension {
         request_headers: HashMap::from([("x-req".to_owned(), "1".to_owned())]),
@@ -235,6 +236,9 @@ fn fully_populated() -> Extensions {
             input_tokens: 1,
             output_tokens: 2,
             total_tokens: 3,
+            cached_input_tokens: Some(1),
+            reasoning_tokens: Some(1),
+            reasoning_in_output: Some(true),
         }),
         model: Some("gpt-4".to_owned()),
         raw_format: Some("json".to_owned()),

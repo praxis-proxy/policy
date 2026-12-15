@@ -143,7 +143,16 @@ fn a_cleartext_url_loads_only_with_the_opt_in() {
 
 #[tokio::test]
 async fn a_redirect_is_not_followed() {
-    let transport = verify_service(307, "");
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::LOCATION,
+        http::HeaderValue::from_static("https://elsewhere.example/v1/basic"),
+    );
+    let transport = Arc::new(
+        FakeTransport::new()
+            .respond("verify.example", 307, "", headers)
+            .json("elsewhere.example", 200, VALID),
+    );
     let services = granting(Arc::clone(&transport));
 
     let outcome = directory(serde_json::json!({}))
@@ -155,8 +164,13 @@ async fn a_redirect_is_not_followed() {
         "a redirect is a failure naming itself, got {outcome:?}"
     );
     assert_eq!(
-        transport.call_count(),
+        transport.call_count_for("verify.example"),
         1,
+        "the service is asked once"
+    );
+    assert_eq!(
+        transport.call_count_for("elsewhere.example"),
+        0,
         "the password must not be replayed to the redirect target"
     );
 }
@@ -406,7 +420,7 @@ async fn transport_failures_are_unavailable_and_do_not_vary_by_user_id() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retries_stay_within_the_verification_timeout() {
     let mut fake = FakeTransport::new().with_latency(Duration::from_millis(600));
     for _ in 0..3 {
@@ -416,7 +430,7 @@ async fn retries_stay_within_the_verification_timeout() {
         );
     }
     let transport = Arc::new(fake);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
 
     let outcome = directory(serde_json::json!({ "timeout_secs": 1 }))
         .lookup(
@@ -860,6 +874,44 @@ async fn rfc3339_5_6_an_expiry_offset_needs_its_colon() -> Result<(), DirectoryE
     assert!(
         matches!(outcome, Err(DirectoryError::Malformed(_))),
         "`+0000` is not an RFC 3339 offset, got {outcome:?}"
+    );
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// RFC 3339 Section 5.6: an offset sign is the ASCII `+` or `-`
+// -----------------------------------------------------------------------------
+
+/// [RFC 3339 Section 5.6] spells `time-numoffset` with an ASCII `+` or `-`, so
+/// a U+2212 minus sign is malformed even though it reads the same.
+///
+/// [RFC 3339 Section 5.6]: https://datatracker.ietf.org/doc/html/rfc3339#section-5.6
+#[tokio::test]
+async fn rfc3339_5_6_an_expiry_offset_sign_is_ascii() -> Result<(), DirectoryError> {
+    let ascii = granting(verify_service(
+        200,
+        r#"{"valid": true, "expires_at": "2030-01-01T00:00:00-02:00"}"#,
+    ));
+    let record = directory(serde_json::json!({}))
+        .lookup(&credential("alice", "pw"), &ascii)
+        .await?
+        .expect("a valid verdict is a record");
+    assert_eq!(
+        record.expires_at.map(|at| at.to_rfc3339()),
+        Some("2030-01-01T02:00:00+00:00".to_owned()),
+        "`-02:00` is an RFC 3339 offset"
+    );
+
+    let unicode_minus = granting(verify_service(
+        200,
+        "{\"valid\": true, \"expires_at\": \"2030-01-01T00:00:00\u{2212}02:00\"}",
+    ));
+    let outcome = directory(serde_json::json!({}))
+        .lookup(&credential("alice", "pw"), &unicode_minus)
+        .await;
+    assert!(
+        matches!(outcome, Err(DirectoryError::Malformed(_))),
+        "a U+2212 offset sign is not an RFC 3339 offset, got {outcome:?}"
     );
     Ok(())
 }

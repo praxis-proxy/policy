@@ -88,7 +88,7 @@ and the seam's completeness and ordering stamps (`unmapped."aid.stream"`:
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-08-21T03:20:00.000Z",
@@ -164,7 +164,7 @@ and the seam's completeness and ordering stamps (`unmapped."aid.stream"`:
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-08-21T03:20:01.000Z",
@@ -240,7 +240,7 @@ and the seam's completeness and ordering stamps (`unmapped."aid.stream"`:
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "status_code": "policy_denied",
@@ -323,7 +323,7 @@ and the seam's completeness and ordering stamps (`unmapped."aid.stream"`:
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-08-21T03:20:03.000Z",
@@ -425,7 +425,7 @@ and the seam's completeness and ordering stamps (`unmapped."aid.stream"`:
       "ai_operation",
       "security_control"
     ],
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "severity_id": 1,
   "time": "2026-08-21T03:20:04.000Z",

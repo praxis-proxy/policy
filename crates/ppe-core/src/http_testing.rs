@@ -70,6 +70,8 @@ pub struct FakeTransport {
     /// [`FakeTransport::peak_in_flight`].
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
+    /// See [`FakeTransport::with_trace_context_propagation`].
+    propagates_trace_context: bool,
 }
 
 /// Counts one call as in flight until dropped.
@@ -105,6 +107,13 @@ impl FakeTransport {
     /// mysterious success.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opt in to framework `traceparent` headers, as a host transport would.
+    #[must_use]
+    pub const fn with_trace_context_propagation(mut self) -> Self {
+        self.propagates_trace_context = true;
+        self
     }
 
     fn push(self, fragment: &str, reply: Reply) -> Self {
@@ -262,6 +271,10 @@ pub fn granting(transport: Arc<FakeTransport>) -> crate::host::InitExtensions {
 
 #[async_trait]
 impl HttpTransport for FakeTransport {
+    fn propagates_trace_context(&self) -> bool {
+        self.propagates_trace_context
+    }
+
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
         let url = req.url.clone();
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;

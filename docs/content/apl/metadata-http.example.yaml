@@ -16,6 +16,8 @@ plugins:
       request:
         method: GET
         url: https://metadata.example
+        # Optional host-managed TLS profile; material is never in this file.
+        # tls_profile: metadata-ca
         path_segments: [v1, accounts, "{meta.entity_name}"]
         query:
           resource: "{meta.entity_name}"
@@ -27,7 +29,11 @@ plugins:
         type: json
         max_depth: 8
         max_nodes: 256
-
+      max_concurrency: 16
+      breaker_minimum_calls: 20
+      breaker_failure_percentage: 50
+      breaker_window_seconds: 30
+      breaker_cooldown_seconds: 15
 routes:
   - tool: check_account
     authorization:

@@ -23,6 +23,11 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+[features]
+# Standalone builds need a backend; facade tests inherit the facade's selection.
+default = ["crypto-rustcrypto"]
+crypto-rustcrypto = ["praxis-policy-builtins/crypto-rustcrypto"]
+
 [dependencies]
 praxis-policy-builtins = { workspace = true, features = ["cedar", "cel", "opa"] }
 praxis-policy-apl-core = { workspace = true }

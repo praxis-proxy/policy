@@ -190,6 +190,18 @@ impl VaultDelegator {
             .boxed());
         }
 
+        // A CR or LF in the header value would end it early and inject a header.
+        if typed
+            .scheme_prefix
+            .as_deref()
+            .is_some_and(|p| p.chars().any(char::is_control))
+        {
+            return Err(PluginError::Config {
+                message: "scheme_prefix must not contain control characters".into(),
+            }
+            .boxed());
+        }
+
         // Eagerly resolve AppRole credentials (per subject)
         let approle_creds = resolve_approle_creds(&typed)?;
 
@@ -558,6 +570,34 @@ mod tests {
         };
         let err = VaultDelegator::new(cfg).unwrap_err();
         assert!(err.to_string().contains("config:"));
+    }
+
+    #[test]
+    fn rejects_a_scheme_prefix_with_a_control_character() {
+        for prefix in [
+            "token\r\nX-Injected: 1\r\n",
+            "token\n",
+            "token\0",
+            "token\t",
+        ] {
+            let mut cfg = base_config();
+            cfg.config.as_mut().unwrap()["scheme_prefix"] = json!(prefix);
+            let err = VaultDelegator::new(cfg).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("scheme_prefix must not contain control characters"),
+                "{prefix:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_plain_scheme_prefix() {
+        for prefix in ["", "token ", "Bearer "] {
+            let mut cfg = base_config();
+            cfg.config.as_mut().unwrap()["scheme_prefix"] = json!(prefix);
+            assert!(VaultDelegator::new(cfg).is_ok(), "{prefix:?}");
+        }
     }
 
     #[test]

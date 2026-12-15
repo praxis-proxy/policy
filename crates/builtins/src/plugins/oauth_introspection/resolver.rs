@@ -29,6 +29,7 @@ use praxis_policy_core::plugin::PluginConfig;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::actor_chain;
 use crate::plugins::oauth_introspection::IntrospectionPlugin;
 use crate::plugins::oauth_introspection::cache::Answer;
 use crate::plugins::oauth_introspection::client::issuer_of;
@@ -93,10 +94,31 @@ impl Resolution {
     ///
     /// # Errors
     ///
-    /// A location no request can satisfy, a query-parameter location without
+    /// No `audiences` without `skip_audience_validation`, or both set, a
+    /// location no request can satisfy, a query-parameter location without
     /// the `read_query` capability, a map the shared compiler refuses, or a
     /// map with no section for the configured role.
     pub(crate) fn new(settings: &IdentitySettings, cfg: &PluginConfig) -> Result<Self, String> {
+        // An active answer says the issuer minted the token, not that it was
+        // minted for this service. Without an audience, a token for any other
+        // client of the issuer is accepted, so skipping must be explicit.
+        match (
+            settings.audiences.is_empty(),
+            settings.skip_audience_validation,
+        ) {
+            (true, false) => {
+                return Err("`identity` must list at least one audience (or set \
+                            skip_audience_validation: true)"
+                    .into());
+            },
+            (false, true) => {
+                return Err(
+                    "`identity` sets skip_audience_validation together with audiences; pick one"
+                        .into(),
+                );
+            },
+            _ => {},
+        }
         let location =
             CredentialLocation::new(settings.credential.clone(), settings.prefix.clone());
         location.validate()?;
@@ -246,8 +268,40 @@ impl HookHandler<IdentityHook> for IntrospectionPlugin {
         let mut updated = payload.clone();
         match &resolution.role {
             TokenRole::User => match resolution.mapper.map_subject(&answer.claims) {
-                Some(subject) => updated.subject = Some(subject),
+                Some(subject) => {
+                    // RFC 8693 section 4.1 allows `act` in an introspection
+                    // answer, so an exchanged opaque token carries its chain
+                    // here. Read it as `identity/jwt` does, refuse a malformed
+                    // one, and clear any chain an earlier resolver left.
+                    match actor_chain::read(
+                        &answer.claims,
+                        subject.id.as_deref(),
+                        chrono::Utc::now(),
+                    ) {
+                        Ok(chain) => updated.delegation = chain,
+                        Err(e) => {
+                            return PluginResult::deny(PluginViolation::new(
+                                "auth.mapping_failed",
+                                e.reason(),
+                            ));
+                        },
+                    }
+                    updated.subject = Some(subject);
+                },
                 None => return mapping_failed("subject"),
+            },
+            TokenRole::Client | TokenRole::CallerWorkload
+                if actor_chain::is_present(&answer.claims) =>
+            {
+                // Only a `user` answer carries a delegation chain. Mapping a
+                // client or workload from an answer that names an actor would
+                // let a delegated call pass as direct.
+                return PluginResult::deny(PluginViolation::new(
+                    "auth.mapping_failed",
+                    "the introspection answer carries an `act` claim, which only a `role: user` \
+                     resolver reads as a delegation chain. Resolve it with `role: user`, or \
+                     present a token without `act`",
+                ));
             },
             TokenRole::Client => match resolution.mapper.map_client(&answer.claims) {
                 Some(client) => updated.client = Some(client),
@@ -367,6 +421,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use praxis_policy_core::extensions::DelegationExtension;
     use praxis_policy_core::http_testing::FakeTransport;
     use praxis_policy_core::identity::{HOOK_IDENTITY_RESOLVE, TokenSource};
     use praxis_policy_core::revocation::{
@@ -384,8 +439,13 @@ mod tests {
     const OPAQUE: &str = "opaque-8xLq";
 
     /// A resolver for [`ISSUER`] with `identity` as its `identity:` block and
-    /// `extra` laid over the rest of the config.
+    /// `extra` laid over the rest of the config. A block naming no audience
+    /// skips the check, so each test states only what it exercises.
     fn resolver(identity: serde_json::Value, extra: serde_json::Value) -> IntrospectionPlugin {
+        let mut identity = identity;
+        if identity.get("audiences").is_none() {
+            identity["skip_audience_validation"] = json!(true);
+        }
         let mut overrides = extra;
         overrides["identity"] = identity;
         plugin_for(&[HOOK_IDENTITY_RESOLVE], overrides)
@@ -483,6 +543,132 @@ mod tests {
             "client_id"
         );
         assert!(identity.subject.is_none(), "only the configured slot");
+    }
+
+    /// Build a resolver from `identity` exactly as given, returning the
+    /// load error.
+    fn load_error(identity: serde_json::Value) -> String {
+        let cfg = PluginConfig {
+            name: "introspect".into(),
+            config: Some(json!({ "identity": identity.clone() })),
+            ..Default::default()
+        };
+        let settings: IdentitySettings =
+            serde_json::from_value(identity).expect("the block parses");
+        Resolution::new(&settings, &cfg)
+            .err()
+            .expect("the block is refused")
+    }
+
+    #[test]
+    fn an_identity_block_without_audiences_is_refused() {
+        let error = load_error(json!({}));
+        assert!(error.contains("at least one audience"), "{error}");
+    }
+
+    #[test]
+    fn skipping_audience_validation_with_audiences_is_refused() {
+        let error = load_error(json!({ "audiences": ["api"], "skip_audience_validation": true }));
+        assert!(error.contains("pick one"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn skipping_audience_validation_accepts_an_answer_without_aud() {
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(
+            json!({ "skip_audience_validation": true }),
+            &body,
+            bearer_opaque(),
+        )
+        .await;
+
+        assert_eq!(
+            resolved(&result)
+                .subject
+                .as_ref()
+                .and_then(|s| s.id.as_deref()),
+            Some("alice")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_audience_refuses_an_answer_without_aud() {
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(json!({ "audiences": ["api"] }), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.audience_mismatch");
+    }
+
+    async fn resolve_opaque(
+        identity: serde_json::Value,
+        body: &serde_json::Value,
+        payload: IdentityPayload,
+    ) -> PluginResult<IdentityPayload> {
+        let plugin = resolver(identity, json!({}));
+        resolve(&plugin, &payload, &answering(body)).await
+    }
+
+    fn bearer_opaque() -> IdentityPayload {
+        presenting(Some(&format!("Bearer {OPAQUE}")))
+    }
+
+    #[tokio::test]
+    async fn an_act_claim_in_the_answer_becomes_the_delegation_chain() {
+        let body = json!({
+            "active": true, "sub": "alice",
+            "act": { "sub": "agent-b", "act": { "sub": "agent-a" } },
+        });
+
+        let result = resolve_opaque(json!({}), &body, bearer_opaque()).await;
+
+        let chain = resolved(&result)
+            .delegation
+            .as_ref()
+            .expect("an exchanged opaque token is delegated");
+        assert!(chain.delegated);
+        assert_eq!(chain.depth, 2);
+        assert_eq!(chain.origin_subject_id.as_deref(), Some("alice"));
+        assert_eq!(chain.actor_subject_id.as_deref(), Some("agent-b"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_act_clears_an_earlier_chain() {
+        let mut payload = bearer_opaque();
+        payload.delegation = Some(DelegationExtension {
+            delegated: true,
+            depth: 1,
+            actor_subject_id: Some("trusted-agent".to_owned()),
+            origin_subject_id: Some("bob".to_owned()),
+            ..Default::default()
+        });
+        let body = json!({ "active": true, "sub": "alice" });
+
+        let result = resolve_opaque(json!({}), &body, payload).await;
+
+        assert!(
+            resolved(&result).delegation.is_none(),
+            "an earlier resolver's chain must not describe alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_act_in_the_answer_denies() {
+        let body = json!({ "active": true, "sub": "alice", "act": "agent-b" });
+
+        let result = resolve_opaque(json!({}), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.mapping_failed");
+    }
+
+    #[tokio::test]
+    async fn a_client_answer_carrying_act_denies() {
+        let body = json!({ "active": true, "client_id": "agent-7", "act": { "sub": "x" } });
+
+        let result = resolve_opaque(json!({ "role": "client" }), &body, bearer_opaque()).await;
+
+        assert_eq!(denied(&result), "auth.mapping_failed");
     }
 
     #[tokio::test]
@@ -627,7 +813,7 @@ mod tests {
         let transport = answering(&json!({ "active": true, "sub": "alice" }));
         let plugin = plugin_for(
             &[HOOK_IDENTITY_RESOLVE, HOOK_REVOCATION_CHECK],
-            json!({ "identity": {}, "cache_ttl_seconds": 60 }),
+            json!({ "identity": { "skip_audience_validation": true }, "cache_ttl_seconds": 60 }),
         );
 
         let result = resolve(

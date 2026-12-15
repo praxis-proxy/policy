@@ -540,7 +540,10 @@ fn one_session_id_under_many_subjects_stays_isolated() {
                         done.push(d);
                     }
                     let marker = format!("shared-email-{}", caller.label);
-                    let call = caller.call("send_email").args(email(&marker)).session(session);
+                    let call = caller
+                        .call("send_email")
+                        .args(email(&marker))
+                        .session(session);
                     let expect = email_expect(&caller, reads && caller.hr);
                     let (_, d) = drive(&host, &caller, call, &marker, expect, &marker).await;
                     done.push(d);

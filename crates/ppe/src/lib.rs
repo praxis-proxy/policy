@@ -80,7 +80,7 @@
 //! same process.
 //!
 //! ```toml
-//! praxis-policy = { version = "0.7.0", default-features = false, features = [
+//! praxis-policy = { version = "0.8.0", default-features = false, features = [
 //!   "fips", "jwt-openssl-fips",
 //! ] }
 //! ```
@@ -441,7 +441,7 @@ pub fn warn_experimental_features() {
 pub mod http_hyper;
 
 #[cfg(feature = "http-hyper")]
-pub use http_hyper::HyperTransport;
+pub use http_hyper::{HyperTransport, TlsProfile};
 
 /// Install the bundled hyper transport so plugins can perform outbound
 /// HTTP.

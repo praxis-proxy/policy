@@ -18,9 +18,11 @@
 //! Limitador reports no eviction, so none is logged; a counter keyed on an
 //! unbounded attribute with a small capacity warns at load instead.
 //!
-//! A denial carries its HTTP status in `proto_error_code` and `details`. The
-//! reason names no binding, attribute, capability, limit or namespace; the
-//! plugin logs those for the operator.
+//! A denial carries its HTTP status in `proto_error_code` and `details`. A 429
+//! also carries Limitador's draft-03 `X-RateLimit-Limit`,
+//! `X-RateLimit-Remaining` and `X-RateLimit-Reset` under `http.headers` for
+//! the host to render. The reason names no binding, attribute, capability,
+//! limit or namespace; the plugin logs those for the operator.
 
 mod cel;
 mod config;
