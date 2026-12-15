@@ -469,8 +469,8 @@ fn render_replacements(config: &PolicyConfig, route: Option<&RouteEntry>, out: &
         if own {
             let _ = writeln!(
                 out,
-                "    {} sets replace_inherited: true, so the levels above contribute nothing to \
-                 it",
+                "    {} sets replace_inherited: true, so the levels above contribute no headers \
+                 or strip patterns to it; any routed credential stays in force",
                 direction.label()
             );
         }
