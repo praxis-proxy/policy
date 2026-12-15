@@ -164,6 +164,31 @@ of the key.
 
 FIPS builds of praxis-ai keep `credential_inject` for now.
 
+## Migrate from Praxis `credential_injection`
+
+Praxis's `credential_injection` filter keys on the cluster the request was
+routed to and holds the key in its own configuration. A routed credential needs
+a router that publishes a route decision naming the credential. Praxis's
+built-in `router` does not publish one; praxis-ai's routers do. Keep
+`credential_injection` until the chain has such a router. Then move each entry
+and remove the filter: a pipeline with both fails to load.
+
+| `credential_injection` | Here |
+|---|---|
+| `clusters[].name` | `mapping[].clusters` |
+| No reference | `mapping[].ref`: the reference the router names for that cluster |
+| `header: Authorization` with `header_prefix: "Bearer "` | `present: bearer` |
+| `header: <name>` with no prefix | `present: { api_key: <name> }` |
+| `header: Authorization` with no prefix, or another prefix | No equivalent: `present:` writes `Authorization` only as `Bearer <key>` |
+| `header: <name>` with a prefix | `present: { api_key: <name> }`, with the prefix stored in the secret |
+| `env_var` | A `kind: env` provider with the variable as `ref:` |
+| `value` | Dropped. A key does not belong in the configuration; use one of the providers |
+| The caller's header removed only on a configured cluster | `authorization`, `x-api-key` and every header the table presents on, removed on every route that opts in. A route that does not opt in is refused when the router requires a key |
+| A response header that echoes the key is removed | The same |
+
+New in the move, and required: a router that publishes decisions, and
+`allow:` on every route that needs a credential.
+
 ## Related pages
 
 - [Host integration](host-integration-guide.md#provider-credentials): what a
