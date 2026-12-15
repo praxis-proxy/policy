@@ -95,8 +95,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `ratelimit.llm_input` and `ratelimit.llm_output`. The input hook checks
   whether the budget is already exhausted without charging; the output hook
   charges `total_tokens` or the fallback when the host dispatches it. The pair
-  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group whose
-  routes are all `llm:`.
+  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group joined
+  by an `llm:` route, even when HTTP or other routes also join that group.
 
 ### Changed
 

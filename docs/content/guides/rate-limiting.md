@@ -6,18 +6,21 @@ builtin factories with `praxis_policy::install_builtins`. The plugin is
 excluded from the `builtins` feature, so enable it by name even if you use
 `builtins`. It runs with the default `dispatch: policy` mode.
 
-Each instance runs at one hook. Use `ratelimit.pre_identity` for an edge
-limit that runs before token verification. Use `ratelimit.post_identity` for
-limits keyed on a resolved subject or claim. Use `ratelimit.llm_input` for
-limits keyed on the resolved model identifier, placed only on `llm:` routes
-or under `global`. A route's `rate_limits:` list selects the plugins; the
-plugin's `hooks:` selects its stage.
+For request accounting, each instance runs at one hook. Use
+`ratelimit.pre_identity` for an edge limit that runs before token verification.
+Use `ratelimit.post_identity` for limits keyed on a resolved subject or claim.
+Use `ratelimit.llm_input` for limits keyed on the resolved model identifier.
+A route's `rate_limits:` list selects the plugins; the plugin's `hooks:`
+selects its stage. Token accounting requires both
+`ratelimit.llm_input` and `ratelimit.llm_output` for budget checks and usage
+reports.
 
 | Hook | Common inputs |
 | --- | --- |
 | Pre-identity | request line, client address, request headers |
 | Post-identity | those plus resolved identity attributes |
 | LLM input | those plus `llm.model.id` and other LLM-input attributes |
+| LLM output | reported token usage and the saved input counter context |
 
 The post-identity and LLM-input attributes include `subject.*`, `claim.*`,
 `role.*`, `perm.*`, `team.*`, `client.*`, `caller_workload.*`,
@@ -260,8 +263,8 @@ attributes; bind PPE attributes explicitly.
 
 `rate_limits:` is accepted at `global`, `global.defaults.<entity>`, groups,
 and routes. The engine combines those layers in that order. One list feeds
-both rate-limit hooks, and each plugin runs at the hook it declares.
-The list and `replace_inherited` forms match `authentication:`; see
+all four rate-limit hooks, and each plugin runs at each applicable hook it
+declares. The list and `replace_inherited` forms match `authentication:`; see
 [Configuration](../reference/configuration.md#rate-limits) for the full syntax.
 
 A step's `config:` must be a mapping. The engine merges it key by key over
@@ -273,8 +276,10 @@ base limiter and the override run. Listing the same base limiter twice
 without an override still runs it once per request; the load raises
 `rate_limit_listed_twice`.
 
-The plugin accepts exactly one of the three rate-limit hooks,
-`mode: sequential`, and `on_error: fail`. Those last two values are
+Request accounting accepts one of `ratelimit.pre_identity`,
+`ratelimit.post_identity`, or `ratelimit.llm_input`. Token accounting requires
+both `ratelimit.llm_input` and `ratelimit.llm_output`. The plugin requires
+`mode: sequential` and `on_error: fail`. Those last two values are
 defaults and need not be written. A pre-identity instance cannot bind
 identity-derived attributes. It also cannot key a counter on
 caller-controlled attributes such as `http.request_headers.*`,
