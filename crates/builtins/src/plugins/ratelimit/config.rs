@@ -165,11 +165,11 @@ pub(super) enum Accounting {
     Tokens(NonZeroU64),
 }
 
-/// The accounting mode: where the plugin dispatches and what it counts.
+/// Where the plugin dispatches, validated against `unit:`.
 ///
 /// `hooks:` declares dispatch points only. `unit:` decides what the counter
 /// charges, so adding or dropping an LLM hook cannot change the accounting
-/// silently.
+/// silently; the mismatch is rejected at load.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Mode {
     stage: Stage,

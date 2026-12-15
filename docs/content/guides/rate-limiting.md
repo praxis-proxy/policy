@@ -341,4 +341,12 @@ Limitador panics, which still invoke the host's panic hook. A build with
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador
 service. Its counters can survive restarts and be shared by replicas.
 
+### Budget is best-effort
+
+`max` is not a hard ceiling. `ratelimit.llm_input` checks the value already committed, not what's in flight, with `delta: 1`. A large completion can push the counter past `max`. Concurrent requests can all slip through together.
+
+The reservation system in #404 helps curb the overshoot. It can't remove it. Checks run in the request phase, while the report uses the token usage from the response phase.
+
+**Example: `max: 100_000` / `60s`:** 99,999 tokens already committed. The next `llm_input` still passes. The model returns 8,000 tokens, `llm_output` reports them, and the window sits at **107,999**.
+
 [Limitador]: https://github.com/Kuadrant/limitador
