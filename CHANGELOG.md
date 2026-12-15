@@ -91,10 +91,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
 - **Token-denominated rate limiting.** `ratelimit/limitador` now counts token
-  usage at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`
-  and `missing_usage_charge`, charging `total_tokens` or the fallback after
-  generation. `ratelimit.llm_output` carries the LLM entity, and the pair is
-  valid only on `llm:` routes and `global`.
+  usage with `unit: tokens` and `missing_usage_charge` on
+  `ratelimit.llm_input` and `ratelimit.llm_output`. The input hook checks
+  whether the budget is already exhausted without charging; the output hook
+  charges `total_tokens` or the fallback when the host dispatches it. The pair
+  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group whose
+  routes are all `llm:`.
 
 ### Changed
 

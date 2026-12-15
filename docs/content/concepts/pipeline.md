@@ -74,8 +74,8 @@ only on `llm:` routes. The host calls each once per applicable request:
 `cmf.llm_input` returns allow before the upstream call, and
 `ratelimit.llm_output` after the model responded if the response phase ran.
 Under `dispatch: policy` they run the plugins a route's `rate_limits:` list
-names, not `run(name)` steps, and each plugin runs at the one hook its
-`hooks:` declares. See [Configuration](../reference/configuration.md#rate-limits),
+names, not `run(name)` steps, and each plugin runs at each hook it declares
+(a token limiter runs at both LLM hooks). See [Configuration](../reference/configuration.md#rate-limits),
 [Rate Limiting](../guides/rate-limiting.md), and
 [HTTP Routing](../guides/http-routing.md#rate-limit-hooks).
 

@@ -476,12 +476,10 @@ impl StructuralList {
         }
     }
 
-    /// Whether `hook_name` is one of the rate-limit hooks.
     fn is_rate_limits(hook_name: &str) -> bool {
         matches!(Self::for_hook(hook_name), Some(Self::RateLimits(_)))
     }
 
-    /// Whether `hook_name` is the revocation hook.
     fn is_revocation(hook_name: &str) -> bool {
         matches!(Self::for_hook(hook_name), Some(Self::Revocation))
     }
@@ -16442,11 +16440,9 @@ mod rate_limit_dispatch_tests {
   - { name: user-b, kind: test/limiter, hooks: [ratelimit.post_identity] }
 ";
 
-    /// An LLM-input limiter.
     const LLM_LIMITER: &str =
         "  - { name: model-a, kind: test/limiter, hooks: [ratelimit.llm_input] }\n";
 
-    /// Token-accounting limiters, each declaring both LLM hooks.
     const TOKEN_LIMITERS: &str = "  - { name: model-a, kind: test/limiter, hooks: \
         [ratelimit.llm_input, ratelimit.llm_output] }\n  - { name: model-b, kind: test/limiter, \
         hooks: [ratelimit.llm_input, ratelimit.llm_output] }\n";
@@ -16460,7 +16456,6 @@ mod rate_limit_dispatch_tests {
         const NAME: &'static str = HOOK_RATELIMIT_PRE_IDENTITY;
     }
 
-    /// A typed hook for `invoke::<H>` at the LLM input rate-limit hook.
     struct LlmInputHook;
 
     impl HookTypeDef for LlmInputHook {
@@ -16469,7 +16464,6 @@ mod rate_limit_dispatch_tests {
         const NAME: &'static str = HOOK_RATELIMIT_LLM_INPUT;
     }
 
-    /// A typed hook for `invoke::<H>` at the LLM output rate-limit hook.
     struct LlmOutputHook;
 
     impl HookTypeDef for LlmOutputHook {

@@ -537,8 +537,16 @@ mod tests {
             "missing_usage_charge": 7,
             "limits": [{"max": 1, "seconds": 1}],
         }))?;
-        assert_eq!(config.unit, AccountingUnit::Tokens);
-        assert_eq!(config.missing_usage_charge, NonZeroU64::new(7));
+        assert_eq!(
+            config.unit,
+            AccountingUnit::Tokens,
+            "explicit `unit: tokens` must select token accounting"
+        );
+        assert_eq!(
+            config.missing_usage_charge,
+            NonZeroU64::new(7),
+            "deserialization must preserve the configured fallback of 7"
+        );
         Ok(())
     }
 

@@ -2175,7 +2175,10 @@ async fn an_exhausted_token_budget_denies_the_check_with_a_429() {
 async fn the_report_charges_the_actual_total_tokens() {
     let manager = engine_with(TOKEN_POLICY).await;
 
-    assert!(spend(&manager, "alice", Some(60)).await);
+    assert!(
+        spend(&manager, "alice", Some(60)).await,
+        "60 tokens from an empty budget must be admitted"
+    );
     assert!(
         spend(&manager, "alice", Some(39)).await,
         "99 of 100 tokens spent leaves the check open"
@@ -2199,14 +2202,42 @@ async fn the_check_hands_its_context_to_the_report() {
     let manager = engine_with(TOKEN_POLICY).await;
 
     let check = token_check(&manager, "alice", None).await;
-    assert!(check.allowed);
+    assert!(
+        check.allowed,
+        "allowed check must save its resolved context"
+    );
     assert_eq!(
         stored_context(&check.table),
         Some(&serde_json::json!({"subject_id": "alice"})),
         "the allowed check stores the resolved counter keys"
     );
 
-    let report = token_report(&manager, "alice", Some(100), Some(check.table)).await;
+    let report_extensions = Extensions {
+        meta: Some(Arc::new(MetaExtension {
+            entity_type: Some(ENTITY_LLM.to_owned()),
+            entity_name: Some("gpt-4o".to_owned()),
+            ..Default::default()
+        })),
+        llm: Some(Arc::new(LLMExtension {
+            model_id: Some("other-model".to_owned()),
+            ..Default::default()
+        })),
+        completion: Some(Arc::new(CompletionExtension {
+            tokens: Some(TokenUsage {
+                total_tokens: 100,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let report = token_dispatch(
+        &manager,
+        HOOK_RATELIMIT_LLM_OUTPUT,
+        report_extensions,
+        Some(check.table),
+    )
+    .await;
 
     assert!(report.allowed, "the report always allows");
     assert!(
@@ -2399,7 +2430,10 @@ routes:
     let manager = engine_with(policy).await;
 
     let check = token_check_for(&manager, "alice", "gpt-4o", None).await;
-    assert!(check.allowed);
+    assert!(
+        check.allowed,
+        "gpt-4o must match and the macro key must resolve"
+    );
     let stored = stored_context(&check.table).cloned().unwrap_or_default();
     assert_eq!(
         stored.get("model").and_then(serde_json::Value::as_str),
@@ -2412,7 +2446,32 @@ routes:
         "the macro-local placeholder is stored: {stored}"
     );
 
-    token_report_for(&manager, "alice", "gpt-4o", Some(100), Some(check.table)).await;
+    let report_extensions = Extensions {
+        meta: Some(Arc::new(MetaExtension {
+            entity_type: Some(ENTITY_LLM.to_owned()),
+            entity_name: Some("gpt-4o".to_owned()),
+            ..Default::default()
+        })),
+        llm: Some(Arc::new(LLMExtension {
+            model_id: Some("other-model".to_owned()),
+            ..Default::default()
+        })),
+        completion: Some(Arc::new(CompletionExtension {
+            tokens: Some(TokenUsage {
+                total_tokens: 100,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    token_dispatch(
+        &manager,
+        HOOK_RATELIMIT_LLM_OUTPUT,
+        report_extensions,
+        Some(check.table),
+    )
+    .await;
 
     assert!(
         !token_check_for(&manager, "alice", "gpt-4o", None)

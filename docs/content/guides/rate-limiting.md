@@ -169,7 +169,6 @@ limiter on `cmf.*` hooks is rejected at load.
 
 Count LLM token usage instead of requests. Declare both hooks and set `unit: tokens` with a fallback for missing usage:
 
-<!-- validate: fragment -->
 ```yaml
 plugins:
   - name: token-limit
@@ -183,7 +182,7 @@ plugins:
       bindings:
         subject_id: subject.id
       limits:
-        - max: 100_000
+        - max: 100000
           seconds: 3600
           variables: [subject_id]
 routes:
@@ -193,7 +192,7 @@ routes:
 
 `unit` defaults to `requests`. A mismatch fails at load: both LLM hooks require `unit: tokens`, and `unit: tokens` requires both hooks. `missing_usage_charge` is required with `unit: tokens` and rejected with `unit: requests`. When `CompletionExtension.tokens` is absent or `total_tokens` is zero, the report charges the fallback and logs a warning once per interval.
 
-`ratelimit.llm_input` and `ratelimit.llm_output` together are valid only on `llm:` routes, `global`, `global.defaults.llm`, or a group whose routes are all `llm:`. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
+`ratelimit.llm_input` and `ratelimit.llm_output` together are valid on `llm:` routes, `global`, `global.defaults.llm`, or any group joined by an `llm:` route. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
 
 ### Settlement lifecycle
 
@@ -211,7 +210,7 @@ A second `llm_output` for the same request finds no context, logs an accounting 
 
 ### Host dispatch contract
 
-Reporting happens at `ratelimit.llm_output`. The host must dispatch it whenever the response phase ran and tokens were produced, even when `cmf.llm_output` later denies. It must skip it when the model never ran. For streams, disconnects, or cancels, dispatch only if the response phase was reached. It must carry the same `MetaExtension` (entity `llm`, model name) as `llm_input`, plus `CompletionExtension.tokens`; without it the engine denies with `UnidentifiedRequest`. It must pass the `PluginContextTable` from the `llm_input` dispatch into the `llm_output` dispatch; a report without prior context is logged as an accounting error and charges nothing. An SSE completion that ends without the callback, or a disconnect before it, goes uncharged.
+Reporting happens at `ratelimit.llm_output`. The host must dispatch it whenever the response phase ran, even when `cmf.llm_output` later denies or when token usage is unavailable; the handler charges `missing_usage_charge` when `CompletionExtension.tokens` is absent. It must skip it when the model never ran. For streams, disconnects, or cancels, dispatch only if the response phase was reached. It must carry the same `MetaExtension` (entity `llm`, model name) as `llm_input`; without that routing metadata the engine denies with `UnidentifiedRequest`. It must also pass `CompletionExtension.tokens` when available, plus the `PluginContextTable` from the `llm_input` dispatch into the `llm_output` dispatch; a report without prior context is logged as an accounting error and charges nothing. An SSE completion that ends without the callback, or a disconnect before it, goes uncharged.
 
 ### Budget is best-effort
 
@@ -294,10 +293,11 @@ For an LLM request, it calls `ratelimit.llm_input` once after
 ran. The host supplies the request line and entity metadata at all hooks. At
 `ratelimit.llm_input` it also passes the `LLMExtension` with `model_id`
 populated, the same extensions as at `cmf.llm_input`; at
-`ratelimit.llm_output` it passes the same `MetaExtension` plus
-`CompletionExtension.tokens` and the `PluginContextTable` from the input
-dispatch. A host may skip a hook when `PolicyEngine::has_hooks_for` reports
-no plugins on it. If identity runs without a required pre-identity call, the
+`ratelimit.llm_output` it passes the same `MetaExtension` and, when available,
+`CompletionExtension.tokens`, plus the `PluginContextTable` from the input
+dispatch; the handler charges `missing_usage_charge` when tokens are absent. A
+host may skip a hook when `PolicyEngine::has_hooks_for` reports no plugins on
+it. If identity runs without a required pre-identity call, the
 engine raises `rate_limit_stage_skipped` once per cycle.
 
 The host sets `http.client_address` from a trusted source. The extension
