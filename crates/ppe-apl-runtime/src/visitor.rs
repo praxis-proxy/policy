@@ -399,11 +399,13 @@ impl AplConfigVisitor {
         (plugin_registry, pdp_router_arc, session_store)
     }
 
-    /// Run each PDP step's load-time check against the registered resolvers.
+    /// Run each PDP step's load-time check against the registered resolvers,
+    /// and check each decision point `when:` condition.
     ///
     /// Covers steps nested in `when`, `sequential`, `parallel`, and reaction
     /// lists. The error names the scope, phase, and dialect, never argument
-    /// values.
+    /// values. Unlike a PDP step, a condition with no resolver to evaluate it
+    /// is refused, since it would deny every request that reaches it.
     fn validate_pdp_steps(
         &self,
         scope: &str,
@@ -416,14 +418,27 @@ impl AplConfigVisitor {
         ] {
             let mut failure: Option<String> = None;
             walk_effects(effects, &mut |effect| {
-                if failure.is_none()
-                    && let Effect::Pdp { call, .. } = effect
-                    && let Err(msg) = router.validate_call(call)
-                {
-                    failure = Some(format!(
-                        "{scope}: {phase}: invalid {:?} step: {msg}",
-                        call.dialect
-                    ));
+                if failure.is_some() {
+                    return;
+                }
+                match effect {
+                    Effect::Pdp { call, .. } => {
+                        if let Err(msg) = router.validate_call(call) {
+                            failure = Some(format!(
+                                "{scope}: {phase}: invalid {:?} step: {msg}",
+                                call.dialect
+                            ));
+                        }
+                    },
+                    Effect::WhenPdp { call, .. } => {
+                        if let Err(msg) = router.condition_variables(call) {
+                            failure = Some(format!(
+                                "{scope}: {phase}: invalid `when: {{ {} }}` condition: {msg}",
+                                call.dialect.key()
+                            ));
+                        }
+                    },
+                    _ => {},
                 }
             });
             if let Some(msg) = failure {
@@ -1705,7 +1720,7 @@ fn install_handler(
     };
     let mut has_pdp = false;
     walk_effects(effects, &mut |effect| {
-        has_pdp |= matches!(effect, Effect::Pdp { .. });
+        has_pdp |= matches!(effect, Effect::Pdp { .. } | Effect::WhenPdp { .. });
     });
 
     let mut handler = AplRouteHandler::new(

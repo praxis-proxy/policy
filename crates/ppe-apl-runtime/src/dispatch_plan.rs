@@ -369,7 +369,7 @@ pub(crate) fn walk_effects<'a, F: FnMut(&'a Effect)>(effects: &'a [Effect], visi
     for e in effects {
         visit(e);
         match e {
-            Effect::When { body, .. } => walk_effects(body, visit),
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => walk_effects(body, visit),
             Effect::Sequential(inner) | Effect::Parallel(inner) => walk_effects(inner, visit),
             Effect::Pdp {
                 on_allow, on_deny, ..
@@ -642,6 +642,14 @@ fn effect_uses_metadata(
     match effect {
         Effect::Fetch(_) => true,
         Effect::When { condition, .. } => expression_uses_metadata(condition),
+        // A condition's arguments are its expression rather than a step's map,
+        // so the resolver's parse decides, and failing that, the text.
+        Effect::WhenPdp { call, .. } => pdp
+            .and_then(|resolver| resolver.condition_variables(call).ok())
+            .map_or_else(
+                || call.references_metadata(),
+                |variables| variables.iter().any(|name| name == "metadata"),
+            ),
         Effect::Pdp { call, .. } => pdp.map_or_else(
             || call.references_metadata(),
             |resolver| resolver.requires_metadata(call),

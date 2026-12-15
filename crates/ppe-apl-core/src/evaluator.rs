@@ -510,7 +510,7 @@ pub async fn evaluate_effects(
         // `Effect::When` / `Effect::Pdp` handle their own internal
         // walking via dispatch_effect's recursive call.
         let fallback_source = match effect {
-            Effect::When { source, .. } => source.as_str(),
+            Effect::When { source, .. } | Effect::WhenPdp { source, .. } => source.as_str(),
             _ => "",
         };
         match Box::pin(dispatch_effect(
@@ -646,6 +646,28 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Evaluate a `when:` condition the way [`evaluate_pdp_contained`] calls a
+/// step: on its own task, under the same budget, so a panic or hang is an
+/// error. Input too deep for any resolver is an error too.
+async fn evaluate_condition_contained(
+    pdp: &Arc<dyn PdpResolver>,
+    call: &crate::step::PdpCall,
+    bag: &AttributeBag,
+    structured: &crate::route::StructuredInput,
+) -> Result<bool, crate::step::PdpError> {
+    if structured.too_deep() {
+        return Err(crate::step::PdpError::Dispatch(format!(
+            "structured input nests deeper than {} levels",
+            crate::route::MAX_STRUCTURED_DEPTH
+        )));
+    }
+    let pdp = Arc::clone(pdp);
+    let call = call.clone();
+    let bag = bag.clone();
+    let structured = structured.clone();
+    contained(async move { pdp.evaluate_condition(&call, &bag, &structured).await }).await
+}
+
 /// Spawn the resolver call so a panic or hang cannot unwind or stall the
 /// phase. Both map to `PdpError::Dispatch`, which `Effect::Pdp` already
 /// turns into a fail-closed deny.
@@ -675,13 +697,15 @@ async fn evaluate_pdp_contained(
     let call = call.clone();
     let bag = bag.clone();
     let structured = structured.clone();
-    let join = tokio::spawn(async move {
-        tokio::time::timeout(
-            PDP_EVALUATE_TIMEOUT,
-            pdp.evaluate_structured(&call, &bag, &structured),
-        )
-        .await
-    });
+    contained(async move { pdp.evaluate_structured(&call, &bag, &structured).await }).await
+}
+
+/// Run a resolver call on its own task within [`PDP_EVALUATE_TIMEOUT`],
+/// mapping a timeout, panic or cancellation to `PdpError::Dispatch`.
+async fn contained<T: Send + 'static>(
+    work: impl Future<Output = Result<T, crate::step::PdpError>> + Send + 'static,
+) -> Result<T, crate::step::PdpError> {
+    let join = tokio::spawn(async move { tokio::time::timeout(PDP_EVALUATE_TIMEOUT, work).await });
     let abort = join.abort_handle();
     let _abort_on_drop = AbortOnDrop(abort);
     match join.await {
@@ -724,6 +748,51 @@ fn input_too_deep() -> crate::step::PdpDecision {
         },
         diagnostics: Vec::new(),
     }
+}
+
+/// Run the body of a `when:` rule whose condition held, in order, halting on
+/// the first deny or suspension. `source` is the rule's, for a deny in the body
+/// that names none of its own.
+#[allow(clippy::too_many_arguments)]
+async fn run_body(
+    body: &[Effect],
+    source: &str,
+    bag: &mut AttributeBag,
+    pdp: &Arc<dyn PdpResolver>,
+    plugins: &Arc<dyn PluginInvoker>,
+    delegations: &Arc<dyn crate::step::DelegationInvoker>,
+    elicitations: &Arc<dyn crate::step::ElicitationInvoker>,
+    phase: crate::step::DispatchPhase,
+    taints: &mut Vec<crate::pipeline::TaintEvent>,
+    constraints: &mut Vec<crate::constraint::CandidateConstraint>,
+    args_modified: &mut bool,
+    result_modified: &mut bool,
+    payload: &mut crate::route::RoutePayload,
+) -> EffectOutcome {
+    for inner in body {
+        match Box::pin(dispatch_effect(
+            inner,
+            source,
+            bag,
+            pdp,
+            plugins,
+            delegations,
+            elicitations,
+            phase,
+            taints,
+            constraints,
+            args_modified,
+            result_modified,
+            payload,
+        ))
+        .await
+        {
+            EffectOutcome::Continue => {},
+            // Halt (deny) and Pending (suspend) both propagate up.
+            other => return other,
+        }
+    }
+    EffectOutcome::Continue
 }
 
 /// Run a single effect against the evaluator's state. Called by both
@@ -1003,30 +1072,56 @@ async fn dispatch_effect(
                 },
                 Ok(true) => {},
             }
-            for inner in body {
-                match Box::pin(dispatch_effect(
-                    inner,
-                    source,
-                    bag,
-                    pdp,
-                    plugins,
-                    delegations,
-                    elicitations,
-                    phase,
-                    taints,
-                    constraints,
-                    args_modified,
-                    result_modified,
-                    payload,
-                ))
-                .await
-                {
-                    EffectOutcome::Continue => continue,
-                    // Halt (deny) and Pending (suspend) both propagate up.
-                    other => return other,
-                }
+            run_body(
+                body,
+                source,
+                bag,
+                pdp,
+                plugins,
+                delegations,
+                elicitations,
+                phase,
+                taints,
+                constraints,
+                args_modified,
+                result_modified,
+                payload,
+            )
+            .await
+        },
+
+        Effect::WhenPdp { call, body, source } => {
+            // Unlike a PDP step, an error is never an allow: it would run or
+            // skip the body on a condition that was never decided.
+            match evaluate_condition_contained(pdp, call, bag, &payload.structured).await {
+                Ok(false) => return EffectOutcome::Continue,
+                Err(error) => {
+                    return EffectOutcome::Halt(Decision::Deny {
+                        reason: Some(format!(
+                            "the `{}` condition could not be evaluated: {error}",
+                            call.dialect.key()
+                        )),
+                        rule_source: source.clone(),
+                    });
+                },
+                Ok(true) => {},
             }
-            EffectOutcome::Continue
+            run_body(
+                body,
+                source,
+                bag,
+                pdp,
+                plugins,
+                delegations,
+                elicitations,
+                phase,
+                taints,
+                constraints,
+                args_modified,
+                result_modified,
+                payload,
+            )
+            .await
         },
 
         Effect::Pdp {
@@ -1507,7 +1602,7 @@ fn parallel_branch_label(effect: &Effect) -> String {
         Effect::FieldOp { path, .. } => format!("field_op({path})"),
         Effect::Sequential(_) => "sequential".to_owned(),
         Effect::Parallel(_) => "parallel".to_owned(),
-        Effect::When { source, .. } => format!("when({source})"),
+        Effect::When { source, .. } | Effect::WhenPdp { source, .. } => format!("when({source})"),
         Effect::Pdp { call, .. } => format!("pdp({:?})", call.dialect),
     }
 }
@@ -4337,6 +4432,124 @@ mod tests {
         )
         .await;
         assert_eq!(r.decision, Decision::Allow);
+    }
+
+    /// A decision point whose condition is a bag key, which holds when the key
+    /// is present. `error` cannot be evaluated, `panic` panics and `hang` never
+    /// returns. Its steps would allow.
+    struct ConditionPdp;
+    #[async_trait]
+    impl PdpResolver for ConditionPdp {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            Ok(PdpDecision {
+                cacheable: true,
+                decision: Decision::Allow,
+                diagnostics: vec![],
+            })
+        }
+        async fn evaluate_condition(
+            &self,
+            call: &PdpCall,
+            bag: &AttributeBag,
+            _structured: &crate::route::StructuredInput,
+        ) -> Result<bool, PdpError> {
+            match call.args.as_str().unwrap() {
+                "error" => Err(PdpError::Dispatch("no such key".into())),
+                "panic" => panic!("condition panicked"),
+                "hang" => std::future::pending().await,
+                key => Ok(bag.contains(key)),
+            }
+        }
+    }
+
+    fn when_pdp(condition: &str, body: Vec<Effect>) -> Effect {
+        Effect::WhenPdp {
+            call: PdpCall {
+                dialect: PdpDialect::Cel,
+                args: condition.into(),
+            },
+            body,
+            source: "route.pre_invocation[0]".into(),
+        }
+    }
+
+    async fn run_conditions(effects: &[Effect], bag: &mut AttributeBag) -> StepsEvaluation {
+        evaluate_effects(
+            effects,
+            bag,
+            &(Arc::new(ConditionPdp) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_decision_point_condition_runs_its_body_only_when_true() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+
+        let held = run_conditions(&[when_pdp("subject.id", vec![deny("held")])], &mut bag).await;
+        let Decision::Deny {
+            reason,
+            rule_source,
+        } = held.decision
+        else {
+            panic!("the body runs when the condition holds");
+        };
+        assert_eq!(reason.as_deref(), Some("held"));
+        assert_eq!(rule_source, "route.pre_invocation[0]");
+
+        let skipped =
+            run_conditions(&[when_pdp("subject.missing", vec![deny("held")])], &mut bag).await;
+        assert_eq!(skipped.decision, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn a_decision_point_condition_that_cannot_be_decided_denies() {
+        for condition in ["error", "panic"] {
+            let r = run_conditions(
+                &[when_pdp(condition, vec![Effect::Allow])],
+                &mut AttributeBag::new(),
+            )
+            .await;
+            let Decision::Deny {
+                reason,
+                rule_source,
+            } = r.decision
+            else {
+                panic!("{condition}: an undecided condition denies");
+            };
+            let reason = reason.unwrap();
+            assert!(
+                reason.contains("`cel` condition could not be evaluated"),
+                "{reason}"
+            );
+            assert_eq!(rule_source, "route.pre_invocation[0]");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_decision_point_condition_that_hangs_denies() {
+        let r = run_conditions(
+            &[when_pdp("hang", vec![Effect::Allow])],
+            &mut AttributeBag::new(),
+        )
+        .await;
+        let Decision::Deny { reason, .. } = r.decision else {
+            panic!("a hung condition denies");
+        };
+        assert!(reason.unwrap().contains("timed out"));
     }
 
     #[tokio::test]

@@ -214,6 +214,40 @@ only the request: `http.request_headers.*`, `http.authorization.scheme`,
 Any other key is a load error naming it. Conditions are evaluated before any
 resolver runs, so they never see an identity.
 
+A condition can also be a CEL expression, written as a map:
+
+<!-- validate: fragment -->
+```yaml
+global:
+  pdp:
+    - kind: cel                      # needed for any `when: { cel: ... }`
+authentication:
+  - when: { cel: "'x-api-key' in http.request_headers && !('authorization' in http.request_headers)" }
+    do: [maas-key-header]
+```
+
+- **It reads only `http`**, as an APL condition reads only request
+  attributes. Header names are lowercase. `http.request_headers` is always
+  present, possibly empty, so guard a header with `'name' in
+  http.request_headers` before reading it.
+- **CEL must be compiled in and configured.** The host must enable the `cel`
+  Cargo feature of `praxis-policy`, which is off by default:
+  `praxis-policy = { version = "0.8.0", features = ["cel"] }`, or
+  `features = ["builtins"]`, which includes it. The config must also have
+  `- kind: cel` under `global.pdp`. If either is missing, the load fails.
+- **It is compiled at load**, so a syntax error or a variable other than
+  `http` fails the load. A misspelled function, or a field the request does not
+  carry such as `http.query`, is found only when a request evaluates it.
+- **A result other than `true` or `false` is an error** that denies with
+  `auth.condition_error`. The decision point's `on_error:` does not apply:
+  `false` skips the step rather than denying, so reading an error as either
+  value would choose a branch the condition never chose.
+- **`&&` and `||` follow CEL**, where an operand that settles the result hides
+  an error in the other, unlike an APL condition, which evaluates every
+  operand.
+- **A header sent under two spellings is an error** for any CEL condition,
+  since which headers an expression reads is not known at load.
+
 What denies:
 
 | Code | When |

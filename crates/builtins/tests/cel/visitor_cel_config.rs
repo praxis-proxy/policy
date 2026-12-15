@@ -489,7 +489,12 @@ async fn run_llm(steps: &str, document: Option<serde_json::Value>) -> PipelineRe
 }
 
 async fn run_tool(steps: &str, arguments: serde_json::Value) -> PipelineResult {
-    let mgr = build_manager_with_yaml(&route_yaml("tool: classify", steps))
+    run_tool_in(&route_yaml("tool: classify", steps), arguments).await
+}
+
+/// Call `classify` as `alice` under the config `yaml`.
+async fn run_tool_in(yaml: &str, arguments: serde_json::Value) -> PipelineResult {
+    let mgr = build_manager_with_yaml(yaml)
         .await
         .expect("load_config_yaml");
     let serde_json::Value::Object(arguments) = arguments else {
@@ -698,4 +703,70 @@ async fn deny_paths_omit_payload_values() {
         assert!(!violation.contains(MARKER), "{expr}: {violation}");
         assert!(!violation.contains("hidden_key"), "{expr}: {violation}");
     }
+}
+
+/// A `when: { cel }` rule whose `do:` denies when `amount` is over `limit`.
+fn cel_when_deny(condition: &str) -> String {
+    format!(
+        "        - when: {{ cel: '{condition}' }}\n          do: [\"deny('over the limit', \
+         'payroll.limit')\"]\n"
+    )
+}
+
+/// A CEL condition reads what a `cel:` step reads, identity and native `args`
+/// included, and its `do:` runs only when it holds.
+#[tokio::test]
+async fn a_cel_condition_gates_its_do_list() {
+    let steps = cel_when_deny("subject.id == \"alice\" && args.amount > 100");
+
+    assert_allowed(&run_tool(&steps, serde_json::json!({"amount": 50})).await);
+    let violation = denied_violation(&run_tool(&steps, serde_json::json!({"amount": 500})).await);
+    assert!(violation.contains("payroll.limit"), "{violation}");
+}
+
+/// `on_error: allow` would otherwise skip or run the `do:` list on a condition
+/// that was never decided.
+#[tokio::test]
+async fn a_cel_condition_error_denies_whatever_on_error_says() {
+    let yaml = route_yaml("tool: classify", &cel_when_deny("args.missing > 100")).replace(
+        "    - kind: cel\n",
+        "    - kind: cel\n      on_error: allow\n",
+    );
+    assert!(yaml.contains("on_error: allow"), "{yaml}");
+
+    let violation =
+        denied_violation(&run_tool_in(&yaml, serde_json::json!({"amount": MARKER})).await);
+    assert!(
+        violation.contains("`cel` condition could not be evaluated"),
+        "{violation}"
+    );
+    assert!(!violation.contains(MARKER), "{violation}");
+}
+
+#[tokio::test]
+async fn an_invalid_cel_condition_fails_the_load() {
+    let compile = build_manager_with_yaml(&route_yaml(
+        "tool: classify",
+        &cel_when_deny("args.amount >"),
+    ))
+    .await
+    .err()
+    .expect("a condition that does not compile");
+    assert!(
+        compile.to_string().contains("CEL compile error"),
+        "{compile}"
+    );
+
+    let no_pdp = route_yaml("tool: classify", &cel_when_deny("true"))
+        .replace("global:\n  pdp:\n    - kind: cel\n", "");
+    let missing = build_manager_with_yaml(&no_pdp)
+        .await
+        .err()
+        .expect("no decision point evaluates the condition");
+    assert!(
+        missing
+            .to_string()
+            .contains("add `- kind: cel` under `global.pdp`"),
+        "{missing}"
+    );
 }

@@ -554,7 +554,7 @@ fn is_bare_name(s: &str) -> bool {
 /// Name a step kind for an error.
 fn step_kind(step: &Step) -> &'static str {
     match step {
-        Step::Rule(_) => "a rule",
+        Step::Rule(_) | Step::WhenPdp { .. } => "a rule",
         Step::Pdp { .. } => "a PDP step",
         Step::Plugin { .. } => "a plugin step",
         Step::Fetch(_) => "`fetch`",

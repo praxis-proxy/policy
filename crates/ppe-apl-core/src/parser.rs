@@ -2063,9 +2063,12 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
             rule: format!("{m:?}"),
             msg: "`when:` key missing from when/do rule".into(),
         })?;
+    if let serde_yaml::Value::Mapping(map) = when_val {
+        return parse_when_pdp_rule(m, map, source);
+    }
     let predicate = when_val.as_str().ok_or_else(|| ParseError::Rule {
         rule: format!("{when_val:?}"),
-        msg: "`when:` must be a predicate string".into(),
+        msg: "`when:` must be a predicate string or a map such as `{ cel: \"<expr>\" }`".into(),
     })?;
     // `when:` is rule position, so it passes the same guards the string form does.
     let quoted = format!("when: {predicate}");
@@ -2095,6 +2098,38 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
         effects,
         source: source.to_owned(),
     }))
+}
+
+/// Parse a `when:`/`do:` rule whose `when:` is a decision point condition,
+/// `when_map`, such as `{ cel: "<expr>" }`. The resolver checks the condition
+/// when the config loads.
+fn parse_when_pdp_rule(
+    m: &serde_yaml::Mapping,
+    when_map: &serde_yaml::Mapping,
+    source: &str,
+) -> Result<Step, ParseError> {
+    let call = parse_pdp_condition(when_map).map_err(|msg| ParseError::Rule {
+        rule: format!("{when_map:?}"),
+        msg,
+    })?;
+    let do_val = m
+        .get(serde_yaml::Value::String("do".into()))
+        .ok_or_else(|| ParseError::Rule {
+            rule: format!("{m:?}"),
+            msg: "`do:` key missing from when/do rule".into(),
+        })?;
+    let effects = parse_do_body(do_val, source)?;
+    if effects.is_empty() {
+        return Err(ParseError::Rule {
+            rule: format!("{m:?}"),
+            msg: "`do:` produced no effects".into(),
+        });
+    }
+    Ok(Step::WhenPdp {
+        call,
+        effects,
+        source: source.to_owned(),
+    })
 }
 
 /// Parse the shorthand multi-effect map form: `- "predicate": [list]`.
@@ -2585,6 +2620,15 @@ pub(crate) fn step_to_top_level_effect(step: Step) -> Result<Effect, ParseError>
             body: rule.effects,
             source: rule.source,
         }),
+        Step::WhenPdp {
+            call,
+            effects,
+            source,
+        } => Ok(Effect::WhenPdp {
+            call,
+            body: effects,
+            source,
+        }),
         Step::Pdp {
             call,
             on_allow,
@@ -2625,6 +2669,12 @@ fn step_to_effect(step: Step, source: &str) -> Result<Effect, ParseError> {
         // before `parse_step` runs, so this arm only keeps the match
         // exhaustive.
         Step::Restrict { spec } => Ok(Effect::Restrict { spec }),
+        Step::WhenPdp { .. } => Err(ParseError::Rule {
+            rule: source.to_owned(),
+            msg: "conditional rules nested inside `do:` are not supported (use a sibling \
+                  `when:`/`do:` rule instead)"
+                .into(),
+        }),
         Step::Rule(rule) => {
             // A rule does not flatten into an effect list. A conditional one
             // carries a guard the list cannot express, and an unconditional one
@@ -6420,9 +6470,37 @@ route:
     }
 
     #[test]
+    fn a_when_map_names_the_decision_point_that_evaluates_it() {
+        let step = parse_step_yaml("when: { cel: \"subject.id == 'a'\" }\ndo: [deny]").unwrap();
+        let Step::WhenPdp { call, effects, .. } = step else {
+            panic!("expected a decision point rule, got {step:?}");
+        };
+        assert_eq!(call.dialect, crate::step::PdpDialect::Cel);
+        assert_eq!(call.args.as_str(), Some("subject.id == 'a'"));
+        assert_eq!(effects.len(), 1);
+
+        for (yaml, says) in [
+            ("when: { cel: 'true', opa: 'x' }\ndo: deny", "has one key"),
+            ("when: { cell: 'true' }\ndo: deny", "unknown key `cell`"),
+            ("when: { cel: 'true' }\ndo: []", "`do:` produced no effects"),
+        ] {
+            let err = parse_step_yaml(yaml).expect_err(yaml);
+            assert_rejected(err, says);
+        }
+    }
+
+    #[test]
+    fn a_when_map_does_not_nest_inside_do() {
+        let err =
+            parse_step_yaml("when: authenticated\ndo:\n  - when: { cel: 'true' }\n    do: deny")
+                .expect_err("nested rule");
+        assert_rejected(err, "conditional rules nested inside `do:`");
+    }
+
+    #[test]
     fn when_yaml_boolean_is_not_a_predicate_string() {
         let err = parse_step_yaml("when: true\ndo: deny").expect_err("YAML true is a boolean");
-        assert_rejected(err, "`when:` must be a predicate string");
+        assert_rejected(err, "`when:` must be a predicate string or a map");
     }
 
     #[test]

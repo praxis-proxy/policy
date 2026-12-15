@@ -26,7 +26,7 @@ APL has four syntactic positions:
 | Rule | an entry in `authorization.pre_invocation:` or `authorization.post_invocation:` | a predicate with an optional action, or an action |
 | Step | the same phase lists | a rule, plugin call, taint, delegation, elicitation, PDP call, or step map |
 | Stage | a field value in `args:` or `result:` | a pipe-separated field pipeline |
-| Condition | `when:` in an `authentication:` entry | a predicate reading only request attributes; see [Authentication conditions](#authentication-conditions) |
+| Condition | `when:` in an `authentication:` entry | a predicate reading only request attributes, or a `{ cel: ... }` map; see [Authentication conditions](#authentication-conditions) |
 
 A phase list can contain both rules and steps. A string entry that begins with a
 step verb is parsed as a step; any other string entry is parsed as a rule.
@@ -214,6 +214,11 @@ operands, and `!` passes an error through. The error denies the request with
 `auth.condition_error`, because a condition chooses which credential to trust.
 Reading a header the request carries under two spellings is an error too.
 
+A `when:` may instead be a map naming a decision point, such as
+`when: { cel: "'x-api-key' in http.request_headers" }`. The expression is
+CEL, not APL, and follows CEL's rules; see [Decision point
+conditions](#decision-point-conditions).
+
 A bare string in an `authentication:` list is a resolver name, while in
 `authorization:` it is a rule. `run(name)` means the same in both. See
 [Choosing a method per
@@ -311,7 +316,7 @@ The following steps use YAML maps:
 
 | Key | Form |
 |---|---|
-| `when:` with `do:` | conditional step |
+| `when:` with `do:` | conditional step; `when:` is a predicate or a [decision point condition](#decision-point-conditions) |
 | `sequential:` | ordered group |
 | `parallel:` | concurrent group |
 | `delegate:` | map form of delegation |
@@ -345,6 +350,34 @@ one quoted or bare argument in parentheses. A custom dialect is named inside
 ```
 
 Custom dialect names are resolved at runtime.
+
+### Decision point conditions
+
+A `when:` whose value is a one-key map is evaluated by the decision point the
+key names, and only `cel` evaluates conditions today. The value is the
+expression itself, not a map with `expr:`:
+
+<!-- validate: phase-list -->
+```yaml
+- when: { cel: 'subject.id != "" && args.amount > 1000' }
+  do: ["deny('amount needs approval', 'payments.approval')"]
+```
+
+CEL is compiled in only when the host enables the `cel` Cargo feature of
+`praxis-policy`, which is off by default:
+
+```toml
+praxis-policy = { version = "0.8.0", features = ["cel"] }  # or ["builtins"]
+```
+
+The config must also have a `- kind: cel` entry under `global.pdp`. The
+condition is checked when the config loads: a missing `cel` decision point,
+another dialect, or an expression that does not compile fails the load. At
+request time, `true` runs the `do:` list, `false` skips it, and anything else
+denies, whatever the decision point's `on_error:` says. In `authorization:`
+the expression reads everything a `cel:` step reads, including `subject`,
+`args` and `llm.request`; in `authentication:` it reads only `http`. Such a
+rule cannot nest inside another `do:` list.
 
 ---
 

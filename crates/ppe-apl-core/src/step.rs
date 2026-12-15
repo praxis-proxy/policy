@@ -43,6 +43,13 @@ pub(crate) enum Step {
     /// Predicate-and-action rule.
     Rule(Rule),
 
+    /// A `when:`/`do:` rule whose condition a decision point evaluates.
+    WhenPdp {
+        call: PdpCall,
+        effects: Vec<crate::rules::Effect>,
+        source: String,
+    },
+
     /// External PDP call. `on_deny` / `on_allow` are reaction Step lists
     /// that fire based on the PDP's decision.
     Pdp {

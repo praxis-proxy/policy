@@ -233,7 +233,13 @@ global:
 an optional `cache:` block with positive `ttl_seconds` and
 `max_entries` (keep the cap modest; removal is `O(n)`); omission
 leaves evaluation uncached. See
-[PDP decision cache](../../pdp-decision-cache.md). `session_store:`
+[PDP decision cache](../../pdp-decision-cache.md). The engine builds
+these at load, before the config goes live, so they work without
+`register_apl`; a `when: { cel: ... }` condition needs a `kind: cel`
+entry, and `kind: cel` loads only when the host enables the `cel`
+Cargo feature of `praxis-policy` (`features = ["cel"]`, off by
+default; `builtins` includes it).
+Condition calls are never cached. `session_store:`
 selects where Session Taint labels live; without it, labels stay in an
 in-process memory store and do not survive a reload or reach a second
 replica. `attribute_files:` loads the operator-maintained tree policy
