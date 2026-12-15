@@ -364,6 +364,10 @@ fn validate_bound(name: &str, value: usize, hard: usize) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests assert fixed valid and invalid YAML fixtures"
+)]
 mod tests {
     use super::*;
 

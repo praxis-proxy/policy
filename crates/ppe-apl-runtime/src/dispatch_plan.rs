@@ -738,18 +738,22 @@ pub(crate) fn metadata_subscript_operands(path: &str) -> Vec<String> {
     let mut operands = Vec::new();
     let mut remaining = path;
     while let Some(open) = remaining.find('[') {
-        let bracketed = &remaining[open + 1..];
-        let Some(close) = bracketed.find(']') else {
+        let Some(bracketed) = remaining
+            .get(open..)
+            .and_then(|remaining| remaining.strip_prefix('['))
+        else {
             break;
         };
-        let operand = &bracketed[..close];
+        let Some((operand, suffix)) = bracketed.split_once(']') else {
+            break;
+        };
         if operand == "metadata"
             || operand.starts_with("metadata.")
             || operand.starts_with("metadata[")
         {
             operands.push(operand.to_owned());
         }
-        remaining = &remaining[open + close + 2..];
+        remaining = suffix;
     }
     operands
 }
@@ -1175,7 +1179,8 @@ struct CachedDispatchPlan {
 mod cache_tests {
     use super::{
         CompiledRoute, DispatchCache, PluginRegistry, PolicyEngine, collect_plugin_names,
-        collect_plugin_names_by_half, metadata_read_paths, route_uses_metadata,
+        collect_plugin_names_by_half, metadata_read_paths, metadata_subscript_operands,
+        route_uses_metadata,
     };
     use std::sync::Arc;
 
@@ -1210,6 +1215,14 @@ mod cache_tests {
         assert!(
             Arc::ptr_eq(&installed, &subsequent),
             "the stale request must not evict the current generation's plan"
+        );
+    }
+
+    #[test]
+    fn metadata_subscript_operands_support_unicode_paths() {
+        assert_eq!(
+            metadata_subscript_operands("targets[metadata.用户.account].tail[metadata.region]"),
+            ["metadata.用户.account", "metadata.region"]
         );
     }
 
