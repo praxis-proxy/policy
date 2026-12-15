@@ -88,7 +88,7 @@ Neither is visible until a budget silently never fires.
 | Decision | Value | Section |
 |---|---|---|
 | Shape | a limiter with remote state: the Metering Service counts and decides, the plugin reads the decision; a rate-limit plugin, declared in `rate_limits:` like native limits | [Native and external metering](#native-and-external-metering) |
-| Hook point | `ratelimit.llm_input`, once per request, after authentication, the preceding limiters and `cmf.llm_input`, before the upstream call; `ratelimit.llm_output`, optional, carries the read's values to the usage event | [Hook point](#hook-point) |
+| Hook point | `ratelimit.llm_input`, once per request, after authentication, the preceding limiters and `cmf.llm_input`, before the upstream call; `ratelimit.llm_output`, required, carries the read's values to the usage event | [Hook point](#hook-point) |
 | Coverage | `global.rate_limits` reaches every `llm:` route; no route may drop it | [Hook point](#hook-point) |
 | Identity | `Subject { kind, id }` bindings — `user`, `group`, `organization` — over the settled, capability-gated context; groups capped | [Identity subjects](#identity-subjects) |
 | Tenant | the document's `tenant.id` (the tenancy model, [00317](https://github.com/praxis-proxy/policy/pull/411)) — the ADR's "gateway configuration"; budget enforcement requires a tenant-bound document | [The plugin](#the-plugin) |
@@ -306,9 +306,10 @@ a load error.
 `crates/builtins/src/plugins/budget/`, mirroring `plugins/quota/`. The
 factory refuses `mode != sequential` and a plugin-level `on_error` other
 than `fail` (see [Read-failure policy](#read-failure-policy)). The plugin
-declares `ratelimit.llm_input`; declaring `ratelimit.llm_output` as well
-carries the read's values over to the usage event (see
-[Continuity](#continuity)).
+registers both `ratelimit.llm_input` and `ratelimit.llm_output` from code
+— the read, and the hand-off of its values to the usage event (see
+[Continuity](#continuity)) — so the operator's `hooks:` list is
+documentation, not a lever (quota's pattern).
 
 <!-- validate: fragment -->
 ```yaml
@@ -323,7 +324,7 @@ plugins:
 
   - name: budget
     kind: budget/admission
-    hooks: [ratelimit.llm_input]       # add ratelimit.llm_output to carry the read's values to the usage event
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]  # both registered from code
     capabilities: [read_subject, read_teams, read_claims]
     mode: sequential
     config:
@@ -647,11 +648,13 @@ is called, so the output hook does not run and the state is discarded.
 Taking the state, rather than reading it, guards against a second
 dispatch.
 
-`ratelimit.llm_output` is optional. Declared, it gives the guarantee
-above: the event carries exactly what the read used. Left out, the plugin
-reports nothing after the call, and the host must stamp the event from
-values it resolves itself — the sameness the ADR requires then rests on
-the host resolving identity and resource the same way at both points.
+`ratelimit.llm_output` is required: the plugin registers it from code, and
+the host always stamps the event from the plugin's report, never from
+values it resolves itself. A second resolution could not be relied on to
+match — a candidate list or a fetched-metadata source can yield a
+different value at emission than at admission — and keeping one emission
+path is also the simpler implementation, for the plugin and the host
+alike.
 
 Upstream projection needs no new vocabulary: the assertions source
 grammar already covers `subject.id`, `subject.teams` and `claim.<name>`,
@@ -722,7 +725,7 @@ The parts land in this order; each is reviewable on its own.
 | No source file in the workspace contains a metering key literal ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | suite assertion over the tree |
 | Every `llm:` route reaches the read ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation tests: `global.rate_limits` covers two routes; a route that drops the plugin with `replace_inherited: true` is refused, naming it |
 | An unbudgeted model cannot be minted ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | load-validation test: a wildcard `llm:` selector is refused with budget admission configured; host-side: `llm.require_route: false` is refused, and an unmatched model is denied |
-| The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test, with `ratelimit.llm_output` declared: the values reported there equal the ones read; a denial writes no state; a second output dispatch finds none |
+| The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test: the values reported at `ratelimit.llm_output` equal the ones read, including candidate-list and metadata-sourced subjects; a denial writes no state; a second output dispatch finds none; the plugin registers both hooks whatever its `hooks:` list says |
 | Group and organization sources resolve ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | binding-resolution unit tests + integration case against the scripted IdP |
 | A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
 | A typo'd source or an uncovered capability fails the load | validation tests naming the entry; the default `group` source without `read_teams` is refused |
