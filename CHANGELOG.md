@@ -90,6 +90,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   count leaves its key absent; a reported zero is written.
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
+- **Token-denominated rate limiting.** `ratelimit/limitador` now counts token
+  usage with `unit: tokens` and `missing_usage_charge` on
+  `ratelimit.llm_input` and `ratelimit.llm_output`. The input hook checks
+  whether the budget is already exhausted without charging; the output hook
+  charges `total_tokens` or the fallback when the host dispatches it. The pair
+  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group joined
+  by an `llm:` route, even when HTTP or other routes also join that group.
+
 ### Changed
 
 - **Breaking for `audit/ocsf` record consumers:** records declare OCSF
@@ -145,6 +153,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
 ### Fixed
+
+- **Bounded token rate-limit fallback.** `ratelimit/limitador` rejects
+  `missing_usage_charge` values above 4,294,967,295 (`u32::MAX`) at load, matching
+  the range of reported token counts. A few large fallback reports can no longer
+  wrap the embedded counter and reopen an exhausted budget.
 
 - **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
   declares a `kid` now verifies tokens whose header names that `kid`; they
