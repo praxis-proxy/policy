@@ -80,6 +80,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Exclusive groups.** A `first_applicable:` group with `exclusive: true`
+  evaluates every branch's condition, and a request on which more than one
+  holds, such as an API key in `x-api-key` beside a JWT in `Authorization`, is
+  denied `auth.ambiguous_credential` before any resolver runs. An
+  unconditional branch is the fallback and must come last. The decision log
+  records `authentication.ambiguous_credential` with the branches that held.
+  See [Refusing two credentials for one
+  slot](docs/content/guides/identity-delegation.md#refusing-two-credentials-for-one-slot).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **CEL conditions.** A `when:` in `authentication:` or `authorization:` may be
   `{ cel: "<expr>" }`, evaluated by the `cel` decision point under
   `global.pdp`, so the host must enable the `cel` Cargo feature of
@@ -97,7 +107,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Decision notes.** `DecisionLog::record_note` and `notes()` carry choices the
   engine makes outside any plugin, as `DecisionNote { code, fields }`. The
   engine records `authentication.branch_selected`,
-  `authentication.no_branch_matched` and `authentication.condition_error`. The
+  `authentication.no_branch_matched`, `authentication.ambiguous_credential`
+  and `authentication.condition_error`. The
   reference audit logger writes them as `decision_notes`, and the OCSF sink as
   `aid.notes` under `unmapped`.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))

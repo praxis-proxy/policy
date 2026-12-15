@@ -4994,7 +4994,7 @@ impl PolicyEngine {
                             run,
                         ));
                     }
-                    plan.push_group(group.fills, branches);
+                    plan.push_group(group.fills, group.exclusive, branches);
                 },
             }
         }

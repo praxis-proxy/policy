@@ -44,6 +44,11 @@ use crate::registry::{AnyHookHandler, HookEntry};
 /// of a list made only of conditional entries applies.
 pub const VIOLATION_UNRECOGNIZED_CREDENTIAL: &str = "auth.unrecognized_credential";
 
+/// The denial when more than one branch of an `exclusive: true` group holds:
+/// the request carries more than one credential for the group's slot. Resolvers
+/// use the same code for one credential sent twice.
+pub const VIOLATION_AMBIGUOUS_CREDENTIAL: &str = "auth.ambiguous_credential";
+
 /// The denial when an `authentication:` condition cannot be evaluated.
 pub const VIOLATION_CONDITION_ERROR: &str = "auth.condition_error";
 
@@ -195,6 +200,7 @@ enum Unit {
     },
     Group {
         fills: Option<IdentitySlot>,
+        exclusive: bool,
         branches: Vec<PlanBranch>,
     },
 }
@@ -268,8 +274,14 @@ impl AuthenticationPlan {
 
     /// Append a `first_applicable:` group. Its resolvers' declines are final,
     /// and with `fills:` the first resolver of each branch checks the slot is
-    /// still empty and the last checks the branch filled it.
-    pub(crate) fn push_group(&mut self, fills: Option<IdentitySlot>, branches: Vec<PlanBranch>) {
+    /// still empty and the last checks the branch filled it. An `exclusive`
+    /// group evaluates every condition, refusing a request on which two hold.
+    pub(crate) fn push_group(
+        &mut self,
+        fills: Option<IdentitySlot>,
+        exclusive: bool,
+        branches: Vec<PlanBranch>,
+    ) {
         let index = self.units.len();
         let branches = branches
             .into_iter()
@@ -297,7 +309,11 @@ impl AuthenticationPlan {
                 PlanBranch { entries, ..branch }
             })
             .collect();
-        self.units.push(Unit::Group { fills, branches });
+        self.units.push(Unit::Group {
+            fills,
+            exclusive,
+            branches,
+        });
     }
 
     /// `entries` behind a [`SlotGuard`] when the plan guards slots.
@@ -354,25 +370,37 @@ impl AuthenticationPlan {
                         selection.entries.extend(entries.iter().cloned());
                     }
                 },
-                Unit::Group { fills, branches } => {
-                    let mut chosen = None;
-                    for (position, branch) in branches.iter().enumerate() {
-                        let holds = match &branch.condition {
-                            None => true,
-                            Some(condition) => input.holds(condition).await.map_err(|error| {
-                                let label = branch_label(branch, position);
-                                condition_refusal(&mut selection.notes, index, Some(&label), &error)
-                            })?,
-                        };
-                        if holds {
-                            chosen = Some((position, branch));
-                            break;
-                        }
-                    }
+                Unit::Group {
+                    fills,
+                    exclusive,
+                    branches,
+                } => {
                     let mut fields = vec![("entry".to_owned(), index.to_string())];
                     if let Some(slot) = fills {
                         fields.push(("fills".to_owned(), slot.as_str().to_owned()));
                     }
+                    let mut held: Vec<(usize, &PlanBranch)> = Vec::new();
+                    let mut fallback = None;
+                    for (position, branch) in branches.iter().enumerate() {
+                        let Some(condition) = &branch.condition else {
+                            fallback = Some((position, branch));
+                            break;
+                        };
+                        let holds = input.holds(condition).await.map_err(|error| {
+                            let label = branch_label(branch, position);
+                            condition_refusal(&mut selection.notes, index, Some(&label), &error)
+                        })?;
+                        if holds {
+                            held.push((position, branch));
+                            if !exclusive {
+                                break;
+                            }
+                        }
+                    }
+                    if held.len() > 1 {
+                        return Err(ambiguous(index, *fills, &held, fields, selection.notes));
+                    }
+                    let chosen = held.pop().or(fallback);
                     let Some((position, branch)) = chosen else {
                         selection.notes.push(DecisionNote::new(
                             "authentication.no_branch_matched",
@@ -410,6 +438,41 @@ fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
         violation: Box::new(PluginViolation::new(
             VIOLATION_UNRECOGNIZED_CREDENTIAL,
             reason,
+        )),
+        notes,
+    }
+}
+
+/// The refusal when more than one branch of an exclusive group holds. The
+/// reason and note name the branches, which come from config, never a value
+/// from the request.
+fn ambiguous(
+    index: usize,
+    fills: Option<IdentitySlot>,
+    held: &[(usize, &PlanBranch)],
+    mut fields: Vec<(String, String)>,
+    mut notes: Vec<DecisionNote>,
+) -> Refusal {
+    let labels: Vec<String> = held
+        .iter()
+        .map(|(position, branch)| format!("`{}`", branch_label(branch, *position)))
+        .collect();
+    let labels = labels.join(", ");
+    fields.push(("branches".to_owned(), labels.clone()));
+    notes.push(DecisionNote::new(
+        "authentication.ambiguous_credential",
+        fields,
+    ));
+    let target = fills.map_or_else(
+        || format!("authentication entry {index}"),
+        |slot| format!("`{}`", slot.as_str()),
+    );
+    Refusal {
+        violation: Box::new(PluginViolation::new(
+            VIOLATION_AMBIGUOUS_CREDENTIAL,
+            format!(
+                "the request carries more than one credential for {target}: branches {labels} all apply"
+            ),
         )),
         notes,
     }
@@ -830,6 +893,7 @@ mod tests {
         plan.push_always(Vec::new());
         plan.push_group(
             Some(IdentitySlot::Subject),
+            false,
             vec![PlanBranch::new(None, Some(condition(FAILS)), Vec::new())],
         );
         plan.push_always(Vec::new());
@@ -869,6 +933,7 @@ mod tests {
         let mut plan = AuthenticationPlan::default();
         plan.push_group(
             None,
+            false,
             vec![
                 PlanBranch::new(Some("first".to_owned()), Some(condition(FAILS)), Vec::new()),
                 PlanBranch::new(
@@ -888,6 +953,85 @@ mod tests {
         assert_eq!(note.fields()["branch"], "second");
     }
 
+    /// An exclusive `fills: subject` group whose branches have `conditions`,
+    /// with an unconditional `fallback` branch last when asked for.
+    fn exclusive(conditions: &[(&str, &str)], fallback: bool) -> AuthenticationPlan {
+        let mut branches: Vec<PlanBranch> = conditions
+            .iter()
+            .map(|(id, predicate)| {
+                PlanBranch::new(
+                    Some((*id).to_owned()),
+                    Some(condition(*predicate)),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        if fallback {
+            branches.push(PlanBranch::new(
+                Some("fallback".to_owned()),
+                None,
+                Vec::new(),
+            ));
+        }
+        let mut plan = AuthenticationPlan::guarding_slots();
+        plan.push_group(Some(IdentitySlot::Subject), true, branches);
+        plan
+    }
+
+    fn chosen(plan: &AuthenticationPlan) -> String {
+        let Ok(selection) = select(plan) else {
+            panic!("a branch is chosen");
+        };
+        let note = &selection.notes[0];
+        assert_eq!(note.code(), "authentication.branch_selected");
+        note.fields()["branch"].clone()
+    }
+
+    #[test]
+    fn an_exclusive_group_refuses_a_request_on_which_two_branches_hold() {
+        let plan = exclusive(&[("key", HOLDS), ("other", FAILS), ("jwt", HOLDS)], true);
+        let Err(refusal) = select(&plan) else {
+            panic!("two credentials for one slot");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_AMBIGUOUS_CREDENTIAL);
+        assert_eq!(
+            refusal.violation.reason,
+            "the request carries more than one credential for `subject`: branches `key`, `jwt` \
+             all apply"
+        );
+        let note = &refusal.notes[0];
+        assert_eq!(note.code(), "authentication.ambiguous_credential");
+        assert_eq!(note.fields()["fills"], "subject");
+        assert_eq!(note.fields()["branches"], "`key`, `jwt`");
+    }
+
+    #[test]
+    fn an_exclusive_group_runs_its_one_holding_branch_or_its_fallback() {
+        assert_eq!(
+            chosen(&exclusive(&[("key", FAILS), ("jwt", HOLDS)], true)),
+            "jwt"
+        );
+        assert_eq!(
+            chosen(&exclusive(&[("key", FAILS), ("jwt", FAILS)], true)),
+            "fallback"
+        );
+
+        let Err(refusal) = select(&exclusive(&[("key", FAILS), ("jwt", FAILS)], false)) else {
+            panic!("no branch holds and there is no fallback");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+    }
+
+    #[test]
+    fn an_exclusive_group_evaluates_every_condition() {
+        // The same group without `exclusive` would choose `key` and never
+        // evaluate the condition that errs.
+        let Err(refusal) = select(&exclusive(&[("key", HOLDS), ("jwt", ERRS)], true)) else {
+            panic!("every condition is evaluated");
+        };
+        assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+    }
+
     #[test]
     fn a_condition_error_denies_even_when_an_unconditional_entry_follows() {
         for plan in [
@@ -901,6 +1045,7 @@ mod tests {
                 let mut plan = AuthenticationPlan::default();
                 plan.push_group(
                     None,
+                    false,
                     vec![
                         PlanBranch::new(None, Some(condition(ERRS)), Vec::new()),
                         PlanBranch::new(None, None, Vec::new()),
@@ -928,6 +1073,7 @@ mod tests {
         let mut plan = AuthenticationPlan::default();
         plan.push_group(
             None,
+            false,
             vec![
                 PlanBranch::new(None, Some(condition(cel("http.host"))), Vec::new()),
                 PlanBranch::new(None, Some(condition(cel("http.method"))), Vec::new()),

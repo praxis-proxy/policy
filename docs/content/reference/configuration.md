@@ -64,7 +64,7 @@ its scope's set is a load error naming the scope and the set.
 | `engine_settings:` | `dispatch`, `plugin_timeout`, `audit_timeout_milliseconds`, `short_circuit_on_deny`, `route_cache_max_entries`, `require_revocation`, `effect_log_path`, `effect_log_compaction_threshold`, `capture_content_provenance`, `content_provenance_key`, `audit_stream_namespace` |
 | an `authentication:` block | `steps`, `replace_inherited` |
 | an `authentication:` step | `name`, `config`; or `when`, `do`, `id`; or `first_applicable` |
-| a `first_applicable:` group | `fills`, `steps` |
+| a `first_applicable:` group | `fills`, `exclusive`, `steps` |
 | a `first_applicable:` branch | `name`, `config`; or `when`, `do`, `id` |
 | a `rate_limits:` block | `steps`, `replace_inherited` |
 | a `rate_limits:` step | `name`, `config` |

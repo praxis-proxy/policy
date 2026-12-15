@@ -265,6 +265,66 @@ async fn the_maas_order_chooses_one_resolver_by_the_credential_presented() {
     }
 }
 
+/// The `MaaS` credentials as an exclusive group, after a `client` resolver
+/// that runs on every request. A bearer token is either an API key or not, so
+/// the bearer branches never both hold.
+const EXCLUSIVE_MAAS: &str = "      - client-key
+      - first_applicable:
+          fills: subject
+          exclusive: true
+          steps:
+            - id: bearer
+              when: \"http.authorization.scheme == 'bearer' & \
+                     http.authorization.credentials starts_with 'sk-oai-'\"
+              do: [good-sk-key]
+            - id: header
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [header-key]
+            - id: kube
+              when: \"http.authorization.scheme == 'bearer' & \
+                     !(http.authorization.credentials starts_with 'sk-oai-')\"
+              do: [token-review]
+";
+
+#[tokio::test]
+async fn an_exclusive_group_refuses_two_credentials_for_its_slot() {
+    let (mgr, ledger) = engine(EXCLUSIVE_MAAS).await;
+
+    for (headers, resolver) in [
+        (&[("Authorization", "Bearer sk-oai-abc")][..], "good-sk-key"),
+        (&[("x-api-key", "sk-oai-abc")][..], "header-key"),
+        (&[("Authorization", "Bearer eyJ.k8s")][..], "token-review"),
+    ] {
+        let result = resolve(&mgr, headers).await;
+        assert_eq!(denial(&result), None, "{headers:?}");
+        assert_eq!(ran(&ledger), ["client-key", resolver], "{headers:?}");
+        assert_eq!(subject(&result).as_deref(), Some(resolver), "{headers:?}");
+    }
+
+    for (headers, branches) in [
+        (
+            &[("Authorization", "Bearer eyJ.k8s"), ("X-Api-Key", "k")][..],
+            "`header`, `kube`",
+        ),
+        (
+            &[("Authorization", "Bearer sk-oai-abc"), ("x-api-key", "k")][..],
+            "`bearer`, `header`",
+        ),
+    ] {
+        let result = resolve(&mgr, headers).await;
+        assert_eq!(
+            denial(&result),
+            Some("auth.ambiguous_credential"),
+            "{headers:?}"
+        );
+        assert!(ran(&ledger).is_empty(), "no resolver runs for {headers:?}");
+        let note = &result.decision_log.notes()[0];
+        assert_eq!(note.code(), "authentication.ambiguous_credential");
+        assert_eq!(note.fields()["fills"], "subject");
+        assert_eq!(note.fields()["branches"], branches);
+    }
+}
+
 #[tokio::test]
 async fn a_request_no_branch_matches_is_denied_naming_the_slot() {
     // The second list adds a resolver that runs on every request. It does not

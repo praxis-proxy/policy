@@ -210,6 +210,11 @@ pub struct FirstApplicable {
     /// choose a branch.
     pub fills: Option<IdentitySlot>,
 
+    /// Whether every conditional branch is evaluated, so that a request on
+    /// which more than one holds is refused as ambiguous rather than handed to
+    /// the first. An unconditional branch is then the fallback, and comes last.
+    pub exclusive: bool,
+
     /// The branches, in the order they are tried.
     pub branches: Vec<Branch>,
 }
@@ -318,16 +323,30 @@ fn parse_group(
         msg,
     };
     let map = body.as_mapping().ok_or_else(|| {
-        err("`first_applicable:` takes a map with `steps:` and an optional `fills:`".to_owned())
+        err(
+            "`first_applicable:` takes a map with `steps:` and optional `fills:` and `exclusive:`"
+                .to_owned(),
+        )
     })?;
     for key in map.keys() {
         let key = key.as_str().unwrap_or("");
-        if !matches!(key, "steps" | "fills") {
+        if !matches!(key, "steps" | "fills" | "exclusive") {
             return Err(err(format!(
-                "`first_applicable:` has unknown key `{key}` (allowed: `steps`, `fills`)"
+                "`first_applicable:` has unknown key `{key}` (allowed: `steps`, `fills`, \
+                 `exclusive`)"
             )));
         }
     }
+    let exclusive = match map_get(map, "exclusive") {
+        None => false,
+        Some(serde_yaml::Value::Bool(exclusive)) => *exclusive,
+        Some(value) => {
+            return Err(err(format!(
+                "`exclusive:` is `true` or `false`, not `{}`",
+                yaml_text(value)
+            )));
+        },
+    };
     let fills = match map_get(map, "fills") {
         None => None,
         Some(value) => {
@@ -390,7 +409,39 @@ fn parse_group(
         };
         branches.push(branch);
     }
-    Ok(FirstApplicable { fills, branches })
+    if exclusive {
+        check_exclusive(&branches).map_err(err)?;
+    }
+    Ok(FirstApplicable {
+        fills,
+        exclusive,
+        branches,
+    })
+}
+
+/// An exclusive group compares at least two conditions, and its one
+/// unconditional branch, if any, is the last: the fallback when none holds.
+fn check_exclusive(branches: &[Branch]) -> Result<(), String> {
+    let conditional = branches.iter().filter(|b| b.condition.is_some()).count();
+    if conditional < 2 {
+        return Err(
+            "`exclusive: true` needs at least two branches with `when:`, since it refuses a \
+             request on which more than one holds"
+                .to_owned(),
+        );
+    }
+    let last = branches.len() - 1;
+    if let Some(position) = branches
+        .iter()
+        .take(last)
+        .position(|b| b.condition.is_none())
+    {
+        return Err(format!(
+            "in an `exclusive: true` group, branch [{position}] has no `when:`, so it must be the \
+             last branch: it runs only when no other branch holds"
+        ));
+    }
+    Ok(())
 }
 
 /// A parsed `when:`/`do:` map, where `when:` may be absent.
@@ -665,6 +716,9 @@ impl Serialize for FirstApplicable {
         if let Some(fills) = self.fills {
             map.serialize_entry("fills", fills.as_str())?;
         }
+        if self.exclusive {
+            map.serialize_entry("exclusive", &true)?;
+        }
         map.serialize_entry("steps", &self.branches)?;
         map.end()
     }
@@ -893,6 +947,52 @@ mod tests {
         ] {
             parse(&format!("{{ when: \"{allowed}\", do: [a] }}")).expect(allowed);
         }
+    }
+
+    #[test]
+    fn an_exclusive_group_compares_two_conditions_and_ends_with_its_fallback() {
+        const KEY: &str = "{ when: \"exists(http.request_headers['x-api-key'])\", do: [k] }";
+        const JWT: &str = "{ when: \"http.authorization.scheme == 'bearer'\", do: [j] }";
+
+        let entry = parse(&format!(
+            "first_applicable: {{ fills: subject, exclusive: true, steps: [{KEY}, {JWT}, c] }}"
+        ))
+        .unwrap();
+        let AuthenticationEntry::FirstApplicable(group) = &entry else {
+            panic!("a group");
+        };
+        assert!(group.exclusive);
+        let yaml = serde_yaml::to_string(&entry).unwrap();
+        assert!(yaml.contains("exclusive: true"), "{yaml}");
+
+        let plain = parse(&format!("first_applicable: {{ steps: [{KEY}, {JWT}] }}")).unwrap();
+        let AuthenticationEntry::FirstApplicable(plain) = plain else {
+            panic!("a group");
+        };
+        assert!(!plain.exclusive, "`exclusive` defaults to false");
+
+        for (steps, says) in [
+            (
+                format!("[{KEY}, c]"),
+                "needs at least two branches with `when:`",
+            ),
+            (
+                format!("[{KEY}, c, {JWT}]"),
+                "branch [1] has no `when:`, so it must be the last",
+            ),
+        ] {
+            let message = parse_err(&format!(
+                "first_applicable: {{ exclusive: true, steps: {steps} }}"
+            ));
+            assert!(message.contains(says), "{message}");
+        }
+        let message = parse_err(&format!(
+            "first_applicable: {{ exclusive: yes please, steps: [{KEY}, {JWT}] }}"
+        ));
+        assert!(
+            message.contains("`exclusive:` is `true` or `false`"),
+            "{message}"
+        );
     }
 
     #[test]

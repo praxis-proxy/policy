@@ -254,6 +254,7 @@ What denies:
 |---|---|
 | `auth.condition_error` | a condition could not be evaluated, such as `http.method > 1`, or a header it reads arrives under two spellings; no later entry or branch runs |
 | `auth.unrecognized_credential` | a group has no branch that holds, even when other entries would run; a chosen branch's resolver declines the credential (its `prefix:` does not match); or every entry is a `when:` step and none holds |
+| `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
 
@@ -268,10 +269,78 @@ declaring the same `fills:` in one list, as a route inherits it, fail the load.
 The slot checks apply only to lists containing a group. A list without one
 behaves as before.
 
+### Refusing two credentials for one slot
+
+A group runs its first branch that holds and never looks at the rest. When a
+caller sends an API key in `x-api-key` and a JWT in `Authorization`, the
+branch listed first wins and the other credential is ignored. To refuse that
+request instead, mark the group `exclusive: true`:
+
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - first_applicable:
+      fills: subject
+      exclusive: true
+      steps:
+        - id: bearer-key
+          when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
+          do: [maas-key-bearer]
+        - id: header-key
+          when: "exists(http.request_headers['x-api-key'])"
+          do: [maas-key-header]
+        - id: workload-jwt
+          when: "http.authorization.scheme == 'bearer' & !(http.authorization.credentials starts_with 'sk-oai-')"
+          do: [workload-jwt]
+```
+
+An exclusive group evaluates every branch's condition before any resolver
+runs:
+
+| Request | Conditions that hold | Result |
+|---|---|---|
+| `Authorization: Bearer sk-oai-…` | `bearer-key` | the key is verified |
+| `x-api-key: sk-oai-…` | `header-key` | the key is verified |
+| `Authorization: Bearer eyJ…` | `workload-jwt` | the JWT is verified |
+| `Authorization: Bearer eyJ…` and `x-api-key: sk-oai-…` | `header-key`, `workload-jwt` | `auth.ambiguous_credential`; nothing is verified |
+| `Authorization: Bearer sk-oai-…` and `x-api-key: sk-oai-…` | `bearer-key`, `header-key` | `auth.ambiguous_credential` |
+| no credential, or `Authorization: Basic …` | none | `auth.unrecognized_credential` |
+
+- **Write each condition as "this credential is present"**, and keep them from
+  overlapping. Two branches whose conditions hold for one credential make every
+  such request ambiguous, which is why `workload-jwt` excludes `sk-oai-` keys.
+- **Only the group's own branches count.** Credentials for another slot belong
+  in other entries, so a client credential or a workload SVID beside the group
+  is never ambiguous with it:
+
+  <!-- validate: fragment -->
+  ```yaml
+  authentication:
+    - when: "exists(http.request_headers['x-workload-token'])"
+      do: [spiffe-svid]              # caller_workload; not counted
+    - first_applicable:
+        fills: subject
+        exclusive: true
+        steps: [...]
+  ```
+
+- **An unconditional branch is the fallback.** It runs only when no other
+  branch holds, is not counted, and must be the last branch.
+- **Every condition is evaluated**, so an error in any of them denies with
+  `auth.condition_error`, even when an earlier branch holds.
+- **The load fails** for an exclusive group with fewer than two `when:`
+  branches, or with an unconditional branch that is not last.
+
+The denial names the branches that held and the slot, never a request value.
+A host maps the code to a status: Praxis answers every authentication denial
+with 401, although [RFC 6750 §3.1](https://www.rfc-editor.org/rfc/rfc6750#section-3.1)
+suggests 400 for a request that presents a token more than one way.
+
 Inheritance is unchanged. Entries append in `global → entity default → tags →
 route` order, `replace_inherited` drops what came before, and a group counts as
 one entry. The decision log records `authentication.branch_selected` with the
-chosen branch's `id:` (or its position), `authentication.no_branch_matched`, or
+chosen branch's `id:` (or its position), `authentication.no_branch_matched`,
+`authentication.ambiguous_credential` with the branches that held, or
 `authentication.condition_error` with the key that failed. The audit logger
 writes them as `decision_notes`, and the OCSF sink as `aid.notes` under
 `unmapped`.
@@ -1715,8 +1784,35 @@ the last branch.
 To admit a request with none of these credentials, end the group with an
 unconditional branch. Without one, the request is denied.
 
+To refuse a request that carries two of these credentials rather than choose
+one by order, add `exclusive: true` and keep the conditions from overlapping:
+
+<!-- validate: fragment -->
+```yaml
+global:
+  authentication:
+    - first_applicable:
+        fills: subject
+        exclusive: true
+        steps:
+          - id: bearer-key
+            when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'"
+            do: [maas-key-bearer]
+          - id: header-key
+            when: "exists(http.request_headers['x-api-key'])"
+            do: [maas-key-header]
+          - id: cluster
+            when: "http.authorization.scheme == 'bearer' & !(http.authorization.credentials starts_with 'sk-oai-')"
+            do: [cluster-token]
+```
+
+The rows with one credential are unchanged. A bad bearer API key with a valid
+`x-api-key`, and a Kubernetes token with an `x-api-key`, are now denied
+`auth.ambiguous_credential` before either resolver runs. See [Refusing two
+credentials for one slot](#refusing-two-credentials-for-one-slot).
+
 Tested: `crates/ppe-apl-runtime/tests/conditional_authentication_e2e.rs` runs
-this table through `invoke_named` with scripted resolvers in place of the
+both tables through `invoke_named` with scripted resolvers in place of the
 directory and the API server.
 
 ## Reading claims the way your IdP writes them
