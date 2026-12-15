@@ -4772,6 +4772,68 @@ pub(crate) fn dropped_inherited_assertions_for(
     findings
 }
 
+/// A static key a route sends beside the routed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StaticKeyBesideRouted {
+    /// The affected scope, named the way the effective-policy artifact names it.
+    pub scope: String,
+    /// The header the static entry writes.
+    pub header: String,
+    /// The level that declared the static entry.
+    pub declared_in: String,
+}
+
+/// Every scope that opts in to a routed credential and also presents a static
+/// secret in a header the bind does not remove.
+///
+/// The bind removes the table's headers, `authorization`, `x-api-key` and the
+/// block's `strip:`. A static `present:` entry on any other header still goes
+/// out, so the chosen provider receives two keys. Not a refusal: a provider can
+/// need a second header, and the author can list the name in
+/// `credential.strip`.
+pub(crate) fn static_keys_beside_routed(config: &PolicyConfig) -> Vec<StaticKeyBesideRouted> {
+    let mut findings = Vec::new();
+    let mut scan = |scope: String, matched: Option<&MatchedRoute<'_>>, entity: Option<&str>| {
+        let Some(contract) = resolve_assertions_for_route(
+            config,
+            matched,
+            entity,
+            crate::assertions::Direction::Request,
+        ) else {
+            return;
+        };
+        let Some(credential) = &contract.credential else {
+            return;
+        };
+        for header in &contract.headers {
+            if header.present.is_some() && !credential.removals().contains(&header.lowercase) {
+                findings.push(StaticKeyBesideRouted {
+                    scope: scope.clone(),
+                    header: header.name.clone(),
+                    declared_in: header.declared_in.clone(),
+                });
+            }
+        }
+    };
+    let mut entity_types: Vec<&str> = config.global.defaults.keys().map(String::as_str).collect();
+    entity_types.sort_unstable();
+    for entity_type in entity_types {
+        scan(
+            format!("{entity_type} requests matching no route"),
+            None,
+            Some(entity_type),
+        );
+    }
+    for (i, route) in config.routes.iter().enumerate() {
+        let name = route_entity_identity(route)
+            .and_then(|(_, names)| names.into_iter().next())
+            .unwrap_or_default();
+        let matched = MatchedRoute { route, name };
+        scan(route_display_name(route, i), Some(&matched), None);
+    }
+    findings
+}
+
 /// Check every declared `assertions:` block, naming the level it sits at.
 ///
 /// Runs from [`validate_config`], so every load path reaches it: an unaddressable
@@ -11387,6 +11449,64 @@ routes:
             request.headers[0].overrode.as_deref(),
             Some("global.defaults.tool")
         );
+    }
+
+    /// A routed key opted in at a route, with a static key at `global`. The
+    /// `strip` argument lists what `credential.strip` removes.
+    fn static_beside_routed(header: &str, strip: &str) -> PolicyConfig {
+        load(&format!(
+            "
+engine_settings:
+  dispatch: policy
+secrets:
+  providers:
+    mounts: {{ kind: file, base_dir: /run/secrets }}
+  values:
+    azure: {{ provider: mounts, ref: azure/api-key }}
+    openai: {{ provider: mounts, ref: openai-provider/token }}
+global:
+  assertions:
+    request:
+      headers:
+        - name: {header}
+          from: secret.azure
+          present: {{ api_key: {header} }}
+      credential:
+        mapping:
+          - {{ ref: {{ kubernetes_secret: {{ name: openai-provider, namespace: grid, key: token }} }}, secret: openai, clusters: [openai], present: bearer }}
+        strip: [{strip}]
+routes:
+  - tool: plain
+  - tool: chat
+    assertions: {{ request: {{ credential: {{ allow: [openai] }} }} }}
+  - http: {{ path_prefix: /v1 }}
+    assertions: {{ request: {{ credential: {{ allow: [openai] }} }} }}
+"
+        ))
+    }
+
+    /// The bind removes neither `api-key` nor anything `strip` lists here, so
+    /// each opted-in route, `http:` included, sends both keys.
+    #[test]
+    fn a_static_key_beside_a_routed_one_is_reported() {
+        let findings = static_keys_beside_routed(&static_beside_routed("api-key", "x-other"));
+        let scopes: Vec<&str> = findings.iter().map(|f| f.scope.as_str()).collect();
+        assert_eq!(scopes, ["tool:chat", "http:prefix:/v1"], "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.header == "api-key" && f.declared_in == "global"),
+            "{findings:?}"
+        );
+    }
+
+    /// A header the bind removes anyway is not sent twice.
+    #[test]
+    fn a_static_key_the_bind_removes_is_not_reported() {
+        for (header, strip) in [("api-key", "api-key"), ("x-api-key", "x-other")] {
+            let findings = static_keys_beside_routed(&static_beside_routed(header, strip));
+            assert!(findings.is_empty(), "{header}: {findings:?}");
+        }
     }
 
     /// A flag above the route removes content the route's own author cannot

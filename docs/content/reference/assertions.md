@@ -274,6 +274,10 @@ header the table presents on and every `strip:` name are removed when the
 request is decided, whatever the verdict. The credential itself is set later,
 when the host binds it. A host that never binds forwards no credential at all.
 
+A static `present:` entry on any other header still goes out beside the routed
+key. Load warns about it with `assertions_static_key_beside_routed`. List the
+header in `strip:` if the provider should receive only the routed key.
+
 The secret is read when it is bound, so a refresh between the decision and the
 bind is picked up. A configuration reload in between is not: the request keeps
 the table and the steps it was decided on.

@@ -1495,6 +1495,17 @@ fn warn_on_assertions_findings(cfg: &PolicyConfig) {
             );
         }
     }
+    for finding in crate::config::static_keys_beside_routed(cfg) {
+        warn!(
+            alarm = "assertions_static_key_beside_routed",
+            scope = %finding.scope,
+            header = %finding.header,
+            declared_in = %finding.declared_in,
+            "this scope binds a routed credential and also presents a static secret in a header \
+             the bind does not remove, so the chosen provider receives both keys. List the header \
+             in `credential.strip` if the static key must not travel with the routed one",
+        );
+    }
     for finding in crate::config::dropped_inherited_assertions(cfg) {
         warn!(
             alarm = "assertions_replaced_above_the_route",
