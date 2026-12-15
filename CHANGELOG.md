@@ -80,6 +80,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **CEL conditions.** A `when:` in `authentication:` or `authorization:` may be
+  `{ cel: "<expr>" }`, evaluated by the `cel` decision point under
+  `global.pdp`, so the host must enable the `cel` Cargo feature of
+  `praxis-policy` (`features = ["cel"]`, off by default; `builtins` includes
+  it). In `authentication:` it reads only `http`; in `authorization:` it reads
+  what a `cel:` step reads, `subject` and `args` included. It is
+  compiled when the config loads, and a missing `cel` decision point fails the
+  load. `true` runs the `do:` list, `false` skips it, and an error or a
+  non-boolean result denies, `auth.condition_error` in authentication, whatever
+  `on_error:` says. `PdpResolver` gains `condition_variables` and
+  `evaluate_condition`, which refuse by default. See [Decision point
+  conditions](docs/content/apl/apl-grammar.md#decision-point-conditions).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **Decision notes.** `DecisionLog::record_note` and `notes()` carry choices the
   engine makes outside any plugin, as `DecisionNote { code, fields }`. The
   engine records `authentication.branch_selected`,
@@ -133,6 +147,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   conditional entries and in branches that may not run. `RouteRateLimitConfig`
   and `RouteRevocationConfig` are now `RouteStepList`, with `RouteStep` steps.
   `praxis-policy-core` depends on `praxis-policy-apl-core`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Decision points are built by the engine.** `global.pdp` loads without
+  `register_apl`, and a bad entry fails the load before the new config goes
+  live. `register_apl` passes `AplOptions.pdp_factories` and `AplOptions.pdps`
+  to the engine; the apl-runtime `decision_cache`, `pdp_factory` and
+  `pdp_router` paths still resolve.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Dotted header names in CEL.** A header whose name contains a dot is one
+  key in CEL input, so a `cel:` step or the Kubernetes SubjectAccessReview
+  decision point reads the `foo.bar` header as
+  `http.request_headers['foo.bar']`, not `http.request_headers.foo.bar`. A
+  client's `x-api-key.a` header can no longer replace `x-api-key` with a map.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
 - **Request attributes have one writer.** The APL bag's `http.method`,
