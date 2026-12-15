@@ -2290,6 +2290,74 @@ async fn missing_or_zero_usage_charges_the_fallback_and_warns() {
 }
 
 #[tokio::test]
+async fn maximal_fallback_reports_keep_the_same_window_exhausted() {
+    let policy = TOKEN_POLICY.replace(
+        "missing_usage_charge: 10",
+        &format!("missing_usage_charge: {}", u32::MAX),
+    );
+    for tokens in [None, Some(0)] {
+        let manager = engine_with(&policy).await;
+        let first = token_check(&manager, "alice", None).await;
+        let second = token_check(&manager, "alice", None).await;
+        assert!(first.allowed, "an empty budget admits the first request");
+        assert!(
+            second.allowed,
+            "an in-flight request has not yet charged the budget"
+        );
+
+        for check in [first, second] {
+            let report = token_report(&manager, "alice", tokens, Some(check.table)).await;
+            assert!(report.allowed, "the already generated response must settle");
+            let denied = token_check(&manager, "alice", None).await;
+            assert!(
+                !denied.allowed,
+                "every maximal fallback report keeps the same-window budget exhausted"
+            );
+            assert_eq!(
+                denied
+                    .violation
+                    .expect("the denial carries a violation")
+                    .code,
+                CODE_EXCEEDED,
+                "the exhausted counter must deny without an accounting failure"
+            );
+        }
+        assert!(
+            token_check(&manager, "bob", None).await.allowed,
+            "settling Alice's requests must leave Bob's counter untouched"
+        );
+    }
+}
+
+#[test]
+fn oversized_fallback_charges_fail_base_and_override_policy_loading() {
+    for charge in [u64::from(u32::MAX) + 1, 9_223_372_036_854_775_809, u64::MAX] {
+        for policy in [
+            TOKEN_POLICY.replace(
+                "missing_usage_charge: 10",
+                &format!("missing_usage_charge: {charge}"),
+            ),
+            TOKEN_POLICY.replace(
+                "rate_limits: [token-limit]",
+                &format!(
+                    "rate_limits:
+      steps:
+        - name: token-limit
+          config:
+            missing_usage_charge: {charge}"
+                ),
+            ),
+        ] {
+            let error = load_error(&policy);
+            assert!(
+                error.contains("token-limit") && error.contains("u32"),
+                "oversized fallback {charge} must fail the plugin's configuration load: {error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_report_without_a_check_context_is_an_accounting_error_and_charges_nothing() {
     let manager = engine_with(TOKEN_POLICY).await;
 

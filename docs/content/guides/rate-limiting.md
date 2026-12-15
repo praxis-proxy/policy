@@ -190,7 +190,14 @@ routes:
     rate_limits: [token-limit]
 ```
 
-`unit` defaults to `requests`. A mismatch fails at load: both LLM hooks require `unit: tokens`, and `unit: tokens` requires both hooks. `missing_usage_charge` is required with `unit: tokens` and rejected with `unit: requests`. When `CompletionExtension.tokens` is absent or `total_tokens` is zero, the report charges the fallback and logs a warning once per interval.
+`unit` defaults to `requests`. A mismatch fails at load: both LLM hooks require
+`unit: tokens`, and `unit: tokens` requires both hooks. `missing_usage_charge` is
+required with `unit: tokens` and rejected with `unit: requests`. It must be an
+integer from 1 through 4,294,967,295 (`u32::MAX`), matching the range of reported
+token counts; a larger value fails configuration loading. This bound prevents a
+few large fallback reports from wrapping Limitador's in-memory counter. When
+`CompletionExtension.tokens` is absent or `total_tokens` is zero, the report
+charges the fallback and logs a warning once per interval.
 
 `ratelimit.llm_input` and `ratelimit.llm_output` together are valid on `llm:` routes, `global`, `global.defaults.llm`, or any group joined by an `llm:` route. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
 

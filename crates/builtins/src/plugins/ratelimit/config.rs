@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 
 use praxis_policy_apl_cmf::constants::{
     BAG_AGENT_PREFIX, BAG_ARGS_PREFIX, BAG_AUTHENTICATED, BAG_CALLER_WORKLOAD_PREFIX,
@@ -162,7 +162,7 @@ pub(super) enum Accounting {
     /// One request.
     Requests,
     /// The completion's `total_tokens`, or this many when none is reported.
-    Tokens(NonZeroU64),
+    Tokens(NonZeroU32),
 }
 
 /// Where the plugin dispatches, validated against `unit:`.
@@ -238,8 +238,10 @@ pub(super) struct RateLimitConfig {
     #[serde(default = "default_counter_capacity")]
     pub counter_capacity: u64,
     pub limits: Vec<LimitConfig>,
+    // Matching TokenUsage bounds prevents a few fallback reports from wrapping
+    // Limitador's in-memory u64 counter.
     #[serde(default)]
-    pub missing_usage_charge: Option<NonZeroU64>,
+    pub missing_usage_charge: Option<NonZeroU32>,
     pub namespace: String,
     #[serde(default)]
     pub unit: AccountingUnit,
@@ -350,7 +352,7 @@ fn matches_any(attribute: &str, entries: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::num::NonZeroU32;
 
     use super::{
         Accounting, AccountingUnit, MAX_WINDOW_SECONDS, Mode, RateLimitConfig, Stage,
@@ -544,10 +546,51 @@ mod tests {
         );
         assert_eq!(
             config.missing_usage_charge,
-            NonZeroU64::new(7),
+            NonZeroU32::new(7),
             "deserialization must preserve the configured fallback of 7"
         );
         Ok(())
+    }
+
+    #[test]
+    fn missing_usage_charge_accepts_the_token_usage_range() -> Result<(), serde_json::Error> {
+        for charge in [1, u64::from(u32::MAX)] {
+            let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+                "namespace": "n",
+                "unit": "tokens",
+                "missing_usage_charge": charge,
+                "limits": [{"max": 100, "seconds": 60}],
+            }))?;
+            assert_eq!(
+                config
+                    .missing_usage_charge
+                    .map(|value| u64::from(value.get())),
+                Some(charge),
+                "the valid fallback of {charge} must be preserved"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_usage_charge_rejects_values_outside_the_token_usage_range() {
+        for charge in [
+            0,
+            u64::from(u32::MAX) + 1,
+            9_223_372_036_854_775_809,
+            u64::MAX,
+        ] {
+            let result = serde_json::from_value::<RateLimitConfig>(serde_json::json!({
+                "namespace": "n",
+                "unit": "tokens",
+                "missing_usage_charge": charge,
+                "limits": [{"max": 100, "seconds": 60}],
+            }));
+            assert!(
+                matches!(&result, Err(error) if error.is_data()),
+                "fallback {charge} outside 1..=u32::MAX must fail deserialization: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -660,7 +703,7 @@ mod tests {
             let config: RateLimitConfig = serde_json::from_value(raw)?;
             let expected = match config.unit {
                 AccountingUnit::Requests => Accounting::Requests,
-                AccountingUnit::Tokens => Accounting::Tokens(NonZeroU64::MIN),
+                AccountingUnit::Tokens => Accounting::Tokens(NonZeroU32::MIN),
             };
             assert_eq!(
                 config.accounting(),

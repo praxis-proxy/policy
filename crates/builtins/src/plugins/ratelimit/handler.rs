@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
@@ -695,11 +695,11 @@ impl HookHandler<CmfHook> for CheckHandler {
 /// already run and a denial would not undo its cost.
 pub(super) struct ReportHandler {
     core: Arc<RateLimit>,
-    missing_usage_charge: NonZeroU64,
+    missing_usage_charge: NonZeroU32,
 }
 
 impl ReportHandler {
-    pub(super) const fn new(core: Arc<RateLimit>, missing_usage_charge: NonZeroU64) -> Self {
+    pub(super) const fn new(core: Arc<RateLimit>, missing_usage_charge: NonZeroU32) -> Self {
         Self {
             core,
             missing_usage_charge,
@@ -716,7 +716,7 @@ impl ReportHandler {
             .map(|tokens| u64::from(tokens.total_tokens))
             .filter(|total| *total > 0);
         reported.unwrap_or_else(|| {
-            let charge = self.missing_usage_charge.get();
+            let charge = u64::from(self.missing_usage_charge.get());
             if let Some(suppressed) = self.core.missing_usage_log.admit() {
                 tracing::warn!(
                     plugin = %self.core.config.name,

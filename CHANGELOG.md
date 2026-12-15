@@ -154,6 +154,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Bounded token rate-limit fallback.** `ratelimit/limitador` rejects
+  `missing_usage_charge` values above 4,294,967,295 (`u32::MAX`) at load, matching
+  the range of reported token counts. A few large fallback reports can no longer
+  wrap the embedded counter and reopen an exhausted budget.
+
 - **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
   declares a `kid` now verifies tokens whose header names that `kid`; they
   were denied as `auth.unknown_kid`. Tokens without a `kid` still verify, and
