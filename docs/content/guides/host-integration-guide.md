@@ -219,7 +219,9 @@ credential](provider-credentials.md) returns
 
 Bind once per routing decision. A host that routes the request again, to a
 different provider, must evaluate it again and bind the new plan. Dropping a
-plan forwards no credential.
+plan binds no routed credential. A static `present:` header may already be
+set, so refuse the request if it must not go out without its routed
+credential.
 
 Refuse a request whose router requires a credential when the decision carries no
 plan: its route did not opt in.

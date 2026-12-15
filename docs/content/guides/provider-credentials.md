@@ -87,8 +87,14 @@ routes:
 ```
 
 Read the set from the subscription record, as above, when you can. A caller
-whose record has no such field gets the empty set and is refused. With `when:`
+whose record has no such field gets the empty set and is refused any provider
+that needs a credential. With `when:`
 rules instead, a caller no rule matches keeps every credential the route allows.
+
+Only one `llm:` route runs per request, and `*` loses to any name or pattern.
+A route such as `llm: "claude-*"` does not run these steps, so its callers
+could bind any key it allows. Put the steps under `global.defaults.llm`, which
+every `llm:` route stacks onto, or on every route that opts in.
 
 Narrowing refuses, it does not steer. No router reads the allowed set, so a
 router that picks a provider outside it produces a 403, and session affinity can
@@ -136,7 +142,9 @@ name and the plugin's own message go to the audit record.
 
 praxis-ai's `credential_inject` filter holds its own credential table and reads
 the router's choice from filter metadata. Move each entry into PPE, then remove
-the filter: one pipeline may not use both.
+the filter: one pipeline may not use both. Keep `credential_inject` in a chain
+that resolves references from a projected mount and needs a new one to work
+without a reload.
 
 | `credential_inject` | Here |
 |---|---|

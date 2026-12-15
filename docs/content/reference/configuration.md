@@ -445,6 +445,9 @@ upstream and PPE has found the [routed credential](assertions.md#routed-provider
 for it. You can set it in the same places as `revocation:`, it accepts the same
 list and object forms, and the lists combine the same way.
 
+PPE ships no `credential.bind` plugin. `example/provider-quota` below stands
+for one the host registers; the engine fails to build without its factory.
+
 ```yaml
 plugins:
   - name: provider-quota
