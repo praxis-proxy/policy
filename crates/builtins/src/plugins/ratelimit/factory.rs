@@ -9,32 +9,57 @@ use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::TypedHandlerAdapter;
 use praxis_policy_core::http_hook::HttpHook;
 use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
+use praxis_policy_core::ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT};
 use praxis_policy_core::registry::AnyHookHandler;
 
-use super::config::Stage;
-use super::handler::{RateLimit, config_error};
+use super::config::{Accounting, Stage};
+use super::handler::{CheckHandler, RateLimit, ReportHandler, config_error};
 
 /// The `kind:` value for the embedded request limiter.
 pub const KIND: &str = "ratelimit/limitador";
 
 /// Constructs an in-memory Limitador instance for one configured plugin.
 ///
-/// The instance registers on the one rate-limit hook its `hooks:` declares.
+/// Request counting registers on the one rate-limit hook `hooks:` declares.
+/// `unit: tokens` registers a check on `ratelimit.llm_input` and a report on
+/// `ratelimit.llm_output`.
 pub struct RateLimitFactory;
 
 impl PluginFactory for RateLimitFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
-        let stage = check_dispatch(config)?;
-        let core = Arc::new(RateLimit::new(config.clone(), stage)?);
-        let handler: Arc<dyn AnyHookHandler> = match stage {
-            Stage::PreIdentity | Stage::PostIdentity => {
-                Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core)))
-            },
-            Stage::LLMInput => Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
-        };
+        check_dispatch(config)?;
+        let core = Arc::new(RateLimit::new(config.clone())?);
+        let mode = core.mode();
+        let handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> =
+            match (mode.stage(), core.accounting()) {
+                (Stage::PreIdentity | Stage::PostIdentity, _) => vec![(
+                    mode.stage().hook(),
+                    Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&core))),
+                )],
+                (Stage::Llm, Accounting::Requests) => vec![(
+                    HOOK_RATELIMIT_LLM_INPUT,
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
+                )],
+                (Stage::Llm, Accounting::Tokens(charge)) => {
+                    vec![
+                        (
+                            HOOK_RATELIMIT_LLM_INPUT,
+                            Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
+                                CheckHandler::new(Arc::clone(&core)),
+                            ))),
+                        ),
+                        (
+                            HOOK_RATELIMIT_LLM_OUTPUT,
+                            Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
+                                ReportHandler::new(Arc::clone(&core), charge),
+                            ))),
+                        ),
+                    ]
+                },
+            };
         Ok(PluginInstance {
             plugin: core,
-            handlers: vec![(stage.hook(), handler)],
+            handlers,
         })
     }
 }
@@ -93,7 +118,8 @@ mod tests {
     use praxis_policy_core::factory::PluginFactory as _;
     use praxis_policy_core::plugin::PluginConfig;
     use praxis_policy_core::ratelimit_hook::{
-        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+        HOOK_RATELIMIT_PRE_IDENTITY,
     };
 
     use super::{KIND, RateLimitFactory, check_dispatch_with};
@@ -133,6 +159,35 @@ mod tests {
                 "{hook}: the instance reports the config it was built from"
             );
         }
+    }
+
+    #[test]
+    fn create_registers_check_and_report_for_token_mode() {
+        let config = PluginConfig {
+            name: "app-ratelimit".to_owned(),
+            kind: KIND.to_owned(),
+            hooks: vec![
+                HOOK_RATELIMIT_LLM_INPUT.to_owned(),
+                HOOK_RATELIMIT_LLM_OUTPUT.to_owned(),
+            ],
+            config: Some(serde_json::json!({
+                "namespace": "factory-unit",
+                "unit": "tokens",
+                "missing_usage_charge": 100,
+                "limits": [{"max": 1000, "seconds": 60}],
+            })),
+            ..Default::default()
+        };
+
+        let instance = RateLimitFactory.create(&config);
+        assert!(instance.is_ok(), "a valid token config builds");
+        let Ok(instance) = instance else { return };
+        let hooks: Vec<&str> = instance.handlers.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            hooks,
+            [HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT],
+            "token mode registers one handler on each LLM hook"
+        );
     }
 
     #[test]

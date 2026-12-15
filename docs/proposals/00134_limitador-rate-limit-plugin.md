@@ -360,6 +360,13 @@ timeouts, and dispatch faults, and defaults to `Fail`. The limiter's
 
 ## PPE token handlers
 
+M2 token accounting uses `ratelimit.llm_input` and `ratelimit.llm_output`
+with `unit: tokens` and `missing_usage_charge`. The check tests whether the
+budget is already exhausted with `is_rate_limited` and `delta: 1`, stashing
+the resolved counter context in `plugin_ctx.local_state`; the report charges
+`total_tokens` or the fallback with `update_counters` and always allows.
+Reservations with `reserve` and `commit` are M3.
+
 Connect Limitador's existing `reserve` and `commit_reservation` APIs to PPE's
 paired LLM hooks. PPE defines the estimate, `missing_usage_charge`, and
 invocation-state handoff below.
