@@ -1871,12 +1871,15 @@ impl<'a> ShutdownAdmission<'a> {
         Self(engine)
     }
 
-    /// Close admission only if no detached work is pending, counted in the
-    /// same step: a shutdown cancelled meanwhile sees this one in flight and
-    /// leaves admission closed. On refusal nothing changes.
+    /// Close admission only if no other shutdown is in flight and no detached
+    /// work is pending, counted in the same step: a shutdown cancelled
+    /// meanwhile sees this one in flight and leaves admission closed. Another
+    /// shutdown in flight is itself work this thread may not be free to wait
+    /// for, and it has already closed admission, so the gate stays its own.
+    /// On refusal nothing changes.
     fn close_if_idle(engine: &'a PolicyEngine) -> Option<Self> {
         let mut state = engine.lock_shutdown_state();
-        if !engine.task_tracker.close_if_idle() {
+        if state.in_flight != 0 || !engine.task_tracker.close_if_idle() {
             return None;
         }
         state.in_flight = state.in_flight.saturating_add(1);
@@ -1907,12 +1910,13 @@ impl Drop for ShutdownAdmission<'_> {
     }
 }
 
-/// [`PolicyEngine::shutdown_blocking`] found detached work still pending.
+/// [`PolicyEngine::shutdown_blocking`] found another shutdown in flight or
+/// detached work still pending.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "shutdown_blocking cannot drain detached work that is still pending, because it cannot \
-     know a thread is free to run it; await PolicyEngine::shutdown() on the runtime that \
-     started the work instead"
+    "shutdown_blocking cannot wait for another shutdown in flight or drain detached work that \
+     is still pending, because it cannot know a thread is free to run it; await \
+     PolicyEngine::shutdown() on the runtime that started the work instead"
 )]
 #[non_exhaustive]
 pub struct BlockingShutdownRefused;
@@ -3607,9 +3611,10 @@ impl PolicyEngine {
     ///
     /// # Errors
     ///
-    /// [`BlockingShutdownRefused`] while detached work an async call started
-    /// is still pending: a fire-and-forget callback, or the shutdown of a
-    /// route override instance no route uses any more. Parking this thread to
+    /// [`BlockingShutdownRefused`] while another shutdown is in flight, or
+    /// while detached work an async call started is still pending: a
+    /// fire-and-forget callback, or the shutdown of a route override instance
+    /// no route uses any more. Parking this thread to
     /// wait for it could park the only thread able to run it. Nothing has
     /// been shut down and the engine stays initialized; await
     /// [`Self::shutdown`] on the runtime that work was started on to drain it.
@@ -8044,11 +8049,11 @@ plugins:
         let engine = PolicyEngine::default();
         engine.initialize().await.expect("initialize");
 
-        // A: an async shutdown parked in its drain. B: a blocking shutdown
-        // that has just closed admission on an idle tracker.
-        let async_shutdown = ShutdownAdmission::close(&engine);
+        // B: a blocking shutdown that has just closed admission on an idle
+        // tracker. A: an async shutdown that overlaps it, then is cancelled.
         let blocking_shutdown =
             ShutdownAdmission::close_if_idle(&engine).expect("nothing is tracked");
+        let async_shutdown = ShutdownAdmission::close(&engine);
         drop(async_shutdown);
 
         assert!(
@@ -8056,6 +8061,36 @@ plugins:
             "cancelling A must not reopen admission B closed before it drains"
         );
         drop(blocking_shutdown);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_blocking_shutdown_is_refused_while_an_async_shutdown_is_in_flight() {
+        let engine = PolicyEngine::default();
+        engine.initialize().await.expect("initialize");
+
+        // An async shutdown that has drained an idle tracker and not finished.
+        let async_shutdown = ShutdownAdmission::close(&engine);
+        assert!(
+            engine.shutdown_blocking().is_err(),
+            "a blocking shutdown must not park on another shutdown in flight"
+        );
+        assert!(
+            engine.initialized.load(Ordering::Acquire),
+            "a refused blocking shutdown shuts nothing down"
+        );
+
+        // The async call's gate is untouched: its cancellation reopens
+        // admission, and an idle engine then shuts down from the thread.
+        drop(async_shutdown);
+        let Ok(admitted) = engine.task_tracker.spawn(async {}) else {
+            panic!("cancelling the only shutdown reopens admission");
+        };
+        admitted.join().await.expect("the admitted work finishes");
+        engine
+            .shutdown_blocking()
+            .expect("nothing in flight or pending");
+        assert!(!engine.initialized.load(Ordering::Acquire));
     }
 
     #[test]

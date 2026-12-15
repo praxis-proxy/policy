@@ -132,7 +132,8 @@ invoked from a plain thread, its fire-and-forget plugins are skipped with a
 warning for that call.
 
 `shutdown_blocking` returns `BlockingShutdownRefused`, and changes nothing,
-while any detached work that an async call started is still pending: a
+while another shutdown is in flight, or while any detached work that an async
+call started is still pending: a
 fire-and-forget callback, or the shutdown of a route override instance that
 no route uses any more. It cannot know that a thread is free to run that
 work: the runtime may have no worker left once this thread parks, or nothing
