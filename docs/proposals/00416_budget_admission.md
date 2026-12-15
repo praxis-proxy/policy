@@ -478,8 +478,10 @@ first-contact rule each new name is admitted once before its flags exist
 such names at will — case and alias variants of a real model included.
 A single-string `llm:` selector is a glob, so `llm: "gpt-*"` does the same
 for every name it matches. Once a document configures `budget/admission`,
-any `llm:` selector containing `*` or `?` fails the load, whether a single
-selector or an element of a name list; explicit model names stay valid.
+a single-string `llm:` selector containing `*` or `?` fails the load.
+Name lists are unaffected: their elements match exactly, so a listed
+`"gpt-*"` selects only a model literally named that and cannot mint
+names. Explicit model names, single or listed, stay valid.
 Every budgeted model then needs an explicit route, which with
 `llm.require_route` enforced (above) means the model in the key is
 always one an operator named.
@@ -728,7 +730,7 @@ The parts land in this order; each is reviewable on its own.
    than the plugin's own config — `FactoryContext` carries only
    `session_store` today: the tenant-bound requirement (with 00317), the
    `plugin_timeout` bound, the `rate_limits:` no-opt-out rule and the
-   refusal of `llm:` selectors containing `*` or `?`, and of `metadata.`
+   refusal of single-string `llm:` selectors containing `*` or `?`, and of `metadata.`
    sources until a carry-over mechanism exists.
 3. **Valkey adapter.** The `KVStore` over the valkey layer, its error
    classification, and verbatim keys.
@@ -753,7 +755,7 @@ The parts land in this order; each is reviewable on its own.
 | A slow store produces a decision within the configured timeouts ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend tests: a stalled acquisition times out within `connect_timeout_ms`, a stalled command within `command_timeout_ms`, and a decision always arrives within their sum; each case follows `on_error`. Load-validation tests: a `plugin_timeout` not exceeding the sum is refused, and so is a plugin-level `on_error` of `ignore` or `disable` |
 | No source file in the workspace contains a metering key literal ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | suite assertion over the tree |
 | Every `llm:` route reaches the read ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation tests: `global.rate_limits` covers two routes; a route that drops the plugin with `replace_inherited: true` is refused, naming it |
-| An unbudgeted model cannot be minted ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | load-validation tests with budget admission configured: `llm: "*"`, `llm: "gpt-*"`, `llm: "gpt-4?"` and a name list containing `"gpt-*"` are each refused, while explicit names, single or listed, load; host-side: `llm.require_route: false` is refused, and an unmatched model is denied |
+| An unbudgeted model cannot be minted ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | load-validation tests with budget admission configured: `llm: "*"`, `llm: "gpt-*"` and `llm: "gpt-4?"` are each refused; a name list containing `"gpt-*"` loads and selects only a model literally named `gpt-*`; explicit names, single or listed, load; host-side: `llm.require_route: false` is refused, and an unmatched model is denied |
 | The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test: the values reported at `ratelimit.llm_output` equal the ones read, including candidate-list and metadata-sourced subjects; a denial writes no state; a second output dispatch finds none; the plugin registers both hooks whatever its `hooks:` list says |
 | Group and organization sources resolve ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | binding-resolution unit tests + integration case against the scripted IdP |
 | A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization`: the record reaches `ratelimit.llm_input` and the organization key is read; until a carry-over mechanism exists, a `metadata.` source is refused at load |
