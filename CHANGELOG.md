@@ -90,6 +90,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   count leaves its key absent; a reported zero is written.
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
+- **Token-denominated rate limiting.** `ratelimit/limitador` now counts token
+  usage at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`
+  and `missing_usage_charge`, charging `total_tokens` or the fallback after
+  generation. `ratelimit.llm_output` carries the LLM entity, and the pair is
+  valid only on `llm:` routes and `global`.
+
 ### Changed
 
 - **Breaking for `audit/ocsf` record consumers:** records declare OCSF

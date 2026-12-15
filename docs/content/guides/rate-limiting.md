@@ -165,6 +165,62 @@ routes:
 `cmf.llm_input`, `cmf.llm_output`, or any other non-rate-limit hook; a
 limiter on `cmf.*` hooks is rejected at load.
 
+## Token-denominated rate limiting
+
+Count LLM token usage instead of requests. Declare both hooks and set `unit: tokens` with a fallback for missing usage:
+
+<!-- validate: fragment -->
+```yaml
+plugins:
+  - name: token-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-tokens
+      unit: tokens
+      missing_usage_charge: 100
+      bindings:
+        subject_id: subject.id
+      limits:
+        - max: 100_000
+          seconds: 3600
+          variables: [subject_id]
+routes:
+  - llm: "*"
+    rate_limits: [token-limit]
+```
+
+`unit` defaults to `requests`. A mismatch fails at load: both LLM hooks require `unit: tokens`, and `unit: tokens` requires both hooks. `missing_usage_charge` is required with `unit: tokens` and rejected with `unit: requests`. When `CompletionExtension.tokens` is absent or `total_tokens` is zero, the report charges the fallback and logs a warning once per interval.
+
+`ratelimit.llm_input` and `ratelimit.llm_output` together are valid only on `llm:` routes, `global`, `global.defaults.llm`, or a group whose routes are all `llm:`. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
+
+### Settlement lifecycle
+
+| Situation | Host dispatches `llm_output` | Counter outcome |
+| --- | --- | --- |
+| Normal completion with `total_tokens` | yes | charge `total_tokens` |
+| Completion without usage or zero | yes | charge `missing_usage_charge`, warn |
+| Response policy denies after generation | yes | charge usage |
+| Stream or cancel after response start | yes, if response phase reached | charge usage |
+| Upstream failure before generation | no | unchanged |
+| Denied `llm_input` or pre-model policy deny | no | unchanged |
+| Client disconnect before callback or stream ends without callback | no | uncharged gap, documented |
+
+A second `llm_output` for the same request finds no context, logs an accounting error and leaves the counter unchanged.
+
+### Host dispatch contract
+
+Reporting happens at `ratelimit.llm_output`. The host must dispatch it whenever the response phase ran and tokens were produced, even when `cmf.llm_output` later denies. It must skip it when the model never ran. For streams, disconnects, or cancels, dispatch only if the response phase was reached. It must carry the same `MetaExtension` (entity `llm`, model name) as `llm_input`, plus `CompletionExtension.tokens`; without it the engine denies with `UnidentifiedRequest`. It must pass the `PluginContextTable` from the `llm_input` dispatch into the `llm_output` dispatch; a report without prior context is logged as an accounting error and charges nothing. An SSE completion that ends without the callback, or a disconnect before it, goes uncharged.
+
+### Budget is best-effort
+
+`max` is not a hard ceiling. `ratelimit.llm_input` checks what is already committed, not what is in flight, with `delta: 1`. A single large completion can push the counter past `max`, and concurrent requests can all get through at once.
+
+The reservation system in #404 helps limit overshoot, but it cannot eliminate it. Checks run in the request phase and reports run in the response phase, so some overshoot is inherent.
+
+**Example: `max: 100_000` / `60s`:** 99,999 tokens already committed, the next `llm_input` passes. The model returns 8,000 tokens, `llm_output` reports them, and the window ends at **107,999**.
+
 ## Conditions, bindings, and counter keys
 
 `bindings` maps flat CEL names to string-valued PPE attributes. If omitted,
@@ -233,13 +289,16 @@ fail the load.
 The host calls `ratelimit.pre_identity` once per inbound request before the
 first `identity.resolve`, and `ratelimit.post_identity` once after the last.
 For an LLM request, it calls `ratelimit.llm_input` once after
-`cmf.llm_input` returns allow, before the upstream call. The host supplies
-the request line and entity metadata at all hooks. At `ratelimit.llm_input`
-it also passes the `LLMExtension` with `model_id` populated, the same
-extensions as at `cmf.llm_input`. A host may skip a hook when
-`PolicyEngine::has_hooks_for` reports no plugins on it. If identity runs
-without a required pre-identity call, the engine raises
-`rate_limit_stage_skipped` once per cycle.
+`cmf.llm_input` returns allow, before the upstream call, and
+`ratelimit.llm_output` once after the model responded, if the response phase
+ran. The host supplies the request line and entity metadata at all hooks. At
+`ratelimit.llm_input` it also passes the `LLMExtension` with `model_id`
+populated, the same extensions as at `cmf.llm_input`; at
+`ratelimit.llm_output` it passes the same `MetaExtension` plus
+`CompletionExtension.tokens` and the `PluginContextTable` from the input
+dispatch. A host may skip a hook when `PolicyEngine::has_hooks_for` reports
+no plugins on it. If identity runs without a required pre-identity call, the
+engine raises `rate_limit_stage_skipped` once per cycle.
 
 The host sets `http.client_address` from a trusted source. The extension
 strips ports, converts IPv4-mapped IPv6 to IPv4, and reduces other IPv6
@@ -340,13 +399,5 @@ Limitador panics, which still invoke the host's panic hook. A build with
 `quota/limitador` serves a different purpose: it checks and reports token
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador
 service. Its counters can survive restarts and be shared by replicas.
-
-### Budget is best-effort
-
-`max` is not a hard ceiling. `ratelimit.llm_input` checks the value already committed, not what's in flight, with `delta: 1`. A large completion can push the counter past `max`. Concurrent requests can all slip through together.
-
-The reservation system in #404 helps curb the overshoot. It can't remove it. Checks run in the request phase, while the report uses the token usage from the response phase.
-
-**Example: `max: 100_000` / `60s`:** 99,999 tokens already committed. The next `llm_input` still passes. The model returns 8,000 tokens, `llm_output` reports them, and the window sits at **107,999**.
 
 [Limitador]: https://github.com/Kuadrant/limitador
