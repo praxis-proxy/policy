@@ -191,8 +191,8 @@ tenant-bound. Every key also carries the resource hash, so each budget is
 per (subject, resource). A `group` subject's key is qualified with the
 `organization` subject's id (`{org}/{name}`), and a name already containing
 `/` is left as it is — so a token group named `b/c` in organization `a`
-would share its key with group `c` in organization `b`. The plugin
-therefore never sends a group name containing `/` (see
+would share its key with group `c` in organization `b`. A request
+carrying a group name containing `/` is therefore denied (see
 [Identity subjects](#identity-subjects)). Subject kinds are open in the crate; v1 binds only
 the ADR's three request-time kinds. `Over` is not a denial — `over` is
 written only for budget policies configured with soft overage, and hard
@@ -409,8 +409,18 @@ reference fails the load naming the entry. Policies already see
 filter in a step reads the resolved identity without re-parsing the
 token" ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) holds
 on existing keys. A `metadata.` source needs a declared `metadata/http`
-plugin of that name, its `fetch()` step in the policy chain — which runs
-before the read — and the `read_metadata` capability.
+plugin of that name and the `read_metadata` capability, and its fetched
+record must be present in the extensions `ratelimit.llm_input` receives.
+That is not automatic: the `fetch()` step runs in `cmf.llm_input`'s
+`authorization.pre_invocation` chain, which installs the record in that
+invocation's extensions, while `ratelimit.llm_input` is a separate
+dispatch that receives the extensions the host passes it. One of two
+mechanisms must carry the value across: the fetch runs as part of the
+limiter's own `ratelimit.llm_input` dispatch, or the host passes the
+record acquired in `cmf.llm_input` across the hook boundary into
+`ratelimit.llm_input`. Until one is in place, a `metadata.` source fails
+the load rather than reading as absent — an organization budget
+configured that way would otherwise never be checked.
 
 **Capabilities.** Every source must be covered by a declared capability,
 checked at load: `subject.id` needs `read_subject`, `subject.teams` needs
@@ -431,11 +441,15 @@ sent and no organization key is read.
 **Groups.** They pass as plain names, exactly as received from the token;
 the crate qualifies each key with the organization ([ADR, group and
 organization scoping][adr-scoping]), and the plugin never qualifies a name
-itself. A group name containing `/` is rejected: the crate treats `/` as
-already qualified, so such a name would collide with another
-organization's group key. A rejected group is a rejected subject — not
-sent, counted (`budget.attribution_incomplete`), and the request still
-reads its other subjects and the tenant. Each group is one key per read, so groups are capped: a request
+itself. A group the plugin cannot send unambiguously denies the request
+with `budget.group_rejected` (403), counted: a name containing `/`, which
+the crate treats as already qualified and would collide with another
+organization's group key, and any group value `normalize()` rejects.
+Omitting it and reading the request's other subjects and the tenant would
+silently skip that group's budget — the same reason the cap below denies
+rather than truncates. Open question 1 asks for an unambiguous encoding
+coordinated with the service, which would let such names be read rather
+than denied. Each group is one key per read, so groups are capped: a request
 carrying more than `max` groups (default 50) is denied with
 `budget.too_many_groups` and counted, rather than truncated — dropping
 groups would silently skip their budgets.
@@ -461,11 +475,14 @@ organization and tenant alike — carries the resource hash. A name nobody
 budgeted therefore reads as absent at every level, and under the ADR's
 first-contact rule each new name is admitted once before its flags exist
 ([ADR, overshoot][adr-overshoot]). A wildcard route would let a client mint
-such names at will — case and alias variants of a real model included —
-so once a document configures `budget/admission`, a wildcard `llm:`
-selector (`llm: "*"`) fails the load: every budgeted model needs an
-explicit route, which with `llm.require_route` enforced (above) means the
-model in the key is always one an operator named.
+such names at will — case and alias variants of a real model included.
+A single-string `llm:` selector is a glob, so `llm: "gpt-*"` does the same
+for every name it matches. Once a document configures `budget/admission`,
+any `llm:` selector containing `*` or `?` fails the load, whether a single
+selector or an element of a name list; explicit model names stay valid.
+Every budgeted model then needs an explicit route, which with
+`llm.require_route` enforced (above) means the model in the key is
+always one an operator named.
 
 Values pass through the same `normalize()` as the subjects; a rejected
 value is a missing dimension.
@@ -517,7 +534,9 @@ crate.
   unconditionally, so such traffic is enforced against the tenant budget
   rather than escaping budgeting. A missing subject never denies: it is
   the ADR's normal case, not an error for authenticated traffic. A missing
-  or rejected subject is counted (`budget.attribution_incomplete`).
+  or rejected subject is counted (`budget.attribution_incomplete`). A
+  rejected group is the exception: it denies the request (see
+  [Identity subjects](#identity-subjects)).
 - **Resource.** `on_missing_dimension: deny` is the default, with stable
   code `budget.resource_missing`; `allow` is the explicit operator choice
   for deployments that accept dimensionless budgeting — and counted the
@@ -545,6 +564,7 @@ crate.
   | `budget.resource_missing` | 400 | the request names no model — the client can fix it |
   | `budget.resource_missing` | 503 | the gateway produced no provider — the client cannot |
   | `budget.too_many_groups` | 403 | the identity carries more groups than `max` |
+  | `budget.group_rejected` | 403 | a group cannot be sent unambiguously — a `/` in its name, or rejected by `normalize()` |
 
   An outage reported as 429 would send clients into budget back-off for a
   gateway fault, so only exhaustion carries 429, keeping denials
@@ -708,7 +728,8 @@ The parts land in this order; each is reviewable on its own.
    than the plugin's own config — `FactoryContext` carries only
    `session_store` today: the tenant-bound requirement (with 00317), the
    `plugin_timeout` bound, the `rate_limits:` no-opt-out rule and the
-   wildcard `llm:` selector refusal.
+   refusal of `llm:` selectors containing `*` or `?`, and of `metadata.`
+   sources until a carry-over mechanism exists.
 3. **Valkey adapter.** The `KVStore` over the valkey layer, its error
    classification, and verbatim keys.
 4. **Crate dependency.** `metering-admission` behind
@@ -732,13 +753,13 @@ The parts land in this order; each is reviewable on its own.
 | A slow store produces a decision within the configured timeouts ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | paused-backend tests: a stalled acquisition times out within `connect_timeout_ms`, a stalled command within `command_timeout_ms`, and a decision always arrives within their sum; each case follows `on_error`. Load-validation tests: a `plugin_timeout` not exceeding the sum is refused, and so is a plugin-level `on_error` of `ignore` or `disable` |
 | No source file in the workspace contains a metering key literal ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | suite assertion over the tree |
 | Every `llm:` route reaches the read ([#1659](https://github.com/praxis-proxy/praxis/issues/1659)) | load-validation tests: `global.rate_limits` covers two routes; a route that drops the plugin with `replace_inherited: true` is refused, naming it |
-| An unbudgeted model cannot be minted ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | load-validation test: a wildcard `llm:` selector is refused with budget admission configured; host-side: `llm.require_route: false` is refused, and an unmatched model is denied |
+| An unbudgeted model cannot be minted ([#1658](https://github.com/praxis-proxy/praxis/issues/1658)) | load-validation tests with budget admission configured: `llm: "*"`, `llm: "gpt-*"`, `llm: "gpt-4?"` and a name list containing `"gpt-*"` are each refused, while explicit names, single or listed, load; host-side: `llm.require_route: false` is refused, and an unmatched model is denied |
 | The event carries the exact values the read used ([#1658](https://github.com/praxis-proxy/praxis/issues/1658), [#1670](https://github.com/praxis-proxy/praxis/issues/1670)) | continuity test: the values reported at `ratelimit.llm_output` equal the ones read, including candidate-list and metadata-sourced subjects; a denial writes no state; a second output dispatch finds none; the plugin registers both hooks whatever its `hooks:` list says |
 | Group and organization sources resolve ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | binding-resolution unit tests + integration case against the scripted IdP |
-| A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization` |
+| A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization`: the record reaches `ratelimit.llm_input` and the organization key is read; until a carry-over mechanism exists, a `metadata.` source is refused at load |
 | A typo'd source or an uncovered capability fails the load | validation tests naming the entry; the default `group` source without `read_teams` is refused |
 | Subjects reach the crate as the ADR expects | unit test: a user, two groups and an organization become four subjects; an absent organization adds none; groups pass unqualified and the crate's keys carry `{org}/{group}` |
-| Groups cannot collide across organizations | unit test: a group named `b/c` with organization `a` is not sent and is counted; group `c` with organization `b` still reads under the crate's `b/c` key |
+| Groups cannot collide across organizations | unit tests: a group named `b/c` with organization `a` denies with `budget.group_rejected`, counted; so does a group with a control character; group `c` with organization `b` still reads under the crate's `b/c` key |
 | The group cap holds | unit test: `max + 1` groups deny with `budget.too_many_groups`, counted; `max` groups read normally |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | A document configuring budget enforcement without a tenant section fails validation ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | load-validation test |
@@ -756,8 +777,8 @@ The parts land in this order; each is reviewable on its own.
 
 1. **Separators in group names.** Two characters are ambiguous today. A
    `/` collides across organizations in the crate's group keys, which
-   treat a name containing `/` as already qualified; the plugin rejects
-   such groups. A `,` forges an extra group in the comma-separated
+   treat a name containing `/` as already qualified; the plugin denies a
+   request carrying one. A `,` forges an extra group in the comma-separated
    `X-MaaS-Group` header; the projection rejects such groups. Rejecting
    on our side only is a workaround: should the metering service and the
    crate agree on an unambiguous encoding instead — escaping `/` in a
