@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use bytes::Bytes;
-use praxis_policy_apl_cmf::constants::BAG_HTTP_REQUEST_HEADERS_PREFIX;
+use praxis_policy_apl_cmf::constants::{
+    BAG_HTTP_AUTHORIZATION_CREDENTIALS, BAG_HTTP_REQUEST_HEADERS_PREFIX,
+};
 use praxis_policy_apl_cmf::{BagBuilder, capability_namespaces, known_read_capabilities};
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::Extensions;
@@ -519,8 +521,11 @@ impl ReferenceUse {
     }
 }
 
+/// Whether `reference` reads a credential. `http.authorization.credentials` is
+/// the `Authorization` header's credential, so it counts as the header does.
 pub(crate) fn is_credential_reference(reference: &str) -> bool {
     reference.starts_with("raw_credentials.")
+        || reference == BAG_HTTP_AUTHORIZATION_CREDENTIALS
         || reference
             .strip_prefix(BAG_HTTP_REQUEST_HEADERS_PREFIX)
             .is_some_and(|header| {
@@ -1134,17 +1139,18 @@ mod tests {
 
     #[test]
     fn credential_headers_require_the_credential_gates() {
-        for header in [
-            "authorization",
-            "cookie",
-            "proxy-authorization",
-            "x-api-key",
-            "X-API-Key",
+        for reference in [
+            "http.request_headers.authorization",
+            "http.request_headers.cookie",
+            "http.request_headers.proxy-authorization",
+            "http.request_headers.x-api-key",
+            "http.request_headers.X-API-Key",
+            "http.authorization.credentials",
         ] {
             let request = config(json!({
                 "method": "GET",
                 "url": "https://metadata.example",
-                "query": {"t": format!("{{http.request_headers.{header}}}")}
+                "query": {"t": format!("{{{reference}}}")}
             }));
             let capabilities = caps(&["perform_http", "read_headers"]);
 
@@ -1152,7 +1158,7 @@ mod tests {
                 .expect_err("read_headers alone must not release a credential header");
             assert!(
                 error.contains("allow_credential_interpolation"),
-                "{header}: {error}"
+                "{reference}: {error}"
             );
             let compiled = CompiledRequest::compile(
                 &request,
@@ -1163,7 +1169,7 @@ mod tests {
             .expect("all credential gates are present");
             assert!(
                 compiled.uses_credential_interpolation(),
-                "{header} must be marked for audit"
+                "{reference} must be marked for audit"
             );
         }
 
@@ -1177,6 +1183,20 @@ mod tests {
         )
         .expect("an ordinary header needs only read_headers");
         assert!(!ordinary.uses_credential_interpolation());
+
+        let scheme = compile(
+            json!({
+                "method": "GET",
+                "url": "https://metadata.example",
+                "query": {"t": "{http.authorization.scheme}"}
+            }),
+            &["perform_http", "read_headers"],
+        )
+        .expect("the scheme carries no credential, so it needs only read_headers");
+        assert!(
+            !scheme.uses_credential_interpolation(),
+            "the scheme is not marked as a credential"
+        );
     }
 
     #[test]

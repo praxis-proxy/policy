@@ -126,9 +126,10 @@ encodes each destination in its own context, rejects empty and dot segments and
 explicit. Each protected template reference requires its matching read
 capability; `meta.*` is unrestricted. Credential interpolation additionally
 requires the source capability, `allow_credential_interpolation: true`, and the
-exact target in `credential_fields`. It covers `raw_credentials.*` and the
+exact target in `credential_fields`. It covers `raw_credentials.*`, the
 inbound `Authorization`, `Cookie`, `Proxy-Authorization`, and `X-API-Key`
-headers. A source cannot see which other headers or query parameters the
+headers, and `http.authorization.credentials`, the `Authorization` header's
+credential without its scheme. A source cannot see which other headers or query parameters the
 deployment authenticates with, so `read_headers` and `read_query` alone release
 those; do not template them.
 

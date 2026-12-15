@@ -487,6 +487,10 @@ mod tests {
                 "carries a credential",
             ),
             (
+                json!({"key": ["meta.entity_name", "http.authorization.credentials"]}),
+                "carries a credential",
+            ),
+            (
                 json!({"key": ["meta.entity_name", "http.request_headers.x-team"]}),
                 "read_headers",
             ),
