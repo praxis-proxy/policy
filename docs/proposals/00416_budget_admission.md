@@ -277,7 +277,8 @@ The hook runs **once per request**. A Praxis retry of the upstream call
 does not run it again, so retries reuse the request's decision — the same
 holds for native limits at this hook. The ADR's accounting unit is the
 upstream call; the usage event still reports each attempt, and the read
-admits the request as a whole.
+admits the request as a whole. This departs from the umbrella's
+"re-read per upstream call" — open question 5.
 
 The plugin is selected like any limiter, through `rate_limits:`, where
 the list order is the evaluation order:
@@ -787,6 +788,20 @@ The parts land in this order; each is reviewable on its own.
    accounted event for each (subject, resource) pair, a budget created
    with no capacity admits each pair's first request — the ADR's
    first-contact window applied to a budget meant to admit nothing.
+5. **Admission per request, not per attempt.** The umbrella's decisions
+   ([#1656](https://github.com/praxis-proxy/praxis/issues/1656)) say
+   "re-read per upstream call, before dispatch", and
+   [#1675](https://github.com/praxis-proxy/praxis/issues/1675) asks for N
+   reads for N upstream calls. `ratelimit.llm_input` runs once per request:
+   a Praxis retry reuses the request's decision. Re-reading on every retry
+   would mean Praxis re-dispatching the hook per attempt, which re-runs
+   every limiter in `rate_limits:` — native request limits would then count
+   retries too — so it is not a change this plugin can make alone. The
+   practical gap is small: a flag changes only once the accounting
+   pipeline catches up, so it rarely flips between immediate retries, and
+   failed attempts rarely consume tokens. Is once per request acceptable
+   for v1, or should Praxis dispatch the rate-limit hooks per attempt —
+   and if so, should native limits opt out of the re-dispatch?
 
 [adr]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md
 [adr-contract]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#admission-contract
