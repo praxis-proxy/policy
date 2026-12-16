@@ -216,14 +216,17 @@ resolver runs, so they never see an identity.
 
 A condition can also be a CEL expression, written as a map:
 
-<!-- validate: fragment -->
 ```yaml
+plugins:
+  - name: maas-key-header
+    kind: identity/api-key           # configured as in Recipe 15
+    hooks: [identity.resolve]
 global:
   pdp:
     - kind: cel                      # needed for any `when: { cel: ... }`
-authentication:
-  - when: { cel: "'x-api-key' in http.request_headers && !('authorization' in http.request_headers)" }
-    do: [maas-key-header]
+  authentication:
+    - when: { cel: "'x-api-key' in http.request_headers && !('authorization' in http.request_headers)" }
+      do: [maas-key-header]
 ```
 
 - **It reads only `http`**, as an APL condition reads only request

@@ -165,6 +165,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `praxis-policy-core` depends on `praxis-policy-apl-core`.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Breaking: a mixed-case header name in APL fails the load.** Header names
+  are lowercase in the attribute bag whatever case the request sent, so a path
+  such as `http.request_headers['X-Api-Key']` or
+  `http.request_headers.Authorization` never matched: it read as absent. Such a
+  rule used to load, and a negated check like `!exists(...)` on it held for
+  every request. It is now a load error in `authorization:`, `when:` and
+  `authentication:` alike, for request and response headers. Write the name in
+  lowercase: `http.request_headers['x-api-key']`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **Breaking: `resolve_identity_plugins_for_route` is now
   `identity_resolvers_named_by_route`.** It lists every resolver a route's
   `authentication:` entries name, including those in `when:` steps and
