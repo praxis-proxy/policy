@@ -450,7 +450,10 @@ impl MetadataHttp {
         };
         tokio::time::timeout_at(deadline, self.fetch(extensions))
             .await
-            .unwrap_or_else(|_elapsed| {
+            .ok()
+            // The evaluation can finish in the same poll that crosses the deadline.
+            .filter(|evaluation| evaluation.result.is_err() || Instant::now() < deadline)
+            .unwrap_or_else(|| {
                 tracing::debug!(
                     target: "praxis_policy::metadata_callout",
                     instance = %self.config.name,
