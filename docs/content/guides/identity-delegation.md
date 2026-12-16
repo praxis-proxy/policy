@@ -216,11 +216,25 @@ resolver runs, so they never see an identity.
 
 A condition can also be a CEL expression, written as a map:
 
+<!-- evaluate: cel-authentication-condition -->
 ```yaml
 plugins:
-  - name: maas-key-header
-    kind: identity/api-key           # configured as in Recipe 15
+  - name: maas-key-header            # as in Recipe 15
+    kind: identity/api-key
     hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      credential:
+        kind: header
+        name: x-api-key
+      provider:
+        kind: http
+        url: "https://maas-api.example.com/internal/v1/api-keys/validate"
+        timeout_secs: 5
+      record_map:
+        subject:
+          id: username
+          roles: groups
 global:
   pdp:
     - kind: cel                      # needed for any `when: { cel: ... }`

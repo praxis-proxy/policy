@@ -84,7 +84,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   string prefix against a string literal. The bag gains
   `http.authorization.scheme` (lowercased) and
   `http.authorization.credentials`, split the way a resolver's `prefix:`
-  splits the header, under `read_headers`; PDP diagnostics redact both.
+  splits the header, under `read_headers`; PDP diagnostics redact both. A
+  value with no space, such as a bare API key, is all credentials and sets no
+  scheme, so a lone `Negotiate` does not match `scheme == 'negotiate'`.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
 - **Conditional authentication.** An `authentication:` entry can be a
@@ -327,7 +329,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Route cache after a reload.** A request that resolved its route against
   the configuration a reload had just replaced could cache what it built after
   the reload cleared the cache, so later requests ran the old load's plugins
-  until the next clear. It is no longer cached.
+  until the next clear. It is no longer cached, and each cached entry records
+  the configuration it was built from, so a request still on the old one
+  rebuilds rather than reading what the new one cached, and the reverse.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Overlapping config loads.** Two loads running at once could publish in
+  between one load's snapshot and its visitor walk, so APL compiled that load's
+  routes against the other load's decision points, plugins or session store.
+  Loads now take turns, each holding until its walk finishes.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
 ## [0.8.0] - 2026-12-04
