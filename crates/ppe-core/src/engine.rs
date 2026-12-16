@@ -5516,7 +5516,8 @@ impl PolicyEngine {
                 AuthenticationEntry::FirstApplicable(group) => {
                     let mut branches = Vec::with_capacity(group.branches.len());
                     for branch in &group.branches {
-                        let run = Self::branch_entries(entries, &branch.run);
+                        let run = Self::branch_entries(entries, &branch.run)
+                            .and_then(Self::sequential_branch);
                         branches.push(PlanBranch::new(
                             branch.id.clone(),
                             branch.condition.clone(),
@@ -5542,6 +5543,29 @@ impl PolicyEngine {
             .map(|step| config::resolved_step(&step.name, step.config_override.as_ref()))
             .collect();
         self.resolved_entries(snapshot, entries, &resolved).await
+    }
+
+    /// `run`, unless a resolver runs in a mode a branch's resolvers may not.
+    /// Load refuses that mode; a handler registered since can still bring it.
+    fn sequential_branch(
+        run: Vec<crate::identity::conditional::PlanStep>,
+    ) -> Result<Vec<crate::identity::conditional::PlanStep>, String> {
+        use crate::identity::conditional::PlanStep;
+        use crate::plugin::PluginMode;
+
+        let invalid = run.iter().find_map(|step| {
+            let (PlanStep::Ready(entry) | PlanStep::Override { base: entry, .. }) = step;
+            let mode = entry.plugin_ref.mode();
+            (!matches!(mode, PluginMode::Sequential | PluginMode::Disabled))
+                .then(|| (entry.plugin_ref.name().to_owned(), mode))
+        });
+        match invalid {
+            Some((name, mode)) => Err(format!(
+                "resolver `{name}` runs in mode `{mode}`, and a branch's resolvers must run \
+                 `sequential`"
+            )),
+            None => Ok(run),
+        }
     }
 
     /// The steps for a `first_applicable:` branch or a `when:` step, or why it

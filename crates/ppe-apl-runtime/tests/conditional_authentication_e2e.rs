@@ -1102,6 +1102,48 @@ async fn a_transform_handler_registered_beside_a_group_is_denied() {
     assert!(ran(&ledger).is_empty(), "no resolver runs");
 }
 
+/// Load requires a branch's resolvers to run `sequential`; a handler
+/// registered afterwards in another mode makes only its branch unavailable.
+#[tokio::test]
+async fn a_branch_resolver_registered_in_audit_mode_is_unavailable() {
+    let (mgr, ledger) = engine(&keyed_or_fallback("header-key")).await;
+    let mut cfg = mgr
+        .unregister("header-key")
+        .expect("the resolver was registered")
+        .trusted_config()
+        .clone();
+    cfg.mode = praxis_policy_core::plugin::PluginMode::Audit;
+    mgr.register_handler::<IdentityHook, _>(
+        Arc::new(ScriptedResolver {
+            cfg: cfg.clone(),
+            ledger: Arc::clone(&ledger),
+        }),
+        cfg,
+    )
+    .expect("the handler registers");
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("resolver `header-key` runs in mode `audit`"),
+        "{:?}",
+        result.violation
+    );
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "the other branch still runs"
+    );
+}
+
 #[tokio::test]
 async fn a_transform_resolver_in_a_list_without_a_group_still_loads() {
     let (mgr, _ledger) = engine(&keyed_when_then_fallback("shaping-key")).await;
