@@ -28,7 +28,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `PipelineResult::credential_plan`, which a host passes to the new
   `PolicyEngine::bind_credential` once it has routed. The caller's
   `authorization` and `x-api-key` never travel with a bound credential. Load
-  warns when a static `present:` key on another header would travel with it.
+  warns when a static `present:` key on another header would travel with it,
+  and when a literal `allow_credentials` name is in no `credential.allow` on
+  the route.
 
 - **`credential.bind` hook.** `credential_bind:` lists plugins to ask once the
   provider is known, on `global:`, entity defaults, groups and routes. They see

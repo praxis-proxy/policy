@@ -1475,6 +1475,17 @@ impl ConfigVisitor for AplConfigVisitor {
             }
             let assertion_layer_refs: Vec<&AssertionsConfig> = assertion_layers.iter().collect();
             validate_assertion_fetch_reachability(&route_key, &assertion_layer_refs, &effective)?;
+            let unreachable = credentials_outside_allow(&assertion_layer_refs, &effective);
+            if !unreachable.is_empty() {
+                tracing::warn!(
+                    alarm = "restrict_credentials_outside_allow",
+                    route = %route_key,
+                    names = ?unreachable,
+                    "this route's `restrict.allow_credentials` names credentials no \
+                     `credential.allow` on the route lists, so a request narrowed to them is \
+                     refused with `credential.reference_not_allowed`. Check the names for a typo",
+                );
+            }
 
             // Load-time lint, once per route: flag any APL `plugins:`
             // override declared for a plugin that no policy / delegate step
@@ -1704,6 +1715,33 @@ fn validate_assertion_fetch_reachability(
         }
     }
     Ok(())
+}
+
+/// The literal `restrict.allow_credentials` names that no layer's
+/// `credential.allow` lists.
+///
+/// The route's allowed set is a subset of the union read here, so a name
+/// reported is never selectable. A name in the union may still fall outside
+/// the narrowed set; the request is then refused at runtime, not warned about.
+fn credentials_outside_allow(
+    layers: &[&AssertionsConfig],
+    effective: &CompiledRoute,
+) -> Vec<String> {
+    let literals = effective.literal_credential_names();
+    if literals.is_empty() {
+        return Vec::new();
+    }
+    let allowed: HashSet<&str> = layers
+        .iter()
+        .filter_map(|assertions| Direction::Request.block_of(assertions))
+        .filter_map(|block| block.credential.as_ref()?.allow.as_ref())
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    literals
+        .into_iter()
+        .filter(|name| !allowed.contains(name.as_str()))
+        .collect()
 }
 
 /// Resolve the header layering needed for fetch reachability validation.
@@ -2509,6 +2547,55 @@ mod tests {
             apl_subblock(&v).is_none(),
             "`apl:` is no longer a key the block is built from"
         );
+    }
+
+    /// Assertions layers as `global` and the route would write them.
+    fn credential_layers() -> Vec<super::AssertionsConfig> {
+        let global = "request:\n  credential:\n    mapping:\n      - ref: { kubernetes_secret: \
+                      { name: openai-provider, namespace: grid, key: token } }\n        secret: \
+                      openai_default\n        clusters: [openai]\n        present: bearer\n";
+        let route = "request:\n  credential: { allow: [openai_default, openai_daybreak] }\n";
+        [global, route]
+            .into_iter()
+            .map(|text| serde_yaml::from_str(text).expect("an assertions block"))
+            .collect()
+    }
+
+    fn narrowing(steps: &str) -> CompiledRoute {
+        let block = yaml(&format!("authorization:\n  pre_invocation:\n{steps}"));
+        super::compile_policy_block_value("test", &block).expect("compiles")
+    }
+
+    /// A literal name no `allow:` lists is reported; listed names and
+    /// references are not.
+    #[test]
+    fn a_literal_credential_outside_every_allow_is_reported() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let route = narrowing(
+            "    - restrict: { allow_credentials: [openai_default, openai_daybrake] }\n\
+             \x20   - restrict: { allow_credentials: metadata.entitlement.alias }\n",
+        );
+
+        let outside = super::credentials_outside_allow(&refs, &route);
+
+        assert_eq!(outside, ["openai_daybrake"]);
+    }
+
+    /// Nested under `when:`, a literal is still read; a route with no literal
+    /// set reports nothing.
+    #[test]
+    fn credential_literals_are_read_through_nesting() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let nested = narrowing(
+            "    - when: \"subject.id == 'a'\"\n      do:\n        - restrict: { \
+             allow_credentials: [openai_daybreak, nope] }\n",
+        );
+        let plain = narrowing("    - allow\n");
+
+        assert_eq!(super::credentials_outside_allow(&refs, &nested), ["nope"]);
+        assert!(super::credentials_outside_allow(&refs, &plain).is_empty());
     }
 
     #[test]

@@ -144,6 +144,11 @@ refuses every provider that needs a credential. A provider that needs none
 still proceeds on a route with `allow_uncredentialed: true`. It belongs under `pre_invocation:`; under `post_invocation:` it fails
 the load.
 
+A literal name that no `credential.allow` on the route lists logs a load
+warning, `restrict_credentials_outside_allow`, because every request narrowed to
+it is refused with `credential.reference_not_allowed`. A reference is resolved
+per request and is not checked.
+
 ## Gating happens at the composition layer
 
 `restrict` has no `when:` field of its own. Whether it fires is handled by APL's
