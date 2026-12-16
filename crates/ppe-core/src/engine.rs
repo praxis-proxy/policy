@@ -13408,6 +13408,9 @@ groups:
             started: AtomicBool,
             second: Mutex<Option<std::thread::JoinHandle<()>>>,
             unchanged: Mutex<Option<bool>>,
+            /// Read while the first load holds the lock, since the second
+            /// load may publish as soon as the first returns.
+            first: Mutex<Option<u64>>,
         }
         impl ConfigVisitor for Racer {
             fn name(&self) -> &str {
@@ -13422,6 +13425,7 @@ groups:
                     return Ok(());
                 }
                 let published = mgr.config_generation();
+                *self.first.lock().unwrap() = Some(published);
                 let loader = Arc::clone(mgr);
                 *self.second.lock().unwrap() = Some(std::thread::spawn(move || {
                     loader
@@ -13445,7 +13449,6 @@ groups:
         mgr.register_visitor(racer.clone());
         mgr.load_config_yaml(CONFIG)
             .expect("the first load succeeds");
-        let published = mgr.config_generation();
 
         racer
             .second
@@ -13460,6 +13463,11 @@ groups:
             Some(true),
             "no other load published while the walk read the snapshot"
         );
+        let published = racer
+            .first
+            .lock()
+            .unwrap()
+            .expect("the walk read a generation");
         assert!(
             mgr.config_generation() > published,
             "the second load published after the walk"
