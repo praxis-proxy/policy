@@ -39,6 +39,12 @@ use crate::attributes::{AttributeBag, AttributeValue};
 /// and `custom` union), never widen it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CandidateConstraint {
+    /// The declared secrets the request may bind as its routed credential.
+    /// Narrows the engine's credential plan and never reaches the router.
+    /// `None` = no credential narrowing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_credentials: Option<Vec<String>>,
+
     /// Candidate `model` label must be in this set (glob-matched, e.g.
     /// `"anthropic/claude-sonnet-*"`). `None` = no model allow-list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,12 +95,17 @@ impl CandidateConstraint {
     /// The evaluator skips emitting an all-empty constraint, and it's a
     /// useful guard in tests.
     pub fn is_empty(&self) -> bool {
-        self.allow_models.is_none()
+        self.allow_credentials.is_none() && !self.restricts_candidates()
+    }
+
+    /// True when a field the host's router evaluates is set.
+    pub fn restricts_candidates(&self) -> bool {
+        !(self.allow_models.is_none()
             && self.deny_models.is_empty()
             && self.allow_regions.is_none()
             && self.allow_sites.is_none()
             && self.max_cost_tier.is_none()
-            && self.custom.is_empty()
+            && self.custom.is_empty())
     }
 }
 
@@ -202,6 +213,10 @@ pub struct RestrictResolveError {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RestrictSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Only these declared secrets may be bound as the routed credential. An
+    /// empty set allows none.
+    pub allow_credentials: Option<StringSetSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Only these models qualify. An empty set qualifies none.
     pub allow_models: Option<StringSetSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,7 +243,8 @@ impl RestrictSpec {
     /// True when no constraint field is set. The parser rejects an empty
     /// `restrict:` on this (`on_empty` alone constrains nothing).
     pub fn is_empty(&self) -> bool {
-        self.allow_models.is_none()
+        self.allow_credentials.is_none()
+            && self.allow_models.is_none()
             && self.deny_models.is_none()
             && self.allow_regions.is_none()
             && self.allow_sites.is_none()
@@ -242,9 +258,11 @@ impl RestrictSpec {
     /// resolved.
     ///
     /// The two list kinds fail closed in opposite directions:
-    /// * **Allow-lists** (`allow_models` / `allow_regions` / `allow_sites`):
-    ///   an unresolvable reference resolves to the empty set (`Some([])`),
-    ///   which qualifies no candidate. The host's `on_empty` then decides.
+    /// * **Allow-lists** (`allow_models` / `allow_regions` / `allow_sites` /
+    ///   `allow_credentials`): an unresolvable reference resolves to the empty
+    ///   set (`Some([])`), which qualifies no candidate. The host's `on_empty`
+    ///   then decides, except for `allow_credentials`, where the engine refuses
+    ///   every credential.
     /// * **Deny-lists** (`deny_models`): an unresolvable reference is an
     ///   integrity failure — a deny-list has no "empty = deny everything"
     ///   value, so we cannot safely route with an unknown one. Returns `Err`
@@ -261,6 +279,10 @@ impl RestrictSpec {
         // collapses to `Some([])`, preserving the pre-reference behavior.
         let allow_models = self
             .allow_models
+            .as_ref()
+            .map(|s| s.resolve(bag).unwrap_or_default());
+        let allow_credentials = self
+            .allow_credentials
             .as_ref()
             .map(|s| s.resolve(bag).unwrap_or_default());
         let allow_regions = self
@@ -295,6 +317,7 @@ impl RestrictSpec {
         };
 
         Ok(CandidateConstraint {
+            allow_credentials,
             allow_models,
             deny_models,
             allow_regions,
@@ -334,6 +357,7 @@ mod tests {
     fn candidate_constraint_is_empty_covers_every_field() {
         // No `..`: adding a field breaks this until it's accounted for.
         let CandidateConstraint {
+            allow_credentials,
             allow_models,
             deny_models,
             allow_regions,
@@ -342,6 +366,7 @@ mod tests {
             custom,
             on_empty: _, // `on_empty` alone never makes a constraint non-empty
         } = CandidateConstraint::default();
+        assert!(allow_credentials.is_none());
         assert!(allow_models.is_none());
         assert!(deny_models.is_empty());
         assert!(allow_regions.is_none());
@@ -351,7 +376,11 @@ mod tests {
         assert!(CandidateConstraint::default().is_empty());
 
         // Setting any single constraint-bearing field flips `is_empty()`.
-        let each: [CandidateConstraint; 6] = [
+        let each: [CandidateConstraint; 7] = [
+            CandidateConstraint {
+                allow_credentials: Some(vec![]),
+                ..Default::default()
+            },
             CandidateConstraint {
                 allow_models: Some(vec![]),
                 ..Default::default()
@@ -397,6 +426,7 @@ mod tests {
     )]
     fn restrict_spec_is_empty_covers_every_field() {
         let RestrictSpec {
+            allow_credentials,
             allow_models,
             deny_models,
             allow_regions,
@@ -405,6 +435,7 @@ mod tests {
             custom,
             on_empty: _,
         } = RestrictSpec::default();
+        assert!(allow_credentials.is_none());
         assert!(allow_models.is_none());
         assert!(deny_models.is_none());
         assert!(allow_regions.is_none());
@@ -414,7 +445,11 @@ mod tests {
         assert!(RestrictSpec::default().is_empty());
 
         let lit = |s: &str| Some(StringSetSpec::Literal(vec![s.to_owned()]));
-        let each: [RestrictSpec; 6] = [
+        let each: [RestrictSpec; 7] = [
+            RestrictSpec {
+                allow_credentials: lit("openai"),
+                ..Default::default()
+            },
             RestrictSpec {
                 allow_models: lit("m"),
                 ..Default::default()

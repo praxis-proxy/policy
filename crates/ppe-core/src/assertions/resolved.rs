@@ -8,7 +8,8 @@
 // so neither sees the layering.
 
 use super::AssertionLevel;
-use super::config::{Encoding, OnMissing, StripPattern};
+use super::config::{CALLER_CREDENTIAL_HEADERS, Encoding, OnMissing, Presentation, StripPattern};
+use super::credential::ResolvedCredential;
 use super::source::SourcePath;
 
 /// An entry's source, with its slot paths parsed.
@@ -75,6 +76,9 @@ pub struct ResolvedHeader {
     /// Whether this exact entry acknowledged a credential-bearing target.
     pub allow_credential_target: bool,
 
+    /// How a declared secret is written into the header.
+    pub present: Option<Presentation>,
+
     /// The level that declared this entry, as a diagnostic names it.
     pub declared_in: String,
 
@@ -90,6 +94,10 @@ pub struct ResolvedHeader {
 /// One direction's accumulated contract.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContract {
+    /// The routed provider credential, when the route opted in to one. Its
+    /// caller headers are already in [`Self::strip`].
+    pub credential: Option<ResolvedCredential>,
+
     /// The headers to assert, in the order the levels contributed them. A
     /// repeated name keeps its first position and takes the later level's
     /// entry whole.
@@ -100,13 +108,38 @@ pub struct ResolvedContract {
 }
 
 impl ResolvedContract {
+    /// Strip the caller's own credentials when an entry presents a declared
+    /// secret, so the upstream never receives both.
+    ///
+    /// Run after accumulation: an entry a later level replaced contributes
+    /// nothing.
+    pub(crate) fn strip_caller_credentials_beside_presented(&mut self) {
+        if self.headers.iter().any(|header| header.present.is_some()) {
+            for name in CALLER_CREDENTIAL_HEADERS {
+                self.add_strip(&StripPattern::new(name));
+            }
+        }
+    }
+
+    /// Add a removal pattern unless one with the same folded spelling is held.
+    pub(crate) fn add_strip(&mut self, pattern: &StripPattern) {
+        let folded = pattern.as_str().to_lowercase();
+        if !self
+            .strip
+            .iter()
+            .any(|held| held.as_str().to_lowercase() == folded)
+        {
+            self.strip.push(pattern.clone());
+        }
+    }
+
     /// Whether the contract asserts nothing and removes nothing beyond it.
     ///
     /// An empty contract is not the same as no contract: a level can clear
     /// what it inherited and contribute nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.headers.is_empty() && self.strip.is_empty()
+        self.headers.is_empty() && self.strip.is_empty() && self.credential.is_none()
     }
 
     /// Whether a wire header is removed before injection.

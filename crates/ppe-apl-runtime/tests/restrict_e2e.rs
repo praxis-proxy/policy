@@ -26,7 +26,7 @@ use praxis_policy_core::cmf::enums::Role;
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::extensions::{
-    CandidateConstraintExtension, Extensions, MetaExtension, OnEmpty,
+    CandidateConstraintExtension, CredentialConstraintExtension, Extensions, MetaExtension, OnEmpty,
 };
 
 use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
@@ -250,4 +250,78 @@ routes:
     regions.sort();
     assert_eq!(regions, vec!["eu".to_owned(), "us".to_owned()]);
     assert_eq!(c.deny_models, vec!["openai/*".to_owned()]);
+}
+
+async fn infer(yaml: &str) -> Extensions {
+    let ext = Extensions {
+        meta: Some(Arc::new(meta_for_tool("infer"))),
+        ..Default::default()
+    };
+    let (result, _bg) = build_manager(yaml)
+        .await
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+        .await;
+    assert!(result.continue_processing, "{:?}", result.violation);
+    result.modified_extensions.unwrap_or_default()
+}
+
+#[tokio::test]
+async fn credential_restricts_intersect_outside_the_candidate_constraint() {
+    let merged = infer(
+        "
+engine_settings: { dispatch: policy }
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - restrict: { allow_credentials: [openai, anthropic] }
+        - restrict: { allow_credentials: [anthropic, other] }
+",
+    )
+    .await;
+    assert_eq!(
+        merged.credential_constraint.as_deref(),
+        Some(&CredentialConstraintExtension::new(["anthropic"]))
+    );
+    assert_eq!(
+        constraint(&merged),
+        None,
+        "the host's router has no say over credentials"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_restrict_leaves_another_restricts_on_empty_alone() {
+    let merged = infer(
+        "
+engine_settings: { dispatch: policy }
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - restrict: { allow_regions: [eu], on_empty: fallback }
+        - restrict: { allow_credentials: [openai] }
+",
+    )
+    .await;
+    let candidates = constraint(&merged).expect("the region restrict stands");
+    assert_eq!(candidates.on_empty, OnEmpty::Fallback);
+    assert!(merged.credential_constraint.is_some());
+}
+
+#[tokio::test]
+async fn a_credential_restrict_applies_only_where_its_condition_holds() {
+    let merged = infer(
+        "
+engine_settings: { dispatch: policy }
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - when: \"session.labels contains 'basic'\"
+          do: [{ restrict: { allow_credentials: [openai] } }]
+",
+    )
+    .await;
+    assert!(merged.credential_constraint.is_none());
 }

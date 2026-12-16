@@ -12,9 +12,12 @@
 // the code matches on, so the artifact cannot say one thing while the engine
 // enforces another.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use super::config::AssertionsConfig;
+use super::credential::{CredentialMapping, CredentialReference};
 use super::resolved::{ResolvedContract, ResolvedSource};
 use super::{Direction, floor, source};
 use crate::config::{
@@ -55,8 +58,70 @@ believe the network path, not because they can verify anything.
     render_exclusions(&mut out);
     render_floor(&mut out);
     render_levels(config, &mut out);
+    render_credential_tables(config, &mut out);
     render_contracts(config, &mut out);
     out
+}
+
+/// Every declared credential table, with the level that owns it, in level-name
+/// order.
+pub(crate) fn credential_tables(config: &PolicyConfig) -> Vec<(String, &[Arc<CredentialMapping>])> {
+    let mut tables: Vec<_> = declared_blocks(config)
+        .filter_map(|(level, block)| {
+            let rows = block
+                .request
+                .as_ref()?
+                .credential
+                .as_ref()?
+                .mapping
+                .as_ref()?;
+            Some((level, rows.as_slice()))
+        })
+        .collect();
+    tables.sort_by(|a, b| a.0.cmp(&b.0));
+    tables
+}
+
+/// The credential references each declared table translates.
+fn render_credential_tables(config: &PolicyConfig, out: &mut String) {
+    let tables = credential_tables(config);
+    if tables.is_empty() {
+        return;
+    }
+    out.push_str(
+        "Credential tables. A row binds nothing until a route opts in with allow:, and the
+  pairing of a reference with a secret is the operator's statement, which nothing verifies
+",
+    );
+    for (level, rows) in tables {
+        let _ = writeln!(out, "  {level}");
+        render_credential_rows(rows.iter(), out);
+    }
+    out.push('\n');
+}
+
+/// Rows grouped under the reference they share.
+fn render_credential_rows<'a>(
+    rows: impl Iterator<Item = &'a Arc<CredentialMapping>>,
+    out: &mut String,
+) {
+    let mut by_reference: BTreeMap<&CredentialReference, Vec<&CredentialMapping>> = BTreeMap::new();
+    for row in rows {
+        by_reference.entry(&row.reference).or_default().push(row);
+    }
+    for (reference, rows) in by_reference {
+        let _ = writeln!(out, "        {reference}");
+        for row in rows {
+            let clusters: Vec<&str> = row.clusters.iter().map(String::as_str).collect();
+            let _ = writeln!(
+                out,
+                "          secret.{} present: {} clusters: {}",
+                row.secret,
+                row.present,
+                clusters.join(", ")
+            );
+        }
+    }
 }
 
 /// Whether any level declares a block.
@@ -332,6 +397,20 @@ fn render_contract(
             out.push_str("        credential target explicitly allowed on this entry\n");
         }
     }
+    if let Some(credential) = &contract.credential {
+        let _ = writeln!(
+            out,
+            "      routed credential, bound after routing; table from {}",
+            credential.declared_in()
+        );
+        if credential.selectable().next().is_none() {
+            out.push_str("        (no row is allowed, so every required credential is refused)\n");
+        }
+        render_credential_rows(credential.selectable(), out);
+        if credential.allow_uncredentialed() {
+            out.push_str("        a routing decision requiring no credential may proceed\n");
+        }
+    }
     out.push_str("      removed before injection\n");
     if contract.headers.is_empty() {
         out.push_str("        (no entry target)\n");
@@ -390,8 +469,8 @@ fn render_replacements(config: &PolicyConfig, route: Option<&RouteEntry>, out: &
         if own {
             let _ = writeln!(
                 out,
-                "    {} sets replace_inherited: true, so the levels above contribute nothing to \
-                 it",
+                "    {} sets replace_inherited: true, so the levels above contribute no headers \
+                 or strip patterns to it; any routed credential stays in force",
                 direction.label()
             );
         }
@@ -434,6 +513,9 @@ fn encoding_note(header: &super::resolved::ResolvedHeader) -> String {
                 .unwrap_or_default()
                 .trim_matches('"')
         );
+    }
+    if let Some(present) = &header.present {
+        let _ = write!(note, " present: {present}");
     }
     if header.on_missing == super::config::OnMissing::Deny {
         note.push_str(" on_missing: deny");

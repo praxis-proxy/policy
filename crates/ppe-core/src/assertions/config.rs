@@ -14,9 +14,23 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{Direction, floor, source::SourcePath};
+use super::{Direction, credential::CredentialBlock, floor, source::SourcePath};
 use crate::config::{ConfigScope, Pattern, unknown_keys_in, unknown_keys_message};
 use crate::secrets::SecretsConfig;
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// The header an API-key presentation writes when none is named.
+pub(crate) const API_KEY_HEADER: &str = "x-api-key";
+
+/// The header a bearer presentation writes.
+pub(crate) const BEARER_HEADER: &str = "authorization";
+
+/// The caller credential headers removed wherever a provider credential is
+/// presented.
+pub const CALLER_CREDENTIAL_HEADERS: [&str; 2] = [BEARER_HEADER, API_KEY_HEADER];
 
 /// What a request or response contract asserts and removes.
 ///
@@ -36,6 +50,10 @@ pub struct AssertionsConfig {
 /// One direction's contract: what to assert, and what to remove beyond it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DirectionBlock {
+    /// The routed provider credential, in the request direction only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialBlock>,
+
     /// The headers this level asserts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderEntry>,
@@ -46,6 +64,7 @@ pub struct DirectionBlock {
     pub strip: Vec<StripPattern>,
 
     /// Drop what accumulated from the levels above, for this direction only.
+    /// A routed credential is not dropped: levels may only narrow it.
     #[serde(default)]
     pub replace_inherited: bool,
 }
@@ -72,6 +91,118 @@ pub struct HeaderEntry {
     /// Explicit trust promotion for credential-bearing target names.
     #[serde(default)]
     pub allow_credential_target: bool,
+
+    /// How a declared secret is written into the header. Only a request entry
+    /// reading `from: secret.<name>` may carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub present: Option<Presentation>,
+}
+
+/// The header a credential is written to and the form it takes there.
+///
+/// Written as `bearer`, `api_key` for the default `x-api-key` header, or
+/// `{ api_key: <header> }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum Presentation {
+    /// `Authorization: Bearer <secret>`.
+    Bearer,
+
+    /// The secret alone, in the named header.
+    ApiKey(String),
+}
+
+impl Presentation {
+    /// Whether two presentations write the same header in the same form.
+    /// Header names compare case-insensitively.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bearer, Self::Bearer) => true,
+            (Self::ApiKey(a), Self::ApiKey(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Bearer, Self::ApiKey(_)) | (Self::ApiKey(_), Self::Bearer) => false,
+        }
+    }
+
+    /// The header this presentation writes, as configured.
+    #[must_use]
+    pub fn header(&self) -> &str {
+        match self {
+            Self::Bearer => BEARER_HEADER,
+            Self::ApiKey(header) => header,
+        }
+    }
+
+    /// The text written ahead of the secret.
+    pub(crate) fn prefix(&self) -> &'static str {
+        match self {
+            Self::Bearer => "Bearer ",
+            Self::ApiKey(_) => "",
+        }
+    }
+
+    /// Read a `present:` value. `where_` locates it for a diagnostic.
+    pub(crate) fn parse(raw: &serde_yaml::Value, where_: &str) -> Result<Self, String> {
+        const SHAPES: &str = "accepts `bearer`, `api_key`, or `{ api_key: <header> }`";
+        if let Some(name) = raw.as_str() {
+            return match name {
+                "bearer" => Ok(Self::Bearer),
+                "api_key" => Ok(Self::ApiKey(API_KEY_HEADER.to_owned())),
+                _ => Err(format!("{where_}: `present:` {SHAPES}")),
+            };
+        }
+        let Some(map) = raw.as_mapping() else {
+            return Err(format!("{where_}: `present:` {SHAPES}"));
+        };
+        let unknown = unknown_keys_in(ConfigScope::CredentialPresentation, map, &[]);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "{where_}: `present:` has {}",
+                unknown_keys_message(ConfigScope::CredentialPresentation, &unknown)
+            ));
+        }
+        let header = map
+            .get("api_key")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| format!("{where_}: `present:` {SHAPES}"))?;
+        if let Some(defect) = field_name_defect(header) {
+            return Err(format!("{where_}: `present:` header `{header}` {defect}"));
+        }
+        Ok(Self::ApiKey(header.to_owned()))
+    }
+
+    /// Refuse a target that cannot safely carry a credential.
+    pub(crate) fn check_target(&self, where_: &str) -> Result<(), String> {
+        let header = self.header();
+        // Legal in a header name, but a removal would read it as a wildcard.
+        if header.contains('*') {
+            return Err(format!(
+                "{where_}: `present:` header `{header}` must be one exact name, without `*`"
+            ));
+        }
+        if let Some(refused) = floor::presentation_refusal(header) {
+            return Err(format!(
+                "{where_}: `present:` cannot write `{header}`: {refused}"
+            ));
+        }
+        if matches!(self, Self::ApiKey(_)) && header.eq_ignore_ascii_case(BEARER_HEADER) {
+            return Err(format!(
+                "{where_}: `present:` cannot write `{header}` as an API key, which would send the \
+                 secret with no authentication scheme; use `present: bearer`"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Presentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer => f.write_str("bearer"),
+            Self::ApiKey(header) => write!(f, "api_key in {header}"),
+        }
+    }
 }
 
 /// An entry's source, as authored. Parsed at resolution rather than here so a
@@ -217,7 +348,8 @@ fn parse_direction(
     let label = direction.label();
     let Some(map) = raw.as_mapping() else {
         return Err(format!(
-            "`{label}` must be a mapping carrying `headers:`, `strip:`, or `replace_inherited:`"
+            "`{label}` must be a mapping carrying `headers:`, `strip:`, `credential:`, or \
+             `replace_inherited:`"
         ));
     };
     // Before either list is read, so a block with both a typo and a bad
@@ -270,7 +402,22 @@ fn parse_direction(
         },
     }
 
+    let credential = match map.get("credential") {
+        None => None,
+        Some(_) if direction == Direction::Response => {
+            return Err(format!(
+                "`{label}.credential` is not accepted; a provider credential is presented to the \
+                 upstream, never to the client"
+            ));
+        },
+        Some(value) => Some(CredentialBlock::parse(
+            value,
+            &format!("`{label}.credential`"),
+        )?),
+    };
+
     Ok(DirectionBlock {
+        credential,
         headers,
         strip,
         replace_inherited,
@@ -386,12 +533,21 @@ fn parse_entry(raw: &serde_yaml::Value, index: usize, label: &str) -> Result<Hea
         })?,
     };
 
+    let present = match map.get("present") {
+        None => None,
+        Some(value) => Some(Presentation::parse(
+            value,
+            &format!("`{label}` header `{name}`"),
+        )?),
+    };
+
     Ok(HeaderEntry {
         name: name.to_owned(),
         source,
         on_missing,
         encode,
         allow_credential_target,
+        present,
     })
 }
 
@@ -399,7 +555,7 @@ fn parse_entry(raw: &serde_yaml::Value, index: usize, label: &str) -> Result<Hea
 ///
 /// A name outside the token set cannot be emitted, so a config carrying one
 /// declares a projection that could never happen.
-fn field_name_defect(name: &str) -> Option<&'static str> {
+pub(crate) fn field_name_defect(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("is empty");
     }
@@ -498,6 +654,48 @@ fn validate_source(
     Ok(())
 }
 
+/// Check an entry's `present:` against its source, direction and target.
+fn validate_presentation(
+    entry: &HeaderEntry,
+    direction: Direction,
+    where_: &str,
+) -> Result<(), String> {
+    let Some(present) = entry.present.as_ref() else {
+        return Ok(());
+    };
+    if direction == Direction::Response {
+        return Err(format!(
+            "{where_}: `present:` is for the request direction only; a credential is presented to \
+             the upstream, never to the client"
+        ));
+    }
+    let reads_a_secret = matches!(
+        &entry.source,
+        AuthoredSource::From(path) if matches!(SourcePath::parse(path), Ok(SourcePath::Secret(_)))
+    );
+    if !reads_a_secret {
+        return Err(format!(
+            "{where_}: `present:` needs `from: secret.<name>`; only a declared secret is presented \
+             as a credential"
+        ));
+    }
+    if entry.encode.is_some() {
+        return Err(format!(
+            "{where_}: `encode:` cannot be set beside `present:`, which already decides the form"
+        ));
+    }
+    present.check_target(where_)?;
+    if !entry.name.eq_ignore_ascii_case(present.header()) {
+        return Err(format!(
+            "{where_}: `present:` writes `{}`, but the entry targets `{}`; the two must name the \
+             same header",
+            present.header(),
+            entry.name
+        ));
+    }
+    Ok(())
+}
+
 /// Check one direction's contract.
 fn validate_block(
     block: &DirectionBlock,
@@ -522,6 +720,12 @@ fn validate_block(
             ));
         }
         targeted.push(lower.clone());
+
+        validate_presentation(
+            entry,
+            direction,
+            &format!("{level}: `{label}` header `{}`", entry.name),
+        )?;
 
         if direction == Direction::Response && lower == "proxy-authorization" {
             return Err(format!(
@@ -617,6 +821,10 @@ fn validate_block(
                 }
             },
         }
+    }
+
+    if let Some(credential) = &block.credential {
+        credential.validate(&format!("{level}: `{label}.credential`"), secrets)?;
     }
 
     // `strip:` removes headers the engine did not originate and cannot
@@ -808,6 +1016,139 @@ global:
             "    request:\n      headers:\n        - name: x-account\n          from: subject.id\n          allow_credential_target: true\n",
         ));
         assert!(refused.contains("target is not Authorization"), "{refused}");
+    }
+
+    fn presenting(name: &str, extra: &str, present: &str) -> String {
+        with_secret(&format!(
+            "    request:
+      headers:
+        - name: {name}
+          from: secret.legacy_api_key
+          present: {present}
+{extra}"
+        ))
+    }
+
+    const ACKNOWLEDGED: &str = "          allow_credential_target: true\n";
+
+    #[test]
+    fn a_secret_entry_loads_with_each_presentation() {
+        for (name, extra, present, expected) in [
+            (
+                "Authorization",
+                ACKNOWLEDGED,
+                "bearer",
+                Presentation::Bearer,
+            ),
+            (
+                "x-api-key",
+                "",
+                "api_key",
+                Presentation::ApiKey("x-api-key".to_owned()),
+            ),
+            (
+                "Api-Key",
+                "",
+                "{ api_key: api-key }",
+                Presentation::ApiKey("api-key".to_owned()),
+            ),
+        ] {
+            let config = load(&presenting(name, extra, present));
+            let request = config
+                .global
+                .assertions
+                .as_ref()
+                .and_then(|a| a.request.as_ref())
+                .expect("a request contract");
+            assert_eq!(request.headers[0].present, Some(expected), "{present}");
+        }
+    }
+
+    #[test]
+    fn a_presentation_needs_a_secret_source_toward_the_upstream() {
+        let refused = refuse(&global(
+            "    request:
+      headers:
+        - name: x-api-key
+          from: subject.id
+          present: api_key
+",
+        ));
+        assert!(
+            refused.contains("global") && refused.contains("x-api-key"),
+            "names the level and the header: {refused}"
+        );
+        assert!(refused.contains("from: secret.<name>"), "{refused}");
+
+        let refused = refuse(&with_secret(
+            "    response:
+      headers:
+        - name: x-api-key
+          from: secret.legacy_api_key
+          present: api_key
+",
+        ));
+        assert!(refused.contains("request direction only"), "{refused}");
+    }
+
+    #[test]
+    fn a_presentation_writes_the_header_its_entry_targets() {
+        for (name, present) in [
+            ("x-api-key", "bearer"),
+            ("x-account-key", "api_key"),
+            ("x-api-key", "{ api_key: api-key }"),
+        ] {
+            let refused = refuse(&presenting(name, "", present));
+            assert!(refused.contains("the same header"), "{present}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_presentation_refuses_targets_that_cannot_carry_a_credential() {
+        for name in [
+            "connection",
+            "Keep-Alive",
+            "te",
+            "trailer",
+            "upgrade",
+            "host",
+            "transfer-encoding",
+            "Proxy-Authorization",
+        ] {
+            let refused = refuse(&presenting(
+                name,
+                ACKNOWLEDGED,
+                &format!("{{ api_key: {name} }}"),
+            ));
+            assert!(refused.contains("cannot write"), "{name}: {refused}");
+        }
+        let refused = refuse(&presenting(
+            "Authorization",
+            ACKNOWLEDGED,
+            "{ api_key: Authorization }",
+        ));
+        assert!(refused.contains("present: bearer"), "{refused}");
+    }
+
+    #[test]
+    fn a_malformed_presentation_is_refused() {
+        for present in [
+            "basic",
+            "[bearer]",
+            "",
+            "{}",
+            "{ api_key: }",
+            "{ api_key: 'x key' }",
+        ] {
+            let refused = refuse(&presenting("x-api-key", "", present));
+            assert!(refused.contains("`present:`"), "{present}: {refused}");
+        }
+        let refused = refuse(&presenting(
+            "x-api-key",
+            "          encode: json\n",
+            "api_key",
+        ));
+        assert!(refused.contains("`encode:`"), "{refused}");
     }
 
     /// The flag is read per direction, so a level can replace what it inherits

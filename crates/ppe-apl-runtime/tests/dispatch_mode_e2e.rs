@@ -395,6 +395,41 @@ fn a_run_step_naming_a_revocation_only_plugin_fails_the_load() {
 }
 
 #[test]
+fn a_plugin_reached_only_by_a_credential_bind_step_passes_at_every_scope() {
+    for scope in [
+        "global:\n  credential_bind: [judge]\nroutes:\n  - tool: t\n",
+        "global:\n  defaults:\n    tool:\n      credential_bind: [judge]\nroutes:\n  - tool: t\n",
+        "groups:\n  g:\n    credential_bind: [judge]\nroutes:\n  - tool: t\n    groups: g\n",
+        "routes:\n  - tool: t\n    credential_bind: [judge]\n",
+    ] {
+        let yaml = format!(
+            "plugins:\n  - name: judge\n    kind: builtin\n    mode: concurrent\n    hooks: \
+             [credential.bind]\n{scope}"
+        );
+        let alarms = alarms_raised_by_loading(&yaml);
+        assert!(
+            !alarms.contains(&NARROWED.to_owned()),
+            "a credential_bind step covers the hook the plugin declares: {alarms:?}\n{yaml}"
+        );
+    }
+}
+
+#[test]
+fn a_run_step_naming_a_credential_bind_only_plugin_fails_the_load() {
+    let err = load_err(
+        "plugins:\n  - name: judge\n    kind: builtin\n    mode: concurrent\n    hooks: \
+         [credential.bind]\nroutes:\n  - tool: t\n    authorization:\n      pre_invocation:\n        \
+         - \"run(judge)\"\n",
+    );
+    for needle in ["routes.tool:t", "judge", "credential_bind:"] {
+        assert!(
+            err.contains(needle),
+            "the refusal must name `{needle}` and point at credential_bind: {err}"
+        );
+    }
+}
+
+#[test]
 fn a_run_step_naming_a_llm_input_plugin_fails_the_load() {
     let err = load_err(
         "plugins:\n  - name: model-limit\n    kind: builtin\n    hooks: \

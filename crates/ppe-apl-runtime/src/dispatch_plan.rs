@@ -795,6 +795,7 @@ fn field_op_runs_in_half(path: &str, request_half: bool) -> bool {
 
 fn restrict_uses_metadata(spec: &RestrictSpec) -> bool {
     [
+        spec.allow_credentials.as_ref(),
         spec.allow_models.as_ref(),
         spec.deny_models.as_ref(),
         spec.allow_regions.as_ref(),
@@ -1399,20 +1400,27 @@ mod cache_tests {
             "projection validation must collect operands under metadata-prefixed targets"
         );
 
-        let mut restrict_route = CompiledRoute::new("tool:restrict");
-        restrict_route.pre_invocation.push(Effect::Restrict {
-            spec: RestrictSpec {
-                allow_regions: Some(StringSetSpec::Ref(
-                    "metadata.account.allowed_regions".to_owned(),
-                )),
+        let reference = || Some(StringSetSpec::Ref("metadata.account.allowed".to_owned()));
+        for spec in [
+            RestrictSpec {
+                allow_regions: reference(),
                 on_empty: OnEmpty::Fallback,
                 ..RestrictSpec::default()
             },
-        });
-        assert!(
-            route_uses_metadata(&restrict_route, true, None),
-            "metadata-backed routing restrictions need the grant"
-        );
+            RestrictSpec {
+                allow_credentials: reference(),
+                ..RestrictSpec::default()
+            },
+        ] {
+            let mut restrict_route = CompiledRoute::new("tool:restrict");
+            restrict_route
+                .pre_invocation
+                .push(Effect::Restrict { spec });
+            assert!(
+                route_uses_metadata(&restrict_route, true, None),
+                "a metadata-backed restriction needs the grant"
+            );
+        }
 
         for (dialect, expression) in [
             (PdpDialect::Cel, "metadata.account.active == true"),

@@ -552,6 +552,7 @@ mod tests {
                 ("ratelimit.llm_input", INTERNAL),
                 ("ratelimit.llm_output", INTERNAL),
                 ("revocation.check", INTERNAL),
+                ("credential.bind", INTERNAL),
             ],
             "the revocation check points of the built-in hooks changed"
         );

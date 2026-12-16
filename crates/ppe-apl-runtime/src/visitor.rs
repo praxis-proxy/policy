@@ -85,6 +85,7 @@ use praxis_policy_core::cmf::constants::{
 use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
+use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
@@ -608,6 +609,12 @@ fn revocation_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
     step_list_names(yaml, "revocation")
 }
 
+/// The plugin names a `credential_bind:` block on a section lists, read the way
+/// `authentication:` is.
+fn credential_bind_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
+    step_list_names(yaml, "credential_bind")
+}
+
 /// The plugin names a step-list block under `key` lists.
 fn step_list_names(yaml: &serde_yaml::Value, key: &str) -> Vec<String> {
     let Some(block) = yaml.get(key) else {
@@ -646,12 +653,22 @@ fn is_revocation_hook(hook: &str) -> bool {
     hook == HOOK_REVOCATION_CHECK
 }
 
+/// Whether `hook` is the credential-bind hook.
+fn is_credential_bind_hook(hook: &str) -> bool {
+    hook == HOOK_CREDENTIAL_BIND
+}
+
 /// The step-list blocks whose plugins run at hooks no policy step installs
 /// under: the block's key, how an error names its hooks, and which hooks it
 /// owns.
-const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 2] = [
+const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 3] = [
     ("rate_limits", "rate-limit", is_rate_limit_hook),
     ("revocation", "revocation", is_revocation_hook),
+    (
+        "credential_bind",
+        "credential-bind",
+        is_credential_bind_hook,
+    ),
 ];
 
 /// Read-only baseline for APL predicates: enough to make
@@ -793,7 +810,7 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Tally the plugins a `rate_limits:` or `revocation:` block names, under
+    /// Tally the plugins one [`STEP_LIST_HOOK_FAMILIES`] block names, under
     /// the hooks of that block's family each declares. Those hooks are reached
     /// from the block, and no policy step installs under them.
     fn record_step_list_names(&self, names: &[String], owns_hook: fn(&str) -> bool) {
@@ -822,10 +839,9 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Refuse a `run(name)` step naming a plugin whose only hooks are rate-limit
-    /// hooks, or only the revocation hook. A policy step cannot dispatch one:
-    /// the plugin runs from its `rate_limits:` or `revocation:` block or not at
-    /// all.
+    /// Refuse a `run(name)` step naming a plugin whose only hooks belong to one
+    /// of [`STEP_LIST_HOOK_FAMILIES`]. A policy step cannot dispatch one: the
+    /// plugin runs from that family's block or not at all.
     fn reject_step_list_only_runs(
         &self,
         source: &str,
@@ -856,12 +872,13 @@ impl AplConfigVisitor {
         Ok(())
     }
 
-    /// Tally a section's structural lists: `authentication:`, `rate_limits:`
-    /// and `revocation:`.
+    /// Tally a section's structural lists: `authentication:`, `rate_limits:`,
+    /// `revocation:` and `credential_bind:`.
     fn record_structural_names(&self, yaml: &serde_yaml::Value) {
         self.record_authentication_names(&authentication_step_names(yaml));
         self.record_step_list_names(&rate_limit_step_names(yaml), is_rate_limit_hook);
         self.record_step_list_names(&revocation_step_names(yaml), is_revocation_hook);
+        self.record_step_list_names(&credential_bind_step_names(yaml), is_credential_bind_hook);
     }
 
     /// In policy dispatch, reject unreachable plugins and warn about unused hooks.
@@ -1333,6 +1350,14 @@ impl ConfigVisitor for AplConfigVisitor {
             let names: Vec<String> = revocation.steps.iter().map(|s| s.name.clone()).collect();
             self.record_step_list_names(&names, is_revocation_hook);
         }
+        if let Some(credential_bind) = parsed.credential_bind.as_ref() {
+            let names: Vec<String> = credential_bind
+                .steps
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            self.record_step_list_names(&names, is_credential_bind_hook);
+        }
 
         // Extract the route's APL block (if any) and the entity identity
         // we need for annotate_route. A route without an APL block AND
@@ -1460,6 +1485,18 @@ impl ConfigVisitor for AplConfigVisitor {
             }
             let assertion_layer_refs: Vec<&AssertionsConfig> = assertion_layers.iter().collect();
             validate_assertion_fetch_reachability(&route_key, &assertion_layer_refs, &effective)?;
+            let unreachable = credentials_outside_allow(&assertion_layer_refs, &effective);
+            if !unreachable.is_empty() {
+                tracing::warn!(
+                    alarm = "restrict_credentials_outside_allow",
+                    route = %route_key,
+                    names = ?unreachable,
+                    "this route's `restrict.allow_credentials` names credentials no \
+                     `credential.allow` on the route lists, so they can never be selected, and a \
+                     provider that needs a credential refuses a request narrowed to them with \
+                     `credential.reference_not_allowed`. Check the names for a typo",
+                );
+            }
 
             // Load-time lint, once per route: flag any APL `plugins:`
             // override declared for a plugin that no policy / delegate step
@@ -1697,6 +1734,33 @@ fn validate_assertion_fetch_reachability(
     Ok(())
 }
 
+/// The literal `restrict.allow_credentials` names that no layer's
+/// `credential.allow` lists.
+///
+/// The route's allowed set is a subset of the union read here, so a name
+/// reported is never selectable. A name in the union may still fall outside
+/// the narrowed set; the request is then refused at runtime, not warned about.
+fn credentials_outside_allow(
+    layers: &[&AssertionsConfig],
+    effective: &CompiledRoute,
+) -> Vec<String> {
+    let literals = effective.literal_credential_names();
+    if literals.is_empty() {
+        return Vec::new();
+    }
+    let allowed: HashSet<&str> = layers
+        .iter()
+        .filter_map(|assertions| Direction::Request.block_of(assertions))
+        .filter_map(|block| block.credential.as_ref()?.allow.as_ref())
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    literals
+        .into_iter()
+        .filter(|name| !allowed.contains(name.as_str()))
+        .collect()
+}
+
 /// Resolve the header layering needed for fetch reachability validation.
 fn effective_assertion_headers(
     layers: &[&AssertionsConfig],
@@ -1834,6 +1898,10 @@ fn install_handler(
     // way it emits taints. No other plugin can overwrite or drop it without
     // this capability. See `praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT`.
     capabilities.insert(praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT.to_owned());
+    if phase == Phase::Pre {
+        capabilities
+            .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
+    }
 
     let plugin_config = PluginConfig {
         name: format!(
@@ -2709,6 +2777,55 @@ mod tests {
             apl_subblock(&v).is_none(),
             "`apl:` is no longer a key the block is built from"
         );
+    }
+
+    /// Assertions layers as `global` and the route would write them.
+    fn credential_layers() -> Vec<super::AssertionsConfig> {
+        let global = "request:\n  credential:\n    mapping:\n      - ref: { kubernetes_secret: \
+                      { name: openai-provider, namespace: grid, key: token } }\n        secret: \
+                      openai_default\n        clusters: [openai]\n        present: bearer\n";
+        let route = "request:\n  credential: { allow: [openai_default, openai_daybreak] }\n";
+        [global, route]
+            .into_iter()
+            .map(|text| serde_yaml::from_str(text).expect("an assertions block"))
+            .collect()
+    }
+
+    fn narrowing(steps: &str) -> CompiledRoute {
+        let block = yaml(&format!("authorization:\n  pre_invocation:\n{steps}"));
+        super::compile_policy_block_value("test", &block).expect("compiles")
+    }
+
+    /// A literal name no `allow:` lists is reported; listed names and
+    /// references are not.
+    #[test]
+    fn a_literal_credential_outside_every_allow_is_reported() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let route = narrowing(
+            "    - restrict: { allow_credentials: [openai_default, openai_daybrake] }\n\
+             \x20   - restrict: { allow_credentials: metadata.entitlement.alias }\n",
+        );
+
+        let outside = super::credentials_outside_allow(&refs, &route);
+
+        assert_eq!(outside, ["openai_daybrake"]);
+    }
+
+    /// Nested under `when:`, a literal is still read; a route with no literal
+    /// set reports nothing.
+    #[test]
+    fn credential_literals_are_read_through_nesting() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let nested = narrowing(
+            "    - when: \"subject.id == 'a'\"\n      do:\n        - restrict: { \
+             allow_credentials: [openai_daybreak, nope] }\n",
+        );
+        let plain = narrowing("    - allow\n");
+
+        assert_eq!(super::credentials_outside_allow(&refs, &nested), ["nope"]);
+        assert!(super::credentials_outside_allow(&refs, &plain).is_empty());
     }
 
     #[test]

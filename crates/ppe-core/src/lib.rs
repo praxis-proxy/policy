@@ -51,6 +51,8 @@ pub mod cmf;
 pub mod config;
 /// Per-plugin state carried across hook invocations.
 pub mod context;
+/// The sealed plan for a routed provider credential, and binding it.
+pub mod credential_plan;
 /// Feature-selected SHA-256 and HMAC operations shared by Policy crates.
 #[doc(hidden)]
 pub mod crypto;

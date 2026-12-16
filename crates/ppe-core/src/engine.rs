@@ -53,7 +53,7 @@ pub const DEFAULT_ROUTE_CACHE_MAX_ENTRIES: usize = 10_000;
 pub const VIOLATION_UNREADABLE_REQUEST_PATH: &str = "unreadable_request_path";
 
 /// Violation code for a request an `assertions:` entry refused to forward
-/// because the state it asserts resolved to nothing. Stable, so a host can map
+/// because its source gave no value that can be sent. Stable, so a host can map
 /// it without matching on the reason text, and in the `auth.*` family beside
 /// the claim map's own denial, since it is the same kind of refusal: identity
 /// the configuration requires and the token did not carry.
@@ -110,6 +110,11 @@ pub enum RouteResolutionError {
     /// A `revocation:` step has no checker in the running snapshot.
     #[error("a revocation step has no checker in the running configuration")]
     RevocationUnavailable,
+
+    /// A `credential_bind:` step that enforces has no plugin in the running
+    /// snapshot.
+    #[error("a credential_bind step has no plugin in the running configuration")]
+    CredentialBindUnavailable,
 }
 
 impl RouteResolutionError {
@@ -140,6 +145,7 @@ impl RouteResolutionError {
             )]))
             .with_proto_error_code(503),
             Self::RevocationUnavailable => crate::revocation::unavailable(),
+            Self::CredentialBindUnavailable => crate::credential_plan::unavailable(),
         }
     }
 }
@@ -173,6 +179,7 @@ fn declares_a_policy(config: &PolicyConfig, snapshot: &RuntimeSnapshot) -> bool 
         || config.global.authentication.is_some()
         || config.global.rate_limits.is_some()
         || config.global.revocation.is_some()
+        || config.global.credential_bind.is_some()
         || !snapshot.route_annotations.is_empty()
 }
 
@@ -253,8 +260,8 @@ fn deny_missing_assertion(
     let violation = crate::error::PluginViolation::new(
         VIOLATION_ASSERTION_MISSING,
         format!(
-            "`{}` asserts header `{}` from `{}`, which resolved to nothing, and the entry declares \
-             `on_missing: deny`",
+            "`{}` asserts header `{}` from `{}`, which gave no value that can be sent, and the \
+             entry requires one",
             direction.label(),
             missing.header,
             missing.source,
@@ -453,6 +460,8 @@ enum StructuralList {
     RateLimits(RateLimitStage),
     /// `revocation:`, for `revocation.check`.
     Revocation,
+    /// `credential_bind:`, for `credential.bind`.
+    CredentialBind,
 }
 
 impl StructuralList {
@@ -460,6 +469,7 @@ impl StructuralList {
         match hook_name {
             crate::identity::HOOK_IDENTITY_RESOLVE => Some(Self::Authentication),
             crate::revocation::HOOK_REVOCATION_CHECK => Some(Self::Revocation),
+            crate::credential_plan::HOOK_CREDENTIAL_BIND => Some(Self::CredentialBind),
             crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY => {
                 Some(Self::RateLimits(RateLimitStage::PreIdentity))
             },
@@ -482,6 +492,11 @@ impl StructuralList {
 
     fn is_revocation(hook_name: &str) -> bool {
         matches!(Self::for_hook(hook_name), Some(Self::Revocation))
+    }
+
+    /// Whether `hook_name` is the credential-bind hook.
+    fn is_credential_bind(hook_name: &str) -> bool {
+        matches!(Self::for_hook(hook_name), Some(Self::CredentialBind))
     }
 }
 
@@ -515,14 +530,18 @@ impl StepOverride {
     }
 }
 
-/// Override instances by the `rate_limits:` or `revocation:` step they serve.
+/// Override instances by the structural step they serve.
 type StepOverrides = Arc<HashMap<config::StepSite, StepOverride>>;
 
 /// The step-list blocks whose steps may carry a `config:` override, each with
 /// the hooks an override instance must serve.
-const OVERRIDABLE_STEP_LISTS: [(&config::StepListBlock, fn(&str) -> bool); 2] = [
+const OVERRIDABLE_STEP_LISTS: [(&config::StepListBlock, fn(&str) -> bool); 3] = [
     (&config::RATE_LIMITS_BLOCK, StructuralList::is_rate_limits),
     (&config::REVOCATION_BLOCK, StructuralList::is_revocation),
+    (
+        &config::CREDENTIAL_BIND_BLOCK,
+        StructuralList::is_credential_bind,
+    ),
 ];
 
 /// Overlay a step's `config:` on the plugin's own, key by key.
@@ -592,8 +611,8 @@ fn secret_grants(
         .collect()
 }
 
-/// Build one instance for every `rate_limits:` or `revocation:` step carrying
-/// a `config:` override, through the plugin's own factory.
+/// Build one instance for every [`OVERRIDABLE_STEP_LISTS`] step carrying a
+/// `config:` override, through the plugin's own factory.
 ///
 /// Must run with no engine lock held, for the reason
 /// [`create_plugin_instances`] gives.
@@ -700,6 +719,7 @@ fn rate_limit_entries(
         matched,
         request_entity_type,
         hook_name,
+        |_| true,
     )
     .map_err(|missing| {
         if !unavailable_warned.swap(true, Ordering::AcqRel) {
@@ -733,9 +753,9 @@ struct MissingStepInstance {
 ///
 /// # Errors
 ///
-/// [`MissingStepInstance`] when a step's plugin declares `hook_name` but the
-/// snapshot has no instance for it, as after the plugin is unregistered. The
-/// caller decides what that denies.
+/// [`MissingStepInstance`] when a step's plugin declares `hook_name` and
+/// `required` holds for it, but the snapshot has no instance for it, as after
+/// the plugin is unregistered. The caller decides what that denies.
 fn step_entries(
     snapshot: &RuntimeSnapshot,
     policy_config: &PolicyConfig,
@@ -744,19 +764,20 @@ fn step_entries(
     matched: Option<&config::MatchedRoute<'_>>,
     request_entity_type: Option<&str>,
     hook_name: &str,
+    required: fn(&PluginConfig) -> bool,
 ) -> Result<Vec<crate::registry::HookEntry>, MissingStepInstance> {
     let mut selected: Vec<crate::registry::HookEntry> = Vec::new();
     for resolved in config::step_refs_for_route(policy_config, block, matched, request_entity_type)
     {
         let step = resolved.step;
-        let declares_this_stage = policy_config
+        let Some(plugin) = policy_config
             .plugins
             .iter()
             .find(|plugin| plugin.name == step.name)
-            .is_some_and(|plugin| plugin.hooks.iter().any(|hook| hook == hook_name));
-        if !declares_this_stage {
+            .filter(|plugin| plugin.hooks.iter().any(|hook| hook == hook_name))
+        else {
             continue;
-        }
+        };
         let entry = if step.config_override.is_some() {
             let site = resolved.site(policy_config, matched.map(|m| m.route));
             snapshot
@@ -775,6 +796,9 @@ fn step_entries(
             base.cloned()
         };
         let Some(entry) = entry else {
+            if !required(plugin) {
+                continue;
+            }
             return Err(MissingStepInstance {
                 plugin: step.name.clone(),
                 site: resolved.site(policy_config, matched.map(|m| m.route)),
@@ -891,7 +915,7 @@ impl Eq for RouteCacheKey {}
 /// Cloning `PluginRegistry` is cheap because every value inside (`PluginRef`,
 /// `AnyHookHandler`) is `Arc`-counted — only the `HashMap` shells duplicate.
 #[derive(Clone)]
-struct RuntimeSnapshot {
+pub(crate) struct RuntimeSnapshot {
     /// Plugin registry — stores `PluginRefs` and hook-to-handler mappings.
     registry: PluginRegistry,
 
@@ -960,6 +984,10 @@ struct RuntimeSnapshot {
     declares_llm_input_rate_limits: bool,
     declares_llm_output_rate_limits: bool,
     declares_revocation: bool,
+    declares_credential_bind: bool,
+
+    /// The config generation this snapshot was published as, for audit.
+    generation: u64,
 
     // Snapshot ownership keeps state across route-cache and registry changes.
     step_overrides: StepOverrides,
@@ -985,7 +1013,25 @@ struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
-    /// Whether configured rate limits or revocation require dispatch at `hook_name`.
+    /// The config generation this snapshot was published as.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// A handle to one declared secret, as this snapshot binds it.
+    pub(crate) fn secret(&self, name: &str) -> Option<crate::secrets::SecretRef> {
+        self.secrets.as_deref()?.secret(name)
+    }
+
+    /// The provider kind and reference one declared secret reads.
+    pub(crate) fn secret_source(&self, name: &str) -> Option<(&str, &str)> {
+        let secrets = &self.policy_config.as_ref()?.secrets;
+        let value = secrets.values.get(name)?;
+        let provider = secrets.providers.get(&value.provider)?;
+        Some((provider.kind.as_str(), value.reference.as_str()))
+    }
+
+    /// Whether a configured structural list requires dispatch at `hook_name`.
     fn declares_structural_steps(&self, hook_name: &str) -> bool {
         match StructuralList::for_hook(hook_name) {
             Some(StructuralList::RateLimits(RateLimitStage::PreIdentity)) => {
@@ -1001,6 +1047,7 @@ impl RuntimeSnapshot {
                 self.declares_llm_output_rate_limits
             },
             Some(StructuralList::Revocation) => self.declares_revocation,
+            Some(StructuralList::CredentialBind) => self.declares_credential_bind,
             _ => false,
         }
     }
@@ -1436,6 +1483,29 @@ fn warn_on_assertions_findings(cfg: &PolicyConfig) {
     for gap in crate::config::assertions_reachability_gaps(cfg) {
         warn!(alarm = "assertions_route_needs_the_request_line", "{gap}");
     }
+    warn_on_unpaired_credentials(&crate::config::unpaired_credential_references(cfg));
+    for (level, rows) in crate::assertions::artifact::credential_tables(cfg) {
+        for row in rows {
+            warn!(
+                alarm = "assertion_credential_target_configured",
+                level = %level,
+                header = %row.present.header(),
+                source = %format_args!("secret.{}", row.secret),
+                "a routed credential is configured to replace a credential-bearing header"
+            );
+        }
+    }
+    for finding in crate::config::static_keys_beside_routed(cfg) {
+        warn!(
+            alarm = "assertions_static_key_beside_routed",
+            scope = %finding.scope,
+            header = %finding.header,
+            declared_in = %finding.declared_in,
+            "this scope binds a routed credential and also presents a static secret in a header \
+             the bind does not remove, so the chosen provider receives both keys. List the header \
+             in `credential.strip` if the static key must not travel with the routed one",
+        );
+    }
     for finding in crate::config::dropped_inherited_assertions(cfg) {
         warn!(
             alarm = "assertions_replaced_above_the_route",
@@ -1449,6 +1519,26 @@ fn warn_on_assertions_findings(cfg: &PolicyConfig) {
              `strip:` covered. The route's own block does not show the drop, and the section is \
              shared, so every route under it loses the same content. Move the flag onto the route \
              if only that route meant to opt out, or remove it if the section meant to add",
+        );
+    }
+}
+
+/// Report every credential row whose file secret does not follow the mount
+/// layout its reference suggests.
+fn warn_on_unpaired_credentials(
+    findings: &[(String, crate::assertions::credential::UnpairedReference)],
+) {
+    for (level, finding) in findings {
+        warn!(
+            alarm = "credential_reference_unpaired",
+            row = %level,
+            reference = %finding.reference,
+            secret = %finding.secret,
+            provider_ref = %finding.provider_ref,
+            expected_suffix = %finding.expected_suffix,
+            "a credential row maps a reference to a file secret whose path does not end in the \
+             reference's name and key. If the two name different credentials, every request routed \
+             to this reference sends the wrong provider's key",
         );
     }
 }
@@ -1506,6 +1596,23 @@ fn warn_on_dropped_inherited_revocation(cfg: &PolicyConfig) {
             "`revocation.replace_inherited: true` drops the revocation checkers this route \
              inherited, so a revoked identity is no longer stopped by them here. Remove the flag \
              if the block meant to add checkers, or keep it if the route is meant to be excluded.",
+        );
+    }
+}
+
+/// Report every route whose inherited `credential_bind:` steps a
+/// `replace_inherited: true` drops.
+fn warn_on_dropped_inherited_credential_bind(cfg: &PolicyConfig) {
+    let block = &crate::config::CREDENTIAL_BIND_BLOCK;
+    for finding in crate::config::dropped_inherited_steps(cfg, block) {
+        warn!(
+            alarm = "credential_bind_replaced_inherited",
+            route = %finding.route,
+            declared_in = %finding.declared_in,
+            dropped = ?finding.dropped,
+            "`credential_bind.replace_inherited: true` drops the steps this route inherited, so \
+             they no longer judge or observe the credentials it binds. Remove the flag if the \
+             block meant to add steps.",
         );
     }
 }
@@ -1755,6 +1862,12 @@ fn snapshot_from_config(
             &config::REVOCATION_BLOCK,
             crate::revocation::HOOK_REVOCATION_CHECK,
         );
+    let declares_credential_bind = policy_config.dispatch_mode().is_policy()
+        && config::step_list_declares_hook(
+            &policy_config,
+            &config::CREDENTIAL_BIND_BLOCK,
+            crate::credential_plan::HOOK_CREDENTIAL_BIND,
+        );
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
     let declares_glob_named_routes = declares_glob_named_routes(&policy_config);
@@ -1773,6 +1886,8 @@ fn snapshot_from_config(
         declares_llm_input_rate_limits,
         declares_llm_output_rate_limits,
         declares_revocation,
+        declares_credential_bind,
+        generation: prev.map_or(0, |prev| prev.generation + 1),
         step_overrides,
         declares_assertions,
         http_routes_declaring_assertions,
@@ -1811,6 +1926,8 @@ impl PolicyEngine {
             declares_llm_input_rate_limits: false,
             declares_llm_output_rate_limits: false,
             declares_revocation: false,
+            declares_credential_bind: false,
+            generation: 0,
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
             http_routes_declaring_assertions: Arc::from(Vec::new()),
@@ -1962,6 +2079,7 @@ impl PolicyEngine {
         let current = self.runtime.load_full();
         let mut next = (*current).clone();
         let result = f(&mut next);
+        next.generation += 1;
         self.runtime.store(Arc::new(next));
         // Release ordering pairs with the Acquire load in
         // config_generation() — external cache consumers that observe a
@@ -1990,6 +2108,7 @@ impl PolicyEngine {
         let mut next = (*current).clone();
         let result = f(&mut next);
         if result.is_ok() {
+            next.generation += 1;
             self.runtime.store(Arc::new(next));
             // Same Release-ordered bump as mutate_runtime — only on Ok, since
             // Err leaves the snapshot untouched.
@@ -2227,6 +2346,7 @@ impl PolicyEngine {
         warn_on_rate_limits_listed_twice(&policy_config);
         warn_on_rate_limits_without_authentication(&policy_config);
         warn_on_dropped_inherited_revocation(&policy_config);
+        warn_on_dropped_inherited_credential_bind(&policy_config);
         warn_on_routes_without_revocation(&policy_config);
         warn_on_assertions_findings(&policy_config);
 
@@ -2412,6 +2532,7 @@ impl PolicyEngine {
             && policy_config.engine_settings.content_key_source()
                 == Some(ContentKeySource::Unkeyed);
         let warning_config = warn_unkeyed.then(|| policy_config.clone());
+        let unpaired = crate::config::unpaired_credential_references(&policy_config);
         replacement.policy_config = Some(policy_config);
         replacement.secrets = installed.clone();
         if let Some(store) = baseline.as_ref() {
@@ -2435,6 +2556,7 @@ impl PolicyEngine {
         if let Some(cfg) = warning_config {
             warn_on_inactive_settings(&cfg);
         }
+        warn_on_unpaired_credentials(&unpaired);
         Ok(())
     }
 
@@ -2730,6 +2852,7 @@ impl PolicyEngine {
         warn_on_rate_limits_listed_twice(&policy_config);
         warn_on_rate_limits_without_authentication(&policy_config);
         warn_on_dropped_inherited_revocation(&policy_config);
+        warn_on_dropped_inherited_credential_bind(&policy_config);
         warn_on_routes_without_revocation(&policy_config);
         warn_on_assertions_findings(&policy_config);
 
@@ -3459,7 +3582,7 @@ impl PolicyEngine {
     /// checker still sees them through its own capabilities.
     async fn dispatch(
         &self,
-        snapshot: &RuntimeSnapshot,
+        snapshot: &Arc<RuntimeSnapshot>,
         executor: &crate::executor::Invocation<'_>,
         hook_name: &str,
         payload: Box<dyn PluginPayload>,
@@ -3572,7 +3695,7 @@ impl PolicyEngine {
     /// to the pipeline and back to the host.
     async fn check_revocation(
         &self,
-        snapshot: &RuntimeSnapshot,
+        snapshot: &Arc<RuntimeSnapshot>,
         executor: &crate::executor::Invocation<'_>,
         extensions: &Extensions,
         check_point: crate::revocation::CheckPoint,
@@ -3696,11 +3819,129 @@ impl PolicyEngine {
             refused = result.modified_payload.take();
             result = deny_allowed(violation, result);
         }
+        // A disabled step is skipped the same way.
+        if hook_name == crate::credential_plan::HOOK_CREDENTIAL_BIND
+            && let Some(violation) = crate::credential_plan::skipped_steps(&entries, &result)
+        {
+            warn!(
+                alarm = "credential_bind_step_skipped",
+                "a credential_bind step did not run, so the credential is refused with \
+                 credential.bind_unavailable",
+            );
+            refused = result.modified_payload.take();
+            result = deny_allowed(violation, result);
+        }
         Dispatched {
             result,
             tasks,
             matched,
             refused,
+        }
+    }
+
+    /// Bind the routed provider credential of an allowed request.
+    ///
+    /// Call once the router has chosen an upstream, with the plan from
+    /// [`PipelineResult::credential_plan`], the router's choice, and the
+    /// request's context table. Maps the choice to a declared secret, runs the
+    /// route's `credential_bind:` steps, and returns the header changes or a
+    /// coded denial. The whole call runs on the configuration the plan was
+    /// decided on, except that a refreshed secret is read at its current value.
+    ///
+    /// Consumes the plan, so one decision binds at most once.
+    ///
+    /// ```rust,ignore
+    /// let Some(plan) = decision.credential_plan else {
+    ///     return forward(request);
+    /// };
+    /// let bound = engine
+    ///     .bind_credential(plan, selector, Some(decision.context_table))
+    ///     .await;
+    /// log_audit(&bound.audit);
+    /// match bound.outcome {
+    ///     Ok(binding) => {
+    ///         for name in binding.removals() {
+    ///             request.remove_header(name);
+    ///         }
+    ///         if let Some((name, value)) = binding.header() {
+    ///             request.set_header(name, value);
+    ///         }
+    ///     },
+    ///     Err(violation) => return reject(violation),
+    /// }
+    /// ```
+    ///
+    /// [`PipelineResult::credential_plan`]: crate::executor::PipelineResult::credential_plan
+    pub async fn bind_credential(
+        &self,
+        plan: crate::credential_plan::CredentialPlan,
+        selector: crate::credential_plan::CredentialSelector,
+        context_table: Option<PluginContextTable>,
+    ) -> crate::credential_plan::CredentialBindResult {
+        use crate::credential_plan::{
+            CREDENTIAL_BOUND, CREDENTIAL_NOT_REQUIRED, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+            CredentialBindResult, HOOK_CREDENTIAL_BIND, PlanState, Selection, refused, verdict,
+        };
+
+        let plan = plan.into_state();
+        let mut context_table = context_table.unwrap_or_default();
+        let (destination, row) = match plan.select(selector) {
+            Ok(Selection::NotRequired) => {
+                return CredentialBindResult {
+                    audit: plan.audit(CREDENTIAL_NOT_REQUIRED, None, None),
+                    context_table,
+                    outcome: Ok(plan.removals_only()),
+                };
+            },
+            Ok(Selection::Row { destination, row }) => (destination, row),
+            Err(refusal) => {
+                let (violation, audit) = plan.refuse(&refusal);
+                return CredentialBindResult {
+                    audit,
+                    context_table,
+                    outcome: Err(violation),
+                };
+            },
+        };
+
+        // Gated on the snapshot, so a request with no step emits no audit
+        // record for a hook nothing handles.
+        if plan.snapshot.declares_credential_bind {
+            let provenance = plan.snapshot.executor.capture_provenance();
+            let executor = plan.snapshot.executor.for_captured_invocation(provenance);
+            let (mut result, _background) = self
+                .dispatch(
+                    &plan.snapshot,
+                    &executor,
+                    HOOK_CREDENTIAL_BIND,
+                    Box::new(PlanState::request(&row, destination)),
+                    plan.extensions.clone(),
+                    Some(context_table),
+                )
+                .await;
+            context_table = std::mem::take(&mut result.context_table);
+            if let Some((shown, raised)) = verdict(&mut result) {
+                let mut audit = plan.audit(&shown.code, None, Some(&row));
+                audit.refused_by = Some(raised);
+                return CredentialBindResult {
+                    audit,
+                    context_table,
+                    outcome: Err(shown),
+                };
+            }
+        }
+
+        let (outcome, code) = match plan.binding(&row) {
+            Some(binding) => (Ok(binding), CREDENTIAL_BOUND),
+            None => (
+                Err(refused(CREDENTIAL_SECRET_UNAVAILABLE_CODE)),
+                CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+            ),
+        };
+        CredentialBindResult {
+            audit: plan.audit(code, None, Some(&row)),
+            context_table,
+            outcome,
         }
     }
 
@@ -3995,7 +4236,7 @@ impl PolicyEngine {
     /// result a caller sees is unchanged by having been audited.
     async fn finish(
         &self,
-        snapshot: &RuntimeSnapshot,
+        snapshot: &Arc<RuntimeSnapshot>,
         executor: &crate::executor::Invocation<'_>,
         hook_name: Option<&str>,
         matched: Option<&config::MatchedRoute<'_>>,
@@ -4067,7 +4308,7 @@ impl PolicyEngine {
     /// a payload the pipeline allowed is dropped after the fact.
     fn apply_assertions(
         &self,
-        snapshot: &RuntimeSnapshot,
+        snapshot: &Arc<RuntimeSnapshot>,
         hook_name: Option<&str>,
         matched: Option<&config::MatchedRoute<'_>>,
         mut result: PipelineResult,
@@ -4171,6 +4412,18 @@ impl PolicyEngine {
                                 ],
                             ));
                     }
+                }
+                // After the contract is applied, so a step that runs at bind
+                // sees the request without the caller's credentials.
+                if let Some(credential) = contract.credential
+                    && let Some(extensions) = result.modified_extensions.clone()
+                {
+                    result =
+                        result.with_credential_plan(crate::credential_plan::CredentialPlan::new(
+                            credential,
+                            extensions,
+                            Arc::clone(snapshot),
+                        ));
                 }
                 (result, None)
             },
@@ -4494,11 +4747,14 @@ impl PolicyEngine {
             ));
         };
 
-        // Rate-limit and revocation lists skip the cache. A fill from a request
-        // still on an older snapshot could outlive the clear a reload runs, and
-        // would then keep serving that generation's limiters or checkers.
-        let cacheable =
-            !StructuralList::is_rate_limits(hook_name) && !StructuralList::is_revocation(hook_name);
+        // Rate-limit, revocation and credential-bind lists skip the cache. A
+        // fill from a request still on an older snapshot could outlive the
+        // clear a reload runs, and would then keep serving that generation's
+        // plugins. A bind runs on an older snapshot by design.
+        let cacheable = matches!(
+            StructuralList::for_hook(hook_name),
+            None | Some(StructuralList::Authentication)
+        );
 
         // Fast path: zero-allocation cache lookup with raw_entry
         let hash = {
@@ -4608,6 +4864,7 @@ impl PolicyEngine {
                     matched,
                     Some(entity_type),
                     hook_name,
+                    |_| true,
                 )
                 .map_err(|missing| {
                     error!(
@@ -4633,6 +4890,29 @@ impl PolicyEngine {
                 }
                 checkers
             },
+            // A step that only observes never blocks a bind, so only an
+            // enforcing one has to be present.
+            Some(StructuralList::CredentialBind) => step_entries(
+                snapshot,
+                policy_config,
+                &config::CREDENTIAL_BIND_BLOCK,
+                entries,
+                matched,
+                Some(entity_type),
+                hook_name,
+                |plugin| plugin.mode.can_block(),
+            )
+            .map_err(|missing| {
+                error!(
+                    plugin = %missing.plugin,
+                    section = %missing.site.section,
+                    index = missing.site.index,
+                    "a credential_bind step has no plugin in the running snapshot, so credentials \
+                     it covers are refused with credential.bind_unavailable until the plugin is \
+                     registered again or the configuration is reloaded",
+                );
+                RouteResolutionError::CredentialBindUnavailable
+            })?,
             None => {
                 let resolved = config::resolve_plugins_for_entity(policy_config);
                 self.resolved_entries(snapshot, entries, &resolved).await
@@ -4750,6 +5030,8 @@ impl PolicyEngine {
                 &snapshot.http_routes_declaring_revocation,
                 &self.route_revocation_unreachable_warned,
             ),
+            // Only a request whose route was resolved has a plan to bind.
+            StructuralList::CredentialBind => return,
         };
         if unreachable.is_empty()
             || request_path.is_some_and(|path| path.starts_with('/'))
@@ -4782,6 +5064,7 @@ impl PolicyEngine {
                  extensions at http.request and http.response for a route's checkers to \
                  apply.",
             ),
+            StructuralList::CredentialBind => {},
         }
     }
 
@@ -5311,8 +5594,8 @@ impl PolicyEngine {
             .len()
     }
 
-    /// Whether a registered handler, route annotation, rate limit, or revocation
-    /// check requires dispatch for the given hook name.
+    /// Whether a registered handler, route annotation, or structural step list
+    /// requires dispatch for the given hook name.
     ///
     /// A configured rate limit requires dispatch even if its handler is
     /// unregistered, so the invocation can deny instead of being skipped.
