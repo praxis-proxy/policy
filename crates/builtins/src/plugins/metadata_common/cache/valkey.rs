@@ -84,7 +84,9 @@ clean(now)
 if redis.call('GET', KEYS[7]) ~= ARGV[7] then return 0 end
 remove(KEYS[1])
 local payload_size = tonumber(ARGV[3])
-if payload_size > tonumber(ARGV[5]) then return -1 end
+if payload_size > tonumber(ARGV[5]) or payload_size + 256 > tonumber(ARGV[6]) then
+  return -1
+end
 if tonumber(ARGV[2]) <= 0 then return 0 end
 local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
@@ -136,7 +138,9 @@ if redis.call('GET', KEYS[7]) ~= ARGV[8]
   or redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 remove(KEYS[1])
 local payload_size = tonumber(ARGV[4])
-if payload_size > tonumber(ARGV[6]) then return -1 end
+if payload_size > tonumber(ARGV[6]) or payload_size + 256 > tonumber(ARGV[7]) then
+  return -1
+end
 if tonumber(ARGV[3]) <= 0 then return 0 end
 local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
@@ -155,6 +159,9 @@ end
 if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
 return 0
 ";
+
+/// Index bytes counted against `max_bytes` for each record, as the scripts do.
+const RECORD_OVERHEAD: usize = 256;
 
 const REMOVE_LUA: &str = "
 local size = tonumber(redis.call('HGET', KEYS[4], KEYS[1]) or '0')
@@ -497,7 +504,7 @@ impl MetadataCacheStore for ValkeyMetadataStore {
     ) -> Result<super::store::PreparedCacheEntry, String> {
         let (value, retention) = self.encode(response, generation)?;
         let entry_bytes = value.len();
-        let retained_bytes = entry_bytes.saturating_add(256);
+        let retained_bytes = entry_bytes.saturating_add(RECORD_OVERHEAD);
         Ok(super::store::PreparedCacheEntry {
             entry_bytes,
             retained_bytes,
@@ -584,6 +591,13 @@ impl MetadataCacheStore for ValkeyMetadataStore {
         response.max_age = max_age.or(response.max_age);
         response.etag = candidate.etag().map(str::to_owned);
         let (value, retention) = self.encode(&response, candidate.generation())?;
+        // A new validator or max-age can grow a record that fit when kept;
+        // without this an overgrown record would evict the whole namespace.
+        if value.len() > self.max_entry_bytes
+            || value.len().saturating_add(RECORD_OVERHEAD) > self.max_bytes
+        {
+            return Err("serialized metadata cache entry exceeds its configured bound".to_owned());
+        }
         let keys = self.keys(&key);
         let size = i64::try_from(value.len())
             .map_err(|_error| "metadata cache entry exceeds Valkey's integer range".to_owned())?;
@@ -930,6 +944,54 @@ mod tests {
             .expect("size computation must leave policy to classify oversize");
         assert!(prepared.entry_bytes > store.max_entry_bytes);
         assert!(prepared.retained_bytes > prepared.entry_bytes);
+    }
+
+    #[tokio::test]
+    async fn a_revalidated_record_must_still_fit_max_bytes() {
+        let config = cache_config(&json!({
+            "max_bytes": 300,
+            "store": {
+                "kind": "valkey",
+                "endpoint": "redis://127.0.0.1:1",
+                "tls": false,
+                "hmac_secret": "metadata-cache-hmac"
+            }
+        }));
+        let store = ValkeyMetadataStore::new(&config, "test-namespace")
+            .expect("a lazy Valkey pool accepts the local endpoint");
+        let key = CacheKey::test(4);
+        let response = Arc::new(Fetched {
+            accepted_status: http::StatusCode::OK,
+            response: ParsedResponse {
+                counts: ResponseCounts::default(),
+                facts: AcquiredFacts::success(
+                    json!({"active": true}),
+                    Utc::now(),
+                    MetadataCacheDisposition::Disabled,
+                ),
+            },
+            etag: Some("\"v1\"".to_owned()),
+            max_age: None,
+            attempts: 1,
+            cache: MetadataCacheDisposition::Disabled,
+            breaker_transition: None,
+        });
+        let candidate = RefreshCandidate::from_shared(
+            key,
+            response,
+            Some("\"v1\"".to_owned()),
+            Some(0),
+            Utc::now(),
+            Duration::from_secs(30),
+            Duration::ZERO,
+            0,
+            Arc::new(b"kept".to_vec()),
+        );
+        let error = store
+            .revalidate(key, &candidate, Some(Duration::from_secs(60)))
+            .await
+            .expect_err("a record over max_bytes is not written back");
+        assert!(error.contains("configured bound"), "{error}");
     }
 
     #[test]
