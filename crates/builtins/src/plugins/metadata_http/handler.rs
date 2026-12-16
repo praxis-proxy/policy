@@ -859,15 +859,23 @@ impl MetadataHttp {
                 response = Err(auth_failed().with_status(StatusCode::UNAUTHORIZED.as_u16()));
             }
         }
-        let mut result = match revalidated.flatten() {
+        let revalidated = revalidated.flatten();
+        let answered = revalidated.is_none();
+        let parsed = match revalidated {
             Some(fetched) => Ok(fetched),
-            None => {
-                self.process_response(response, effective_cache_key, departure, generation)
-                    .await
-            },
+            None => self.parse_response(response, effective_cache_key),
         };
         drop(permit);
-        let completion_transition = breaker.finish(StdInstant::now(), breaker_outcome(&result));
+        // Record the source's answer before the cache write: the deadline can
+        // cut that write short, and a healthy probe must still close the breaker.
+        let completion_transition = breaker.finish(StdInstant::now(), breaker_outcome(&parsed));
+        let mut result = match parsed {
+            Ok(fetched) if answered => {
+                self.persist(fetched, effective_cache_key, departure, generation)
+                    .await
+            },
+            other => other,
+        };
         if let Ok(fetched) = &mut result {
             let fetched = Arc::make_mut(fetched);
             fetched.breaker_transition = completion_transition.or(admission_transition);
@@ -927,12 +935,10 @@ impl MetadataHttp {
         Ok((bag, snapshot))
     }
 
-    async fn process_response(
+    fn parse_response(
         &self,
         response: Result<HttpResponse, CalloutFailure>,
         cache_key: Option<CacheKey>,
-        departure: Option<crate::plugins::metadata_common::cache::Departure>,
-        generation: Option<u64>,
     ) -> Result<Arc<Fetched>, CalloutFailure> {
         let response = response?;
         if response.is_not_modified() {
@@ -948,7 +954,7 @@ impl MetadataHttp {
         let parsed = self.compiled.response.parse(&response)?;
         let accepted_status = StatusCode::from_u16(response.status)
             .map_err(|_error| CalloutFailure::new(MetadataCalloutErrorCode::BadResponse))?;
-        let mut fetched = Arc::new(Fetched {
+        Ok(Arc::new(Fetched {
             accepted_status,
             response: parsed,
             etag: response
@@ -963,7 +969,19 @@ impl MetadataHttp {
                 MetadataCacheDisposition::Disabled
             },
             breaker_transition: None,
-        });
+        }))
+    }
+
+    /// Keep an accepted answer, or drop what it withdrew; best effort, except
+    /// that `on_oversize: reject` turns an oversized answer into a failure.
+    async fn persist(
+        &self,
+        mut fetched: Arc<Fetched>,
+        cache_key: Option<CacheKey>,
+        departure: Option<crate::plugins::metadata_common::cache::Departure>,
+        generation: Option<u64>,
+    ) -> Result<Arc<Fetched>, CalloutFailure> {
+        let accepted_status = fetched.accepted_status;
         if let Some(cache) = &self.compiled.cache {
             if accepted_status == StatusCode::UNAUTHORIZED {
                 // An accepted 401 is still a refusal: drop the earlier answer
@@ -1012,7 +1030,7 @@ impl MetadataHttp {
                         return Err(CalloutFailure::new(
                             MetadataCalloutErrorCode::ResponseTooLarge,
                         )
-                        .with_status(response.status)
+                        .with_status(accepted_status.as_u16())
                         .with_cache_disposition(MetadataCacheDisposition::Oversize));
                     }
                     // Report oversize only where a write could have happened;
@@ -2386,6 +2404,70 @@ mod tests {
                 facts.error_code(),
                 Some("metadata.timeout"),
                 "a success finished after the deadline is not published"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_healthy_probe_closes_the_breaker_even_if_its_cache_write_stalls() {
+            let mut config = config();
+            let raw = config.config.as_mut().expect("config");
+            raw["breaker_minimum_calls"] = json!(1);
+            raw["breaker_failure_percentage"] = json!(100);
+            raw["breaker_cooldown_seconds"] = json!(1);
+            raw["cache"] = json!({
+                "key": [],
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": {"invariant": true, "reason": "none attached"}
+                }
+            });
+            let mut compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let cache = compiled
+                .cache
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .expect("unshared cache");
+            crate::plugins::metadata_common::cache::tests::stall_inserts(cache);
+            let source = Arc::new(MetadataHttp::new(config.clone(), compiled));
+            {
+                let opened = StdInstant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .expect("monotonic clock has history");
+                let mut breaker = source.breaker.lock().expect("breaker");
+                record_breaker(&mut breaker, opened, BreakerOutcome::CountedFailure);
+                assert!(breaker.opened_at.is_some(), "the breaker starts open");
+            }
+            let engine = PolicyEngine::default();
+            engine
+                .register_handler_for_names::<MetadataFetchHook, _>(
+                    Arc::clone(&source),
+                    config,
+                    &[HOOK_METADATA_FETCH],
+                )
+                .expect("register metadata source");
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", |_| Ok(json_response(r#"{"a":1}"#))),
+            );
+            let transport: Arc<dyn HttpTransport> = http.clone();
+            assert!(engine.set_http_transport(transport));
+            engine.initialize().await.expect("initialize engine");
+            let extensions =
+                Extensions::default().with_invocation_deadline(Duration::from_millis(100));
+            let _ = engine
+                .invoke_named::<MetadataFetchHook>(
+                    HOOK_METADATA_FETCH,
+                    MetadataFetchRequest::new(),
+                    extensions,
+                    None,
+                )
+                .await;
+
+            assert_eq!(http.call_count(), 1, "the cooldown admitted one probe");
+            assert!(
+                source.breaker.lock().expect("breaker").opened_at.is_none(),
+                "the source answered, so the probe closed the breaker"
             );
         }
 
