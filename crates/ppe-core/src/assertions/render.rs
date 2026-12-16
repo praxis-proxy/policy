@@ -181,10 +181,15 @@ fn render_one(
     }
 }
 
-/// Write a secret in its presentation, or `None` when it is blank or carries a
-/// control character no header value may hold.
+/// Write a secret in its presentation, or `None` when it is blank or holds a
+/// character other than visible ASCII, space or tab, which is all a header
+/// value may carry.
 pub(crate) fn present_secret(present: &Presentation, secret: &str) -> Option<Zeroizing<String>> {
-    if secret.trim().is_empty() || secret.chars().any(|c| c.is_control() && c != '\t') {
+    if secret.trim().is_empty()
+        || secret
+            .chars()
+            .any(|c| c != '\t' && !(' '..='~').contains(&c))
+    {
         return None;
     }
     // Sized up front, so no reallocation leaves a copy behind.

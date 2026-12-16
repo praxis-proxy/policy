@@ -132,7 +132,7 @@ name, the destination and the presentation, never the key. See
 | `credential.destination_not_allowed` | 503 | The row does not list the router's cluster |
 | `credential.strategy_mismatch` | 503 | The router and the row disagree on bearer or API key |
 | `credential.decision_missing` | 503 | No routing decision, or a keyless one where the route does not allow it |
-| `credential.secret_unavailable` | 503 | The secret's current value is empty or cannot be a header value |
+| `credential.secret_unavailable` | 503 | The secret's current value is empty or holds a character other than visible ASCII, space or tab |
 | `credential.bind_unavailable` | 503 | A `concurrent` `credential_bind:` step failed or did not run |
 
 A `credential_bind:` plugin that denies keeps its own code and status. The

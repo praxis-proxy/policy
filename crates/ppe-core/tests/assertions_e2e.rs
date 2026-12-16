@@ -3486,6 +3486,8 @@ routes:
             "   ",
             "sk-\u{1b}one",
             "sk-one\u{7f}",
+            "\u{feff}sk-one",
+            "sk-\u{a0}one",
         ] {
             let held = plan(&engine).await;
             mounts.write("openai-provider/token", value);
