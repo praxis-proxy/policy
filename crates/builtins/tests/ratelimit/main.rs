@@ -549,6 +549,33 @@ async fn limit_metadata_conditions_select_and_enforce_a_limit() {
 }
 
 #[tokio::test]
+async fn limit_conditions_evaluate_in_limitadors_cel_environment() {
+    for condition in [
+        "limit.name == null && subject_id.upperAscii() == 'ALICE'",
+        "['alice'].exists(limit, limit == subject_id)",
+    ] {
+        let policy = POLICY
+            .replace("max: 5", "max: 1")
+            .replace("subject_id == 'alice'", condition);
+        let manager = engine_with(&policy).await;
+        assert_eq!(
+            verdict(&manager, Some("alice"), Some("GET")).await,
+            (true, None),
+            "`{condition}`: the first GET is within the limit"
+        );
+        assert_eq!(
+            verdict(&manager, Some("alice"), Some("GET")).await.1,
+            Some((CODE_EXCEEDED.to_owned(), Some(429))),
+            "`{condition}`: the second GET is over the limit, not a failed check"
+        );
+        assert!(
+            verdict(&manager, Some("charlie"), Some("GET")).await.0,
+            "`{condition}`: another subject matches no limit"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_global_limiter_applies_after_identity_on_a_tool_route() {
     let manager = engine_with(&format!("{HEADER_POLICY}  - tool: get_toys\n")).await;
     let tool_request = || {
@@ -604,7 +631,7 @@ async fn a_condition_evaluation_error_denies_as_check_failed() {
     assert_eq!(
         verdict(&manager, Some("alice"), Some("GET")).await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition using limit metadata must fail before Limitador unwraps the error"
+        "a condition using limit metadata fails closed"
     );
 }
 
@@ -723,7 +750,7 @@ global:
 }
 
 #[tokio::test]
-async fn a_panicking_condition_on_a_computed_key_rule_denies_as_check_failed() {
+async fn a_failing_condition_on_a_computed_key_rule_denies_as_check_failed() {
     let policy = r#"
 plugins:
   - name: app-ratelimit
@@ -731,7 +758,7 @@ plugins:
     hooks: [ratelimit.post_identity]
     capabilities: [read_subject, read_headers]
     config:
-      namespace: computed-key-panic
+      namespace: computed-key-condition-error
       bindings:
         subject_id: subject.id
       limits:
@@ -752,7 +779,7 @@ global:
         )
         .await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition that panics while checking computed keys denies"
+        "a condition that fails while checking computed keys denies"
     );
     assert!(
         verdict_at(
@@ -1575,7 +1602,7 @@ fn malformed_condition_fails_during_plugin_construction() {
 }
 
 #[test]
-fn unbound_cel_variable_fails_during_plugin_construction() {
+fn reports_the_first_unbound_cel_variable_in_name_order() {
     let config = plugin_config(
         &[HOOK_RATELIMIT_POST_IDENTITY],
         serde_json::json!({
@@ -1583,7 +1610,7 @@ fn unbound_cel_variable_fails_during_plugin_construction() {
             "limits": [{
                 "max": 5,
                 "seconds": 60,
-                "conditions": ["plan == 'free'"],
+                "conditions": ["tier == plan"],
             }],
         }),
     );
@@ -2470,7 +2497,7 @@ async fn a_token_check_without_a_subject_denies_as_no_identity() {
 }
 
 #[tokio::test]
-async fn condition_values_and_macro_locals_survive_to_the_report() {
+async fn report_uses_stored_bindings_to_evaluate_macro_counter_keys() {
     let policy = r#"
 plugins:
   - name: token-limit
@@ -2509,9 +2536,9 @@ routes:
         "the condition-only value is stored: {stored}"
     );
     assert_eq!(
-        stored.get("id").and_then(serde_json::Value::as_str),
-        Some(""),
-        "the macro-local placeholder is stored: {stored}"
+        stored.get("subject_id").and_then(serde_json::Value::as_str),
+        Some("alice"),
+        "the report needs the free variable used by the macro: {stored}"
     );
 
     let report_extensions = Extensions {
