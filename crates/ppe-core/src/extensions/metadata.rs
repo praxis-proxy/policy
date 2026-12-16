@@ -39,6 +39,8 @@ pub enum MetadataCacheDisposition {
     Revalidated,
     /// The acquisition used an explicitly permitted stale value.
     Stale,
+    /// The value was returned but exceeded the configured cache entry limit.
+    Oversize,
 }
 
 impl MetadataCacheDisposition {
@@ -51,6 +53,7 @@ impl MetadataCacheDisposition {
             Self::Hit => "hit",
             Self::Revalidated => "revalidated",
             Self::Stale => "stale",
+            Self::Oversize => "oversize",
         }
     }
 }
@@ -273,6 +276,25 @@ impl AcquiredFacts {
     pub const fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
+    }
+
+    /// Replace a successful value with a validated projection of that value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetadataInstallError`] when the selected value is outside
+    /// the metadata record's accepted shape or numeric domain.
+    pub fn with_projected_value(mut self, value: Value) -> Result<Self, MetadataInstallError> {
+        let validated_numbers = self
+            .numbers_validated
+            .then(|| self.value.as_ref().map(collect_numbers))
+            .flatten();
+        validate_projected_numbers(&value, validated_numbers.as_deref())?;
+        validate_keys(&value, true, true)?;
+        self.value = Some(value);
+        self.numbers_validated = true;
+        validate_record(&self)?;
+        Ok(self)
     }
 
     /// State how this evaluation obtained the record.
@@ -635,6 +657,55 @@ fn validate_keys(
         },
         Value::Number(number) if !numbers_validated => validate_number(number),
         _ => Ok(()),
+    }
+}
+
+fn collect_numbers(value: &Value) -> Vec<serde_json::Number> {
+    let mut numbers = Vec::new();
+    collect_numbers_into(value, &mut numbers);
+    numbers
+}
+
+fn collect_numbers_into(value: &Value, numbers: &mut Vec<serde_json::Number>) {
+    match value {
+        Value::Number(number) => numbers.push(number.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_numbers_into(item, numbers);
+            }
+        },
+        Value::Object(fields) => {
+            for child in fields.values() {
+                collect_numbers_into(child, numbers);
+            }
+        },
+        Value::Null | Value::Bool(_) | Value::String(_) => {},
+    }
+}
+
+fn validate_projected_numbers(
+    value: &Value,
+    validated_source_numbers: Option<&[serde_json::Number]>,
+) -> Result<(), MetadataInstallError> {
+    match value {
+        Value::Number(number)
+            if !validated_source_numbers.is_some_and(|numbers| numbers.contains(number)) =>
+        {
+            validate_number(number)
+        },
+        Value::Array(items) => {
+            for item in items {
+                validate_projected_numbers(item, validated_source_numbers)?;
+            }
+            Ok(())
+        },
+        Value::Object(fields) => {
+            for child in fields.values() {
+                validate_projected_numbers(child, validated_source_numbers)?;
+            }
+            Ok(())
+        },
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => Ok(()),
     }
 }
 
@@ -1704,6 +1775,7 @@ mod tests {
             (MetadataCacheDisposition::Hit, "hit"),
             (MetadataCacheDisposition::Revalidated, "revalidated"),
             (MetadataCacheDisposition::Stale, "stale"),
+            (MetadataCacheDisposition::Oversize, "oversize"),
         ] {
             assert_eq!(disposition.as_str(), spelling);
             assert_eq!(
