@@ -212,11 +212,23 @@ or audit events.
 cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 
 `response.projection` optionally selects JSON Pointer paths before the record is
-published or cached. For non-object responses, select under `/value`. Missing
-paths are omitted; selected array indices retain their positions. Every policy
-read that can be found directly in APL must be covered by the projection or the
-policy fails to load. Reads through opaque PDP documents or computed subscripts
-cannot be checked statically. The projection applies equally on misses and hits.
+published or cached. Missing paths are omitted; selected array indices retain
+their positions, and unselected positions before them read as `null`. The
+projection applies equally on misses and hits.
+
+- An array or scalar response is published under `value`, so select it with
+  pointers under `/value`, such as `/value/0/name`. Other paths select nothing
+  from such a response, and each one logs a warning.
+- Every policy read that can be found statically must be covered, or the policy
+  fails to load. That includes APL references and assertion `from` and
+  `members` sources, on named routes and on the `global.defaults.<entity>`
+  catch-alls. Reading a parent of a projected path, such as `profile` when only
+  `/profile/name` is selected, is refused too.
+- Reads through opaque PDP documents or computed subscripts cannot be checked
+  statically.
+- Empty keys, such as `/` or `/a//b`, are refused at load. A policy path splits
+  on `.`, so a key that contains `.`, such as `/a.b`, can be projected but not
+  read by policy; a read of `a.b` is checked as `/a/b`.
 
 - `key` must list every template reference. One that cannot change the answer
   may go in `key_exempt` with a reason instead; a warning is logged at load and
@@ -272,7 +284,13 @@ HMAC, refuses `cache` at load.
 
 For Valkey, a `401` advances the namespace refusal epoch. Entries and in-flight
 fills from before the refusal are misses across all processes sharing that
-namespace.
+namespace. The epoch is namespace-wide, not per principal: a refusal clears
+every principal's entries on every replica, because a per-principal fence could
+not withdraw a credential refused for everyone. A source that answers `401`
+for a forwarded subject, rather than for the attached credential, therefore
+flushes the shared cache on each such call. While an invalidation runs, or
+after one fails, this process bypasses the cache and calls the source; one
+retry at a time lifts the fence.
 
 An optional `cache.store` selects the shared Valkey backend. It is independent
 of `session_store`; metadata values never enter the session-taint store. The
@@ -295,8 +313,9 @@ source error handling applies.
 
 The shared backend stores response values in Valkey. HMAC protects cache keys,
 not values at rest. Restrict Valkey access, enable TLS for remote endpoints, and
-use the backend's encryption-at-rest controls where required. Freshness uses
-each process's wall clock, so synchronize clocks across the fleet. External
+use the backend's encryption-at-rest controls where required. Freshness is
+measured on the Valkey server's clock, so replica clock skew does not change
+how long an entry stays fresh. External
 eviction or data loss is treated as a miss; use a dedicated namespace and an
 eviction policy that does not remove the cache's bookkeeping keys independently
 of its entries.
