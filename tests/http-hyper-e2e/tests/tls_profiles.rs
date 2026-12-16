@@ -15,7 +15,7 @@ use praxis_policy::{HyperTransport, PolicyEngine, TlsProfile};
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::http::{HttpRequest, HttpTransport as _, HttpTransportError};
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -43,6 +43,7 @@ fn tls_fixture(require_client: bool) -> TlsFixture {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).expect("CA certificate");
     let ca = ca_cert.der().to_vec();
+    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
     let issue = |client: bool| {
         let key = KeyPair::generate().expect("leaf key");
@@ -57,7 +58,7 @@ fn tls_fixture(require_client: bool) -> TlsFixture {
             ExtendedKeyUsagePurpose::ServerAuth
         }];
         let cert = params
-            .signed_by(&key, &ca_cert, &ca_key)
+            .signed_by(&key, &ca_issuer)
             .expect("leaf certificate");
         TestIdentity {
             certificate: cert.der().to_vec(),
