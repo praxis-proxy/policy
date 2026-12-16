@@ -265,7 +265,10 @@ What denies:
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
-end it with an unconditional branch.
+end it with an unconditional branch. The fallback does not waive `fills:`: if
+it leaves the slot empty, the request is denied with `auth.slot_unfilled`. A
+group whose fallback admits a request with no subject must not declare `fills:
+subject`.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
@@ -1795,7 +1798,13 @@ specifies; any other bearer token yields to `x-api-key`, because TokenReview is
 the last branch.
 
 To admit a request with none of these credentials, end the group with an
-unconditional branch. Without one, the request is denied.
+unconditional branch. Without one, the request is denied. An anonymous
+fallback fills no subject, so it also needs `fills: subject` removed.
+
+`cluster-token` needs the same deployment as Recipe 12's resolver: PPE's
+reviewer identity needs `create` on `tokenreviews`, a private cluster CA needs a
+host-installed transport that trusts it, and `audiences` decides which tokens
+sign a caller in. See [Recipe 12](#recipe-12-a-kubernetes-token-reviewed-by-the-api-server).
 
 To refuse a request that carries two of these credentials rather than choose
 one by order, add `exclusive: true` and keep the conditions from overlapping:

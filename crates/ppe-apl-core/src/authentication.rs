@@ -786,11 +786,13 @@ mod tests {
     fn a_name_and_run_name_are_the_same_resolver() {
         assert_eq!(
             parse("corp-jwt").unwrap(),
-            AuthenticationEntry::Resolver(ResolverStep::bare("corp-jwt"))
+            AuthenticationEntry::Resolver(ResolverStep::bare("corp-jwt")),
+            "a bare name is a resolver step"
         );
         assert_eq!(
             parse("run(corp-jwt)").unwrap(),
-            AuthenticationEntry::Resolver(ResolverStep::bare("corp-jwt"))
+            AuthenticationEntry::Resolver(ResolverStep::bare("corp-jwt")),
+            "a run(name) item names the same resolver as a bare name"
         );
     }
 
@@ -800,10 +802,14 @@ mod tests {
         let AuthenticationEntry::Resolver(step) = entry else {
             panic!("a resolver map is a resolver");
         };
-        assert_eq!(step.name, "corp-jwt");
+        assert_eq!(
+            step.name, "corp-jwt",
+            "the map's `name:` names the resolver"
+        );
         assert_eq!(
             step.config_override,
-            Some(serde_json::json!({ "audience": "api" }))
+            Some(serde_json::json!({ "audience": "api" })),
+            "the map's `config:` becomes the config override"
         );
     }
 
@@ -817,14 +823,24 @@ mod tests {
         let AuthenticationEntry::When { id, condition, run } = entry else {
             panic!("a when/do map is a conditional entry");
         };
-        assert_eq!(id.as_deref(), Some("keys"));
+        assert_eq!(id.as_deref(), Some("keys"), "the step keeps its `id:`");
         let AuthenticationCondition::Apl { source, .. } = condition else {
             panic!("a string condition is APL");
         };
-        assert_eq!(source, "exists(http.request_headers['x-api-key'])");
-        assert_eq!(run.len(), 2);
-        assert_eq!(run[0], ResolverStep::bare("maas-key"));
-        assert_eq!(run[1].name, "audit-key");
+        assert_eq!(
+            source, "exists(http.request_headers['x-api-key'])",
+            "the condition keeps its source text"
+        );
+        assert_eq!(run.len(), 2, "`do:` lists two resolvers");
+        assert_eq!(
+            run[0],
+            ResolverStep::bare("maas-key"),
+            "a run(name) item in `do:` is a bare resolver"
+        );
+        assert_eq!(
+            run[1].name, "audit-key",
+            "a map item in `do:` names its resolver"
+        );
     }
 
     #[test]
@@ -853,7 +869,8 @@ mod tests {
                 AuthenticationCondition::Pdp(PdpCall {
                     dialect: PdpDialect::Cel,
                     args: expr.into(),
-                })
+                }),
+                "a `cel:` map condition is a call to the CEL decision point: {yaml}"
             );
         }
     }
@@ -875,7 +892,10 @@ mod tests {
         let AuthenticationCondition::Apl { expression, .. } = condition else {
             panic!("a string condition is APL");
         };
-        assert_eq!(expression, rule.condition);
+        assert_eq!(
+            expression, rule.condition,
+            "authentication parses the condition as authorization does"
+        );
         let plugins: Vec<&str> = rule
             .effects
             .iter()
@@ -885,7 +905,10 @@ mod tests {
             })
             .collect();
         let resolvers: Vec<&str> = run.iter().map(|step| step.name.as_str()).collect();
-        assert_eq!(resolvers, plugins);
+        assert_eq!(
+            resolvers, plugins,
+            "authentication runs the resolvers authorization would run as plugins"
+        );
     }
 
     #[test]
@@ -898,13 +921,31 @@ mod tests {
         let AuthenticationEntry::FirstApplicable(group) = entry else {
             panic!("a first_applicable map is a group");
         };
-        assert_eq!(group.fills, Some(IdentitySlot::Subject));
-        assert_eq!(group.branches.len(), 3);
-        assert!(group.branches[0].condition.is_some());
-        assert!(group.branches[1].condition.is_none());
-        assert_eq!(group.branches[2].run, vec![ResolverStep::bare("d")]);
+        assert_eq!(
+            group.fills,
+            Some(IdentitySlot::Subject),
+            "the group keeps its `fills:` slot"
+        );
+        assert_eq!(group.branches.len(), 3, "each step is one branch");
+        assert!(
+            group.branches[0].condition.is_some(),
+            "the first branch keeps its `when:`"
+        );
+        assert!(
+            group.branches[1].condition.is_none(),
+            "a `do:` without `when:` is an unconditional branch"
+        );
+        assert_eq!(
+            group.branches[2].run,
+            vec![ResolverStep::bare("d")],
+            "a bare name is a branch that runs that resolver"
+        );
         let unreachable: Vec<usize> = group.unreachable_branches().map(|(i, _)| i).collect();
-        assert_eq!(unreachable, vec![2]);
+        assert_eq!(
+            unreachable,
+            vec![2],
+            "the branch after an unconditional one is reported unreachable"
+        );
     }
 
     #[test]
@@ -961,7 +1002,10 @@ mod tests {
         let AuthenticationEntry::FirstApplicable(group) = &entry else {
             panic!("a group");
         };
-        assert!(group.exclusive);
+        assert!(
+            group.exclusive,
+            "`exclusive: true` marks the group exclusive"
+        );
         let yaml = serde_yaml::to_string(&entry).unwrap();
         assert!(yaml.contains("exclusive: true"), "{yaml}");
 
@@ -1092,15 +1136,20 @@ mod tests {
                 "{ when: \"http.authorization.scheme == 'bearer' & \
                  exists(http.authorization.credentials)\", do: [a] }"
             ),
-            ["authorization"]
+            ["authorization"],
+            "two reads of the authorization header name it once"
         );
         assert_eq!(
             reads(
                 "{ when: \"exists(http.request_headers['x-api-key']) | http.method == 'GET'\", \
                  do: [a] }"
             ),
-            ["x-api-key"]
+            ["x-api-key"],
+            "a subscripted header is named, and http.method reads no header"
         );
-        assert!(reads("{ when: \"http.path == '/healthz'\", do: [a] }").is_empty());
+        assert!(
+            reads("{ when: \"http.path == '/healthz'\", do: [a] }").is_empty(),
+            "a condition on the path reads no header"
+        );
     }
 }

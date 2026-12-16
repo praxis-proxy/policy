@@ -782,8 +782,12 @@ mod tests {
                 "code": "authentication.branch_selected",
                 "fields": { "branch": "bearer-key", "entry": "0" }
             }]),
+            "the record carries the note's code and every field",
         );
-        assert!(record.get("decision_warnings").is_none());
+        assert!(
+            record.get("decision_warnings").is_none(),
+            "a log with notes and no warnings writes no warnings key"
+        );
     }
 
     #[tokio::test]

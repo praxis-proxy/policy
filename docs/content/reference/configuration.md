@@ -238,7 +238,11 @@ these at load, before the config goes live, so they work without
 `register_apl`; a `when: { cel: ... }` condition needs a `kind: cel`
 entry, and `kind: cel` loads only when the host enables the `cel`
 Cargo feature of `praxis-policy` (`features = ["cel"]`, off by
-default; `builtins` includes it).
+default; `builtins` includes it). The feature compiles the factory in
+but does not register it: `install_builtins` does, through
+`register_apl`, and a host that skips both calls
+`engine.register_pdp_factory(Arc::new(CelPdpFactory::new()))` before
+loading, or `kind: cel` fails the load.
 Condition calls are never cached. `session_store:`
 selects where Session Taint labels live; without it, labels stay in an
 in-process memory store and do not survive a reload or reach a second

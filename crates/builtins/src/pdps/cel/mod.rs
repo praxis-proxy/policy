@@ -94,10 +94,16 @@
 //
 // # Conditions
 //
-// `when: { cel: "..." }` uses the same language over the same vocabulary, but
-// its value is the bare expression string and its result chooses whether steps
-// run rather than allowing or denying. Anything other than `true` or `false`
-// is an error, and `on_error: allow` does not change that.
+// `when: { cel: "..." }` uses the same language, but its value is the bare
+// expression string and its result chooses whether steps run rather than
+// allowing or denying. Anything other than `true` or `false` is an error, and
+// `on_error: allow` does not change that.
+//
+// What a condition reads depends on where it sits. In `authorization:` it
+// reads what a `cel:` step reads, `subject` and `args` included. In
+// `authentication:` it runs before any identity exists and reads only `http`,
+// so `subject.id` there fails the load. Neither form takes the extra YAML
+// arguments a standalone `cel:` step can pass.
 //
 // # CEL vs Cedar (which backend?)
 //

@@ -339,8 +339,16 @@ async fn the_maas_order_chooses_one_resolver_by_the_credential_presented() {
         assert_eq!(ran(&ledger), [resolver], "{headers:?}");
         assert_eq!(subject(&result).as_deref(), Some(resolver), "{headers:?}");
         let note = &result.decision_log.notes()[0];
-        assert_eq!(note.code(), "authentication.branch_selected");
-        assert_eq!(note.fields()["fills"], "subject");
+        assert_eq!(
+            note.code(),
+            "authentication.branch_selected",
+            "the log notes the chosen branch for {headers:?}"
+        );
+        assert_eq!(
+            note.fields()["fills"],
+            "subject",
+            "the note names the group's slot for {headers:?}"
+        );
     }
 }
 
@@ -398,9 +406,21 @@ async fn an_exclusive_group_refuses_two_credentials_for_its_slot() {
         );
         assert!(ran(&ledger).is_empty(), "no resolver runs for {headers:?}");
         let note = &result.decision_log.notes()[0];
-        assert_eq!(note.code(), "authentication.ambiguous_credential");
-        assert_eq!(note.fields()["fills"], "subject");
-        assert_eq!(note.fields()["branches"], branches);
+        assert_eq!(
+            note.code(),
+            "authentication.ambiguous_credential",
+            "the log notes the ambiguity for {headers:?}"
+        );
+        assert_eq!(
+            note.fields()["fills"],
+            "subject",
+            "the note names the group's slot for {headers:?}"
+        );
+        assert_eq!(
+            note.fields()["branches"],
+            branches,
+            "the note names every branch that matched for {headers:?}"
+        );
     }
 }
 
@@ -458,8 +478,16 @@ async fn a_bad_bearer_api_key_does_not_fall_back_to_a_valid_header_key() {
     )
     .await;
 
-    assert_eq!(denial(&result), Some("auth.key_unknown"));
-    assert_eq!(ran(&ledger), ["bad-sk-key"]);
+    assert_eq!(
+        denial(&result),
+        Some("auth.key_unknown"),
+        "the bearer branch's denial stands"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ["bad-sk-key"],
+        "the header branch does not run after the bearer branch denies"
+    );
 }
 
 #[tokio::test]
@@ -476,7 +504,11 @@ async fn a_decline_in_a_chosen_branch_is_final() {
 
     let result = resolve(&mgr, &[("Authorization", "Bearer x")]).await;
 
-    assert_eq!(denial(&result), Some("auth.unrecognized_credential"));
+    assert_eq!(
+        denial(&result),
+        Some("auth.unrecognized_credential"),
+        "a decline in the chosen branch denies the request"
+    );
     assert_eq!(
         ran(&ledger),
         ["decliner"],
@@ -496,9 +528,21 @@ async fn a_decline_in_a_when_do_step_still_falls_through() {
 
     let result = resolve(&mgr, &[("Authorization", "Bearer x")]).await;
 
-    assert_eq!(denial(&result), None);
-    assert_eq!(ran(&ledger), ["decliner", "fallback"]);
-    assert_eq!(subject(&result).as_deref(), Some("fallback"));
+    assert_eq!(
+        denial(&result),
+        None,
+        "a decline in a `when:`/`do:` step does not deny"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ["decliner", "fallback"],
+        "the standalone decline falls through to the fallback"
+    );
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "the fallback fills the subject"
+    );
 }
 
 #[tokio::test]
@@ -514,9 +558,21 @@ async fn an_earlier_decline_is_not_charged_to_a_branch_that_resolves() {
 
     let result = resolve(&mgr, &[]).await;
 
-    assert_eq!(denial(&result), None);
-    assert_eq!(ran(&ledger), ["decliner", "fallback"]);
-    assert_eq!(subject(&result).as_deref(), Some("fallback"));
+    assert_eq!(
+        denial(&result),
+        None,
+        "a decline before the group does not deny a branch that resolves"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ["decliner", "fallback"],
+        "the group's branch runs after the earlier decline"
+    );
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "the group's branch fills the subject"
+    );
 }
 
 #[tokio::test]
@@ -530,12 +586,24 @@ async fn a_false_condition_skips_its_resolvers_and_later_entries_run() {
     .await;
 
     let result = resolve(&mgr, &[]).await;
-    assert_eq!(denial(&result), None);
-    assert_eq!(ran(&ledger), ["fallback"]);
+    assert_eq!(denial(&result), None, "a false condition does not deny");
+    assert_eq!(
+        ran(&ledger),
+        ["fallback"],
+        "a false condition skips its resolver and later entries run"
+    );
 
     let result = resolve(&mgr, &[("x-workload-token", "t")]).await;
-    assert_eq!(denial(&result), None);
-    assert_eq!(ran(&ledger), ["token-review", "fallback"]);
+    assert_eq!(
+        denial(&result),
+        None,
+        "a true condition resolves without denial"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ["token-review", "fallback"],
+        "a true condition runs its resolver, then later entries"
+    );
 }
 
 #[tokio::test]
@@ -560,7 +628,8 @@ async fn a_condition_error_denies_before_any_resolver_runs() {
         assert!(ran(&ledger).is_empty(), "{entries}");
         assert_eq!(
             result.decision_log.notes().last().unwrap().code(),
-            "authentication.condition_error"
+            "authentication.condition_error",
+            "the log notes the condition error last for {entries}"
         );
     }
 }
@@ -578,8 +647,15 @@ async fn an_ambiguous_authorization_header_is_a_condition_error() {
     )
     .await;
 
-    assert_eq!(denial(&result), Some("auth.condition_error"));
-    assert!(ran(&ledger).is_empty());
+    assert_eq!(
+        denial(&result),
+        Some("auth.condition_error"),
+        "two `Authorization` headers make `http.authorization` an error"
+    );
+    assert!(
+        ran(&ledger).is_empty(),
+        "no resolver runs on an ambiguous authorization header"
+    );
 }
 
 #[tokio::test]
@@ -589,7 +665,11 @@ async fn the_choice_is_made_per_request_on_a_cached_route() {
     resolve(&mgr, &[("x-api-key", "k")]).await;
     resolve(&mgr, &[("Authorization", "Bearer eyJ.k8s")]).await;
 
-    assert_eq!(ran(&ledger), ["header-key", "token-review"]);
+    assert_eq!(
+        ran(&ledger),
+        ["header-key", "token-review"],
+        "each request picks its own branch on the cached route"
+    );
 }
 
 #[tokio::test]
@@ -603,8 +683,16 @@ async fn conditional_entries_run_without_the_apl_runtime() {
 
     let result = resolve(&mgr, &[("x-api-key", "k")]).await;
 
-    assert_eq!(denial(&result), None);
-    assert_eq!(ran(&ledger), ["header-key"]);
+    assert_eq!(
+        denial(&result),
+        None,
+        "conditions resolve without the APL runtime installed"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ["header-key"],
+        "the header branch runs without the APL runtime"
+    );
 }
 
 #[tokio::test]
@@ -653,7 +741,11 @@ async fn a_branch_that_leaves_its_groups_slot_empty_is_denied_as_unfilled() {
 
     let result = resolve(&mgr, &[]).await;
 
-    assert_eq!(denial(&result), Some("auth.slot_unfilled"));
+    assert_eq!(
+        denial(&result),
+        Some("auth.slot_unfilled"),
+        "a branch that fills only `client` leaves `subject` unfilled"
+    );
     assert!(
         result
             .violation
@@ -664,7 +756,11 @@ async fn a_branch_that_leaves_its_groups_slot_empty_is_denied_as_unfilled() {
         "{:?}",
         result.violation
     );
-    assert_eq!(ran(&ledger), ["client-key"]);
+    assert_eq!(
+        ran(&ledger),
+        ["client-key"],
+        "the branch's resolver runs before the slot is checked"
+    );
 }
 
 /// A group whose `keyed` branch runs `resolver` for a request carrying
@@ -798,7 +894,11 @@ async fn a_list_without_a_group_keeps_its_slot_collisions() {
         None,
         "plain and `when:` lists are not checked"
     );
-    assert_eq!(ran(&ledger), ["fallback", "header-key"]);
+    assert_eq!(
+        ran(&ledger),
+        ["fallback", "header-key"],
+        "both resolvers run in a list without a group"
+    );
 }
 
 #[test]

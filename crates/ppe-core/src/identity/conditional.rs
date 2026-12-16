@@ -1025,7 +1025,11 @@ mod tests {
             let err = holds(predicate, &ext).expect_err(predicate);
             assert!(err.reason.contains("`authorization`"), "{err}");
         }
-        assert_eq!(holds(HOLDS, &ext), Ok(true));
+        assert_eq!(
+            holds(HOLDS, &ext),
+            Ok(true),
+            "a condition that does not read the ambiguous header still holds"
+        );
     }
 
     #[test]
@@ -1048,7 +1052,8 @@ mod tests {
                 "exists(http.request_headers['x-api-key'])",
                 &Extensions::default()
             ),
-            Ok(false)
+            Ok(false),
+            "a header read without an HTTP slot finds nothing"
         );
     }
 
@@ -1069,15 +1074,26 @@ mod tests {
         let Err(refusal) = select(&plan) else {
             panic!("the group promised a branch, so the request is denied");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL,
+            "a group with no branch that holds is an unrecognized credential"
+        );
         assert!(
             refusal.violation.reason.contains("nothing fills `subject`"),
             "{}",
             refusal.violation.reason
         );
         let note = &refusal.notes[0];
-        assert_eq!(note.code(), "authentication.no_branch_matched");
-        assert_eq!(note.fields()["entry"], "1");
+        assert_eq!(
+            note.code(),
+            "authentication.no_branch_matched",
+            "the note says no branch matched"
+        );
+        assert_eq!(
+            note.fields()["entry"],
+            "1",
+            "the note names the group's entry index"
+        );
     }
 
     #[test]
@@ -1088,7 +1104,10 @@ mod tests {
         let Err(refusal) = select(&plan) else {
             panic!("no entry applies, so the request is denied");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL,
+            "a list where no entry runs is an unrecognized credential"
+        );
 
         plan.push_always(Vec::new());
         assert!(
@@ -1122,8 +1141,16 @@ mod tests {
             panic!("the second branch holds");
         };
         let note = &selection.notes[0];
-        assert_eq!(note.code(), "authentication.branch_selected");
-        assert_eq!(note.fields()["branch"], "second");
+        assert_eq!(
+            note.code(),
+            "authentication.branch_selected",
+            "the note records the chosen branch"
+        );
+        assert_eq!(
+            note.fields()["branch"],
+            "second",
+            "the first holding branch is chosen, not the first branch"
+        );
     }
 
     /// An exclusive `fills: subject` group whose branches have `conditions`,
@@ -1156,7 +1183,11 @@ mod tests {
             panic!("a branch is chosen");
         };
         let note = &selection.notes[0];
-        assert_eq!(note.code(), "authentication.branch_selected");
+        assert_eq!(
+            note.code(),
+            "authentication.branch_selected",
+            "the first note records the chosen branch"
+        );
         note.fields()["branch"].clone()
     }
 
@@ -1166,43 +1197,66 @@ mod tests {
         let Err(refusal) = select(&plan) else {
             panic!("two credentials for one slot");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_AMBIGUOUS_CREDENTIAL);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_AMBIGUOUS_CREDENTIAL,
+            "two holding branches are an ambiguous credential"
+        );
         assert_eq!(
             refusal.violation.reason,
             "the request carries more than one credential for `subject`: branches `key`, `jwt` \
-             all apply"
+             all apply",
+            "the reason names the slot and every holding branch"
         );
         let note = &refusal.notes[0];
-        assert_eq!(note.code(), "authentication.ambiguous_credential");
-        assert_eq!(note.fields()["fills"], "subject");
-        assert_eq!(note.fields()["branches"], "`key`, `jwt`");
+        assert_eq!(
+            note.code(),
+            "authentication.ambiguous_credential",
+            "the note records the ambiguity"
+        );
+        assert_eq!(
+            note.fields()["fills"],
+            "subject",
+            "the note names the contested slot"
+        );
+        assert_eq!(
+            note.fields()["branches"],
+            "`key`, `jwt`",
+            "the note lists only the holding branches, in order"
+        );
     }
 
     #[test]
     fn an_exclusive_group_runs_its_one_holding_branch_or_its_fallback() {
         assert_eq!(
             chosen(&exclusive(&[("key", FAILS), ("jwt", HOLDS)], true)),
-            "jwt"
+            "jwt",
+            "the one holding branch runs ahead of the fallback"
         );
         assert_eq!(
             chosen(&exclusive(&[("key", FAILS), ("jwt", FAILS)], true)),
-            "fallback"
+            "fallback",
+            "the fallback runs when no conditional branch holds"
         );
 
         let Err(refusal) = select(&exclusive(&[("key", FAILS), ("jwt", FAILS)], false)) else {
             panic!("no branch holds and there is no fallback");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_UNRECOGNIZED_CREDENTIAL,
+            "no holding branch and no fallback is a refusal"
+        );
     }
 
     #[test]
     fn an_exclusive_group_evaluates_every_condition() {
-        // The same group without `exclusive` would choose `key` and never
-        // evaluate the condition that errs.
         let Err(refusal) = select(&exclusive(&[("key", HOLDS), ("jwt", ERRS)], true)) else {
             panic!("every condition is evaluated");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_CONDITION_ERROR,
+            "the condition after the holding branch is still evaluated, and it errs: \
+             without `exclusive` the group would choose `key` and never reach it"
+        );
     }
 
     #[test]
@@ -1230,14 +1284,25 @@ mod tests {
             let Err(refusal) = select(&plan) else {
                 panic!("an error denies rather than moving on");
             };
-            assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+            assert_eq!(
+                refusal.violation.code, VIOLATION_CONDITION_ERROR,
+                "a condition that errs denies with a condition error"
+            );
             assert!(
                 !refusal.violation.reason.contains("http.method"),
                 "the reason stays out of the violation"
             );
             let note = refusal.notes.last().unwrap();
-            assert_eq!(note.code(), "authentication.condition_error");
-            assert!(note.fields()["reason"].contains("http.method"));
+            assert_eq!(
+                note.code(),
+                "authentication.condition_error",
+                "the last note records the condition error"
+            );
+            assert!(
+                note.fields()["reason"].contains("http.method"),
+                "the note carries the reason, got {:?}",
+                note.fields()["reason"]
+            );
         }
     }
 
@@ -1255,7 +1320,11 @@ mod tests {
         let Ok(selection) = select(&plan) else {
             panic!("the second branch holds");
         };
-        assert_eq!(selection.notes[0].fields()["branch"], "[1]");
+        assert_eq!(
+            selection.notes[0].fields()["branch"],
+            "[1]",
+            "the branch whose decision point condition holds is chosen"
+        );
     }
 
     #[test]
@@ -1267,9 +1336,16 @@ mod tests {
         let Err(refusal) = select(&plan) else {
             panic!("an error denies rather than moving on");
         };
-        assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
+        assert_eq!(
+            refusal.violation.code, VIOLATION_CONDITION_ERROR,
+            "a decision point error denies with a condition error"
+        );
         let note = refusal.notes.last().unwrap();
-        assert!(note.fields()["reason"].contains("no such key"));
+        assert!(
+            note.fields()["reason"].contains("no such key"),
+            "the note carries the decision point's error, got {:?}",
+            note.fields()["reason"]
+        );
     }
 
     /// No resolver runs: the condition is decided before the pipeline, so
@@ -1310,7 +1386,11 @@ mod tests {
         );
 
         let distinct = request_with("GET", "/", &[("X-Tag", "a"), ("x", "c")]);
-        assert_eq!(holds(cel("http.method"), &distinct), Ok(true));
+        assert_eq!(
+            holds(cel("http.method"), &distinct),
+            Ok(true),
+            "headers with distinct names are not ambiguous"
+        );
         assert_eq!(
             holds(cel("http.method"), &Extensions::default()),
             Ok(false),

@@ -579,17 +579,23 @@ mod tests {
         assert!(truthy("delegation.depth == 3", &bag));
     }
 
+    /// A field name is a token (RFC 9110 section 5.1), and a token may hold
+    /// `.` (section 5.6.2), so `x-api-key.a` is its own header, not a field
+    /// of `x-api-key`.
     #[test]
     fn a_dotted_header_name_does_not_hide_another_header() {
         for headers in ["request_headers", "response_headers"] {
             let mut bag = AttributeBag::new();
             bag.set(format!("http.{headers}.x-api-key"), "k");
             bag.set(format!("http.{headers}.x-api-key.a"), "other");
-            assert!(truthy(&format!("http.{headers}['x-api-key'] == 'k'"), &bag));
-            assert!(truthy(
-                &format!("http.{headers}['x-api-key.a'] == 'other'"),
-                &bag
-            ));
+            assert!(
+                truthy(&format!("http.{headers}['x-api-key'] == 'k'"), &bag),
+                "{headers}: x-api-key keeps its value beside x-api-key.a"
+            );
+            assert!(
+                truthy(&format!("http.{headers}['x-api-key.a'] == 'other'"), &bag),
+                "{headers}: x-api-key.a is a key of its own"
+            );
         }
     }
 
@@ -598,16 +604,28 @@ mod tests {
         let structured = StructuredInput::default();
         let mut bag = AttributeBag::new();
         let absent = "!('x-api-key' in http.request_headers)";
-        assert!(holds(absent, &condition_to_context(&bag, &structured)));
+        assert!(
+            holds(absent, &condition_to_context(&bag, &structured)),
+            "an empty bag still has request_headers to test membership in"
+        );
 
         bag.set("http.method", "GET");
         let ctx = condition_to_context(&bag, &structured);
-        assert!(holds(absent, &ctx));
-        assert!(holds("http.method == 'GET'", &ctx));
+        assert!(
+            holds(absent, &ctx),
+            "request_headers is present when only the method is set"
+        );
+        assert!(
+            holds("http.method == 'GET'", &ctx),
+            "adding request_headers keeps http.method"
+        );
 
         bag.set("http.request_headers.x-api-key", "k");
         let ctx = condition_to_context(&bag, &structured);
-        assert!(holds("http.request_headers['x-api-key'] == 'k'", &ctx));
+        assert!(
+            holds("http.request_headers['x-api-key'] == 'k'", &ctx),
+            "a header the request sent is read from request_headers"
+        );
     }
 
     #[test]
