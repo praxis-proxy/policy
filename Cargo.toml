@@ -96,7 +96,7 @@ readme = "README.md"
 base64 = "0.23.1"
 # TLS test fixtures. rustls and tokio-rustls select `ring`, matching the
 # bundled transport, so no AWS-LC build enters a test pass.
-rcgen = "0.13.2"
+rcgen = "0.14.12"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 # NFC normalisation of a Basic user-id before it is used as an index key, so
