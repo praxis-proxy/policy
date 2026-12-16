@@ -115,7 +115,7 @@ impl AnyHookHandler for FaultHandler {
                 proto_error_code: None,
             })),
             InjectedFailure::Hang => {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                praxis_policy_orchestration::sleep(Duration::from_secs(60)).await;
                 Ok(erase_result(PluginResult::<FaultPayload>::allow()))
             },
             InjectedFailure::Panic => panic!("injected panic inside a plugin"),

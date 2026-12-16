@@ -485,7 +485,7 @@ mod tests {
                     )),
                     both_slots(),
                     None,
-                    &tokio_util::task::TaskTracker::new(),
+                    &crate::executor::Background::default(),
                 )
                 .await;
             let denied = skipped_checkers(entries.len(), &result)

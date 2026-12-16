@@ -21,7 +21,7 @@ use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use tokio::sync::Mutex;
+use futures::lock::Mutex;
 use zeroize::Zeroizing;
 
 use super::config::SecretsConfig;
@@ -1183,7 +1183,7 @@ impl SecretStore {
     }
 
     /// Hold the refresh lock until publication or a refresh finishes.
-    pub(crate) async fn lock_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(crate) async fn lock_refresh(&self) -> futures::lock::MutexGuard<'_, ()> {
         self.gate.lock.lock().await
     }
 
@@ -3865,7 +3865,7 @@ values:
     impl Drop for LastOwnerPanickingObserver {
         fn drop(&mut self) {
             if self.handle.cell.observers.try_lock().is_err()
-                || self.store.gate.lock.try_lock().is_err()
+                || self.store.gate.lock.try_lock().is_none()
             {
                 self.locks_held.store(true, AtomicOrdering::Release);
             } else {

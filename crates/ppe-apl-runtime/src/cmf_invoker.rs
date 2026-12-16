@@ -63,11 +63,10 @@
 // invoker.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 
 use praxis_policy_core::cmf::CmfHook;
 use praxis_policy_core::engine::PolicyEngine;
@@ -119,9 +118,9 @@ where
     H::Payload: PayloadFields,
 {
     engine: Arc<PolicyEngine>,
-    /// Per-request extensions under interior mutability. Locked across
-    /// awaits — `tokio::sync::Mutex` is required because the executor's
-    /// `invoke_entries` is async.
+    /// Per-request extensions under interior mutability. Each section copies
+    /// in or out and releases the lock before any await, so a plain `Mutex`
+    /// serves; the next step in the request sees every write before it.
     extensions: Arc<Mutex<Extensions>>,
     /// Per-request payload under interior mutability. Same reasoning as
     /// `extensions` — accumulated text rewrites have to be visible to
@@ -249,7 +248,7 @@ where
     /// extract the final (possibly-mutated) payload for body
     /// re-serialization.
     pub async fn current_payload(&self) -> H::Payload {
-        self.payload.lock().await.clone()
+        lock(&self.payload).clone()
     }
 
     /// Did any plugin in this request hand back a payload?
@@ -275,7 +274,7 @@ where
     /// Snapshot the current extensions. Useful for hosts that need to
     /// inspect the post-evaluation extension state (audit, telemetry).
     pub async fn current_extensions(&self) -> Extensions {
-        self.extensions.lock().await.clone()
+        lock(&self.extensions).clone()
     }
 
     /// Shared `Arc<Mutex<Extensions>>` handle. Used by collaborators
@@ -320,7 +319,7 @@ where
         if session_labels.is_empty() {
             return;
         }
-        let mut current = self.extensions.lock().await;
+        let mut current = lock(&self.extensions);
         // `Extensions.security` is `Option<Arc<SecurityExtension>>`.
         // Initialize the slot if absent; `Arc::make_mut` gives us a
         // mutable reference to the underlying value, cloning when
@@ -354,17 +353,18 @@ where
         let Some(sid) = &self.session_id else {
             return Ok(());
         };
-        let current = self.extensions.lock().await;
-        let Some(security) = current.security.as_ref() else {
-            return Ok(());
+        let new_labels: Vec<String> = {
+            let current = lock(&self.extensions);
+            let Some(security) = current.security.as_ref() else {
+                return Ok(());
+            };
+            security
+                .labels
+                .iter()
+                .filter(|l| !self.initial_labels.contains(l.as_str()))
+                .cloned()
+                .collect()
         };
-        let new_labels: Vec<String> = security
-            .labels
-            .iter()
-            .filter(|l| !self.initial_labels.contains(l.as_str()))
-            .cloned()
-            .collect();
-        drop(current); // release the lock before the await
         if !new_labels.is_empty() {
             self.session_store.append_labels(sid, &new_labels).await?;
         }
@@ -392,7 +392,7 @@ where
         // needs it for hook routing. Dropped immediately so we don't
         // hold the lock across the per-entry payload clone.
         let request_entity_type: Option<String> = {
-            let ext = self.extensions.lock().await;
+            let ext = lock(&self.extensions);
             ext.meta.as_ref().and_then(|m| m.entity_type.clone())
         };
 
@@ -424,8 +424,8 @@ where
         // dispatch is part of the same policy invocation, so acquired
         // metadata is shared read-only; the executor filters it on
         // `read_metadata`.
-        let current_payload = self.payload.lock().await.clone();
-        let current_extensions = self.extensions.lock().await.clone();
+        let current_payload = lock(&self.payload).clone();
+        let current_extensions = lock(&self.extensions).clone();
 
         // Per-call taint diff baseline. New labels in `result` minus
         // these become `PluginOutcome.taints`.
@@ -502,7 +502,7 @@ where
             None
         } else if let Some(mp_boxed) = result.modified_payload.as_ref() {
             if let Some(modified) = mp_boxed.as_any().downcast_ref::<H::Payload>() {
-                *self.payload.lock().await = modified.clone();
+                *lock(&self.payload) = modified.clone();
                 // Record the mutation for the host. `Release` so the
                 // flag is visible to `payload_was_modified` even when
                 // this call ran on a `dispatch_parallel` branch task.
@@ -565,7 +565,7 @@ where
             let after_labels = snapshot_labels(&modified_ext);
             let new_labels: Vec<String> =
                 after_labels.difference(&before_labels).cloned().collect();
-            let mut parent_extensions = self.extensions.lock().await;
+            let mut parent_extensions = lock(&self.extensions);
             modified_ext.retain_metadata_from(&parent_extensions);
             *parent_extensions = modified_ext;
             new_labels
@@ -602,7 +602,7 @@ where
 
     /// Take this phase's policy writes in evaluation order.
     pub(crate) async fn field_writes(&self, phase: DispatchPhase) -> Vec<FieldWrite> {
-        let mut pending = self.written_fields.lock().await;
+        let mut pending = lock(&self.written_fields);
         let mut completed = Vec::new();
         for (written_phase, write) in std::mem::take(&mut *pending) {
             if written_phase == phase {
@@ -648,7 +648,7 @@ where
         value: Option<&serde_json::Value>,
         parents: &[FieldParent],
     ) {
-        self.written_fields.lock().await.push((
+        lock(&self.written_fields).push((
             phase,
             FieldWrite {
                 parents: parents.to_vec(),
@@ -671,7 +671,7 @@ where
         let trusted = entry.plugin_ref.trusted_config();
         let source_kind = trusted.kind.clone();
         let on_error = trusted.on_error;
-        let current_extensions = self.extensions.lock().await.clone();
+        let current_extensions = lock(&self.extensions).clone();
         let (result, _background) = self
             .engine
             .invoke_entries::<MetadataFetchHook>(
@@ -718,7 +718,7 @@ where
         // Install into the latest shared state after the source returns. The
         // invocation snapshot may be stale if another writer ran while it was
         // awaited.
-        let mut updated = self.extensions.lock().await;
+        let mut updated = lock(&self.extensions);
         updated
             .install_metadata(&step.plugin_name, &source_kind, facts)
             .map_err(|error| PluginError::Dispatch(error.to_string()))?;
@@ -784,4 +784,14 @@ fn result_target_denial(error: EnvelopeReplaced, phase: DispatchPhase) -> Decisi
         })),
         rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
     }
+}
+
+// -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
+
+/// Lock request state shared across steps. A poisoned lock is recovered: every
+/// section is a copy in or out that cannot leave the value half-written.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

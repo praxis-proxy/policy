@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use praxis_policy_orchestration::{Instant, blocking, timeout};
 
 use crate::error::PluginError;
 
@@ -243,7 +244,7 @@ pub struct FileEffectLog {
     /// writers could interleave one record with another. One writer at a time
     /// closes it and gives recovery a deterministic order to read back.
     /// Cloned handles share the lock, because they share the file.
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    write_lock: Arc<futures::lock::Mutex<()>>,
     /// Appends since the last compaction, shared across cloned handles.
     appends_since_compaction: Arc<AtomicUsize>,
     /// Auto-compaction fires after this many appends. `0` disables it, leaving
@@ -256,7 +257,7 @@ impl FileEffectLog {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: Arc::new(path.into()),
-            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_lock: Arc::new(futures::lock::Mutex::new(())),
             appends_since_compaction: Arc::new(AtomicUsize::new(0)),
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         }
@@ -288,7 +289,7 @@ impl DurableEffectLog for FileEffectLog {
         // It is also released before any compaction below: `recover` takes the
         // same lock, so holding it across the call would deadlock.
         let guard = Arc::clone(&self.write_lock).lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<(), Box<PluginError>> {
+        blocking(move || -> Result<(), Box<PluginError>> {
             let _guard = guard;
             // Whether this call is what brings the file into existence.
             // `fsync` on a file does not make its directory entry durable, so
@@ -461,7 +462,7 @@ impl FileEffectLog {
         // reason as in `append`: a cancelled caller must not release the lock
         // while the rename it guards is still to come.
         let guard = Arc::clone(&self.write_lock).lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<RecoverySummary, Box<PluginError>> {
+        blocking(move || -> Result<RecoverySummary, Box<PluginError>> {
             let _guard = guard;
             let raw = match std::fs::read(path.as_ref()) {
                 Ok(d) => d,
@@ -824,7 +825,7 @@ impl EffectSink {
             let view = observer.view(extensions);
             let call = std::panic::AssertUnwindSafe(observer.handler().on_effect(record, &view))
                 .catch_unwind();
-            match tokio::time::timeout(self.handler_timeout, call).await {
+            match timeout(self.handler_timeout, || std::time::Duration::ZERO, call).await {
                 Ok(Ok(())) => {},
                 Ok(Err(_panic)) => {
                     tracing::error!(
@@ -1209,8 +1210,8 @@ pub struct SinkWait(Arc<std::sync::Mutex<SinkWaitState>>);
 #[derive(Debug, Default)]
 struct SinkWaitState {
     finished: std::time::Duration,
-    /// Tokio's clock, the one the executor's timeout reads.
-    running_since: Option<tokio::time::Instant>,
+    /// The clock the executor's timeout reads.
+    running_since: Option<Instant>,
 }
 
 /// A sink wait under way, from [`SinkWait::start`]. Dropping it, including by
@@ -1219,7 +1220,7 @@ struct SinkWaiting<'a>(&'a SinkWait);
 
 impl SinkWait {
     fn start(&self) -> SinkWaiting<'_> {
-        lock(&self.0).running_since = Some(tokio::time::Instant::now());
+        lock(&self.0).running_since = Some(Instant::now());
         SinkWaiting(self)
     }
 
@@ -1593,6 +1594,7 @@ mod tests {
     /// rewrite runs on a blocking thread that outlives the dropped future, and
     /// a lock released with the future let a later append succeed and then
     /// vanish under the rename of a file read before it existed.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_cancelled_sweep_keeps_later_appends_out_until_it_finishes() {
         use futures::FutureExt as _;

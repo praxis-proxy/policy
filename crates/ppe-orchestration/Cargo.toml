@@ -29,8 +29,17 @@ rust-version.workspace = true
 
 [lib]
 
+[features]
+default = ["tokio"]
+# Hand work to the Tokio runtime driving the calling thread: spawned panic
+# containment, cancelling deadlines, concurrent branches and detached
+# background work. Without it every primitive runs inline on the calling
+# thread; see the crate docs for what changes.
+tokio = ["dep:tokio", "dep:tokio-util"]
+
 [dependencies]
-tokio   = { workspace = true, features = ["rt", "time", "macros"] }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 futures = { workspace = true }
 
 [dev-dependencies]

@@ -34,7 +34,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use praxis_policy_orchestration::Instant;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 
@@ -310,9 +310,16 @@ pub(crate) async fn execute_with_retry_until_counted(
             return Err((HttpTransportError::Timeout, attempt));
         }
         attempt += 1;
-        let mut result = tokio::time::timeout_at(attempt_deadline, transport.execute(attempt_req))
-            .await
-            .unwrap_or(Err(HttpTransportError::Timeout));
+        // On the calling thread the transport runs to completion and a late
+        // result reaches the deadline check below, which keeps its retry
+        // classification. Only a call the runtime cancelled has no result.
+        let budget = attempt_deadline.saturating_duration_since(now);
+        let mut returned = None;
+        let _elapsed = praxis_policy_orchestration::timeout(budget, || Duration::ZERO, async {
+            returned = Some(transport.execute(attempt_req).await);
+        })
+        .await;
+        let mut result = returned.unwrap_or(Err(HttpTransportError::Timeout));
         if Instant::now() >= attempt_deadline {
             if let Err(error) = &result
                 && !policy.should_retry(error)
@@ -338,7 +345,7 @@ pub(crate) async fn execute_with_retry_until_counted(
         }
 
         if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            praxis_policy_orchestration::sleep(delay).await;
         }
     }
 }
@@ -645,6 +652,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn budget_shrinks_later_attempts_and_times_out_at_exhaustion() {
         let attempts = Arc::new(AtomicU32::new(0));
@@ -683,6 +691,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn invocation_deadline_caps_the_first_attempt_before_dispatch() {
         let attempts = Arc::new(AtomicU32::new(0));

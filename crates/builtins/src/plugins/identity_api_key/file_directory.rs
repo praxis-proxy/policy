@@ -162,15 +162,20 @@ impl FileDirectoryConfig {
 /// reload is a whole-file read and parse, which this comfortably covers.
 const RELOAD_WAIT: Duration = Duration::from_secs(2);
 
+/// How often a lookup on the calling thread checks whether an in-flight
+/// reload has finished, while it waits up to [`RELOAD_WAIT`].
+const RELOAD_POLL: Duration = Duration::from_millis(10);
+
 /// Records read from a file, indexed by digest.
 #[derive(Debug)]
 pub struct FileDirectory {
     /// Everything a reload touches, shared so a blocking task can own a clone.
     ///
-    /// Behind an `Arc` because the request-triggered reload runs on
-    /// [`tokio::task::spawn_blocking`], whose closure must be `'static`. A
-    /// dropped `JoinHandle` does not cancel the task, so the state has to
-    /// outlive the caller's future rather than be borrowed from it.
+    /// Behind an `Arc` because the request-triggered reload runs through
+    /// [`praxis_policy_orchestration::blocking`], whose closure must be
+    /// `'static`. On a runtime that is a blocking task a dropped future does
+    /// not cancel, so the state has to outlive the caller's future rather than
+    /// be borrowed from it.
     state: Arc<ReloadState>,
 }
 
@@ -216,7 +221,7 @@ struct ReloadState {
     ///
     /// Async, because a lookup that finds the records past their ceiling
     /// awaits it to learn when the in-flight reload has published.
-    refreshing: Arc<tokio::sync::Mutex<()>>,
+    refreshing: Arc<futures::lock::Mutex<()>>,
 
     /// The number of request-path reload attempts, for regression tests.
     reload_attempts: AtomicU64,
@@ -343,7 +348,7 @@ impl FileDirectory {
                 next_attempt_ms: AtomicU64::new(first_attempt),
                 loaded_at_ms: AtomicU64::new(0),
                 publishing: std::sync::Mutex::new(()),
-                refreshing: Arc::new(tokio::sync::Mutex::new(())),
+                refreshing: Arc::new(futures::lock::Mutex::new(())),
                 reload_attempts: AtomicU64::new(0),
                 peak_concurrent_reloads: AtomicU64::new(0),
                 reloads_in_flight: AtomicU64::new(0),
@@ -475,7 +480,10 @@ impl ReloadState {
     ///
     /// Driven by lookups rather than a timer, because a spawned ticker does
     /// not survive every host: see `refresh_secs`.
-    async fn refresh_if_due(state: &Arc<Self>, deadline: tokio::time::Instant) -> bool {
+    async fn refresh_if_due(
+        state: &Arc<Self>,
+        deadline: praxis_policy_orchestration::Instant,
+    ) -> bool {
         let Some(interval) = state.config.refresh_secs else {
             return false;
         };
@@ -484,7 +492,7 @@ impl ReloadState {
         }
 
         // Another lookup is reloading; past the ceiling `lookup` waits for it.
-        let Ok(slot) = Arc::clone(&state.refreshing).try_lock_owned() else {
+        let Some(slot) = state.refreshing.try_lock_owned() else {
             return false;
         };
 
@@ -496,15 +504,16 @@ impl ReloadState {
 
         state.reload_attempts.fetch_add(1, Ordering::Relaxed);
 
-        // Off the async worker, so a slow read stalls no other task. The slot
-        // and the marker move inside the task: a dropped `JoinHandle` does not
-        // cancel it, and waiters must not be released before it publishes.
+        // Off the async worker, so a slow read stalls no other task; without a
+        // runtime it runs inline. The slot and the marker move inside the
+        // task: a dropped future does not cancel a blocking task, and waiters
+        // must not be released before it publishes.
         // The marker advances on failure too, so a bad file is not retried
         // per request, and counts from the load stamp on success, so the
         // refresh falls due no later than the records go stale.
         let interval_ms = interval.saturating_mul(1000);
         let reloading = Arc::clone(state);
-        let task = tokio::task::spawn_blocking(move || {
+        let task = praxis_policy_orchestration::blocking(move || {
             let _slot = slot;
             let outcome = reloading.reload();
             let from = match &outcome {
@@ -518,7 +527,9 @@ impl ReloadState {
             }
         });
 
-        match tokio::time::timeout_at(deadline, task).await {
+        let budget =
+            deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now());
+        match praxis_policy_orchestration::timeout(budget, || Duration::ZERO, task).await {
             Ok(Ok(())) => {},
             Ok(Err(_join_failed)) => state.warn_reload_failed("the reload task did not complete"),
             Err(_elapsed) => tracing::debug!(
@@ -536,22 +547,40 @@ impl ReloadState {
     ///
     /// Returns at once when the refresh slot is free: no reload is coming, so
     /// the records this lookup sees are the ones it has to answer from.
-    async fn await_reload(&self, deadline: tokio::time::Instant) {
-        if self.refreshing.try_lock().is_err() {
+    async fn await_reload(&self, deadline: praxis_policy_orchestration::Instant) {
+        if self.refreshing.try_lock().is_some() {
+            return;
+        }
+        tracing::debug!(
+            path = %self.config.path.display(),
+            "api key records past their ceiling; waiting for the in-flight reload",
+        );
+        let finished = if praxis_policy_orchestration::runs_detached() {
+            let budget =
+                deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now());
+            praxis_policy_orchestration::timeout(budget, || Duration::ZERO, self.refreshing.lock())
+                .await
+                .is_ok()
+        } else {
+            // Nothing interrupts a wait on the calling thread, and the reload
+            // runs on another one, so check the slot until the deadline.
+            loop {
+                if self.refreshing.try_lock().is_some() {
+                    break true;
+                }
+                let left =
+                    deadline.saturating_duration_since(praxis_policy_orchestration::Instant::now());
+                if left.is_zero() {
+                    break false;
+                }
+                praxis_policy_orchestration::sleep(left.min(RELOAD_POLL)).await;
+            }
+        };
+        if !finished {
             tracing::debug!(
                 path = %self.config.path.display(),
-                "api key records past their ceiling; waiting for the in-flight reload",
+                "the in-flight reload did not finish in time; answering from the loaded records",
             );
-            if tokio::time::timeout_at(deadline, self.refreshing.lock())
-                .await
-                .is_err()
-            {
-                tracing::debug!(
-                    path = %self.config.path.display(),
-                    "the in-flight reload did not finish in time; answering from the loaded \
-                     records",
-                );
-            }
         }
     }
 
@@ -588,7 +617,7 @@ impl KeyDirectory for FileDirectory {
             return Ok(None);
         }
 
-        let deadline = tokio::time::Instant::now() + RELOAD_WAIT;
+        let deadline = praxis_policy_orchestration::Instant::now() + RELOAD_WAIT;
         let attempted = ReloadState::refresh_if_due(&self.state, deadline).await;
 
         // Past the ceiling, deny as a directory failure, not an unknown key.
@@ -627,3 +656,68 @@ impl KeyDirectory for FileDirectory {
 /// The index a record set compiles to, so a caller can hold one without the
 /// file behind it.
 pub type RecordIndex = Arc<HashMap<String, KeyRecord>>;
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain thread with no runtime, waiting for the records to pass their ceiling"
+    )]
+    fn a_caller_thread_lookup_waiting_on_a_stalled_reload_denies_at_the_deadline() {
+        let path = std::env::temp_dir().join(format!(
+            "ppe-api-key-stalled-reload-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "keys: []\n").expect("the record file is written");
+        let config = serde_yaml::from_str(&format!(
+            "path: {}\nrefresh_secs: 1\nmax_staleness_secs: 1",
+            path.display()
+        ))
+        .expect("the backend config parses");
+        let directory = Arc::new(FileDirectory::new(config).expect("the file loads"));
+
+        // Another thread's reload holds the refresh slot and does not finish.
+        let in_flight = directory
+            .state
+            .refreshing
+            .try_lock_owned()
+            .expect("the slot is free");
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let looking_up = Arc::clone(&directory);
+        let started = Instant::now();
+        let lookup = std::thread::spawn(move || {
+            let outcome = praxis_policy_orchestration::block_on(looking_up.lookup(
+                &PresentedKey::new(&b"sk-oai-alice"[..]),
+                &praxis_policy_core::host::InitExtensions::new(),
+            ));
+            let _ = sender.send(outcome.map(|found| found.is_some()));
+        });
+        let outcome = receiver.recv_timeout(RELOAD_WAIT + Duration::from_secs(3));
+        let waited = started.elapsed();
+        drop(in_flight);
+        lookup.join().expect("the lookup thread completes");
+        let _ = std::fs::remove_file(&path);
+
+        let outcome =
+            outcome.expect("the lookup returns at its deadline, not when the reload does");
+        assert!(
+            matches!(outcome, Err(DirectoryError::Unavailable(_))),
+            "records past their ceiling deny as a directory failure: {outcome:?}"
+        );
+        assert!(
+            waited >= RELOAD_WAIT,
+            "it waits for the reload up to the deadline: {waited:?}"
+        );
+    }
+}

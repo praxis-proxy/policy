@@ -51,8 +51,6 @@ use praxis_policy_apl_runtime::{
     AplOptions, ElicitationPluginInvoker, RouteDispatchPlan, register_apl,
 };
 
-use tokio::sync::Mutex as AsyncMutex;
-
 // ---------------------------------------------------------------------
 // Fake ElicitationHook plugin — records each operation it saw and
 // produces a configurable response per operation.
@@ -223,7 +221,7 @@ fn elicit_step() -> ElicitStep {
 }
 
 fn invoker(mgr: Arc<PolicyEngine>, plan: Arc<RouteDispatchPlan>) -> ElicitationPluginInvoker {
-    ElicitationPluginInvoker::new(mgr, Arc::new(AsyncMutex::new(Extensions::default())), plan)
+    ElicitationPluginInvoker::new(mgr, Arc::new(Mutex::new(Extensions::default())), plan)
 }
 
 fn invoker_with_extensions(
@@ -231,7 +229,7 @@ fn invoker_with_extensions(
     plan: Arc<RouteDispatchPlan>,
     extensions: Extensions,
 ) -> ElicitationPluginInvoker {
-    ElicitationPluginInvoker::new(mgr, Arc::new(AsyncMutex::new(extensions)), plan)
+    ElicitationPluginInvoker::new(mgr, Arc::new(Mutex::new(extensions)), plan)
 }
 
 // ---------------------------------------------------------------------

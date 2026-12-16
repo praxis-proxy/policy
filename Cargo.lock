@@ -3228,6 +3228,7 @@ version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures",
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
  "praxis-policy-core",
@@ -3267,6 +3268,7 @@ dependencies = [
  "praxis-policy-apl-core",
  "praxis-policy-apl-runtime",
  "praxis-policy-core",
+ "praxis-policy-orchestration",
  "rand 0.8.8",
  "redis",
  "regorus",
@@ -3312,7 +3314,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "tokio-util",
  "tracing",
  "uuid",
  "wildmatch",
@@ -3338,6 +3339,7 @@ version = "0.8.0"
 dependencies = [
  "futures",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

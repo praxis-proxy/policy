@@ -535,7 +535,7 @@ impl PdpResolver for OpaResolver {
         let query = query.to_owned();
         let decision_field = self.decision_field.clone();
         let policy_sources = Arc::clone(&self.policy_sources);
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = praxis_policy_orchestration::blocking(move || {
             stack::guarded(move || {
                 let mut engine = engine;
                 if input == regorus::Value::Undefined {
