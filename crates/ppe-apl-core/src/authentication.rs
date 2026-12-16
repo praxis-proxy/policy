@@ -161,6 +161,27 @@ impl AuthenticationCondition {
         }
         Some(headers)
     }
+
+    /// Why an APL condition cannot run before identity is resolved: the first
+    /// key it reads that [`condition_key_allowed`] refuses. `None` when it
+    /// reads only request attributes, and for a decision point's condition,
+    /// which its decision point checks.
+    ///
+    /// Parsing checks it, and so does every load, for a condition a host built
+    /// in code.
+    pub fn unavailable_key_error(&self) -> Option<String> {
+        let Self::Apl { source, expression } = self else {
+            return None;
+        };
+        let key = expression_keys(expression)
+            .into_iter()
+            .find(|key| !condition_key_allowed(key))?;
+        Some(format!(
+            "`when: {source}` reads `{key}`; authentication conditions run before identity is \
+             resolved, so they read only `http.request_headers.*`, `http.authorization.scheme`, \
+             `http.authorization.credentials`, `http.path`, `http.method` and `http.host`"
+        ))
+    }
 }
 
 /// One entry of an `authentication:` block.
@@ -511,20 +532,14 @@ fn parse_when_do(map: &serde_yaml::Mapping) -> Result<WhenDo, String> {
 /// Parse an APL condition and check that it reads only request attributes.
 fn parse_condition(source: &str) -> Result<AuthenticationCondition, String> {
     let expression = parse_predicate(source).map_err(|e| format!("`when:` {e}"))?;
-    if let Some(key) = expression_keys(&expression)
-        .into_iter()
-        .find(|key| !condition_key_allowed(key))
-    {
-        return Err(format!(
-            "`when: {source}` reads `{key}`; authentication conditions run before identity is \
-             resolved, so they read only `http.request_headers.*`, `http.authorization.scheme`, \
-             `http.authorization.credentials`, `http.path`, `http.method` and `http.host`"
-        ));
-    }
-    Ok(AuthenticationCondition::Apl {
+    let condition = AuthenticationCondition::Apl {
         source: source.to_owned(),
         expression,
-    })
+    };
+    match condition.unavailable_key_error() {
+        Some(error) => Err(error),
+        None => Ok(condition),
+    }
 }
 
 /// Parse a string entry: a bare resolver name or `run(name)`.

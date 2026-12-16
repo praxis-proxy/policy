@@ -4401,7 +4401,8 @@ fn authentication_sections(
 ///
 /// Parsing checks an APL condition whole, but only the decision point can read
 /// its own. This is separate from the rest of validation because the decision
-/// points exist only once a load has built them.
+/// points exist only once a load has built them. An APL condition's keys are
+/// checked again here, for a config a host built in code.
 ///
 /// # Errors
 ///
@@ -4416,6 +4417,11 @@ pub(crate) fn validate_authentication_conditions(
     use crate::identity::{AuthenticationCondition, AuthenticationEntry};
 
     let check = |condition: &AuthenticationCondition, at: &str| {
+        // YAML parsing checks an APL condition's keys; a host can build one in
+        // code and skip the parser.
+        if let Some(error) = condition.unavailable_key_error() {
+            return Err(config_error(format!("{at}: {error}")));
+        }
         let AuthenticationCondition::Pdp(call) = condition else {
             return Ok(());
         };
@@ -7417,6 +7423,45 @@ routes:
         let err = parse_config(yaml).expect_err("scalar identity should fail");
         let msg = format!("{err}");
         assert!(msg.contains("list of steps"), "got: {msg}");
+    }
+
+    /// A host can build a condition in code, skipping the parser's key check,
+    /// so the load checks it again.
+    #[test]
+    fn a_condition_built_in_code_is_checked_for_identity_keys() {
+        use crate::identity::{AuthenticationCondition, AuthenticationEntry};
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - when: "http.method == 'GET'"
+      do: [corp-jwt]
+"#;
+        let mut cfg = parse_config(yaml).unwrap();
+        let pdps = crate::pdp::PdpRouter::new();
+        assert!(
+            validate_authentication_conditions(&cfg, &pdps).is_ok(),
+            "a condition on http.method loads"
+        );
+
+        let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+        let AuthenticationEntry::When { condition, .. } = &mut steps[0] else {
+            panic!("the fixture's first step is a `when:` step");
+        };
+        *condition = AuthenticationCondition::Apl {
+            source: "exists(subject.id)".to_owned(),
+            expression: praxis_policy_apl_core::parse_predicate("exists(subject.id)").unwrap(),
+        };
+        let error = validate_authentication_conditions(&cfg, &pdps)
+            .expect_err("a condition reading subject.id fails the load");
+        assert!(
+            error.to_string().contains("reads `subject.id`"),
+            "the error names the key, got {error}"
+        );
     }
 
     #[test]

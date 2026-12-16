@@ -212,7 +212,11 @@ async fn a_cel_condition_error_denies_whatever_on_error_says() {
         let result = resolve(&mgr, http(&[("x-other", "v")])).await;
         assert_eq!(outcome(&result), "auth.condition_error", "{on_error}");
         let note = result.decision_log.notes().last().unwrap();
-        assert!(note.fields()["reason"].contains("no such key"));
+        assert_eq!(
+            note.fields()["reason"],
+            "the `cel` decision point could not evaluate the condition",
+            "{on_error}: the note names the decision point, not CEL's error"
+        );
     }
 }
 
@@ -289,4 +293,28 @@ async fn a_cel_condition_needs_no_apl_runtime() {
     mgr.initialize().await.expect("initialize");
 
     assert_eq!(outcome(&resolve(&mgr, http(&[])).await), "api-key");
+}
+
+/// A file and the same YAML string build the same decision points.
+#[tokio::test]
+async fn a_config_file_keeps_its_decision_points() {
+    let path = std::env::temp_dir().join(format!(
+        "ppe-cel-condition-file-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&path, config(CEL_PDP, r#"{ cel: "http.method == 'GET'" }"#))
+        .expect("the config file is written");
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scripted", Box::new(NamedSubjectFactory));
+    mgr.register_pdp_factory(Arc::new(CelPdpFactory::new()));
+    let loaded = mgr.load_config_file(&path);
+    std::fs::remove_file(&path).expect("the config file is removed");
+    loaded.expect("global.pdp in a file builds the cel decision point");
+    mgr.initialize().await.expect("initialize");
+
+    assert_eq!(
+        outcome(&resolve(&mgr, http(&[])).await),
+        "api-key",
+        "the file's cel condition chooses the first branch"
+    );
 }

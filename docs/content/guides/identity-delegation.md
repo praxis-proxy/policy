@@ -357,7 +357,10 @@ route` order, `replace_inherited` drops what came before, and a group counts as
 one entry. The decision log records `authentication.branch_selected` with the
 chosen branch's `id:` (or its position), `authentication.no_branch_matched`,
 `authentication.ambiguous_credential` with the branches that held, or
-`authentication.condition_error` with the key that failed. The audit logger
+`authentication.condition_error` with the reason. For a decision point
+condition the reason names only the decision point: its own error can quote
+the request, credentials included, so it is logged at `debug` level and nowhere
+else. The audit logger
 writes them as `decision_notes`, and the OCSF sink as `aid.notes` under
 `unmapped`.
 

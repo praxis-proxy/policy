@@ -175,7 +175,20 @@ impl<'a> ConditionInput<'a> {
                     &StructuredInput::default(),
                 )
                 .await
-                .map_err(|error| ConditionError::new(error.to_string()))
+                .map_err(|error| {
+                    // A resolver's error can quote the request, credentials
+                    // included: CEL prints an operator's operands. The note
+                    // and the warning name only the decision point.
+                    tracing::debug!(
+                        dialect = call.dialect.key(),
+                        %error,
+                        "authentication condition error; may contain request values",
+                    );
+                    ConditionError::new(format!(
+                        "the `{}` decision point could not evaluate the condition",
+                        call.dialect.key()
+                    ))
+                })
             },
         }
     }
@@ -1341,10 +1354,10 @@ mod tests {
             "a decision point error denies with a condition error"
         );
         let note = refusal.notes.last().unwrap();
-        assert!(
-            note.fields()["reason"].contains("no such key"),
-            "the note carries the decision point's error, got {:?}",
-            note.fields()["reason"]
+        assert_eq!(
+            note.fields()["reason"],
+            "the `cel` decision point could not evaluate the condition",
+            "the note names the decision point, not its error, which can quote the request"
         );
     }
 
@@ -1352,7 +1365,7 @@ mod tests {
     /// neither may stall or unwind the request.
     #[test]
     fn a_decision_point_that_hangs_or_panics_is_a_condition_error() {
-        for (source, reason) in [("hang", "PDP timed out"), ("panic", "PDP task panicked")] {
+        for source in ["hang", "panic"] {
             let mut plan = AuthenticationPlan::default();
             plan.push_when(None, condition(cel(source)), Vec::new());
             plan.push_always(Vec::new());
@@ -1365,10 +1378,10 @@ mod tests {
                 "{source}"
             );
             let note = refusal.notes.last().expect("a condition error note");
-            assert!(
-                note.fields()["reason"].contains(reason),
-                "{source}: the note says why, got {:?}",
-                note.fields()["reason"]
+            assert_eq!(
+                note.fields()["reason"],
+                "the `cel` decision point could not evaluate the condition",
+                "{source}: the note names the decision point"
             );
         }
     }

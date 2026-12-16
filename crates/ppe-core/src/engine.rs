@@ -1874,6 +1874,29 @@ fn snapshot_from_config(
     }
 }
 
+/// A document's `global.pdp[]` entries, which the typed config does not carry.
+///
+/// A value that is not a list is refused rather than read as none: skipping it
+/// would quietly drop the decision points the document meant to keep.
+fn document_pdp_entries(raw: &serde_yaml::Value) -> Result<&[serde_yaml::Value], Box<PluginError>> {
+    match raw.get("global").and_then(|g| g.get("pdp")) {
+        None => Ok(&[]),
+        Some(value) => value
+            .as_sequence()
+            .map(Vec::as_slice)
+            .ok_or_else(|| config_error("global.pdp must be a list".to_owned())),
+    }
+}
+
+/// The global blocks a plugin factory may reference, read from the document.
+fn document_factory_context(raw: &serde_yaml::Value) -> crate::factory::FactoryContext {
+    crate::factory::FactoryContext::with_session_store(
+        raw.get("global")
+            .and_then(|g| g.get("session_store"))
+            .cloned(),
+    )
+}
+
 /// Build one `global.pdp[]` entry through the factory its `kind:` names,
 /// wrapped in a decision cache when the entry declares `cache:`.
 ///
@@ -2242,8 +2265,21 @@ impl PolicyEngine {
     /// Returns `PluginError::Config` when the file cannot be read or parsed, and
     /// whatever [`Self::load_config`] reports for the parsed contents.
     pub fn load_config_file(&self, path: &Path) -> Result<(), Box<PluginError>> {
-        let policy_config = config::load_config(path)?;
-        self.load_config(policy_config)
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            config_error(format!(
+                "failed to read config file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let policy_config = config::parse_config(&content)?;
+        // The typed config has no `global.pdp` or `global.session_store`, so
+        // they are read from the document, as `load_config_yaml` reads them:
+        // a file and the same YAML string must build the same decision points.
+        let raw: serde_yaml::Value = serde_yaml::from_str(&content)
+            .map_err(|e| config_error(format!("failed to parse config YAML: {e}")))?;
+        let pdp_router =
+            self.build_pdp_router(document_pdp_entries(&raw)?, std::sync::Weak::new())?;
+        self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)
     }
 
     /// Load plugins from a parsed config.
@@ -2745,25 +2781,10 @@ impl PolicyEngine {
         let parsed_plugins: Vec<crate::plugin::PluginConfig> = policy_config.plugins.clone();
 
         // This load's decision points, built before anything is committed so a
-        // bad `global.pdp[]` entry leaves the running config in place. A value
-        // that is not a list is refused rather than read as none: skipping it
-        // would quietly drop the decision points the document meant to keep.
-        let pdp_entries: &[serde_yaml::Value] = match raw.get("global").and_then(|g| g.get("pdp")) {
-            None => &[],
-            Some(value) => value
-                .as_sequence()
-                .ok_or_else(|| config_error("global.pdp must be a list".to_owned()))?,
-        };
-        let pdp_router = self.build_pdp_router(pdp_entries, Arc::downgrade(self))?;
-
-        // Existing plugin-instantiation path, with the global blocks a plugin
-        // may reference.
-        let context = crate::factory::FactoryContext::with_session_store(
-            raw.get("global")
-                .and_then(|g| g.get("session_store"))
-                .cloned(),
-        );
-        self.load_config_with(policy_config, &context, pdp_router)?;
+        // bad `global.pdp[]` entry leaves the running config in place.
+        let pdp_router =
+            self.build_pdp_router(document_pdp_entries(&raw)?, Arc::downgrade(self))?;
+        self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)?;
 
         // Visitor walk. No-op when no visitors registered — the common
         // case for hosts that don't use the orchestrator extension point.
