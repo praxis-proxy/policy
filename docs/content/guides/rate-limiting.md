@@ -399,6 +399,8 @@ no eviction event, so the plugin cannot log one. A small capacity (below
 10,000) for a counter keyed on `http.client_address` or a caller-controlled
 attribute raises a load-time warning.
 
+### Redis-backed counters
+
 To share request or token counters across engines, enable `experimental-ratelimit-redis`.
 After installing the builtins and before loading policy, register the host's
 provider-backed factory on the engine:
@@ -415,6 +417,24 @@ Add `storage: redis` under the plugin's `config` and
 `check_persistent_ratelimit` to its `capabilities`. The host supplies
 Limitador's async Redis connection provider and manages its lifecycle.
 Redis-backed counters require Redis 7.0 or later.
+
+This policy allows one request every ten minutes across all engines sharing
+the namespace:
+
+```yaml
+plugins:
+  - name: edge
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: shared-edge-requests
+      storage: redis
+      limits: [{max: 1, seconds: 600}]
+global:
+  rate_limits: [edge]
+```
+
 Equivalent rules in the same namespace share counters on the same Redis
 database, even if their accounting units differ. Use separate namespaces
 for request and token budgets, including when changing a policy's `unit`.

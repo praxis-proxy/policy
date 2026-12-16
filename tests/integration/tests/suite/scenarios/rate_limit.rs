@@ -328,19 +328,16 @@ pub(super) mod redis_counters {
     pub(crate) async fn shares_counters_across_engines_and_policy_reload(url: String) {
         tokio::time::timeout(Duration::from_secs(60), async {
             let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
-            let yaml = format!(
-                "plugins:
-  - name: edge
-    kind: ratelimit/limitador
-    hooks: [ratelimit.pre_identity]
-    capabilities: [check_persistent_ratelimit]
-    config:
-      namespace: '{namespace}'
-      storage: redis
-      limits: [{{max: 1, seconds: 600}}]
-global:
-  rate_limits: [edge]"
-            );
+            let guide = include_str!("../../../../../docs/content/guides/rate-limiting.md");
+            let (_, section) = guide
+                .split_once("### Redis-backed counters")
+                .expect("Redis guide section");
+            let (_, block) = section
+                .split_once("```yaml\n")
+                .expect("Redis policy example");
+            let (example, _) = block.split_once("\n```").expect("closed YAML block");
+            let yaml = example.replace("shared-edge-requests", &namespace);
+            assert_ne!(yaml, example, "each run must use its own Redis namespace");
             let client = redis::Client::open(url).expect("valid test endpoint");
             let a = load_engine(
                 &yaml,
