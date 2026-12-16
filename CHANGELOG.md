@@ -260,6 +260,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   as `auth.directory_unavailable` against the records it is about to replace.
   ([#347](https://github.com/praxis-proxy/policy/issues/347))
 
+- **Route cache after a reload.** A request that resolved its route against
+  the configuration a reload had just replaced could cache what it built after
+  the reload cleared the cache, so later requests ran the old load's plugins
+  until the next clear. It is no longer cached.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

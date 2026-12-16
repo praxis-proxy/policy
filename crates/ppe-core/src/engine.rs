@@ -4976,7 +4976,15 @@ impl PolicyEngine {
                 .route_cache
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.len() >= snapshot.route_cache_max_entries {
+            // Entries built from a snapshot a reload has since replaced must
+            // not outlive the reload's clear: a plan would pair the old load's
+            // conditions and resolvers with the new load's decision points. A
+            // reload stores its snapshot before it clears, and the clear waits
+            // for this lock, so checking here closes the gap.
+            let replaced = !std::ptr::eq(&**self.runtime.load(), snapshot);
+            if replaced {
+                false
+            } else if cache.len() >= snapshot.route_cache_max_entries {
                 !self.route_cache_full_warned.swap(true, Ordering::AcqRel)
             } else {
                 cache.insert(cache_key, cached.clone());
@@ -11268,6 +11276,70 @@ routes:
         mgr.register_handler::<TestHook, _>(extra, extra_cfg)
             .unwrap();
         assert_eq!(mgr.routing_cache_size(), 0);
+    }
+
+    /// A request that loaded its snapshot before a reload finishes resolving
+    /// after the reload cleared the cache. What it built must not be cached,
+    /// or the next request would run the old load's entries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn entries_built_from_a_replaced_snapshot_are_not_cached() {
+        register_fixture_hooks();
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: allow_plugin
+    kind: test/allow
+    hooks: [test_hook]
+    mode: sequential
+routes:
+  - tool: get_compensation
+"#;
+        let policy_config = parse_fixture_config(yaml).unwrap();
+        let mut factories = PluginFactoryRegistry::new();
+        factories.register("test/allow", Box::new(AllowPluginFactory));
+        let mgr = PolicyEngine::from_config(policy_config, &factories).unwrap();
+        mgr.initialize().await.unwrap();
+        let ext = Extensions {
+            meta: Some(std::sync::Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some("tool".into()),
+                entity_name: Some("get_compensation".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let hook_type = HookType::new("test_hook");
+
+        let old = mgr.load_runtime();
+        let extra_cfg = make_config("late_plugin", 20, PluginMode::Sequential);
+        let extra = Arc::new(AllowPlugin {
+            cfg: extra_cfg.clone(),
+        });
+        mgr.register_handler::<TestHook, _>(extra, extra_cfg)
+            .unwrap();
+
+        let entries = old.registry.entries_for_hook(&hook_type);
+        let resolved = mgr
+            .filter_entries_by_route(&old, entries, &ext, "test_hook")
+            .await;
+        assert!(resolved.is_ok(), "the old snapshot still resolves");
+        assert_eq!(
+            mgr.routing_cache_size(),
+            0,
+            "entries from a replaced snapshot must not be cached"
+        );
+
+        let live = mgr.load_runtime();
+        let entries = live.registry.entries_for_hook(&hook_type);
+        let resolved = mgr
+            .filter_entries_by_route(&live, entries, &ext, "test_hook")
+            .await;
+        assert!(resolved.is_ok(), "the live snapshot resolves");
+        assert_eq!(
+            mgr.routing_cache_size(),
+            1,
+            "entries from the live snapshot are cached"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
