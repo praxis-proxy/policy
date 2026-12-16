@@ -207,8 +207,9 @@ credential](provider-credentials.md) returns
    cluster. Use `NotRequired` for a candidate that needs no credential and
    `NoDecision` when nothing was published. Never infer one from a header the
    caller can set.
-4. **Check the cluster.** Refuse when the router's cluster and the one the
-   request will be sent to differ. PPE compares names only.
+4. **Check the cluster.** Refuse with `credential.cluster_mismatch` (503) when
+   the router's cluster and the one the request will be sent to differ. PPE
+   compares names only.
 5. **Apply the removals, then set the header.** Apply them after every other
    header change, and treat the value as a secret: redact it from logs, traces
    and any response that echoes it.
@@ -224,7 +225,12 @@ set, so refuse the request if it must not go out without its routed
 credential.
 
 Refuse a request whose router requires a credential when the decision carries no
-plan: its route did not opt in.
+plan, with `credential.route_not_enabled` (503): its route did not opt in.
+
+Both codes are exported beside the engine's, as
+`CREDENTIAL_CLUSTER_MISMATCH_CODE` and `CREDENTIAL_ROUTE_NOT_ENABLED_CODE` in
+`credential_plan`, so every host raises the same strings. The engine never
+raises them.
 
 ## Related pages
 

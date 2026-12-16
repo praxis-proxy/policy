@@ -39,6 +39,16 @@ pub const CREDENTIAL_BIND_UNAVAILABLE_CODE: &str = "credential.bind_unavailable"
 /// that requires no credential on a route that does not allow that.
 pub const CREDENTIAL_DECISION_MISSING_CODE: &str = "credential.decision_missing";
 
+/// Violation code a host raises when the router's cluster and the one the
+/// request will be sent to differ. The engine never raises it; Praxis's
+/// `policy` filter does.
+pub const CREDENTIAL_CLUSTER_MISMATCH_CODE: &str = "credential.cluster_mismatch";
+
+/// Violation code a host raises when the router requires a credential but the
+/// matched route did not opt in, so the decision carries no plan. The engine
+/// never raises it; Praxis's `policy` filter does.
+pub const CREDENTIAL_ROUTE_NOT_ENABLED_CODE: &str = "credential.route_not_enabled";
+
 /// Violation code for a destination the mapped credential may not be sent to.
 pub const CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE: &str = "credential.destination_not_allowed";
 
