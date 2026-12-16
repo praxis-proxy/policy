@@ -274,7 +274,9 @@ impl MetadataCache {
 
     /// Drop the response under `key` after the source refused it outright.
     pub(crate) async fn forget(&self, key: &CacheKey) -> Result<(), String> {
-        let guard = self.cache_access().await?;
+        // Not `cache_access`: a fence from another invalidation must not skip
+        // this withdrawal, or the refused answer outlives that fence.
+        let guard = self.invalidation.read().await;
         // Fenced from the start, so a cancelled withdrawal cannot leave the
         // refused answer readable.
         let pending = PendingInvalidation::withdrawal(self);
@@ -822,6 +824,20 @@ pub(crate) mod tests {
             cache.lookup(&key(1)).await.is_err(),
             "the refused answer cannot be read after a cancelled withdrawal"
         );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_runs_while_another_invalidation_is_pending() {
+        let cache = cache();
+        retained(&cache);
+        let other = PendingInvalidation::withdrawal(&cache);
+        cache
+            .forget(&key(1))
+            .await
+            .expect("a pending invalidation does not skip this withdrawal");
+        assert!(!cache.retains(&key(1)), "the refused answer is gone");
+        other.finish(true);
+        assert!(!cache.is_fenced());
     }
 
     #[tokio::test]
