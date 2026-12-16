@@ -497,7 +497,9 @@ impl fmt::Debug for CredentialBinding {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct CredentialAudit {
-    /// The configuration generation the request was decided on.
+    /// The configuration generation the request was decided on. A secrets-only
+    /// reload keeps it, so two records with the same generation can name
+    /// different `provider_ref`s for one secret.
     pub generation: u64,
 
     /// [`CREDENTIAL_BOUND`], [`CREDENTIAL_NOT_REQUIRED`], or the denial's code.
