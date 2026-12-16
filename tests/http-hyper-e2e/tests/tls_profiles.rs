@@ -33,7 +33,11 @@ struct TlsFixture {
 }
 
 fn tls_fixture(require_client: bool) -> TlsFixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[expect(
+        deprecated,
+        reason = "TLS fixtures use ring to match the bundled transport"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let ca_key = KeyPair::generate().expect("CA key");
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -64,15 +68,18 @@ fn tls_fixture(require_client: bool) -> TlsFixture {
     let client = issue(true);
     let server_chain = vec![CertificateDer::from(server.certificate.clone())];
     let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.key.clone()));
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("TLS protocol versions");
     let server_config = if require_client {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca.clone()))
             .expect("CA root");
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("client verifier");
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .expect("client verifier");
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(server_chain, server_key)

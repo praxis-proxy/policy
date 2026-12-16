@@ -204,18 +204,16 @@ impl ClientIdentity {
             .map(CertificateDer::from)
             .collect();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key.clone()));
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| {
-            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
-        })?
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_client_auth_cert(certificate_chain, key)
-        .map_err(|error| {
-            HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
-        })?;
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| {
+                HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+            })?
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_client_auth_cert(certificate_chain, key)
+            .map_err(|error| {
+                HttpTransportError::InvalidRequest(format!("TLS client identity: {error}"))
+            })?;
         Ok(Self {
             certificates,
             private_key,
@@ -528,12 +526,13 @@ impl HyperTransport {
                 })?;
             }
         }
-        let tls_builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| HttpTransportError::Connect(format!("rustls client configuration: {e}")))?
-        .with_root_certificates(roots);
+        let tls_builder =
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| {
+                    HttpTransportError::Connect(format!("rustls client configuration: {e}"))
+                })?
+                .with_root_certificates(roots);
         let tls_config = if let Some(identity) =
             profile.and_then(|profile| profile.client_identity.as_ref())
         {
@@ -859,6 +858,14 @@ fn parse_destination(destination: &str) -> Result<(String, u16), HttpTransportEr
         (true, None) => return Err(invalid()),
     };
     Ok((authority.host().to_ascii_lowercase(), port))
+}
+
+#[expect(
+    deprecated,
+    reason = "the bundled transport uses ring and does not require post-quantum TLS"
+)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn default_port(uri: &http::Uri) -> u16 {
