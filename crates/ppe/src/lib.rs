@@ -230,6 +230,20 @@ pub fn crypto_capability_report() -> CryptoCapabilityReport {
 /// [`prelude`].
 pub use praxis_policy_core::factory::{FactoryContext, PluginFactory, PluginInstance};
 
+/// What a host needs to bind a routed provider credential.
+///
+/// An allow on a route that opted in carries a [`CredentialPlan`]. After
+/// routing, the host passes it to `PolicyEngine::bind_credential` with a
+/// [`CredentialSelector`] naming the chosen candidate's [`CredentialReference`],
+/// and applies the [`CredentialBinding`] it gets back. A plan has no
+/// constructor and cannot be copied, so only the host that received one can
+/// bind it, and only once.
+pub use praxis_policy_core::assertions::{CredentialReference, CredentialReferenceError};
+pub use praxis_policy_core::credential_plan::{
+    CredentialAudit, CredentialBindResult, CredentialBinding, CredentialPlan, CredentialSelector,
+    CredentialStrategy,
+};
+
 /// What a host needs to give the engine its secrets.
 ///
 /// A host builds a [`SecretProviderRegistry`] holding the backends this build

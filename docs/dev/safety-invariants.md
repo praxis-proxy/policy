@@ -170,6 +170,18 @@ in `crates/ppe-core/src/config.rs`;
 `an_aborting_build_refuses_to_load` in
 `crates/builtins/src/plugins/ratelimit/factory.rs`.
 
+**I15. A failed `credential_bind:` step never releases a credential.** A
+selected step in `concurrent` mode that errors, panics, hangs past its
+timeout, is disabled or is no longer registered denies with
+`credential.bind_unavailable` (503), and no header value is returned. A step
+listed in `sequential`, `transform` or `disabled` mode, or with `on_error`
+other than `fail` on a `concurrent` one, fails the load. `audit` and
+`fire_and_forget` steps observe, so their failure changes no outcome.
+Tests: `an_enforcing_step_that_fails_refuses_the_bind`,
+`a_missing_enforcing_step_refuses_and_a_missing_observer_does_not` and
+`a_bind_step_that_cannot_enforce_or_observe_safely_is_refused` in
+`crates/ppe-core/tests/assertions_e2e.rs`.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per
@@ -186,6 +198,9 @@ plus a `None` control, missing-attribute, and malformed policy.
 Rate-limit axis, one cell per
 `{ratelimit.pre_identity, ratelimit.post_identity} × {policy, hooks}`, as
 I14 lists.
+
+Credential-bind axis, one `concurrent` cell per
+`{error, hang, panic, disabled, unregistered}`, as I15 lists.
 
 ## What is not an invariant
 

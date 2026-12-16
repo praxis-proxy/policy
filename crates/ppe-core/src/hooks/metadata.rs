@@ -81,6 +81,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
 use crate::cmf::constants::CMF_HOOK_METADATA;
+use crate::credential_plan::CREDENTIAL_HOOK_METADATA;
 use crate::delegation::hook::DELEGATION_HOOK_METADATA;
 use crate::elicitation::hook::ELICITATION_HOOK_METADATA;
 use crate::http_hook::HTTP_HOOK_METADATA;
@@ -196,6 +197,7 @@ const HOOK_TABLES: &[&[(&str, HookMetadata)]] = &[
     METADATA_HOOK_METADATA,
     RATELIMIT_HOOK_METADATA,
     REVOCATION_HOOK_METADATA,
+    CREDENTIAL_HOOK_METADATA,
 ];
 
 /// How many rows the per-module tables hold between them, so the flat
@@ -312,6 +314,7 @@ mod tests {
     use crate::cmf::constants::{
         ENTITY_HTTP, ENTITY_LLM, ENTITY_TOOL, HOOK_CMF_LLM_OUTPUT, HOOK_CMF_TOOL_PRE_INVOKE,
     };
+    use crate::credential_plan::{CredentialBindHook, HOOK_CREDENTIAL_BIND};
     use crate::delegation::{HOOK_TOKEN_DELEGATE, TokenDelegateHook};
     use crate::elicitation::{ElicitationHook, HOOK_ELICIT};
     use crate::hooks::trait_def::HookTypeDef as _;
@@ -319,7 +322,8 @@ mod tests {
     use crate::identity::{HOOK_IDENTITY_RESOLVE, IdentityHook};
     use crate::metadata::{HOOK_METADATA_FETCH, MetadataFetchHook};
     use crate::ratelimit_hook::{
-        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY,
+        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+        HOOK_RATELIMIT_PRE_IDENTITY,
     };
     use crate::revocation::{HOOK_REVOCATION_CHECK, RevocationHook};
 
@@ -370,6 +374,18 @@ mod tests {
     }
 
     #[test]
+    fn ratelimit_llm_output_hook_is_unphased_for_llm_entity() {
+        let meta = lookup(HOOK_RATELIMIT_LLM_OUTPUT).expect("registered");
+        assert_eq!(meta.entity_type, Some(ENTITY_LLM));
+        assert_eq!(meta.phase, HookPhase::Unphased);
+        assert_eq!(
+            meta.family,
+            Some(CmfHook::NAME),
+            "llm_output carries CmfHook payload",
+        );
+    }
+
+    #[test]
     fn token_delegate_is_unphased_no_entity() {
         let meta = lookup(HOOK_TOKEN_DELEGATE).expect("registered");
         assert_eq!(meta.entity_type, None);
@@ -392,6 +408,7 @@ mod tests {
             HOOK_ELICIT,
             HOOK_METADATA_FETCH,
             HOOK_REVOCATION_CHECK,
+            HOOK_CREDENTIAL_BIND,
         ] {
             let meta = lookup(name).expect("registered");
             assert_eq!(meta.phase, HookPhase::Unphased, "{name}");
@@ -527,13 +544,14 @@ mod tests {
         assert_eq!(METADATA_HOOK_METADATA.len(), 1);
         assert_eq!(
             RATELIMIT_HOOK_METADATA.len(),
-            3,
+            4,
             "the rate-limit family declares a hook per stage"
         );
         assert_eq!(REVOCATION_HOOK_METADATA.len(), 1);
+        assert_eq!(CREDENTIAL_HOOK_METADATA.len(), 1);
         assert_eq!(
             BUILTIN_HOOK_METADATA.len(),
-            18,
+            20,
             "every family's hooks reach the built-in table"
         );
         for table in HOOK_TABLES {
@@ -617,7 +635,9 @@ mod tests {
             HOOK_RATELIMIT_PRE_IDENTITY,
             HOOK_RATELIMIT_POST_IDENTITY,
             HOOK_RATELIMIT_LLM_INPUT,
+            HOOK_RATELIMIT_LLM_OUTPUT,
             HOOK_REVOCATION_CHECK,
+            HOOK_CREDENTIAL_BIND,
         ] {
             assert!(
                 BUILTIN_HOOK_METADATA.iter().any(|(n, _)| *n == name),
@@ -639,6 +659,7 @@ mod tests {
             (ELICITATION_HOOK_METADATA, ElicitationHook::NAME),
             (METADATA_HOOK_METADATA, MetadataFetchHook::NAME),
             (REVOCATION_HOOK_METADATA, RevocationHook::NAME),
+            (CREDENTIAL_HOOK_METADATA, CredentialBindHook::NAME),
         ] {
             for (name, meta) in table {
                 assert_eq!(meta.family, Some(family), "{name}");
@@ -664,6 +685,13 @@ mod tests {
             meta.family,
             Some(CmfHook::NAME),
             "llm_input carries CmfHook payload"
+        );
+
+        let meta = lookup(HOOK_RATELIMIT_LLM_OUTPUT).expect("registered");
+        assert_eq!(
+            meta.family,
+            Some(CmfHook::NAME),
+            "llm_output carries CmfHook payload"
         );
     }
 

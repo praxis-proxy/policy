@@ -27,7 +27,9 @@ use super::metadata::{AcquiredFacts, MetadataExtension, MetadataInstallError};
 use super::provenance::ProvenanceExtension;
 use super::raw_credentials::RawCredentialsExtension;
 use super::request::RequestExtension;
-use super::routing::{CAP_WRITE_CANDIDATE_CONSTRAINT, CandidateConstraintExtension};
+use super::routing::{
+    CAP_WRITE_CANDIDATE_CONSTRAINT, CandidateConstraintExtension, CredentialConstraintExtension,
+};
 use super::security::SecurityExtension;
 use crate::host::{HostServices, HttpRequestError, HttpRequestFuture, HttpTransportSlot};
 use crate::http::{HttpRequest, HttpResponse};
@@ -68,6 +70,12 @@ pub struct Extensions {
     /// candidate set. A routing directive, never an access decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_constraint: Option<Arc<CandidateConstraintExtension>>,
+
+    /// The declared secrets policy lets this request bind as its routed
+    /// credential. Only the policy handler narrows it, and no write can widen
+    /// it. Never serialized.
+    #[serde(skip)]
+    pub credential_constraint: Option<Arc<CredentialConstraintExtension>>,
 
     /// Delegation chain (frozen as Arc).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +202,7 @@ impl Clone for Extensions {
             http: self.http.clone(),
             security: self.security.clone(),
             candidate_constraint: self.candidate_constraint.clone(),
+            credential_constraint: self.credential_constraint.clone(),
             delegation: self.delegation.clone(),
             raw_credentials: self.raw_credentials.clone(),
             mcp: self.mcp.clone(),
@@ -333,6 +342,10 @@ impl Extensions {
                 .candidate_constraint
                 .as_ref()
                 .map(|arc| (**arc).clone()),
+            credential_constraint: self
+                .credential_constraint
+                .as_ref()
+                .map(|arc| (**arc).clone()),
             delegation: self.delegation.as_ref().map(|arc| (**arc).clone()),
             custom: self.custom.as_ref().map(|arc| (**arc).clone()),
 
@@ -424,6 +437,29 @@ impl Extensions {
     ) -> bool {
         capabilities.contains(CAP_WRITE_CANDIDATE_CONSTRAINT)
             || modified.candidate_constraint.as_ref() == self.candidate_constraint.as_deref()
+    }
+
+    /// Whether `modified` leaves the `credential_constraint` slot alone, or
+    /// comes from the policy handler that may narrow it.
+    pub(crate) fn credential_constraint_write_ok(
+        &self,
+        modified: &OwnedExtensions,
+        may_narrow: bool,
+    ) -> bool {
+        may_narrow
+            || modified.credential_constraint.as_ref() == self.credential_constraint.as_deref()
+    }
+
+    /// Narrow the credential set by what the policy handler returned. The
+    /// result only ever intersects, so a handler that dropped the slot leaves
+    /// the standing set in force.
+    pub(crate) fn narrow_credentials(&mut self, narrower: Option<CredentialConstraintExtension>) {
+        let Some(narrower) = narrower else { return };
+        let narrowed = match self.credential_constraint.as_deref() {
+            Some(current) => current.intersect(&narrower),
+            None => narrower,
+        };
+        self.credential_constraint = Some(Arc::new(narrowed));
     }
 
     /// Merge an `OwnedExtensions` back into this Extensions, field by field.
@@ -683,6 +719,8 @@ pub struct OwnedExtensions {
     pub security: Option<SecurityExtension>,
     /// Backend candidate constraints accumulated by `restrict` effects.
     pub candidate_constraint: Option<CandidateConstraintExtension>,
+    /// The declared secrets this request may bind.
+    pub credential_constraint: Option<CredentialConstraintExtension>,
     /// The delegation chain.
     pub delegation: Option<DelegationExtension>,
     /// Host-supplied custom values.

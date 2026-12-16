@@ -632,6 +632,130 @@ pub(crate) fn route_uses_metadata(
     uses_metadata
 }
 
+/// Return metadata attribute paths that appear directly in compiled APL,
+/// including fixed metadata operands inside computed subscripts. Opaque PDP
+/// documents are not statically inspectable here.
+pub(crate) fn metadata_read_paths(route: &CompiledRoute) -> Vec<String> {
+    let mut paths = HashSet::new();
+    walk_effects(&route.pre_invocation, &mut |effect| {
+        collect_effect_metadata_paths(effect, &mut paths);
+    });
+    walk_effects(&route.post_invocation, &mut |effect| {
+        collect_effect_metadata_paths(effect, &mut paths);
+    });
+    for field in route.args.iter().chain(&route.result) {
+        collect_stage_metadata_paths(&field.pipeline.stages, &mut paths);
+    }
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_unstable();
+    paths
+}
+
+fn collect_effect_metadata_paths(effect: &Effect, paths: &mut HashSet<String>) {
+    match effect {
+        Effect::When { condition, .. } => collect_expression_paths(condition, paths),
+        Effect::Elicit(step) => {
+            collect_metadata_path(&step.from, paths);
+            if let Some(scope) = &step.scope
+                && let Ok(expression) = parse_predicate(scope)
+            {
+                collect_expression_paths(&expression, paths);
+            }
+        },
+        Effect::FieldOp { stages, .. } => collect_stage_metadata_paths(stages, paths),
+        Effect::Restrict { spec } => {
+            for value in [
+                spec.allow_models.as_ref(),
+                spec.deny_models.as_ref(),
+                spec.allow_regions.as_ref(),
+                spec.allow_sites.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let StringSetSpec::Ref(path) = value {
+                    collect_metadata_path(path, paths);
+                }
+            }
+        },
+        Effect::Allow
+        | Effect::Deny { .. }
+        | Effect::Plugin { .. }
+        | Effect::Fetch(_)
+        | Effect::Delegate(_)
+        | Effect::Taint { .. }
+        | Effect::Sequential(_)
+        | Effect::Parallel(_)
+        | Effect::Pdp { .. } => {},
+    }
+}
+
+fn collect_stage_metadata_paths(stages: &[Stage], paths: &mut HashSet<String>) {
+    for stage in stages {
+        if let Stage::Redact {
+            condition: Some(condition),
+        } = stage
+        {
+            collect_expression_paths(condition, paths);
+        }
+    }
+}
+
+fn collect_expression_paths(expression: &Expression, paths: &mut HashSet<String>) {
+    match expression {
+        Expression::Condition(condition) => match condition {
+            Condition::Comparison { key, .. }
+            | Condition::IsTrue { key }
+            | Condition::IsFalse { key }
+            | Condition::Exists { key } => collect_metadata_path(key, paths),
+            Condition::InSet {
+                value_key, set_key, ..
+            } => {
+                collect_metadata_path(value_key, paths);
+                collect_metadata_path(set_key, paths);
+            },
+        },
+        Expression::And(expressions) | Expression::Or(expressions) => {
+            for expression in expressions {
+                collect_expression_paths(expression, paths);
+            }
+        },
+        Expression::Not(expression) => collect_expression_paths(expression, paths),
+        Expression::Always => {},
+    }
+}
+
+fn collect_metadata_path(path: &str, paths: &mut HashSet<String>) {
+    if path == "metadata" || path.starts_with("metadata.") || path.starts_with("metadata[") {
+        paths.insert(path.to_owned());
+    }
+    paths.extend(metadata_subscript_operands(path));
+}
+
+fn metadata_subscript_operands(path: &str) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut remaining = path;
+    while let Some(open) = remaining.find('[') {
+        let Some(bracketed) = remaining
+            .get(open..)
+            .and_then(|remaining| remaining.strip_prefix('['))
+        else {
+            break;
+        };
+        let Some((operand, suffix)) = bracketed.split_once(']') else {
+            break;
+        };
+        if operand == "metadata"
+            || operand.starts_with("metadata.")
+            || operand.starts_with("metadata[")
+        {
+            operands.push(operand.to_owned());
+        }
+        remaining = suffix;
+    }
+    operands
+}
+
 fn effect_uses_metadata(
     effect: &Effect,
     request_half: bool,
@@ -669,6 +793,7 @@ fn field_op_runs_in_half(path: &str, request_half: bool) -> bool {
 
 fn restrict_uses_metadata(spec: &RestrictSpec) -> bool {
     [
+        spec.allow_credentials.as_ref(),
         spec.allow_models.as_ref(),
         spec.deny_models.as_ref(),
         spec.allow_regions.as_ref(),
@@ -1060,7 +1185,8 @@ struct PlanCell {
 mod cache_tests {
     use super::{
         CompiledRoute, DispatchCache, PluginRegistry, PolicyEngine, collect_plugin_names,
-        collect_plugin_names_by_half, route_uses_metadata,
+        collect_plugin_names_by_half, metadata_read_paths, metadata_subscript_operands,
+        route_uses_metadata,
     };
     use std::sync::Arc;
 
@@ -1096,6 +1222,14 @@ mod cache_tests {
         assert!(
             Arc::ptr_eq(&installed, &subsequent),
             "the stale request must not evict the current generation's plan"
+        );
+    }
+
+    #[test]
+    fn metadata_subscript_operands_support_unicode_paths() {
+        assert_eq!(
+            metadata_subscript_operands("targets[metadata.用户.account].tail[metadata.region]"),
+            ["metadata.用户.account", "metadata.region"]
         );
     }
 
@@ -1236,6 +1370,12 @@ mod cache_tests {
             route_uses_metadata(&interpolated_route, true, None),
             "metadata used to interpolate an attribute path needs the grant"
         );
+        assert!(
+            metadata_read_paths(&interpolated_route)
+                .iter()
+                .any(|path| path == "metadata.account.id"),
+            "projection validation must retain fixed metadata subscript operands"
+        );
 
         let mut metadata_source_route = CompiledRoute::new("tool:metadata-source");
         metadata_source_route.pre_invocation.push(Effect::When {
@@ -1252,21 +1392,41 @@ mod cache_tests {
             route_uses_metadata(&metadata_source_route, true, None),
             "a subscript directly under the metadata root needs the grant"
         );
+        metadata_source_route.pre_invocation.push(Effect::When {
+            condition: Expression::Condition(Condition::IsTrue {
+                key: "metadata[metadata.account.index].suspended".to_owned(),
+            }),
+            body: vec![Effect::Allow],
+            source: "metadata-source-index".to_owned(),
+        });
+        assert!(
+            metadata_read_paths(&metadata_source_route)
+                .iter()
+                .any(|path| path == "metadata.account.index"),
+            "projection validation must collect operands under metadata-prefixed targets"
+        );
 
-        let mut restrict_route = CompiledRoute::new("tool:restrict");
-        restrict_route.pre_invocation.push(Effect::Restrict {
-            spec: RestrictSpec {
-                allow_regions: Some(StringSetSpec::Ref(
-                    "metadata.account.allowed_regions".to_owned(),
-                )),
+        let reference = || Some(StringSetSpec::Ref("metadata.account.allowed".to_owned()));
+        for spec in [
+            RestrictSpec {
+                allow_regions: reference(),
                 on_empty: OnEmpty::Fallback,
                 ..RestrictSpec::default()
             },
-        });
-        assert!(
-            route_uses_metadata(&restrict_route, true, None),
-            "metadata-backed routing restrictions need the grant"
-        );
+            RestrictSpec {
+                allow_credentials: reference(),
+                ..RestrictSpec::default()
+            },
+        ] {
+            let mut restrict_route = CompiledRoute::new("tool:restrict");
+            restrict_route
+                .pre_invocation
+                .push(Effect::Restrict { spec });
+            assert!(
+                route_uses_metadata(&restrict_route, true, None),
+                "a metadata-backed restriction needs the grant"
+            );
+        }
 
         for (dialect, expression) in [
             (PdpDialect::Cel, "metadata.account.active == true"),

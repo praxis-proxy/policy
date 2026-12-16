@@ -284,6 +284,47 @@ fn a_llm_input_plugin_reached_only_by_a_rate_limits_step_loads_without_narrowed_
 }
 
 #[test]
+fn a_token_limit_plugin_reached_only_by_a_rate_limits_step_loads_without_narrowed_alarm() {
+    for scope in [
+        "global:\n  rate_limits: [token-limit]\nroutes:\n  - llm: m\n",
+        "global:\n  defaults:\n    llm:\n      rate_limits: [token-limit]\nroutes:\n  - llm: m\n",
+        "groups:\n  g:\n    rate_limits: [token-limit]\nroutes:\n  - llm: m\n    groups: g\n",
+        "routes:\n  - llm: m\n    rate_limits: [token-limit]\n",
+    ] {
+        let yaml = format!(
+            "plugins:\n  - name: token-limit\n    kind: builtin\n    config: {{ unit: tokens, \
+             missing_usage_charge: 1 }}\n    hooks: [ratelimit.llm_input, ratelimit.llm_output]\n\
+             {scope}"
+        );
+        let alarms = alarms_raised_by_loading(&yaml);
+        assert!(
+            !alarms.contains(&NARROWED.to_owned()),
+            "a rate_limits step covers both LLM hooks the plugin declares: {alarms:?}\n{yaml}"
+        );
+    }
+}
+
+#[test]
+fn an_llm_output_plugin_reached_only_by_a_rate_limits_step_loads_without_narrowed_alarm() {
+    for scope in [
+        "global:\n  rate_limits: [model-output]\nroutes:\n  - llm: m\n",
+        "global:\n  defaults:\n    llm:\n      rate_limits: [model-output]\nroutes:\n  - llm: m\n",
+        "groups:\n  g:\n    rate_limits: [model-output]\nroutes:\n  - llm: m\n    groups: g\n",
+        "routes:\n  - llm: m\n    rate_limits: [model-output]\n",
+    ] {
+        let yaml = format!(
+            "plugins:\n  - name: model-output\n    kind: builtin\n    hooks: \
+             [ratelimit.llm_output]\n{scope}"
+        );
+        let alarms = alarms_raised_by_loading(&yaml);
+        assert!(
+            !alarms.contains(&NARROWED.to_owned()),
+            "a rate_limits step covers the output hook the plugin declares: {alarms:?}\n{yaml}"
+        );
+    }
+}
+
+#[test]
 fn a_run_step_naming_a_rate_limit_only_plugin_fails_the_load() {
     for (scope, policy) in [
         (
@@ -354,6 +395,41 @@ fn a_run_step_naming_a_revocation_only_plugin_fails_the_load() {
 }
 
 #[test]
+fn a_plugin_reached_only_by_a_credential_bind_step_passes_at_every_scope() {
+    for scope in [
+        "global:\n  credential_bind: [judge]\nroutes:\n  - tool: t\n",
+        "global:\n  defaults:\n    tool:\n      credential_bind: [judge]\nroutes:\n  - tool: t\n",
+        "groups:\n  g:\n    credential_bind: [judge]\nroutes:\n  - tool: t\n    groups: g\n",
+        "routes:\n  - tool: t\n    credential_bind: [judge]\n",
+    ] {
+        let yaml = format!(
+            "plugins:\n  - name: judge\n    kind: builtin\n    mode: concurrent\n    hooks: \
+             [credential.bind]\n{scope}"
+        );
+        let alarms = alarms_raised_by_loading(&yaml);
+        assert!(
+            !alarms.contains(&NARROWED.to_owned()),
+            "a credential_bind step covers the hook the plugin declares: {alarms:?}\n{yaml}"
+        );
+    }
+}
+
+#[test]
+fn a_run_step_naming_a_credential_bind_only_plugin_fails_the_load() {
+    let err = load_err(
+        "plugins:\n  - name: judge\n    kind: builtin\n    mode: concurrent\n    hooks: \
+         [credential.bind]\nroutes:\n  - tool: t\n    authorization:\n      pre_invocation:\n        \
+         - \"run(judge)\"\n",
+    );
+    for needle in ["routes.tool:t", "judge", "credential_bind:"] {
+        assert!(
+            err.contains(needle),
+            "the refusal must name `{needle}` and point at credential_bind: {err}"
+        );
+    }
+}
+
+#[test]
 fn a_run_step_naming_a_llm_input_plugin_fails_the_load() {
     let err = load_err(
         "plugins:\n  - name: model-limit\n    kind: builtin\n    hooks: \
@@ -361,6 +437,36 @@ fn a_run_step_naming_a_llm_input_plugin_fails_the_load() {
          pre_invocation:\n        - \"run(model-limit)\"\n",
     );
     for needle in ["routes.llm:m", "model-limit", "rate_limits:"] {
+        assert!(
+            err.contains(needle),
+            "the refusal must name `{needle}` and point at rate_limits: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_run_step_naming_a_token_limit_plugin_fails_the_load() {
+    let err = load_err(
+        "plugins:\n  - name: token-limit\n    kind: builtin\n    hooks: \
+         [ratelimit.llm_input, ratelimit.llm_output]\nroutes:\n  - llm: m\n    authorization:\n      \
+         pre_invocation:\n        - \"run(token-limit)\"\n",
+    );
+    for needle in ["routes.llm:m", "token-limit", "rate_limits:"] {
+        assert!(
+            err.contains(needle),
+            "the refusal must name `{needle}` and point at rate_limits: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_run_step_naming_an_llm_output_plugin_fails_the_load() {
+    let err = load_err(
+        "plugins:\n  - name: model-output\n    kind: builtin\n    hooks: \
+         [ratelimit.llm_output]\nroutes:\n  - llm: m\n    authorization:\n      pre_invocation:\n        \
+         - \"run(model-output)\"\n",
+    );
+    for needle in ["routes.llm:m", "model-output", "rate_limits:"] {
         assert!(
             err.contains(needle),
             "the refusal must name `{needle}` and point at rate_limits: {err}"

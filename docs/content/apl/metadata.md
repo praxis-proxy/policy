@@ -211,6 +211,25 @@ or audit events.
 `cache` keeps successful responses in this process; without the block nothing is
 cached. The [cached example](metadata-http-cache.example.yaml) shows one.
 
+`response.projection` optionally selects JSON Pointer paths before the record is
+published or cached. Missing paths are omitted; selected array indices retain
+their positions, and unselected positions before them read as `null`. The
+projection applies equally on misses and hits.
+
+- An array or scalar response is published under `value`, so select it with
+  pointers under `/value`, such as `/value/0/name`. Other paths select nothing
+  from such a response, and each one logs a warning.
+- Every policy read that can be found statically must be covered, or the policy
+  fails to load. That includes APL references and assertion `from` and
+  `members` sources, on named routes and on the `global.defaults.<entity>`
+  catch-alls. Reading a parent of a projected path, such as `profile` when only
+  `/profile/name` is selected, is refused too.
+- Reads through opaque PDP documents or computed subscripts cannot be checked
+  statically.
+- Empty keys, such as `/` or `/a//b`, are refused at load. Response object keys
+  cannot contain `.`, so a response carrying one, such as `{"a.b": 1}`, fails
+  with `metadata.bad_response` before projection runs.
+
 - `key` must list every template reference. One that cannot change the answer
   may go in `key_exempt` with a reason instead; a warning is logged at load and
   each audit event counts them.
@@ -232,10 +251,18 @@ cached. The [cached example](metadata-http-cache.example.yaml) shows one.
   enable stale serving. A response the source refuses outright, such as a 403
   or an unparseable 2xx, drops the cached answer, so a later outage cannot
   serve what the source withdrew.
+- `max_entry_bytes` defaults to 1 MiB. The effective per-entry limit is the
+  smaller of it and `max_bytes`. `on_oversize` defaults to `bypass_cache`: the
+  full projected value is published, the cache insertion is skipped, and
+  `$cache: oversize` plus the `oversize` metric make the result visible. A
+  request that could not be cached anyway, for example because the shared
+  backend is unreachable, reports `$cache: disabled` instead. Set it to
+  `reject` to return `metadata.response_too_large` instead; `reject` applies
+  whether or not the request could be cached. Neither mode truncates data.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
-  used responses make room, and one larger than `max_bytes` is not kept. The bytes
-  counted are the values and their spare capacity, without map or allocator
-  overhead.
+  used responses make room. The process-local backend counts retained value
+  memory; the Valkey backend bounds serialized records and accounts a fixed
+  index allowance per entry.
 
 A request whose key or scope attribute is missing is not cached, and neither is
 one whose credential comes from a provider that does not track rotation.
@@ -248,9 +275,57 @@ does not, because the first may have been delivered. Errors are never kept.
 
 Rotating the secret drops everything fetched with the old one before the new one
 is used, and a `401` drops what the refused secret fetched. `$cache` reports
-`miss`, `hit`, `revalidated`, `stale`, or `disabled` for each evaluation. Keys
-are HMACs under a per-process secret, so a build using the `fips` backend, which
-has no HMAC, refuses `cache` at load.
+`miss`, `hit`, `revalidated`, `stale`, `oversize`, or `disabled` for each
+evaluation. Process-local keys use a per-process HMAC secret. Shared-cache keys
+use the operator supplied HMAC secret and include a keyed fingerprint of the
+attached credential, so different credentials cannot collide even when their
+local generation numbers match. A build using the `fips` backend, which has no
+HMAC, refuses `cache` at load.
+
+For Valkey, a `401` advances the namespace refusal epoch. Entries and in-flight
+fills from before the refusal are misses across all processes sharing that
+namespace. The epoch is namespace-wide, not per principal: a refusal clears
+every principal's entries on every replica, because a per-principal fence could
+not withdraw a credential refused for everyone. A source that answers `401`
+for a forwarded subject, rather than for the attached credential, therefore
+flushes the shared cache on each such call. While an invalidation runs, or
+after one fails, this process bypasses the cache and calls the source; one
+retry at a time lifts the fence.
+
+An optional `cache.store` selects the shared Valkey backend. It is independent
+of `session_store`; metadata values never enter the session-taint store. The
+[shared-cache example](metadata-http-cache-shared.example.yaml) shows the
+configuration and grants. Every process sharing a namespace must use the same
+HMAC secret and compatible plugin configuration. The secret must be declared
+under `secrets.values` and granted with `read_secret:<name>`. Use a high-entropy
+secret and rotate it only as a coordinated configuration change: changing it
+creates a new key space, while old entries stay in Valkey until their retention
+deadline.
+
+Retention is longer than freshness. Valkey keeps a record for `ttl_seconds`
+plus `max_stale_seconds`, so it can be served stale. A record with an `ETag` is
+kept for `ttl_seconds` plus the larger of `max_stale_seconds` and 24 hours, so
+it can be revalidated. Plan deletion timelines around the retention deadline,
+not the TTL.
+
+Valkey performs lookup, insertion, revalidation, expiry cleanup, and LRU
+eviction atomically. Bounds apply per plugin configuration namespace. It expires
+each value at its retention deadline and cleans its LRU and byte-accounting
+records on cache reads or writes; the backend does not run a cleanup worker.
+Cross-process cold misses are not coalesced, so separate processes can call the
+source concurrently. A backend error or corrupt record bypasses the cache for
+that evaluation and fetches a complete source response; partial records are
+never used, and errors are never cached. If the source call also fails, normal
+source error handling applies.
+
+The shared backend stores response values in Valkey. HMAC protects cache keys,
+not values at rest. Restrict Valkey access, enable TLS for remote endpoints, and
+use the backend's encryption-at-rest controls where required. Freshness is
+measured on the Valkey server's clock, so replica clock skew does not change
+how long an entry stays fresh. External
+eviction or data loss is treated as a miss; use a dedicated namespace and an
+eviction policy that does not remove the cache's bookkeeping keys independently
+of its entries.
 
 `max_concurrency` defaults to 16 and is acquired only by the single-flight
 leader after cache lookup; saturation rejects a distinct-key miss immediately
@@ -315,9 +390,9 @@ an exporter. Metrics can be disabled by omitting the observer or using
 Metric labels contain only the configured source instance and fixed
 outcome/cache values. Latency buckets are 10, 50, 100, 250, 500, and 1000
 milliseconds, with `+Inf` equal to the total count; cache values are `hit`,
-`miss`, `disabled`, `revalidated`, and `stale`. Instance labels are bounded and
-sanitized. URLs, tenants, principals, credentials, response values, and raw
-errors are never labels.
+`miss`, `disabled`, `revalidated`, `stale`, and `oversize`. Instance labels are
+bounded and sanitized. URLs, tenants, principals, credentials, response values,
+and raw errors are never labels.
 
 Outbound callouts carry no trace headers unless the host opts in, with
 `HyperTransport::with_trace_context_propagation()` or by returning `true` from

@@ -99,6 +99,7 @@ mod tests {
             on_missing: OnMissing::Omit,
             encode: None,
             allow_credential_target: false,
+            present: None,
             declared_in: "global".to_owned(),
             level: AssertionLevel::Global,
             overrode: None,
@@ -107,6 +108,7 @@ mod tests {
 
     fn contract(targets: &[&str], strip: &[&str]) -> ResolvedContract {
         ResolvedContract {
+            credential: None,
             headers: targets.iter().map(|name| target(name)).collect(),
             strip: strip.iter().map(|p| StripPattern::new(*p)).collect(),
         }

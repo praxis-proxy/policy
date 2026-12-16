@@ -4232,6 +4232,7 @@ values:
     }
     fn secret_assertion_contract(headers: &[(&str, &str)]) -> crate::assertions::ResolvedContract {
         crate::assertions::ResolvedContract {
+            credential: None,
             headers: headers
                 .iter()
                 .map(|(name, secret)| crate::assertions::ResolvedHeader {
@@ -4243,6 +4244,7 @@ values:
                     lowercase: name.to_lowercase(),
                     on_missing: crate::assertions::OnMissing::Deny,
                     overrode: None,
+                    present: None,
                     source: crate::assertions::ResolvedSource::From(
                         crate::assertions::source::SourcePath::parse(&format!("secret.{secret}"))
                             .expect("secret source"),

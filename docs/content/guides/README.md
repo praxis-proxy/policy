@@ -11,6 +11,9 @@ responses. For a first policy, see [Getting Started](../getting-started/README.m
   limit requests before or after identity resolution
 - [LLM Routes](llm-routes.md):
   select models and check inference requests and responses
+- [Provider credentials](provider-credentials.md):
+  bind the key of the provider a router chose, and migrate from
+  `credential_inject`
 - [Identity and Delegation](identity-delegation.md):
   resolve callers and obtain credentials for upstream calls
 - [Add a claim mapper preset](identity-claim-mapping.md):

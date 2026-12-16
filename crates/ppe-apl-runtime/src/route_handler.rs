@@ -59,7 +59,7 @@ use praxis_policy_apl_core::AttributeTree;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::plugin_decl::PluginRegistry;
 
-use crate::candidate_constraint::fold_candidate_constraints;
+use crate::candidate_constraint::{fold_candidate_constraints, fold_credential_constraints};
 use praxis_policy_apl_core::route::{RoutePayload, StructuredInput, evaluate_post, evaluate_pre};
 use praxis_policy_apl_core::rules::{CompiledRoute, DenyResponse};
 use praxis_policy_apl_core::step::PdpResolver;
@@ -753,6 +753,19 @@ impl AplRouteHandler {
                 .take()
                 .unwrap_or_else(|| final_extensions.cow_copy());
             owned.candidate_constraint = Some(constraint);
+            modified_extensions = Some(owned);
+        }
+
+        // Only a request-phase handler may narrow: a credential is bound on the
+        // way to the upstream, and the executor rejects the write from a
+        // response-phase one.
+        if self.phase == Phase::Pre
+            && let Some(credentials) = fold_credential_constraints(&decision.constraints)
+        {
+            let mut owned = modified_extensions
+                .take()
+                .unwrap_or_else(|| final_extensions.cow_copy());
+            owned.credential_constraint = Some(credentials);
             modified_extensions = Some(owned);
         }
 

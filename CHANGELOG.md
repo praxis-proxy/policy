@@ -19,6 +19,28 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Routed provider credentials.** A route can bind the credential of the
+  provider its router chose. `assertions.request.credential` maps the router's
+  Kubernetes Secret reference to a declared secret, limits it to named clusters,
+  and presents it as a bearer token or an API key. Routes opt in with `allow:`,
+  and `restrict: { allow_credentials: ... }` narrows the set per caller, for
+  example from a fetched subscription. An allow then carries
+  `PipelineResult::credential_plan`, which a host passes to the new
+  `PolicyEngine::bind_credential` once it has routed. The caller's
+  `authorization` and `x-api-key` never travel with a bound credential. Load
+  warns when a static `present:` key on another header would travel with it,
+  and when a literal `allow_credentials` name is in no `credential.allow` on
+  the route.
+
+- **`credential.bind` hook.** `credential_bind:` lists plugins to ask once the
+  provider is known, on `global:`, entity defaults, groups and routes. They see
+  names, never the key, and a `concurrent` step that fails refuses the request.
+
+- **`present:` on `secret.<name>` header entries.** `bearer` or
+  `{ api_key: <header> }` writes a static secret the way its provider expects,
+  removes the caller's credentials beside it, and denies when the secret cannot
+  be sent.
+
 - **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
   cache a Bearer token over HTTPS, and a source `401` retires the token and
   every answer cached under it before one refreshed retry. Caches revalidate
@@ -108,6 +130,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   count leaves its key absent; a reported zero is written.
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
+- **Token-denominated rate limiting.** `ratelimit/limitador` now counts token
+  usage with `unit: tokens` and `missing_usage_charge` on
+  `ratelimit.llm_input` and `ratelimit.llm_output`. The input hook checks
+  whether the budget is already exhausted without charging; the output hook
+  charges `total_tokens` or the fallback when the host dispatches it. The pair
+  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group joined
+  by an `llm:` route, even when HTTP or other routes also join that group.
+
 ### Changed
 
 - **Breaking for `audit/ocsf` record consumers:** records declare OCSF
@@ -162,6 +192,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
   values with `HttpRequestError::from(HttpTransportError)`.
 
+- **Breaking Rust API addition.** Routed provider credentials add public
+  fields, so struct literals must set them or end with `..Default::default()`
+  where the type has one: `credential_bind` on `GlobalConfig`, `PolicyGroup`
+  and `RouteEntry`; `credential` on `DirectionBlock` and `ResolvedContract`;
+  `present` on `HeaderEntry` and `ResolvedHeader`; `credential_constraint` on
+  `Extensions` and `OwnedExtensions`; `allow_credentials` on
+  `CandidateConstraint` and `RestrictSpec`. Exhaustive matches must handle
+  `RouteResolutionError::CredentialBindUnavailable` and the new `ConfigScope`
+  variants.
+
 - **Breaking Rust API addition.** `RequestExtension` adds `trace_flags`, the
   inbound W3C `trace-flags`. Struct literals must set it, or end with
   `..Default::default()`.
@@ -178,6 +218,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#413](https://github.com/praxis-proxy/policy/issues/413))
 
 ### Fixed
+
+- **Bounded token rate-limit fallback.** `ratelimit/limitador` rejects
+  `missing_usage_charge` values above 4,294,967,295 (`u32::MAX`) at load, matching
+  the range of reported token counts. A few large fallback reports can no longer
+  wrap the embedded counter and reopen an exhausted budget.
 
 - **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
   declares a `kid` now verifies tokens whose header names that `kid`; they

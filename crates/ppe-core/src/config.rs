@@ -364,6 +364,12 @@ pub struct GlobalConfig {
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
 
+    /// Global credential-bind steps (YAML key `credential_bind:`), the first
+    /// layer every route inherits. Same shapes and stacking as
+    /// `authentication:`.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
+
     /// What the engine asserts on the wire (YAML key `assertions:`), the
     /// first of the four levels a contract accumulates over. Every level
     /// stacks the way `authentication:` does, per direction.
@@ -410,6 +416,11 @@ pub struct PolicyGroup {
     /// `revocation:`), stacked where this section's `authentication:` is.
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
+
+    /// Credential-bind steps contributed by this section (YAML key
+    /// `credential_bind:`), stacked where this section's `authentication:` is.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
 
     /// What the engine asserts on the wire (YAML key `assertions:`), for
     /// every route this section covers. One field serves two of the four
@@ -600,6 +611,12 @@ pub struct RouteEntry {
     #[serde(default, deserialize_with = "deserialize_revocation")]
     pub revocation: Option<RouteRevocationConfig>,
 
+    /// Credential-bind steps for this route (YAML key `credential_bind:`),
+    /// the last layer of the stack. They run when the request's routed
+    /// provider credential is bound.
+    #[serde(default, deserialize_with = "deserialize_credential_bind")]
+    pub credential_bind: Option<RouteCredentialBindConfig>,
+
     /// What the engine asserts on the wire for this route (YAML key
     /// `assertions:`), the most specific of the four levels. It stacks on
     /// what the route inherits unless the direction sets
@@ -618,6 +635,10 @@ pub type RouteRateLimitStep = crate::identity::RouteIdentityStep;
 /// A parsed `revocation:` block, with the same list and object forms as
 /// `authentication:`.
 pub type RouteRevocationConfig = crate::identity::RouteIdentityConfig;
+
+/// A parsed `credential_bind:` block, with the same list and object forms as
+/// `authentication:`.
+pub type RouteCredentialBindConfig = crate::identity::RouteIdentityConfig;
 
 /// A structural step-list block: its key names, its error labels, and where it
 /// sits at each of the four config levels.
@@ -670,6 +691,17 @@ pub(crate) const REVOCATION_BLOCK: StepListBlock = StepListBlock {
     step_scope: ConfigScope::RevocationStep,
 };
 
+/// The `credential_bind:` block.
+pub(crate) const CREDENTIAL_BIND_BLOCK: StepListBlock = StepListBlock {
+    key: "credential_bind",
+    from_bundle: |bundle| bundle.credential_bind.as_ref(),
+    from_global: |global| global.credential_bind.as_ref(),
+    from_route: |route| route.credential_bind.as_ref(),
+    scope: ConfigScope::CredentialBind,
+    step_label: "credential_bind step",
+    step_scope: ConfigScope::CredentialBindStep,
+};
+
 /// Deserialize the `authentication:` block in a `RouteEntry`. Accepts either a YAML
 /// list (treated as additive — `replace_inherited: false`) or a
 /// YAML map with `replace_inherited: bool?` + `steps: [...]`. Each
@@ -705,6 +737,17 @@ where
     D: serde::Deserializer<'de>,
 {
     deserialize_step_list(deserializer, &REVOCATION_BLOCK)
+}
+
+/// Deserialize a `credential_bind:` block, which takes the shapes
+/// `authentication:` does.
+fn deserialize_credential_bind<'de, D>(
+    deserializer: D,
+) -> Result<Option<RouteCredentialBindConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_step_list(deserializer, &CREDENTIAL_BIND_BLOCK)
 }
 
 fn deserialize_step_list<'de, D>(
@@ -1484,6 +1527,7 @@ const GLOBAL_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1501,6 +1545,7 @@ const BUNDLE_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1524,6 +1569,7 @@ const ROUTE_STRUCTURAL_KEYS: &[ConfigKey] = &[
     structural_key("authentication", KeyOwner::Core),
     structural_key("rate_limits", KeyOwner::Core),
     structural_key("revocation", KeyOwner::Core),
+    structural_key("credential_bind", KeyOwner::Core),
     structural_key("assertions", KeyOwner::Core),
     structural_key("response", KeyOwner::Apl),
 ];
@@ -1588,6 +1634,12 @@ const REVOCATION_STEP_KEYS: &[ConfigKey] = AUTHENTICATION_STEP_KEYS;
 /// The keys the object form of a `revocation:` block carries.
 const REVOCATION_KEYS: &[ConfigKey] = AUTHENTICATION_KEYS;
 
+/// The keys one map-form step of a `credential_bind:` block carries.
+const CREDENTIAL_BIND_STEP_KEYS: &[ConfigKey] = AUTHENTICATION_STEP_KEYS;
+
+/// The keys the object form of a `credential_bind:` block carries.
+const CREDENTIAL_BIND_KEYS: &[ConfigKey] = AUTHENTICATION_KEYS;
+
 /// The keys an `assertions:` block carries: one per direction.
 ///
 /// Direction is the first level so nothing below it moves when either half
@@ -1606,6 +1658,7 @@ const ASSERTIONS_KEYS: &[ConfigKey] = &[
 const ASSERTIONS_DIRECTION_KEYS: &[ConfigKey] = &[
     structural_key("headers", KeyOwner::Core),
     structural_key("strip", KeyOwner::Core),
+    structural_key("credential", KeyOwner::Core),
     structural_key("replace_inherited", KeyOwner::Core),
 ];
 
@@ -1621,7 +1674,38 @@ const ASSERTION_HEADER_KEYS: &[ConfigKey] = &[
     structural_key("on_missing", KeyOwner::Core),
     structural_key("encode", KeyOwner::Core),
     structural_key("allow_credential_target", KeyOwner::Core),
+    structural_key("present", KeyOwner::Core),
 ];
+
+/// The keys a routed `credential:` block carries.
+const ASSERTION_CREDENTIAL_KEYS: &[ConfigKey] = &[
+    structural_key("mapping", KeyOwner::Core),
+    structural_key("allow", KeyOwner::Core),
+    structural_key("allow_uncredentialed", KeyOwner::Core),
+    structural_key("strip", KeyOwner::Core),
+];
+
+/// The keys one `credential.mapping` row carries.
+const CREDENTIAL_MAPPING_KEYS: &[ConfigKey] = &[
+    structural_key("ref", KeyOwner::Core),
+    structural_key("secret", KeyOwner::Core),
+    structural_key("clusters", KeyOwner::Core),
+    structural_key("present", KeyOwner::Core),
+];
+
+/// The reference kinds a `credential.mapping` row accepts.
+const CREDENTIAL_REFERENCE_KEYS: &[ConfigKey] =
+    &[structural_key("kubernetes_secret", KeyOwner::Core)];
+
+/// The keys a `kubernetes_secret` credential reference carries.
+const KUBERNETES_SECRET_REFERENCE_KEYS: &[ConfigKey] = &[
+    structural_key("name", KeyOwner::Core),
+    structural_key("namespace", KeyOwner::Core),
+    structural_key("key", KeyOwner::Core),
+];
+
+/// The keys the mapping form of a credential `present:` carries.
+const CREDENTIAL_PRESENTATION_KEYS: &[ConfigKey] = &[structural_key("api_key", KeyOwner::Core)];
 
 /// A config scope: one mapping shape the loader reads, with one key table each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1662,6 +1746,12 @@ pub enum ConfigScope {
     /// One map-form step of a `revocation:` block, at any scope.
     RevocationStep,
 
+    /// The object form of a `credential_bind:` block, at any scope.
+    CredentialBind,
+
+    /// One map-form step of a `credential_bind:` block, at any scope.
+    CredentialBindStep,
+
     /// An `assertions:` block, at any scope.
     Assertions,
 
@@ -1670,11 +1760,26 @@ pub enum ConfigScope {
 
     /// One `headers:` entry of an `assertions:` direction, at any scope.
     AssertionHeader,
+
+    /// The mapping form of a credential `present:`, at any scope.
+    CredentialPresentation,
+
+    /// A routed `credential:` block of an `assertions:` request, at any scope.
+    AssertionCredential,
+
+    /// One row of a `credential.mapping` table.
+    CredentialMapping,
+
+    /// A `credential.mapping` row's reference.
+    CredentialReference,
+
+    /// A `kubernetes_secret` credential reference.
+    KubernetesSecretReference,
 }
 
 impl ConfigScope {
     /// Every scope, for a walk over the whole key model.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 22] = [
         Self::Document,
         Self::Global,
         Self::EntityDefault,
@@ -1687,9 +1792,16 @@ impl ConfigScope {
         Self::RateLimitsStep,
         Self::Revocation,
         Self::RevocationStep,
+        Self::CredentialBind,
+        Self::CredentialBindStep,
         Self::Assertions,
         Self::AssertionsDirection,
         Self::AssertionHeader,
+        Self::CredentialPresentation,
+        Self::AssertionCredential,
+        Self::CredentialMapping,
+        Self::CredentialReference,
+        Self::KubernetesSecretReference,
     ];
 
     /// The scope's YAML path, for a diagnostic.
@@ -1708,9 +1820,16 @@ impl ConfigScope {
             Self::RateLimitsStep => "a rate_limits step",
             Self::Revocation => "a revocation block",
             Self::RevocationStep => "a revocation step",
+            Self::CredentialBind => "a credential_bind block",
+            Self::CredentialBindStep => "a credential_bind step",
             Self::Assertions => "an assertions block",
             Self::AssertionsDirection => "an assertions request or response block",
             Self::AssertionHeader => "an assertions header entry",
+            Self::CredentialPresentation => "a credential presentation",
+            Self::AssertionCredential => "a routed credential block",
+            Self::CredentialMapping => "a credential mapping row",
+            Self::CredentialReference => "a credential reference",
+            Self::KubernetesSecretReference => "a kubernetes_secret credential reference",
         }
     }
 
@@ -1748,9 +1867,16 @@ impl ConfigScope {
             Self::RateLimitsStep => (RATE_LIMITS_STEP_KEYS, &[], &[], &[]),
             Self::Revocation => (REVOCATION_KEYS, &[], &[], &[]),
             Self::RevocationStep => (REVOCATION_STEP_KEYS, &[], &[], &[]),
+            Self::CredentialBind => (CREDENTIAL_BIND_KEYS, &[], &[], &[]),
+            Self::CredentialBindStep => (CREDENTIAL_BIND_STEP_KEYS, &[], &[], &[]),
             Self::Assertions => (ASSERTIONS_KEYS, &[], &[], &[]),
             Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
             Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
+            Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[]),
+            Self::AssertionCredential => (ASSERTION_CREDENTIAL_KEYS, &[], &[], &[]),
+            Self::CredentialMapping => (CREDENTIAL_MAPPING_KEYS, &[], &[], &[]),
+            Self::CredentialReference => (CREDENTIAL_REFERENCE_KEYS, &[], &[], &[]),
+            Self::KubernetesSecretReference => (KUBERNETES_SECRET_REFERENCE_KEYS, &[], &[], &[]),
         };
         structural.iter().chain(terms).chain(fields).chain(wiring)
     }
@@ -2329,7 +2455,8 @@ pub(crate) fn reject_policy_mode_with_nothing_to_dispatch(
         || !config.global.defaults.is_empty()
         || config.global.authentication.is_some()
         || config.global.rate_limits.is_some()
-        || config.global.revocation.is_some();
+        || config.global.revocation.is_some()
+        || config.global.credential_bind.is_some();
     if declares_a_policy_scope {
         return Ok(());
     }
@@ -2447,6 +2574,10 @@ fn reject_typed_policy_scopes(config: &PolicyConfig) -> Result<(), Box<PluginErr
         ),
         (config.global.rate_limits.is_some(), "global.rate_limits"),
         (config.global.revocation.is_some(), "global.revocation"),
+        (
+            config.global.credential_bind.is_some(),
+            "global.credential_bind",
+        ),
     ]
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
@@ -2839,6 +2970,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
         validate_rate_limits(config)?;
         validate_revocation(config)?;
+        validate_credential_bind(config)?;
     }
 
     Ok(())
@@ -2846,7 +2978,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
 /// Check every `rate_limits:` step: it names a declared plugin, that plugin
 /// declares a rate-limit hook, a pre-identity plugin sits only where an HTTP
-/// request can reach it, and an llm-input plugin sits only where an LLM
+/// request can reach it, and an LLM rate-limit plugin sits only where an LLM
 /// request can reach it.
 fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     let plugins: HashMap<&str, &crate::plugin::PluginConfig> = config
@@ -2870,12 +3002,14 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
             let pre_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY);
             let post_identity = declares(crate::ratelimit_hook::HOOK_RATELIMIT_POST_IDENTITY);
             let llm_input = declares(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT);
+            let llm_output = declares(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_OUTPUT);
 
-            if !pre_identity && !post_identity && !llm_input {
+            if !pre_identity && !post_identity && !llm_input && !llm_output {
                 return Err(config_error(format!(
                     "{context} rate_limits lists plugin '{}', which declares no rate-limit hook, \
-                     so nothing dispatches it from there; add `ratelimit.pre_identity` or \
-                     `ratelimit.post_identity` or `ratelimit.llm_input` to its `hooks:`",
+                     so nothing dispatches it from there; add `ratelimit.pre_identity`, \
+                     `ratelimit.post_identity`, `ratelimit.llm_input` or `ratelimit.llm_output` \
+                     to its `hooks:`",
                     step.name
                 )));
             }
@@ -2888,12 +3022,18 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                     step.name
                 )));
             }
-            if llm_input && let Some(entity_type) = non_llm_entity {
+            let llm_hook = if llm_input {
+                Some(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT)
+            } else if llm_output {
+                Some(crate::ratelimit_hook::HOOK_RATELIMIT_LLM_OUTPUT)
+            } else {
+                None
+            };
+            if let (Some(hook), Some(entity_type)) = (llm_hook, non_llm_entity) {
                 return Err(config_error(format!(
-                    "{context} rate_limits lists plugin '{}', which declares \
-                     `ratelimit.llm_input`. That hook never reaches a {entity_type} route; \
-                     list the plugin under `global`, `global.defaults.llm` or an `llm:` \
-                     route instead",
+                    "{context} rate_limits lists plugin '{}', which declares `{hook}`. That \
+                     hook never reaches a {entity_type} route; list the plugin under `global`, \
+                     `global.defaults.llm` or an `llm:` route instead",
                     step.name
                 )));
             }
@@ -2990,6 +3130,55 @@ fn validate_revocation(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                  `revocation: {{ steps: [], replace_inherited: true }}`",
                 uncovered.join(", ")
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Check every `credential_bind:` step.
+///
+/// A step sees the credential about to be bound and may only refuse it, so it
+/// runs in a mode that cannot modify. A `concurrent` step enforces, so its
+/// failure must deny.
+fn validate_credential_bind(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::credential_plan::HOOK_CREDENTIAL_BIND;
+    use crate::plugin::{OnError, PluginMode};
+
+    for (scope, block) in step_list_blocks(config, &CREDENTIAL_BIND_BLOCK) {
+        let context = scope.site_label();
+        for step in &block.steps {
+            let Some(plugin) = config.plugins.iter().find(|p| p.name == step.name) else {
+                return Err(config_error(format!(
+                    "{context} credential_bind references unknown plugin '{}'",
+                    step.name
+                )));
+            };
+            if !plugin.hooks.iter().any(|hook| hook == HOOK_CREDENTIAL_BIND) {
+                return Err(config_error(format!(
+                    "{context} credential_bind lists plugin '{}', which does not declare \
+                     `{HOOK_CREDENTIAL_BIND}`; add it to the plugin's `hooks:`",
+                    step.name
+                )));
+            }
+            match plugin.mode {
+                PluginMode::Concurrent if plugin.on_error != OnError::Fail => {
+                    return Err(config_error(format!(
+                        "{context} credential_bind lists plugin '{}' with `on_error: {}`; a \
+                         `concurrent` step must use `on_error: fail`, because a step that errors \
+                         must deny the request rather than let the credential through",
+                        step.name, plugin.on_error
+                    )));
+                },
+                PluginMode::Audit | PluginMode::Concurrent | PluginMode::FireAndForget => {},
+                PluginMode::Disabled | PluginMode::Sequential | PluginMode::Transform => {
+                    return Err(config_error(format!(
+                        "{context} credential_bind lists plugin '{}' in mode `{}`; a step cannot \
+                         change what is bound, so it runs `concurrent` to refuse a credential, or \
+                         `audit` or `fire_and_forget` to observe one",
+                        step.name, plugin.mode
+                    )));
+                },
+            }
         }
     }
     Ok(())
@@ -3791,8 +3980,8 @@ pub fn resolve_identity_plugins_for_route(
 /// it, so every route inheriting the step shares one instance.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct StepSite {
-    /// The block's key: `rate_limits` or `revocation`. Part of the key because
-    /// two blocks in one section number their steps independently.
+    /// The block's key: `rate_limits`, `revocation` or `credential_bind`. Part
+    /// of the key because two blocks in one section number their steps independently.
     pub(crate) block: &'static str,
 
     /// The step's position in that section's list.
@@ -4352,9 +4541,11 @@ pub fn resolve_assertions_for_route(
     request_entity_type: Option<&str>,
     direction: crate::assertions::Direction,
 ) -> Option<crate::assertions::ResolvedContract> {
-    use crate::assertions::{AssertionLevel, ResolvedContract, ResolvedHeader};
+    use crate::assertions::credential::CredentialAccumulator;
+    use crate::assertions::{AssertionLevel, ResolvedContract, ResolvedHeader, StripPattern};
 
     let mut contract = ResolvedContract::default();
+    let mut credential = CredentialAccumulator::default();
     let mut declared = false;
     for layer in assertions_layers(config, matched.map(|m| m.route), request_entity_type) {
         let Some(block) = direction.block_of(layer.config) else {
@@ -4367,6 +4558,13 @@ pub fn resolve_assertions_for_route(
         }
         let level = layer.source.level();
         let declared_in = layer.source.label();
+        if let Some(block) = &block.credential
+            && let Err(cause) = credential.add(block, level, &declared_in)
+        {
+            // Load runs the same accumulation, so this is unreachable. The
+            // block keeps what the levels above allowed.
+            warn!(level = %declared_in, %cause, "a credential block was refused after config load accepted it");
+        }
         for entry in &block.headers {
             let lowercase = entry.name.to_lowercase();
             let resolved = ResolvedHeader {
@@ -4376,6 +4574,7 @@ pub fn resolve_assertions_for_route(
                 on_missing: entry.on_missing,
                 encode: entry.encode,
                 allow_credential_target: entry.allow_credential_target,
+                present: entry.present.clone(),
                 declared_in: declared_in.clone(),
                 level,
                 overrode: None,
@@ -4420,15 +4619,16 @@ pub fn resolve_assertions_for_route(
             // `x-auth-*` at another are one entry rather than two that remove
             // the same headers. The first level to declare it sets the spelling
             // the artifact shows.
-            let folded = pattern.as_str().to_lowercase();
-            if !contract
-                .strip
-                .iter()
-                .any(|held| held.as_str().to_lowercase() == folded)
-            {
-                contract.strip.push(pattern.clone());
-            }
+            contract.add_strip(pattern);
         }
+    }
+    contract.strip_caller_credentials_beside_presented();
+    contract.credential = credential.finish();
+    if let Some(credential) = contract.credential.take() {
+        for name in credential.removals() {
+            contract.add_strip(&StripPattern::new(name));
+        }
+        contract.credential = Some(credential);
     }
     declared.then_some(contract)
 }
@@ -4572,6 +4772,68 @@ pub(crate) fn dropped_inherited_assertions_for(
     findings
 }
 
+/// A static key a route sends beside the routed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StaticKeyBesideRouted {
+    /// The affected scope, named the way the effective-policy artifact names it.
+    pub scope: String,
+    /// The header the static entry writes.
+    pub header: String,
+    /// The level that declared the static entry.
+    pub declared_in: String,
+}
+
+/// Every scope that opts in to a routed credential and also presents a static
+/// secret in a header the bind does not remove.
+///
+/// The bind removes the table's headers, `authorization`, `x-api-key` and the
+/// block's `strip:`. A static `present:` entry on any other header still goes
+/// out, so the chosen provider receives two keys. Not a refusal: a provider can
+/// need a second header, and the author can list the name in
+/// `credential.strip`.
+pub(crate) fn static_keys_beside_routed(config: &PolicyConfig) -> Vec<StaticKeyBesideRouted> {
+    let mut findings = Vec::new();
+    let mut scan = |scope: String, matched: Option<&MatchedRoute<'_>>, entity: Option<&str>| {
+        let Some(contract) = resolve_assertions_for_route(
+            config,
+            matched,
+            entity,
+            crate::assertions::Direction::Request,
+        ) else {
+            return;
+        };
+        let Some(credential) = &contract.credential else {
+            return;
+        };
+        for header in &contract.headers {
+            if header.present.is_some() && !credential.removals().contains(&header.lowercase) {
+                findings.push(StaticKeyBesideRouted {
+                    scope: scope.clone(),
+                    header: header.name.clone(),
+                    declared_in: header.declared_in.clone(),
+                });
+            }
+        }
+    };
+    let mut entity_types: Vec<&str> = config.global.defaults.keys().map(String::as_str).collect();
+    entity_types.sort_unstable();
+    for entity_type in entity_types {
+        scan(
+            format!("{entity_type} requests matching no route"),
+            None,
+            Some(entity_type),
+        );
+    }
+    for (i, route) in config.routes.iter().enumerate() {
+        let name = route_entity_identity(route)
+            .and_then(|(_, names)| names.into_iter().next())
+            .unwrap_or_default();
+        let matched = MatchedRoute { route, name };
+        scan(route_display_name(route, i), Some(&matched), None);
+    }
+    findings
+}
+
 /// Check every declared `assertions:` block, naming the level it sits at.
 ///
 /// Runs from [`validate_config`], so every load path reaches it: an unaddressable
@@ -4609,7 +4871,107 @@ fn validate_assertions(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
                 .map_err(fail)?;
         }
     }
-    reject_bundle_assertion_conflicts(config)
+    reject_bundle_assertion_conflicts(config)?;
+    validate_credential_layering(config)
+}
+
+/// Refuse a `credential:` block that redefines or widens what a level above it
+/// declared, at every scope a request can resolve to.
+///
+/// A bundle is also checked on its own beneath the global level, so one no
+/// route joins yet is still refused where it was written.
+fn validate_credential_layering(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::assertions::credential::CredentialAccumulator;
+    use crate::assertions::{AssertionLevel, CredentialBlock};
+
+    fn credential_of(
+        assertions: Option<&crate::assertions::AssertionsConfig>,
+    ) -> Option<&CredentialBlock> {
+        assertions?.request.as_ref()?.credential.as_ref()
+    }
+    let refused = |scope: &str, declared_in: &str, cause: String| {
+        let at = if declared_in == scope || declared_in == "the route" {
+            scope.to_owned()
+        } else {
+            format!("{scope}: {declared_in}")
+        };
+        Box::new(PluginError::Config {
+            message: format!("{at} {cause}"),
+        })
+    };
+
+    let global = credential_of(config.global.assertions.as_ref());
+    let mut sections: Vec<(String, AssertionLevel, Option<&CredentialBlock>)> =
+        vec![("global".to_owned(), AssertionLevel::Global, None)];
+    sections.extend(config.global.defaults.iter().map(|(entity, section)| {
+        (
+            format!("global.defaults.{entity}"),
+            AssertionLevel::EntityDefault,
+            credential_of(section.assertions.as_ref()),
+        )
+    }));
+    sections.extend(config.global.bundles.iter().filter_map(|(name, section)| {
+        // A bundle may narrow a table only its routes' entity default declares,
+        // so without a global table only the per-route check can judge `allow:`.
+        let block = credential_of(section.assertions.as_ref())?;
+        (global.is_some_and(|global| global.mapping.is_some()) || block.mapping.is_some()).then(
+            || {
+                (
+                    format!("groups.{name}"),
+                    AssertionLevel::Bundle,
+                    Some(block),
+                )
+            },
+        )
+    }));
+    sections.sort_by(|a, b| a.0.cmp(&b.0));
+    for (label, level, block) in sections {
+        let mut held = CredentialAccumulator::default();
+        if let Some(global) = global {
+            held.add(global, AssertionLevel::Global, "global")
+                .map_err(|cause| refused("global", "global", cause))?;
+        }
+        if let Some(block) = block {
+            held.add(block, level, &label)
+                .map_err(|cause| refused(&label, &label, cause))?;
+        }
+    }
+
+    for (i, route) in config.routes.iter().enumerate() {
+        let label = route_display_name(route, i);
+        let mut held = CredentialAccumulator::default();
+        for layer in assertions_layers(config, Some(route), None) {
+            let Some(block) = credential_of(Some(layer.config)) else {
+                continue;
+            };
+            let declared_in = layer.source.label();
+            held.add(block, layer.source.level(), &declared_in)
+                .map_err(|cause| refused(&format!("route {label}"), &declared_in, cause))?;
+        }
+    }
+    Ok(())
+}
+
+/// Every credential row whose `file` secret does not follow the mount layout
+/// its reference suggests.
+pub(crate) fn unpaired_credential_references(
+    config: &PolicyConfig,
+) -> Vec<(String, crate::assertions::credential::UnpairedReference)> {
+    crate::assertions::artifact::credential_tables(config)
+        .into_iter()
+        .flat_map(|(level, rows)| {
+            rows.iter().enumerate().filter_map(move |(i, row)| {
+                crate::assertions::credential::unpaired_reference(row, &config.secrets).map(
+                    |finding| {
+                        (
+                            format!("{level}: `assertions.request.credential`.mapping[{i}]"),
+                            finding,
+                        )
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Refuse a route joining two bundles that assert the same header in the same
@@ -5044,6 +5406,24 @@ plugins:
         );
         assert!(
             err.contains("did you mean 'ratelimit.pre_identity'?"),
+            "the suggestion must land on the dispatched name: {err}",
+        );
+
+        let yaml = r#"
+plugins:
+  - name: token-limit
+    kind: builtin
+    hooks: [ratelimit.llmoutput]
+"#;
+        let err = parse_config(yaml)
+            .expect_err("a misspelled hook must not load")
+            .to_string();
+        assert!(
+            err.contains("unknown hook 'ratelimit.llmoutput'"),
+            "the error must name the misspelling: {err}",
+        );
+        assert!(
+            err.contains("did you mean 'ratelimit.llm_output'?"),
             "the suggestion must land on the dispatched name: {err}",
         );
     }
@@ -6069,6 +6449,8 @@ plugins:
   - { name: per-plan, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: per-tool, kind: builtin, hooks: [ratelimit.post_identity] }
   - { name: model-limit, kind: builtin, hooks: [ratelimit.llm_input] }
+  - { name: token-limit, kind: builtin, hooks: [ratelimit.llm_input, ratelimit.llm_output] }
+  - { name: model-output, kind: builtin, hooks: [ratelimit.llm_output] }
   - { name: plain, kind: builtin, hooks: [http.request] }
 "#;
 
@@ -6236,7 +6618,8 @@ routes:
             err.contains("plugin 'plain'")
                 && err.contains("ratelimit.pre_identity")
                 && err.contains("ratelimit.post_identity")
-                && err.contains("ratelimit.llm_input"),
+                && err.contains("ratelimit.llm_input")
+                && err.contains("ratelimit.llm_output"),
             "the error must name the plugin and all hooks it could declare: {err}"
         );
     }
@@ -6335,6 +6718,69 @@ routes:
                 "an llm-input plugin at `{scope}` can never run there: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_token_limit_plugin_loads_wherever_an_llm_request_reaches_it() {
+        for body in [
+            "global:\n  rate_limits: [token-limit]\n",
+            "global:\n  defaults:\n    llm:\n      rate_limits: [token-limit]\n",
+            "routes:\n  - llm: gpt\n    rate_limits: [token-limit]\n",
+            "groups:\n  llm-only:\n    rate_limits: [token-limit]\nroutes:\n  - llm: gpt\n    \
+             groups: llm-only\n",
+        ] {
+            rate_limit_config(body).unwrap_or_else(|e| {
+                panic!("`{body}` places token mode where an llm request reaches it: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn a_token_limit_plugin_under_a_non_llm_scope_is_rejected() {
+        for (scope, body) in [
+            (
+                "route 0",
+                "routes:\n  - tool: t\n    rate_limits: [token-limit]\n",
+            ),
+            (
+                "route 0",
+                "routes:\n  - resource: hr://employees/1\n    rate_limits: [token-limit]\n",
+            ),
+            (
+                "global.defaults.http",
+                "global:\n  defaults:\n    http:\n      rate_limits: [token-limit]\n",
+            ),
+        ] {
+            let err = rate_limit_error(body);
+            assert!(
+                err.contains(&format!("{scope} rate_limits lists plugin 'token-limit'"))
+                    && err.contains("llm:"),
+                "a token-mode plugin at `{scope}` can never run there: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_llm_output_plugin_alone_passes_placement_validation() {
+        for body in [
+            "global:\n  rate_limits: [model-output]\n",
+            "routes:\n  - llm: gpt\n    rate_limits: [model-output]\n",
+        ] {
+            rate_limit_config(body).unwrap_or_else(|e| {
+                panic!("`{body}` passes placement; the plugin factory rejects output alone: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn an_llm_output_plugin_under_a_non_llm_scope_is_rejected() {
+        let err = rate_limit_error("routes:\n  - tool: t\n    rate_limits: [model-output]\n");
+        assert!(
+            err.contains("route 0 rate_limits lists plugin 'model-output'")
+                && err.contains("ratelimit.llm_output")
+                && err.contains("llm:"),
+            "an output-only plugin at a tool route can never run there: {err}"
+        );
     }
 
     #[test]
@@ -11003,6 +11449,64 @@ routes:
             request.headers[0].overrode.as_deref(),
             Some("global.defaults.tool")
         );
+    }
+
+    /// A routed key opted in at a route, with a static key at `global`. The
+    /// `strip` argument lists what `credential.strip` removes.
+    fn static_beside_routed(header: &str, strip: &str) -> PolicyConfig {
+        load(&format!(
+            "
+engine_settings:
+  dispatch: policy
+secrets:
+  providers:
+    mounts: {{ kind: file, base_dir: /run/secrets }}
+  values:
+    azure: {{ provider: mounts, ref: azure/api-key }}
+    openai: {{ provider: mounts, ref: openai-provider/token }}
+global:
+  assertions:
+    request:
+      headers:
+        - name: {header}
+          from: secret.azure
+          present: {{ api_key: {header} }}
+      credential:
+        mapping:
+          - {{ ref: {{ kubernetes_secret: {{ name: openai-provider, namespace: grid, key: token }} }}, secret: openai, clusters: [openai], present: bearer }}
+        strip: [{strip}]
+routes:
+  - tool: plain
+  - tool: chat
+    assertions: {{ request: {{ credential: {{ allow: [openai] }} }} }}
+  - http: {{ path_prefix: /v1 }}
+    assertions: {{ request: {{ credential: {{ allow: [openai] }} }} }}
+"
+        ))
+    }
+
+    /// The bind removes neither `api-key` nor anything `strip` lists here, so
+    /// each opted-in route, `http:` included, sends both keys.
+    #[test]
+    fn a_static_key_beside_a_routed_one_is_reported() {
+        let findings = static_keys_beside_routed(&static_beside_routed("api-key", "x-other"));
+        let scopes: Vec<&str> = findings.iter().map(|f| f.scope.as_str()).collect();
+        assert_eq!(scopes, ["tool:chat", "http:prefix:/v1"], "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.header == "api-key" && f.declared_in == "global"),
+            "{findings:?}"
+        );
+    }
+
+    /// A header the bind removes anyway is not sent twice.
+    #[test]
+    fn a_static_key_the_bind_removes_is_not_reported() {
+        for (header, strip) in [("api-key", "api-key"), ("x-api-key", "x-other")] {
+            let findings = static_keys_beside_routed(&static_beside_routed(header, strip));
+            assert!(findings.is_empty(), "{header}: {findings:?}");
+        }
     }
 
     /// A flag above the route removes content the route's own author cannot

@@ -20,19 +20,20 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 use tracing::warn;
+use zeroize::Zeroizing;
 
-use super::config::{Encoding, OnMissing};
+use super::config::{Encoding, OnMissing, Presentation};
 use super::resolved::{ResolvedContract, ResolvedHeader, ResolvedSource};
 use crate::extensions::Extensions;
 use crate::secrets::SecretStore;
 
-/// An entry whose source resolved to nothing, where the entry said to deny.
+/// An entry with no value to send, where the entry requires one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingSource {
     /// The header the entry would have asserted.
     pub header: String,
 
-    /// The source that resolved to nothing.
+    /// The source that gave no value.
     pub source: String,
 }
 
@@ -40,7 +41,9 @@ pub struct MissingSource {
 ///
 /// Returns the name and value pairs to inject, in contract order. An entry
 /// whose source resolves to nothing renders nothing, which is the default; one
-/// declaring `on_missing: deny` stops the render instead.
+/// declaring `on_missing: deny` stops the render instead. So does one declaring
+/// `present:` whose secret is absent, blank or not a legal header value, whatever
+/// its `on_missing` says: the request must not go upstream without its credential.
 ///
 /// `secrets` is the store resolved at startup, which a `secret.<name>` source
 /// reads synchronously. `None` is a host that resolved no store, and leaves
@@ -51,7 +54,7 @@ pub struct MissingSource {
 /// # Errors
 ///
 /// Returns [`MissingSource`] naming the header and the path when an entry
-/// declaring `on_missing: deny` resolved nothing. The path is the declared
+/// that requires a value has none to send. The path is the declared
 /// name, `secret.<name>`, so a denial over an unreadable secret says which one
 /// without saying what it held.
 pub fn render(
@@ -65,7 +68,7 @@ pub fn render(
             Rendered::Value(value) => rendered.push((header.name.clone(), value)),
             Rendered::Skip => {},
             Rendered::Missing(source) => {
-                if header.on_missing == OnMissing::Deny {
+                if header.on_missing == OnMissing::Deny || header.present.is_some() {
                     return Err(MissingSource {
                         header: header.name.clone(),
                         source,
@@ -110,6 +113,18 @@ fn render_one(
     secrets: Option<&SecretStore>,
 ) -> Rendered {
     match &header.source {
+        ResolvedSource::From(path) if header.present.is_some() => {
+            let value = path.resolve_borrowed(ext, secrets);
+            header
+                .present
+                .as_ref()
+                .zip(value)
+                .and_then(|(present, value)| present_secret(present, &scalar_text(&value)))
+                .map_or_else(
+                    || Rendered::Missing(path.authored()),
+                    |mut value| Rendered::Value(std::mem::take(&mut *value)),
+                )
+        },
         ResolvedSource::From(path) => match path.resolve_borrowed(ext, secrets) {
             Some(value) => match encode(value.as_ref(), header.encode) {
                 Some(text) => emit(&header.name, text),
@@ -164,6 +179,25 @@ fn render_one(
             Rendered::Skip
         },
     }
+}
+
+/// Write a secret in its presentation, or `None` when it is blank or holds a
+/// character other than visible ASCII, space or tab, which is all a header
+/// value may carry.
+pub(crate) fn present_secret(present: &Presentation, secret: &str) -> Option<Zeroizing<String>> {
+    if secret.trim().is_empty()
+        || secret
+            .chars()
+            .any(|c| c != '\t' && !(' '..='~').contains(&c))
+    {
+        return None;
+    }
+    // Sized up front, so no reallocation leaves a copy behind.
+    let prefix = present.prefix();
+    let mut value = Zeroizing::new(String::with_capacity(prefix.len() + secret.len()));
+    value.push_str(prefix);
+    value.push_str(secret);
+    Some(value)
 }
 
 /// Accept a rendered value, or drop it when it cannot go on the wire.
@@ -254,6 +288,7 @@ mod tests {
             on_missing: OnMissing::Omit,
             encode: None,
             allow_credential_target: false,
+            present: None,
             declared_in: "global".to_owned(),
             level: AssertionLevel::Global,
             overrode: None,
@@ -286,6 +321,7 @@ mod tests {
 
     fn contract(headers: Vec<ResolvedHeader>) -> ResolvedContract {
         ResolvedContract {
+            credential: None,
             headers,
             strip: Vec::new(),
         }
@@ -575,6 +611,60 @@ mod tests {
             rendered,
             vec![("X-API-Key".to_owned(), "sk-live-abc123".to_owned())]
         );
+    }
+
+    fn presented(name: &str, present: Presentation) -> ResolvedHeader {
+        ResolvedHeader {
+            present: Some(present),
+            ..from(name, "secret.provider")
+        }
+    }
+
+    #[test]
+    fn a_presentation_decides_the_form_of_a_secret() {
+        let store = crate::secrets::store::fixed("provider", "sk-live-abc123");
+        let rendered = render(
+            &contract(vec![
+                presented("Authorization", Presentation::Bearer),
+                presented("x-api-key", Presentation::ApiKey("x-api-key".to_owned())),
+            ]),
+            &Extensions::default(),
+            Some(&store),
+        )
+        .expect("nothing denies");
+        assert_eq!(
+            rendered,
+            vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer sk-live-abc123".to_owned()
+                ),
+                ("x-api-key".to_owned(), "sk-live-abc123".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_presented_secret_that_cannot_be_sent_denies_without_on_missing() {
+        let contract = contract(vec![presented("Authorization", Presentation::Bearer)]);
+        assert_eq!(contract.headers[0].on_missing, OnMissing::Omit);
+        for value in [
+            "",
+            "  ",
+            "sk\rlive",
+            "sk-live\n",
+            "\nsk",
+            "sk\0live",
+            "sk\u{1b}live",
+            "sk\u{7f}",
+        ] {
+            let store = crate::secrets::store::fixed("provider", value);
+            let missing = render(&contract, &Extensions::default(), Some(&store))
+                .expect_err("the request must not go out without its credential");
+            assert_eq!(missing.header, "Authorization", "{value:?}");
+            assert_eq!(missing.source, "secret.provider", "{value:?}");
+        }
+        render(&contract, &Extensions::default(), None).expect_err("no store, no credential");
     }
 
     /// A secret sits alongside request state rather than replacing it, so one

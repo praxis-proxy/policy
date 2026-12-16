@@ -10,7 +10,11 @@
 // IR types are kept small and pure-data — no dependencies on praxis-policy-core
 // extensions, no evaluation logic.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+use crate::constraint::StringSetSpec;
 
 /// Comparison operators in DSL predicates.
 ///
@@ -367,6 +371,31 @@ impl Effect {
         }
     }
 
+    /// Whether any `restrict:` in this subtree narrows provider credentials.
+    pub(crate) fn restricts_credentials(&self) -> bool {
+        match self {
+            Effect::Restrict { spec } => spec.allow_credentials.is_some(),
+            Effect::Sequential(effects) | Effect::Parallel(effects) => {
+                effects.iter().any(Effect::restricts_credentials)
+            },
+            Effect::When { body, .. } => body.iter().any(Effect::restricts_credentials),
+            Effect::Pdp {
+                on_allow, on_deny, ..
+            } => on_allow
+                .iter()
+                .chain(on_deny)
+                .any(Effect::restricts_credentials),
+            Effect::Allow
+            | Effect::Deny { .. }
+            | Effect::Plugin { .. }
+            | Effect::Taint { .. }
+            | Effect::FieldOp { .. }
+            | Effect::Delegate(_)
+            | Effect::Elicit(_)
+            | Effect::Fetch(_) => false,
+        }
+    }
+
     /// Append every syntactic metadata source name in this subtree.
     pub fn collect_fetch_names(&self, names: &mut Vec<String>) {
         match self {
@@ -396,6 +425,43 @@ impl Effect {
             | Effect::Taint { .. }
             | Effect::Restrict { .. }
             | Effect::FieldOp { .. } => {},
+        }
+    }
+
+    /// Append every name a literal `restrict.allow_credentials` set in this
+    /// subtree lists. A reference is resolved per request, so it adds nothing.
+    pub fn collect_literal_credentials(&self, names: &mut BTreeSet<String>) {
+        match self {
+            Effect::Restrict { spec } => {
+                if let Some(StringSetSpec::Literal(set)) = &spec.allow_credentials {
+                    names.extend(set.iter().cloned());
+                }
+            },
+            Effect::Sequential(effects) | Effect::Parallel(effects) => {
+                for effect in effects {
+                    effect.collect_literal_credentials(names);
+                }
+            },
+            Effect::When { body, .. } => {
+                for effect in body {
+                    effect.collect_literal_credentials(names);
+                }
+            },
+            Effect::Pdp {
+                on_allow, on_deny, ..
+            } => {
+                for effect in on_allow.iter().chain(on_deny) {
+                    effect.collect_literal_credentials(names);
+                }
+            },
+            Effect::Allow
+            | Effect::Deny { .. }
+            | Effect::Plugin { .. }
+            | Effect::Delegate(_)
+            | Effect::Elicit(_)
+            | Effect::Taint { .. }
+            | Effect::FieldOp { .. }
+            | Effect::Fetch(_) => {},
         }
     }
 
@@ -655,6 +721,16 @@ impl CompiledRoute {
         let mut names = Vec::new();
         for effect in &self.pre_invocation {
             effect.collect_fetch_names(&mut names);
+        }
+        names
+    }
+
+    /// Every name the route's literal `restrict.allow_credentials` sets list.
+    /// Credentials narrow only before the call, so only `pre_invocation` is read.
+    pub fn literal_credential_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for effect in &self.pre_invocation {
+            effect.collect_literal_credentials(&mut names);
         }
         names
     }
