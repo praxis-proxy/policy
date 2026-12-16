@@ -1442,7 +1442,9 @@ fn token_expiry(now: StdInstant, ttl: Duration) -> Result<StdInstant, CalloutFai
 }
 
 fn stale_eligible(failure: &CalloutFailure) -> bool {
-    failure.code() != MetadataCalloutErrorCode::ResponseTooLarge
+    // A cache-oversize rejection must not be replaced by an older value; a
+    // 5xx whose body is merely too large is still an outage.
+    failure.cache_disposition() != Some(MetadataCacheDisposition::Oversize)
         && (failure.is_transient_source_failure()
             || failure
                 .status()
@@ -1724,6 +1726,23 @@ mod tests {
             .err()
             .expect("the semaphore cannot represent this many permits");
         assert!(error.contains("max_concurrency"), "{error}");
+    }
+
+    #[test]
+    fn only_a_cache_oversize_rejection_is_kept_from_stale_fallback() {
+        let outage =
+            CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge).with_status(503);
+        assert!(
+            stale_eligible(&outage),
+            "an oversized 503 is still an outage"
+        );
+        let rejected = CalloutFailure::new(MetadataCalloutErrorCode::ResponseTooLarge)
+            .with_status(503)
+            .with_cache_disposition(MetadataCacheDisposition::Oversize);
+        assert!(
+            !stale_eligible(&rejected),
+            "an `on_oversize: reject` denial is not replaced by a stale value"
+        );
     }
 
     #[test]

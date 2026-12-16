@@ -2173,6 +2173,57 @@ plugins:
     assert_eq!(http.call_count_for("/resource"), 3);
 }
 
+/// A 5xx whose body exceeds `max_response_bytes` is still an outage, so the
+/// last good answer is served stale rather than withdrawn.
+#[tokio::test]
+async fn an_oversized_outage_still_serves_the_last_good_answer() {
+    let policy = "
+engine_settings: { dispatch: hooks }
+plugins:
+  - name: source
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    capabilities: [perform_http, read_subject]
+    config:
+      request: { method: GET, url: https://metadata.example/resource, max_response_bytes: 64 }
+      cache:
+        key: [subject.id]
+        scope:
+          principal: subject.id
+          tenant: { invariant: true, reason: single tenant }
+          credential: { invariant: true, reason: unauthenticated source }
+        ttl_seconds: 60
+        max_stale_seconds: 60
+";
+    let mut expiring = HeaderMap::new();
+    expiring.insert("content-type", "application/json".parse().unwrap());
+    expiring.insert("cache-control", "max-age=0".parse().unwrap());
+    let outage_page = format!("\"{}\"", "x".repeat(100));
+    let http = Arc::new(
+        FakeTransport::new()
+            .respond("/resource", 200, r#"{"active":true}"#, expiring)
+            .respond("/resource", 503, &outage_page, json_headers())
+            .respond("/resource", 503, &outage_page, json_headers()),
+    );
+    let engine = engine(policy, &http).await;
+
+    let cached = fetch(&engine, subject("alice")).await;
+    assert_eq!(cached.value(), Some(&serde_json::json!({"active": true})));
+    for attempt in 1..=2 {
+        let outage = fetch(&engine, subject("alice")).await;
+        assert_eq!(
+            outage.cache(),
+            MetadataCacheDisposition::Stale,
+            "an oversized 503 serves the retained answer (attempt {attempt})"
+        );
+        assert_eq!(
+            outage.value(),
+            Some(&serde_json::json!({"active": true})),
+            "an oversized 503 does not withdraw the answer (attempt {attempt})"
+        );
+    }
+}
+
 /// An accepted 401 is still a refusal, so it drops the earlier answer too.
 #[tokio::test]
 async fn an_accepted_401_drops_the_answer_a_later_outage_would_serve() {
