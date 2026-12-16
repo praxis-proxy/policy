@@ -3083,16 +3083,23 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
         validate_revocation(config)?;
         validate_credential_bind(config)?;
     }
-    validate_group_fills(config)?;
+    validate_lists_with_groups(config)?;
 
     Ok(())
 }
 
-/// Refuse an `authentication:` list, as a route inherits it, holding two
-/// `first_applicable:` groups that declare the same `fills:`. Each group
-/// promises to fill the slot, and a list with a group fills each slot from one
-/// resolver, so the second group could only ever collide with the first.
-fn validate_group_fills(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+/// Check each `authentication:` list, as a route inherits it, that holds a
+/// `first_applicable:` group.
+///
+/// Refuse two groups that declare the same `fills:`. Each group promises to
+/// fill the slot, and a list with a group fills each slot from one resolver,
+/// so the second group could only ever collide with the first.
+///
+/// Refuse a resolver in mode `transform` anywhere in the list. A list with a
+/// group denies a resolver that writes a slot another already filled, and a
+/// `transform` resolver can write a slot but its denial is dropped, so its
+/// write would be the one that stands.
+fn validate_lists_with_groups(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     let lists = std::iter::once(("the global".to_owned(), None)).chain(
         config.routes.iter().enumerate().map(|(i, route)| {
             (
@@ -3102,8 +3109,32 @@ fn validate_group_fills(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
         }),
     );
     for (label, route) in lists {
+        let entries = fold_authentication_layers(authentication_layers(config, route));
+        let has_group = entries
+            .iter()
+            .any(|entry| matches!(entry, crate::identity::AuthenticationEntry::FirstApplicable(_)));
+        if !has_group {
+            continue;
+        }
+        let transform = entries
+            .iter()
+            .flat_map(|entry| entry.resolver_steps())
+            .find(|step| {
+                config.plugins.iter().any(|plugin| {
+                    plugin.name == step.name && plugin.mode == crate::plugin::PluginMode::Transform
+                })
+            });
+        if let Some(step) = transform {
+            return Err(config_error(format!(
+                "{label} `authentication:` list has a `first_applicable:` group and runs plugin \
+                 '{}' in mode `transform`; a list with a group denies a resolver that \
+                 overwrites a filled slot, and a `transform` resolver cannot be denied, so \
+                 every resolver in the list must run `sequential`",
+                step.name
+            )));
+        }
         let mut declared: Vec<crate::identity::IdentitySlot> = Vec::new();
-        for entry in fold_authentication_layers(authentication_layers(config, route)) {
+        for entry in entries {
             let crate::identity::AuthenticationEntry::FirstApplicable(group) = entry else {
                 continue;
             };
@@ -3268,9 +3299,12 @@ pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool
         .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
 }
 
-/// The names of the resolvers in a `first_applicable:` branch of any
-/// `authentication:` block: global, `global.defaults`, a route's or a group's.
-pub(crate) fn branch_resolver_names(config: &PolicyConfig) -> std::collections::BTreeSet<&str> {
+/// The names of the resolvers in a `first_applicable:` branch or a `when:`
+/// step of any `authentication:` block: global, `global.defaults`, a route's
+/// or a group's.
+pub(crate) fn conditional_resolver_names(
+    config: &PolicyConfig,
+) -> std::collections::BTreeSet<&str> {
     std::iter::once(&config.global.authentication)
         .chain(config.global.defaults.values().map(|d| &d.authentication))
         .chain(config.routes.iter().map(|route| &route.authentication))
@@ -3282,7 +3316,13 @@ pub(crate) fn branch_resolver_names(config: &PolicyConfig) -> std::collections::
                 .map(|group| &group.authentication),
         )
         .flatten()
-        .flat_map(branch_steps)
+        .flat_map(|block| {
+            let when_steps = block.steps.iter().flat_map(|entry| match entry {
+                crate::identity::AuthenticationEntry::When { run, .. } => run.as_slice(),
+                _ => &[],
+            });
+            branch_steps(block).chain(when_steps)
+        })
         .map(|step| step.name.as_str())
         .collect()
 }

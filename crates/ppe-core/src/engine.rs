@@ -715,15 +715,16 @@ fn create_step_overrides(
     Ok(Arc::new(overrides))
 }
 
-/// Refuse a resolver in a `first_applicable:` branch whose instance serves no
-/// `identity.resolve` handler: choosing that branch could never run it.
+/// Refuse a resolver in a `first_applicable:` branch or a `when:` step whose
+/// instance serves no `identity.resolve` handler: choosing that branch, or
+/// matching that step, could never run it.
 fn validate_branch_handlers(
     config: &PolicyConfig,
     instances: &[crate::factory::PluginInstance],
 ) -> Result<(), Box<PluginError>> {
     use crate::identity::HOOK_IDENTITY_RESOLVE;
 
-    for name in config::branch_resolver_names(config) {
+    for name in config::conditional_resolver_names(config) {
         let unserved = config
             .plugins
             .iter()
@@ -737,8 +738,9 @@ fn validate_branch_handlers(
             });
         if unserved {
             return Err(config_error(format!(
-                "plugin '{name}' runs in a `first_applicable:` branch but serves no \
-                 `{HOOK_IDENTITY_RESOLVE}` handler, so the branch could never resolve an identity"
+                "plugin '{name}' runs in a `first_applicable:` branch or a `when:` step but \
+                 serves no `{HOOK_IDENTITY_RESOLVE}` handler, so choosing it could never \
+                 resolve an identity"
             )));
         }
     }
@@ -5445,7 +5447,8 @@ impl PolicyEngine {
                     plan.push_always(run);
                 },
                 AuthenticationEntry::When { id, condition, run } => {
-                    let run = self.resolver_entries(snapshot, entries, run).await;
+                    // A matching step runs exactly what it names, as a branch does.
+                    let run = self.branch_entries(snapshot, entries, run).await;
                     plan.push_when(id.clone(), condition.clone(), run);
                 },
                 AuthenticationEntry::FirstApplicable(group) => {
@@ -5479,11 +5482,11 @@ impl PolicyEngine {
         self.resolved_entries(snapshot, entries, &resolved).await
     }
 
-    /// The entries for a `first_applicable:` branch, or why the branch cannot
-    /// run. Unlike [`Self::resolved_entries`], a resolver with no
+    /// The entries for a `first_applicable:` branch or a `when:` step, or why
+    /// it cannot run. Unlike [`Self::resolved_entries`], a resolver with no
     /// `identity.resolve` handler, or whose `config:` override cannot be built,
-    /// is not left out or run with its base config: a branch is chosen to run
-    /// exactly what it names, so choosing it then denies.
+    /// is not left out or run with its base config: a branch or step is chosen
+    /// to run exactly what it names, so choosing it then denies.
     async fn branch_entries(
         &self,
         snapshot: &RuntimeSnapshot,

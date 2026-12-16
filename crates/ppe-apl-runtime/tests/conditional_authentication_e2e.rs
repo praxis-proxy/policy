@@ -880,8 +880,134 @@ fn a_branch_resolver_with_no_identity_handler_fails_the_load() {
     let error = load_error(&keyed_or_fallback("hookless-key"));
 
     assert!(
-        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch but serves no `identity.resolve` handler"),
+        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
         "{error}"
+    );
+}
+
+/// A `when:` step that runs `resolver` for a request carrying `x-api-key`,
+/// then `fallback` on every request.
+fn keyed_when_then_fallback(resolver: &str) -> String {
+    format!(
+        "      - id: keyed
+        when: \"exists(http.request_headers['x-api-key'])\"
+        do: [{resolver}]
+      - fallback
+"
+    )
+}
+
+#[tokio::test]
+async fn a_matching_when_step_whose_override_cannot_be_built_is_denied() {
+    let (mgr, ledger) = engine(&keyed_when_then_fallback(
+        "{ name: header-key, config: { reject: true } }",
+    ))
+    .await;
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(
+        denial(&result),
+        Some("auth.resolver_unavailable"),
+        "the base resolver does not stand in for an override that failed"
+    );
+    let violation = result.violation.as_ref().unwrap();
+    assert!(
+        violation.reason.contains("`when:` step `keyed`")
+            && violation
+                .reason
+                .contains("the `config:` override of resolver `header-key` could not be built"),
+        "{violation:?}"
+    );
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        denial(&result),
+        None,
+        "a step that does not match is skipped"
+    );
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "the rest of the list runs"
+    );
+}
+
+/// The fallback's handler keeps dispatch running, so the plan must deny
+/// rather than count the step as run.
+#[tokio::test]
+async fn a_matching_when_step_whose_resolver_is_unregistered_is_denied() {
+    let (mgr, ledger) = engine(&keyed_when_then_fallback("header-key")).await;
+    assert!(
+        mgr.unregister("header-key").is_some(),
+        "the resolver was registered"
+    );
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(
+        denial(&result),
+        Some("auth.resolver_unavailable"),
+        "the matching step's resolver is gone, so the request is denied"
+    );
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("resolver `header-key` has no `identity.resolve` handler"),
+        "{:?}",
+        result.violation
+    );
+    assert!(ran(&ledger).is_empty(), "the fallback does not stand in");
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "a step that does not match is skipped"
+    );
+}
+
+#[test]
+fn a_when_resolver_with_no_identity_handler_fails_the_load() {
+    let error = load_error(&keyed_when_then_fallback("hookless-key"));
+
+    assert!(
+        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_transform_resolver_beside_a_group_fails_the_load() {
+    for entries in [
+        format!("{}      - shaping-key\n", keyed_or_fallback("header-key")),
+        format!(
+            "      - when: \"exists(http.request_headers['x-api-key'])\"
+        do: [shaping-key]
+{}",
+            keyed_or_fallback("header-key")
+        ),
+    ] {
+        let error = load_error(&entries);
+
+        assert!(
+            error.contains("runs plugin 'shaping-key' in mode `transform`"),
+            "{entries}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_transform_resolver_in_a_list_without_a_group_still_loads() {
+    let (mgr, _ledger) = engine(&keyed_when_then_fallback("shaping-key")).await;
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "a list without a group keeps its behaviour"
     );
 }
 

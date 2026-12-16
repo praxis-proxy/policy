@@ -650,7 +650,9 @@ impl Drop for AbortOnDrop {
 /// own task, under the same 30 second budget, so a panic or hang is an error.
 /// Input too deep for any resolver is an error too.
 ///
-/// Authorization's `when:` and authentication's conditions both use it.
+/// Authorization's `when:` and authentication's conditions both use it. The
+/// bag moves into the task as an `Arc` clone, so a caller evaluating several
+/// conditions against one bag copies it at most once.
 ///
 /// # Errors
 ///
@@ -659,7 +661,7 @@ impl Drop for AbortOnDrop {
 pub async fn evaluate_condition_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
-    bag: &AttributeBag,
+    bag: &Arc<AttributeBag>,
     structured: &crate::route::StructuredInput,
 ) -> Result<bool, crate::step::PdpError> {
     if structured.too_deep() {
@@ -670,7 +672,7 @@ pub async fn evaluate_condition_contained(
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
-    let bag = bag.clone();
+    let bag = Arc::clone(bag);
     let structured = structured.clone();
     contained(async move { pdp.evaluate_condition(&call, &bag, &structured).await }).await
 }
@@ -1100,7 +1102,9 @@ async fn dispatch_effect(
         Effect::WhenPdp { call, body, source } => {
             // Unlike a PDP step, an error is never an allow: it would run or
             // skip the body on a condition that was never decided.
-            match evaluate_condition_contained(pdp, call, bag, &payload.structured).await {
+            // The rule's bag is borrowed, so it is copied once for the task.
+            let shared = Arc::new(bag.clone());
+            match evaluate_condition_contained(pdp, call, &shared, &payload.structured).await {
                 Ok(false) => return EffectOutcome::Continue,
                 Err(error) => {
                     return EffectOutcome::Halt(Decision::Deny {

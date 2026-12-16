@@ -67,7 +67,9 @@ pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 
 /// The denial when a chosen `first_applicable:` branch cannot run as
 /// configured: a resolver has no `identity.resolve` handler, its `config:`
-/// override could not be built, or it was disabled, failed or was skipped.
+/// override could not be built, or it was disabled, failed or was skipped. A
+/// matching `when:` step whose resolver has no handler or whose override could
+/// not be built is denied the same way.
 pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
@@ -120,9 +122,9 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
 struct ConditionInput<'a> {
     http: Option<&'a HttpExtension>,
     /// [`extract_request_attributes`] of `http`, and nothing else: conditions
-    /// run before identity is resolved. Built once for every condition the
-    /// request reaches.
-    bag: AttributeBag,
+    /// run before identity is resolved. Built once and shared by every
+    /// condition the request reaches, decision point tasks included.
+    bag: Arc<AttributeBag>,
     /// Evaluates decision point conditions.
     pdps: &'a Arc<dyn PdpResolver>,
 }
@@ -134,7 +136,11 @@ impl<'a> ConditionInput<'a> {
         if let Some(http) = http {
             extract_request_attributes(http, &mut bag);
         }
-        Self { http, bag, pdps }
+        Self {
+            http,
+            bag: Arc::new(bag),
+            pdps,
+        }
     }
 
     /// Whether `condition` holds for the request.
@@ -224,7 +230,9 @@ enum Unit {
     When {
         id: Option<String>,
         condition: AuthenticationCondition,
-        entries: Vec<HookEntry>,
+        /// The step's resolvers, or why one of them cannot run. Matching it
+        /// then denies, as choosing an unavailable branch does.
+        entries: Result<Vec<HookEntry>, String>,
     },
     Group {
         fills: Option<IdentitySlot>,
@@ -318,14 +326,15 @@ impl AuthenticationPlan {
         self.units.push(Unit::Always(entries));
     }
 
-    /// Append a `when:`/`do:` step.
+    /// Append a `when:`/`do:` step running `run`, or one that cannot run for
+    /// the reason `run` gives.
     pub(crate) fn push_when(
         &mut self,
         id: Option<String>,
         condition: AuthenticationCondition,
-        entries: Vec<HookEntry>,
+        run: Result<Vec<HookEntry>, String>,
     ) {
-        let entries = self.guarded(entries);
+        let entries = run.map(|entries| self.guarded(entries));
         self.units.push(Unit::When {
             id,
             condition,
@@ -441,6 +450,18 @@ impl AuthenticationPlan {
                         condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
                     })?;
                     if holds {
+                        let entries = entries.as_ref().map_err(|reason| {
+                            let step = match id {
+                                Some(id) => format!("`when:` step `{id}`"),
+                                None => "the `when:` step".to_owned(),
+                            };
+                            unavailable(
+                                format!(
+                                    "{step} at authentication entry {index} cannot run: {reason}"
+                                ),
+                                std::mem::take(&mut selection.notes),
+                            )
+                        })?;
                         applied = true;
                         selection.entries.extend(entries.iter().cloned());
                     }
@@ -534,12 +555,13 @@ fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
     }
 }
 
-/// The refusal when the chosen branch cannot run as configured. Logged, since
-/// it is a fault an operator fixes rather than a credential a caller retries.
+/// The refusal when the chosen branch or matching `when:` step cannot run as
+/// configured. Logged, since it is a fault an operator fixes rather than a
+/// credential a caller retries.
 fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
     tracing::warn!(
         reason = %reason,
-        "a chosen first_applicable branch cannot run, so the request is denied with \
+        "a chosen authentication entry cannot run, so the request is denied with \
          auth.resolver_unavailable",
     );
     Refusal {
@@ -1151,8 +1173,8 @@ mod tests {
     #[test]
     fn a_list_of_only_false_when_steps_is_denied() {
         let mut plan = AuthenticationPlan::default();
-        plan.push_when(None, condition(FAILS), Vec::new());
-        plan.push_when(None, condition(FAILS), Vec::new());
+        plan.push_when(None, condition(FAILS), Ok(Vec::new()));
+        plan.push_when(None, condition(FAILS), Ok(Vec::new()));
         let Err(refusal) = select(&plan) else {
             panic!("no entry applies, so the request is denied");
         };
@@ -1165,6 +1187,37 @@ mod tests {
         assert!(
             select(&plan).is_ok(),
             "a false `when:` is a skip when another entry runs"
+        );
+    }
+
+    #[test]
+    fn a_matching_when_step_that_cannot_run_is_denied() {
+        let unbuilt = || Err("resolver `keyed` has no `identity.resolve` handler".to_owned());
+        let mut plan = AuthenticationPlan::default();
+        plan.push_when(Some("keyed".to_owned()), condition(HOLDS), unbuilt());
+        plan.push_always(Vec::new());
+        let Err(refusal) = select(&plan) else {
+            panic!("the matching step cannot run, so the request is denied");
+        };
+        assert_eq!(
+            refusal.violation.code, VIOLATION_RESOLVER_UNAVAILABLE,
+            "a matching step that cannot run is a configuration fault"
+        );
+        assert!(
+            refusal
+                .violation
+                .reason
+                .contains("`when:` step `keyed` at authentication entry 0 cannot run: resolver `keyed`"),
+            "{}",
+            refusal.violation.reason
+        );
+
+        let mut plan = AuthenticationPlan::default();
+        plan.push_when(Some("keyed".to_owned()), condition(FAILS), unbuilt());
+        plan.push_always(Vec::new());
+        assert!(
+            select(&plan).is_ok(),
+            "a step that does not match is skipped, whether or not it could run"
         );
     }
 
@@ -1316,7 +1369,7 @@ mod tests {
         for plan in [
             {
                 let mut plan = AuthenticationPlan::default();
-                plan.push_when(Some("probe".to_owned()), condition(ERRS), Vec::new());
+                plan.push_when(Some("probe".to_owned()), condition(ERRS), Ok(Vec::new()));
                 plan.push_always(Vec::new());
                 plan
             },
@@ -1382,7 +1435,7 @@ mod tests {
     #[test]
     fn a_decision_point_condition_error_denies_rather_than_being_skipped() {
         let mut plan = AuthenticationPlan::default();
-        plan.push_when(None, condition(cel("error")), Vec::new());
+        plan.push_when(None, condition(cel("error")), Ok(Vec::new()));
         plan.push_always(Vec::new());
 
         let Err(refusal) = select(&plan) else {
@@ -1452,7 +1505,7 @@ mod tests {
     fn a_decision_point_that_hangs_or_panics_is_a_condition_error() {
         for source in ["hang", "panic"] {
             let mut plan = AuthenticationPlan::default();
-            plan.push_when(None, condition(cel(source)), Vec::new());
+            plan.push_when(None, condition(cel(source)), Ok(Vec::new()));
             plan.push_always(Vec::new());
 
             let Err(refusal) = select(&plan) else {
