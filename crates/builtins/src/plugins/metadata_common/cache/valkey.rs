@@ -25,6 +25,7 @@ local function clean(now)
     redis.call('DEL', entry)
     redis.call('HDEL', KEYS[4], entry)
     redis.call('HDEL', KEYS[6], entry)
+    redis.call('HDEL', KEYS[8], entry)
     redis.call('ZREM', KEYS[2], entry)
     redis.call('ZREM', KEYS[3], entry)
     if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -34,21 +35,23 @@ local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 clean(now)
 local value = redis.call('GET', KEYS[1])
-if not value then return {false, false} end
+if not value then return {false, false, false, false} end
 local refusal_epoch = redis.call('HGET', KEYS[6], KEYS[1])
 local current_epoch = redis.call('GET', KEYS[7])
-if not refusal_epoch or not current_epoch or refusal_epoch ~= current_epoch then
+local kept = redis.call('HGET', KEYS[8], KEYS[1])
+if not kept or not refusal_epoch or not current_epoch or refusal_epoch ~= current_epoch then
   local size = tonumber(redis.call('HGET', KEYS[4], KEYS[1]) or '0')
   redis.call('DEL', KEYS[1])
   redis.call('HDEL', KEYS[4], KEYS[1])
   redis.call('HDEL', KEYS[6], KEYS[1])
+  redis.call('HDEL', KEYS[8], KEYS[1])
   redis.call('ZREM', KEYS[2], KEYS[1])
   redis.call('ZREM', KEYS[3], KEYS[1])
   if size > 0 then redis.call('DECRBY', KEYS[5], size) end
-  return {false, false}
+  return {false, false, false, false}
 end
 redis.call('ZADD', KEYS[2], now, KEYS[1])
-return {value, refusal_epoch}
+return {value, refusal_epoch, kept, now}
 ";
 
 const INSERT_LUA: &str = "
@@ -59,6 +62,7 @@ local function clean(now)
     redis.call('DEL', entry)
     redis.call('HDEL', KEYS[4], entry)
     redis.call('HDEL', KEYS[6], entry)
+    redis.call('HDEL', KEYS[8], entry)
     redis.call('ZREM', KEYS[2], entry)
     redis.call('ZREM', KEYS[3], entry)
     if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -69,6 +73,7 @@ local function remove(entry)
   redis.call('DEL', entry)
   redis.call('HDEL', KEYS[4], entry)
   redis.call('HDEL', KEYS[6], entry)
+  redis.call('HDEL', KEYS[8], entry)
   redis.call('ZREM', KEYS[2], entry)
   redis.call('ZREM', KEYS[3], entry)
   if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -85,6 +90,7 @@ local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 redis.call('HSET', KEYS[4], KEYS[1], size)
 redis.call('HSET', KEYS[6], KEYS[1], ARGV[7])
+redis.call('HSET', KEYS[8], KEYS[1], now)
 redis.call('ZADD', KEYS[2], now, KEYS[1])
 redis.call('ZADD', KEYS[3], now + tonumber(ARGV[2]), KEYS[1])
 redis.call('INCRBY', KEYS[5], size)
@@ -106,6 +112,7 @@ local function clean(now)
     redis.call('DEL', entry)
     redis.call('HDEL', KEYS[4], entry)
     redis.call('HDEL', KEYS[6], entry)
+    redis.call('HDEL', KEYS[8], entry)
     redis.call('ZREM', KEYS[2], entry)
     redis.call('ZREM', KEYS[3], entry)
     if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -116,6 +123,7 @@ local function remove(entry)
   redis.call('DEL', entry)
   redis.call('HDEL', KEYS[4], entry)
   redis.call('HDEL', KEYS[6], entry)
+  redis.call('HDEL', KEYS[8], entry)
   redis.call('ZREM', KEYS[2], entry)
   redis.call('ZREM', KEYS[3], entry)
   if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -134,6 +142,7 @@ local size = payload_size + 256
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 redis.call('HSET', KEYS[4], KEYS[1], size)
 redis.call('HSET', KEYS[6], KEYS[1], ARGV[8])
+redis.call('HSET', KEYS[8], KEYS[1], now)
 redis.call('ZADD', KEYS[2], now, KEYS[1])
 redis.call('ZADD', KEYS[3], now + tonumber(ARGV[3]), KEYS[1])
 redis.call('INCRBY', KEYS[5], size)
@@ -152,6 +161,7 @@ local size = tonumber(redis.call('HGET', KEYS[4], KEYS[1]) or '0')
 redis.call('DEL', KEYS[1])
 redis.call('HDEL', KEYS[4], KEYS[1])
 redis.call('HDEL', KEYS[6], KEYS[1])
+redis.call('HDEL', KEYS[8], KEYS[1])
 redis.call('ZREM', KEYS[2], KEYS[1])
 redis.call('ZREM', KEYS[3], KEYS[1])
 if size > 0 then redis.call('DECRBY', KEYS[5], size) end
@@ -178,6 +188,23 @@ pub(super) struct ValkeyMetadataStore {
     respect_cache_control: bool,
 }
 
+/// A live shared record, with times read from the Valkey server clock so that
+/// replica clock skew cannot stretch or cut freshness.
+struct SharedRecord {
+    value: Vec<u8>,
+    refusal_epoch: u128,
+    kept_millis: i64,
+    now_millis: i64,
+}
+
+impl SharedRecord {
+    fn age(&self) -> Duration {
+        Duration::from_millis(
+            u64::try_from(self.now_millis.saturating_sub(self.kept_millis)).unwrap_or(0),
+        )
+    }
+}
+
 struct Scripts {
     lookup: Script,
     insert: Script,
@@ -194,7 +221,6 @@ struct StoredEntry {
     etag: Option<String>,
     facts: AcquiredFacts,
     generation: Option<u64>,
-    kept_millis: i64,
     max_age_millis: Option<u64>,
     stale_millis: u64,
     ttl_millis: u64,
@@ -207,7 +233,6 @@ struct StoredEntryRef<'a> {
     etag: Option<&'a str>,
     facts: &'a AcquiredFacts,
     generation: Option<u64>,
-    kept_millis: i64,
     max_age_millis: Option<u64>,
     stale_millis: u64,
     ttl_millis: u64,
@@ -243,7 +268,7 @@ impl ValkeyMetadataStore {
         })
     }
 
-    fn keys(&self, key: &CacheKey) -> [String; 7] {
+    fn keys(&self, key: &CacheKey) -> [String; 8] {
         [
             self.valkey.key(&format!("entry:{}", key.hex())),
             self.valkey.key("metadata-index:lru"),
@@ -252,6 +277,7 @@ impl ValkeyMetadataStore {
             self.valkey.key("metadata-index:bytes"),
             self.valkey.key("metadata-index:refusal-epochs"),
             self.valkey.key("metadata-index:refusal-epoch"),
+            self.valkey.key("metadata-index:kept"),
         ]
     }
 
@@ -259,25 +285,29 @@ impl ValkeyMetadataStore {
         self.valkey.key("metadata-index:refusal-epoch")
     }
 
-    async fn lookup_value(&self, key: &CacheKey) -> Result<Option<(Vec<u8>, u128)>, String> {
+    async fn lookup_value(&self, key: &CacheKey) -> Result<Option<SharedRecord>, String> {
         let keys = self.keys(key);
         let mut conn = self.valkey.conn().await?;
         let mut invocation = self.scripts.lookup.key(&keys[0]);
         for key in &keys[1..] {
             invocation.key(key);
         }
-        let (value, refusal_epoch): (Option<Vec<u8>>, Option<String>) = self
+        let reply: (Option<Vec<u8>>, Option<String>, Option<String>, Option<i64>) = self
             .valkey
             .timed("metadata cache lookup", invocation.invoke_async(&mut conn))
             .await?;
-        match (value, refusal_epoch) {
-            (Some(value), Some(epoch)) => Ok(Some((
+        match reply {
+            (Some(value), Some(epoch), Some(kept), Some(now_millis)) => Ok(Some(SharedRecord {
                 value,
-                epoch
+                refusal_epoch: epoch
                     .parse()
                     .map_err(|_error| "metadata cache refusal epoch is invalid".to_owned())?,
-            ))),
-            (None, None) => Ok(None),
+                kept_millis: kept
+                    .parse()
+                    .map_err(|_error| "metadata cache kept time is invalid".to_owned())?,
+                now_millis,
+            })),
+            (None, None, None, None) => Ok(None),
             _ => Err("metadata cache lookup returned an invalid record".to_owned()),
         }
     }
@@ -374,7 +404,6 @@ impl ValkeyMetadataStore {
         &self,
         response: &Fetched,
         generation: Option<u64>,
-        kept_millis: i64,
     ) -> Result<(Vec<u8>, Duration), String> {
         let ttl = if self.respect_cache_control {
             response
@@ -396,7 +425,6 @@ impl ValkeyMetadataStore {
             etag: response.etag.as_deref(),
             facts,
             generation,
-            kept_millis,
             max_age_millis: response
                 .max_age
                 .map(|duration| millis(duration).unwrap_or(u64::MAX)),
@@ -413,8 +441,8 @@ impl ValkeyMetadataStore {
         Ok((value, retain_for))
     }
 
-    fn decode(key: &CacheKey, value: Vec<u8>, refusal_epoch: u128) -> Result<CacheLookup, String> {
-        let entry: StoredEntry = serde_json::from_slice(&value)
+    fn decode(key: &CacheKey, record: SharedRecord) -> Result<CacheLookup, String> {
+        let entry: StoredEntry = serde_json::from_slice(&record.value)
             .map_err(|_error| "metadata cache entry is corrupt".to_owned())?;
         if entry.facts.outcome() != MetadataOutcome::Success || entry.facts.validate().is_err() {
             return Err("metadata cache entry is not a successful record".to_owned());
@@ -422,7 +450,7 @@ impl ValkeyMetadataStore {
         let status = http::StatusCode::from_u16(entry.accepted_status)
             .map_err(|_error| "metadata cache entry has an invalid HTTP status".to_owned())?;
         let kept_wall = Utc
-            .timestamp_millis_opt(entry.kept_millis)
+            .timestamp_millis_opt(record.kept_millis)
             .single()
             .ok_or_else(|| "metadata cache entry has an invalid timestamp".to_owned())?;
         let ttl = Duration::from_millis(entry.ttl_millis);
@@ -439,7 +467,7 @@ impl ValkeyMetadataStore {
             cache: MetadataCacheDisposition::Disabled,
             breaker_transition: None,
         });
-        let age = (Utc::now() - kept_wall).to_std().unwrap_or(Duration::ZERO);
+        let age = record.age();
         if age < ttl {
             return Ok(CacheLookup::Fresh(response));
         }
@@ -454,8 +482,8 @@ impl ValkeyMetadataStore {
             kept_wall,
             ttl,
             stale_for,
-            refusal_epoch,
-            Arc::new(value),
+            record.refusal_epoch,
+            Arc::new(record.value),
         )))
     }
 }
@@ -467,8 +495,7 @@ impl MetadataCacheStore for ValkeyMetadataStore {
         response: &Fetched,
         generation: Option<u64>,
     ) -> Result<super::store::PreparedCacheEntry, String> {
-        let (value, retention) =
-            self.encode(response, generation, Utc::now().timestamp_millis())?;
+        let (value, retention) = self.encode(response, generation)?;
         let entry_bytes = value.len();
         let retained_bytes = entry_bytes.saturating_add(256);
         Ok(super::store::PreparedCacheEntry {
@@ -485,8 +512,8 @@ impl MetadataCacheStore for ValkeyMetadataStore {
 
     async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
         match self.lookup_value(key).await? {
-            Some((value, refusal_epoch)) => {
-                match Self::decode(key, value, refusal_epoch) {
+            Some(record) => {
+                match Self::decode(key, record) {
                     Ok(lookup) => Ok(lookup),
                     Err(error) => {
                         tracing::warn!(
@@ -556,8 +583,7 @@ impl MetadataCacheStore for ValkeyMetadataStore {
         let mut response = Fetched::clone(&candidate.response());
         response.max_age = max_age.or(response.max_age);
         response.etag = candidate.etag().map(str::to_owned);
-        let kept_millis = Utc::now().timestamp_millis();
-        let (value, retention) = self.encode(&response, candidate.generation(), kept_millis)?;
+        let (value, retention) = self.encode(&response, candidate.generation())?;
         let keys = self.keys(&key);
         let size = i64::try_from(value.len())
             .map_err(|_error| "metadata cache entry exceeds Valkey's integer range".to_owned())?;
@@ -609,14 +635,13 @@ impl MetadataCacheStore for ValkeyMetadataStore {
         let Some(expected) = candidate.shared_value() else {
             return Ok(None);
         };
-        let Some((current, refusal_epoch)) = self.lookup_value(&key).await? else {
+        let Some(current) = self.lookup_value(&key).await? else {
             return Ok(None);
         };
-        if current != expected || Some(refusal_epoch) != candidate.shared_epoch() {
+        if current.value != expected || Some(current.refusal_epoch) != candidate.shared_epoch() {
             return Ok(None);
         }
-        let kept_wall = candidate.kept_wall();
-        let age = (Utc::now() - kept_wall).to_std().unwrap_or(Duration::ZERO);
+        let age = current.age();
         Ok((age < candidate.ttl().saturating_add(candidate.stale_for())
             && !candidate.stale_for().is_zero())
         .then(|| candidate.response()))
@@ -752,11 +777,63 @@ mod tests {
         assert_eq!(clear_attempts.load(Ordering::Relaxed), 1);
     }
 
+    /// A record kept `age_millis` ago by the Valkey clock.
+    fn record(value: Vec<u8>, age_millis: i64) -> SharedRecord {
+        let now_millis = 1_700_000_000_000;
+        SharedRecord {
+            value,
+            refusal_epoch: 0,
+            kept_millis: now_millis - age_millis,
+            now_millis,
+        }
+    }
+
+    #[test]
+    fn shared_freshness_uses_the_valkey_clock_not_the_replica_clock() {
+        let key = CacheKey::test(3);
+        let entry = StoredEntry {
+            accepted_status: 200,
+            counts: ResponseCounts::default(),
+            etag: None,
+            facts: AcquiredFacts::success(
+                json!({"active": true}),
+                Utc::now(),
+                MetadataCacheDisposition::Disabled,
+            ),
+            generation: Some(0),
+            max_age_millis: None,
+            stale_millis: 0,
+            ttl_millis: 30_000,
+        };
+        let bytes = serde_json::to_vec(&entry).expect("serialize");
+        assert!(
+            matches!(
+                ValkeyMetadataStore::decode(&key, record(bytes.clone(), 29_999)),
+                Ok(CacheLookup::Fresh(_))
+            ),
+            "fresh while the server clock says the TTL has not elapsed"
+        );
+        assert!(
+            matches!(
+                ValkeyMetadataStore::decode(&key, record(bytes.clone(), 30_000)),
+                Ok(CacheLookup::Miss)
+            ),
+            "expired by the server clock, whatever this replica's clock reads"
+        );
+        assert!(
+            matches!(
+                ValkeyMetadataStore::decode(&key, record(bytes, -60_000)),
+                Ok(CacheLookup::Fresh(_))
+            ),
+            "a kept time ahead of the server clock counts as age zero"
+        );
+    }
+
     #[test]
     fn corrupt_or_invalid_shared_records_are_rejected() {
         let key = CacheKey::test(1);
         assert!(
-            ValkeyMetadataStore::decode(&key, b"not-json".to_vec(), 0).is_err(),
+            ValkeyMetadataStore::decode(&key, record(b"not-json".to_vec(), 0)).is_err(),
             "corrupt bytes cannot become a cache hit"
         );
 
@@ -769,14 +846,16 @@ mod tests {
                 MetadataCacheDisposition::Disabled,
             ),
             generation: Some(0),
-            kept_millis: Utc::now().timestamp_millis(),
             max_age_millis: None,
             stale_millis: 0,
             ttl_millis: 30_000,
         };
         assert!(
-            ValkeyMetadataStore::decode(&key, serde_json::to_vec(&invalid).expect("serialize"), 0)
-                .is_err(),
+            ValkeyMetadataStore::decode(
+                &key,
+                record(serde_json::to_vec(&invalid).expect("serialize"), 0)
+            )
+            .is_err(),
             "error records cannot enter the success cache"
         );
     }
@@ -797,18 +876,18 @@ mod tests {
                 MetadataCacheDisposition::Disabled,
             ),
             generation: Some(0),
-            kept_millis: Utc::now().timestamp_millis(),
             max_age_millis: None,
             stale_millis: 0,
             ttl_millis: 30_000,
         };
         let bytes = serde_json::to_vec(&entry).expect("serialize");
-        let response =
-            match ValkeyMetadataStore::decode(&key, bytes, 0).expect("valid cache record") {
-                CacheLookup::Fresh(response) => Some(response),
-                CacheLookup::Miss | CacheLookup::NeedsRefresh(_) => None,
-            }
-            .expect("fresh record should be a hit");
+        let response = match ValkeyMetadataStore::decode(&key, record(bytes, 0))
+            .expect("valid cache record")
+        {
+            CacheLookup::Fresh(response) => Some(response),
+            CacheLookup::Miss | CacheLookup::NeedsRefresh(_) => None,
+        }
+        .expect("fresh record should be a hit");
         assert_eq!(
             response.response.facts.value(),
             Some(&json!({"active": true}))
@@ -883,7 +962,7 @@ mod tests {
             breaker_transition: None,
         };
         let (_, retention) = store
-            .encode(&response, Some(0), Utc::now().timestamp_millis())
+            .encode(&response, Some(0))
             .expect("zero max-age is a valid no-store value");
         assert_eq!(retention, Duration::ZERO);
         assert!(INSERT_LUA.contains("if tonumber(ARGV[2]) <= 0 then return 0 end"));

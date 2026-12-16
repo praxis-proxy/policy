@@ -181,11 +181,6 @@ impl RefreshCandidate {
     }
 
     #[cfg(feature = "valkey")]
-    pub(crate) fn kept_wall(&self) -> DateTime<Utc> {
-        self.kept.wall
-    }
-
-    #[cfg(feature = "valkey")]
     pub(crate) fn ttl(&self) -> Duration {
         self.ttl
     }

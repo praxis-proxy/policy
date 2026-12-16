@@ -26,7 +26,7 @@ use crate::plugins::metadata_common::request::{
 // -----------------------------------------------------------------------------
 
 /// Changes with the encoding, so two encodings never meet.
-const DOMAIN: &[u8] = b"ppe.metadata.cache.v1";
+const DOMAIN: &[u8] = b"ppe.metadata.cache.v2";
 
 /// Keys mean nothing outside the process that made them.
 static PROCESS_SECRET: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
