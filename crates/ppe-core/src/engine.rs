@@ -1330,8 +1330,15 @@ pub struct PolicyEngine {
     pdp_factories: RwLock<HashMap<String, Arc<dyn crate::pdp::PdpFactory>>>,
 
     /// The PDP resolvers a host built in code, at most one per dialect. Every
-    /// load's router carries them, ahead of the `global.pdp[]` set.
-    pdp_resolvers: RwLock<Vec<Arc<dyn PdpResolver>>>,
+    /// load's router carries them, ahead of the `global.pdp[]` set. Each is
+    /// kept with its dialect, read once before the lock, so no host method
+    /// runs while it is held.
+    pdp_resolvers: RwLock<
+        Vec<(
+            praxis_policy_apl_core::step::PdpDialect,
+            Arc<dyn PdpResolver>,
+        )>,
+    >,
 
     /// The host's outbound HTTP transport, if one was installed.
     ///
@@ -2647,7 +2654,10 @@ impl PolicyEngine {
                 context,
                 Arc::clone(&step_overrides),
                 self.installed_secrets(),
-                pdp_router,
+                // Cloned, not moved: a refused load drops this load's router,
+                // which may hold host decision points, after the writer is
+                // released, with the plugins below.
+                Arc::clone(&pdp_router),
             )));
             // Same generation bump as mutate_runtime — load_config doesn't
             // go through that helper because it has to swap registry + executor
@@ -3304,10 +3314,15 @@ impl PolicyEngine {
     /// Hosts normally set `AplOptions.pdp_factories` instead, and
     /// `register_apl` calls this for each one.
     pub fn register_pdp_factory(&self, factory: Arc<dyn crate::pdp::PdpFactory>) {
-        self.pdp_factories
+        // Host code, `kind()` and a replaced factory's destructor, runs outside
+        // the lock, so a callback into registration cannot deadlock.
+        let kind = factory.kind().to_owned();
+        let replaced = self
+            .pdp_factories
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(factory.kind().to_owned(), factory);
+            .insert(kind, factory);
+        drop(replaced);
     }
 
     /// Register a PDP resolver the host built in code.
@@ -3319,19 +3334,28 @@ impl PolicyEngine {
     /// Hosts normally set `AplOptions.pdps` instead, and `register_apl` calls
     /// this for each one.
     pub fn register_pdp_resolver(&self, resolver: Arc<dyn PdpResolver>) {
-        let mut resolvers = self
-            .pdp_resolvers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Read before the lock, so no host method runs while it is held.
         let dialect = resolver.dialect();
-        if resolvers.iter().any(|r| r.dialect() == dialect) {
+        let rejected = {
+            let mut resolvers = self
+                .pdp_resolvers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if resolvers.iter().any(|(held, _)| *held == dialect) {
+                Some(resolver)
+            } else {
+                resolvers.push((dialect.clone(), resolver));
+                None
+            }
+        };
+        // Dropped once the lock is released, for the same reason.
+        if let Some(rejected) = rejected {
+            drop(rejected);
             warn!(
                 dialect = ?dialect,
                 "a PDP resolver for this dialect is already registered; keeping the first",
             );
-            return;
         }
-        resolvers.push(resolver);
     }
 
     /// The decision points of the loaded config: the host's resolvers and the
@@ -3355,13 +3379,15 @@ impl PolicyEngine {
         engine: std::sync::Weak<Self>,
     ) -> Result<Arc<crate::pdp::PdpRouter>, Box<PluginError>> {
         let mut router = crate::pdp::PdpRouter::new();
-        for resolver in self
+        // Cloned out so `register`, which asks each resolver its dialect, runs
+        // no host code under the lock.
+        let resolvers = self
             .pdp_resolvers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            router.register(Arc::clone(resolver));
+            .clone();
+        for (_, resolver) in resolvers {
+            router.register(resolver);
         }
         // Cloned out so no factory runs under the lock.
         let factories = self
@@ -7111,6 +7137,67 @@ mod tests {
         }
     }
 
+    /// A resolver whose `dialect()` registers another resolver, as a host
+    /// wiring several decision points from one might. Registration used to ask
+    /// for the dialect under the resolver lock, and deadlocked here.
+    #[test]
+    fn registering_a_pdp_runs_no_host_code_under_the_lock() {
+        use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError};
+
+        struct Chaining {
+            dialect: PdpDialect,
+            engine: std::sync::Weak<PolicyEngine>,
+            chained: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl PdpResolver for Chaining {
+            fn dialect(&self) -> PdpDialect {
+                if !self.chained.swap(true, Ordering::SeqCst)
+                    && let Some(engine) = self.engine.upgrade()
+                {
+                    engine.register_pdp_resolver(Arc::new(Chaining {
+                        dialect: PdpDialect::Opa,
+                        engine: std::sync::Weak::new(),
+                        chained: AtomicBool::new(true),
+                    }));
+                }
+                self.dialect.clone()
+            }
+            async fn evaluate(
+                &self,
+                _call: &PdpCall,
+                _bag: &praxis_policy_apl_core::attributes::AttributeBag,
+            ) -> Result<PdpDecision, PdpError> {
+                Err(PdpError::Dispatch("never evaluated".to_owned()))
+            }
+        }
+
+        let engine = Arc::new(PolicyEngine::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let registrar = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            registrar.register_pdp_resolver(Arc::new(Chaining {
+                dialect: PdpDialect::Cedar,
+                engine: Arc::downgrade(&registrar),
+                chained: AtomicBool::new(false),
+            }));
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("registration deadlocked against a resolver's dialect()");
+
+        let router = engine
+            .build_pdp_router(&[], std::sync::Weak::new())
+            .expect("the router builds");
+        for dialect in [PdpDialect::Cedar, PdpDialect::Opa] {
+            assert!(
+                router.has_code_resolver(&dialect),
+                "both resolvers were registered, {dialect:?} among them"
+            );
+        }
+    }
+
     /// Neither `runtime_write` nor the `factories` `RwLock` is reentrant, so
     /// a factory that calls back into the engine deadlocks against either
     /// one `load_config` is still holding while it runs `create`. The load
@@ -7159,6 +7246,112 @@ plugins:
             2,
             "both the configured plugin and the one its factory registered \
              must be in the published snapshot",
+        );
+    }
+
+    /// A `global.pdp` decision point whose teardown re-enters the engine.
+    struct DropReentrantPdp {
+        engine: std::sync::Weak<PolicyEngine>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl PdpResolver for DropReentrantPdp {
+        fn dialect(&self) -> praxis_policy_apl_core::step::PdpDialect {
+            praxis_policy_apl_core::step::PdpDialect::Cel
+        }
+        async fn evaluate(
+            &self,
+            _call: &praxis_policy_apl_core::step::PdpCall,
+            _bag: &praxis_policy_apl_core::attributes::AttributeBag,
+        ) -> Result<praxis_policy_apl_core::step::PdpDecision, praxis_policy_apl_core::step::PdpError>
+        {
+            Err(praxis_policy_apl_core::step::PdpError::Dispatch(
+                "this decision point exists to be dropped".to_owned(),
+            ))
+        }
+    }
+
+    impl Drop for DropReentrantPdp {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            if let Some(engine) = self.engine.upgrade() {
+                engine.remove_route_annotation("tool", "never_annotated", None, "test_hook");
+            }
+        }
+    }
+
+    struct DropReentrantPdpFactory {
+        engine: std::sync::Weak<PolicyEngine>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl crate::pdp::PdpFactory for DropReentrantPdpFactory {
+        fn kind(&self) -> &str {
+            "test/drop_reentrant_pdp"
+        }
+        fn build(
+            &self,
+            _config: &serde_yaml::Value,
+            _services: &crate::pdp::PdpHostServices,
+        ) -> Result<Arc<dyn PdpResolver>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Arc::new(DropReentrantPdp {
+                engine: self.engine.clone(),
+                dropped: Arc::clone(&self.dropped),
+            }))
+        }
+    }
+
+    /// A load refused after its decision points are built drops them, and a
+    /// decision point's teardown is host code. It must run after the writer
+    /// lock is released, as a refused load's plugins do.
+    #[test]
+    fn a_rejected_load_drops_its_decision_points_outside_the_writer_lock() {
+        let engine = Arc::new(PolicyEngine::default());
+        let dropped = Arc::new(AtomicBool::new(false));
+        engine.register_factory("test/allow", Box::new(AllowPluginFactory));
+        engine.register_pdp_factory(Arc::new(DropReentrantPdpFactory {
+            engine: Arc::downgrade(&engine),
+            dropped: Arc::clone(&dropped),
+        }));
+        let taken = make_config("taken", 5, PluginMode::Sequential);
+        let sitting: Arc<AllowPlugin> = Arc::new(AllowPlugin { cfg: taken.clone() });
+        engine
+            .register_handler::<TestHook, _>(sitting, taken)
+            .expect("the conflicting name has to be registered first");
+
+        // The name conflict is found under the writer, after the router is
+        // built.
+        let yaml = r"
+engine_settings:
+  dispatch: policy
+global:
+  pdp:
+    - kind: test/drop_reentrant_pdp
+  authentication: [taken]
+plugins:
+  - name: taken
+    kind: test/allow
+    hooks: [identity.resolve]
+    mode: sequential
+";
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let loader = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let _ = done_tx.send(loader.load_config_yaml(yaml).err().map(|e| e.to_string()));
+        });
+
+        let rejected = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a rejected load deadlocked dropping its decision points")
+            .expect("a conflicting plugin name must reject the load");
+        assert!(
+            rejected.contains("taken"),
+            "the load is refused for the name conflict, got {rejected}"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the refused load's decision point was built and then dropped"
         );
     }
 

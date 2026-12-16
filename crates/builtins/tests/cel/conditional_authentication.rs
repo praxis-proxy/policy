@@ -173,14 +173,22 @@ async fn a_cel_condition_chooses_the_resolver_per_request() {
     )
     .await;
 
-    for (http, expected) in [
-        (Some(http(&[("X-Api-Key", "sk-1")])), "api-key"),
-        (Some(http(&[("X-Api-Key", "other")])), "jwt"),
-        (Some(http(&[("authorization", "Bearer t")])), "jwt"),
-        (Some(http(&[])), "jwt"),
-        (None, "jwt"),
+    for (case, http, expected) in [
+        (
+            "an sk- key",
+            Some(http(&[("X-Api-Key", "sk-1")])),
+            "api-key",
+        ),
+        ("another key", Some(http(&[("X-Api-Key", "other")])), "jwt"),
+        (
+            "a bearer token",
+            Some(http(&[("authorization", "Bearer t")])),
+            "jwt",
+        ),
+        ("no headers", Some(http(&[])), "jwt"),
+        ("no http extension", None, "jwt"),
     ] {
-        assert_eq!(outcome(&resolve(&mgr, http).await), expected);
+        assert_eq!(outcome(&resolve(&mgr, http).await), expected, "{case}");
     }
 }
 
@@ -193,9 +201,17 @@ async fn a_cel_condition_reads_the_parsed_authorization() {
     .await;
 
     let bearer = resolve(&mgr, http(&[("Authorization", "Bearer t")])).await;
-    assert_eq!(outcome(&bearer), "api-key");
+    assert_eq!(
+        outcome(&bearer),
+        "api-key",
+        "a bearer header selects the conditional resolver"
+    );
     let absent = resolve(&mgr, http(&[])).await;
-    assert_eq!(outcome(&absent), "jwt");
+    assert_eq!(
+        outcome(&absent),
+        "jwt",
+        "no Authorization header falls through to the fallback"
+    );
 }
 
 /// `on_error: allow` is for `cel:` steps; here it would choose a resolver.
@@ -229,12 +245,17 @@ async fn a_client_cannot_change_a_header_by_adding_another() {
     .await;
 
     let dotted = http(&[("x-tier", "internal"), ("x-tier.a", "b")]);
-    assert_eq!(outcome(&resolve(&mgr, dotted).await), "api-key");
+    assert_eq!(
+        outcome(&resolve(&mgr, dotted).await),
+        "api-key",
+        "a header whose name extends another's does not change it"
+    );
 
     let respelled = http(&[("x-tier", "internal"), ("X-Tier", "public")]);
     assert_eq!(
         outcome(&resolve(&mgr, respelled).await),
-        "auth.condition_error"
+        "auth.condition_error",
+        "a header under two spellings is an error, not a choice"
     );
 }
 
@@ -277,10 +298,20 @@ fn an_invalid_condition_fails_the_load_naming_the_step() {
 async fn a_reload_with_an_invalid_condition_keeps_the_running_config() {
     let mgr = loaded(CEL_PDP, r#"{ cel: "http.method == 'GET'" }"#).await;
 
-    mgr.load_config_yaml(&config(CEL_PDP, r#"{ cel: "subject.id == 'a'" }"#))
-        .expect_err("the condition reads `subject`");
+    let error = mgr
+        .load_config_yaml(&config(CEL_PDP, r#"{ cel: "subject.id == 'a'" }"#))
+        .expect_err("the condition reads `subject`")
+        .to_string();
+    assert!(
+        error.contains("reads `subject`"),
+        "the reload is refused for its condition, not some other check: {error}"
+    );
 
-    assert_eq!(outcome(&resolve(&mgr, http(&[])).await), "api-key");
+    assert_eq!(
+        outcome(&resolve(&mgr, http(&[])).await),
+        "api-key",
+        "the running config still chooses by its own condition"
+    );
 }
 
 #[tokio::test]
@@ -292,7 +323,11 @@ async fn a_cel_condition_needs_no_apl_runtime() {
         .expect("core builds the decision point");
     mgr.initialize().await.expect("initialize");
 
-    assert_eq!(outcome(&resolve(&mgr, http(&[])).await), "api-key");
+    assert_eq!(
+        outcome(&resolve(&mgr, http(&[])).await),
+        "api-key",
+        "the condition ran without the APL runtime installed"
+    );
 }
 
 /// A file and the same YAML string build the same decision points.

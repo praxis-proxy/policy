@@ -4608,7 +4608,8 @@ fn authentication_sections(
 /// Returns `PluginError::Config` naming the step, when no decision point
 /// evaluates the condition, when it does not compile, or when it reads a
 /// variable other than `http`: nothing else is known before identity is
-/// resolved.
+/// resolved. Also when an `exclusive: true` group has fewer than two
+/// conditions or its unconditional branch is not last.
 pub(crate) fn validate_authentication_conditions(
     config: &PolicyConfig,
     pdps: &dyn praxis_policy_apl_core::step::PdpResolver,
@@ -4643,6 +4644,11 @@ pub(crate) fn validate_authentication_conditions(
                 AuthenticationEntry::Resolver(_) => {},
                 AuthenticationEntry::When { condition, .. } => check(condition, &at)?,
                 AuthenticationEntry::FirstApplicable(group) => {
+                    // The parser checks an exclusive group's shape; a group
+                    // built in code skips it, and selection relies on it.
+                    if let Some(error) = group.structure_error() {
+                        return Err(config_error(format!("{at}: {error}")));
+                    }
                     for (j, branch) in group.branches.iter().enumerate() {
                         if let Some(condition) = &branch.condition {
                             check(condition, &format!("{at} branch [{j}]"))?;
@@ -7917,6 +7923,50 @@ global:
         assert!(
             error.to_string().contains("reads `subject.id`"),
             "the error names the key, got {error}"
+        );
+    }
+
+    /// Selection stops at an exclusive group's fallback, so a host moving it
+    /// first in code would skip the conditions the parser made it compare.
+    #[test]
+    fn an_exclusive_group_built_in_code_keeps_its_fallback_last() {
+        use crate::identity::AuthenticationEntry;
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: api-key, kind: builtin, hooks: [identity.resolve] }
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+  - { name: fallback, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - first_applicable:
+        exclusive: true
+        steps:
+          - when: "exists(http.request_headers['x-api-key'])"
+            do: [api-key]
+          - when: "exists(http.request_headers['authorization'])"
+            do: [corp-jwt]
+          - fallback
+"#;
+        let mut cfg = parse_config(yaml).unwrap();
+        let pdps = crate::pdp::PdpRouter::new();
+        assert!(
+            validate_authentication_conditions(&cfg, &pdps).is_ok(),
+            "a fallback-last exclusive group loads"
+        );
+
+        let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+        let AuthenticationEntry::FirstApplicable(group) = &mut steps[0] else {
+            panic!("the fixture's first step is a group");
+        };
+        group.branches.rotate_right(1);
+        let error = validate_authentication_conditions(&cfg, &pdps)
+            .expect_err("a fallback ahead of the conditions fails the load");
+        assert!(
+            error.to_string().contains("must be the last branch"),
+            "the error says where the fallback belongs, got {error}"
         );
     }
 

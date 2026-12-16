@@ -181,15 +181,11 @@ impl<'a> ConditionInput<'a> {
                     &StructuredInput::default(),
                 )
                 .await
-                .map_err(|error| {
-                    // A resolver's error can quote the request, credentials
-                    // included: CEL prints an operator's operands. The note
-                    // and the warning name only the decision point.
-                    tracing::debug!(
-                        dialect = call.dialect.key(),
-                        %error,
-                        "authentication condition error; may contain request values",
-                    );
+                .map_err(|_may_quote_credentials| {
+                    // A decision point's error can quote the request,
+                    // credentials included: CEL prints an operator's operands.
+                    // It is dropped, not logged, and the note and the warning
+                    // name only the decision point.
                     ConditionError::new(format!(
                         "the `{}` decision point could not evaluate the condition",
                         call.dialect.key()

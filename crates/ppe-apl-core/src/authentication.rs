@@ -241,6 +241,20 @@ pub struct FirstApplicable {
 }
 
 impl FirstApplicable {
+    /// Why the group's shape is refused: an `exclusive: true` group with fewer
+    /// than two conditions, or with its unconditional branch anywhere but last.
+    /// `None` for any other group.
+    ///
+    /// Parsing checks it, and so does every load, for a group a host built in
+    /// code.
+    pub fn structure_error(&self) -> Option<String> {
+        if self.exclusive {
+            check_exclusive(&self.branches).err()
+        } else {
+            None
+        }
+    }
+
     /// The branches that can never run because an unconditional branch comes
     /// before them, with their positions.
     pub fn unreachable_branches(&self) -> impl Iterator<Item = (usize, &Branch)> {
@@ -430,14 +444,15 @@ fn parse_group(
         };
         branches.push(branch);
     }
-    if exclusive {
-        check_exclusive(&branches).map_err(err)?;
-    }
-    Ok(FirstApplicable {
+    let group = FirstApplicable {
         fills,
         exclusive,
         branches,
-    })
+    };
+    if let Some(error) = group.structure_error() {
+        return Err(err(error));
+    }
+    Ok(group)
 }
 
 /// An exclusive group compares at least two conditions, and its one
