@@ -1275,8 +1275,9 @@ pub struct PolicyEngine {
     /// use 0 as a "never observed" sentinel.
     ///
     /// Secret-only reloads bump [`Self::secrets_revision`] instead, so APL
-    /// route override instances keep their accumulated state.
-    generation: AtomicU64,
+    /// route override instances keep their accumulated state. Shared with the
+    /// PDP decision caches the engine builds.
+    generation: Arc<AtomicU64>,
 
     /// Monotonic secret-publication counter. Bumped by
     /// [`Self::reload_secrets`] / [`Self::reload_secrets_with_key`] when a
@@ -2066,7 +2067,7 @@ fn build_pdp_entry(
     index: usize,
     factories: &HashMap<String, Arc<dyn crate::pdp::PdpFactory>>,
     services: &crate::pdp::PdpHostServices,
-    engine: &std::sync::Weak<PolicyEngine>,
+    config_generation: &Arc<AtomicU64>,
 ) -> Result<Arc<dyn PdpResolver>, Box<PluginError>> {
     let map = entry.as_mapping().ok_or_else(|| {
         config_error(format!(
@@ -2095,7 +2096,11 @@ fn build_pdp_entry(
         ))
     })?;
     Ok(match cache_config {
-        Some(config) => crate::pdp::CachedPdpResolver::wrap(resolver, config, engine.clone()),
+        Some(config) => crate::pdp::CachedPdpResolver::tracking(
+            resolver,
+            config,
+            Some(Arc::clone(config_generation)),
+        ),
         None => resolver,
     })
 }
@@ -2156,7 +2161,7 @@ impl PolicyEngine {
             executor_depth: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
             initializations_in_flight: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
+            generation: Arc::new(AtomicU64::new(0)),
             secrets_revision: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
             config_load: Mutex::new(()),
@@ -2352,6 +2357,11 @@ impl PolicyEngine {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The counter behind [`Self::config_generation`].
+    pub(crate) fn generation_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
+    }
+
     /// Monotonic counter used to detect concurrent secret publications.
     ///
     /// Distinct from [`Self::config_generation`]: secret-only reloads must not
@@ -2453,8 +2463,7 @@ impl PolicyEngine {
         let raw: serde_yaml::Value = serde_yaml::from_str(&content)
             .map_err(|e| config_error(format!("failed to parse config YAML: {e}")))?;
         let _loading = self.lock_config_load();
-        let pdp_router =
-            self.build_pdp_router(document_pdp_entries(&raw)?, std::sync::Weak::new())?;
+        let pdp_router = self.build_pdp_router(document_pdp_entries(&raw)?)?;
         self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)
     }
 
@@ -2477,7 +2486,7 @@ impl PolicyEngine {
         let _loading = self.lock_config_load();
         // A typed config carries no `global.pdp`, so the router holds only the
         // host's own resolvers.
-        let pdp_router = self.build_pdp_router(&[], std::sync::Weak::new())?;
+        let pdp_router = self.build_pdp_router(&[])?;
         self.load_config_with(
             policy_config,
             &crate::factory::FactoryContext::default(),
@@ -2969,8 +2978,7 @@ impl PolicyEngine {
         let _loading = self.lock_config_load();
         // This load's decision points, built before anything is committed so a
         // bad `global.pdp[]` entry leaves the running config in place.
-        let pdp_router =
-            self.build_pdp_router(document_pdp_entries(&raw)?, Arc::downgrade(self))?;
+        let pdp_router = self.build_pdp_router(document_pdp_entries(&raw)?)?;
         self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)?;
 
         // Visitor walk. No-op when no visitors registered — the common
@@ -3376,7 +3384,6 @@ impl PolicyEngine {
     fn build_pdp_router(
         &self,
         entries: &[serde_yaml::Value],
-        engine: std::sync::Weak<Self>,
     ) -> Result<Arc<crate::pdp::PdpRouter>, Box<PluginError>> {
         let mut router = crate::pdp::PdpRouter::new();
         // Cloned out so `register`, which asks each resolver its dialect, runs
@@ -3402,7 +3409,7 @@ impl PolicyEngine {
         let mut built: std::collections::HashMap<_, Arc<dyn PdpResolver>> =
             std::collections::HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
-            let resolver = build_pdp_entry(entry, index, &factories, &services, &engine)?;
+            let resolver = build_pdp_entry(entry, index, &factories, &services, &self.generation)?;
             let dialect = resolver.dialect();
             if built.contains_key(&dialect) {
                 warn!(
@@ -7188,9 +7195,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("registration deadlocked against a resolver's dialect()");
 
-        let router = engine
-            .build_pdp_router(&[], std::sync::Weak::new())
-            .expect("the router builds");
+        let router = engine.build_pdp_router(&[]).expect("the router builds");
         for dialect in [PdpDialect::Cedar, PdpDialect::Opa] {
             assert!(
                 router.has_code_resolver(&dialect),

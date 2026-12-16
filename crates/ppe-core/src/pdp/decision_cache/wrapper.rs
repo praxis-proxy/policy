@@ -44,7 +44,10 @@ pub struct CachedPdpResolver {
     inner: Arc<dyn PdpResolver>,
     config: DecisionCacheConfig,
     store: Mutex<Store>,
-    engine: Weak<PolicyEngine>,
+    /// The engine's config generation counter, shared rather than read
+    /// through the engine so a router built without an `Arc` engine still
+    /// tracks it.
+    config_generation: Option<Arc<AtomicU64>>,
     generation: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -60,12 +63,27 @@ impl CachedPdpResolver {
         config: DecisionCacheConfig,
         engine: Weak<PolicyEngine>,
     ) -> Arc<Self> {
-        let generation = engine.upgrade().map_or(0, |mgr| mgr.config_generation());
+        Self::tracking(
+            inner,
+            config,
+            engine.upgrade().map(|mgr| mgr.generation_counter()),
+        )
+    }
+
+    /// Wrap `inner`, dropping cached answers whenever `config_generation` moves.
+    pub(crate) fn tracking(
+        inner: Arc<dyn PdpResolver>,
+        config: DecisionCacheConfig,
+        config_generation: Option<Arc<AtomicU64>>,
+    ) -> Arc<Self> {
+        let generation = config_generation
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::Acquire));
         Arc::new(Self {
             inner,
             config,
             store: Mutex::new(Store::new(config.entry_bound())),
-            engine,
+            config_generation,
             generation: AtomicU64::new(generation),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -93,8 +111,7 @@ impl CachedPdpResolver {
 
     /// Drop cached answers when PPE configuration generation moved.
     ///
-    /// Callers upgrade the `Weak` before taking `store`, then pass the
-    /// generation they read *after* the lock is held. A generation sampled
+    /// Callers pass the generation they read *after* the `store` lock is held. A generation sampled
     /// before the lock can be older than one another thread already stored;
     /// applying it would clear the newer entries and write that older
     /// generation back.
@@ -114,14 +131,15 @@ impl CachedPdpResolver {
         );
     }
 
-    fn lookup(&self, key: &CacheKey) -> (Lookup, u64) {
-        // `engine` is declared first so the mutex drops before the `Arc`
-        // refcount: upgrade stays outside the lock, the generation read stays inside.
-        let engine = self.engine.upgrade();
-        let mut store = self.lock_store();
-        if let Some(engine) = engine.as_ref() {
-            self.maybe_clear_for_generation(&mut store, engine.config_generation());
+    fn clear_if_generation_moved(&self, store: &mut Store) {
+        if let Some(counter) = &self.config_generation {
+            self.maybe_clear_for_generation(store, counter.load(Ordering::Acquire));
         }
+    }
+
+    fn lookup(&self, key: &CacheKey) -> (Lookup, u64) {
+        let mut store = self.lock_store();
+        self.clear_if_generation_moved(&mut store);
         let generation = self.generation.load(Ordering::Acquire);
         (store.lookup(key, Instant::now()), generation)
     }
@@ -132,11 +150,8 @@ impl CachedPdpResolver {
             return;
         };
         let outcome = {
-            let engine = self.engine.upgrade();
             let mut store = self.lock_store();
-            if let Some(engine) = engine.as_ref() {
-                self.maybe_clear_for_generation(&mut store, engine.config_generation());
-            }
+            self.clear_if_generation_moved(&mut store);
             if self.generation.load(Ordering::Acquire) != expected_gen {
                 return;
             }
@@ -448,6 +463,67 @@ mod tests {
                 diagnostics: Vec::new(),
             })
         }
+    }
+
+    struct CountingFactory {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl crate::pdp::PdpFactory for CountingFactory {
+        fn kind(&self) -> &str {
+            "counting"
+        }
+
+        fn build(
+            &self,
+            _config: &serde_yaml::Value,
+            _services: &crate::pdp::PdpHostServices,
+        ) -> Result<Arc<dyn PdpResolver>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Arc::new(CountingResolver {
+                calls: Arc::clone(&self.calls),
+            }))
+        }
+    }
+
+    /// A file load has no `Arc` engine to hand the cache, and must still drop
+    /// its answers when the generation moves.
+    #[tokio::test]
+    async fn a_file_loaded_cache_drops_its_answers_when_the_generation_moves() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let mgr = PolicyEngine::default();
+        mgr.register_pdp_factory(Arc::new(CountingFactory {
+            calls: Arc::clone(&calls),
+        }));
+        let path = std::env::temp_dir().join(format!(
+            "ppe-pdp-cache-file-{}-{}.yaml",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "global:\n  pdp:\n    - kind: counting\n      cache: { ttl_seconds: 60, max_entries: 10 }\n",
+        )
+        .expect("the config file is written");
+        let loaded = mgr.load_config_file(&path);
+        std::fs::remove_file(&path).expect("the config file is removed");
+        loaded.expect("the file loads");
+
+        let router = mgr.pdp_router();
+        let bag = AttributeBag::default();
+        router.evaluate(&call(), &bag).await.expect("evaluates");
+        router.evaluate(&call(), &bag).await.expect("evaluates");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second call is a hit");
+
+        mgr.load_config(
+            crate::config::parse_config("engine_settings:\n  dispatch: hooks\n").expect("parses"),
+        )
+        .expect("reload bumps generation");
+        router.evaluate(&call(), &bag).await.expect("evaluates");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a generation bump sends the next call to the backend"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
