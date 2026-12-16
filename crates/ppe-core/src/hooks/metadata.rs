@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(CREDENTIAL_HOOK_METADATA.len(), 1);
         assert_eq!(
             BUILTIN_HOOK_METADATA.len(),
-            19,
+            20,
             "every family's hooks reach the built-in table"
         );
         for table in HOOK_TABLES {
