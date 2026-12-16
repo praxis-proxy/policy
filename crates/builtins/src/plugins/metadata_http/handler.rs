@@ -437,6 +437,29 @@ impl MetadataHttp {
         }
     }
 
+    /// Cache work after the source answered can be slow on a shared store, so
+    /// the whole evaluation, not only the HTTP attempts, ends at the deadline.
+    /// Every step is cancellation-safe: a dropped flight wakes its followers and
+    /// an interrupted invalidation leaves the cache fenced.
+    async fn fetch_within_deadline(&self, extensions: &Extensions) -> Evaluation {
+        let deadline = extensions
+            .remaining_invocation_time()
+            .and_then(|remaining| Instant::now().checked_add(remaining));
+        let Some(deadline) = deadline else {
+            return self.fetch(extensions).await;
+        };
+        tokio::time::timeout_at(deadline, self.fetch(extensions))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                tracing::debug!(
+                    target: "praxis_policy::metadata_callout",
+                    instance = %self.config.name,
+                    "metadata evaluation reached the invocation deadline"
+                );
+                Evaluation::uncached(Err(CalloutFailure::new(MetadataCalloutErrorCode::Timeout)))
+            })
+    }
+
     async fn fetch(&self, extensions: &Extensions) -> Evaluation {
         if self.compiled.require_authenticated && !has_subject(extensions) {
             return Evaluation::uncached(Err(CalloutFailure::new(
@@ -1354,7 +1377,7 @@ impl HookHandler<MetadataFetchHook> for MetadataHttp {
         _context: &mut PluginContext,
     ) -> MetadataFetchResult {
         let started = StdInstant::now();
-        let evaluation = self.fetch(extensions).await;
+        let evaluation = self.fetch_within_deadline(extensions).await;
         let latency = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let event = self.audit_event(&evaluation, latency);
         let trace_id = extensions
@@ -1816,6 +1839,19 @@ mod tests {
         Arc<FakeTransport>,
     ) {
         let compiled = CompiledConfig::compile(&config).expect("compiled config");
+        invoke_compiled(http, config, compiled, extensions, observer).await
+    }
+
+    async fn invoke_compiled(
+        http: Arc<FakeTransport>,
+        config: PluginConfig,
+        compiled: CompiledConfig,
+        extensions: Extensions,
+        observer: Option<Arc<dyn CalloutObserver>>,
+    ) -> (
+        praxis_policy_core::executor::PipelineResult,
+        Arc<FakeTransport>,
+    ) {
         let source = Arc::new(match observer {
             Some(observer) => MetadataHttp::with_observer(config.clone(), compiled, observer),
             None => MetadataHttp::new(config.clone(), compiled),
@@ -2304,6 +2340,47 @@ mod tests {
             SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory,
             SecretProviderRegistry, SecretStore,
         };
+
+        #[tokio::test]
+        async fn a_cache_write_cannot_outlive_the_invocation_deadline() {
+            let mut config = config();
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": {"invariant": true, "reason": "none attached"}
+                }
+            });
+            let mut compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let cache = compiled
+                .cache
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .expect("unshared cache");
+            crate::plugins::metadata_common::cache::tests::stall_inserts(cache);
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", |_| Ok(json_response(r#"{"a":1}"#))),
+            );
+            let extensions =
+                Extensions::default().with_invocation_deadline(Duration::from_millis(100));
+            let started = StdInstant::now();
+            let (result, http) = invoke_compiled(http, config, compiled, extensions, None).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "a stalled cache write ends at the deadline"
+            );
+            assert_eq!(http.call_count(), 1, "the source answered in time");
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("error facts");
+            assert_eq!(
+                facts.error_code(),
+                Some("metadata.timeout"),
+                "a success finished after the deadline is not published"
+            );
+        }
 
         #[tokio::test]
         async fn audit_events_report_the_cache_and_its_exemptions() {

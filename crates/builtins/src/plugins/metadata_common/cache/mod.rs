@@ -339,6 +339,7 @@ pub(crate) mod tests {
         fail_forget: AtomicBool,
         fail_refuse: AtomicBool,
         fail_invalidate_all: AtomicBool,
+        stall_insert: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -370,6 +371,9 @@ pub(crate) mod tests {
             departure: Departure,
             prepared: PreparedCacheEntry,
         ) -> Result<(), String> {
+            if self.stall_insert.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
             self.inner.insert(key, response, departure, prepared).await
         }
 
@@ -421,11 +425,19 @@ pub(crate) mod tests {
             fail_forget: AtomicBool::new(false),
             fail_refuse: AtomicBool::new(false),
             fail_invalidate_all: AtomicBool::new(false),
+            stall_insert: AtomicBool::new(false),
         });
         let erased_store = Arc::clone(&store);
         let trait_store: Arc<dyn MetadataCacheStore> = erased_store;
         cache.store = trait_store;
         store
+    }
+
+    /// Make every insert into `cache` hang, as a stalled shared store would.
+    pub(crate) fn stall_inserts(cache: &mut MetadataCache) {
+        inject_failures(cache)
+            .stall_insert
+            .store(true, Ordering::Relaxed);
     }
 
     #[test]
