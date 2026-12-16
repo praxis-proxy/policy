@@ -299,7 +299,14 @@ configuration and grants. Every process sharing a namespace must use the same
 HMAC secret and compatible plugin configuration. The secret must be declared
 under `secrets.values` and granted with `read_secret:<name>`. Use a high-entropy
 secret and rotate it only as a coordinated configuration change: changing it
-creates a new key space, while old entries expire under their configured TTL.
+creates a new key space, while old entries stay in Valkey until their retention
+deadline.
+
+Retention is longer than freshness. Valkey keeps a record for `ttl_seconds`
+plus `max_stale_seconds`, so it can be served stale. A record with an `ETag` is
+kept for `ttl_seconds` plus the larger of `max_stale_seconds` and 24 hours, so
+it can be revalidated. Plan deletion timelines around the retention deadline,
+not the TTL.
 
 Valkey performs lookup, insertion, revalidation, expiry cleanup, and LRU
 eviction atomically. Bounds apply per plugin configuration namespace. It expires
