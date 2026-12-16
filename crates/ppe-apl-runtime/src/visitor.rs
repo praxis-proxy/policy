@@ -970,28 +970,16 @@ impl ConfigVisitor for AplConfigVisitor {
             )?;
         }
 
-        if let Some(defaults) = global
-            .get("defaults")
-            .and_then(serde_yaml::Value::as_mapping)
-        {
-            for (entity, section) in defaults {
-                let Some(entity) = entity.as_str() else {
-                    continue;
-                };
-                let default_assertions = assertions_block(section)?;
-                if global_assertions.is_none() && default_assertions.is_none() {
-                    continue;
-                }
-                let assertions = [global_assertions.as_ref(), default_assertions.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                validate_assertion_fetch_reachability(
-                    &format!("global.defaults.{entity} catch-all"),
-                    &assertions,
-                    &global_compiled,
-                )?;
-            }
+        for (entity, default_assertions) in default_assertion_layers(global)? {
+            let assertions = global_assertions
+                .iter()
+                .chain(std::iter::once(&default_assertions))
+                .collect::<Vec<_>>();
+            validate_assertion_fetch_reachability(
+                &format!("global.defaults.{entity} catch-all"),
+                &assertions,
+                &global_compiled,
+            )?;
         }
         Ok(())
     }
@@ -1144,6 +1132,21 @@ impl ConfigVisitor for AplConfigVisitor {
             &plugin_registry,
             mgr,
         )?;
+        // An unrouted request also carries its entity's default assertions,
+        // so each default layer is checked against the global fetches too.
+        for (entity, default_assertions) in default_assertion_layers(yaml)? {
+            let layers = global_assertions
+                .iter()
+                .chain(std::iter::once(&default_assertions))
+                .collect::<Vec<_>>();
+            validate_metadata_fetch_sources(
+                &format!("global.defaults.{entity} catch-all"),
+                &compiled,
+                &layers,
+                &plugin_registry,
+                mgr,
+            )?;
+        }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
@@ -1719,6 +1722,25 @@ fn effective_assertion_headers(
         }
     }
     headers
+}
+
+/// The `assertions` block of each `global.defaults.<entity>` that has one.
+fn default_assertion_layers(
+    global: &serde_yaml::Value,
+) -> Result<Vec<(String, AssertionsConfig)>, VisitorError> {
+    let Some(defaults) = global
+        .get("defaults")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut layers = Vec::new();
+    for (entity, section) in defaults {
+        if let (Some(entity), Some(assertions)) = (entity.as_str(), assertions_block(section)?) {
+            layers.push((entity.to_owned(), assertions));
+        }
+    }
+    Ok(layers)
 }
 
 /// Read the assertions block already validated by the core config loader.

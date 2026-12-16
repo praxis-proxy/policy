@@ -1459,3 +1459,44 @@ routes:
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn default_assertions_on_the_catch_all_are_checked_against_projections() {
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(
+        "metadata/http",
+        Box::new(SourceFactory(SourceResult::Success)),
+    );
+    register_apl(&engine, AplOptions::in_process());
+    let error = engine
+        .load_config_yaml(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: account
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    config:
+      response:
+        projection: [/active]
+global:
+  authorization:
+    pre_invocation: ["fetch(account)", "require(metadata.account.active)"]
+  defaults:
+    http:
+      assertions:
+        request:
+          headers:
+            - name: x-account-plan
+              from: metadata.account.plan
+"#,
+        )
+        .expect_err("an unrouted request's default assertion reads outside the projection");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("global.defaults.http catch-all"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("metadata.account.plan"), "{rendered}");
+}
