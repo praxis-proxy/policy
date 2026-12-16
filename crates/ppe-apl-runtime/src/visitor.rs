@@ -2147,8 +2147,13 @@ fn validate_metadata_projection_reads(
             .iter()
             .any(|selected| pointer == *selected || pointer.starts_with(&format!("{selected}/")));
         if !covered {
+            let hint = if path == "value" || path.starts_with("value.") {
+                "; an array or scalar response is projected with pointers under `/value`"
+            } else {
+                ""
+            };
             return Err(format!(
-                "{location}: metadata source `{name}` projects no value for policy read `{reference}`"
+                "{location}: metadata source `{name}` projects no value for policy read `{reference}`{hint}"
             )
             .into());
         }
@@ -2398,6 +2403,34 @@ mod tests {
                 .contains("metadata.account_status.flags[x]"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_uncovered_value_read_points_at_value_pointers() {
+        let plugin_config = yaml("response:\n  projection: [/1/name]\n");
+        let hooks = Vec::new();
+        let capabilities = Vec::new();
+        let plugin = EffectivePlugin {
+            name: "accounts",
+            kind: "metadata/http",
+            hooks: &hooks,
+            capabilities: CapsView::Global(&capabilities),
+            config: Some(&plugin_config),
+            on_error: None,
+        };
+        let assertions: AssertionsConfig = serde_yaml::from_str(
+            "request:\n  headers:\n    - name: x-name\n      from: metadata.accounts.value.1.name\n",
+        )
+        .expect("valid assertion source");
+        let error = validate_metadata_projection_reads(
+            "tool:list_accounts",
+            &CompiledRoute::new("tool:list_accounts"),
+            &[&assertions],
+            "accounts",
+            &plugin,
+        )
+        .expect_err("`/1/name` does not cover `value.1.name`");
+        assert!(error.to_string().contains("under `/value`"), "{error}");
     }
 
     #[test]

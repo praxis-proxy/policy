@@ -278,6 +278,14 @@ fn project(value: &Value, paths: &[String]) -> Option<Value> {
 }
 
 fn project_non_object_root(value: &Value, paths: &[String]) -> Option<Value> {
+    let missed = outside_value_root(paths);
+    if !missed.is_empty() {
+        tracing::warn!(
+            target: "praxis_policy::metadata_callout",
+            paths = ?missed,
+            "metadata response is not an object; projection paths outside `/value` select nothing"
+        );
+    }
     if paths.iter().any(|path| path == "/value") {
         return Some(value.clone());
     }
@@ -295,6 +303,16 @@ fn project_non_object_root(value: &Value, paths: &[String]) -> Option<Value> {
         return Some(empty_root);
     }
     project(value, &paths).or(Some(empty_root))
+}
+
+/// Paths that cannot select anything from an array or scalar response, which
+/// is published under `value`.
+fn outside_value_root(paths: &[String]) -> Vec<&str> {
+    paths
+        .iter()
+        .filter(|path| *path != "/value" && !path.starts_with("/value/"))
+        .map(String::as_str)
+        .collect()
 }
 
 fn pointer<'a>(mut value: &'a Value, segments: &[String]) -> Option<&'a Value> {
@@ -634,6 +652,26 @@ mod tests {
         assert_eq!(
             parsed.facts.value(),
             Some(&json!([null, {"name": "writer"}]))
+        );
+    }
+
+    #[test]
+    fn non_object_roots_report_paths_outside_value() {
+        let paths = [
+            "/value/1/name".to_owned(),
+            "/1/name".to_owned(),
+            "/value".to_owned(),
+            "/valuex".to_owned(),
+        ];
+        assert_eq!(
+            outside_value_root(&paths),
+            ["/1/name", "/valuex"],
+            "only paths under `/value` reach an array or scalar response"
+        );
+        assert_eq!(
+            project_non_object_root(&json!([{"name": "a"}]), &["/0/name".to_owned()]),
+            Some(json!([])),
+            "the missed path still selects nothing"
         );
     }
 
