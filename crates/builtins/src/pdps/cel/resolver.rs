@@ -508,10 +508,11 @@ impl PdpResolver for CelResolver {
         //
         //    Converting, evaluating and dropping nested client JSON recurses,
         //    so the closure owns its inputs and they are dropped, like the
-        //    activation built from them, with stack headroom.
+        //    activation built from them, with stack headroom. Cloning nested
+        //    step args recurses as well.
         let structured = referenced_structured(&program, structured);
         let expr = expr.to_owned();
-        let args = call.args.clone();
+        let args = stack::guarded(|| call.args.clone());
         let bag = bag.clone();
         let function_setups = self.function_setups.clone();
         let evaluated = tokio::task::spawn_blocking(move || {
@@ -1678,28 +1679,24 @@ mod tests {
     /// even the grown segment.
     const DEEP: usize = 1_000;
 
-    /// Evaluate `expr` against `DEEP`-nested args on 256 `KiB` threads, for
-    /// both the caller and the blocking pool. The program is compiled first on
-    /// a large stack, and the document is built and dropped there, since
-    /// `serde_json::Value` drop recurses too.
-    fn deep_args_on_a_small_stack(expr: &'static str) -> PdpDecision {
+    /// Evaluate `call` on 256 `KiB` threads, for both the caller and the
+    /// blocking pool. The program is compiled first on a large stack, and the
+    /// nested inputs are dropped there, since dropping them recurses too.
+    fn evaluate_on_small_stacks(call: PdpCall, structured: StructuredInput) -> PdpDecision {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 let resolver = CelResolver::new();
                 let bag = AttributeBag::new();
-                let call = cel_call(expr);
+                let expr = call
+                    .args
+                    .get("expr")
+                    .and_then(|expr| expr.as_str())
+                    .unwrap();
                 resolver
                     .get_or_compile(expr)
                     .map_err(|e| e.to_string())
                     .unwrap();
-                let mut doc = serde_json::json!(true);
-                for _ in 0..DEEP {
-                    let mut level = serde_json::Map::new();
-                    level.insert("a".to_owned(), doc);
-                    doc = serde_json::Value::Object(level);
-                }
-                let structured = StructuredInput::new(None, Some(Arc::new(doc)));
                 std::thread::scope(|scope| {
                     std::thread::Builder::new()
                         .stack_size(256 * 1024)
@@ -1723,7 +1720,35 @@ mod tests {
 
     #[test]
     fn deeply_nested_args_evaluate_on_a_small_stack() {
-        let out = deep_args_on_a_small_stack("has(args.a)");
+        let mut doc = serde_json::json!(true);
+        for _ in 0..DEEP {
+            let mut level = serde_json::Map::new();
+            level.insert("a".to_owned(), doc);
+            doc = serde_json::Value::Object(level);
+        }
+        let structured = StructuredInput::new(None, Some(Arc::new(doc)));
+
+        let out = evaluate_on_small_stacks(cel_call("has(args.a)"), structured);
+
+        assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    #[test]
+    fn deeply_nested_call_args_evaluate_on_a_small_stack() {
+        let mut nested = serde_yaml::Value::Bool(true);
+        for _ in 0..DEEP {
+            let mut level = serde_yaml::Mapping::new();
+            level.insert("a".into(), nested);
+            nested = serde_yaml::Value::Mapping(level);
+        }
+        let mut call = cel_call("has(resource.a)");
+        call.args
+            .as_mapping_mut()
+            .unwrap()
+            .insert("resource".into(), nested);
+
+        let out = evaluate_on_small_stacks(call, StructuredInput::default());
+
         assert_eq!(out.decision, Decision::Allow, "{out:?}");
     }
 
