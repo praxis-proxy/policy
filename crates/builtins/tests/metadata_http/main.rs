@@ -1046,7 +1046,19 @@ async fn both_oversize_modes_are_visible_and_counted() {
                 assert_eq!(
                     disposition(&pipeline),
                     MetadataCacheDisposition::Oversize,
-                    "bypass mode publishes the full value with an explicit disposition"
+                    "bypass mode reports an explicit disposition"
+                );
+                let published = pipeline
+                    .modified_extensions
+                    .as_ref()
+                    .and_then(|extensions| extensions.metadata.as_deref())
+                    .and_then(|metadata| metadata.get("account_status"))
+                    .and_then(|facts| facts.value())
+                    .expect("bypass mode publishes the record");
+                assert_eq!(
+                    published["padding"].as_str().map(str::len),
+                    Some(2_000),
+                    "bypass mode publishes the full projected value"
                 );
             }
             assert_eq!(
@@ -1485,7 +1497,10 @@ async fn shared_oauth_refusal_blocks_a_fill_waiting_for_token_selection() {
 
     gated_http.release.notify_one();
     let completed_fill = filling.await.expect("fill task");
-    assert_eq!(completed_fill.cache(), MetadataCacheDisposition::Miss);
+    assert!(
+        completed_fill.value().is_some(),
+        "the fill that raced the refusal still answers its own evaluation"
+    );
 
     assert_eq!(
         fetch(&refusing_engine, subject("alice")).await.cache(),
