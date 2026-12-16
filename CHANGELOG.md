@@ -165,6 +165,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `praxis-policy-core` depends on `praxis-policy-apl-core`.
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
+- **Breaking: `resolve_identity_plugins_for_route` is now
+  `identity_resolvers_named_by_route`.** It lists every resolver a route's
+  `authentication:` entries name, including those in `when:` steps and
+  `first_applicable:` branches a request may not choose, so it is no longer the
+  list a request runs. A host that ran it as a dispatch list would run
+  resolvers the policy never chose: dispatch through the engine instead. A host
+  that only checks, counts or prebuilds resolvers can switch to the new name.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **Decision points are built by the engine.** `global.pdp` loads without
   `register_apl`, and a bad entry fails the load before the new config goes
   live. `register_apl` passes `AplOptions.pdp_factories` and `AplOptions.pdps`

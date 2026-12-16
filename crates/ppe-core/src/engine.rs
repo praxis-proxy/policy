@@ -2193,7 +2193,7 @@ impl PolicyEngine {
                     policy_config,
                     config::RouteQuery::named(entity_type, entity_name).with_scope(request_scope),
                 );
-                !config::resolve_identity_plugins_for_route(policy_config, matched.as_ref())
+                !config::identity_resolvers_named_by_route(policy_config, matched.as_ref())
                     .is_empty()
             })
     }
@@ -5025,7 +5025,8 @@ impl PolicyEngine {
 
         let folded = config::authentication_entries_for_route(policy_config, matched);
         if folded.iter().all(|entry| entry.is_unconditional()) {
-            let resolved = config::resolve_identity_plugins_for_route(policy_config, matched);
+            // Only a list without conditions may run the named list as is.
+            let resolved = config::identity_resolvers_named_by_route(policy_config, matched);
             return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
         }
 

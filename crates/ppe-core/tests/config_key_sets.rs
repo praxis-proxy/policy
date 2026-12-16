@@ -552,7 +552,7 @@ fn a_bundle_under_top_level_groups_resolves() {
         praxis_policy_core::config::RouteQuery::named("tool", "get_compensation"),
     );
     let resolved =
-        praxis_policy_core::config::resolve_identity_plugins_for_route(&config, matched.as_ref());
+        praxis_policy_core::config::identity_resolvers_named_by_route(&config, matched.as_ref());
     assert!(
         resolved.iter().any(|p| p.name == "group-audit"),
         "the route must resolve the bundle's step: {:?}",

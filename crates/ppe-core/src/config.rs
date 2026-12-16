@@ -3952,13 +3952,22 @@ fn assertions_layers<'a>(
     )
 }
 
-/// Resolve the identity-resolve dispatch list for a specific
-/// entity. The one structural dispatch list policy mode keeps
-/// — consults the global `authentication:` block, the entity type's
+/// Every resolver a route's `authentication:` entries name, in config order.
+///
+/// It reads the global `authentication:` block, the entity type's
 /// `global.defaults.<entity>.authentication:` block, tag-bundle
-/// `authentication:` blocks, and the route's own `authentication:` block
-/// to determine which plugins fire on the `identity.resolve` hook for
-/// this route.
+/// `authentication:` blocks and the route's own block.
+///
+/// **This is not the list a request runs.** A `when:`/`do:` step or a
+/// `first_applicable:` group names resolvers that only run when the request
+/// chooses them, and every one of them is listed here, so running this list
+/// would run resolvers from branches the policy never chose. Requests are
+/// dispatched through the engine, which chooses per request. Use this list to
+/// check, count or prebuild what a route can run.
+///
+/// It was `resolve_identity_plugins_for_route`, a dispatch list until
+/// `authentication:` gained conditions. The rename makes its callers look
+/// again.
 ///
 /// # Inheritance / merge order
 ///
@@ -3974,12 +3983,9 @@ fn assertions_layers<'a>(
 /// author never wrote it, so `dropped_inherited_authentication` names every
 /// route that loses steps that way, once per config load.
 ///
-/// Order matters: returned plugins fire in the order they were
-/// merged. The first plugin's resolved `IdentityPayload` flows into
-/// the second plugin's input via the executor's Sequential-phase
-/// semantics, so global identity contributions land first, then the
-/// entity default's, then tag-bundle, then route-specific overrides /
-/// additions.
+/// Within an entry, resolvers are listed in the order they are written: a
+/// `when:` step's `do:` list, then each branch of a group in turn. When every
+/// entry is unconditional, that is also the order they run in.
 ///
 /// Per-step `config_override` is surfaced as
 /// `ResolvedPlugin.config_overrides` so the standard
@@ -3990,13 +3996,10 @@ fn assertions_layers<'a>(
 /// Returns an empty `Vec` when no layer contributed any steps
 /// (e.g. anonymous routes that explicitly opt out via
 /// `replace_inherited: true` + empty `steps: []`).
-pub fn resolve_identity_plugins_for_route(
+pub fn identity_resolvers_named_by_route(
     config: &PolicyConfig,
     matched: Option<&MatchedRoute<'_>>,
 ) -> Vec<ResolvedPlugin> {
-    // Every resolver an entry can run, conditional or not: this is the list a
-    // caller checks or counts, not the one a request runs. The engine runs a
-    // list with conditional entries from `authentication_entries_for_route`.
     authentication_entries_for_route(config, matched)
         .into_iter()
         .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
@@ -4006,7 +4009,7 @@ pub fn resolve_identity_plugins_for_route(
 
 /// The `authentication:` entries in force for a request, in inherited order,
 /// honoring `replace_inherited` the way
-/// [`resolve_identity_plugins_for_route`] does.
+/// [`identity_resolvers_named_by_route`] does.
 ///
 /// No matched route means there is no route to inherit identity for. The
 /// global layer still applies, since the host might be routing hooks on the
@@ -5179,7 +5182,7 @@ mod tests {
             config,
             RouteQuery::named(entity_type, entity_name).with_scope(request_scope),
         );
-        resolve_identity_plugins_for_route(config, matched.as_ref())
+        identity_resolvers_named_by_route(config, matched.as_ref())
     }
 
     /// The rate-limit counterpart of `identity_for`, as step names.
@@ -7475,7 +7478,7 @@ routes:
     #[test]
     fn resolve_identity_per_step_config_override_surfaces_for_create_override_instance() {
         // `create_override_instance` reads `overrides.get("config")`
-        // — `resolve_identity_plugins_for_route` wraps the step's
+        // — `identity_resolvers_named_by_route` wraps the step's
         // `config_override` under that key so the existing override
         // pathway picks it up without a special case.
         let yaml = r#"
@@ -10657,7 +10660,7 @@ routes:
         let matched = resolve_route(&cfg, RouteQuery::http("/v1/files/q3.pdf", Some("GET")))
             .expect("the prefix covers the request");
 
-        let identity = resolve_identity_plugins_for_route(&cfg, Some(&matched));
+        let identity = identity_resolvers_named_by_route(&cfg, Some(&matched));
         assert_eq!(
             identity.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["corp-jwt", "files-jwt", "files-attestor"],

@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 /// Inheritance walks `global → entity default → tags → route`,
 /// appending each layer's steps to the running list. A layer setting
 /// `replace_inherited` drops everything accumulated before it
-/// first. See `crate::config::resolve_identity_plugins_for_route`,
+/// first. See `crate::config::identity_resolvers_named_by_route`,
 /// which is where the merge lives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteIdentityConfig {
@@ -93,7 +93,7 @@ pub struct RouteIdentityConfig {
     /// (`authentication: { replace_inherited: true, steps: [...] }`).
     /// The list-form YAML always produces `false`.
     ///
-    /// `crate::config::resolve_identity_plugins_for_route` honors the
+    /// `crate::config::identity_resolvers_named_by_route` honors the
     /// flag at every scope it can be written at. On a route it drops
     /// every inherited layer. On an entity default or a tag bundle it
     /// drops what stacked before it, while the layers after it and the
