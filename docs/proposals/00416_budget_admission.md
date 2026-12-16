@@ -278,7 +278,7 @@ does not run it again, so retries reuse the request's decision — the same
 holds for native limits at this hook. The ADR's accounting unit is the
 upstream call; the usage event still reports each attempt, and the read
 admits the request as a whole. This departs from the umbrella's
-"re-read per upstream call" — open question 5.
+"re-read per upstream call" — open question 4.
 
 The plugin is selected like any limiter, through `rate_limits:`, where
 the list order is the evaluation order:
@@ -652,10 +652,19 @@ detector does not cover this case, because a stale flag is a hit, not a
 miss; the service's full republish on startup and Redis reconnect is what
 keeps a flushed store from reading as "unlimited".
 
-A related first-contact case is open question 4: a flag is written by the
-first accounted event for its (subject, resource) pair, so a budget whose
-limit is already zero admits that pair's first request unless the
-service writes `deny` when the policy is created.
+Absent flags mean `allow`, by design: "absence means no budget applies at
+that identity level" ([ADR, the contract][adr-the-contract]), and the
+crate's contract reads "an identity with no budget reads as `allow`, never
+as an error" ([ADR, the crate][adr-the-crate]). That is
+what lets unmetered traffic be tracked — a request may match no policy,
+or match one whose resource keys differ, and no admission keys exist in
+either case; it is still admitted and still emits its usage event. The
+consequence is the ADR's first-contact window: a flag is written by the
+first accounted event for its (subject, resource) pair, so "the first
+request carrying it is admitted regardless of budget state"
+([ADR, overshoot][adr-overshoot]) — even under a budget created with no
+capacity. The service does not write `deny` at policy creation, and the
+gateway does not treat absence as anything but `allow`.
 
 ## Continuity
 
@@ -806,12 +815,7 @@ The parts land in this order; each is reviewable on its own.
 3. **A clustered metering store.** The valkey connection layer supports a
    single node. Is the Metering Service's Redis a single node, or might it
    be clustered? A cluster would need cluster support in the layer.
-4. **A zero budget on first contact.** Does the Metering Service write
-   `deny` when a policy is created? If flags are only written by the first
-   accounted event for each (subject, resource) pair, a budget created
-   with no capacity admits each pair's first request — the ADR's
-   first-contact window applied to a budget meant to admit nothing.
-5. **Admission per request, not per attempt.** The umbrella's decisions
+4. **Admission per request, not per attempt.** The umbrella's decisions
    ([#1656](https://github.com/praxis-proxy/praxis/issues/1656)) say
    "re-read per upstream call, before dispatch", and
    [#1675](https://github.com/praxis-proxy/praxis/issues/1675) asks for N
@@ -833,6 +837,8 @@ The parts land in this order; each is reviewable on its own.
 [adr-enablement]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#enablement
 [adr-scoping]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#group-and-organization-scoping
 [adr-overshoot]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#overshoot
+[adr-the-contract]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#the-contract
+[adr-the-crate]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#the-crate
 [adr-emission]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#consumption-emission
 [adr-tenancy]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#multi-tenancy
 [adr-oq]: https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/ai-gateway/ODH-ADR-0001-Tokenomics.md#open-questions
