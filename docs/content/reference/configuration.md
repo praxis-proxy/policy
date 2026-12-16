@@ -337,15 +337,16 @@ routes:
           limits: [{ max: 5, seconds: 60, variables: [subject_id] }]
 ```
 
-One list feeds all three rate-limit hooks. Each plugin runs at the hook its
+One list feeds all four rate-limit hooks. Each plugin runs at the hook its
 own `hooks:` declares (`ratelimit.pre_identity`, `ratelimit.post_identity`,
-or `ratelimit.llm_input`), so a step only chooses where a limiter applies.
+`ratelimit.llm_input`, or `ratelimit.llm_input` and `ratelimit.llm_output`
+together with `unit: tokens`), so a step only chooses where a limiter applies.
 A listed plugin that declares no rate-limit hook, or an unknown name, fails
 the load. A pre-identity plugin under a `tool:`, `llm:`, `resource:` or
 `prompt:` route fails it too, because that hook runs before the request is
 classified, and so does one under a group that only such routes join. An
-LLM-input plugin under a `tool:`, `http:`, `resource:`, or `prompt:` route
-also fails the load.
+LLM-input plugin, or a token plugin with both LLM hooks, under a `tool:`,
+`http:`, `resource:`, or `prompt:` route also fails the load.
 
 A step's `config:`, which must be a mapping, is merged key by key over the
 plugin's own `config`. The
