@@ -9,12 +9,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::config::CacheConfig;
 use super::key::CacheKey;
 use crate::plugins::metadata_common::Fetched;
+
+/// A response serialized once for size classification and cache insertion.
+pub(crate) struct PreparedCacheEntry {
+    pub(crate) entry_bytes: usize,
+    pub(crate) retained_bytes: usize,
+    #[cfg(feature = "valkey")]
+    pub(crate) valkey_record: Option<(Vec<u8>, Duration)>,
+}
 
 /// One reading of both clocks. The wall clock catches time a suspended host's
 /// monotonic clock did not count.
@@ -34,38 +43,54 @@ impl Now {
 }
 
 /// Where successful responses are kept.
+#[async_trait]
 pub(crate) trait MetadataCacheStore: Send + Sync {
+    fn prepare(
+        &self,
+        response: &Fetched,
+        generation: Option<u64>,
+    ) -> Result<PreparedCacheEntry, String>;
+
     /// The retained response, if it is still fresh.
     #[cfg(all(test, feature = "crypto-rustcrypto"))]
     fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>>;
 
-    fn lookup(&self, key: &CacheKey) -> CacheLookup;
+    async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String>;
 
     /// What a call starting now is fetched under.
-    fn depart(&self, generation: Option<u64>) -> Departure;
+    async fn depart(&self, generation: Option<u64>) -> Result<Departure, String>;
 
     /// Keep a response, unless it does not fit, or its credential was retired or
     /// refused since it departed.
-    fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure);
+    async fn insert(
+        &self,
+        key: CacheKey,
+        response: Arc<Fetched>,
+        departure: Departure,
+        prepared: PreparedCacheEntry,
+    ) -> Result<(), String>;
 
-    fn revalidate(
+    async fn revalidate(
         &self,
         key: CacheKey,
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
-    ) -> bool;
+    ) -> Result<bool, String>;
 
-    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>>;
+    async fn stale(&self, candidate: &RefreshCandidate) -> Result<Option<Arc<Fetched>>, String>;
 
     /// Drop every response fetched before credential `next`, and keep no more.
     fn retire_before(&self, next: u64);
 
     /// Drop every response fetched with credential `generation`, and keep none
     /// that departed before this.
-    fn refuse(&self, generation: u64);
+    async fn refuse(&self, generation: u64) -> Result<(), String>;
+
+    /// Drop every response and reject fills that departed before this.
+    async fn invalidate_all(&self) -> Result<(), String>;
 
     /// Drop the response under `key`, so a later failure cannot serve it stale.
-    fn forget(&self, key: &CacheKey);
+    async fn forget(&self, key: &CacheKey) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -77,14 +102,69 @@ pub(crate) struct RefreshCandidate {
     ttl: Duration,
     stale_for: Duration,
     refusals: u64,
+    invalidations: u64,
+    #[cfg(feature = "valkey")]
+    shared_epoch: Option<u128>,
+    #[cfg(feature = "valkey")]
+    shared_key: Option<CacheKey>,
+    #[cfg(feature = "valkey")]
+    shared_value: Option<Arc<Vec<u8>>>,
 }
 
 impl RefreshCandidate {
-    fn departure(&self) -> Departure {
+    pub(crate) fn departure(&self) -> Departure {
         Departure {
             generation: self.generation,
             refusals: self.refusals,
+            invalidations: self.invalidations,
+            #[cfg(feature = "valkey")]
+            shared_epoch: self.shared_epoch,
         }
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn from_shared(
+        key: CacheKey,
+        response: Arc<Fetched>,
+        etag: Option<String>,
+        generation: Option<u64>,
+        kept_wall: DateTime<Utc>,
+        ttl: Duration,
+        stale_for: Duration,
+        shared_epoch: u128,
+        value: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            response,
+            etag,
+            generation,
+            kept: Now {
+                monotonic: Instant::now(),
+                wall: kept_wall,
+            },
+            ttl,
+            stale_for,
+            refusals: 0,
+            invalidations: 0,
+            shared_epoch: Some(shared_epoch),
+            shared_key: Some(key),
+            shared_value: Some(value),
+        }
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn shared_key(&self) -> Option<CacheKey> {
+        self.shared_key
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn shared_value(&self) -> Option<&[u8]> {
+        self.shared_value.as_deref().map(Vec::as_slice)
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) const fn shared_epoch(&self) -> Option<u128> {
+        self.shared_epoch
     }
 
     pub(crate) fn etag(&self) -> Option<&str> {
@@ -93,6 +173,21 @@ impl RefreshCandidate {
 
     pub(crate) fn response(&self) -> Arc<Fetched> {
         Arc::clone(&self.response)
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn stale_for(&self) -> Duration {
+        self.stale_for
     }
 }
 
@@ -107,6 +202,27 @@ pub(crate) enum CacheLookup {
 pub(crate) struct Departure {
     generation: Option<u64>,
     refusals: u64,
+    invalidations: u64,
+    #[cfg(feature = "valkey")]
+    shared_epoch: Option<u128>,
+}
+
+impl Departure {
+    #[cfg(feature = "valkey")]
+    pub(crate) const fn shared(generation: Option<u64>, shared_epoch: u128) -> Self {
+        Self {
+            generation,
+            refusals: 0,
+            invalidations: 0,
+            shared_epoch: Some(shared_epoch),
+        }
+    }
+
+    #[cfg(feature = "valkey")]
+    #[cfg(feature = "valkey")]
+    pub(crate) const fn shared_epoch(self) -> Option<u128> {
+        self.shared_epoch
+    }
 }
 
 /// A least-recently-used store in this process.
@@ -128,6 +244,7 @@ struct State {
     /// Keys by last use, oldest first.
     order: BTreeMap<u64, CacheKey>,
     refusals: u64,
+    invalidations: u64,
     retired_before: u64,
 }
 
@@ -167,18 +284,8 @@ impl InProcessStore {
             .saturating_duration_since(entry.kept.monotonic)
             .max(wall)
     }
-}
 
-impl MetadataCacheStore for InProcessStore {
-    #[cfg(all(test, feature = "crypto-rustcrypto"))]
-    fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>> {
-        match self.lookup(key) {
-            CacheLookup::Fresh(response) => Some(response),
-            CacheLookup::NeedsRefresh(_) | CacheLookup::Miss => None,
-        }
-    }
-
-    fn lookup(&self, key: &CacheKey) -> CacheLookup {
+    fn lookup_local(&self, key: &CacheKey) -> CacheLookup {
         let mut state = self.state();
         let now = (self.clock)();
         let Some(entry) = state.entries.get(key) else {
@@ -202,34 +309,91 @@ impl MetadataCacheStore for InProcessStore {
             ttl: entry.ttl,
             stale_for: entry.stale_for,
             refusals: state.refusals,
+            invalidations: state.invalidations,
+            #[cfg(feature = "valkey")]
+            shared_epoch: None,
+            #[cfg(feature = "valkey")]
+            shared_key: None,
+            #[cfg(feature = "valkey")]
+            shared_value: None,
         };
         let _ = state.touch(key);
         CacheLookup::NeedsRefresh(candidate)
     }
+}
 
-    fn depart(&self, generation: Option<u64>) -> Departure {
-        Departure {
-            generation,
-            refusals: self.state().refusals,
+#[async_trait]
+impl MetadataCacheStore for InProcessStore {
+    fn prepare(
+        &self,
+        response: &Fetched,
+        _generation: Option<u64>,
+    ) -> Result<PreparedCacheEntry, String> {
+        let bytes = retained_bytes(response);
+        Ok(PreparedCacheEntry {
+            entry_bytes: bytes,
+            retained_bytes: bytes,
+            #[cfg(feature = "valkey")]
+            valkey_record: None,
+        })
+    }
+
+    #[cfg(all(test, feature = "crypto-rustcrypto"))]
+    fn get(&self, key: &CacheKey) -> Option<Arc<Fetched>> {
+        match self.lookup_local(key) {
+            CacheLookup::Fresh(response) => Some(response),
+            CacheLookup::NeedsRefresh(_) | CacheLookup::Miss => None,
         }
     }
 
-    fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
+    async fn lookup(&self, key: &CacheKey) -> Result<CacheLookup, String> {
+        Ok(self.lookup_local(key))
+    }
+
+    async fn depart(&self, generation: Option<u64>) -> Result<Departure, String> {
+        let state = self.state();
+        Ok(Departure {
+            generation,
+            refusals: state.refusals,
+            invalidations: state.invalidations,
+            #[cfg(feature = "valkey")]
+            shared_epoch: None,
+        })
+    }
+
+    async fn insert(
+        &self,
+        key: CacheKey,
+        response: Arc<Fetched>,
+        departure: Departure,
+        _prepared: PreparedCacheEntry,
+    ) -> Result<(), String> {
         let bytes = retained_bytes(&response);
         let mut state = self.state();
         if state.has_outrun(departure) {
             state.remove(&key);
-            return;
+            return Ok(());
         }
-        self.keep(&mut state, key, response, bytes, departure.generation);
+        let mut canonical = Fetched::clone(&response);
+        canonical.cache = praxis_policy_core::extensions::MetadataCacheDisposition::Disabled;
+        canonical.breaker_transition = None;
+        canonical.attempts = 0;
+        self.keep(
+            &mut state,
+            key,
+            Arc::new(canonical),
+            bytes,
+            departure.generation,
+        );
+        Ok(())
     }
 
-    fn revalidate(
+    async fn revalidate(
         &self,
         key: CacheKey,
         candidate: &RefreshCandidate,
         max_age: Option<Duration>,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let mut response = Fetched::clone(&candidate.response);
         response.max_age = max_age.or(response.max_age);
         response.etag.clone_from(&candidate.etag);
@@ -243,24 +407,25 @@ impl MetadataCacheStore for InProcessStore {
             },
         );
         if !current {
-            return false;
+            return Ok(false);
         }
-        self.keep(
+        Ok(self.keep(
             &mut state,
             key,
             Arc::new(response),
             bytes,
             candidate.generation,
-        )
+        ))
     }
 
-    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+    async fn stale(&self, candidate: &RefreshCandidate) -> Result<Option<Arc<Fetched>>, String> {
         if self.state().has_outrun(candidate.departure()) {
-            return None;
+            return Ok(None);
         }
         let age = Self::age_candidate(candidate, (self.clock)());
-        (age < candidate.ttl.saturating_add(candidate.stale_for) && !candidate.stale_for.is_zero())
-            .then(|| candidate.response())
+        Ok((age < candidate.ttl.saturating_add(candidate.stale_for)
+            && !candidate.stale_for.is_zero())
+        .then(|| candidate.response()))
     }
 
     fn retire_before(&self, next: u64) {
@@ -269,14 +434,69 @@ impl MetadataCacheStore for InProcessStore {
         state.remove_where(|generation| generation < next);
     }
 
-    fn refuse(&self, generation: u64) {
+    async fn refuse(&self, generation: u64) -> Result<(), String> {
         let mut state = self.state();
         state.refusals = state.refusals.saturating_add(1);
         state.remove_where(|candidate| candidate == generation);
+        Ok(())
     }
 
-    fn forget(&self, key: &CacheKey) {
+    async fn invalidate_all(&self) -> Result<(), String> {
+        let mut state = self.state();
+        state.refusals = state.refusals.saturating_add(1);
+        state.invalidations = state.invalidations.saturating_add(1);
+        let keys: Vec<_> = state.entries.keys().copied().collect();
+        for key in keys {
+            state.remove(&key);
+        }
+        Ok(())
+    }
+
+    async fn forget(&self, key: &CacheKey) -> Result<(), String> {
         self.state().remove(key);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "crypto-rustcrypto"))]
+#[expect(
+    clippy::expect_used,
+    reason = "test-only synchronous in-process adapter"
+)]
+#[expect(
+    clippy::same_name_method,
+    reason = "keep synchronous test helpers aligned with the async store contract"
+)]
+impl InProcessStore {
+    fn lookup(&self, key: &CacheKey) -> CacheLookup {
+        futures::executor::block_on(<Self as MetadataCacheStore>::lookup(self, key))
+            .expect("in-process lookup")
+    }
+
+    fn insert(&self, key: CacheKey, response: Arc<Fetched>, departure: Departure) {
+        let prepared = <Self as MetadataCacheStore>::prepare(self, &response, departure.generation)
+            .expect("in-process entry preparation");
+        futures::executor::block_on(<Self as MetadataCacheStore>::insert(
+            self, key, response, departure, prepared,
+        ))
+        .expect("in-process insert");
+    }
+
+    fn revalidate(
+        &self,
+        key: CacheKey,
+        candidate: &RefreshCandidate,
+        max_age: Option<Duration>,
+    ) -> bool {
+        futures::executor::block_on(<Self as MetadataCacheStore>::revalidate(
+            self, key, candidate, max_age,
+        ))
+        .expect("in-process revalidation")
+    }
+
+    fn stale(&self, candidate: &RefreshCandidate) -> Option<Arc<Fetched>> {
+        futures::executor::block_on(<Self as MetadataCacheStore>::stale(self, candidate))
+            .expect("in-process stale lookup")
     }
 }
 
@@ -343,9 +563,10 @@ impl InProcessStore {
 impl State {
     /// Whether the credential was retired or refused while a call was away.
     fn has_outrun(&self, departure: Departure) -> bool {
-        departure.generation.is_some_and(|generation| {
-            generation < self.retired_before || departure.refusals < self.refusals
-        })
+        departure.invalidations < self.invalidations
+            || departure.generation.is_some_and(|generation| {
+                generation < self.retired_before || departure.refusals < self.refusals
+            })
     }
 
     fn touch(&mut self, key: &CacheKey) -> Option<Arc<Fetched>> {
@@ -387,7 +608,7 @@ impl State {
 
 /// The memory one entry holds, spare capacity included. Map and allocator
 /// overhead is not.
-fn retained_bytes(response: &Fetched) -> usize {
+pub(crate) fn retained_bytes(response: &Fetched) -> usize {
     size_of::<Entry>()
         .saturating_add(size_of::<CacheKey>().saturating_mul(2))
         .saturating_add(size_of::<Fetched>())
@@ -428,13 +649,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_retained_response_is_served_unchanged() {
+    fn a_retained_response_preserves_payload_and_clears_call_state() {
         let store = store(&json!({}));
         let response = fetched(json!({"active": true}));
         store.insert(key(1), Arc::clone(&response), sent(&store, None));
 
         let served = store.get(&key(1)).expect("retained");
-        assert!(Arc::ptr_eq(&served, &response), "the same record is served");
+        assert_eq!(served.accepted_status, response.accepted_status);
+        assert_eq!(served.response.counts, response.response.counts);
+        assert_eq!(
+            served.response.facts.value(),
+            response.response.facts.value(),
+            "the metadata payload is preserved"
+        );
+        assert_eq!(served.etag, response.etag);
+        assert_eq!(served.max_age, response.max_age);
+        assert_eq!(
+            served.attempts, 0,
+            "fetch attempts are not replayed on hits"
+        );
+        assert_eq!(
+            served.cache,
+            praxis_policy_core::extensions::MetadataCacheDisposition::Disabled,
+            "a cached record does not carry the previous evaluation's disposition"
+        );
+        assert_eq!(
+            served.breaker_transition, None,
+            "a cached record does not replay the previous breaker transition"
+        );
         assert!(store.get(&key(2)).is_none(), "another key misses");
     }
 
@@ -611,7 +853,7 @@ mod tests {
             let id = u8::try_from(generation).expect("small");
             store.insert(key(id), fetched(json!(id)), sent(&store, Some(generation)));
         }
-        store.refuse(1);
+        futures::executor::block_on(store.refuse(1)).expect("refusal");
         assert!(store.get(&key(0)).is_some());
         assert!(store.get(&key(1)).is_none());
         assert!(store.get(&key(2)).is_some());
@@ -622,12 +864,35 @@ mod tests {
         );
 
         let away = sent(&store, Some(1));
-        store.refuse(1);
+        futures::executor::block_on(store.refuse(1)).expect("refusal");
         store.insert(key(1), fetched(json!(1)), away);
         assert!(
             store.get(&key(1)).is_none(),
             "a call that departed before the refusal is not kept"
         );
+    }
+
+    #[test]
+    fn namespace_invalidation_evicts_all_records_and_rejects_old_fills() {
+        let store = store(&json!({}));
+        store.insert(key(1), fetched(json!(1)), sent(&store, None));
+        let departed_before_invalidation = sent(&store, None);
+
+        futures::executor::block_on(store.invalidate_all()).expect("namespace invalidation");
+        assert!(
+            store.get(&key(1)).is_none(),
+            "all existing records are removed"
+        );
+
+        store.insert(key(2), fetched(json!(2)), departed_before_invalidation);
+        assert!(
+            store.get(&key(2)).is_none(),
+            "a fill that departed before invalidation is rejected"
+        );
+
+        store.insert(key(3), fetched(json!(3)), sent(&store, None));
+        assert!(store.get(&key(3)).is_some(), "new fills remain available");
+        assert_consistent(&store, 1);
     }
 
     #[test]
@@ -680,7 +945,7 @@ mod tests {
     }
 
     fn sent(store: &InProcessStore, generation: Option<u64>) -> Departure {
-        store.depart(generation)
+        futures::executor::block_on(store.depart(generation)).expect("departure")
     }
 
     fn assert_consistent(store: &InProcessStore, entries: usize) {

@@ -266,6 +266,13 @@ pub struct PipelineResult {
     /// next hook invocation to preserve per-plugin `local_state`.
     pub context_table: PluginContextTable,
 
+    /// What this request may bind once its upstream is known. `Some` only on
+    /// an allow, from a request-phase hook, on a route that opted in with
+    /// `credential: { allow: ... }`.
+    ///
+    /// Pass it to `PolicyEngine::bind_credential` after routing.
+    pub credential_plan: Option<crate::credential_plan::CredentialPlan>,
+
     /// What each plugin did and how the pipeline ruled. Built by the
     /// executor and handed to audit sinks; never reaches plugins through
     /// `PluginContext`.
@@ -288,6 +295,7 @@ impl PipelineResult {
             errors: Vec::new(),
             metadata: None,
             context_table,
+            credential_plan: None,
             decision_log: DecisionLog::new(),
         }
     }
@@ -315,6 +323,7 @@ impl PipelineResult {
             errors: Vec::new(),
             metadata: None,
             context_table,
+            credential_plan: None,
             decision_log: DecisionLog::new(),
         }
     }
@@ -322,6 +331,16 @@ impl PipelineResult {
     /// Attach the executor's decision log to a constructed result.
     pub fn with_decision_log(mut self, decision_log: DecisionLog) -> Self {
         self.decision_log = decision_log;
+        self
+    }
+
+    /// Attach the credential plan of an allowed request.
+    pub(crate) fn with_credential_plan(
+        mut self,
+        plan: crate::credential_plan::CredentialPlan,
+    ) -> Self {
+        self.decision_log.record_warning(plan.decision_warning());
+        self.credential_plan = Some(plan);
         self
     }
 
@@ -1285,6 +1304,11 @@ impl Executor {
                                         && capabilities.contains(
                                             crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
                                         );
+                                let may_narrow_credentials =
+                                    entry.plugin_ref.is_framework_registered()
+                                        && capabilities.contains(
+                                            crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+                                        );
                                 let published_metadata = may_publish_metadata
                                     .then(|| owned.metadata.clone())
                                     .flatten();
@@ -1354,6 +1378,8 @@ impl Executor {
                                 // leaves it untouched passes (the common case).
                                 let constraint_ok =
                                     extensions.candidate_constraint_write_ok(&owned, &capabilities);
+                                let credentials_ok = extensions
+                                    .credential_constraint_write_ok(&owned, may_narrow_credentials);
 
                                 if !immutable_ok {
                                     warn!(
@@ -1376,7 +1402,18 @@ impl Executor {
                                          constraint. Extension changes rejected.",
                                         phase_label, plugin_name
                                     );
+                                } else if !credentials_ok {
+                                    warn!(
+                                        "{} plugin '{}' attempted to modify the set of \
+                                         credentials policy allows this request. Extension \
+                                         changes rejected.",
+                                        phase_label, plugin_name
+                                    );
                                 } else {
+                                    if may_narrow_credentials {
+                                        extensions
+                                            .narrow_credentials(owned.credential_constraint.take());
+                                    }
                                     extensions.merge_owned(owned);
                                     if let Some(metadata) = published_metadata {
                                         extensions.metadata = Some(metadata);

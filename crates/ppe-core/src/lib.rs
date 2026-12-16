@@ -51,6 +51,8 @@ pub mod cmf;
 pub mod config;
 /// Per-plugin state carried across hook invocations.
 pub mod context;
+/// The sealed plan for a routed provider credential, and binding it.
+pub mod credential_plan;
 /// Feature-selected SHA-256 and HMAC operations shared by Policy crates.
 #[doc(hidden)]
 pub mod crypto;
@@ -112,7 +114,7 @@ pub mod pdp;
 pub mod plugin;
 /// Curated re-exports for plugin authors.
 pub mod prelude;
-/// The two rate-limit hook names, called before and after identity resolution.
+/// The four rate-limit hook names: pre/post-identity and LLM input/output.
 pub mod ratelimit_hook;
 /// Plugin instance and hook registries.
 pub mod registry;

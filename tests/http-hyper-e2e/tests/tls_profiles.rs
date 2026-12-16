@@ -15,7 +15,7 @@ use praxis_policy::{HyperTransport, PolicyEngine, TlsProfile};
 use praxis_policy_core::extensions::Extensions;
 use praxis_policy_core::http::{HttpRequest, HttpTransport as _, HttpTransportError};
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -33,12 +33,17 @@ struct TlsFixture {
 }
 
 fn tls_fixture(require_client: bool) -> TlsFixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[expect(
+        deprecated,
+        reason = "TLS fixtures use ring to match the bundled transport"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let ca_key = KeyPair::generate().expect("CA key");
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).expect("CA certificate");
     let ca = ca_cert.der().to_vec();
+    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
     let issue = |client: bool| {
         let key = KeyPair::generate().expect("leaf key");
@@ -53,7 +58,7 @@ fn tls_fixture(require_client: bool) -> TlsFixture {
             ExtendedKeyUsagePurpose::ServerAuth
         }];
         let cert = params
-            .signed_by(&key, &ca_cert, &ca_key)
+            .signed_by(&key, &ca_issuer)
             .expect("leaf certificate");
         TestIdentity {
             certificate: cert.der().to_vec(),
@@ -64,15 +69,18 @@ fn tls_fixture(require_client: bool) -> TlsFixture {
     let client = issue(true);
     let server_chain = vec![CertificateDer::from(server.certificate.clone())];
     let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.key.clone()));
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("TLS protocol versions");
     let server_config = if require_client {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca.clone()))
             .expect("CA root");
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("client verifier");
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .expect("client verifier");
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(server_chain, server_key)

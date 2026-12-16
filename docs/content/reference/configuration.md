@@ -57,10 +57,10 @@ its scope's set is a load error naming the scope and the set.
 | Scope | Keys |
 |---|---|
 | the document | `global`, `plugins`, `groups`, `routes`, `secrets`, `engine_settings` |
-| `global:` | `defaults`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `pdp`, `session_store`, `attribute_files` |
-| `global.defaults.<entity>:` | `description`, `metadata`, `plugins`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `args`, `result` |
+| `global:` | `defaults`, `authentication`, `rate_limits`, `revocation`, `credential_bind`, `assertions`, `response`, `authorization`, `pdp`, `session_store`, `attribute_files` |
+| `global.defaults.<entity>:` | `description`, `metadata`, `plugins`, `authentication`, `rate_limits`, `revocation`, `credential_bind`, `assertions`, `response`, `authorization`, `args`, `result` |
 | `groups.<name>:` | the same set as `global.defaults.<entity>:` |
-| `routes[]` | `tool`, `resource`, `prompt`, `llm`, `http`, `meta`, `groups`, `plugins`, `authentication`, `rate_limits`, `revocation`, `assertions`, `response`, `authorization`, `args`, `result` |
+| `routes[]` | `tool`, `resource`, `prompt`, `llm`, `http`, `meta`, `groups`, `plugins`, `authentication`, `rate_limits`, `revocation`, `credential_bind`, `assertions`, `response`, `authorization`, `args`, `result` |
 | `engine_settings:` | `dispatch`, `plugin_timeout`, `audit_timeout_milliseconds`, `short_circuit_on_deny`, `route_cache_max_entries`, `require_revocation`, `effect_log_path`, `effect_log_compaction_threshold`, `capture_content_provenance`, `content_provenance_key`, `audit_stream_namespace` |
 | an `authentication:` block | `steps`, `replace_inherited` |
 | an `authentication:` step | `name`, `config`; or `when`, `do`, `id`; or `first_applicable` |
@@ -70,9 +70,13 @@ its scope's set is a load error naming the scope and the set.
 | a `rate_limits:` step | `name`, `config` |
 | a `revocation:` block | `steps`, `replace_inherited` |
 | a `revocation:` step | `name`, `config` |
+| a `credential_bind:` block | `steps`, `replace_inherited` |
+| a `credential_bind:` step | `name`, `config` |
 | an `assertions:` block | `request`, `response` |
-| an `assertions:` direction | `headers`, `strip`, `replace_inherited` |
-| an `assertions:` header entry | `name`, `from`, `members`, `on_missing`, `encode`, `allow_credential_target` |
+| an `assertions:` direction | `headers`, `strip`, `credential`, `replace_inherited` |
+| an `assertions:` header entry | `name`, `from`, `members`, `on_missing`, `encode`, `allow_credential_target`, `present` |
+| a `credential:` block | `mapping`, `allow`, `allow_uncredentialed`, `strip` |
+| a `credential:` mapping row | `ref`, `secret`, `clusters`, `present` |
 
 Three scopes require additional constraints.
 
@@ -349,15 +353,16 @@ routes:
           limits: [{ max: 5, seconds: 60, variables: [subject_id] }]
 ```
 
-One list feeds all three rate-limit hooks. Each plugin runs at the hook its
+One list feeds all four rate-limit hooks. Each plugin runs at the hook its
 own `hooks:` declares (`ratelimit.pre_identity`, `ratelimit.post_identity`,
-or `ratelimit.llm_input`), so a step only chooses where a limiter applies.
+`ratelimit.llm_input`, or `ratelimit.llm_input` and `ratelimit.llm_output`
+together with `unit: tokens`), so a step only chooses where a limiter applies.
 A listed plugin that declares no rate-limit hook, or an unknown name, fails
 the load. A pre-identity plugin under a `tool:`, `llm:`, `resource:` or
 `prompt:` route fails it too, because that hook runs before the request is
 classified, and so does one under a group that only such routes join. An
-LLM-input plugin under a `tool:`, `http:`, `resource:`, or `prompt:` route
-also fails the load.
+LLM-input plugin, or a token plugin with both LLM hooks, under a `tool:`,
+`http:`, `resource:`, or `prompt:` route also fails the load.
 
 A step's `config:`, which must be a mapping, is merged key by key over the
 plugin's own `config`. The
@@ -444,6 +449,39 @@ as `global (requests matching no route)`.
 [Identity](../guides/identity-delegation.md#revocation) covers where the checks run,
 which identities a checker has to cover, the denial codes, and the
 settings for `oauth/introspection`.
+
+## Credential bind steps
+
+`credential_bind:` lists the plugins to ask once a router has chosen the
+upstream and PPE has found the [routed credential](assertions.md#routed-provider-credentials)
+for it. You can set it in the same places as `revocation:`, it accepts the same
+list and object forms, and the lists combine the same way.
+
+PPE ships no `credential.bind` plugin. `example/provider-quota` below stands
+for one the host registers; the engine fails to build without its factory.
+
+```yaml
+plugins:
+  - name: provider-quota
+    kind: example/provider-quota
+    hooks: [credential.bind]
+    mode: concurrent
+
+global:
+  credential_bind: [provider-quota]
+```
+
+A step is given the router's reference, the name of the declared secret, the
+destination cluster and the presentation. It never sees the credential and
+cannot change what is sent. `concurrent` steps may deny, and must keep
+`on_error: fail`. `audit` and `fire_and_forget` steps only observe. The load
+fails for any other mode, for a plugin that does not exist, and for one that
+does not declare the `credential.bind` hook.
+
+A `concurrent` step that errors, times out, panics, or was disabled after the
+load refuses the request with `credential.bind_unavailable` (503). Steps take no
+`when:`. To depend on the caller, narrow the credentials in
+[`authorization:`](../guides/provider-credentials.md#narrow-by-caller) instead.
 
 ## Requests with no entity
 

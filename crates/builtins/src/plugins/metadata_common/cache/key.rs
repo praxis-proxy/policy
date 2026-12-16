@@ -6,6 +6,8 @@
 // and a request missing any of it has no key and is not cached.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(feature = "valkey")]
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use praxis_policy_apl_core::{AttributeBag, AttributeValue};
@@ -24,7 +26,7 @@ use crate::plugins::metadata_common::request::{
 // -----------------------------------------------------------------------------
 
 /// Changes with the encoding, so two encodings never meet.
-const DOMAIN: &[u8] = b"ppe.metadata.cache.v1";
+const DOMAIN: &[u8] = b"ppe.metadata.cache.v2";
 
 /// Keys mean nothing outside the process that made them.
 static PROCESS_SECRET: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
@@ -42,7 +44,19 @@ pub(crate) struct KeySpec {
     prefix: Vec<u8>,
     principal: Dimension,
     secret: &'static [u8; 32],
+    shared_hmac_secret: Option<String>,
     tenant: Dimension,
+}
+
+impl CacheKey {
+    #[cfg(feature = "valkey")]
+    pub(crate) fn hex(&self) -> String {
+        let mut encoded = String::with_capacity(self.0.len() * 2);
+        for byte in self.0 {
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        encoded
+    }
 }
 
 #[cfg(all(test, feature = "crypto-rustcrypto"))]
@@ -64,6 +78,15 @@ impl KeySpec {
         validate_coverage(config, request)?;
         let credential_scoped = validate_credential_scope(&config.scope.credential, auth_secret)?;
         validate_attributes(config, &plugin.capabilities)?;
+        let shared_hmac_secret = config.shared_hmac_secret().map(str::to_owned);
+        if let Some(name) = &shared_hmac_secret {
+            let capability = praxis_policy_core::host::secret_capability(name);
+            if !plugin.capabilities.contains(&capability) {
+                return Err(format!(
+                    "`cache.store.hmac_secret` reads `{name}`, which requires capability `{capability}`"
+                ));
+            }
+        }
         Ok(Self {
             attributes: config.key.clone(),
             credential_scoped,
@@ -71,6 +94,7 @@ impl KeySpec {
             prefix: encode_prefix(plugin)?,
             principal: config.scope.principal.clone(),
             secret: process_secret()?,
+            shared_hmac_secret,
             tenant: config.scope.tenant.clone(),
         })
     }
@@ -80,16 +104,45 @@ impl KeySpec {
         &self.exempt
     }
 
+    pub(crate) fn shared_hmac_secret(&self) -> Option<&str> {
+        self.shared_hmac_secret.as_deref()
+    }
+
+    #[cfg(feature = "valkey")]
+    pub(crate) fn shared_namespace(&self) -> Result<String, String> {
+        let digest = sha256(&self.prefix)
+            .map_err(|_error| "could not derive the metadata cache namespace".to_owned())?;
+        let mut namespace = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(namespace, "{byte:02x}");
+        }
+        Ok(namespace)
+    }
+
     /// The key for one request, or `None` when it must not be cached.
     ///
     /// `generation` is the outbound credential's, and `None` when it has no
     /// reliable one.
-    pub(crate) fn derive(&self, bag: &AttributeBag, generation: Option<u64>) -> Option<CacheKey> {
+    pub(crate) fn derive(
+        &self,
+        bag: &AttributeBag,
+        generation: Option<u64>,
+        shared_hmac_secret: Option<&str>,
+        credential_value: Option<&str>,
+    ) -> Option<CacheKey> {
+        let secret = match &self.shared_hmac_secret {
+            Some(_) => shared_hmac_secret?.as_bytes(),
+            None => self.secret.as_slice(),
+        };
         let mut encoder = Encoder(Zeroizing::new(self.prefix.clone()));
         encoder.dimension(&self.principal, bag)?;
         encoder.dimension(&self.tenant, bag)?;
         if self.credential_scoped {
             encoder.bytes(&generation?.to_be_bytes());
+            if self.shared_hmac_secret.is_some() {
+                let credential = credential_value?;
+                encoder.bytes(&hmac_sha256(secret, credential.as_bytes()).ok()?);
+            }
         } else {
             encoder.bytes(&[]);
         }
@@ -97,7 +150,7 @@ impl KeySpec {
             encoder.bytes(attribute.as_bytes());
             encoder.value(bag.get(attribute)?)?;
         }
-        hmac_sha256(self.secret, &encoder.0).ok().map(CacheKey)
+        hmac_sha256(secret, &encoder.0).ok().map(CacheKey)
     }
 }
 
@@ -326,6 +379,89 @@ mod tests {
         ] {
             let key = fixture.derive().expect("a key");
             assert!(key != reference, "{name} must partition the cache");
+        }
+    }
+
+    #[test]
+    fn shared_keys_partition_on_generation_and_credential_material() {
+        let shared = || {
+            Fixture::default()
+                .cache(json!({
+                    "store": {
+                        "kind": "valkey",
+                        "endpoint": "localhost:6379",
+                        "hmac_secret": "metadata-cache-hmac"
+                    }
+                }))
+                .capability("read_secret:metadata-cache-hmac")
+        };
+        let derive = |fixture: Fixture, hmac: &str, credential: &str| {
+            let mut bag = AttributeBag::new();
+            for (name, value) in &fixture.attributes {
+                bag.set(name, value.clone());
+            }
+            fixture.compile().expect("shared cache compiles").derive(
+                &bag,
+                fixture.generation,
+                Some(hmac),
+                Some(credential),
+            )
+        };
+
+        let key =
+            derive(shared(), "stable-cache-key", "source-token-v1").expect("complete shared key");
+        assert!(
+            derive(shared(), "stable-cache-key", "source-token-v1") == Some(key),
+            "separate processes with equal inputs derive the same shared key"
+        );
+        for (name, fixture, hmac, credential) in [
+            (
+                "HMAC secret",
+                shared(),
+                "rotated-cache-key",
+                "source-token-v1",
+            ),
+            (
+                "credential",
+                shared(),
+                "stable-cache-key",
+                "source-token-v2",
+            ),
+            (
+                "generation",
+                shared().generation(Some(1)),
+                "stable-cache-key",
+                "source-token-v1",
+            ),
+        ] {
+            let changed = derive(fixture, hmac, credential)
+                .expect("each valid rotation case derives a cache key");
+            assert!(changed != key, "{name} changes the shared key");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "valkey")]
+    fn shared_namespaces_partition_on_instance_and_configuration() {
+        let namespace = Fixture::default()
+            .compile()
+            .expect("base key spec")
+            .shared_namespace()
+            .expect("base namespace");
+        for fixture in [
+            Fixture::default().instance("another"),
+            Fixture::default().timeout(1_400),
+            Fixture::default().capability("read_headers"),
+        ] {
+            assert_ne!(
+                fixture
+                    .compile()
+                    .expect("key spec")
+                    .shared_namespace()
+                    .expect("namespace"),
+                namespace,
+                "instance, config, and capabilities are isolated"
+            );
         }
     }
 
@@ -689,7 +825,7 @@ mod tests {
             }
             self.compile()
                 .expect("compiles")
-                .derive(&bag, self.generation)
+                .derive(&bag, self.generation, None, None)
         }
     }
 }

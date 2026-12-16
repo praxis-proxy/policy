@@ -11,9 +11,14 @@
 //! [`Fixture::live`] and [`Targets::rewrite`], rather than keeping a second
 //! set of documents.
 
+use praxis_policy_core::assertions::CredentialReference;
+use praxis_policy_core::credential_plan::{CredentialSelector, CredentialStrategy};
+use praxis_policy_core::http::HeaderMap;
 use praxis_policy_core::http_testing::FakeTransport;
 
+use crate::idp::Persona;
 use crate::live::Targets;
+use crate::secrets::Planted;
 
 /// One demo policy, named by the PDP its `search_repos` route consults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +99,107 @@ pub fn vault(transport: FakeTransport, api_key: &str) -> FakeTransport {
             200,
             &kv.to_string(),
         )
+}
+
+/// A policy binding a routed provider credential from Vault. `get_directory`
+/// narrows it to the caller's fetched subscription.
+pub const ROUTED_CREDENTIAL: &str =
+    include_str!("../../integration/fixtures/routed-credential.yaml");
+
+/// The provider keys behind [`ROUTED_CREDENTIAL`], and the subscriptions that
+/// name them.
+#[derive(Debug, Clone)]
+pub struct ProviderKeys {
+    /// The `anthropic` secret.
+    pub anthropic: &'static str,
+    /// The `openai_team_a` secret.
+    pub team_a: &'static str,
+    /// The `openai_team_b` secret.
+    pub team_b: &'static str,
+}
+
+impl ProviderKeys {
+    /// Distinct keys, recognizable wherever they turn up.
+    pub const PLANTED: Self = Self {
+        anthropic: "sk-ant-5d41402abc4b",
+        team_a: "sk-team-a-7b52009b64fd",
+        team_b: "sk-team-b-0a2a0b52e9c1",
+    };
+
+    /// Every key, planted.
+    #[must_use]
+    pub fn planted(&self) -> Planted {
+        let mut planted = Planted::new();
+        planted.plant("anthropic key", self.anthropic);
+        planted.plant("team A key", self.team_a);
+        planted.plant("team B key", self.team_b);
+        planted
+    }
+
+    /// Script the Vault that holds these keys, and a subscription service that
+    /// answers each caller in `subscriptions` with the secrets beside them.
+    ///
+    /// # Panics
+    ///
+    /// Never: the scripted header is valid.
+    #[must_use]
+    pub fn install(
+        &self,
+        transport: FakeTransport,
+        subscriptions: &[(Persona, &[&str])],
+    ) -> FakeTransport {
+        let kv = |field: &str, key: &str| {
+            serde_json::json!({ "data": { "data": { field: key } } }).to_string()
+        };
+        let transport = transport
+            .json(
+                "https://vault.test/v1/auth/approle/login",
+                200,
+                r#"{"auth":{"client_token":"hvs.ppe-tests","lease_duration":3600,"renewable":true}}"#,
+            )
+            .json("/team-a/openai-provider", 200, &kv("token", self.team_a))
+            .json("/team-b/openai-provider", 200, &kv("token", self.team_b))
+            .json("/anthropic-provider", 200, &kv("api-key", self.anthropic));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/json".parse().expect("a header value"),
+        );
+        subscriptions
+            .iter()
+            .fold(transport, |transport, (caller, secrets)| {
+                transport.respond(
+                    &format!("/v1/subscribers/{}", caller.sub()),
+                    200,
+                    &serde_json::json!({ "credentials": secrets }).to_string(),
+                    headers.clone(),
+                )
+            })
+    }
+}
+
+/// A router's choice of the OpenAI candidate in [`ROUTED_CREDENTIAL`].
+///
+/// # Panics
+///
+/// Never: the reference is valid.
+#[must_use]
+pub fn routed_to_openai() -> CredentialSelector {
+    let reference = CredentialReference::kubernetes_secret("openai-provider", "grid", "token")
+        .expect("a valid reference");
+    CredentialSelector::credential(reference, CredentialStrategy::Bearer, "openai")
+}
+
+/// A router's choice of the Anthropic candidate in [`ROUTED_CREDENTIAL`].
+///
+/// # Panics
+///
+/// Never: the reference is valid.
+#[must_use]
+pub fn routed_to_anthropic() -> CredentialSelector {
+    let reference = CredentialReference::kubernetes_secret("anthropic-provider", "grid", "api-key")
+        .expect("a valid reference");
+    CredentialSelector::credential(reference, CredentialStrategy::ApiKey, "anthropic")
 }
 
 /// The `timeout_ms` of the introspection checker in [`revocation`].

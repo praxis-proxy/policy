@@ -85,6 +85,7 @@ use praxis_policy_core::cmf::constants::{
 use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
+use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
@@ -521,6 +522,12 @@ fn revocation_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
     step_list_names(yaml, "revocation")
 }
 
+/// The plugin names a `credential_bind:` block on a section lists, read the way
+/// `authentication:` is.
+fn credential_bind_step_names(yaml: &serde_yaml::Value) -> Vec<String> {
+    step_list_names(yaml, "credential_bind")
+}
+
 /// The raw steps of a step-list block under `key`, in either shape.
 fn step_list_items<'y>(yaml: &'y serde_yaml::Value, key: &str) -> &'y [serde_yaml::Value] {
     let Some(block) = yaml.get(key) else {
@@ -563,12 +570,22 @@ fn is_revocation_hook(hook: &str) -> bool {
     hook == HOOK_REVOCATION_CHECK
 }
 
+/// Whether `hook` is the credential-bind hook.
+fn is_credential_bind_hook(hook: &str) -> bool {
+    hook == HOOK_CREDENTIAL_BIND
+}
+
 /// The step-list blocks whose plugins run at hooks no policy step installs
 /// under: the block's key, how an error names its hooks, and which hooks it
 /// owns.
-const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 2] = [
+const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 3] = [
     ("rate_limits", "rate-limit", is_rate_limit_hook),
     ("revocation", "revocation", is_revocation_hook),
+    (
+        "credential_bind",
+        "credential-bind",
+        is_credential_bind_hook,
+    ),
 ];
 
 /// Read-only baseline for APL predicates: enough to make
@@ -710,7 +727,7 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Tally the plugins a `rate_limits:` or `revocation:` block names, under
+    /// Tally the plugins one [`STEP_LIST_HOOK_FAMILIES`] block names, under
     /// the hooks of that block's family each declares. Those hooks are reached
     /// from the block, and no policy step installs under them.
     fn record_step_list_names(&self, names: &[String], owns_hook: fn(&str) -> bool) {
@@ -739,10 +756,9 @@ impl AplConfigVisitor {
         }
     }
 
-    /// Refuse a `run(name)` step naming a plugin whose only hooks are rate-limit
-    /// hooks, or only the revocation hook. A policy step cannot dispatch one:
-    /// the plugin runs from its `rate_limits:` or `revocation:` block or not at
-    /// all.
+    /// Refuse a `run(name)` step naming a plugin whose only hooks belong to one
+    /// of [`STEP_LIST_HOOK_FAMILIES`]. A policy step cannot dispatch one: the
+    /// plugin runs from that family's block or not at all.
     fn reject_step_list_only_runs(
         &self,
         source: &str,
@@ -773,12 +789,13 @@ impl AplConfigVisitor {
         Ok(())
     }
 
-    /// Tally a section's structural lists: `authentication:`, `rate_limits:`
-    /// and `revocation:`.
+    /// Tally a section's structural lists: `authentication:`, `rate_limits:`,
+    /// `revocation:` and `credential_bind:`.
     fn record_structural_names(&self, yaml: &serde_yaml::Value) {
         self.record_authentication_names(&authentication_step_names(yaml));
         self.record_step_list_names(&rate_limit_step_names(yaml), is_rate_limit_hook);
         self.record_step_list_names(&revocation_step_names(yaml), is_revocation_hook);
+        self.record_step_list_names(&credential_bind_step_names(yaml), is_credential_bind_hook);
     }
 
     /// In policy dispatch, reject unreachable plugins and warn about unused hooks.
@@ -887,28 +904,16 @@ impl ConfigVisitor for AplConfigVisitor {
             )?;
         }
 
-        if let Some(defaults) = global
-            .get("defaults")
-            .and_then(serde_yaml::Value::as_mapping)
-        {
-            for (entity, section) in defaults {
-                let Some(entity) = entity.as_str() else {
-                    continue;
-                };
-                let default_assertions = assertions_block(section)?;
-                if global_assertions.is_none() && default_assertions.is_none() {
-                    continue;
-                }
-                let assertions = [global_assertions.as_ref(), default_assertions.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                validate_assertion_fetch_reachability(
-                    &format!("global.defaults.{entity} catch-all"),
-                    &assertions,
-                    &global_compiled,
-                )?;
-            }
+        for (entity, default_assertions) in default_assertion_layers(global)? {
+            let assertions = global_assertions
+                .iter()
+                .chain(std::iter::once(&default_assertions))
+                .collect::<Vec<_>>();
+            validate_assertion_fetch_reachability(
+                &format!("global.defaults.{entity} catch-all"),
+                &assertions,
+                &global_compiled,
+            )?;
         }
         Ok(())
     }
@@ -1037,7 +1042,29 @@ impl ConfigVisitor for AplConfigVisitor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .plugin_registry
             .clone();
-        validate_metadata_fetch_sources("global", &compiled, &plugin_registry, mgr)?;
+        let assertion_layers = global_assertions.iter().collect::<Vec<_>>();
+        validate_metadata_fetch_sources(
+            "global",
+            &compiled,
+            &assertion_layers,
+            &plugin_registry,
+            mgr,
+        )?;
+        // An unrouted request also carries its entity's default assertions,
+        // so each default layer is checked against the global fetches too.
+        for (entity, default_assertions) in default_assertion_layers(yaml)? {
+            let layers = global_assertions
+                .iter()
+                .chain(std::iter::once(&default_assertions))
+                .collect::<Vec<_>>();
+            validate_metadata_fetch_sources(
+                &format!("global.defaults.{entity} catch-all"),
+                &compiled,
+                &layers,
+                &plugin_registry,
+                mgr,
+            )?;
+        }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
@@ -1224,6 +1251,14 @@ impl ConfigVisitor for AplConfigVisitor {
             let names: Vec<String> = revocation.steps.iter().map(|s| s.name.clone()).collect();
             self.record_step_list_names(&names, is_revocation_hook);
         }
+        if let Some(credential_bind) = parsed.credential_bind.as_ref() {
+            let names: Vec<String> = credential_bind
+                .steps
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            self.record_step_list_names(&names, is_credential_bind_hook);
+        }
 
         // Extract the route's APL block (if any) and the entity identity
         // we need for annotate_route. A route without an APL block AND
@@ -1351,6 +1386,18 @@ impl ConfigVisitor for AplConfigVisitor {
             }
             let assertion_layer_refs: Vec<&AssertionsConfig> = assertion_layers.iter().collect();
             validate_assertion_fetch_reachability(&route_key, &assertion_layer_refs, &effective)?;
+            let unreachable = credentials_outside_allow(&assertion_layer_refs, &effective);
+            if !unreachable.is_empty() {
+                tracing::warn!(
+                    alarm = "restrict_credentials_outside_allow",
+                    route = %route_key,
+                    names = ?unreachable,
+                    "this route's `restrict.allow_credentials` names credentials no \
+                     `credential.allow` on the route lists, so they can never be selected, and a \
+                     provider that needs a credential refuses a request narrowed to them with \
+                     `credential.reference_not_allowed`. Check the names for a typo",
+                );
+            }
 
             // Load-time lint, once per route: flag any APL `plugins:`
             // override declared for a plugin that no policy / delegate step
@@ -1456,7 +1503,13 @@ impl ConfigVisitor for AplConfigVisitor {
                 )
                 .into());
             }
-            validate_metadata_fetch_sources(&route_key, &effective, plugin_registry.as_ref(), mgr)?;
+            validate_metadata_fetch_sources(
+                &route_key,
+                &effective,
+                &assertion_layer_refs,
+                plugin_registry.as_ref(),
+                mgr,
+            )?;
             // Each half installs only when the effective route declares steps
             // for it, the way the global catch-all already decides.
             let installs_pre = declares_pre_phase(&effective);
@@ -1582,6 +1635,33 @@ fn validate_assertion_fetch_reachability(
     Ok(())
 }
 
+/// The literal `restrict.allow_credentials` names that no layer's
+/// `credential.allow` lists.
+///
+/// The route's allowed set is a subset of the union read here, so a name
+/// reported is never selectable. A name in the union may still fall outside
+/// the narrowed set; the request is then refused at runtime, not warned about.
+fn credentials_outside_allow(
+    layers: &[&AssertionsConfig],
+    effective: &CompiledRoute,
+) -> Vec<String> {
+    let literals = effective.literal_credential_names();
+    if literals.is_empty() {
+        return Vec::new();
+    }
+    let allowed: HashSet<&str> = layers
+        .iter()
+        .filter_map(|assertions| Direction::Request.block_of(assertions))
+        .filter_map(|block| block.credential.as_ref()?.allow.as_ref())
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    literals
+        .into_iter()
+        .filter(|name| !allowed.contains(name.as_str()))
+        .collect()
+}
+
 /// Resolve the header layering needed for fetch reachability validation.
 fn effective_assertion_headers(
     layers: &[&AssertionsConfig],
@@ -1607,6 +1687,25 @@ fn effective_assertion_headers(
         }
     }
     headers
+}
+
+/// The `assertions` block of each `global.defaults.<entity>` that has one.
+fn default_assertion_layers(
+    global: &serde_yaml::Value,
+) -> Result<Vec<(String, AssertionsConfig)>, VisitorError> {
+    let Some(defaults) = global
+        .get("defaults")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut layers = Vec::new();
+    for (entity, section) in defaults {
+        if let (Some(entity), Some(assertions)) = (entity.as_str(), assertions_block(section)?) {
+            layers.push((entity.to_owned(), assertions));
+        }
+    }
+    Ok(layers)
 }
 
 /// Read the assertions block already validated by the core config loader.
@@ -1700,6 +1799,10 @@ fn install_handler(
     // way it emits taints. No other plugin can overwrite or drop it without
     // this capability. See `praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT`.
     capabilities.insert(praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT.to_owned());
+    if phase == Phase::Pre {
+        capabilities
+            .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
+    }
 
     let plugin_config = PluginConfig {
         name: format!(
@@ -1891,6 +1994,7 @@ fn on_error_to_string(on_err: &praxis_policy_core::plugin::OnError) -> String {
 fn validate_metadata_fetch_sources(
     location: &str,
     route: &CompiledRoute,
+    assertions: &[&AssertionsConfig],
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Result<(), VisitorError> {
@@ -1906,6 +2010,7 @@ fn validate_metadata_fetch_sources(
             )
             .into());
         };
+        validate_metadata_projection_reads(location, route, assertions, &name, &effective)?;
         let on_error = effective.on_error.unwrap_or("fail");
         if !on_error.eq_ignore_ascii_case("fail") && !on_error.eq_ignore_ascii_case("ignore") {
             return Err(format!(
@@ -1937,6 +2042,87 @@ fn validate_metadata_fetch_sources(
             return Err(format!(
                 "{location}: metadata source `{name}` uses mode `{mode}`; fetch sources must use \
                  `sequential` so their AcquiredFacts result can be awaited and published"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata_projection_reads(
+    location: &str,
+    route: &CompiledRoute,
+    assertions: &[&AssertionsConfig],
+    name: &str,
+    plugin: &EffectivePlugin<'_>,
+) -> Result<(), VisitorError> {
+    if plugin.kind != "metadata/http" {
+        return Ok(());
+    }
+    let Some(projection) = plugin
+        .config
+        .and_then(|config| config.get("response"))
+        .and_then(|response| response.get("projection"))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return Ok(());
+    };
+    let selected: Vec<&str> = projection
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("metadata.{name}.");
+    let instance_prefix = prefix.trim_end_matches('.');
+    let apl = crate::dispatch_plan::metadata_read_paths(route)
+        .into_iter()
+        .map(|reference| (reference, false));
+    let mut asserted = Vec::new();
+    for direction in [Direction::Request, Direction::Response] {
+        for header in effective_assertion_headers(assertions, direction) {
+            match &header.source {
+                AuthoredSource::From(path) => asserted.push((path.clone(), true)),
+                AuthoredSource::Members(members) => {
+                    asserted.extend(members.values().map(|path| (path.clone(), true)));
+                },
+            }
+        }
+    }
+    for (reference, literal) in apl.chain(asserted) {
+        if reference == "metadata" || reference == instance_prefix {
+            return Err(format!(
+                "{location}: metadata source `{name}` is projected, but policy reads the whole metadata record"
+            )
+            .into());
+        }
+        let Some(path) = reference.strip_prefix(&prefix) else {
+            continue;
+        };
+        // An assertion source path is split on `.` alone, so `[` is part of a
+        // literal key there; in APL it opens a computed subscript.
+        if path.starts_with('$') || path.is_empty() || (!literal && path.contains('[')) {
+            continue;
+        }
+        let pointer = format!(
+            "/{}",
+            path.split('.')
+                .map(|segment| segment.replace('~', "~0").replace('/', "~1"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let covered = selected
+            .iter()
+            .any(|selected| pointer == *selected || pointer.starts_with(&format!("{selected}/")));
+        if !covered {
+            let hint = if path == "value" || path.starts_with("value.") {
+                "; an array or scalar response is projected with pointers under `/value`"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "{location}: metadata source `{name}` projects no value for policy read `{reference}`{hint}"
             )
             .into());
         }
@@ -2066,14 +2252,17 @@ mod tests {
         ENTITY_TOOL, HOOK_CMF_TOOL_PRE_INVOKE, HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, PluginConfig,
         PluginRouteRef, PolicyEngine, RouteEntry, apl_subblock, declares_post_phase,
         declares_pre_phase, displaced_plugin_chain, response_subblock,
+        validate_metadata_projection_reads,
     };
     use crate::pdp_factory::{PdpFactory, PdpHostServices};
     use crate::session_store::MemorySessionStore;
     use praxis_policy_apl_core::attributes::AttributeBag;
     use praxis_policy_apl_core::evaluator::Decision;
     use praxis_policy_apl_core::pipeline::{FieldRule, Pipeline, Stage, TypeCheck};
+    use praxis_policy_apl_core::plugin_decl::{CapsView, EffectivePlugin};
     use praxis_policy_apl_core::rules::{CompiledRoute, Effect};
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
+    use praxis_policy_core::assertions::AssertionsConfig;
     use praxis_policy_core::cmf::enums::Role;
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
     use praxis_policy_core::config::{HttpSelector, Pattern, StringOrList};
@@ -2123,6 +2312,114 @@ mod tests {
             },
             source: "test".to_owned(),
         }
+    }
+
+    #[test]
+    fn projected_metadata_is_checked_against_effective_assertion_sources() {
+        let plugin_config = yaml("response:\n  projection: [/active]\n");
+        let hooks = Vec::new();
+        let capabilities = Vec::new();
+        let plugin = EffectivePlugin {
+            name: "account_status",
+            kind: "metadata/http",
+            hooks: &hooks,
+            capabilities: CapsView::Global(&capabilities),
+            config: Some(&plugin_config),
+            on_error: None,
+        };
+        let route = CompiledRoute::new("tool:check_account");
+
+        for source in [
+            "from: metadata.account_status.plan",
+            "members: {plan: metadata.account_status.plan}",
+        ] {
+            let assertions: AssertionsConfig = serde_yaml::from_str(&format!(
+                "request:\n  headers:\n    - name: x-account-plan\n      {source}\n"
+            ))
+            .expect("valid assertion source");
+            let error = validate_metadata_projection_reads(
+                "tool:check_account",
+                &route,
+                &[&assertions],
+                "account_status",
+                &plugin,
+            )
+            .expect_err("assertion reads outside the response projection fail at load");
+            assert!(
+                error.to_string().contains("metadata.account_status.plan"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn assertion_sources_are_literal_paths_for_projection_checks() {
+        let check = |projection: &str, source: &str| {
+            let plugin_config = yaml(&format!("response:\n  projection: {projection}\n"));
+            let hooks = Vec::new();
+            let capabilities = Vec::new();
+            let plugin = EffectivePlugin {
+                name: "account_status",
+                kind: "metadata/http",
+                hooks: &hooks,
+                capabilities: CapsView::Global(&capabilities),
+                config: Some(&plugin_config),
+                on_error: None,
+            };
+            let assertions: AssertionsConfig = serde_yaml::from_str(&format!(
+                "request:\n  headers:\n    - name: x-account-flag\n      from: {source}\n"
+            ))
+            .expect("valid assertion source");
+            validate_metadata_projection_reads(
+                "tool:check_account",
+                &CompiledRoute::new("tool:check_account"),
+                &[&assertions],
+                "account_status",
+                &plugin,
+            )
+        };
+
+        check(
+            "[\"/flags[metadata]\"]",
+            "\"metadata.account_status.flags[metadata]\"",
+        )
+        .expect("a bracketed assertion key is a literal key the projection covers");
+        let error = check("[/active]", "\"metadata.account_status.flags[x]\"")
+            .expect_err("an uncovered bracketed assertion key fails at load");
+        assert!(
+            error
+                .to_string()
+                .contains("metadata.account_status.flags[x]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_uncovered_value_read_points_at_value_pointers() {
+        let plugin_config = yaml("response:\n  projection: [/1/name]\n");
+        let hooks = Vec::new();
+        let capabilities = Vec::new();
+        let plugin = EffectivePlugin {
+            name: "accounts",
+            kind: "metadata/http",
+            hooks: &hooks,
+            capabilities: CapsView::Global(&capabilities),
+            config: Some(&plugin_config),
+            on_error: None,
+        };
+        let assertions: AssertionsConfig = serde_yaml::from_str(
+            "request:\n  headers:\n    - name: x-name\n      from: metadata.accounts.value.1.name\n",
+        )
+        .expect("valid assertion source");
+        let error = validate_metadata_projection_reads(
+            "tool:list_accounts",
+            &CompiledRoute::new("tool:list_accounts"),
+            &[&assertions],
+            "accounts",
+            &plugin,
+        )
+        .expect_err("`/1/name` does not cover `value.1.name`");
+        assert!(error.to_string().contains("under `/value`"), "{error}");
     }
 
     #[test]
@@ -2401,6 +2698,55 @@ mod tests {
             apl_subblock(&v).is_none(),
             "`apl:` is no longer a key the block is built from"
         );
+    }
+
+    /// Assertions layers as `global` and the route would write them.
+    fn credential_layers() -> Vec<super::AssertionsConfig> {
+        let global = "request:\n  credential:\n    mapping:\n      - ref: { kubernetes_secret: \
+                      { name: openai-provider, namespace: grid, key: token } }\n        secret: \
+                      openai_default\n        clusters: [openai]\n        present: bearer\n";
+        let route = "request:\n  credential: { allow: [openai_default, openai_daybreak] }\n";
+        [global, route]
+            .into_iter()
+            .map(|text| serde_yaml::from_str(text).expect("an assertions block"))
+            .collect()
+    }
+
+    fn narrowing(steps: &str) -> CompiledRoute {
+        let block = yaml(&format!("authorization:\n  pre_invocation:\n{steps}"));
+        super::compile_policy_block_value("test", &block).expect("compiles")
+    }
+
+    /// A literal name no `allow:` lists is reported; listed names and
+    /// references are not.
+    #[test]
+    fn a_literal_credential_outside_every_allow_is_reported() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let route = narrowing(
+            "    - restrict: { allow_credentials: [openai_default, openai_daybrake] }\n\
+             \x20   - restrict: { allow_credentials: metadata.entitlement.alias }\n",
+        );
+
+        let outside = super::credentials_outside_allow(&refs, &route);
+
+        assert_eq!(outside, ["openai_daybrake"]);
+    }
+
+    /// Nested under `when:`, a literal is still read; a route with no literal
+    /// set reports nothing.
+    #[test]
+    fn credential_literals_are_read_through_nesting() {
+        let layers = credential_layers();
+        let refs: Vec<&super::AssertionsConfig> = layers.iter().collect();
+        let nested = narrowing(
+            "    - when: \"subject.id == 'a'\"\n      do:\n        - restrict: { \
+             allow_credentials: [openai_daybreak, nope] }\n",
+        );
+        let plain = narrowing("    - allow\n");
+
+        assert_eq!(super::credentials_outside_allow(&refs, &nested), ["nope"]);
+        assert!(super::credentials_outside_allow(&refs, &plain).is_empty());
     }
 
     #[test]

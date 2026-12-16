@@ -301,6 +301,7 @@ fn fully_populated() -> Extensions {
         // The request body reaches PDPs through structured input; raw
         // credentials reach plugins through payloads.
         candidate_constraint: None,
+        credential_constraint: None,
         raw_credentials: None,
         http_write_token: None,
         labels_write_token: None,

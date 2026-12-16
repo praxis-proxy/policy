@@ -329,6 +329,9 @@ pub fn filter_extensions(extensions: &Extensions, capabilities: &HashSet<String>
         // plugin's `merge_owned` from clobbering it back to `None`.
         // Capability-gating the write is future work.
         candidate_constraint: extensions.candidate_constraint.clone(),
+        // Visible for the same reason: a hidden slot would come back empty
+        // and read as a removal.
+        credential_constraint: extensions.credential_constraint.clone(),
         ..Default::default()
     };
 

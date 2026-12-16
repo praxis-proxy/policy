@@ -7,7 +7,12 @@
 //! Eve does not. Each case reshapes the upstream record so the SSN sits
 //! under an explicitly configured field path.
 
-use praxis_policy_test_utils::fixtures::Fixture;
+use praxis_policy_core::assertions::effective_policy;
+use praxis_policy_core::config::parse_config;
+use praxis_policy_core::http_testing::FakeTransport;
+use praxis_policy_test_utils::fixtures::{
+    Fixture, ProviderKeys, ROUTED_CREDENTIAL, routed_to_anthropic, routed_to_openai,
+};
 use praxis_policy_test_utils::host::{Call, Outcome, RefHost, Stage};
 use praxis_policy_test_utils::idp::Persona;
 use praxis_policy_test_utils::secrets::Planted;
@@ -169,4 +174,36 @@ async fn a_fresh_session_id_starts_without_the_taint() {
     let out = host.call(call).await;
     assert!(out.allowed(), "{:?}", out.violation);
     out.assert_no_leaks(&planted);
+}
+
+/// A provider key reaches the upstream and nothing else: not a log or audit
+/// record, a denial, the bind's own record, or the effective policy.
+#[tokio::test]
+async fn a_routed_provider_key_reaches_only_the_upstream() {
+    let keys = ProviderKeys::PLANTED;
+    let host = RefHost::builder()
+        .transport(keys.install(FakeTransport::new(), &[(Persona::Bob, &["openai_team_a"])]))
+        .start(ROUTED_CREDENTIAL)
+        .await
+        .expect("the routed credential fixture starts");
+
+    for (routing, bound) in [(routed_to_openai(), true), (routed_to_anthropic(), false)] {
+        let call = Call::new(Persona::Bob, "get_directory").routed(routing);
+        let mut planted = planted_for(&call);
+        planted.extend(&keys.planted());
+        let out = host.call(call).await;
+        assert_eq!(out.allowed(), bound, "{:?}", out.violation);
+        assert!(out.credential_audit.is_some(), "the bind is recorded");
+        assert_eq!(out.events.audit_records().len(), 1, "the call is audited");
+        out.assert_no_leaks(&planted);
+    }
+
+    let config = parse_config(ROUTED_CREDENTIAL).expect("the fixture parses");
+    let artifact = effective_policy(&config);
+    assert!(
+        artifact.contains("openai_team_a"),
+        "the artifact names the secret"
+    );
+    keys.planted()
+        .assert_absent("the effective policy", &artifact);
 }

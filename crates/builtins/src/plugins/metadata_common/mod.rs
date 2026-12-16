@@ -14,9 +14,10 @@ use praxis_policy_core::extensions::{AcquiredFacts, MetadataCacheDisposition};
 use praxis_policy_core::metadata_callout::{
     CalloutObserver, MetadataCalloutAuditEvent, MetadataCalloutErrorCode,
 };
+use serde::{Deserialize, Serialize};
 
 /// Structure observed in a response, without its values.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ResponseCounts {
     pub(crate) nodes: u32,
     pub(crate) rejected_keys: u32,
@@ -43,6 +44,7 @@ pub(crate) struct CalloutFailure {
     credential_refused: bool,
     status: Option<u16>,
     transient_source_failure: bool,
+    cache_disposition: Option<MetadataCacheDisposition>,
     breaker_transition:
         Option<praxis_policy_core::metadata_callout::MetadataCircuitBreakerTransition>,
     attempts: u32,
@@ -62,6 +64,7 @@ impl CalloutFailure {
                 code,
                 MetadataCalloutErrorCode::Timeout | MetadataCalloutErrorCode::UpstreamError
             ),
+            cache_disposition: None,
             breaker_transition: None,
             attempts: 0,
         }
@@ -101,6 +104,18 @@ impl CalloutFailure {
     pub(crate) const fn with_counts(mut self, counts: ResponseCounts) -> Self {
         self.counts = counts;
         self
+    }
+
+    pub(crate) const fn with_cache_disposition(
+        mut self,
+        disposition: MetadataCacheDisposition,
+    ) -> Self {
+        self.cache_disposition = Some(disposition);
+        self
+    }
+
+    pub(crate) const fn cache_disposition(&self) -> Option<MetadataCacheDisposition> {
+        self.cache_disposition
     }
 
     pub(crate) const fn counts(&self) -> ResponseCounts {

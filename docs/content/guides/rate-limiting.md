@@ -6,18 +6,21 @@ builtin factories with `praxis_policy::install_builtins`. The plugin is
 excluded from the `builtins` feature, so enable it by name even if you use
 `builtins`. It runs with the default `dispatch: policy` mode.
 
-Each instance runs at one hook. Use `ratelimit.pre_identity` for an edge
-limit that runs before token verification. Use `ratelimit.post_identity` for
-limits keyed on a resolved subject or claim. Use `ratelimit.llm_input` for
-limits keyed on the resolved model identifier, placed only on `llm:` routes
-or under `global`. A route's `rate_limits:` list selects the plugins; the
-plugin's `hooks:` selects its stage.
+For request accounting, each instance runs at one hook. Use
+`ratelimit.pre_identity` for an edge limit that runs before token verification.
+Use `ratelimit.post_identity` for limits keyed on a resolved subject or claim.
+Use `ratelimit.llm_input` for limits keyed on the resolved model identifier.
+A route's `rate_limits:` list selects the plugins; the plugin's `hooks:`
+selects its stage. Token accounting requires both
+`ratelimit.llm_input` and `ratelimit.llm_output` for budget checks and usage
+reports.
 
 | Hook | Common inputs |
 | --- | --- |
 | Pre-identity | request line, client address, request headers |
 | Post-identity | those plus resolved identity attributes |
 | LLM input | those plus `llm.model.id` and other LLM-input attributes |
+| LLM output | reported token usage and the saved input counter context |
 
 The post-identity and LLM-input attributes include `subject.*`, `claim.*`,
 `role.*`, `perm.*`, `team.*`, `client.*`, `caller_workload.*`,
@@ -165,6 +168,68 @@ routes:
 `cmf.llm_input`, `cmf.llm_output`, or any other non-rate-limit hook; a
 limiter on `cmf.*` hooks is rejected at load.
 
+## Token-denominated rate limiting
+
+Count LLM token usage instead of requests. Declare both hooks and set `unit: tokens` with a fallback for missing usage:
+
+```yaml
+plugins:
+  - name: token-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config:
+      namespace: llm-tokens
+      unit: tokens
+      missing_usage_charge: 100
+      bindings:
+        subject_id: subject.id
+      limits:
+        - max: 100000
+          seconds: 3600
+          variables: [subject_id]
+routes:
+  - llm: "*"
+    rate_limits: [token-limit]
+```
+
+`unit` defaults to `requests`. A mismatch fails at load: both LLM hooks require
+`unit: tokens`, and `unit: tokens` requires both hooks. `missing_usage_charge` is
+required with `unit: tokens` and rejected with `unit: requests`. It must be an
+integer from 1 through 4,294,967,295 (`u32::MAX`), matching the range of reported
+token counts; a larger value fails configuration loading. This bound prevents a
+few large fallback reports from wrapping Limitador's in-memory counter. When
+`CompletionExtension.tokens` is absent or `total_tokens` is zero, the report
+charges the fallback and logs a warning once per interval.
+
+`ratelimit.llm_input` and `ratelimit.llm_output` together are valid on `llm:` routes, `global`, `global.defaults.llm`, or any group joined by an `llm:` route. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
+
+### Settlement lifecycle
+
+| Situation | Host dispatches `llm_output` | Counter outcome |
+| --- | --- | --- |
+| Normal completion with `total_tokens` | yes | charge `total_tokens` |
+| Completion without usage or zero | yes | charge `missing_usage_charge`, warn |
+| Response policy denies after generation | yes | charge usage |
+| Stream or cancel after response start | yes, if response phase reached | charge usage |
+| Upstream failure before generation | no | unchanged |
+| Denied `llm_input` or pre-model policy deny | no | unchanged |
+| Client disconnect before callback or stream ends without callback | no | uncharged gap, documented |
+
+A second `llm_output` for the same request finds no context, logs an accounting error and leaves the counter unchanged.
+
+### Host dispatch contract
+
+Reporting happens at `ratelimit.llm_output`. The host must dispatch it whenever the response phase ran, even when `cmf.llm_output` later denies or when token usage is unavailable; the handler charges `missing_usage_charge` when `CompletionExtension.tokens` is absent. It must skip it when the model never ran. For streams, disconnects, or cancels, dispatch only if the response phase was reached. It must carry the same `MetaExtension` (entity `llm`, model name) as `llm_input`; without that routing metadata the engine denies with `UnidentifiedRequest`. It must also pass `CompletionExtension.tokens` when available, plus the `PluginContextTable` from the `llm_input` dispatch into the `llm_output` dispatch; a report without prior context is logged as an accounting error and charges nothing. An SSE completion that ends without the callback, or a disconnect before it, goes uncharged.
+
+### Budget is best-effort
+
+`max` is not a hard ceiling. `ratelimit.llm_input` checks what is already committed, not what is in flight, with `delta: 1`. A single large completion can push the counter past `max`, and concurrent requests can all get through at once.
+
+The reservation system in #404 helps limit overshoot, but it cannot eliminate it. Checks run in the request phase and reports run in the response phase, so some overshoot is inherent.
+
+**Example: `max: 100_000` / `60s`:** 99,999 tokens already committed, the next `llm_input` passes. The model returns 8,000 tokens, `llm_output` reports them, and the window ends at **107,999**.
+
 ## Conditions, bindings, and counter keys
 
 `bindings` maps flat CEL names to string-valued PPE attributes. If omitted,
@@ -198,8 +263,8 @@ attributes; bind PPE attributes explicitly.
 
 `rate_limits:` is accepted at `global`, `global.defaults.<entity>`, groups,
 and routes. The engine combines those layers in that order. One list feeds
-both rate-limit hooks, and each plugin runs at the hook it declares.
-The list and `replace_inherited` forms match `authentication:`; see
+all four rate-limit hooks, and each plugin runs at each applicable hook it
+declares. The list and `replace_inherited` forms match `authentication:`; see
 [Configuration](../reference/configuration.md#rate-limits) for the full syntax.
 
 A step's `config:` must be a mapping. The engine merges it key by key over
@@ -211,8 +276,10 @@ base limiter and the override run. Listing the same base limiter twice
 without an override still runs it once per request; the load raises
 `rate_limit_listed_twice`.
 
-The plugin accepts exactly one of the three rate-limit hooks,
-`mode: sequential`, and `on_error: fail`. Those last two values are
+Request accounting accepts one of `ratelimit.pre_identity`,
+`ratelimit.post_identity`, or `ratelimit.llm_input`. Token accounting requires
+both `ratelimit.llm_input` and `ratelimit.llm_output`. The plugin requires
+`mode: sequential` and `on_error: fail`. Those last two values are
 defaults and need not be written. A pre-identity instance cannot bind
 identity-derived attributes. It also cannot key a counter on
 caller-controlled attributes such as `http.request_headers.*`,
@@ -233,13 +300,17 @@ fail the load.
 The host calls `ratelimit.pre_identity` once per inbound request before the
 first `identity.resolve`, and `ratelimit.post_identity` once after the last.
 For an LLM request, it calls `ratelimit.llm_input` once after
-`cmf.llm_input` returns allow, before the upstream call. The host supplies
-the request line and entity metadata at all hooks. At `ratelimit.llm_input`
-it also passes the `LLMExtension` with `model_id` populated, the same
-extensions as at `cmf.llm_input`. A host may skip a hook when
-`PolicyEngine::has_hooks_for` reports no plugins on it. If identity runs
-without a required pre-identity call, the engine raises
-`rate_limit_stage_skipped` once per cycle.
+`cmf.llm_input` returns allow, before the upstream call, and
+`ratelimit.llm_output` once after the model responded, if the response phase
+ran. The host supplies the request line and entity metadata at all hooks. At
+`ratelimit.llm_input` it also passes the `LLMExtension` with `model_id`
+populated, the same extensions as at `cmf.llm_input`; at
+`ratelimit.llm_output` it passes the same `MetaExtension` and, when available,
+`CompletionExtension.tokens`, plus the `PluginContextTable` from the input
+dispatch; the handler charges `missing_usage_charge` when tokens are absent. A
+host may skip a hook when `PolicyEngine::has_hooks_for` reports no plugins on
+it. If identity runs without a required pre-identity call, the
+engine raises `rate_limit_stage_skipped` once per cycle.
 
 The host sets `http.client_address` from a trusted source. The extension
 strips ports, converts IPv4-mapped IPv6 to IPv4, and reduces other IPv6

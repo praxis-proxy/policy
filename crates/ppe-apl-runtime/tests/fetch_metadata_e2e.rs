@@ -27,7 +27,8 @@ use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::extensions::{
-    AcquiredFacts, Extensions, HttpExtension, MetaExtension, MetadataCacheDisposition,
+    AcquiredFacts, CredentialConstraintExtension, Extensions, HttpExtension, MetaExtension,
+    MetadataCacheDisposition,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
@@ -1458,4 +1459,101 @@ routes:
             .contains("support only `fail` or `ignore`"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn fetched_facts_narrow_the_credentials_a_request_may_bind() {
+    for (step, result, expected) in [
+        (
+            "{ when: \"metadata.account.profile.details.tier == 'gold'\", do: [{ restrict: { allow_credentials: [anthropic] } }] }",
+            SourceResult::Structured,
+            Some(vec!["anthropic"]),
+        ),
+        (
+            "{ when: \"metadata.account.profile.details.tier == 'basic'\", do: [{ restrict: { allow_credentials: [anthropic] } }] }",
+            SourceResult::Structured,
+            None,
+        ),
+        (
+            "{ restrict: { allow_credentials: metadata.account.profile.roles } }",
+            SourceResult::Structured,
+            Some(vec!["admin", "reader"]),
+        ),
+        (
+            "{ restrict: { allow_credentials: metadata.account.profile.roles } }",
+            SourceResult::Success,
+            Some(vec![]),
+        ),
+    ] {
+        let engine = engine(
+            &format!(
+                "
+engine_settings: {{ dispatch: policy }}
+plugins:
+  - {{ name: account, kind: test-source, hooks: [metadata.fetch] }}
+routes:
+  - tool: check_account
+    authorization:
+      pre_invocation:
+        - \"fetch(account)\"
+        - {step}
+"
+            ),
+            result,
+        )
+        .await;
+        let (outcome, _) = engine
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload(true), extensions(), None)
+            .await;
+        assert!(outcome.continue_processing, "{:?}", outcome.violation);
+        let narrowed = outcome
+            .modified_extensions
+            .and_then(|extensions| extensions.credential_constraint);
+        assert_eq!(
+            narrowed.as_deref(),
+            expected.map(CredentialConstraintExtension::new).as_ref(),
+            "{step}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_assertions_on_the_catch_all_are_checked_against_projections() {
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(
+        "metadata/http",
+        Box::new(SourceFactory(SourceResult::Success)),
+    );
+    register_apl(&engine, AplOptions::in_process());
+    let error = engine
+        .load_config_yaml(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: account
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    config:
+      response:
+        projection: [/active]
+global:
+  authorization:
+    pre_invocation: ["fetch(account)", "require(metadata.account.active)"]
+  defaults:
+    http:
+      assertions:
+        request:
+          headers:
+            - name: x-account-plan
+              from: metadata.account.plan
+"#,
+        )
+        .expect_err("an unrouted request's default assertion reads outside the projection");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("global.defaults.http catch-all"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("metadata.account.plan"), "{rendered}");
 }

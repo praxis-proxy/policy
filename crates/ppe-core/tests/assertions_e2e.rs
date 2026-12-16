@@ -1557,6 +1557,80 @@ routes:
         );
     }
 
+    const BEARER_KEY: &str = "    request:
+      headers:
+        - name: Authorization
+          from: secret.legacy_api_key
+          present: bearer
+          allow_credential_target: true
+";
+
+    const PRESENTED_API_KEY: &str = "    request:
+      headers:
+        - name: x-api-key
+          from: secret.legacy_api_key
+          present: { api_key: x-api-key }
+";
+
+    #[tokio::test]
+    async fn a_bearer_presentation_replaces_the_callers_bearer_and_is_redacted() {
+        let audited = audited_invocation(BEARER_KEY, &["read_headers"]).await;
+        assert_eq!(
+            audited.wire.get("Authorization").map(String::as_str),
+            Some("Bearer sk-live-abc123"),
+        );
+        let seen = audited.sink_view.expect("a header view");
+        assert_eq!(
+            seen.get("Authorization").map(String::as_str),
+            Some("<redacted secret.legacy_api_key>"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_presented_secret_is_the_only_credential_forwarded() {
+        for (assertions, expected) in [
+            (PRESENTED_API_KEY, ("x-api-key", "sk-live-abc123")),
+            (BEARER_KEY, ("Authorization", "Bearer sk-live-abc123")),
+        ] {
+            let fixture = Fixture::new("sk-live-abc123\n");
+            let engine = engine_reading_secrets(&fixture.config(assertions)).await;
+            let ext = Wire::request(&[
+                ("authorization", "Bearer caller"),
+                ("X-Api-Key", "spoofed"),
+                ("accept", "*/*"),
+            ])
+            .onto(tool_meta("search"), alice());
+
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+
+            assert_eq!(
+                request_headers(&result),
+                HashMap::from([
+                    (expected.0.to_owned(), expected.1.to_owned()),
+                    ("accept".to_owned(), "*/*".to_owned()),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn the_artifact_shows_the_presentation_and_no_value() {
+        let fixture = Fixture::new("sk-live-abc123\n");
+        for (assertions, expected) in [
+            (BEARER_KEY, "present: bearer"),
+            (PRESENTED_API_KEY, "present: api_key in x-api-key"),
+        ] {
+            let parsed =
+                config::parse_config(&fixture.config(assertions)).expect("the config loads");
+            let artifact = praxis_policy_core::assertions::effective_policy(&parsed);
+            assert!(artifact.contains(expected), "{artifact}");
+            assert!(!artifact.contains("sk-live-abc123"), "{artifact}");
+        }
+    }
+
     /// A consumer that copies the value out at startup would pass every test
     /// with a static secret and silently never rotate. Driving a real refresh
     /// and re-invoking is what tells the two apart.
@@ -1591,6 +1665,25 @@ routes:
             "second-key",
             "the render path reads the store at the point of use, not once at startup"
         );
+    }
+
+    #[tokio::test]
+    async fn a_presented_secret_rotated_to_an_unsendable_value_denies() {
+        let fixture = Fixture::new("sk-live\n");
+        let engine = engine_reading_secrets(&fixture.config(BEARER_KEY)).await;
+        fixture.write("sk-live\n\n");
+        let report = engine.refresh_secrets().await;
+        assert!(report.is_ok(), "{report:?}");
+
+        let ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta("search"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        let violation = result.violation.as_ref().expect("the request is denied");
+        assert_eq!(violation.code, "auth.assertion_missing");
+        assert!(!format!("{violation:?}").contains("sk-live"));
+        assert!(request_headers(&result).is_empty());
     }
 
     /// The artifact is what an operator and a security reviewer read to learn
@@ -2424,5 +2517,1448 @@ routes:
                 .unwrap()
                 .contains("sk-live")
         );
+    }
+}
+
+// =====================================================================
+// The routed provider credential
+// =====================================================================
+
+mod routed_credential {
+    use praxis_policy_core::assertions::{Direction, ResolvedCredential, effective_policy};
+    use std::time::Duration;
+
+    use praxis_policy_core::assertions::CredentialReference;
+    use praxis_policy_core::config::{MatchedRoute, resolve_assertions_for_route};
+    use praxis_policy_core::context::PluginContextTable;
+    use praxis_policy_core::credential_plan::{
+        CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_BOUND, CREDENTIAL_DECISION_MISSING_CODE,
+        CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE, CREDENTIAL_NOT_REQUIRED,
+        CREDENTIAL_REFERENCE_AMBIGUOUS_CODE, CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE,
+        CREDENTIAL_REFERENCE_UNDECLARED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+        CREDENTIAL_STRATEGY_MISMATCH_CODE, CredentialBindHook, CredentialBindRequest,
+        CredentialBindResult, CredentialPlan, CredentialSelector, CredentialStrategy,
+        HOOK_CREDENTIAL_BIND,
+    };
+    use praxis_policy_core::extensions::{
+        CAP_FRAMEWORK_NARROW_CREDENTIALS, CAP_WRITE_CANDIDATE_CONSTRAINT,
+        CredentialConstraintExtension,
+    };
+    use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+    use praxis_policy_core::hooks::{HookHandler, TypedHandlerAdapter};
+    use praxis_policy_core::secrets::{SecretProviderRegistry, SecretsConfig};
+
+    use super::*;
+
+    const OPENAI: &str = "sk-openai-live";
+    const OPENAI_PREMIUM: &str = "sk-openai-premium";
+    const ANTHROPIC: &str = "sk-ant-live";
+
+    const OPENAI_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [openai], present: bearer }";
+    const PREMIUM_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_premium, clusters: [openai], present: bearer }";
+    const ANTHROPIC_ROW: &str = "{ ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid-demo, key: api-key } }, secret: anthropic_provider, clusters: [anthropic], present: { api_key: x-api-key } }";
+
+    /// Provider secrets laid out as mounted Kubernetes Secrets.
+    struct Mounts {
+        dir: std::path::PathBuf,
+    }
+
+    impl Mounts {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ppe-routed-cred-{}", uuid::Uuid::new_v4()));
+            let mounts = Self { dir };
+            mounts.write("openai-provider/token", OPENAI);
+            mounts.write("premium/openai-provider/token", OPENAI_PREMIUM);
+            mounts.write("anthropic-provider/api-key", ANTHROPIC);
+            mounts
+        }
+
+        fn write(&self, reference: &str, contents: &str) {
+            let path = self.dir.join(reference);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("secret dir");
+            std::fs::write(path, contents).expect("write");
+        }
+
+        fn secrets(&self) -> String {
+            format!(
+                "  providers:
+    mounts: {{ kind: file, base_dir: {} }}
+  values:
+    openai_provider: {{ provider: mounts, ref: openai-provider/token }}
+    openai_premium: {{ provider: mounts, ref: premium/openai-provider/token }}
+    anthropic_provider: {{ provider: mounts, ref: anthropic-provider/api-key }}
+",
+                self.dir.display()
+            )
+        }
+
+        /// A document over these mounts, from a global credential block and
+        /// whatever follows it.
+        fn document(&self, global: &str, rest: &str) -> String {
+            format!(
+                "
+engine_settings: {{ dispatch: policy }}
+secrets:
+{}global:
+  assertions:
+    request:
+      credential: {global}
+{rest}",
+                self.secrets()
+            )
+        }
+    }
+
+    impl Drop for Mounts {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn table(rows: &[&str]) -> String {
+        format!("{{ mapping: [{}] }}", rows.join(", "))
+    }
+
+    fn route(tool: &str, credential: &str) -> String {
+        format!(
+            "  - {{ tool: {tool}, assertions: {{ request: {{ credential: {credential} }} }} }}\n"
+        )
+    }
+
+    fn refused(yaml: &str) -> String {
+        config::parse_config(yaml)
+            .expect_err("the config must not load")
+            .to_string()
+    }
+
+    fn resolved(yaml: &str, tool: &str) -> Option<ResolvedCredential> {
+        let config = config::parse_config(yaml).expect("the config loads");
+        let matched: MatchedRoute<'_> =
+            config::resolve_route(&config, config::RouteQuery::named("tool", tool))
+                .expect("the route matches");
+        resolve_assertions_for_route(&config, Some(&matched), None, Direction::Request)
+            .and_then(|contract| contract.credential)
+    }
+
+    fn selectable(yaml: &str, tool: &str) -> Vec<String> {
+        resolved(yaml, tool)
+            .expect("the route opted in")
+            .selectable()
+            .map(|row| row.secret.clone())
+            .collect()
+    }
+
+    async fn engine_over(yaml: &str) -> Arc<PolicyEngine> {
+        let engine = Arc::new(PolicyEngine::default());
+        engine
+            .load_config(config::parse_config(yaml).expect("the config loads"))
+            .expect("the config installs");
+        assert!(
+            engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()),
+            "no providers are installed yet"
+        );
+        engine.initialize().await.expect("initialize");
+        engine
+    }
+
+    #[test]
+    fn a_route_narrows_the_table_to_what_it_allows() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}{}",
+                route("chat", "{ allow: [openai_provider, anthropic_provider] }"),
+                route("claude", "{ allow: [anthropic_provider] }"),
+            ),
+        );
+        assert_eq!(
+            selectable(&yaml, "chat"),
+            ["openai_provider", "anthropic_provider"]
+        );
+        assert_eq!(selectable(&yaml, "claude"), ["anthropic_provider"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_that_did_not_opt_in_strips_nothing() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            "routes:\n  - tool: models\n",
+        );
+        assert!(resolved(&yaml, "models").is_none());
+
+        let engine = engine_over(&yaml).await;
+        let sent = [("authorization", "Bearer caller"), ("x-api-key", "caller")];
+        let ext = Wire::request(&sent).onto(tool_meta("models"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        assert_eq!(request_headers(&result).len(), sent.len());
+    }
+
+    #[tokio::test]
+    async fn an_opted_in_route_always_strips_both_caller_credentials() {
+        let mounts = Mounts::new();
+        for (rows, allowed) in [
+            (&[OPENAI_ROW, ANTHROPIC_ROW][..], "openai_provider"),
+            (&[OPENAI_ROW][..], "openai_provider"),
+            (&[ANTHROPIC_ROW][..], "anthropic_provider"),
+        ] {
+            let yaml = mounts.document(
+                &table(rows),
+                &format!(
+                    "routes:\n{}",
+                    route(
+                        "chat",
+                        &format!("{{ allow: [{allowed}], strip: [Api-Key] }}")
+                    )
+                ),
+            );
+            let engine = engine_over(&yaml).await;
+            let ext = Wire::request(&[
+                ("Authorization", "Bearer caller"),
+                ("x-api-key", "caller"),
+                ("api-key", "caller"),
+                ("accept", "*/*"),
+            ])
+            .onto(tool_meta("chat"), alice());
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+            assert!(result.continue_processing);
+            assert_eq!(
+                request_headers(&result),
+                HashMap::from([("accept".to_owned(), "*/*".to_owned())])
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_row_is_refused_naming_its_level_and_position() {
+        let mounts = Mounts::new();
+        let reference = "ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }";
+        for (row, expected) in [
+            (
+                format!("{{ {reference}, secret: openai_provider, present: bearer }}"),
+                "`clusters:`",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [], present: bearer }}"),
+                "clusters is empty",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a, a], present: bearer }}"),
+                "twice",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a] }}"),
+                "`present:`",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a], present: {{ api_key: connection }} }}"),
+                "connection",
+            ),
+            (
+                format!("{{ {reference}, secret: openai_provider, clusters: [a], present: {{ api_key: 'x-*' }} }}"),
+                "one exact name",
+            ),
+            (
+                "{ ref: { kubernetes_secret: { name: OpenAI, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [a], present: bearer }".to_owned(),
+                "`name`",
+            ),
+            (
+                "{ ref: { kubernetes_secret: { name: a, key: token } }, secret: openai_provider, clusters: [a], present: bearer }".to_owned(),
+                "`namespace:`",
+            ),
+        ] {
+            let error = refused(&mounts.document(&table(&[&row]), ""));
+            assert!(
+                error.contains(expected) && error.contains("mapping[0]"),
+                "{row}: {error}"
+            );
+        }
+        let error = refused(&mounts.document(
+            &table(&[&format!(
+                "{{ {reference}, secret: undeclared, clusters: [a], present: bearer }}"
+            )]),
+            "",
+        ));
+        assert!(
+            error.contains("global")
+                && error.contains("mapping[0]")
+                && error.contains("undeclared"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rows_may_share_a_reference_but_not_a_secret_or_a_mixed_presentation() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [openai_provider, openai_premium] }")
+            ),
+        );
+        assert_eq!(
+            selectable(&yaml, "chat"),
+            ["openai_provider", "openai_premium"]
+        );
+        let artifact = effective_policy(&config::parse_config(&yaml).expect("loads"));
+        let route = artifact
+            .split("tool:chat")
+            .last()
+            .expect("the route's scope");
+        let reference = route
+            .find("kubernetes_secret grid-demo/openai-provider/token")
+            .expect("the reference is listed");
+        for secret in ["secret.openai_provider", "secret.openai_premium"] {
+            assert!(
+                route.find(secret).is_some_and(|at| at > reference),
+                "{secret} is listed under the reference: {artifact}"
+            );
+        }
+        assert_eq!(route.matches("kubernetes_secret grid-demo").count(), 1);
+
+        let same_secret = PREMIUM_ROW.replace("openai_premium", "openai_provider");
+        let error = refused(&mounts.document(&table(&[OPENAI_ROW, &same_secret]), ""));
+        assert!(error.contains("already maps"), "{error}");
+
+        let mixed = PREMIUM_ROW.replace("present: bearer", "present: api_key");
+        let error = refused(&mounts.document(&table(&[OPENAI_ROW, &mixed]), ""));
+        assert!(error.contains("share a presentation"), "{error}");
+    }
+
+    #[test]
+    fn every_widening_path_is_a_load_error() {
+        let mounts = Mounts::new();
+        let both = table(&[OPENAI_ROW, ANTHROPIC_ROW]);
+        let group = "groups:\n  ai: { assertions: { request: { credential: { allow: [anthropic_provider] } } } }\n";
+        let in_group = |credential: &str| {
+            format!(
+                "{group}routes:\n  - {{ tool: chat, groups: ai, assertions: {{ request: {{ credential: {credential} }} }} }}\n"
+            )
+        };
+        for (rest, expected) in [
+            (
+                format!("routes:\n{}", route("chat", "{ allow: [openai_premium] }")),
+                "outside the set",
+            ),
+            (in_group("{ allow: [openai_provider] }"), "outside the set"),
+            (
+                in_group("{ allow: [anthropic_provider], allow_uncredentialed: true }"),
+                "only turn it off",
+            ),
+            (
+                format!("routes:\n{}", route("chat", &table(&[PREMIUM_ROW]))),
+                "one level owns",
+            ),
+            (
+                format!(
+                    "routes:\n{}",
+                    route("chat", "{ allow_uncredentialed: true }")
+                ),
+                "`allow:`",
+            ),
+        ] {
+            let error = refused(&mounts.document(&both, &rest));
+            assert!(
+                error.contains(expected) && error.contains("chat"),
+                "{rest}: {error}"
+            );
+        }
+
+        let error = refused(&mounts.document(
+            &format!("{{ mapping: [{OPENAI_ROW}], allow: [openai_provider] }}"),
+            "",
+        ));
+        assert!(error.contains("every route it reaches"), "{error}");
+
+        let error = refused(&mounts.document(
+            &both,
+            &format!(
+                "routes:\n{}",
+                route(
+                    "chat",
+                    "{ allow: [openai_provider], replace_inherited: true }"
+                )
+            ),
+        ));
+        assert!(error.contains("`replace_inherited`"), "{error}");
+
+        let error = refused(&mounts.document(
+            "{ strip: [x-old] }",
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ));
+        assert!(error.contains("no level above it"), "{error}");
+    }
+
+    #[test]
+    fn replacing_inherited_headers_leaves_the_credential_in_force() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW]),
+            "routes:
+  - tool: chat
+    assertions:
+      request: { replace_inherited: true, credential: { allow: [openai_provider] } }
+",
+        );
+        assert_eq!(selectable(&yaml, "chat"), ["openai_provider"]);
+    }
+
+    #[test]
+    fn a_bundle_and_a_route_both_narrow() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW, ANTHROPIC_ROW]),
+            "groups:
+  a: { assertions: { request: { credential: { allow: [openai_provider, openai_premium], allow_uncredentialed: true } } } }
+  b: { assertions: { request: { credential: { allow: [openai_premium, anthropic_provider] } } } }
+routes:
+  - { tool: one, groups: a, assertions: { request: { credential: { allow: [openai_provider] } } } }
+  - { tool: two, groups: [a, b] }
+  - { tool: off, groups: a, assertions: { request: { credential: { allow: [openai_provider], allow_uncredentialed: false } } } }
+",
+        );
+        assert_eq!(selectable(&yaml, "one"), ["openai_provider"]);
+        assert_eq!(selectable(&yaml, "two"), ["openai_premium"]);
+        for (tool, keyless) in [("one", true), ("two", false), ("off", false)] {
+            assert_eq!(
+                resolved(&yaml, tool)
+                    .expect("opted in")
+                    .allow_uncredentialed(),
+                keyless,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_strip_names_exact_removable_headers() {
+        let mounts = Mounts::new();
+        for (name, expected) in [
+            ("x-*", "pattern"),
+            ("host", "floor"),
+            ("bad name", "field name"),
+        ] {
+            let error = refused(&mounts.document(
+                &format!("{{ mapping: [{OPENAI_ROW}], strip: ['{name}'] }}"),
+                "",
+            ));
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_response_contract_accepts_no_credential() {
+        let error = refused(
+            "global:\n  assertions:\n    response:\n      credential: { strip: [x-api-key] }\n",
+        );
+        assert!(error.contains("never to the client"), "{error}");
+    }
+
+    #[test]
+    fn the_artifact_shows_the_table_and_each_narrowed_set_without_bytes() {
+        let mounts = Mounts::new();
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}",
+                route(
+                    "claude",
+                    "{ allow: [anthropic_provider], allow_uncredentialed: true }"
+                )
+            ),
+        );
+        let artifact = effective_policy(&config::parse_config(&yaml).expect("loads"));
+        let (tables, scopes) = artifact
+            .split_once("Effective contract per scope")
+            .expect("both sections");
+        assert!(tables.contains("secret.openai_provider present: bearer clusters: openai"));
+        assert!(tables.contains("secret.anthropic_provider present: api_key in x-api-key"));
+        assert!(scopes.contains("secret.anthropic_provider"), "{scopes}");
+        assert!(!scopes.contains("secret.openai_provider"), "{scopes}");
+        assert!(scopes.contains("requiring no credential may proceed"));
+        for bytes in [OPENAI, ANTHROPIC, OPENAI_PREMIUM] {
+            assert!(!artifact.contains(bytes), "{artifact}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_dropping_a_mapped_secret_is_refused() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ))
+        .await;
+        let mut secrets: SecretsConfig =
+            serde_yaml::from_str(&mounts.secrets()).expect("the block parses");
+        secrets.values.remove("anthropic_provider");
+
+        let error = engine
+            .reload_secrets(secrets)
+            .await
+            .expect_err("a table row would name nothing")
+            .to_string();
+        assert!(error.contains("anthropic_provider"), "{error}");
+
+        let ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta("chat"), alice());
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        assert!(
+            result.continue_processing && request_headers(&result).is_empty(),
+            "the old policy keeps serving"
+        );
+    }
+
+    /// A plugin that returns whatever credential set it was built with.
+    struct Meddler {
+        cfg: PluginConfig,
+        replacement: Option<CredentialConstraintExtension>,
+    }
+
+    #[async_trait]
+    impl Plugin for Meddler {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for Meddler {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let mut owned = extensions.cow_copy();
+            owned.credential_constraint = self.replacement.clone();
+            Ok(erase_result(
+                PluginResult::<MessagePayload>::modify_extensions(owned),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "cmf"
+        }
+    }
+
+    #[tokio::test]
+    async fn no_configured_plugin_can_change_the_credential_set() {
+        let narrowed = CredentialConstraintExtension::new(["openai_premium"]);
+        for (standing, replacement) in [
+            (Some(narrowed.clone()), None),
+            (
+                Some(narrowed.clone()),
+                Some(CredentialConstraintExtension::new(["openai_provider"])),
+            ),
+            (
+                None,
+                Some(CredentialConstraintExtension::new(["openai_provider"])),
+            ),
+        ] {
+            let engine = Arc::new(PolicyEngine::default());
+            let mut cfg = probe_config("meddler", HOOK_CMF_TOOL_PRE_INVOKE);
+            cfg.capabilities = [
+                CAP_WRITE_CANDIDATE_CONSTRAINT,
+                CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            ]
+            .map(str::to_owned)
+            .into();
+            let meddler = Arc::new(Meddler {
+                cfg: cfg.clone(),
+                replacement,
+            });
+            let plugin: Arc<dyn Plugin> = meddler.clone();
+            engine
+                .register_raw::<CmfHook>(plugin, cfg, meddler)
+                .expect("registers");
+            engine.initialize().await.expect("initialize");
+            let mut ext = tool_meta("chat");
+            ext.credential_constraint = standing.clone().map(Arc::new);
+
+            let (result, _bg) = engine
+                .invoke_entries::<CmfHook>(
+                    &engine
+                        .find_plugin_entries("meddler")
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .collect::<Vec<_>>(),
+                    message(),
+                    ext,
+                    None,
+                )
+                .await;
+            let after = result.modified_extensions.expect("extensions");
+            assert_eq!(after.credential_constraint.as_deref(), standing.as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_policy_handler_can_only_narrow_a_standing_credential_set() {
+        let standing = CredentialConstraintExtension::new(["openai_provider", "openai_premium"]);
+        for (returned, expected) in [
+            (None, standing.clone()),
+            (
+                Some(CredentialConstraintExtension::new([
+                    "openai_premium",
+                    "anthropic_provider",
+                ])),
+                CredentialConstraintExtension::new(["openai_premium"]),
+            ),
+        ] {
+            let engine = engine_with("routes: [{ tool: chat }]").await;
+            let mut cfg = probe_config("handler", HOOK_CMF_TOOL_PRE_INVOKE);
+            cfg.capabilities = [CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned()].into();
+            engine.annotate_route(
+                "tool",
+                "chat",
+                None,
+                HOOK_CMF_TOOL_PRE_INVOKE,
+                Arc::new(Meddler {
+                    cfg: cfg.clone(),
+                    replacement: returned,
+                }),
+                cfg,
+            );
+            let mut ext = tool_meta("chat");
+            ext.credential_constraint = Some(Arc::new(standing.clone()));
+            let (result, _bg) = engine
+                .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+                .await;
+            let after = result.modified_extensions.expect("extensions");
+            assert_eq!(after.credential_constraint.as_deref(), Some(&expected));
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Binding
+    // -----------------------------------------------------------------
+
+    const ALLOW_BOTH: &str = "{ allow: [openai_provider, anthropic_provider] }";
+
+    fn openai() -> CredentialReference {
+        CredentialReference::kubernetes_secret("openai-provider", "grid-demo", "token")
+            .expect("a reference")
+    }
+
+    fn anthropic() -> CredentialReference {
+        CredentialReference::kubernetes_secret("anthropic-provider", "grid-demo", "api-key")
+            .expect("a reference")
+    }
+
+    fn to_openai() -> CredentialSelector {
+        CredentialSelector::credential(openai(), CredentialStrategy::Bearer, "openai")
+    }
+
+    fn to_anthropic() -> CredentialSelector {
+        CredentialSelector::credential(anthropic(), CredentialStrategy::ApiKey, "anthropic")
+    }
+
+    /// Decide a request to `tool` whose policy allowed `narrowed`.
+    async fn decide(
+        engine: &PolicyEngine,
+        tool: &str,
+        narrowed: Option<&[&str]>,
+    ) -> PipelineResult {
+        let mut ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta(tool), alice());
+        ext.credential_constraint = narrowed
+            .map(|names| Arc::new(CredentialConstraintExtension::new(names.iter().copied())));
+        let (result, _bg) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        result
+    }
+
+    async fn plan(engine: &PolicyEngine) -> CredentialPlan {
+        decide(engine, "chat", None)
+            .await
+            .credential_plan
+            .expect("the route opted in")
+    }
+
+    async fn bind(engine: &PolicyEngine, selector: CredentialSelector) -> CredentialBindResult {
+        engine
+            .bind_credential(plan(engine).await, selector, None)
+            .await
+    }
+
+    #[track_caller]
+    fn assert_bound(bound: &CredentialBindResult, name: &str, value: &str) {
+        let binding = bound.outcome.as_ref().expect("the credential binds");
+        assert_eq!(binding.header(), Some((name, value)), "the header to set");
+        for caller in ["authorization", "x-api-key"] {
+            assert!(
+                binding.removals().contains(caller),
+                "{caller}: {:?}",
+                binding.removals()
+            );
+        }
+        assert_eq!(bound.audit.outcome, CREDENTIAL_BOUND, "the audit outcome");
+    }
+
+    /// Check a denial is the coded one, and that its client-visible half names
+    /// nothing.
+    #[track_caller]
+    fn assert_refused(bound: &CredentialBindResult, code: &str, status: i64) {
+        let violation = bound.outcome.as_ref().expect_err("the bind is refused");
+        assert_eq!(violation.code, code, "the denial's code");
+        assert_eq!(bound.audit.outcome, code, "the audit outcome");
+        assert_eq!(violation.proto_error_code, None, "{code}");
+        assert_eq!(
+            violation.details,
+            HashMap::from([("http.status".to_owned(), serde_json::json!(status))]),
+            "{code}"
+        );
+        let shown = serde_json::to_string(violation).expect("serializes");
+        for hidden in ["openai", "anthropic", "grid-demo"] {
+            assert!(!shown.contains(hidden), "{code} names {hidden}: {shown}");
+        }
+        assert_no_bytes(bound);
+    }
+
+    #[track_caller]
+    fn assert_no_bytes(bound: &CredentialBindResult) {
+        let audit = serde_json::to_string(&bound.audit).expect("serializes");
+        for shown in [audit, format!("{bound:?}")] {
+            for bytes in [OPENAI, OPENAI_PREMIUM, ANTHROPIC] {
+                assert!(!shown.contains(bytes), "{shown}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_candidate_binds_its_own_credential_and_presentation() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!("routes:\n{}", route("chat", ALLOW_BOTH)),
+        ))
+        .await;
+
+        let bound = bind(&engine, to_openai()).await;
+        assert_bound(&bound, "authorization", &format!("Bearer {OPENAI}"));
+        assert_no_bytes(&bound);
+        let audit = &bound.audit;
+        assert_eq!(audit.secret.as_deref(), Some("openai_provider"));
+        assert_eq!(audit.provider_kind.as_deref(), Some("file"));
+        assert_eq!(audit.provider_ref.as_deref(), Some("openai-provider/token"));
+        assert_eq!(
+            audit.reference.as_deref(),
+            Some("kubernetes_secret grid-demo/openai-provider/token")
+        );
+
+        let bound = bind(&engine, to_anthropic()).await;
+        assert_bound(&bound, "x-api-key", ANTHROPIC);
+    }
+
+    #[tokio::test]
+    async fn every_mapping_failure_denies_with_its_code() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}{}{}",
+                route("chat", "{ allow: [openai_provider, anthropic_provider] }"),
+                route("openai", "{ allow: [openai_provider] }"),
+                route("both", "{ allow: [openai_provider, openai_premium] }"),
+            ),
+        ))
+        .await;
+        let unknown = CredentialReference::kubernetes_secret("other", "grid-demo", "token")
+            .expect("a reference");
+        for (tool, selector, code, status) in [
+            (
+                "chat",
+                CredentialSelector::credential(unknown, CredentialStrategy::Bearer, "openai"),
+                CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+                503,
+            ),
+            (
+                "openai",
+                to_anthropic(),
+                CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE,
+                403,
+            ),
+            (
+                "both",
+                to_openai(),
+                CREDENTIAL_REFERENCE_AMBIGUOUS_CODE,
+                503,
+            ),
+            (
+                "chat",
+                CredentialSelector::credential(openai(), CredentialStrategy::ApiKey, "openai"),
+                CREDENTIAL_STRATEGY_MISMATCH_CODE,
+                503,
+            ),
+            (
+                "chat",
+                CredentialSelector::credential(openai(), CredentialStrategy::Bearer, "anthropic"),
+                CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE,
+                503,
+            ),
+            (
+                "chat",
+                CredentialSelector::NoDecision,
+                CREDENTIAL_DECISION_MISSING_CODE,
+                503,
+            ),
+            (
+                "chat",
+                CredentialSelector::NotRequired,
+                CREDENTIAL_DECISION_MISSING_CODE,
+                503,
+            ),
+        ] {
+            let plan = decide(&engine, tool, None).await.credential_plan;
+            let bound = engine
+                .bind_credential(plan.expect("opted in"), selector, None)
+                .await;
+            assert_refused(&bound, code, status);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_narrowing_selects_among_rows_sharing_a_reference() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, PREMIUM_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "routes:\n{}",
+                route(
+                    "chat",
+                    "{ allow: [openai_provider, openai_premium, anthropic_provider] }"
+                )
+            ),
+        ))
+        .await;
+        let narrowed = async |names: &[&str]| {
+            let plan = decide(&engine, "chat", Some(names)).await.credential_plan;
+            engine
+                .bind_credential(plan.expect("opted in"), to_openai(), None)
+                .await
+        };
+        assert_bound(
+            &narrowed(&["openai_premium"]).await,
+            "authorization",
+            &format!("Bearer {OPENAI_PREMIUM}"),
+        );
+        for excluded in [&["anthropic_provider"][..], &[]] {
+            assert_refused(
+                &narrowed(excluded).await,
+                CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE,
+                403,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyless_candidate_proceeds_only_where_the_route_allows_it() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW]),
+            &format!(
+                "routes:\n{}",
+                route(
+                    "chat",
+                    "{ allow: [openai_provider], allow_uncredentialed: true }"
+                )
+            ),
+        ))
+        .await;
+        let bound = bind(&engine, CredentialSelector::NotRequired).await;
+        let binding = bound
+            .outcome
+            .as_ref()
+            .expect("a keyless candidate proceeds");
+        assert_eq!(binding.header(), None);
+        assert!(binding.removals().contains("authorization"));
+        assert_eq!(bound.audit.outcome, CREDENTIAL_NOT_REQUIRED);
+
+        assert_refused(
+            &bind(&engine, CredentialSelector::NoDecision).await,
+            CREDENTIAL_DECISION_MISSING_CODE,
+            503,
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_allow_on_an_opted_in_request_carries_a_plan() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW]),
+            &format!(
+                "routes:\n{}  - tool: models\n",
+                route("chat", "{ allow: [openai_provider] }")
+            ),
+        ))
+        .await;
+        assert!(
+            decide(&engine, "models", None)
+                .await
+                .credential_plan
+                .is_none()
+        );
+
+        let (response, _bg) = engine
+            .invoke_by_name(
+                HOOK_CMF_TOOL_POST_INVOKE,
+                Box::new(message()),
+                tool_meta("chat"),
+                None,
+            )
+            .await;
+        assert!(
+            response.credential_plan.is_none(),
+            "nothing is sent upstream"
+        );
+
+        let allowed = decide(&engine, "chat", None).await;
+        let warning = allowed
+            .decision_log
+            .warnings()
+            .iter()
+            .find(|warning| warning.code() == "routed_credential_authorized")
+            .expect("the decision is reported");
+        assert_eq!(warning.fields()["secrets"], "openai_provider");
+        assert_eq!(
+            format!("{:?}", allowed.credential_plan.expect("a plan")),
+            "CredentialPlan { .. }"
+        );
+
+        annotate(
+            &engine,
+            "tool",
+            "chat",
+            &[HOOK_CMF_TOOL_PRE_INVOKE],
+            &Arc::new(Probe {
+                deny: true,
+                ..Probe::default()
+            }),
+        );
+        let denied = decide(&engine, "chat", None).await;
+        assert!(denied.is_denied() && denied.credential_plan.is_none());
+        assert!(
+            request_headers(&denied).is_empty(),
+            "the strip still applies"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reaches_the_next_bind_and_not_a_finished_one() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW]),
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ))
+        .await;
+        let before = bind(&engine, to_openai()).await;
+        let held = plan(&engine).await;
+
+        mounts.write("openai-provider/token", "sk-rotated");
+        assert!(engine.refresh_secrets().await.is_ok());
+
+        let after = engine.bind_credential(held, to_openai(), None).await;
+        assert_bound(&after, "authorization", "Bearer sk-rotated");
+        assert_bound(&before, "authorization", &format!("Bearer {OPENAI}"));
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_cannot_be_sent_refuses_the_bind() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW]),
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ))
+        .await;
+        for value in [
+            "sk-one\nx-injected: yes",
+            "   ",
+            "sk-\u{1b}one",
+            "sk-one\u{7f}",
+            "\u{feff}sk-one",
+            "sk-\u{a0}one",
+        ] {
+            let held = plan(&engine).await;
+            mounts.write("openai-provider/token", value);
+            let report = engine.refresh_secrets().await;
+            assert!(report.is_ok(), "{value:?}: {report:?}");
+
+            let bound = engine.bind_credential(held, to_openai(), None).await;
+            assert_refused(&bound, CREDENTIAL_SECRET_UNAVAILABLE_CODE, 503);
+            assert_eq!(bound.audit.secret.as_deref(), Some("openai_provider"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_plan_keeps_the_secret_binding_it_was_decided_on() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW]),
+            &format!("routes:\n{}", route("chat", "{ allow: [openai_provider] }")),
+        ))
+        .await;
+        let unchanged: SecretsConfig =
+            serde_yaml::from_str(&mounts.secrets()).expect("the block parses");
+        let held = plan(&engine).await;
+        engine.reload_secrets(unchanged).await.expect("reloads");
+        assert_bound(
+            &engine.bind_credential(held, to_openai(), None).await,
+            "authorization",
+            &format!("Bearer {OPENAI}"),
+        );
+
+        let repointed: SecretsConfig = serde_yaml::from_str(&mounts.secrets().replace(
+            "openai_provider: { provider: mounts, ref: openai-provider/token }",
+            "openai_provider: { provider: mounts, ref: premium/openai-provider/token }",
+        ))
+        .expect("the block parses");
+        let held = plan(&engine).await;
+        engine.reload_secrets(repointed).await.expect("reloads");
+        assert_bound(
+            &engine.bind_credential(held, to_openai(), None).await,
+            "authorization",
+            &format!("Bearer {OPENAI}"),
+        );
+        assert_bound(
+            &bind(&engine, to_openai()).await,
+            "authorization",
+            &format!("Bearer {OPENAI_PREMIUM}"),
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // The credential_bind steps
+    // -----------------------------------------------------------------
+
+    type Calls = Arc<Mutex<Vec<(String, CredentialBindRequest)>>>;
+
+    /// A bind step whose `config.act` says what it does.
+    struct Judge {
+        cfg: PluginConfig,
+        calls: Calls,
+    }
+
+    impl Judge {
+        fn setting(&self, key: &str) -> &str {
+            self.cfg
+                .config
+                .as_ref()
+                .and_then(|config| config.get(key))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for Judge {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for Judge {
+        async fn invoke(
+            &self,
+            payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let request = payload
+                .as_any()
+                .downcast_ref::<CredentialBindRequest>()
+                .expect("a bind request");
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((self.setting("tag").to_owned(), request.clone()));
+            match self.setting("act") {
+                "error" => {
+                    return Err(Box::new(PluginError::Config {
+                        message: "openai quota store is down".to_owned(),
+                    }));
+                },
+                "hang" => std::future::pending().await,
+                "panic" => panic!("the judge panicked"),
+                _ => {},
+            }
+            if self.setting("deny") != request.secret() {
+                return Ok(erase_result(PluginResult::<CredentialBindRequest>::allow()));
+            }
+            let mut details =
+                HashMap::from([("secret".to_owned(), serde_json::json!(request.secret()))]);
+            if let Ok(status) = self.setting("status").parse::<i64>() {
+                details.insert("http.status".to_owned(), serde_json::json!(status));
+            }
+            Ok(erase_result(PluginResult::<CredentialBindRequest>::deny(
+                PluginViolation::new("quota.exhausted", request.reference().to_string())
+                    .with_details(details)
+                    .with_proto_error_code(-32120),
+            )))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            HOOK_CREDENTIAL_BIND
+        }
+    }
+
+    struct JudgeFactory(Calls);
+
+    impl PluginFactory for JudgeFactory {
+        fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+            let judge = Arc::new(Judge {
+                cfg: config.clone(),
+                calls: Arc::clone(&self.0),
+            });
+            Ok(PluginInstance {
+                plugin: judge.clone(),
+                handlers: vec![(HOOK_CREDENTIAL_BIND, judge)],
+            })
+        }
+    }
+
+    fn judge(name: &str, mode: &str, config: &str) -> String {
+        format!(
+            "  - {{ name: {name}, kind: test/judge, hooks: [credential.bind], mode: {mode}, config: {config} }}\n"
+        )
+    }
+
+    /// An engine over both providers with these plugins, whose `chat` route
+    /// carries `steps`.
+    async fn judged_engine(
+        mounts: &Mounts,
+        plugins: &str,
+        global: &str,
+        steps: &str,
+    ) -> (Arc<PolicyEngine>, Calls) {
+        let calls = Calls::default();
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory("test/judge", Box::new(JudgeFactory(Arc::clone(&calls))));
+        engine
+            .load_config(judged_config(mounts, plugins, global, steps).expect("loads"))
+            .expect("the config installs");
+        assert!(
+            engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()),
+            "no providers are installed yet"
+        );
+        engine.initialize().await.expect("initialize");
+        (engine, calls)
+    }
+
+    fn judged_config(
+        mounts: &Mounts,
+        plugins: &str,
+        global: &str,
+        steps: &str,
+    ) -> Result<config::PolicyConfig, Box<PluginError>> {
+        config::parse_config(&mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "{global}plugins:\n{plugins}routes:\n  - {{ tool: chat, credential_bind: {steps}, assertions: {{ request: {{ credential: {ALLOW_BOTH} }} }} }}\n"
+            ),
+        ))
+    }
+
+    fn tags(calls: &Calls) -> Vec<String> {
+        let mut tags: Vec<String> = calls
+            .lock()
+            .expect("calls")
+            .drain(..)
+            .map(|(tag, _)| tag)
+            .collect();
+        tags.sort();
+        tags
+    }
+
+    #[tokio::test]
+    async fn a_step_refuses_one_secret_and_its_diagnostics_stay_in_the_audit() {
+        let mounts = Mounts::new();
+        let (engine, calls) = judged_engine(
+            &mounts,
+            &judge(
+                "quota",
+                "concurrent",
+                "{ deny: openai_provider, status: '429' }",
+            ),
+            "",
+            "[quota]",
+        )
+        .await;
+
+        let bound = bind(&engine, to_openai()).await;
+        assert_refused(&bound, "quota.exhausted", 429);
+        let raised = bound.audit.refused_by.as_ref().expect("the raw violation");
+        assert_eq!(raised.details["secret"], "openai_provider");
+        assert_eq!(raised.proto_error_code, Some(-32120));
+        assert_eq!(raised.plugin_name.as_deref(), Some("quota"));
+
+        assert_bound(&bind(&engine, to_anthropic()).await, "x-api-key", ANTHROPIC);
+        let calls = calls.lock().expect("calls");
+        let (_, seen) = calls.last().expect("the step ran");
+        assert_eq!(seen.reference(), &anthropic());
+        assert_eq!(seen.secret(), "anthropic_provider");
+        assert_eq!(seen.destination(), "anthropic");
+        assert!(!format!("{seen:?}").contains(ANTHROPIC));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_enforcing_step_that_fails_refuses_the_bind() {
+        let mounts = Mounts::new();
+        for act in ["error", "hang", "panic"] {
+            let (engine, _calls) = judged_engine(
+                &mounts,
+                &judge("gate", "concurrent", &format!("{{ act: {act} }}")),
+                "",
+                "[gate]",
+            )
+            .await;
+            let bound = tokio::time::timeout(Duration::from_secs(600), bind(&engine, to_openai()))
+                .await
+                .expect("a hung step times out");
+            assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
+            assert!(bound.audit.refused_by.is_some(), "{act}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_denial_without_an_error_status_is_a_403() {
+        let mounts = Mounts::new();
+        for status in ["", ", status: '200'", ", status: '600'"] {
+            let config = format!("{{ deny: openai_provider{status} }}");
+            let (engine, _calls) = judged_engine(
+                &mounts,
+                &judge("quota", "concurrent", &config),
+                "",
+                "[quota]",
+            )
+            .await;
+            let bound = bind(&engine, to_openai()).await;
+            assert_refused(&bound, "quota.exhausted", 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_is_not_mistaken_for_another_steps_denial() {
+        let mounts = Mounts::new();
+        let (engine, _calls) = judged_engine(
+            &mounts,
+            &judge("quota", "concurrent", "{}"),
+            "",
+            "[{ name: quota, config: { act: error } }, { name: quota, config: { deny: openai_provider } }]",
+        )
+        .await;
+        let bound = bind(&engine, to_openai()).await;
+        assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
+    }
+
+    #[tokio::test]
+    async fn a_mapping_failure_denies_before_any_step_runs() {
+        let mounts = Mounts::new();
+        let (engine, calls) = judged_engine(
+            &mounts,
+            &judge("gate", "concurrent", "{ tag: gate }"),
+            "",
+            "[gate]",
+        )
+        .await;
+        let mismatched =
+            CredentialSelector::credential(openai(), CredentialStrategy::ApiKey, "openai");
+        assert_refused(
+            &bind(&engine, mismatched).await,
+            CREDENTIAL_STRATEGY_MISMATCH_CODE,
+            503,
+        );
+        assert!(
+            tags(&calls).is_empty(),
+            "no step sees an unmapped reference"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_steps_a_route_resolves_run() {
+        let mounts = Mounts::new();
+        let plugins = [
+            judge("edge", "concurrent", "{ tag: edge }"),
+            judge("local", "concurrent", "{ tag: local }"),
+            judge("unlisted", "concurrent", "{ tag: unlisted }"),
+        ]
+        .concat();
+        let global = "  credential_bind: [edge]\n";
+        for (steps, expected) in [
+            ("[local]", vec!["edge", "local"]),
+            ("{ replace_inherited: true, steps: [local] }", vec!["local"]),
+            ("{ replace_inherited: true, steps: [] }", vec![]),
+            (
+                "[{ name: local, config: { tag: overridden } }]",
+                vec!["edge", "overridden"],
+            ),
+        ] {
+            let (engine, calls) = judged_engine(&mounts, &plugins, global, steps).await;
+            let bound = bind(&engine, to_openai()).await;
+            assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
+            assert_eq!(tags(&calls), expected, "{steps}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_enforcing_step_refuses_and_a_missing_observer_does_not() {
+        let mounts = Mounts::new();
+        for (mode, refuses) in [
+            ("concurrent", true),
+            ("audit", false),
+            ("fire_and_forget", false),
+        ] {
+            let plugins = judge("step", mode, "{}");
+            let (disabled, _) = judged_engine(&mounts, &plugins, "", "[step]").await;
+            disabled.get_plugin("step").expect("registered").disable();
+            let (removed, _) = judged_engine(&mounts, &plugins, "", "[step]").await;
+            assert!(removed.unregister("step").is_some());
+
+            for engine in [disabled, removed] {
+                let bound = bind(&engine, to_openai()).await;
+                if refuses {
+                    assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
+                } else {
+                    assert_bound(&bound, "authorization", &format!("Bearer {OPENAI}"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_plan_runs_the_steps_it_was_decided_on() {
+        let mounts = Mounts::new();
+        let (engine, calls) = judged_engine(
+            &mounts,
+            &judge("old", "concurrent", "{ tag: old }"),
+            "",
+            "[old]",
+        )
+        .await;
+        let decided_on = engine.config_generation();
+        let held = plan(&engine).await;
+        engine
+            .load_config(
+                judged_config(
+                    &mounts,
+                    &judge("new", "concurrent", "{ tag: new }"),
+                    "",
+                    "[new]",
+                )
+                .expect("parses"),
+            )
+            .expect("the config reloads");
+
+        let bound = engine.bind_credential(held, to_openai(), None).await;
+        assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
+        assert_eq!(tags(&calls), ["old"]);
+        assert_eq!(bound.audit.generation, decided_on);
+
+        let bound = bind(&engine, to_openai()).await;
+        assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
+        assert_eq!(tags(&calls), ["new"]);
+        assert_eq!(bound.audit.generation, engine.config_generation());
+    }
+
+    #[tokio::test]
+    async fn bind_returns_the_requests_contexts_whatever_it_decides() {
+        let mounts = Mounts::new();
+        let (engine, _calls) = judged_engine(
+            &mounts,
+            &judge("quota", "concurrent", "{ deny: openai_provider }"),
+            "",
+            "[quota]",
+        )
+        .await;
+        for selector in [to_openai(), to_anthropic(), CredentialSelector::NoDecision] {
+            let id = uuid::Uuid::new_v4();
+            let mut context = PluginContext::new();
+            context.set_local("kept", serde_json::json!(true));
+            let mut table = PluginContextTable::new();
+            table.store_context(id, context);
+
+            let mut bound = engine
+                .bind_credential(plan(&engine).await, selector, Some(table))
+                .await;
+            assert_eq!(
+                bound.context_table.take_context(id).get_local("kept"),
+                Some(&serde_json::json!(true))
+            );
+        }
+    }
+
+    #[test]
+    fn a_bind_step_that_cannot_enforce_or_observe_safely_is_refused() {
+        let mounts = Mounts::new();
+        let with = |entry: &str| {
+            judged_config(
+                &mounts,
+                &format!("  - {{ name: step, kind: test/judge, {entry} }}\n"),
+                "",
+                "[step]",
+            )
+            .expect_err("the step must not load")
+            .to_string()
+        };
+        for (entry, expected) in [
+            ("hooks: [credential.bind], mode: sequential", "`sequential`"),
+            ("hooks: [credential.bind], mode: transform", "`transform`"),
+            (
+                "hooks: [credential.bind], mode: concurrent, on_error: ignore",
+                "on_error: fail",
+            ),
+            (
+                "hooks: [http.request], mode: concurrent",
+                "does not declare `credential.bind`",
+            ),
+        ] {
+            let error = with(entry);
+            assert!(
+                error.contains(expected) && error.contains("routes[0]"),
+                "{entry}: {error}"
+            );
+        }
+        let error = judged_config(&mounts, &judge("step", "concurrent", "{}"), "", "[missing]")
+            .expect_err("an unknown plugin")
+            .to_string();
+        assert!(error.contains("unknown plugin 'missing'"), "{error}");
+    }
+
+    /// A typed observer, to check the hook's public handler shape.
+    struct Observer(PluginConfig);
+
+    impl Plugin for Observer {
+        fn config(&self) -> &PluginConfig {
+            &self.0
+        }
+    }
+
+    impl HookHandler<CredentialBindHook> for Observer {
+        async fn handle(
+            &self,
+            _request: &CredentialBindRequest,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> PluginResult<CredentialBindRequest> {
+            PluginResult::allow()
+        }
+    }
+
+    #[test]
+    fn a_typed_handler_serves_the_bind_hook() {
+        let observer = Arc::new(Observer(PluginConfig::default()));
+        let adapter = TypedHandlerAdapter::<CredentialBindHook, _>::new(observer);
+        assert_eq!(adapter.hook_type_name(), HOOK_CREDENTIAL_BIND);
     }
 }
