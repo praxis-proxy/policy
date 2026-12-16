@@ -1141,38 +1141,53 @@ async fn documented_shared_cache_example_loads_without_a_backend_connection() {
 
 #[cfg(feature = "valkey")]
 #[tokio::test]
-async fn shared_cache_backend_failure_still_enforces_oversize_reject() {
-    let secrets = SecretDir::new("token");
-    secrets.write_named("metadata-cache.hmac", &"h".repeat(64));
-    let policy = shared_store_policy(
-        &secrets,
-        "redis://127.0.0.1:1",
-        &format!("metadata:test:{}", uuid::Uuid::new_v4()),
-    )
-    .replace("tls: true", "tls: false")
-    .replace("connect_timeout_ms: 250", "connect_timeout_ms: 10")
-    .replace("command_timeout_ms: 500", "command_timeout_ms: 10")
-    .replace("projection: [/active]", "projection: [/active, /padding]")
-    .replace("max_entry_bytes: 1048576", "max_entry_bytes: 1024")
-    .replace("on_oversize: bypass_cache", "on_oversize: reject");
-    let body = serde_json::json!({"active": true, "padding": "x".repeat(2_000)}).to_string();
-    let http = Arc::new(
-        FakeTransport::new().respond_with("/v1/accounts/", move |_| {
-            let mut headers = HeaderMap::new();
-            headers.insert("content-type", "application/json".parse().expect("header"));
-            Ok(HttpResponse::new(200, Bytes::from(body.clone())).with_headers(headers))
-        }),
-    );
-    let engine = engine(&policy, &http).await;
+async fn shared_cache_backend_failure_keeps_each_oversize_mode() {
+    for behavior in ["reject", "bypass_cache"] {
+        let secrets = SecretDir::new("token");
+        secrets.write_named("metadata-cache.hmac", &"h".repeat(64));
+        let policy = shared_store_policy(
+            &secrets,
+            "redis://127.0.0.1:1",
+            &format!("metadata:test:{}", uuid::Uuid::new_v4()),
+        )
+        .replace("tls: true", "tls: false")
+        .replace("connect_timeout_ms: 250", "connect_timeout_ms: 10")
+        .replace("command_timeout_ms: 500", "command_timeout_ms: 10")
+        .replace("projection: [/active]", "projection: [/active, /padding]")
+        .replace("max_entry_bytes: 1048576", "max_entry_bytes: 1024")
+        .replace(
+            "on_oversize: bypass_cache",
+            &format!("on_oversize: {behavior}"),
+        );
+        let body = serde_json::json!({"active": true, "padding": "x".repeat(2_000)}).to_string();
+        let http = Arc::new(
+            FakeTransport::new().respond_with("/v1/accounts/", move |_| {
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", "application/json".parse().expect("header"));
+                Ok(HttpResponse::new(200, Bytes::from(body.clone())).with_headers(headers))
+            }),
+        );
+        let engine = engine(&policy, &http).await;
 
-    let result = evaluate(&engine, subject("alice")).await;
+        let result = evaluate(&engine, subject("alice")).await;
 
-    assert!(!result.continue_processing);
-    assert_eq!(
-        result.violation.expect("oversize reject denies").code,
-        "metadata.response_too_large"
-    );
-    assert_eq!(http.call_count(), 1);
+        assert_eq!(http.call_count(), 1);
+        if behavior == "reject" {
+            assert!(!result.continue_processing);
+            assert_eq!(
+                result.violation.expect("oversize reject denies").code,
+                "metadata.response_too_large",
+                "reject still caps the response when the cache is unreachable"
+            );
+        } else {
+            assert!(result.continue_processing);
+            assert_eq!(
+                disposition(&result),
+                MetadataCacheDisposition::Disabled,
+                "no cache write was possible, so the result is not labelled oversize"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "valkey")]

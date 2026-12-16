@@ -242,9 +242,11 @@ cannot be checked statically. The projection applies equally on misses and hits.
 - `max_entry_bytes` defaults to 1 MiB. The effective per-entry limit is the
   smaller of it and `max_bytes`. `on_oversize` defaults to `bypass_cache`: the
   full projected value is published, the cache insertion is skipped, and
-  `$cache: oversize` plus the `oversize` metric make the result visible. Set it
-  to `reject` to return `metadata.response_too_large` instead. Neither mode
-  truncates data.
+  `$cache: oversize` plus the `oversize` metric make the result visible. A
+  request that could not be cached anyway, for example because the shared
+  backend is unreachable, reports `$cache: disabled` instead. Set it to
+  `reject` to return `metadata.response_too_large` instead; `reject` applies
+  whether or not the request could be cached. Neither mode truncates data.
 - `max_entries` defaults to 10,000 and `max_bytes` to 64 MiB. Least recently
   used responses make room. The process-local backend counts retained value
   memory; the Valkey backend bounds serialized records and accounts a fixed

@@ -1012,7 +1012,11 @@ impl MetadataHttp {
                         .with_status(response.status)
                         .with_cache_disposition(MetadataCacheDisposition::Oversize));
                     }
-                    Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Oversize;
+                    // Report oversize only where a write could have happened;
+                    // an uncacheable request stays `disabled`.
+                    if cache_key.is_some() {
+                        Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Oversize;
+                    }
                 } else if Arc::make_mut(&mut fetched).cache != MetadataCacheDisposition::Disabled
                     && cache_key.is_some()
                     && departure.is_none()
