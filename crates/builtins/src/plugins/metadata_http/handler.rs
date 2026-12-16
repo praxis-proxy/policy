@@ -1035,9 +1035,12 @@ impl MetadataHttp {
                     }
                     // Report oversize only where a write could have happened;
                     // an uncacheable request stays `disabled`.
-                    if cache_key.is_some() {
-                        Arc::make_mut(&mut fetched).cache = MetadataCacheDisposition::Oversize;
-                    }
+                    Arc::make_mut(&mut fetched).cache =
+                        if cache_key.is_some() && departure.is_some() {
+                            MetadataCacheDisposition::Oversize
+                        } else {
+                            MetadataCacheDisposition::Disabled
+                        };
                 } else if Arc::make_mut(&mut fetched).cache != MetadataCacheDisposition::Disabled
                     && cache_key.is_some()
                     && departure.is_none()
@@ -2468,6 +2471,43 @@ mod tests {
             assert!(
                 source.breaker.lock().expect("breaker").opened_at.is_none(),
                 "the source answered, so the probe closed the breaker"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_oversized_answer_without_a_departure_reports_disabled() {
+            let mut config = config();
+            config.config.as_mut().expect("config")["cache"] = json!({
+                "key": [],
+                "max_entry_bytes": 16,
+                "scope": {
+                    "principal": {"invariant": true, "reason": "public"},
+                    "tenant": {"invariant": true, "reason": "public"},
+                    "credential": {"invariant": true, "reason": "none attached"}
+                }
+            });
+            let mut compiled = CompiledConfig::compile(&config).expect("compiled config");
+            let cache = compiled
+                .cache
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .expect("unshared cache");
+            crate::plugins::metadata_common::cache::tests::fail_departures(cache);
+            let body = format!(r#"{{"a":"{}"}}"#, "x".repeat(64));
+            let http = Arc::new(
+                FakeTransport::new()
+                    .respond_with("metadata.example", move |_| Ok(json_response(&body))),
+            );
+            let (result, _) =
+                invoke_compiled(http, config, compiled, Extensions::default(), None).await;
+            let facts = MetadataFetchRequest::from_pipeline_result(&result)
+                .and_then(MetadataFetchRequest::facts)
+                .expect("source facts");
+            assert!(facts.value().is_some(), "bypass mode publishes the value");
+            assert_eq!(
+                facts.cache(),
+                MetadataCacheDisposition::Disabled,
+                "no write was possible without a departure"
             );
         }
 

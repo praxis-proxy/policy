@@ -439,6 +439,7 @@ pub(crate) mod tests {
         fail_refuse: AtomicBool,
         fail_invalidate_all: AtomicBool,
         stall_insert: AtomicBool,
+        fail_depart: AtomicBool,
         stall_refuse: AtomicBool,
         stall_forget: AtomicBool,
         invalidate_all_calls: AtomicUsize,
@@ -463,6 +464,9 @@ pub(crate) mod tests {
         }
 
         async fn depart(&self, generation: Option<u64>) -> Result<Departure, String> {
+            if self.fail_depart.load(Ordering::Relaxed) {
+                return Err("injected departure failure".to_owned());
+            }
             self.inner.depart(generation).await
         }
 
@@ -535,6 +539,7 @@ pub(crate) mod tests {
             fail_refuse: AtomicBool::new(false),
             fail_invalidate_all: AtomicBool::new(false),
             stall_insert: AtomicBool::new(false),
+            fail_depart: AtomicBool::new(false),
             stall_refuse: AtomicBool::new(false),
             stall_forget: AtomicBool::new(false),
             invalidate_all_calls: AtomicUsize::new(0),
@@ -543,6 +548,13 @@ pub(crate) mod tests {
         let trait_store: Arc<dyn MetadataCacheStore> = erased_store;
         cache.store = trait_store;
         store
+    }
+
+    /// Make every departure from `cache` fail, as an unreachable store would.
+    pub(crate) fn fail_departures(cache: &mut MetadataCache) {
+        inject_failures(cache)
+            .fail_depart
+            .store(true, Ordering::Relaxed);
     }
 
     /// Make every insert into `cache` hang, as a stalled shared store would.
