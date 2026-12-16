@@ -100,7 +100,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   containing a group writes a slot twice or a branch leaves its `fills:` slot
   empty, and `auth.resolver_unavailable` when a chosen branch's resolver is
   disabled, fails under `on_error: ignore`, or has a `config:` override that
-  cannot be built. A branch's resolvers must run `mode: sequential` and serve
+  cannot be built. Such an override is built when a request first chooses it,
+  within `plugin_timeout`, and a failed build is retried after a backoff. A
+  branch's resolvers must run `mode: sequential` and serve
   `identity.resolve`, or the load fails. A group with no matching branch, or a
   list of `when:` steps none of which holds, denies
   `auth.unrecognized_credential`. Lists without these entries behave as

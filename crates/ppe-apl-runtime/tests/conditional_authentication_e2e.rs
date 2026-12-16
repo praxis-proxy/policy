@@ -47,6 +47,10 @@ use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, r
 
 type Ledger = Arc<Mutex<Vec<String>>>;
 
+/// Makes `init: flaky` fail. Only `a_failed_override_is_retried_after_a_backoff`
+/// sets it.
+static OUTAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct ScriptedResolver {
     cfg: PluginConfig,
     ledger: Ledger,
@@ -58,20 +62,31 @@ impl Plugin for ScriptedResolver {
         &self.cfg
     }
 
-    /// With `config.init` set, records `init <name>` in the ledger.
+    /// With `config.init` set, records `init <name>` in the ledger. `init:
+    /// pending` never finishes, and `init: flaky` fails during an [`OUTAGE`].
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
-        if self
+        let Some(init) = self
             .cfg
             .config
             .as_ref()
-            .is_some_and(|config| config.get("init").is_some())
-        {
-            self.ledger
-                .lock()
-                .unwrap()
-                .push(format!("init {}", self.cfg.name));
+            .and_then(|config| config.get("init"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(());
+        };
+        self.ledger
+            .lock()
+            .unwrap()
+            .push(format!("init {}", self.cfg.name));
+        match init {
+            "pending" => std::future::pending().await,
+            "flaky" if OUTAGE.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(Box::new(CoreError::Config {
+                    message: "the scripted backend is down".to_owned(),
+                }))
+            },
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1208,4 +1223,68 @@ async fn a_secret_only_reload_keeps_initialized_overrides() {
         ["header-key"],
         "the reload keeps the initialized override"
     );
+}
+
+/// An override is built when a request first chooses it, so one that never
+/// initializes stalls only the requests that choose it, and only until
+/// `plugin_timeout`.
+#[tokio::test(start_paused = true)]
+async fn an_override_is_built_only_when_chosen_and_within_the_deadline() {
+    let (mgr, ledger) = engine(&keyed_or_fallback("good-sk-key").replace(
+        "do: [fallback]",
+        "do: [{ name: header-key, config: { init: pending } }]",
+    ))
+    .await;
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve(&mgr, &[("x-api-key", "k")]),
+    )
+    .await
+    .expect("an unchosen override does not delay the request");
+    assert_eq!(subject(&result).as_deref(), Some("good-sk-key"));
+    assert_eq!(ran(&ledger), ["good-sk-key"], "nothing else is built");
+
+    let started = tokio::time::Instant::now();
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::from_secs(30),
+        "the build gives up at the default plugin_timeout"
+    );
+    assert_eq!(ran(&ledger), ["init header-key"]);
+}
+
+/// A failed build denies until a retry after the backoff succeeds, and the
+/// built instance is then kept.
+#[tokio::test(start_paused = true)]
+async fn a_failed_override_is_retried_after_a_backoff() {
+    let (mgr, ledger) = engine(&keyed_or_fallback(
+        "{ name: header-key, config: { init: flaky } }",
+    ))
+    .await;
+    let keyed = [("x-api-key", "k")];
+
+    OUTAGE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = resolve(&mgr, &keyed).await;
+    OUTAGE.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert_eq!(ran(&ledger), ["init header-key"]);
+
+    let result = resolve(&mgr, &keyed).await;
+    assert_eq!(
+        denial(&result),
+        Some("auth.resolver_unavailable"),
+        "the request is denied while the failure backs off"
+    );
+    assert!(ran(&ledger).is_empty(), "no build is attempted");
+
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let result = resolve(&mgr, &keyed).await;
+    assert_eq!(subject(&result).as_deref(), Some("header-key"));
+    assert_eq!(ran(&ledger), ["init header-key", "header-key"]);
+
+    resolve(&mgr, &keyed).await;
+    assert_eq!(ran(&ledger), ["header-key"], "the built instance is kept");
 }

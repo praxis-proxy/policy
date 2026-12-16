@@ -12,6 +12,11 @@
 // choose as one pipeline, so payload threading, declines and the decision log
 // work as they do for a plain list.
 //
+// A `when:` step's or a branch's `config:` override is built the first time a
+// request chooses it, under the engine's deadline, so an unused branch never
+// stalls a request. A built instance is kept; a failed build denies the
+// request and is retried after a backoff.
+//
 // A resolver in a group branch runs behind `FinalDecline`: once a branch is
 // chosen, its resolver's prefix decline ends the request rather than passing
 // the credential on, because the policy already decided which resolver the
@@ -23,8 +28,9 @@
 // chosen branch must fill its group's `fills:` slot. The engine reads no
 // plugin's config to enforce either.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use praxis_policy_apl_core::authentication::{AuthenticationCondition, IdentitySlot};
 use praxis_policy_apl_core::route::StructuredInput;
@@ -236,26 +242,152 @@ enum Unit {
         condition: AuthenticationCondition,
         /// The step's resolvers, or why one of them cannot run. Matching it
         /// then denies, as choosing an unavailable branch does.
-        entries: Result<Vec<HookEntry>, String>,
+        entries: Result<Vec<Step>, String>,
     },
     Group {
         fills: Option<IdentitySlot>,
         exclusive: bool,
-        branches: Vec<PlanBranch>,
+        branches: Vec<GroupBranch>,
     },
+}
+
+/// A branch as the plan holds it, its resolvers wrapped for the group.
+struct GroupBranch {
+    id: Option<String>,
+    condition: Option<AuthenticationCondition>,
+    steps: Vec<Step>,
+    unavailable: Option<String>,
+    /// The branch, as a denial names it.
+    label: String,
+}
+
+/// A resolver a `when:` step or a group branch runs, as the engine resolves it.
+pub(crate) enum PlanStep {
+    /// The resolver's registered handler.
+    Ready(HookEntry),
+    /// A `config:` override of `base`, built when a request first chooses it.
+    Override {
+        base: HookEntry,
+        overrides: serde_json::Value,
+    },
+}
+
+/// Builds `config:` override instances for a plan. The engine supplies it, so
+/// that the plan builds only what a request chooses.
+#[async_trait::async_trait]
+pub(crate) trait BuildOverride: Send + Sync {
+    /// The override of `base` that `overrides` describes, or `None` when it
+    /// cannot be built in time.
+    async fn build(&self, base: &HookEntry, overrides: &serde_json::Value) -> Option<HookEntry>;
+}
+
+/// The first retry after a failed build, doubling up to [`MAX_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+/// How the plan wraps a resolver's handler, applied once it is built.
+type Wrap = Box<dyn Fn(HookEntry) -> HookEntry + Send + Sync>;
+
+/// A resolver as the plan runs it.
+enum Step {
+    Ready(HookEntry),
+    Lazy(Arc<LazyOverride>),
+}
+
+/// A `config:` override built the first time a request needs it.
+struct LazyOverride {
+    base: HookEntry,
+    overrides: serde_json::Value,
+    wrap: Wrap,
+    built: OnceLock<HookEntry>,
+    /// When the last failed build may be retried, and the backoff it set.
+    /// Held across a build, so concurrent requests wait for one attempt.
+    failed: tokio::sync::Mutex<Option<(tokio::time::Instant, Duration)>>,
+}
+
+impl LazyOverride {
+    /// The built, wrapped override, building it when no build has succeeded
+    /// and no earlier failure is still backing off.
+    async fn entry(&self, builder: &dyn BuildOverride) -> Option<HookEntry> {
+        if let Some(entry) = self.built.get() {
+            return Some(entry.clone());
+        }
+        let mut failed = self.failed.lock().await;
+        if let Some(entry) = self.built.get() {
+            return Some(entry.clone());
+        }
+        if failed.is_some_and(|(retry_at, _)| tokio::time::Instant::now() < retry_at) {
+            return None;
+        }
+        if let Some(instance) = builder.build(&self.base, &self.overrides).await {
+            let entry = self.built.get_or_init(|| (self.wrap)(instance)).clone();
+            *failed = None;
+            return Some(entry);
+        }
+        let backoff = failed.map_or(FIRST_RETRY, |(_, last)| {
+            last.saturating_mul(2).min(MAX_RETRY)
+        });
+        tracing::warn!(
+            resolver = self.base.plugin_ref.name(),
+            retry_after_seconds = backoff.as_secs(),
+            "an authentication override could not be built; requests choosing it are denied \
+             until a retry succeeds",
+        );
+        *failed = Some((tokio::time::Instant::now() + backoff, backoff));
+        None
+    }
+}
+
+/// `steps` as the plan holds them, each handler wrapped by `wrap` for its
+/// position: now when it is ready, once built when it is an override.
+fn prepare(steps: Vec<PlanStep>, wrap: impl Fn(usize) -> Wrap) -> Vec<Step> {
+    steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, step)| match step {
+            PlanStep::Ready(entry) => Step::Ready(wrap(i)(entry)),
+            PlanStep::Override { base, overrides } => Step::Lazy(Arc::new(LazyOverride {
+                base,
+                overrides,
+                wrap: wrap(i),
+                built: OnceLock::new(),
+                failed: tokio::sync::Mutex::new(None),
+            })),
+        })
+        .collect()
+}
+
+/// The handlers `steps` run, or why one of them cannot.
+async fn resolve_steps(
+    steps: &[Step],
+    builder: &dyn BuildOverride,
+) -> Result<Vec<HookEntry>, String> {
+    let mut run = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            Step::Ready(entry) => run.push(entry.clone()),
+            Step::Lazy(lazy) => match lazy.entry(builder).await {
+                Some(entry) => run.push(entry),
+                None => {
+                    return Err(format!(
+                        "the `config:` override of resolver `{}` could not be built",
+                        lazy.base.plugin_ref.name()
+                    ));
+                },
+            },
+        }
+    }
+    Ok(run)
 }
 
 /// One branch of a group, with its resolvers' handlers.
 pub(crate) struct PlanBranch {
     id: Option<String>,
     condition: Option<AuthenticationCondition>,
-    entries: Vec<HookEntry>,
-    /// Why the branch cannot run, when one of its resolvers could not be
-    /// built. Choosing it denies; the other branches still run.
+    entries: Vec<PlanStep>,
+    /// Why the branch cannot run, when one of its resolvers has no handler.
+    /// Choosing it denies; the other branches still run.
     unavailable: Option<String>,
-    /// The branch, as a denial names it, set by
-    /// [`AuthenticationPlan::push_group`].
-    label: String,
 }
 
 impl PlanBranch {
@@ -265,7 +397,7 @@ impl PlanBranch {
     pub(crate) fn new(
         id: Option<String>,
         condition: Option<AuthenticationCondition>,
-        run: Result<Vec<HookEntry>, String>,
+        run: Result<Vec<PlanStep>, String>,
     ) -> Self {
         let (entries, unavailable) = match run {
             Ok(entries) => (entries, None),
@@ -276,7 +408,6 @@ impl PlanBranch {
             condition,
             entries,
             unavailable,
-            label: String::new(),
         }
     }
 }
@@ -379,9 +510,18 @@ impl AuthenticationPlan {
         &mut self,
         id: Option<String>,
         condition: AuthenticationCondition,
-        run: Result<Vec<HookEntry>, String>,
+        run: Result<Vec<PlanStep>, String>,
     ) {
-        let entries = run.map(|entries| self.guarded(entries));
+        let guards = self.guards_slots;
+        let entries = run.map(|steps| {
+            prepare(steps, |_| {
+                if guards {
+                    Box::new(|entry| slot_guard(entry, None))
+                } else {
+                    Box::new(|entry| entry)
+                }
+            })
+        });
         self.units.push(Unit::When {
             id,
             condition,
@@ -406,27 +546,24 @@ impl AuthenticationPlan {
             .map(|(position, branch)| {
                 let label = format!(
                     "branch `{}` of the `first_applicable:` group at entry {index}",
-                    branch_label(&branch, position)
+                    branch_label(branch.id.as_deref(), position)
                 );
                 let last = branch.entries.len().saturating_sub(1);
-                let entries = branch
-                    .entries
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, entry)| {
-                        let fills = fills.map(|slot| BranchFills {
-                            slot,
-                            branch: label.clone(),
-                            opens: i == 0,
-                            closes: i == last,
-                        });
-                        slot_guard(final_decline(entry), fills)
-                    })
-                    .collect();
-                PlanBranch {
-                    entries,
+                let steps = prepare(branch.entries, |i| {
+                    let fills = fills.map(|slot| BranchFills {
+                        slot,
+                        branch: label.clone(),
+                        opens: i == 0,
+                        closes: i == last,
+                    });
+                    Box::new(move |entry| slot_guard(final_decline(entry), fills.clone()))
+                });
+                GroupBranch {
+                    id: branch.id,
+                    condition: branch.condition,
+                    steps,
+                    unavailable: branch.unavailable,
                     label,
-                    ..branch
                 }
             })
             .collect();
@@ -468,6 +605,7 @@ impl AuthenticationPlan {
         &self,
         extensions: &Extensions,
         pdps: &Arc<dyn PdpResolver>,
+        builder: &dyn BuildOverride,
     ) -> Result<Selection, Refusal> {
         if let Some(reason) = &self.refused {
             return Err(unavailable(reason.clone(), Vec::new()));
@@ -490,7 +628,11 @@ impl AuthenticationPlan {
                         condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
                     })?;
                     if holds {
-                        let entries = entries.as_ref().map_err(|reason| {
+                        let resolved = match entries {
+                            Ok(steps) => resolve_steps(steps, builder).await,
+                            Err(reason) => Err(reason.clone()),
+                        };
+                        let entries = resolved.map_err(|reason| {
                             let step = match id {
                                 Some(id) => format!("`when:` step `{id}`"),
                                 None => "the `when:` step".to_owned(),
@@ -503,7 +645,7 @@ impl AuthenticationPlan {
                             )
                         })?;
                         applied = true;
-                        selection.entries.extend(entries.iter().cloned());
+                        selection.entries.extend(entries);
                     }
                 },
                 Unit::Group {
@@ -515,7 +657,7 @@ impl AuthenticationPlan {
                     if let Some(slot) = fills {
                         fields.push(("fills".to_owned(), slot.as_str().to_owned()));
                     }
-                    let mut held: Vec<(usize, &PlanBranch)> = Vec::new();
+                    let mut held: Vec<(usize, &GroupBranch)> = Vec::new();
                     let mut fallback = None;
                     for (position, branch) in branches.iter().enumerate() {
                         let Some(condition) = &branch.condition else {
@@ -523,7 +665,7 @@ impl AuthenticationPlan {
                             break;
                         };
                         let holds = input.holds(condition).await.map_err(|error| {
-                            let label = branch_label(branch, position);
+                            let label = branch_label(branch.id.as_deref(), position);
                             condition_refusal(&mut selection.notes, index, Some(&label), &error)
                         })?;
                         if holds {
@@ -550,20 +692,30 @@ impl AuthenticationPlan {
                         return Err(unrecognized(reason, selection.notes));
                     };
                     applied = true;
-                    fields.push(("branch".to_owned(), branch_label(branch, position)));
+                    fields.push((
+                        "branch".to_owned(),
+                        branch_label(branch.id.as_deref(), position),
+                    ));
                     selection
                         .notes
                         .push(DecisionNote::new("authentication.branch_selected", fields));
-                    if let Some(reason) = &branch.unavailable {
-                        return Err(unavailable(
-                            format!("{} cannot run: {reason}", branch.label),
-                            selection.notes,
-                        ));
-                    }
+                    let resolved = match &branch.unavailable {
+                        Some(reason) => Err(reason.clone()),
+                        None => resolve_steps(&branch.steps, builder).await,
+                    };
+                    let entries = match resolved {
+                        Ok(entries) => entries,
+                        Err(reason) => {
+                            return Err(unavailable(
+                                format!("{} cannot run: {reason}", branch.label),
+                                selection.notes,
+                            ));
+                        },
+                    };
                     let check = BranchCheck::track(
                         branch.label.clone(),
                         *fills,
-                        &branch.entries,
+                        &entries,
                         &mut selection.entries,
                     );
                     selection.branches.push(check);
@@ -668,13 +820,13 @@ fn unkept(code: &'static str, reason: String) -> PluginViolation {
 fn ambiguous(
     index: usize,
     fills: Option<IdentitySlot>,
-    held: &[(usize, &PlanBranch)],
+    held: &[(usize, &GroupBranch)],
     mut fields: Vec<(String, String)>,
     mut notes: Vec<DecisionNote>,
 ) -> Refusal {
     let labels: Vec<String> = held
         .iter()
-        .map(|(position, branch)| format!("`{}`", branch_label(branch, *position)))
+        .map(|(position, branch)| format!("`{}`", branch_label(branch.id.as_deref(), *position)))
         .collect();
     let labels = labels.join(", ");
     fields.push(("branches".to_owned(), labels.clone()));
@@ -698,8 +850,8 @@ fn ambiguous(
 }
 
 /// A branch as notes name it: its `id:`, or its position in the group.
-fn branch_label(branch: &PlanBranch, position: usize) -> String {
-    branch.id.clone().unwrap_or_else(|| format!("[{position}]"))
+fn branch_label(id: Option<&str>, position: usize) -> String {
+    id.map_or_else(|| format!("[{position}]"), str::to_owned)
 }
 
 /// The refusal for a condition that could not be evaluated.
@@ -858,6 +1010,7 @@ fn slot_guard(entry: HookEntry, fills: Option<BranchFills>) -> HookEntry {
 }
 
 /// The `fills:` check a resolver makes when it runs in a group branch.
+#[derive(Clone)]
 struct BranchFills {
     /// The slot the group declares.
     slot: IdentitySlot,
@@ -1066,7 +1219,17 @@ mod tests {
     }
 
     fn select(plan: &AuthenticationPlan) -> Result<Selection, Refusal> {
-        run(plan.select(&request(), &fake_pdp()))
+        run(plan.select(&request(), &fake_pdp(), &NoOverrides))
+    }
+
+    /// The plans these tests build have no `config:` overrides.
+    struct NoOverrides;
+
+    #[async_trait::async_trait]
+    impl BuildOverride for NoOverrides {
+        async fn build(&self, _: &HookEntry, _: &serde_json::Value) -> Option<HookEntry> {
+            None
+        }
     }
 
     fn fake_pdp() -> Arc<dyn PdpResolver> {

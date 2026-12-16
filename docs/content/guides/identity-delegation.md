@@ -284,6 +284,12 @@ it leaves the slot empty, the request is denied with `auth.slot_unfilled`. A
 group whose fallback admits a request with no subject must not declare `fills:
 subject`.
 
+A `config:` override in a branch or a `when:` step is built the first time a
+request chooses it, within `plugin_timeout`, and kept. A request that chooses
+an unused branch's override does not wait for the others. A failed build
+denies the request and is retried after one second, then after a backoff
+that doubles up to 30 seconds.
+
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
 the `fills:` slot must be filled, whatever the resolvers' `on_error:` says. A

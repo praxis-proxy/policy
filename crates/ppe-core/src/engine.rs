@@ -329,6 +329,37 @@ fn keep_branches(
     }
 }
 
+/// Builds the `config:` overrides an `authentication:` plan chooses, each
+/// within `deadline`: a request waits on the build, so one that hangs must
+/// not hold it past the budget a resolver gets.
+struct OverrideBuilder<'a> {
+    engine: &'a PolicyEngine,
+    context: &'a crate::factory::FactoryContext,
+    deadline: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl crate::identity::conditional::BuildOverride for OverrideBuilder<'_> {
+    async fn build(
+        &self,
+        base: &crate::registry::HookEntry,
+        overrides: &serde_json::Value,
+    ) -> Option<crate::registry::HookEntry> {
+        let built = self
+            .engine
+            .create_override_instance(base, overrides, self.context);
+        if let Ok(entry) = tokio::time::timeout(self.deadline, built).await {
+            return entry;
+        }
+        warn!(
+            resolver = base.plugin_ref.name(),
+            deadline_seconds = self.deadline.as_secs(),
+            "an authentication override was not built within plugin_timeout",
+        );
+        None
+    }
+}
+
 /// The span of one executor invocation, counted so a nested dispatch can tell
 /// it is nested. Decrements on drop, so an early return or a panic inside the
 /// executor still closes the span.
@@ -4173,7 +4204,17 @@ impl PolicyEngine {
             RouteEntries::Flat(entries) => (entries, Vec::new(), Vec::new()),
             RouteEntries::Authentication(plan) => {
                 let pdps: Arc<dyn PdpResolver> = snapshot.pdp_router.clone();
-                match plan.select(&extensions, &pdps).await {
+                let builder = OverrideBuilder {
+                    engine: self,
+                    context: &snapshot.factory_context,
+                    deadline: std::time::Duration::from_secs(
+                        snapshot
+                            .policy_config
+                            .as_ref()
+                            .map_or(30, |config| config.engine_settings.plugin_timeout),
+                    ),
+                };
+                match plan.select(&extensions, &pdps, &builder).await {
                     Ok(selection) => (
                         Arc::new(selection.entries),
                         selection.notes,
@@ -5469,13 +5510,13 @@ impl PolicyEngine {
                 },
                 AuthenticationEntry::When { id, condition, run } => {
                     // A matching step runs exactly what it names, as a branch does.
-                    let run = self.branch_entries(snapshot, entries, run).await;
+                    let run = Self::branch_entries(entries, run);
                     plan.push_when(id.clone(), condition.clone(), run);
                 },
                 AuthenticationEntry::FirstApplicable(group) => {
                     let mut branches = Vec::with_capacity(group.branches.len());
                     for branch in &group.branches {
-                        let run = self.branch_entries(snapshot, entries, &branch.run).await;
+                        let run = Self::branch_entries(entries, &branch.run);
                         branches.push(PlanBranch::new(
                             branch.id.clone(),
                             branch.condition.clone(),
@@ -5503,44 +5544,36 @@ impl PolicyEngine {
         self.resolved_entries(snapshot, entries, &resolved).await
     }
 
-    /// The entries for a `first_applicable:` branch or a `when:` step, or why
-    /// it cannot run. Unlike [`Self::resolved_entries`], a resolver with no
-    /// `identity.resolve` handler, or whose `config:` override cannot be built,
-    /// is not left out or run with its base config: a branch or step is chosen
-    /// to run exactly what it names, so choosing it then denies.
-    async fn branch_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
+    /// The steps for a `first_applicable:` branch or a `when:` step, or why it
+    /// cannot run. Unlike [`Self::resolved_entries`], a resolver with no
+    /// `identity.resolve` handler is not left out: a branch or step is chosen
+    /// to run exactly what it names, so choosing it then denies. A `config:`
+    /// override is left for the plan to build when a request chooses it.
+    fn branch_entries(
         entries: &[crate::registry::HookEntry],
         steps: &[crate::identity::ResolverStep],
-    ) -> Result<Vec<crate::registry::HookEntry>, String> {
-        let mut run = Vec::with_capacity(steps.len());
-        for step in steps {
-            let Some(entry) = entries.iter().find(|e| e.plugin_ref.name() == step.name) else {
-                return Err(format!(
-                    "resolver `{}` has no `identity.resolve` handler",
-                    step.name
-                ));
-            };
-            let resolved = config::resolved_step(&step.name, step.config_override.as_ref());
-            let Some(overrides) = &resolved.config_overrides else {
-                run.push(entry.clone());
-                continue;
-            };
-            match self
-                .create_override_instance(entry, overrides, &snapshot.factory_context)
-                .await
-            {
-                Some(instance) => run.push(instance),
-                None => {
-                    return Err(format!(
-                        "the `config:` override of resolver `{}` could not be built",
-                        step.name
-                    ));
-                },
-            }
-        }
-        Ok(run)
+    ) -> Result<Vec<crate::identity::conditional::PlanStep>, String> {
+        use crate::identity::conditional::PlanStep;
+
+        steps
+            .iter()
+            .map(|step| {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.plugin_ref.name() == step.name)
+                    .ok_or_else(|| {
+                        format!("resolver `{}` has no `identity.resolve` handler", step.name)
+                    })?;
+                let resolved = config::resolved_step(&step.name, step.config_override.as_ref());
+                Ok(match resolved.config_overrides {
+                    Some(overrides) => PlanStep::Override {
+                        base: entry.clone(),
+                        overrides,
+                    },
+                    None => PlanStep::Ready(entry.clone()),
+                })
+            })
+            .collect()
     }
 
     /// The entries for a resolved plugin list, in resolution order. A plugin
