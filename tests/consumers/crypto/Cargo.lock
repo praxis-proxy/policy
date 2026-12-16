@@ -927,6 +927,7 @@ dependencies = [
  "http",
  "openssl",
  "praxis-policy-orchestration",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
