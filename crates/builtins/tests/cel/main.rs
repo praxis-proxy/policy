@@ -19,4 +19,5 @@
 //! their fixtures.
 
 mod decision_cache;
+mod evaluation_offload;
 mod visitor_cel_config;

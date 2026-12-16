@@ -71,7 +71,7 @@ routes:
             expr: has(role.admin) && role.admin
 "#;
 
-fn meta_for_tool(name: &str) -> MetaExtension {
+pub(super) fn meta_for_tool(name: &str) -> MetaExtension {
     MetaExtension {
         entity_type: Some("tool".to_owned()),
         entity_name: Some(name.to_owned()),
@@ -128,7 +128,7 @@ async fn build_manager_with_yaml(
     Ok(mgr)
 }
 
-fn payload() -> MessagePayload {
+pub(super) fn payload() -> MessagePayload {
     MessagePayload {
         message: Message::text(Role::User, "fetch doc-42"),
     }
