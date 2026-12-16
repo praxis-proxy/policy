@@ -973,18 +973,16 @@ impl RouteEntries {
     }
 }
 
-/// A route cache entry, with the snapshot it was built from.
+/// A route cache entry, with the config generation it was built from.
 ///
 /// A reload publishes its snapshot before it clears the cache, so in between a
 /// request on the new snapshot can find an entry built from the old one. That
 /// entry would pair the old load's conditions and resolvers with the new load's
 /// decision points, so a lookup uses an entry only when the request's snapshot
-/// built it.
+/// has the same generation. A secret-only reload keeps the generation, so its
+/// snapshot keeps the entries and their override instances.
 struct CachedRoute {
-    /// Held weakly, which keeps the snapshot's allocation from being reused by
-    /// a later snapshot while the entry exists: an address match is always the
-    /// same load.
-    built_from: std::sync::Weak<RuntimeSnapshot>,
+    generation: u64,
     entries: RouteEntries,
 }
 
@@ -5197,7 +5195,7 @@ impl PolicyEngine {
                     && key.resolved_name == resolved_name
                     && key.hook_name == hook_name
                     && key.scope.as_deref() == request_scope
-            }) && std::ptr::eq(cached.built_from.as_ptr(), snapshot)
+            }) && cached.generation == snapshot.generation
             {
                 return Ok((
                     cached.entries.clone(),
@@ -5369,7 +5367,7 @@ impl PolicyEngine {
             // reload stores its snapshot before it clears, and the clear waits
             // for this lock, so checking here closes the gap.
             let live = self.runtime.load();
-            let replaced = !std::ptr::eq(&**live, snapshot);
+            let replaced = live.generation != snapshot.generation;
             // An entry a lookup skipped as stale is replaced, not counted
             // against the cap.
             let full =
@@ -5382,7 +5380,7 @@ impl PolicyEngine {
                 cache.insert(
                     cache_key,
                     CachedRoute {
-                        built_from: Arc::downgrade(&live),
+                        generation: snapshot.generation,
                         entries: cached.clone(),
                     },
                 );
@@ -11912,7 +11910,9 @@ routes:
         );
 
         // A reload has published its snapshot but not yet cleared the cache.
-        mgr.runtime.store(Arc::new((*live).clone()));
+        let mut reloaded = (*live).clone();
+        reloaded.generation += 1;
+        mgr.runtime.store(Arc::new(reloaded));
         let next = mgr.load_runtime();
         let entries = next.registry.entries_for_hook(&hook_type);
         let resolved = mgr
@@ -11924,7 +11924,7 @@ routes:
         assert!(
             cache
                 .values()
-                .all(|entry| std::ptr::eq(entry.built_from.as_ptr(), Arc::as_ptr(&next))),
+                .all(|entry| entry.generation == next.generation),
             "a request on the new snapshot rebuilds instead of reading the old entry"
         );
     }

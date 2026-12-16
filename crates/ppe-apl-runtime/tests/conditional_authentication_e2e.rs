@@ -57,6 +57,22 @@ impl Plugin for ScriptedResolver {
     fn config(&self) -> &PluginConfig {
         &self.cfg
     }
+
+    /// With `config.init` set, records `init <name>` in the ledger.
+    async fn initialize(&self) -> Result<(), Box<CoreError>> {
+        if self
+            .cfg
+            .config
+            .as_ref()
+            .is_some_and(|config| config.get("init").is_some())
+        {
+            self.ledger
+                .lock()
+                .unwrap()
+                .push(format!("init {}", self.cfg.name));
+        }
+        Ok(())
+    }
 }
 
 impl HookHandler<IdentityHook> for ScriptedResolver {
@@ -1066,5 +1082,58 @@ fn two_groups_declaring_the_same_slot_fail_the_load() {
         error.contains("route tool:get_weather:")
             && error.contains("two `first_applicable:` groups declaring `fills: subject`"),
         "{error}"
+    );
+}
+
+/// A secret-only reload keeps the configuration, so a warm route keeps the
+/// override instances it already initialized.
+#[tokio::test]
+async fn a_secret_only_reload_keeps_initialized_overrides() {
+    let dir = std::env::temp_dir().join(format!("ppe-conditional-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("first.key"), "first").unwrap();
+    std::fs::write(dir.join("second.key"), "second").unwrap();
+    let secrets = |file: &str| {
+        format!(
+            "secrets:\n  providers:\n    local: {{ kind: file, base_dir: {} }}\n  values:\n    \
+             key: {{ provider: local, ref: {file} }}\n",
+            dir.display()
+        )
+    };
+    let entries = keyed_or_fallback("{ name: header-key, config: { init: counted } }");
+    let ledger: Ledger = Arc::new(Mutex::new(Vec::new()));
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scripted", Box::new(ScriptedFactory(Arc::clone(&ledger))));
+    assert!(mgr.set_secret_providers(
+        praxis_policy_core::secrets::SecretProviderRegistry::with_builtin_backends()
+    ));
+    mgr.load_config_yaml(&format!("{}{}", secrets("first.key"), config(&entries)))
+        .expect("the configuration loads");
+    mgr.initialize().await.expect("initialize");
+
+    resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(
+        ran(&ledger),
+        ["init header-key", "header-key"],
+        "the first request initializes the override"
+    );
+
+    let reloaded = praxis_policy_core::config::parse_config(&format!(
+        "{}{}",
+        secrets("second.key"),
+        config(&entries)
+    ))
+    .unwrap()
+    .secrets;
+    mgr.reload_secrets(reloaded)
+        .await
+        .expect("the secrets reload");
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(subject(&result).as_deref(), Some("header-key"));
+    assert_eq!(
+        ran(&ledger),
+        ["header-key"],
+        "the reload keeps the initialized override"
     );
 }
