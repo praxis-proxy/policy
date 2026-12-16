@@ -311,11 +311,18 @@ pub(super) mod redis_counters {
     use std::time::Duration;
 
     use praxis_policy::{RATELIMIT_KIND, RateLimitFactory};
-    use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
+    use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL};
+    use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload, Role};
+    use praxis_policy_core::context::PluginContextTable;
     use praxis_policy_core::engine::PolicyEngine;
-    use praxis_policy_core::extensions::{Extensions, MetaExtension};
+    use praxis_policy_core::executor::PipelineResult;
+    use praxis_policy_core::extensions::{
+        CompletionExtension, Extensions, MetaExtension, TokenUsage,
+    };
     use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
-    use praxis_policy_core::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY;
+    use praxis_policy_core::ratelimit_hook::{
+        HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_PRE_IDENTITY,
+    };
     use redis::aio::ConnectionManager;
 
     pub(crate) async fn shares_counters_across_engines_and_policy_reload(url: String) {
@@ -367,6 +374,84 @@ global:
         .expect("scenario must finish within the counter window");
     }
 
+    pub(crate) async fn shares_reported_token_usage_across_engines(url: String) {
+        let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+        let yaml = format!(
+            "plugins:
+  - name: tokens
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      unit: tokens
+      missing_usage_charge: 1
+      limits: [{{max: 3, seconds: 600}}]
+routes:
+  - llm: '*'
+    rate_limits: [tokens]"
+        );
+        let client = redis::Client::open(url).expect("valid test endpoint");
+        let a = load_engine(
+            &yaml,
+            Arc::new(client.get_connection_manager().await.expect("provider A")),
+        )
+        .await;
+        let b = load_engine(
+            &yaml,
+            Arc::new(client.get_connection_manager().await.expect("provider B")),
+        )
+        .await;
+
+        let first = token_hook(&a, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert!(
+            first.continue_processing,
+            "the fresh budget admits the first input"
+        );
+        let report = token_hook(
+            &a,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(first.context_table),
+            Some(2),
+        )
+        .await;
+        assert!(
+            report.continue_processing,
+            "reporting usage allows the completion"
+        );
+
+        let second = token_hook(&b, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert!(
+            second.continue_processing,
+            "the first check and two-token report leave one token"
+        );
+        let report = token_hook(
+            &b,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(second.context_table),
+            None,
+        )
+        .await;
+        assert!(
+            report.continue_processing,
+            "reporting usage allows the completion"
+        );
+        let denied = token_hook(&a, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        let violation = denied
+            .violation
+            .expect("the fallback charge on B exhausts the shared budget");
+        assert_eq!(
+            violation.code, "ratelimit.exceeded",
+            "engine A observes the shared budget exhaustion"
+        );
+        assert_eq!(
+            violation.proto_error_code,
+            Some(429),
+            "token budget exhaustion returns HTTP 429"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
@@ -382,6 +467,42 @@ global:
             .expect("rate-limit policy loads");
         engine.initialize().await.expect("rate limiter initializes");
         engine
+    }
+
+    async fn token_hook(
+        engine: &PolicyEngine,
+        hook: &str,
+        table: Option<PluginContextTable>,
+        total: Option<u32>,
+    ) -> PipelineResult {
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(ENTITY_LLM.to_owned()),
+                entity_name: Some("test-model".to_owned()),
+                ..Default::default()
+            })),
+            completion: total.map(|total_tokens| {
+                Arc::new(CompletionExtension {
+                    tokens: Some(TokenUsage {
+                        total_tokens,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }),
+            ..Default::default()
+        };
+        engine
+            .invoke_named::<CmfHook>(
+                hook,
+                MessagePayload {
+                    message: Message::text(Role::User, ""),
+                },
+                extensions,
+                table,
+            )
+            .await
+            .0
     }
 
     async fn check(engine: &PolicyEngine) -> (bool, Option<(String, Option<i64>)>) {

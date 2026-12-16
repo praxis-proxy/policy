@@ -2181,6 +2181,71 @@ routes:
 
 const CONTEXT_KEY: &str = "ratelimit.context";
 
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+async fn redis_token_hooks_respect_the_invocation_grant_and_report_storage_failures() {
+    use praxis_policy_core::context::PluginContext;
+    use std::sync::atomic::Ordering;
+
+    let provider = Arc::new(Unavailable::default());
+    let factory = RateLimitFactory::with_redis_provider(provider.clone());
+    let mut config = plugin_config(
+        &[HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT],
+        serde_json::json!({
+            "namespace": "token-errors", "storage": "redis", "unit": "tokens",
+            "missing_usage_charge": 1, "limits": [{"max": 2, "seconds": 60}]
+        }),
+    );
+    config
+        .capabilities
+        .insert("check_persistent_ratelimit".to_owned());
+    let instance = factory.create(&config).expect("token policy loads");
+    let payload = MessagePayload {
+        message: Message::text(Role::User, ""),
+    };
+    for (hook, handler) in instance.handlers {
+        for (granted, expired) in [(false, false), (true, true), (true, false)] {
+            let mut ctx = PluginContext::new();
+            ctx.set_local(CONTEXT_KEY, serde_json::json!({}));
+            let mut ext = Extensions {
+                check_persistent_ratelimit: granted,
+                ..Default::default()
+            };
+            if expired {
+                ext = ext.with_invocation_deadline(std::time::Duration::ZERO);
+            }
+            let before = provider.0.load(Ordering::Relaxed);
+            let result = handler
+                .invoke(&payload, &ext, &mut ctx)
+                .await
+                .expect("handler returns");
+            let result =
+                praxis_policy_core::executor::extract_erased(result).expect("handler result");
+            assert_eq!(
+                provider.0.load(Ordering::Relaxed) - before,
+                usize::from(granted && !expired),
+                "{hook}"
+            );
+            if hook == HOOK_RATELIMIT_LLM_INPUT {
+                let violation = result
+                    .violation
+                    .expect("unavailable token check fails closed");
+                assert_eq!(violation.code, CODE_CHECK_FAILED);
+                assert_eq!(violation.proto_error_code, Some(503));
+            } else {
+                assert!(
+                    result.continue_processing,
+                    "an accounting failure allows the completion"
+                );
+                assert!(
+                    ctx.get_local(CONTEXT_KEY).is_none(),
+                    "a failed report consumes its context"
+                );
+            }
+        }
+    }
+}
+
 struct TokenStep {
     allowed: bool,
     violation: Option<PluginViolation>,

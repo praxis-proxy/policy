@@ -24,7 +24,7 @@ name it by `kind`.
 | `valkey` | session store | `valkey` | Persist Session Taint labels across processes. CIBA can use the same server for approvals. See [Session Taint](../apl/tainting.md). |
 | `vault` | secret provider | `secrets-vault` | Resolve `secret:` references from Vault KV v2. Not auto-registered: it needs an `HttpTransport` the host supplies. |
 | `quota` | policy plugin | `experimental-quota` | Enforce a per-principal token budget through Limitador. Experimental and excluded from `builtins`. |
-| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` or `experimental-ratelimit-redis` | Count requests with in-memory counters (default) or shared Redis counters at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, listed under `rate_limits:`, and deny with 429. Token accounting uses in-memory counters at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
+| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` or `experimental-ratelimit-redis` | Count requests with in-memory counters (default) or shared Redis counters at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, listed under `rate_limits:`, and deny with 429. Token accounting uses either store at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
 
 The default session store is in-process memory. It needs no feature and
 no `kind`, but labels in it do not survive a reload or reach a second

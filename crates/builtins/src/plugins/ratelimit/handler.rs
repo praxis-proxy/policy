@@ -117,6 +117,86 @@ pub(super) enum Limiter {
     Redis(limitador::AsyncRateLimiter),
 }
 
+impl Limiter {
+    fn add_limit(&self, limit: Limit) -> bool {
+        match self {
+            Self::Memory { limiter, .. } => limiter.add_limit(limit),
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            Self::Redis(limiter) => limiter.add_limit(limit),
+        }
+    }
+
+    async fn check_and_update(
+        &self,
+        namespace: &Namespace,
+        context: &Context<'_>,
+        extensions: &Extensions,
+    ) -> Result<CheckResult, String> {
+        match (self, extensions) {
+            (Self::Memory { limiter, lock }, _) => {
+                // Limitador's in-memory check and update are separate operations. Serialize them
+                // across this plugin instance so concurrent requests cannot exceed the limit.
+                // The result owns its counters, so the lock is released before a denial is
+                // built.
+                let _guard = lock.lock().await;
+                limiter.check_rate_limited_and_update(namespace, context, 1)
+            },
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            (Self::Redis(limiter), extensions) => {
+                redis_operation(
+                    extensions,
+                    limiter.check_rate_limited_and_update(namespace, context, 1),
+                )
+                .await?
+            },
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    async fn check(
+        &self,
+        namespace: &Namespace,
+        context: &Context<'_>,
+        extensions: &Extensions,
+    ) -> Result<CheckResult, String> {
+        match (self, extensions) {
+            (Self::Memory { limiter, .. }, _) => catch_unwind(AssertUnwindSafe(|| {
+                limiter.is_rate_limited(namespace, context, 1)
+            }))
+            .map_err(|_panic| "Limitador condition evaluation panicked")?,
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            (Self::Redis(limiter), extensions) => {
+                redis_operation(extensions, limiter.is_rate_limited(namespace, context, 1)).await?
+            },
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    async fn update(
+        &self,
+        namespace: &Namespace,
+        context: &Context<'_>,
+        delta: u64,
+        extensions: &Extensions,
+    ) -> Result<(), String> {
+        match (self, extensions) {
+            (Self::Memory { limiter, .. }, _) => catch_unwind(AssertUnwindSafe(|| {
+                limiter.update_counters(namespace, context, delta)
+            }))
+            .map_err(|_panic| "Limitador condition evaluation panicked")?,
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            (Self::Redis(limiter), extensions) => {
+                redis_operation(
+                    extensions,
+                    limiter.update_counters(namespace, context, delta),
+                )
+                .await?
+            },
+        }
+        .map_err(|error| error.to_string())
+    }
+}
+
 impl RateLimit {
     pub(super) fn new(
         config: PluginConfig,
@@ -195,12 +275,7 @@ impl RateLimit {
                 conditions,
                 variables,
             );
-            let added = match &limiter {
-                Limiter::Memory { limiter, .. } => limiter.add_limit(limit.clone()),
-                #[cfg(feature = "experimental-ratelimit-redis")]
-                Limiter::Redis(limiter) => limiter.add_limit(limit.clone()),
-            };
-            if !added {
+            if !limiter.add_limit(limit.clone()) {
                 return Err(config_error(
                     name,
                     format!("limits[{index}] duplicates an earlier limit"),
@@ -454,21 +529,6 @@ impl RateLimit {
         Ok(context)
     }
 
-    #[cfg_attr(
-        not(feature = "experimental-ratelimit-redis"),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "only the Redis variant is fallible"
-        )
-    )]
-    fn token_limiter(&self) -> Result<&RateLimiter, &'static str> {
-        match &self.limiter {
-            Limiter::Memory { limiter, .. } => Ok(limiter),
-            #[cfg(feature = "experimental-ratelimit-redis")]
-            Limiter::Redis(_) => Err("Redis storage supports only unit: requests"),
-        }
-    }
-
     /// Where the instance dispatches and what it counts.
     pub(super) const fn mode(&self) -> Mode {
         self.mode
@@ -499,34 +559,10 @@ impl RateLimit {
             .resolve_values(extensions)
             .and_then(|values| self.check_context(values))
             .map_err(|violation| *violation)?;
-        let checked = match &self.limiter {
-            Limiter::Memory { limiter, lock } => {
-                // Limitador's in-memory check and update are separate operations. Serialize them
-                // across this plugin instance so concurrent requests cannot exceed the limit.
-                // The result owns its counters, so the lock is released before a denial is
-                // built.
-                let _guard = lock.lock().await;
-                limiter.check_rate_limited_and_update(&self.namespace, &context, 1)
-            },
-            #[cfg(feature = "experimental-ratelimit-redis")]
-            Limiter::Redis(limiter) => {
-                use praxis_policy_core::host::HostServices as _;
-
-                if !extensions.check_persistent_ratelimit {
-                    return Err(self.deny_check_failed(&"check_persistent_ratelimit withheld"));
-                }
-                let check = limiter.check_rate_limited_and_update(&self.namespace, &context, 1);
-                match extensions.remaining_invocation_time() {
-                    Some(remaining) if remaining.is_zero() => {
-                        return Err(self.deny_check_failed(&"rate-limit deadline expired"));
-                    },
-                    Some(remaining) => tokio::time::timeout(remaining, check)
-                        .await
-                        .map_err(|e| self.deny_check_failed(&e))?,
-                    None => check.await,
-                }
-            },
-        };
+        let checked = self
+            .limiter
+            .check_and_update(&self.namespace, &context, extensions)
+            .await;
         match checked {
             Ok(mut result) if result.limited => Err(self.deny_exceeded(&mut result)),
             Ok(_) => Ok(()),
@@ -608,25 +644,17 @@ impl HookHandler<CmfHook> for CheckHandler {
             Err(violation) => return PluginResult::deny(*violation),
         };
         // A read-only test: the charge happens at `ratelimit.llm_output`.
-        let limiter = match core.token_limiter() {
-            Ok(limiter) => limiter,
-            Err(error) => return PluginResult::deny(core.deny_check_failed(&error)),
-        };
-        let checked = catch_unwind(AssertUnwindSafe(|| {
-            limiter.is_rate_limited(&core.namespace, &context, 1)
-        }));
+        let checked = core
+            .limiter
+            .check(&core.namespace, &context, extensions)
+            .await;
         match checked {
-            Ok(Ok(mut result)) if result.limited => {
-                PluginResult::deny(core.deny_exceeded(&mut result))
-            },
-            Ok(Ok(_)) => {
+            Ok(mut result) if result.limited => PluginResult::deny(core.deny_exceeded(&mut result)),
+            Ok(_) => {
                 ctx.set_local(CONTEXT_KEY, stored);
                 PluginResult::allow()
             },
-            Ok(Err(error)) => PluginResult::deny(core.deny_check_failed(&error)),
-            Err(_) => PluginResult::deny(
-                core.deny_check_failed(&"Limitador condition evaluation panicked"),
-            ),
+            Err(error) => PluginResult::deny(core.deny_check_failed(&error)),
         }
     }
 }
@@ -703,20 +731,12 @@ impl HookHandler<CmfHook> for ReportHandler {
         };
         let context: Context<'_> = values.into();
         let delta = self.delta(extensions);
-        let limiter = match core.token_limiter() {
-            Ok(limiter) => limiter,
-            Err(error) => {
-                core.accounting_error(&error);
-                return PluginResult::allow();
-            },
-        };
-        let charged = catch_unwind(AssertUnwindSafe(|| {
-            limiter.update_counters(&core.namespace, &context, delta)
-        }));
-        match charged {
-            Ok(Ok(())) => {},
-            Ok(Err(error)) => core.accounting_error(&error),
-            Err(_) => core.accounting_error(&"Limitador condition evaluation panicked"),
+        if let Err(error) = core
+            .limiter
+            .update(&core.namespace, &context, delta, extensions)
+            .await
+        {
+            core.accounting_error(&error);
         }
         PluginResult::allow()
     }
@@ -725,6 +745,25 @@ impl HookHandler<CmfHook> for ReportHandler {
 // -----------------------------------------------------------------------------
 // Private Utilities
 // -----------------------------------------------------------------------------
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+async fn redis_operation<T>(
+    extensions: &Extensions,
+    operation: impl Future<Output = T>,
+) -> Result<T, &'static str> {
+    use praxis_policy_core::host::HostServices as _;
+
+    if !extensions.check_persistent_ratelimit {
+        return Err("check_persistent_ratelimit withheld");
+    }
+    match extensions.remaining_invocation_time() {
+        Some(remaining) if remaining.is_zero() => Err("rate-limit deadline expired"),
+        Some(remaining) => tokio::time::timeout(remaining, operation)
+            .await
+            .map_err(|_elapsed| "rate-limit deadline expired"),
+        None => Ok(operation.await),
+    }
+}
 
 fn check_failed_denial() -> PluginViolation {
     with_status(

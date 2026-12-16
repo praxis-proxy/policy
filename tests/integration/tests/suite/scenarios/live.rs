@@ -53,6 +53,21 @@ fn has_audience(claims: &Value, audience: &str) -> bool {
 #[cfg(feature = "experimental-ratelimit-redis")]
 #[tokio::test]
 #[ignore = "needs VALKEY_TEST_URL"]
+async fn live_valkey_shares_reported_token_usage_across_engines() {
+    let Some(url) = live::valkey("shared token counters") else {
+        return;
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        super::rate_limit::redis_counters::shares_reported_token_usage_across_engines(url),
+    )
+    .await
+    .expect("the reports must complete within the counter window");
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+#[ignore = "needs VALKEY_TEST_URL"]
 async fn live_valkey_shares_counters_across_engines_and_policy_reload() {
     let Some(url) = live::valkey("shared rate-limit counters") else {
         return;

@@ -42,7 +42,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   be sent.
 
 - **Shared Redis rate-limit counters.** `ratelimit/limitador` defaults to
-  `storage: memory`. To share request counters across engines, enable the
+  `storage: memory`. To share request or token counters across engines, enable the
   `experimental-ratelimit-redis` feature, register the host's provider with
   `RateLimitFactory::with_redis_provider`, and configure `storage: redis`
   with the `check_persistent_ratelimit` capability.

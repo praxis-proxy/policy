@@ -286,9 +286,6 @@ impl RateLimitConfig {
         if self.namespace.trim().is_empty() {
             return Err("namespace must be non-empty".to_owned());
         }
-        if matches!(self.storage, Storage::Redis) && self.unit == AccountingUnit::Tokens {
-            return Err("Redis storage supports only unit: requests".to_owned());
-        }
         if self.counter_capacity == 0 {
             return Err("counter_capacity must be greater than zero".to_owned());
         }

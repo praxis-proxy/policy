@@ -399,8 +399,7 @@ no eviction event, so the plugin cannot log one. A small capacity (below
 10,000) for a counter keyed on `http.client_address` or a caller-controlled
 attribute raises a load-time warning.
 
-Token accounting uses in-memory storage. To share request counters across
-engines, enable `experimental-ratelimit-redis`.
+To share request or token counters across engines, enable `experimental-ratelimit-redis`.
 After installing the builtins and before loading policy, register the host's
 provider-backed factory on the engine:
 
@@ -417,7 +416,9 @@ Add `storage: redis` under the plugin's `config` and
 Limitador's async Redis connection provider and manages its lifecycle.
 Redis-backed counters require Redis 7.0 or later.
 Equivalent rules in the same namespace share counters on the same Redis
-database. Changing only `max` preserves the active count across a reload.
+database, even if their accounting units differ. Use separate namespaces
+for request and token budgets, including when changing a policy's `unit`.
+Changing only `max` preserves the active count across a reload.
 Changing the window selects a different counter. Concurrent checks can
 overshoot a limit.
 
@@ -425,7 +426,9 @@ The host should set timeouts for acquiring a connection and running Redis
 commands. The limiter also honors the invocation deadline when one is set.
 A Redis error or a deadline enforced by the limiter denies the request
 with `ratelimit.check_failed` (503). If the executor times out first, it
-reports `plugin_timeout`.
+reports `plugin_timeout`. A token report that cannot charge Redis logs an
+accounting error and allows the completion. PPE does not retry the report:
+a timed-out write may already have charged one or more counters.
 
 Redis counter values expire at the end of their window. Limitador keeps
 the counter keys in a per-limit index after expiry, so its memory use can
