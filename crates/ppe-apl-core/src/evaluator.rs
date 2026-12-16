@@ -646,10 +646,17 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Evaluate a `when:` condition the way [`evaluate_pdp_contained`] calls a
-/// step: on its own task, under the same budget, so a panic or hang is an
-/// error. Input too deep for any resolver is an error too.
-async fn evaluate_condition_contained(
+/// Evaluate a decision point condition the way a PDP step is called: on its
+/// own task, under the same 30 second budget, so a panic or hang is an error.
+/// Input too deep for any resolver is an error too.
+///
+/// Authorization's `when:` and authentication's conditions both use it.
+///
+/// # Errors
+///
+/// The resolver's error, or [`PdpError::Dispatch`](crate::step::PdpError::Dispatch)
+/// for a timeout, panic, cancellation or input nested too deep.
+pub async fn evaluate_condition_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
     bag: &AttributeBag,

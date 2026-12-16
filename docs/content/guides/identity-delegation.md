@@ -239,9 +239,10 @@ authentication:
   `http` fails the load. A misspelled function, or a field the request does not
   carry such as `http.query`, is found only when a request evaluates it.
 - **A result other than `true` or `false` is an error** that denies with
-  `auth.condition_error`. The decision point's `on_error:` does not apply:
-  `false` skips the step rather than denying, so reading an error as either
-  value would choose a branch the condition never chose.
+  `auth.condition_error`, and so is a decision point that panics or takes more
+  than 30 seconds, as in `authorization:`. The decision point's `on_error:`
+  does not apply: `false` skips the step rather than denying, so reading an
+  error as either value would choose a branch the condition never chose.
 - **`&&` and `||` follow CEL**, where an operand that settles the result hides
   an error in the other, unlike an APL condition, which evaluates every
   operand.

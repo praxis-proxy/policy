@@ -28,7 +28,9 @@ use std::sync::Arc;
 use praxis_policy_apl_core::authentication::{AuthenticationCondition, IdentitySlot};
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::PdpResolver;
-use praxis_policy_apl_core::{AttributeBag, ConditionError, evaluate_condition};
+use praxis_policy_apl_core::{
+    AttributeBag, ConditionError, evaluate_condition, evaluate_condition_contained,
+};
 
 use crate::context::PluginContext;
 use crate::decision::{DecisionNote, PluginAction};
@@ -116,11 +118,11 @@ struct ConditionInput<'a> {
     /// request reaches.
     bag: AttributeBag,
     /// Evaluates decision point conditions.
-    pdps: &'a dyn PdpResolver,
+    pdps: &'a Arc<dyn PdpResolver>,
 }
 
 impl<'a> ConditionInput<'a> {
-    fn new(extensions: &'a Extensions, pdps: &'a dyn PdpResolver) -> Self {
+    fn new(extensions: &'a Extensions, pdps: &'a Arc<dyn PdpResolver>) -> Self {
         let http = extensions.http.as_deref();
         let mut bag = AttributeBag::new();
         if let Some(http) = http {
@@ -134,6 +136,8 @@ impl<'a> ConditionInput<'a> {
     /// An APL condition is evaluated in strict mode: an operand that cannot be
     /// evaluated is an error whatever the other operands say. A decision point
     /// keeps its own language's rules, and an error it returns is an error here.
+    /// It runs the way authorization runs one, on its own task under a budget,
+    /// so a decision point that hangs or panics is an error too.
     ///
     /// A header the request carries under two spellings is an error to read. The
     /// bag lowercases names, so it would hold whichever value it wrote last, and
@@ -164,10 +168,14 @@ impl<'a> ConditionInput<'a> {
                         "the request carries a header under more than one spelling",
                     ));
                 }
-                self.pdps
-                    .evaluate_condition(call, &self.bag, &StructuredInput::default())
-                    .await
-                    .map_err(|error| ConditionError::new(error.to_string()))
+                evaluate_condition_contained(
+                    self.pdps,
+                    call,
+                    &self.bag,
+                    &StructuredInput::default(),
+                )
+                .await
+                .map_err(|error| ConditionError::new(error.to_string()))
             },
         }
     }
@@ -393,7 +401,7 @@ impl AuthenticationPlan {
     pub(crate) async fn select(
         &self,
         extensions: &Extensions,
-        pdps: &dyn PdpResolver,
+        pdps: &Arc<dyn PdpResolver>,
     ) -> Result<Selection, Refusal> {
         let input = ConditionInput::new(extensions, pdps);
         let mut selection = Selection::default();
@@ -916,7 +924,7 @@ mod tests {
     }
 
     /// A decision point whose condition is a bag key, which holds when the key
-    /// is present, or `error`, which cannot be evaluated.
+    /// is present, or `error`, `hang` or `panic`, which cannot be evaluated.
     struct FakeConditionPdp;
 
     #[async_trait::async_trait]
@@ -941,6 +949,8 @@ mod tests {
         ) -> Result<bool, PdpError> {
             match call.args.as_str().unwrap() {
                 "error" => Err(PdpError::Dispatch("no such key".to_owned())),
+                "hang" => std::future::pending().await,
+                "panic" => panic!("the decision point panicked"),
                 key => Ok(bag.contains(key)),
             }
         }
@@ -951,7 +961,23 @@ mod tests {
     }
 
     fn select(plan: &AuthenticationPlan) -> Result<Selection, Refusal> {
-        futures::executor::block_on(plan.select(&request(), &FakeConditionPdp))
+        run(plan.select(&request(), &fake_pdp()))
+    }
+
+    fn fake_pdp() -> Arc<dyn PdpResolver> {
+        Arc::new(FakeConditionPdp)
+    }
+
+    /// Runs `future` the way a request runs, on a runtime whose clock jumps
+    /// ahead whenever every task waits, so a decision point that hangs times
+    /// out without the test waiting.
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a test runtime builds")
+            .block_on(future)
     }
 
     /// Whether `predicate` holds for `extensions`, read the way `select` reads
@@ -960,8 +986,9 @@ mod tests {
         predicate: impl Into<serde_yaml::Value>,
         extensions: &Extensions,
     ) -> Result<bool, ConditionError> {
-        let input = ConditionInput::new(extensions, &FakeConditionPdp);
-        futures::executor::block_on(input.holds(&condition(predicate)))
+        let pdps = fake_pdp();
+        let input = ConditionInput::new(extensions, &pdps);
+        run(input.holds(&condition(predicate)))
     }
 
     #[test]
@@ -1243,6 +1270,31 @@ mod tests {
         assert_eq!(refusal.violation.code, VIOLATION_CONDITION_ERROR);
         let note = refusal.notes.last().unwrap();
         assert!(note.fields()["reason"].contains("no such key"));
+    }
+
+    /// No resolver runs: the condition is decided before the pipeline, so
+    /// neither may stall or unwind the request.
+    #[test]
+    fn a_decision_point_that_hangs_or_panics_is_a_condition_error() {
+        for (source, reason) in [("hang", "PDP timed out"), ("panic", "PDP task panicked")] {
+            let mut plan = AuthenticationPlan::default();
+            plan.push_when(None, condition(cel(source)), Vec::new());
+            plan.push_always(Vec::new());
+
+            let Err(refusal) = select(&plan) else {
+                panic!("{source}: the condition denies rather than moving on");
+            };
+            assert_eq!(
+                refusal.violation.code, VIOLATION_CONDITION_ERROR,
+                "{source}"
+            );
+            let note = refusal.notes.last().expect("a condition error note");
+            assert!(
+                note.fields()["reason"].contains(reason),
+                "{source}: the note says why, got {:?}",
+                note.fields()["reason"]
+            );
+        }
     }
 
     /// Which headers the condition reads is not known, so it cannot be checked

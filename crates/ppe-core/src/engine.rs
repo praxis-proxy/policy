@@ -3940,7 +3940,8 @@ impl PolicyEngine {
         let (entries, notes, branches) = match entries {
             RouteEntries::Flat(entries) => (entries, Vec::new(), Vec::new()),
             RouteEntries::Authentication(plan) => {
-                match plan.select(&extensions, snapshot.pdp_router.as_ref()).await {
+                let pdps: Arc<dyn PdpResolver> = snapshot.pdp_router.clone();
+                match plan.select(&extensions, &pdps).await {
                     Ok(selection) => (
                         Arc::new(selection.entries),
                         selection.notes,

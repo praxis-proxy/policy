@@ -59,7 +59,7 @@ pub use authentication::{
 };
 pub use evaluator::{
     ConditionError, Decision, FieldOutcome, PipelineEvaluation, evaluate_condition,
-    evaluate_effects, evaluate_pipeline, evaluate_rules,
+    evaluate_condition_contained, evaluate_effects, evaluate_pipeline, evaluate_rules,
 };
 pub use parser::{
     ParseError, RouteYaml, compile_policy_block_value, parse_pipeline, parse_predicate, parse_rule,

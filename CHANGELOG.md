@@ -101,10 +101,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   it). In `authentication:` it reads only `http`; in `authorization:` it reads
   what a `cel:` step reads, `subject` and `args` included. It is
   compiled when the config loads, and a missing `cel` decision point fails the
-  load. `true` runs the `do:` list, `false` skips it, and an error or a
-  non-boolean result denies, `auth.condition_error` in authentication, whatever
-  `on_error:` says. `PdpResolver` gains `condition_variables` and
-  `evaluate_condition`, which refuse by default. See [Decision point
+  load. `true` runs the `do:` list, `false` skips it, and an error, a
+  non-boolean result, a panic or a 30 second timeout denies,
+  `auth.condition_error` in authentication, whatever `on_error:` says.
+  `PdpResolver` gains `condition_variables` and `evaluate_condition`, which
+  refuse by default, and `evaluate_condition_contained` is public. See [Decision point
   conditions](docs/content/apl/apl-grammar.md#decision-point-conditions).
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
