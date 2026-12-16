@@ -14,6 +14,8 @@
 //     fail-closed). `on_error: allow` flips these degenerate cases to Allow.
 //   - custom-function registration error → reject resolver construction;
 //     if it occurs later, Deny regardless of `on_error`.
+//   - a panic while evaluating (a custom function, say) → `PdpError`,
+//     regardless of `on_error`.
 //   - a `cel:` step with no `expr` string is a config bug → `PdpError`.
 //
 // A `when: { cel: "..." }` condition chooses whether steps run, so `false`
@@ -47,9 +49,8 @@ use crate::pdps::cel::error::BuildError;
 use crate::pdps::stack;
 
 /// What to do when an expression errors at runtime (an undeclared
-/// variable, a type error, a custom-function panic) or returns a
-/// non-boolean value. A `false` result is never affected — it is
-/// always a Deny.
+/// variable, a type error) or returns a non-boolean value. A `false`
+/// result is never affected — it is always a Deny.
 ///
 /// **Compile and function-registration errors are NOT governed by this enum.** A compile error
 /// means an author wrote malformed CEL; there's no legitimate reason
@@ -61,6 +62,9 @@ use crate::pdps::stack;
 /// evaluation, including under `OnError::Allow`.
 /// Cache-full rejections (the cap was hit) are treated as eval errors
 /// — they're a runtime resource limit, not an author bug.
+/// A panic during evaluation, such as one in a custom function, is not an
+/// expression error either: the evaluation fails with a `PdpError`, which
+/// the engine denies, including under `OnError::Allow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnError {
     /// Fail-closed: a degenerate runtime outcome denies. The APL
@@ -105,6 +109,11 @@ pub type CelFunctionSetup =
     dyn Fn(&mut Context<'static, 'static>) -> Result<(), DeclarationError> + Send + Sync + 'static;
 
 /// Evaluates CEL expressions, caching compiled programs under a bounded cap.
+///
+/// Each evaluation runs on Tokio's blocking pool, so `evaluate` and
+/// `evaluate_structured` must be awaited inside a Tokio runtime and panic
+/// outside one. The caller is free to stop waiting, but an evaluation that has
+/// started runs to completion and its result is discarded.
 pub struct CelResolver {
     dialect: PdpDialect,
     on_error: OnError,
@@ -514,18 +523,37 @@ impl PdpResolver for CelResolver {
             },
         };
 
-        // 3. Build the activation from the bag, the structured input the
-        //    expression references, and author-supplied extra args. Then layer
-        //    any host-supplied custom-function bundles on top so expressions
-        //    can call into them. Setups run in registration order; later
-        //    setups can shadow earlier ones, which is the documented contract.
+        // 3. Evaluate on a blocking thread. The interpreter is synchronous,
+        //    and its cost grows with the expression and with client-supplied
+        //    input, so it must not hold the async worker: other tasks and the
+        //    caller's deadlines need that worker to make progress.
         //
         //    Converting, evaluating and dropping nested client JSON recurses,
-        //    so the whole synchronous block runs with stack headroom.
+        //    so the closure owns its inputs and they are dropped, like the
+        //    activation built from them, with stack headroom. Cloning nested
+        //    step args recurses as well.
         let structured = referenced_structured(&program, structured);
-        Ok(stack::guarded(|| {
-            self.decide(expr, &program, bag, call, &structured)
-        }))
+        let expr = expr.to_owned();
+        let args = stack::guarded(|| call.args.clone());
+        let bag = bag.clone();
+        let function_setups = self.function_setups.clone();
+        let evaluated = tokio::task::spawn_blocking(move || {
+            stack::guarded(move || {
+                Self::decide(&expr, &program, &bag, &args, &structured, &function_setups)
+            })
+        })
+        .await;
+
+        // 4. A panic or a cancelled task is not an expression error, so it is
+        //    a dispatch error rather than an `on_error` outcome: it must never
+        //    allow, and an error is never cached. The join error is dropped
+        //    because a panic message can quote request data.
+        match evaluated {
+            Ok(Evaluated::Decision(decision)) => Ok(decision),
+            Ok(Evaluated::RuntimeError(cause)) => Ok(self.on_error_decision(cause)),
+            Ok(Evaluated::RegistrationFailed) => Ok(self.registration_error_decision()),
+            Err(_) => Err(PdpError::Dispatch("CEL evaluation task failed".to_owned())),
+        }
     }
 
     /// Compiles into the same cache as evaluation, so a condition the cache has
@@ -554,32 +582,50 @@ impl PdpResolver for CelResolver {
         let program = self
             .get_or_compile(expr)
             .map_err(|e| PdpError::Dispatch(e.to_string()))?;
+        // Off the async worker, as a step is evaluated.
         let structured = referenced_structured(&program, structured);
-        stack::guarded(|| {
-            let ctx = condition_to_context(bag, &structured);
-            self.execute(&program, ctx, bag, &structured)
+        let bag = bag.clone();
+        let function_setups = self.function_setups.clone();
+        tokio::task::spawn_blocking(move || {
+            stack::guarded(move || {
+                let ctx = condition_to_context(&bag, &structured);
+                Self::execute(&program, ctx, &bag, &structured, &function_setups)
+            })
         })
+        .await
+        .map_err(|_may_quote_request| PdpError::Dispatch("CEL evaluation task failed".to_owned()))?
         .map_err(|e| PdpError::Dispatch(e.to_string()))
     }
 }
 
+/// What a blocking evaluation produced. `on_error` and its logging are applied
+/// by the caller, in the request's span.
+enum Evaluated {
+    /// The expression returned a boolean.
+    Decision(PdpDecision),
+    /// A degenerate runtime outcome whose disposition depends on `on_error`.
+    RuntimeError(String),
+    /// A host function-registration callback failed.
+    RegistrationFailed,
+}
+
 impl CelResolver {
-    /// Evaluate a compiled program and map the result to a decision.
+    /// Evaluate a compiled program on the current thread and map the result.
     fn decide(
-        &self,
         expr: &str,
         program: &Program,
         bag: &AttributeBag,
-        call: &PdpCall,
+        args: &serde_yaml::Value,
         structured: &StructuredInput,
-    ) -> PdpDecision {
-        let ctx = bag_to_context(bag, &call.args, structured);
-        match self.execute(program, ctx, bag, structured) {
-            Ok(true) => PdpDecision {
+        function_setups: &[Arc<CelFunctionSetup>],
+    ) -> Evaluated {
+        let ctx = bag_to_context(bag, args, structured);
+        match Self::execute(program, ctx, bag, structured, function_setups) {
+            Ok(true) => Evaluated::Decision(PdpDecision {
                 cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
-            },
+            }),
             Ok(false) => {
                 // Enrich the deny diagnostics with a snapshot of the
                 // values the expression actually references, so an
@@ -588,32 +634,34 @@ impl CelResolver {
                 // namespaces.
                 let mut diagnostics = vec![format!("cel: {expr}")];
                 diagnostics.extend(snapshot_referenced_values(program, bag, structured));
-                PdpDecision {
+                Evaluated::Decision(PdpDecision {
                     cacheable: true,
                     decision: Decision::Deny {
                         reason: Some("CEL expression evaluated to false".to_owned()),
                         rule_source: "cel".to_owned(),
                     },
                     diagnostics,
-                }
+                })
             },
-            Err(ExecuteError::Registration) => self.registration_error_decision(),
-            Err(ExecuteError::Runtime(cause)) => self.on_error_decision(cause),
+            Err(ExecuteError::Registration) => Evaluated::RegistrationFailed,
+            Err(ExecuteError::Runtime(cause)) => Evaluated::RuntimeError(cause),
         }
     }
 
-    /// Evaluate a compiled program in `ctx` to its boolean result. `bag` and
-    /// `structured` are what `ctx` was built from, and only describe an error.
-    /// `on_error` is not applied here: a step's decision applies it, and a
-    /// condition never does.
+    /// Evaluate a compiled program in `ctx` to its boolean result, on the
+    /// current thread. `bag` and `structured` are what `ctx` was built from,
+    /// and only describe an error. `on_error` is not applied here: a step's
+    /// decision applies it, and a condition never does. Host functions
+    /// register in order, so a later one replaces an earlier one of the same
+    /// name.
     fn execute(
-        &self,
         program: &Program,
         mut ctx: Context<'static, 'static>,
         bag: &AttributeBag,
         structured: &StructuredInput,
+        function_setups: &[Arc<CelFunctionSetup>],
     ) -> Result<bool, ExecuteError> {
-        for setup in &self.function_setups {
+        for setup in function_setups {
             setup(&mut ctx).map_err(|_error| ExecuteError::Registration)?;
         }
 
@@ -1723,33 +1771,33 @@ mod tests {
     /// even the grown segment.
     const DEEP: usize = 1_000;
 
-    /// Evaluate `expr` against `DEEP`-nested args on a 256 `KiB` thread. The
-    /// program is compiled first on a large stack, and the document is built
-    /// and dropped there, since `serde_json::Value` drop recurses too.
-    fn deep_args_on_a_small_stack(expr: &'static str) -> PdpDecision {
+    /// Evaluate `call` on 256 `KiB` threads, for both the caller and the
+    /// blocking pool. The program is compiled first on a large stack, and the
+    /// nested inputs are dropped there, since dropping them recurses too.
+    fn evaluate_on_small_stacks(call: PdpCall, structured: StructuredInput) -> PdpDecision {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 let resolver = CelResolver::new();
                 let bag = AttributeBag::new();
-                let call = cel_call(expr);
-                futures::executor::block_on(resolver.evaluate(&call, &bag)).unwrap();
-                let mut doc = serde_json::json!(true);
-                for _ in 0..DEEP {
-                    let mut level = serde_json::Map::new();
-                    level.insert("a".to_owned(), doc);
-                    doc = serde_json::Value::Object(level);
-                }
-                let structured = StructuredInput::new(None, Some(Arc::new(doc)));
+                let expr = call
+                    .args
+                    .get("expr")
+                    .and_then(|expr| expr.as_str())
+                    .unwrap();
+                resolver
+                    .get_or_compile(expr)
+                    .map_err(|e| e.to_string())
+                    .unwrap();
                 std::thread::scope(|scope| {
                     std::thread::Builder::new()
                         .stack_size(256 * 1024)
                         .spawn_scoped(scope, || {
-                            futures::executor::block_on(resolver.evaluate_structured(
-                                &call,
-                                &bag,
-                                &structured,
-                            ))
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .thread_stack_size(256 * 1024)
+                                .build()
+                                .unwrap();
+                            runtime.block_on(resolver.evaluate_structured(&call, &bag, &structured))
                         })
                         .unwrap()
                         .join()
@@ -1764,7 +1812,35 @@ mod tests {
 
     #[test]
     fn deeply_nested_args_evaluate_on_a_small_stack() {
-        let out = deep_args_on_a_small_stack("has(args.a)");
+        let mut doc = serde_json::json!(true);
+        for _ in 0..DEEP {
+            let mut level = serde_json::Map::new();
+            level.insert("a".to_owned(), doc);
+            doc = serde_json::Value::Object(level);
+        }
+        let structured = StructuredInput::new(None, Some(Arc::new(doc)));
+
+        let out = evaluate_on_small_stacks(cel_call("has(args.a)"), structured);
+
+        assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    #[test]
+    fn deeply_nested_call_args_evaluate_on_a_small_stack() {
+        let mut nested = serde_yaml::Value::Bool(true);
+        for _ in 0..DEEP {
+            let mut level = serde_yaml::Mapping::new();
+            level.insert("a".into(), nested);
+            nested = serde_yaml::Value::Mapping(level);
+        }
+        let mut call = cel_call("has(resource.a)");
+        call.args
+            .as_mapping_mut()
+            .unwrap()
+            .insert("resource".into(), nested);
+
+        let out = evaluate_on_small_stacks(call, StructuredInput::default());
+
         assert_eq!(out.decision, Decision::Allow, "{out:?}");
     }
 
@@ -1828,12 +1904,16 @@ mod tests {
         expr: &str,
         bag: &AttributeBag,
     ) -> Result<bool, String> {
-        futures::executor::block_on(resolver.evaluate_condition(
-            &condition(expr),
-            bag,
-            &StructuredInput::default(),
-        ))
-        .map_err(|e| e.to_string())
+        // A runtime, since the condition is evaluated on its blocking pool.
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a test runtime")
+            .block_on(resolver.evaluate_condition(
+                &condition(expr),
+                bag,
+                &StructuredInput::default(),
+            ))
+            .map_err(|e| e.to_string())
     }
 
     #[test]

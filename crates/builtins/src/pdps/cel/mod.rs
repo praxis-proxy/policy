@@ -115,15 +115,24 @@
 // management) or needs the full entity/relationship model. CEL trades
 // Cedar's policy-set machinery for zero-glue, in-line expressiveness.
 //
-// # Synchronous by design
+// # Synchronous interpreter, evaluated off the async worker
 //
-// CEL evaluation here is synchronous and side-effect-free — no network,
+// The CEL interpreter is synchronous and side-effect-free — no network,
 // no I/O, no async. That's deliberate: attribute resolution and any
 // side-effecting work (remote lookups, credential exchange) belong in APL
-// plugin steps that populate the bag *before* the `cel:` step runs. There
-// is no async-CEL path, and custom functions registered via
-// `CelResolver::with_functions` should likewise stay pure and fast — they
-// run inline on every evaluation while the activation context is held.
+// plugin steps that populate the bag *before* the `cel:` step runs.
+//
+// Its cost grows with the expression and the input, and a macro such as
+// `exists` or `map` can walk a large client-supplied list. So the resolver
+// runs each evaluation on Tokio's blocking pool and awaits the result, which
+// keeps the calling worker free for other requests and lets the executor's
+// per-handler timeout fire on time. This needs a Tokio runtime.
+//
+// A blocking evaluation that has started cannot be cancelled. When its caller
+// times out, it runs to completion on the blocking pool and its result is
+// discarded. Custom functions registered via `CelResolver::with_functions`
+// run on every evaluation, so they should stay pure and fast. A panic in one
+// fails the evaluation closed whatever `on_error` says.
 //
 // # Compile cache
 //

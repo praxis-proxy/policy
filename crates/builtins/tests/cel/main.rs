@@ -20,4 +20,5 @@
 
 mod conditional_authentication;
 mod decision_cache;
+mod evaluation_offload;
 mod visitor_cel_config;

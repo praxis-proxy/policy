@@ -308,6 +308,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **CEL evaluation off the async worker.** The `cel` decision point now runs
+  each evaluation on Tokio's blocking pool, as `opa` does. A slow expression no
+  longer stalls the other requests on its worker thread, and the executor's
+  per-handler timeout fires on time and reports the route handler as timed out.
+  An evaluation that has started still runs to completion; its result is
+  discarded. A panic in a custom CEL function fails the step with a fixed
+  dispatch error under either `on_error` mode, without the panic message.
+  `CelResolver` now needs a Tokio runtime when called directly.
+  ([#449](https://github.com/praxis-proxy/policy/issues/449))
+
 - **Bounded token rate-limit fallback.** `ratelimit/limitador` rejects
   `missing_usage_charge` values above 4,294,967,295 (`u32::MAX`) at load, matching
   the range of reported token counts. A few large fallback reports can no longer
