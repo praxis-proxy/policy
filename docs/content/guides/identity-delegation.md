@@ -275,7 +275,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run |
+| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
