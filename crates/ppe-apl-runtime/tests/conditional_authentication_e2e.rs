@@ -809,6 +809,37 @@ async fn the_keyed_branch_is_unavailable(resolver: &str, reason: &str, ran_first
     assert_eq!(subject(&result).as_deref(), Some("fallback"), "{resolver}");
 }
 
+/// With no `identity.resolve` handler left, the dispatch fast path would let
+/// the request through before the group could deny.
+#[tokio::test]
+async fn a_group_whose_only_resolver_is_unregistered_still_denies() {
+    let (mgr, _ledger) = engine(
+        "      - first_applicable:
+          fills: subject
+          steps:
+            - id: keyed
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [header-key]
+",
+    )
+    .await;
+    assert!(
+        mgr.unregister("header-key").is_some(),
+        "the resolver was registered"
+    );
+    assert!(
+        mgr.has_hooks_for("identity.resolve"),
+        "a configured group still needs dispatch"
+    );
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(
+        denial(&result),
+        Some("auth.resolver_unavailable"),
+        "the chosen branch's resolver is gone, so the group denies"
+    );
+}
+
 #[tokio::test]
 async fn a_chosen_branch_whose_resolver_fails_under_on_error_ignore_is_denied() {
     the_keyed_branch_is_unavailable(

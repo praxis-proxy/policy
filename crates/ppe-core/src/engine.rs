@@ -971,6 +971,21 @@ impl RouteEntries {
     }
 }
 
+/// A route cache entry, with the snapshot it was built from.
+///
+/// A reload publishes its snapshot before it clears the cache, so in between a
+/// request on the new snapshot can find an entry built from the old one. That
+/// entry would pair the old load's conditions and resolvers with the new load's
+/// decision points, so a lookup uses an entry only when the request's snapshot
+/// built it.
+struct CachedRoute {
+    /// Held weakly, which keeps the snapshot's allocation from being reused by
+    /// a later snapshot while the entry exists: an address match is always the
+    /// same load.
+    built_from: std::sync::Weak<RuntimeSnapshot>,
+    entries: RouteEntries,
+}
+
 /// Mutable runtime state held atomically swappable behind `ArcSwap`.
 ///
 /// Every read on the hot path (`invoke_*`) does a single atomic load to
@@ -1059,6 +1074,9 @@ pub(crate) struct RuntimeSnapshot {
     declares_llm_output_rate_limits: bool,
     declares_revocation: bool,
     declares_credential_bind: bool,
+    /// An `authentication:` block has a `when:` step or a group, which must
+    /// reach selection to deny when its resolvers are gone.
+    declares_conditional_authentication: bool,
 
     /// The config generation this snapshot was published as, for audit.
     generation: u64,
@@ -1122,7 +1140,8 @@ impl RuntimeSnapshot {
             },
             Some(StructuralList::Revocation) => self.declares_revocation,
             Some(StructuralList::CredentialBind) => self.declares_credential_bind,
-            _ => false,
+            Some(StructuralList::Authentication) => self.declares_conditional_authentication,
+            None => false,
         }
     }
 
@@ -1187,7 +1206,7 @@ pub struct PolicyEngine {
     /// Uses Arc so cache reads are refcount bumps (~1ns), not data copies.
     /// A route with conditional `authentication:` entries caches its plan,
     /// and each request chooses from it.
-    route_cache: RwLock<HashMap<RouteCacheKey, RouteEntries>>,
+    route_cache: RwLock<HashMap<RouteCacheKey, CachedRoute>>,
 
     /// Hasher builder for zero-allocation cache lookups via `raw_entry`.
     cache_hasher: hashbrown::DefaultHashBuilder,
@@ -1969,6 +1988,8 @@ fn snapshot_from_config(
             &config::CREDENTIAL_BIND_BLOCK,
             crate::credential_plan::HOOK_CREDENTIAL_BIND,
         );
+    let declares_conditional_authentication = policy_config.dispatch_mode().is_policy()
+        && config::declares_conditional_authentication(&policy_config);
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
     let declares_glob_named_routes = declares_glob_named_routes(&policy_config);
@@ -1989,6 +2010,7 @@ fn snapshot_from_config(
         declares_llm_output_rate_limits,
         declares_revocation,
         declares_credential_bind,
+        declares_conditional_authentication,
         generation: prev.map_or(0, |prev| prev.generation + 1),
         step_overrides,
         declares_assertions,
@@ -2096,6 +2118,7 @@ impl PolicyEngine {
             declares_llm_output_rate_limits: false,
             declares_revocation: false,
             declares_credential_bind: false,
+            declares_conditional_authentication: false,
             generation: 0,
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
@@ -5124,9 +5147,10 @@ impl PolicyEngine {
                     && key.resolved_name == resolved_name
                     && key.hook_name == hook_name
                     && key.scope.as_deref() == request_scope
-            }) {
+            }) && std::ptr::eq(cached.built_from.as_ptr(), snapshot)
+            {
                 return Ok((
-                    cached.clone(),
+                    cached.entries.clone(),
                     contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
                 ));
             }
@@ -5294,13 +5318,24 @@ impl PolicyEngine {
             // conditions and resolvers with the new load's decision points. A
             // reload stores its snapshot before it clears, and the clear waits
             // for this lock, so checking here closes the gap.
-            let replaced = !std::ptr::eq(&**self.runtime.load(), snapshot);
+            let live = self.runtime.load();
+            let replaced = !std::ptr::eq(&**live, snapshot);
+            // An entry a lookup skipped as stale is replaced, not counted
+            // against the cap.
+            let full = cache.len() >= snapshot.route_cache_max_entries
+                && !cache.contains_key(&cache_key);
             if replaced {
                 false
-            } else if cache.len() >= snapshot.route_cache_max_entries {
+            } else if full {
                 !self.route_cache_full_warned.swap(true, Ordering::AcqRel)
             } else {
-                cache.insert(cache_key, cached.clone());
+                cache.insert(
+                    cache_key,
+                    CachedRoute {
+                        built_from: Arc::downgrade(&live),
+                        entries: cached.clone(),
+                    },
+                );
                 false
             }
         };
@@ -11656,6 +11691,23 @@ routes:
             mgr.routing_cache_size(),
             1,
             "entries from the live snapshot are cached"
+        );
+
+        // A reload has published its snapshot but not yet cleared the cache.
+        mgr.runtime.store(Arc::new((*live).clone()));
+        let next = mgr.load_runtime();
+        let entries = next.registry.entries_for_hook(&hook_type);
+        let resolved = mgr
+            .filter_entries_by_route(&next, entries, &ext, "test_hook")
+            .await;
+        assert!(resolved.is_ok(), "the new snapshot resolves");
+        let cache = mgr.route_cache.read().unwrap();
+        assert_eq!(cache.len(), 1, "the stale entry is replaced, not added to");
+        assert!(
+            cache
+                .values()
+                .all(|entry| std::ptr::eq(entry.built_from.as_ptr(), Arc::as_ptr(&next))),
+            "a request on the new snapshot rebuilds instead of reading the old entry"
         );
     }
 

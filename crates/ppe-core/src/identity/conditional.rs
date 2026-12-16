@@ -74,7 +74,9 @@ pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 /// request line's method, path and host, every request header under
 /// `http.request_headers.<lowercased name>`, and the `Authorization` header
 /// split into `http.authorization.scheme` (lowercased) and
-/// `http.authorization.credentials`.
+/// `http.authorization.credentials`. A value with no space, such as a bare API
+/// key, is all credentials and writes no scheme: as a scheme it would be a
+/// credential under a key the credential gates do not cover.
 ///
 /// praxis-policy-apl-cmf writes these keys for `authorization:` by calling
 /// this, so a condition choosing a resolver and a rule reading the same key
@@ -100,13 +102,17 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
     let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
         return;
     };
-    let (scheme, credentials) = split_auth_scheme(value);
-    if scheme.is_empty() {
-        return;
-    }
-    bag.set("http.authorization.scheme", scheme.to_ascii_lowercase());
-    if let Some(credentials) = credentials.filter(|c| !c.is_empty()) {
-        bag.set("http.authorization.credentials", credentials);
+    match split_auth_scheme(value) {
+        (scheme, Some(credentials)) if !scheme.is_empty() => {
+            bag.set("http.authorization.scheme", scheme.to_ascii_lowercase());
+            if !credentials.is_empty() {
+                bag.set("http.authorization.credentials", credentials);
+            }
+        },
+        (bare, None) if !bare.is_empty() => {
+            bag.set("http.authorization.credentials", bare);
+        },
+        _ => {},
     }
 }
 
@@ -278,7 +284,11 @@ pub(crate) struct BranchCheck {
     /// The branch, as a denial names it.
     branch: String,
     fills: Option<IdentitySlot>,
-    resolvers: Vec<String>,
+    /// Each resolver, with how many entries of the request's whole list share
+    /// its name. The decision log records steps by name, and a `config:`
+    /// override keeps its base's name, so a step from another entry must not
+    /// stand in for this one: the log must hold a step for every such entry.
+    resolvers: Vec<(String, usize)>,
 }
 
 /// The resolvers a request runs, the notes on how they were chosen, and what
@@ -349,10 +359,11 @@ impl AuthenticationPlan {
                 let check = BranchCheck {
                     branch: label.clone(),
                     fills,
+                    // Counted once the request's list is chosen.
                     resolvers: branch
                         .entries
                         .iter()
-                        .map(|entry| entry.plugin_ref.name().to_owned())
+                        .map(|entry| (entry.plugin_ref.name().to_owned(), 0))
                         .collect(),
                 };
                 let last = branch.entries.len().saturating_sub(1);
@@ -503,6 +514,15 @@ impl AuthenticationPlan {
                 selection.notes,
             ));
         }
+        for check in &mut selection.branches {
+            for (name, entries) in &mut check.resolvers {
+                *entries = selection
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.plugin_ref.name() == name.as_str())
+                    .count();
+            }
+        }
         Ok(selection)
     }
 }
@@ -550,14 +570,17 @@ pub(crate) fn unkept_branch(
         .as_ref()
         .and_then(|payload| payload.as_any().downcast_ref::<IdentityPayload>());
     for check in checks {
-        for resolver in &check.resolvers {
-            let mut ran = steps
+        for (resolver, entries) in &check.resolvers {
+            let ran: Vec<_> = steps
                 .iter()
                 .filter(|step| step.plugin_name == *resolver)
-                .peekable();
-            let reason = if ran.peek().is_none() {
+                .collect();
+            // Fewer steps than entries means one of them was skipped, even if
+            // another entry of the same name succeeded. Any step that did not
+            // succeed counts against the branch, whichever entry it was.
+            let reason = if ran.len() < *entries {
                 Some("did not run")
-            } else if !ran.all(|step| succeeded(&step.action)) {
+            } else if !ran.iter().all(|step| succeeded(&step.action)) {
                 Some("did not complete")
             } else {
                 None
@@ -1024,6 +1047,26 @@ mod tests {
         }
     }
 
+    /// A bare key as the scheme would put a credential under a key the
+    /// credential gates do not cover.
+    #[test]
+    fn a_bare_authorization_value_is_credentials_with_no_scheme() {
+        let ext = request_with("GET", "/", &[("Authorization", "sk-oai-abc")]);
+        let mut bag = AttributeBag::new();
+        extract_request_attributes(ext.http.as_deref().unwrap(), &mut bag);
+        assert!(
+            !bag.contains("http.authorization.scheme"),
+            "a value with no space writes no scheme"
+        );
+        assert!(
+            matches!(
+                bag.get("http.authorization.credentials"),
+                Some(praxis_policy_apl_core::AttributeValue::String(value)) if value == "sk-oai-abc"
+            ),
+            "the whole value is the credentials"
+        );
+    }
+
     #[test]
     fn a_header_under_two_spellings_is_an_error_only_when_read() {
         let ext = request_with(
@@ -1358,6 +1401,52 @@ mod tests {
             note.fields()["reason"],
             "the `cel` decision point could not evaluate the condition",
             "the note names the decision point, not its error, which can quote the request"
+        );
+    }
+
+    /// A `config:` override keeps its base's name, so two entries can share
+    /// one. A step from one must not count for the other being skipped.
+    #[test]
+    fn a_same_name_step_does_not_stand_in_for_a_skipped_entry() {
+        let check = |entries| BranchCheck {
+            branch: "branch `keyed`".to_owned(),
+            fills: None,
+            resolvers: vec![("key".to_owned(), entries)],
+        };
+        let result = |steps: usize| {
+            let mut log = crate::decision::DecisionLog::new();
+            for _ in 0..steps {
+                log.record(
+                    "key",
+                    crate::plugin::PluginMode::Sequential,
+                    PluginAction::Allowed,
+                );
+            }
+            PipelineResult::allowed_with(
+                Box::new(IdentityPayload::new(
+                    "t",
+                    crate::identity::payload::TokenSource::default(),
+                )),
+                Extensions::default(),
+                crate::context::PluginContextTable::default(),
+            )
+            .with_decision_log(log)
+        };
+
+        let violation = unkept_branch(&[check(2)], &result(1))
+            .expect("one step for two entries of `key` is a skipped entry");
+        assert_eq!(
+            violation.code, VIOLATION_RESOLVER_UNAVAILABLE,
+            "a skipped entry makes the branch unavailable"
+        );
+        assert!(
+            violation.reason.contains("did not run"),
+            "the reason says the resolver did not run, got {}",
+            violation.reason
+        );
+        assert!(
+            unkept_branch(&[check(2)], &result(2)).is_none(),
+            "a step for each entry keeps the branch"
         );
     }
 

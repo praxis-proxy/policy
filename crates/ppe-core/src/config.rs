@@ -3261,6 +3261,17 @@ fn branch_steps(
         .flat_map(|branch| branch.run.iter())
 }
 
+/// Whether any `authentication:` block has a `when:` step or a
+/// `first_applicable:` group.
+pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool {
+    authentication_sections(config).any(|(_, block)| {
+        block
+            .steps
+            .iter()
+            .any(|entry| !entry.is_unconditional())
+    })
+}
+
 /// The names of the resolvers in a `first_applicable:` branch of any
 /// `authentication:` block: global, `global.defaults`, a route's or a group's.
 pub(crate) fn branch_resolver_names(config: &PolicyConfig) -> std::collections::BTreeSet<&str> {

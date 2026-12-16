@@ -1192,7 +1192,10 @@ mod tests {
             }),
             &["perform_http", "read_headers"],
         )
-        .expect("the scheme carries no credential, so it needs only read_headers");
+        .expect(
+            "the scheme carries no credential, since a bare Authorization value is written as \
+             credentials, so it needs only read_headers",
+        );
         assert!(
             !scheme.uses_credential_interpolation(),
             "the scheme is not marked as a credential"
