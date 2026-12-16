@@ -2793,7 +2793,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                         }));
                     }
                 }
-                Ok(())
+                validate_branch_modes(authentication, &config.plugins, context)
             };
 
         validate_authentication(&config.global.authentication, "global")?;
@@ -3073,6 +3073,68 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
         check(block, &context, non_http.as_deref(), non_llm.as_deref())?;
     }
     Ok(())
+}
+
+/// Check every resolver in a `first_applicable:` branch runs `sequential`.
+///
+/// A chosen branch must be able to end the request when its resolver declines
+/// and to fill its group's `fills:` slot, and only `sequential` can both block
+/// and modify. `disabled` loads: choosing that branch denies at dispatch.
+fn validate_branch_modes(
+    authentication: &crate::identity::RouteIdentityConfig,
+    plugins: &[PluginConfig],
+    context: &str,
+) -> Result<(), Box<PluginError>> {
+    use crate::plugin::PluginMode;
+
+    for step in branch_steps(authentication) {
+        let Some(plugin) = plugins.iter().find(|p| p.name == step.name) else {
+            continue;
+        };
+        if !matches!(plugin.mode, PluginMode::Sequential | PluginMode::Disabled) {
+            return Err(config_error(format!(
+                "{context} authentication runs plugin '{}' in a `first_applicable:` branch in \
+                 mode `{}`; a branch's resolvers must run `sequential`, the only mode that can \
+                 both end the request on a decline and fill the group's slot",
+                step.name, plugin.mode
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The resolvers in `authentication`'s `first_applicable:` branches.
+fn branch_steps(
+    authentication: &crate::identity::RouteIdentityConfig,
+) -> impl Iterator<Item = &crate::identity::ResolverStep> {
+    authentication
+        .steps
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::identity::AuthenticationEntry::FirstApplicable(group) => Some(group),
+            _ => None,
+        })
+        .flat_map(|group| group.branches.iter())
+        .flat_map(|branch| branch.run.iter())
+}
+
+/// The names of the resolvers in a `first_applicable:` branch of any
+/// `authentication:` block: global, `global.defaults`, a route's or a group's.
+pub(crate) fn branch_resolver_names(config: &PolicyConfig) -> std::collections::BTreeSet<&str> {
+    std::iter::once(&config.global.authentication)
+        .chain(config.global.defaults.values().map(|d| &d.authentication))
+        .chain(config.routes.iter().map(|route| &route.authentication))
+        .chain(
+            config
+                .global
+                .bundles
+                .values()
+                .map(|group| &group.authentication),
+        )
+        .flatten()
+        .flat_map(branch_steps)
+        .map(|step| step.name.as_str())
+        .collect()
 }
 
 /// Check every `revocation:` step and, under `require_revocation`, coverage.

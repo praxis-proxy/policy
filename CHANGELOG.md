@@ -74,9 +74,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   final. New denial codes: `auth.condition_error` when a condition cannot be
   evaluated, `auth.slot_collision` and `auth.slot_unfilled` when a list
   containing a group writes a slot twice or a branch leaves its `fills:` slot
-  empty. A group with no matching branch, or a list of `when:` steps none of
-  which holds, denies `auth.unrecognized_credential`. Lists without these
-  entries behave as before. See [Choosing a method per
+  empty, and `auth.resolver_unavailable` when a chosen branch's resolver is
+  disabled, fails under `on_error: ignore`, or has a `config:` override that
+  cannot be built. A branch's resolvers must run `mode: sequential` and serve
+  `identity.resolve`, or the load fails. A group with no matching branch, or a
+  list of `when:` steps none of which holds, denies
+  `auth.unrecognized_credential`. Lists without these entries behave as
+  before. See [Choosing a method per
   request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
   ([#379](https://github.com/praxis-proxy/policy/issues/379))
 

@@ -307,6 +307,21 @@ fn deny_allowed(
     denied
 }
 
+/// Deny an allowed `result` whose chosen `first_applicable:` branches did not
+/// run as configured, with the payload a denied result no longer carries.
+fn keep_branches(
+    branches: &[crate::identity::conditional::BranchCheck],
+    mut result: PipelineResult,
+) -> (PipelineResult, Option<Box<dyn PluginPayload>>) {
+    match crate::identity::conditional::unkept_branch(branches, &result) {
+        Some(violation) => {
+            let refused = result.modified_payload.take();
+            (deny_allowed(violation, result), refused)
+        },
+        None => (result, None),
+    }
+}
+
 /// The span of one executor invocation, counted so a nested dispatch can tell
 /// it is nested. Decrements on drop, so an early return or a panic inside the
 /// executor still closes the span.
@@ -677,6 +692,36 @@ fn create_step_overrides(
         );
     }
     Ok(Arc::new(overrides))
+}
+
+/// Refuse a resolver in a `first_applicable:` branch whose instance serves no
+/// `identity.resolve` handler: choosing that branch could never run it.
+fn validate_branch_handlers(
+    config: &PolicyConfig,
+    instances: &[crate::factory::PluginInstance],
+) -> Result<(), Box<PluginError>> {
+    use crate::identity::HOOK_IDENTITY_RESOLVE;
+
+    for name in config::branch_resolver_names(config) {
+        let unserved = config
+            .plugins
+            .iter()
+            .zip(instances)
+            .find(|(plugin, _)| plugin.name == name)
+            .is_some_and(|(_, instance)| {
+                !instance
+                    .handlers
+                    .iter()
+                    .any(|(hook, _)| *hook == HOOK_IDENTITY_RESOLVE)
+            });
+        if unserved {
+            return Err(config_error(format!(
+                "plugin '{name}' runs in a `first_applicable:` branch but serves no \
+                 `{HOOK_IDENTITY_RESOLVE}` handler, so the branch could never resolve an identity"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The entries one rate-limit hook dispatches for a request, in `rate_limits:`
@@ -2348,6 +2393,7 @@ impl PolicyEngine {
             resolve_factories(&policy_config.plugins, &registry)?
         };
         let instances = create_plugin_instances(&policy_config.plugins, &factories, context)?;
+        validate_branch_handlers(&policy_config, &instances)?;
         let step_overrides = create_step_overrides(&policy_config, &factories, context)?;
 
         // Build the new snapshot from the current one — copy-on-write so
@@ -2867,6 +2913,7 @@ impl PolicyEngine {
             &resolved,
             &crate::factory::FactoryContext::default(),
         )?;
+        validate_branch_handlers(&policy_config, &instances)?;
         let step_overrides = create_step_overrides(
             &policy_config,
             &resolved,
@@ -3890,11 +3937,15 @@ impl PolicyEngine {
         };
         // Conditions are decided here rather than cached: they read the
         // request, and a cached choice would apply one request's to the next.
-        let (entries, notes) = match entries {
-            RouteEntries::Flat(entries) => (entries, Vec::new()),
+        let (entries, notes, branches) = match entries {
+            RouteEntries::Flat(entries) => (entries, Vec::new(), Vec::new()),
             RouteEntries::Authentication(plan) => {
                 match plan.select(&extensions, snapshot.pdp_router.as_ref()).await {
-                    Ok(selection) => (Arc::new(selection.entries), selection.notes),
+                    Ok(selection) => (
+                        Arc::new(selection.entries),
+                        selection.notes,
+                        selection.branches,
+                    ),
                     Err(refusal) => {
                         let mut result = PipelineResult::denied(
                             *refusal.violation,
@@ -3919,11 +3970,12 @@ impl PolicyEngine {
                 context_table.unwrap_or_default(),
             );
             record_notes(&mut result, notes);
+            let (result, refused) = keep_branches(&branches, result);
             return Dispatched {
                 result,
                 tasks: BackgroundTasks::empty(),
                 matched,
-                refused: None,
+                refused,
             };
         }
 
@@ -3944,6 +3996,12 @@ impl PolicyEngine {
                 .await
         };
         record_notes(&mut result, notes);
+        // The executor can skip a chosen branch's resolver or carry on past
+        // one, so what the branch promised is checked on the result.
+        let (mut result, unkept) = keep_branches(&branches, result);
+        if unkept.is_some() {
+            refused = unkept;
+        }
         // A host can disable a checker between route selection and executor
         // grouping. An allow requires every checker that the route selected.
         if hook_name == crate::revocation::HOOK_REVOCATION_CHECK
@@ -4987,7 +5045,7 @@ impl PolicyEngine {
                 AuthenticationEntry::FirstApplicable(group) => {
                     let mut branches = Vec::with_capacity(group.branches.len());
                     for branch in &group.branches {
-                        let run = self.resolver_entries(snapshot, entries, &branch.run).await;
+                        let run = self.branch_entries(snapshot, entries, &branch.run).await;
                         branches.push(PlanBranch::new(
                             branch.id.clone(),
                             branch.condition.clone(),
@@ -5013,6 +5071,46 @@ impl PolicyEngine {
             .map(|step| config::resolved_step(&step.name, step.config_override.as_ref()))
             .collect();
         self.resolved_entries(snapshot, entries, &resolved).await
+    }
+
+    /// The entries for a `first_applicable:` branch, or why the branch cannot
+    /// run. Unlike [`Self::resolved_entries`], a resolver with no
+    /// `identity.resolve` handler, or whose `config:` override cannot be built,
+    /// is not left out or run with its base config: a branch is chosen to run
+    /// exactly what it names, so choosing it then denies.
+    async fn branch_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        entries: &[crate::registry::HookEntry],
+        steps: &[crate::identity::ResolverStep],
+    ) -> Result<Vec<crate::registry::HookEntry>, String> {
+        let mut run = Vec::with_capacity(steps.len());
+        for step in steps {
+            let Some(entry) = entries.iter().find(|e| e.plugin_ref.name() == step.name) else {
+                return Err(format!(
+                    "resolver `{}` has no `identity.resolve` handler",
+                    step.name
+                ));
+            };
+            let resolved = config::resolved_step(&step.name, step.config_override.as_ref());
+            let Some(overrides) = &resolved.config_overrides else {
+                run.push(entry.clone());
+                continue;
+            };
+            match self
+                .create_override_instance(entry, overrides, &snapshot.factory_context)
+                .await
+            {
+                Some(instance) => run.push(instance),
+                None => {
+                    return Err(format!(
+                        "the `config:` override of resolver `{}` could not be built",
+                        step.name
+                    ));
+                },
+            }
+        }
+        Ok(run)
     }
 
     /// The entries for a resolved plugin list, in resolution order. A plugin

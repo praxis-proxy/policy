@@ -31,9 +31,9 @@ use praxis_policy_apl_core::step::PdpResolver;
 use praxis_policy_apl_core::{AttributeBag, ConditionError, evaluate_condition};
 
 use crate::context::PluginContext;
-use crate::decision::DecisionNote;
+use crate::decision::{DecisionNote, PluginAction};
 use crate::error::{PluginError, PluginViolation};
-use crate::executor::ErasedResultFields;
+use crate::executor::{ErasedResultFields, PipelineResult};
 use crate::extensions::HttpExtension;
 use crate::hooks::payload::{Extensions, PluginPayload};
 use crate::identity::IdentityPayload;
@@ -62,6 +62,11 @@ pub const VIOLATION_SLOT_COLLISION: &str = "auth.slot_collision";
 /// filling the slot its group's `fills:` names. The branch's resolvers write
 /// other slots, which is a configuration fault rather than a bad credential.
 pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
+
+/// The denial when a chosen `first_applicable:` branch cannot run as
+/// configured: a resolver has no `identity.resolve` handler, its `config:`
+/// override could not be built, or it was disabled, failed or was skipped.
+pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
 /// request line's method, path and host, every request header under
@@ -210,29 +215,58 @@ pub(crate) struct PlanBranch {
     id: Option<String>,
     condition: Option<AuthenticationCondition>,
     entries: Vec<HookEntry>,
+    /// Why the branch cannot run, when one of its resolvers could not be
+    /// built. Choosing it denies; the other branches still run.
+    unavailable: Option<String>,
+    /// What the pipeline must show once the branch has run, set by
+    /// [`AuthenticationPlan::push_group`].
+    check: BranchCheck,
 }
 
 impl PlanBranch {
-    /// A branch running `entries`. [`AuthenticationPlan::push_group`] makes
-    /// their declines final and guards their slots.
+    /// A branch running `run`, or one that cannot run for the reason `run`
+    /// gives. [`AuthenticationPlan::push_group`] makes the resolvers' declines
+    /// final and guards their slots.
     pub(crate) fn new(
         id: Option<String>,
         condition: Option<AuthenticationCondition>,
-        entries: Vec<HookEntry>,
+        run: Result<Vec<HookEntry>, String>,
     ) -> Self {
+        let (entries, unavailable) = match run {
+            Ok(entries) => (entries, None),
+            Err(reason) => (Vec::new(), Some(reason)),
+        };
         Self {
             id,
             condition,
             entries,
+            unavailable,
+            check: BranchCheck::default(),
         }
     }
 }
 
-/// The resolvers a request runs, and the notes on how they were chosen.
+/// What a chosen branch must have done once the pipeline has run: every
+/// resolver ran and succeeded, and the group's `fills:` slot is filled.
+///
+/// The resolvers' own wrappers check the same while they run, but the
+/// executor can skip a resolver or carry on past one, so the engine checks
+/// again on the result.
+#[derive(Clone, Default)]
+pub(crate) struct BranchCheck {
+    /// The branch, as a denial names it.
+    branch: String,
+    fills: Option<IdentitySlot>,
+    resolvers: Vec<String>,
+}
+
+/// The resolvers a request runs, the notes on how they were chosen, and what
+/// the chosen branches must have done.
 #[derive(Default)]
 pub(crate) struct Selection {
     pub(crate) entries: Vec<HookEntry>,
     pub(crate) notes: Vec<DecisionNote>,
+    pub(crate) branches: Vec<BranchCheck>,
 }
 
 /// A request denied before any resolver ran.
@@ -291,6 +325,15 @@ impl AuthenticationPlan {
                     "branch `{}` of the `first_applicable:` group at entry {index}",
                     branch_label(&branch, position)
                 );
+                let check = BranchCheck {
+                    branch: label.clone(),
+                    fills,
+                    resolvers: branch
+                        .entries
+                        .iter()
+                        .map(|entry| entry.plugin_ref.name().to_owned())
+                        .collect(),
+                };
                 let last = branch.entries.len().saturating_sub(1);
                 let entries = branch
                     .entries
@@ -306,7 +349,11 @@ impl AuthenticationPlan {
                         slot_guard(final_decline(entry), fills)
                     })
                     .collect();
-                PlanBranch { entries, ..branch }
+                PlanBranch {
+                    entries,
+                    check,
+                    ..branch
+                }
             })
             .collect();
         self.units.push(Unit::Group {
@@ -418,7 +465,14 @@ impl AuthenticationPlan {
                     selection
                         .notes
                         .push(DecisionNote::new("authentication.branch_selected", fields));
+                    if let Some(reason) = &branch.unavailable {
+                        return Err(unavailable(
+                            format!("{} cannot run: {reason}", branch.check.branch),
+                            selection.notes,
+                        ));
+                    }
                     selection.entries.extend(branch.entries.iter().cloned());
+                    selection.branches.push(branch.check.clone());
                 },
             }
         }
@@ -441,6 +495,90 @@ fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
         )),
         notes,
     }
+}
+
+/// The refusal when the chosen branch cannot run as configured. Logged, since
+/// it is a fault an operator fixes rather than a credential a caller retries.
+fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
+    tracing::warn!(
+        reason = %reason,
+        "a chosen first_applicable branch cannot run, so the request is denied with \
+         auth.resolver_unavailable",
+    );
+    Refusal {
+        violation: Box::new(PluginViolation::new(VIOLATION_RESOLVER_UNAVAILABLE, reason)),
+        notes,
+    }
+}
+
+/// The violation when a branch the request chose did not do what it must,
+/// read from the pipeline's result: a resolver of the branch did not run, or
+/// ran without succeeding (an error the executor carried on past, or a block
+/// it ignored), or the branch left its group's `fills:` slot empty. `None`
+/// when every chosen branch kept to that, or the pipeline already denied.
+pub(crate) fn unkept_branch(
+    checks: &[BranchCheck],
+    result: &PipelineResult,
+) -> Option<PluginViolation> {
+    if checks.is_empty() || result.is_denied() {
+        return None;
+    }
+    let steps = result.decision_log.steps();
+    let identity = result
+        .modified_payload
+        .as_ref()
+        .and_then(|payload| payload.as_any().downcast_ref::<IdentityPayload>());
+    for check in checks {
+        for resolver in &check.resolvers {
+            let mut ran = steps
+                .iter()
+                .filter(|step| step.plugin_name == *resolver)
+                .peekable();
+            let reason = if ran.peek().is_none() {
+                Some("did not run")
+            } else if !ran.all(|step| succeeded(&step.action)) {
+                Some("did not complete")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Some(unkept(
+                    VIOLATION_RESOLVER_UNAVAILABLE,
+                    format!("resolver `{resolver}` of {} {reason}", check.branch),
+                ));
+            }
+        }
+        if let Some(slot) = check.fills
+            && !identity.is_some_and(|identity| identity.fills(slot))
+        {
+            return Some(unkept(
+                VIOLATION_SLOT_UNFILLED,
+                format!(
+                    "{} finished without filling `{}`, which its group declares",
+                    check.branch,
+                    slot.as_str()
+                ),
+            ));
+        }
+    }
+    None
+}
+
+/// Whether a resolver's step in the decision log is one it finished.
+fn succeeded(action: &PluginAction) -> bool {
+    matches!(
+        action,
+        PluginAction::Allowed | PluginAction::ModifiedPayload | PluginAction::ModifiedExtensions
+    )
+}
+
+fn unkept(code: &'static str, reason: String) -> PluginViolation {
+    tracing::warn!(
+        code,
+        reason = %reason,
+        "a chosen first_applicable branch did not run as configured, so the request is denied",
+    );
+    PluginViolation::new(code, reason)
 }
 
 /// The refusal when more than one branch of an exclusive group holds. The
@@ -894,7 +1032,11 @@ mod tests {
         plan.push_group(
             Some(IdentitySlot::Subject),
             false,
-            vec![PlanBranch::new(None, Some(condition(FAILS)), Vec::new())],
+            vec![PlanBranch::new(
+                None,
+                Some(condition(FAILS)),
+                Ok(Vec::new()),
+            )],
         );
         plan.push_always(Vec::new());
         let Err(refusal) = select(&plan) else {
@@ -935,14 +1077,18 @@ mod tests {
             None,
             false,
             vec![
-                PlanBranch::new(Some("first".to_owned()), Some(condition(FAILS)), Vec::new()),
+                PlanBranch::new(
+                    Some("first".to_owned()),
+                    Some(condition(FAILS)),
+                    Ok(Vec::new()),
+                ),
                 PlanBranch::new(
                     Some("second".to_owned()),
                     Some(condition(HOLDS)),
-                    Vec::new(),
+                    Ok(Vec::new()),
                 ),
                 // Would be an error if it were evaluated.
-                PlanBranch::new(None, Some(condition(ERRS)), Vec::new()),
+                PlanBranch::new(None, Some(condition(ERRS)), Ok(Vec::new())),
             ],
         );
         let Ok(selection) = select(&plan) else {
@@ -962,7 +1108,7 @@ mod tests {
                 PlanBranch::new(
                     Some((*id).to_owned()),
                     Some(condition(*predicate)),
-                    Vec::new(),
+                    Ok(Vec::new()),
                 )
             })
             .collect();
@@ -970,7 +1116,7 @@ mod tests {
             branches.push(PlanBranch::new(
                 Some("fallback".to_owned()),
                 None,
-                Vec::new(),
+                Ok(Vec::new()),
             ));
         }
         let mut plan = AuthenticationPlan::guarding_slots();
@@ -1047,8 +1193,8 @@ mod tests {
                     None,
                     false,
                     vec![
-                        PlanBranch::new(None, Some(condition(ERRS)), Vec::new()),
-                        PlanBranch::new(None, None, Vec::new()),
+                        PlanBranch::new(None, Some(condition(ERRS)), Ok(Vec::new())),
+                        PlanBranch::new(None, None, Ok(Vec::new())),
                     ],
                 );
                 plan
@@ -1075,8 +1221,8 @@ mod tests {
             None,
             false,
             vec![
-                PlanBranch::new(None, Some(condition(cel("http.host"))), Vec::new()),
-                PlanBranch::new(None, Some(condition(cel("http.method"))), Vec::new()),
+                PlanBranch::new(None, Some(condition(cel("http.host"))), Ok(Vec::new())),
+                PlanBranch::new(None, Some(condition(cel("http.method"))), Ok(Vec::new())),
             ],
         );
         let Ok(selection) = select(&plan) else {

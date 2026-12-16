@@ -257,10 +257,19 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
+| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
 end it with an unconditional branch.
+
+A chosen branch runs exactly the resolvers it names, so the engine checks the
+result once the pipeline ends. Each of them must have run and succeeded, and
+the `fills:` slot must be filled, whatever the resolvers' `on_error:` says. A
+resolver in a branch must run `mode: sequential`, the only mode that can both
+end the request and fill a slot, and must serve `identity.resolve`; anything
+else fails the load. A `disabled` resolver loads, and choosing its branch
+denies with `auth.resolver_unavailable` while the other branches keep working.
 
 `fills:` names a slot: `subject`, `client` or `caller_workload`. It does not
 select a branch or decide where a resolver writes; the resolver's `role:` does.

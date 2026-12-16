@@ -35,7 +35,7 @@ use praxis_policy_core::extensions::{
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
-use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::hooks::payload::{Extensions, PluginPayload};
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
@@ -100,20 +100,83 @@ impl HookHandler<IdentityHook> for ScriptedResolver {
     }
 }
 
+/// The handler for `outcome: error`: records that it ran, then fails as a
+/// resolver whose backend is down would.
+struct FailingResolver {
+    name: String,
+    ledger: Ledger,
+    inner: Arc<dyn AnyHookHandler>,
+}
+
+#[async_trait]
+impl AnyHookHandler for FailingResolver {
+    async fn invoke(
+        &self,
+        _payload: &dyn PluginPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<CoreError>> {
+        self.ledger.lock().unwrap().push(self.name.clone());
+        Err(Box::new(CoreError::Execution {
+            plugin_name: self.name.clone(),
+            message: "the scripted resolver failed".to_owned(),
+            source: None,
+            code: None,
+            details: HashMap::new(),
+            proto_error_code: None,
+        }))
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
+    }
+}
+
+/// Builds a [`ScriptedResolver`]. `outcome: error` serves a
+/// [`FailingResolver`], `outcome: unbound` serves no handler at all, and
+/// `reject: true` is a config the factory refuses.
 struct ScriptedFactory(Ledger);
 
 impl PluginFactory for ScriptedFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        if config
+            .config
+            .as_ref()
+            .and_then(|config| config.get("reject"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Err(Box::new(CoreError::Config {
+                message: "the scripted factory refuses `reject: true`".to_owned(),
+            }));
+        }
         let plugin = Arc::new(ScriptedResolver {
             cfg: config.clone(),
             ledger: Arc::clone(&self.0),
         });
-        let adapter: Arc<dyn AnyHookHandler> = Arc::new(
+        let mut adapter: Arc<dyn AnyHookHandler> = Arc::new(
             TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(&plugin)),
         );
+        let outcome = config
+            .config
+            .as_ref()
+            .and_then(|config| config.get("outcome"))
+            .and_then(serde_json::Value::as_str);
+        if outcome == Some("error") {
+            adapter = Arc::new(FailingResolver {
+                name: config.name.clone(),
+                ledger: Arc::clone(&self.0),
+                inner: adapter,
+            });
+        }
+        let handlers = if outcome == Some("unbound") {
+            Vec::new()
+        } else {
+            vec![(HOOK_IDENTITY_RESOLVE, adapter)]
+        };
         Ok(PluginInstance {
             plugin: plugin as Arc<dyn Plugin>,
-            handlers: vec![(HOOK_IDENTITY_RESOLVE, adapter)],
+            handlers,
         })
     }
 }
@@ -124,21 +187,25 @@ impl PluginFactory for ScriptedFactory {
 /// another or of a branch `id:`.
 fn config(entries: &str) -> String {
     let mut yaml = String::from("engine_settings:\n  dispatch: policy\nplugins:\n");
-    for (name, outcome) in [
-        ("good-sk-key", "subject"),
-        ("bad-sk-key", "deny"),
-        ("header-key", "subject"),
-        ("token-review", "subject"),
-        ("decliner", "decline"),
-        ("fallback", "subject"),
-        ("client-key", "client"),
+    for (name, outcome, settings) in [
+        ("good-sk-key", "subject", ""),
+        ("bad-sk-key", "deny", ""),
+        ("header-key", "subject", ""),
+        ("token-review", "subject", ""),
+        ("decliner", "decline", ""),
+        ("fallback", "subject", ""),
+        ("client-key", "client", ""),
+        ("erring-key", "error", "    on_error: ignore\n"),
+        ("idle-key", "subject", "    mode: disabled\n"),
+        ("shaping-key", "subject", "    mode: transform\n"),
+        ("hookless-key", "unbound", ""),
     ] {
         if !entries.contains(name) {
             continue;
         }
         yaml.push_str(&format!(
             "  - name: {name}\n    kind: scripted\n    hooks: [identity.resolve]\n    config: {{ \
-             outcome: {outcome} }}\n"
+             outcome: {outcome} }}\n{settings}"
         ));
     }
     yaml.push_str("routes:\n  - tool: get_weather\n    authentication:\n");
@@ -165,6 +232,18 @@ async fn engine(entries: &str) -> (Arc<PolicyEngine>, Ledger) {
         .expect("the configuration loads");
     mgr.initialize().await.expect("initialize");
     (mgr, ledger)
+}
+
+/// Why the configuration for `entries` fails to load.
+fn load_error(entries: &str) -> String {
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory(
+        "scripted",
+        Box::new(ScriptedFactory(Arc::new(Mutex::new(Vec::new())))),
+    );
+    mgr.load_config_yaml(&config(entries))
+        .expect_err("the configuration is refused")
+        .to_string()
 }
 
 /// Resolve identity for a `get_weather` request carrying `headers`.
@@ -588,6 +667,97 @@ async fn a_branch_that_leaves_its_groups_slot_empty_is_denied_as_unfilled() {
     assert_eq!(ran(&ledger), ["client-key"]);
 }
 
+/// A group whose `keyed` branch runs `resolver` for a request carrying
+/// `x-api-key`, and whose fallback runs `fallback`.
+fn keyed_or_fallback(resolver: &str) -> String {
+    format!(
+        "      - first_applicable:
+          fills: subject
+          steps:
+            - id: keyed
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [{resolver}]
+            - do: [fallback]
+"
+    )
+}
+
+/// The `keyed` branch is denied with `auth.resolver_unavailable` and a reason
+/// containing `reason`, after `ran` ran; the fallback branch still resolves.
+async fn the_keyed_branch_is_unavailable(resolver: &str, reason: &str, ran_first: &[&str]) {
+    let (mgr, ledger) = engine(&keyed_or_fallback(resolver)).await;
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(
+        denial(&result),
+        Some("auth.resolver_unavailable"),
+        "{resolver}: the chosen branch did not run as configured"
+    );
+    let violation = result.violation.as_ref().unwrap();
+    assert!(
+        violation.reason.contains(reason) && violation.reason.contains("branch `keyed`"),
+        "{resolver}: {violation:?}"
+    );
+    assert_eq!(
+        ran(&ledger),
+        ran_first,
+        "{resolver}: no other resolver stands in"
+    );
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        denial(&result),
+        None,
+        "{resolver}: the fallback branch still runs"
+    );
+    assert_eq!(subject(&result).as_deref(), Some("fallback"), "{resolver}");
+}
+
+#[tokio::test]
+async fn a_chosen_branch_whose_resolver_fails_under_on_error_ignore_is_denied() {
+    the_keyed_branch_is_unavailable(
+        "erring-key",
+        "resolver `erring-key` of branch",
+        &["erring-key"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_chosen_branch_whose_resolver_is_disabled_is_denied() {
+    the_keyed_branch_is_unavailable("idle-key", "`idle-key`", &[]).await;
+}
+
+#[tokio::test]
+async fn a_chosen_branch_whose_override_cannot_be_built_is_denied() {
+    the_keyed_branch_is_unavailable(
+        "{ name: header-key, config: { reject: true } }",
+        "the `config:` override of resolver `header-key` could not be built",
+        &[],
+    )
+    .await;
+}
+
+#[test]
+fn a_branch_resolver_that_cannot_block_fails_the_load() {
+    let error = load_error(&keyed_or_fallback("shaping-key"));
+
+    assert!(
+        error.contains("plugin 'shaping-key' in a `first_applicable:` branch in mode `transform`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_branch_resolver_with_no_identity_handler_fails_the_load() {
+    let error = load_error(&keyed_or_fallback("hookless-key"));
+
+    assert!(
+        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch but serves no `identity.resolve` handler"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn resolvers_filling_different_slots_beside_a_group_pass() {
     // A plain entry beside the group, and a branch running two resolvers whose
@@ -633,17 +803,7 @@ async fn a_list_without_a_group_keeps_its_slot_collisions() {
 
 #[test]
 fn two_groups_declaring_the_same_slot_fail_the_load() {
-    let entries = format!("{}{}", maas("good-sk-key"), maas("bad-sk-key"));
-    let mgr = Arc::new(PolicyEngine::default());
-    mgr.register_factory(
-        "scripted",
-        Box::new(ScriptedFactory(Arc::new(Mutex::new(Vec::new())))),
-    );
-
-    let error = mgr
-        .load_config_yaml(&config(&entries))
-        .expect_err("two groups promise `subject`")
-        .to_string();
+    let error = load_error(&format!("{}{}", maas("good-sk-key"), maas("bad-sk-key")));
 
     assert!(
         error.contains("route tool:get_weather:")
