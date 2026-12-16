@@ -24,6 +24,8 @@ plugins:
         path_segments: [v1, accounts, "{subject.id}"]
         query:
           tool: "{meta.entity_name}"
+      response:
+        projection: [/active]
       auth:
         kind: shared_secret
         scheme: bearer
@@ -39,6 +41,8 @@ plugins:
         ttl_seconds: 30
         max_entries: 10000
         max_bytes: 67108864
+        max_entry_bytes: 1048576
+        on_oversize: bypass_cache
 
 routes:
   - tool: check_account
