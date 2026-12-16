@@ -189,11 +189,13 @@ plus a tenant key that is always present, so a request with no user and
 no groups still produces a tenant-scoped read, provided the document is
 tenant-bound. Every key also carries the resource hash, so each budget is
 per (subject, resource). A `group` subject's key is qualified with the
-`organization` subject's id (`{org}/{name}`), and a name already containing
-`/` is left as it is — so a token group named `b/c` in organization `a`
-would share its key with group `c` in organization `b`. A request
-carrying a group name containing `/` is therefore denied (see
-[Identity subjects](#identity-subjects)). Subject kinds are open in the crate; v1 binds only
+`organization` subject's id (`{org}/{name}`), and both parts are
+percent-encoded first — `%` to `%25`, then `/` to `%2F`
+([pricetag-metering#185](https://github.com/redhat-et/pricetag-metering/pull/185)),
+so a `/` inside a name is never a separator. Group `acme/eng` in
+organization `x` keys as `x/acme%2Feng`, distinct from group `eng` in
+organization `acme`, and names containing `/` — Keycloak full-path groups,
+the motivating case — are read like any other. Subject kinds are open in the crate; v1 binds only
 the ADR's three request-time kinds. `Over` is not a denial — `over` is
 written only for budget policies configured with soft overage, and hard
 enforcement writes `deny` ([ADR, admission contract][adr-contract]). The
@@ -209,7 +211,11 @@ The crate must arrive on crates.io before `crates/builtins` can name it —
 `deny.toml` admits no git sources, and the builtins crate is published.
 Publication is pending and this proposal plans as if it will be there: the
 optional dependency behind `experimental-budget` is the design, and
-publication gates *when* the real backend lands, not *what* it is.
+publication gates *when* the real backend lands, not *what* it is. The
+pinned version must include
+[pricetag-metering#185](https://github.com/redhat-et/pricetag-metering/pull/185):
+before it, a group name containing `/` collides with another
+organization's group key.
 
 The crate's own `RedisKVStore` is not used — it connects eagerly from a
 synchronous factory and applies no read timeout. Instead the crate is
@@ -441,15 +447,23 @@ sent and no organization key is read.
 **Groups.** They pass as plain names, exactly as received from the token;
 the crate qualifies each key with the organization ([ADR, group and
 organization scoping][adr-scoping]), and the plugin never qualifies a name
-itself. A group the plugin cannot send unambiguously denies the request
-with `budget.group_rejected` (403), counted: a name containing `/`, which
-the crate treats as already qualified and would collide with another
-organization's group key, and any group value `normalize()` rejects.
-Omitting it and reading the request's other subjects and the tenant would
-silently skip that group's budget — the same reason the cap below denies
-rather than truncates. Open question 1 asks for an unambiguous encoding
-coordinated with the service, which would let such names be read rather
-than denied. Each group is one key per read, so groups are capped: a request
+itself. A `/` in a group name needs no handling on the read side: the
+crate encodes it (see [The crate](#the-crate)). The write side cannot yet
+budget such a group: the service reads the first `/` in a policy subject
+as organization qualification, so no policy can target a group whose
+literal name contains `/`, and its flag is never written
+([pricetag-metering#185](https://github.com/redhat-et/pricetag-metering/pull/185)).
+Such a group therefore has no group-level budget, while the request's
+other levels — user, organization, tenant and its other groups — are
+still read and enforced. The plugin reads it and counts it
+(`budget.attribution_incomplete`) so operators can see that traffic;
+denying it would refuse every user carrying such a group to protect a
+budget nobody can create. Open question 1 asks how a policy should name
+it. A group value `normalize()` rejects denies
+the request with `budget.group_rejected` (403), counted. Omitting it and
+reading the request's other subjects and the tenant would silently skip
+that group's budget — the same reason the cap below denies rather than
+truncates. Each group is one key per read, so groups are capped: a request
 carrying more than `max` groups (default 50) is denied with
 `budget.too_many_groups` and counted, rather than truncated — dropping
 groups would silently skip their budgets.
@@ -566,7 +580,7 @@ crate.
   | `budget.resource_missing` | 400 | the request names no model — the client can fix it |
   | `budget.resource_missing` | 503 | the gateway produced no provider — the client cannot |
   | `budget.too_many_groups` | 403 | the identity carries more groups than `max` |
-  | `budget.group_rejected` | 403 | a group cannot be sent unambiguously — a `/` in its name, or rejected by `normalize()` |
+  | `budget.group_rejected` | 403 | a group value `normalize()` rejects |
 
   An outage reported as 429 would send clients into budget back-off for a
   gateway fault, so only exhaustion carries 429, keeping denials
@@ -770,7 +784,7 @@ The parts land in this order; each is reviewable on its own.
 | A metadata-sourced subject resolves after its fetch step ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | integration case with `metadata/http` supplying `organization`: the record reaches `ratelimit.llm_input` and the organization key is read; until a carry-over mechanism exists, a `metadata.` source is refused at load |
 | A typo'd source or an uncovered capability fails the load | validation tests naming the entry; the default `group` source without `read_teams` is refused |
 | Subjects reach the crate as the ADR expects | unit test: a user, two groups and an organization become four subjects; an absent organization adds none; groups pass unqualified and the crate's keys carry `{org}/{group}` |
-| Groups cannot collide across organizations | unit tests: a group named `b/c` with organization `a` denies with `budget.group_rejected`, counted; so does a group with a control character; group `c` with organization `b` still reads under the crate's `b/c` key |
+| Groups cannot collide across organizations | unit tests against the crate: group `acme/eng` with organization `x` reads under `x/acme%2Feng`, and group `eng` with organization `acme` under `acme/eng` — two distinct keys; a literal-slash group is read, not denied, and counted as `budget.attribution_incomplete`; a group with a control character denies with `budget.group_rejected`, counted |
 | The group cap holds | unit test: `max + 1` groups deny with `budget.too_many_groups`, counted; `max` groups read normally |
 | A step reads the resolved identity without re-parsing the token ([#1668](https://github.com/praxis-proxy/praxis/issues/1668)) | policy test on the existing bag keys (`subject.*`, `claim.*`, `tenant.id`) |
 | A document configuring budget enforcement without a tenant section fails validation ([#1669](https://github.com/praxis-proxy/praxis/issues/1669)) | load-validation test |
@@ -786,15 +800,19 @@ The parts land in this order; each is reviewable on its own.
 
 ## Open questions
 
-1. **Separators in group names.** Two characters are ambiguous today. A
-   `/` collides across organizations in the crate's group keys, which
-   treat a name containing `/` as already qualified; the plugin denies a
-   request carrying one. A `,` forges an extra group in the comma-separated
-   `X-MaaS-Group` header; the projection rejects such groups. Rejecting
-   on our side only is a workaround: should the metering service and the
-   crate agree on an unambiguous encoding instead — escaping `/` in a
-   plain group name, and accepting a repeated header — so both sides
-   handle these names the same way?
+1. **Separators in group names.** Two gaps remain on the service side.
+   **Slash:** the crate keys a literal `research/eng` group as
+   `research%2Feng`
+   ([pricetag-metering#185](https://github.com/redhat-et/pricetag-metering/pull/185)),
+   but a policy subject's first `/` always reads as organization
+   qualification, so no policy can budget that group — an operator who
+   writes `research/eng` meaning the literal Keycloak group gets group
+   `eng` in organization `research` instead. How should a policy name a
+   group whose literal name contains `/` — for instance, accepting an
+   encoded subject name (`research%2Feng`) as literal? **Comma:** a `,`
+   forges an extra group in the comma-separated `X-MaaS-Group` header, so
+   the projection rejects such groups. Should the service accept a
+   repeated header instead?
 2. **Provider when one filter routes across providers.** The read runs at
    `ratelimit.llm_input`, which Praxis calls before routing with the same
    extensions as `cmf.llm_input`; Praxis sets the llm payload extension's
