@@ -734,7 +734,7 @@ fn collect_metadata_path(path: &str, paths: &mut HashSet<String>) {
     paths.extend(metadata_subscript_operands(path));
 }
 
-pub(crate) fn metadata_subscript_operands(path: &str) -> Vec<String> {
+fn metadata_subscript_operands(path: &str) -> Vec<String> {
     let mut operands = Vec::new();
     let mut remaining = path;
     while let Some(open) = remaining.find('[') {

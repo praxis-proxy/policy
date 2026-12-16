@@ -2085,20 +2085,21 @@ fn validate_metadata_projection_reads(
     }
     let prefix = format!("metadata.{name}.");
     let instance_prefix = prefix.trim_end_matches('.');
-    let mut references = crate::dispatch_plan::metadata_read_paths(route);
+    let apl = crate::dispatch_plan::metadata_read_paths(route)
+        .into_iter()
+        .map(|reference| (reference, false));
+    let mut asserted = Vec::new();
     for direction in [Direction::Request, Direction::Response] {
         for header in effective_assertion_headers(assertions, direction) {
-            let paths: Vec<&str> = match &header.source {
-                AuthoredSource::From(path) => vec![path],
-                AuthoredSource::Members(members) => members.values().map(String::as_str).collect(),
-            };
-            for path in paths {
-                references.push(path.to_owned());
-                references.extend(crate::dispatch_plan::metadata_subscript_operands(path));
+            match &header.source {
+                AuthoredSource::From(path) => asserted.push((path.clone(), true)),
+                AuthoredSource::Members(members) => {
+                    asserted.extend(members.values().map(|path| (path.clone(), true)));
+                },
             }
         }
     }
-    for reference in references {
+    for (reference, literal) in apl.chain(asserted) {
         if reference == "metadata" || reference == instance_prefix {
             return Err(format!(
                 "{location}: metadata source `{name}` is projected, but policy reads the whole metadata record"
@@ -2108,7 +2109,9 @@ fn validate_metadata_projection_reads(
         let Some(path) = reference.strip_prefix(&prefix) else {
             continue;
         };
-        if path.starts_with('$') || path.contains('[') || path.is_empty() {
+        // An assertion source path is split on `.` alone, so `[` is part of a
+        // literal key there; in APL it opens a computed subscript.
+        if path.starts_with('$') || path.is_empty() || (!literal && path.contains('[')) {
             continue;
         }
         let pointer = format!(
@@ -2331,6 +2334,48 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn assertion_sources_are_literal_paths_for_projection_checks() {
+        let check = |projection: &str, source: &str| {
+            let plugin_config = yaml(&format!("response:\n  projection: {projection}\n"));
+            let hooks = Vec::new();
+            let capabilities = Vec::new();
+            let plugin = EffectivePlugin {
+                name: "account_status",
+                kind: "metadata/http",
+                hooks: &hooks,
+                capabilities: CapsView::Global(&capabilities),
+                config: Some(&plugin_config),
+                on_error: None,
+            };
+            let assertions: AssertionsConfig = serde_yaml::from_str(&format!(
+                "request:\n  headers:\n    - name: x-account-flag\n      from: {source}\n"
+            ))
+            .expect("valid assertion source");
+            validate_metadata_projection_reads(
+                "tool:check_account",
+                &CompiledRoute::new("tool:check_account"),
+                &[&assertions],
+                "account_status",
+                &plugin,
+            )
+        };
+
+        check(
+            "[\"/flags[metadata]\"]",
+            "\"metadata.account_status.flags[metadata]\"",
+        )
+        .expect("a bracketed assertion key is a literal key the projection covers");
+        let error = check("[/active]", "\"metadata.account_status.flags[x]\"")
+            .expect_err("an uncovered bracketed assertion key fails at load");
+        assert!(
+            error
+                .to_string()
+                .contains("metadata.account_status.flags[x]"),
+            "{error}"
+        );
     }
 
     #[test]
