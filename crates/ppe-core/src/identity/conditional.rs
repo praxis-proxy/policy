@@ -1204,10 +1204,9 @@ mod tests {
             "a matching step that cannot run is a configuration fault"
         );
         assert!(
-            refusal
-                .violation
-                .reason
-                .contains("`when:` step `keyed` at authentication entry 0 cannot run: resolver `keyed`"),
+            refusal.violation.reason.contains(
+                "`when:` step `keyed` at authentication entry 0 cannot run: resolver `keyed`"
+            ),
             "{}",
             refusal.violation.reason
         );

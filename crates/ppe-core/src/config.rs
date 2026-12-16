@@ -3110,9 +3110,12 @@ fn validate_lists_with_groups(config: &PolicyConfig) -> Result<(), Box<PluginErr
     );
     for (label, route) in lists {
         let entries = fold_authentication_layers(authentication_layers(config, route));
-        let has_group = entries
-            .iter()
-            .any(|entry| matches!(entry, crate::identity::AuthenticationEntry::FirstApplicable(_)));
+        let has_group = entries.iter().any(|entry| {
+            matches!(
+                entry,
+                crate::identity::AuthenticationEntry::FirstApplicable(_)
+            )
+        });
         if !has_group {
             continue;
         }
