@@ -51,6 +51,7 @@ async-trait = { workspace = true }
 # client, no runtime, no TLS. PPE never performs HTTP itself; a host
 # installs an `HttpTransport`.
 http = { workspace = true }
+regex = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

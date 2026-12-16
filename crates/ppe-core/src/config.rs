@@ -18,9 +18,13 @@
 // and a `plugins:` activation list at any scope.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::hash::{BuildHasher as _, Hash, Hasher, RandomState};
 use std::path::Path;
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::warn;
 
@@ -1008,7 +1012,7 @@ impl StringOrList {
 /// equality, which keeps `http:` consistent with the name selectors and makes
 /// breadth explicit. The map form asks for a segment-boundary prefix with
 /// `path_prefix:`, or an exact path with `path:`, and may narrow either by
-/// `method:`.
+/// `method:` and `headers:`.
 ///
 /// ```yaml
 /// http: /healthz                                   # one exact path
@@ -1031,7 +1035,7 @@ pub enum HttpSelector {
     Path(String),
     /// Several exact paths.
     Paths(Vec<String>),
-    /// A prefix or exact path, optionally narrowed by method.
+    /// A prefix or exact path, optionally narrowed by method and headers.
     Match(HttpMatch),
 }
 
@@ -1053,10 +1057,65 @@ pub struct HttpMatch {
     /// Methods this selector accepts. Absent accepts any method.
     #[serde(skip_serializing_if = "Option::is_none")]
     method: Option<StringOrList>,
+
+    /// Request headers that must match. Header names are stored lowercase.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, HttpHeaderMatcher>,
+}
+
+/// One exact or regular-expression request-header value match.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum HttpHeaderMatcher {
+    Exact(String),
+    Regex(HttpHeaderRegex),
+}
+
+#[derive(Clone, Serialize)]
+struct HttpHeaderRegex {
+    regex: String,
+    #[serde(skip)]
+    compiled: Regex,
+}
+
+impl HttpHeaderMatcher {
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::Exact(expected) => value == expected,
+            Self::Regex(regex) => regex.compiled.is_match(value),
+        }
+    }
+
+    fn hash_identity<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Exact(value) => {
+                "exact".hash(state);
+                value.hash(state);
+            },
+            Self::Regex(regex) => {
+                "regex".hash(state);
+                regex.regex.hash(state);
+            },
+        }
+    }
+}
+
+impl fmt::Debug for HttpHeaderMatcher {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Exact(_) => "exact",
+            Self::Regex(_) => "regex",
+        };
+        formatter
+            .debug_struct("HttpHeaderMatcher")
+            .field("kind", &kind)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// The keys the map form of `http:` accepts.
-const HTTP_MATCH_KEYS: &[&str] = &["path", "path_prefix", "method"];
+const HTTP_MATCH_KEYS: &[&str] = &["path", "path_prefix", "method", "headers"];
 
 impl HttpSelector {
     /// A selector matching one exact path, for a host building a route in Rust
@@ -1099,6 +1158,13 @@ impl HttpSelector {
         match self {
             Self::Path(_) | Self::Paths(_) => None,
             Self::Match(m) => m.method.as_ref(),
+        }
+    }
+
+    fn header_matchers(&self) -> Option<&BTreeMap<String, HttpHeaderMatcher>> {
+        match self {
+            Self::Path(_) | Self::Paths(_) => None,
+            Self::Match(m) => Some(&m.headers),
         }
     }
 
@@ -1245,6 +1311,7 @@ impl<'de> Deserialize<'de> for HttpSelector {
                                 ))
                             })?);
                         },
+                        "headers" => parsed.headers = parse_http_header_matchers(&value)?,
                         other => {
                             return Err(D::Error::custom(format!(
                                 "unknown key `{other}` under `http:` (accepts {})",
@@ -1263,7 +1330,70 @@ impl<'de> Deserialize<'de> for HttpSelector {
     }
 }
 
-/// Read one path-valued key of the `http:` map form.
+fn parse_http_header_matchers<E: serde::de::Error>(
+    value: &serde_yaml::Value,
+) -> Result<BTreeMap<String, HttpHeaderMatcher>, E> {
+    let serde_yaml::Value::Mapping(entries) = value else {
+        return Err(E::custom(
+            "http.headers must be a map of header names to matchers",
+        ));
+    };
+    if entries.is_empty() {
+        return Err(E::custom(
+            "http.headers must contain at least one header matcher",
+        ));
+    }
+
+    let mut parsed = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(name) = key.as_str() else {
+            return Err(E::custom("http.headers keys must be header names"));
+        };
+        let name = http::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|error| E::custom(format!("invalid HTTP header name {name}: {error}")))?;
+        let name = name.as_str().to_owned();
+        if parsed.contains_key(&name) {
+            return Err(E::custom(format!(
+                "http.headers declares header {name} more than once, ignoring case"
+            )));
+        }
+        let matcher = match value {
+            serde_yaml::Value::String(exact) => HttpHeaderMatcher::Exact(exact.clone()),
+            serde_yaml::Value::Mapping(fields) => {
+                let regex_key = serde_yaml::Value::String("regex".to_owned());
+                if fields.len() != 1 || !fields.contains_key(&regex_key) {
+                    return Err(E::custom(format!(
+                        "http.headers.{name} must be an exact string or a map with only regex"
+                    )));
+                }
+                let pattern = fields
+                    .get(&regex_key)
+                    .and_then(serde_yaml::Value::as_str)
+                    .ok_or_else(|| {
+                        E::custom(format!(
+                            "http.headers.{name}.regex must be a regular-expression string"
+                        ))
+                    })?;
+                let compiled = Regex::new(pattern).map_err(|_error| {
+                    E::custom(format!("invalid regex for http.headers.{name}.regex"))
+                })?;
+                HttpHeaderMatcher::Regex(HttpHeaderRegex {
+                    regex: pattern.to_owned(),
+                    compiled,
+                })
+            },
+            _ => {
+                return Err(E::custom(format!(
+                    "http.headers.{name} must be an exact string or a map with regex"
+                )));
+            },
+        };
+        parsed.insert(name, matcher);
+    }
+    Ok(parsed)
+}
+
+/// Read one path-valued key of the HTTP map form.
 fn http_selector_path<E: serde::de::Error>(
     key: &str,
     value: &serde_yaml::Value,
@@ -3290,6 +3420,7 @@ pub(crate) fn assertions_reachability_gaps(config: &PolicyConfig) -> Vec<String>
 /// uncovered, so a narrowed root prefix is not one.
 fn is_http_catch_all(selector: &HttpSelector) -> bool {
     selector.method().is_none()
+        && selector.header_matchers().is_none_or(BTreeMap::is_empty)
         && selector
             .path_prefix()
             .is_some_and(|prefix| prefix.trim_matches('/').is_empty())
@@ -3457,6 +3588,33 @@ fn score_http_match(selector: &HttpSelector, path: &str, method: Option<&str>) -
     Some(path_score.saturating_add(method_narrowing_bonus(selector.method())))
 }
 
+fn http_header_matchers_match(
+    matchers: Option<&BTreeMap<String, HttpHeaderMatcher>>,
+    headers: Option<&HashMap<String, String>>,
+) -> bool {
+    matchers.is_none_or(|matchers| {
+        matchers.iter().all(|(name, matcher)| {
+            let Some(headers) = headers else {
+                return false;
+            };
+            let mut matching_headers = headers
+                .iter()
+                .filter(|(request_name, _)| request_name.eq_ignore_ascii_case(name));
+            let Some((_, value)) = matching_headers.next() else {
+                return false;
+            };
+            matching_headers.next().is_none() && matcher.matches(value)
+        })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteSpecificity {
+    existing: usize,
+    header_count: usize,
+    exact_header_count: usize,
+}
+
 /// The static bundle-membership tags a route declares: its `meta.tags`
 /// plus any `groups:` sugar, unified into one stream. `groups:` is only a
 /// discoverable spelling for the common "join this bundle" case — it
@@ -3550,12 +3708,20 @@ fn selector_names(selector: &StringOrList) -> Vec<String> {
 fn http_selector_names(selector: &HttpSelector) -> Vec<String> {
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
-        return vec![rendered_prefix_name(prefix, methods.as_deref())];
+        return vec![render_http_selector_name(
+            rendered_prefix_name(prefix, methods.as_deref()),
+            selector.header_matchers(),
+        )];
     }
     selector
         .exact_paths()
         .iter()
-        .map(|declared| rendered_exact_name(declared, methods.as_deref()))
+        .map(|declared| {
+            render_http_selector_name(
+                rendered_exact_name(declared, methods.as_deref()),
+                selector.header_matchers(),
+            )
+        })
         .collect()
 }
 
@@ -3577,6 +3743,36 @@ fn rendered_exact_name(declared: &str, methods: Option<&str>) -> String {
         Some(methods) => format!("{methods} path:{declared}"),
         None => declared.to_owned(),
     }
+}
+
+fn render_http_selector_name(
+    name: String,
+    headers: Option<&BTreeMap<String, HttpHeaderMatcher>>,
+) -> String {
+    let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
+        return name;
+    };
+    // Route identities feed annotation lookup and cache keys, which are also
+    // exposed in diagnostics. Hash the canonical configured selector with a
+    // process-random key so secret header predicates cannot be recovered from
+    // logs or guessed with an offline dictionary. The same key is used for all
+    // route rendering in this process, keeping identities stable across reloads.
+    static HASHERS: OnceLock<[RandomState; 2]> = OnceLock::new();
+    let hashers = HASHERS.get_or_init(|| [RandomState::new(), RandomState::new()]);
+    let fingerprint = hashers.each_ref().map(|build_hasher| {
+        let mut hasher = build_hasher.build_hasher();
+        "praxis-http-route-identity-v1".hash(&mut hasher);
+        name.hash(&mut hasher);
+        for (header, matcher) in headers {
+            header.hash(&mut hasher);
+            matcher.hash_identity(&mut hasher);
+        }
+        hasher.finish()
+    });
+    format!(
+        "header-match:{:016x}{:016x}",
+        fingerprint[0], fingerprint[1]
+    )
 }
 
 /// The method set a selector narrows by, or `None` when it accepts any method.
@@ -3623,11 +3819,14 @@ fn matched_selector_name(selector: &StringOrList, entity_name: &str) -> Option<S
 fn matched_http_name(selector: &HttpSelector, path: &str) -> Option<String> {
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
-        return Some(rendered_prefix_name(prefix, methods.as_deref()));
+        return Some(render_http_selector_name(
+            rendered_prefix_name(prefix, methods.as_deref()),
+            selector.header_matchers(),
+        ));
     }
-    Some(rendered_exact_name(
-        matched_exact_path(selector, path)?,
-        methods.as_deref(),
+    Some(render_http_selector_name(
+        rendered_exact_name(matched_exact_path(selector, path)?, methods.as_deref()),
+        selector.header_matchers(),
     ))
 }
 
@@ -3648,14 +3847,15 @@ fn matched_exact_path<'a>(selector: &'a HttpSelector, path: &str) -> Option<&'a 
 /// The request description route resolution matches against.
 ///
 /// The four name selectors match against `name`. A generic HTTP request matches
-/// on its path and method instead, because a path is never the name a request
-/// arrives under.
+/// on its path, method, and headers instead, because a path is never the name a
+/// request arrives under.
 #[derive(Debug, Clone, Copy)]
 pub struct RouteQuery<'a> {
     entity_type: &'a str,
     name: &'a str,
     path: &'a str,
     method: Option<&'a str>,
+    headers: Option<&'a HashMap<String, String>>,
     scope: Option<&'a str>,
 }
 
@@ -3669,6 +3869,7 @@ impl<'a> RouteQuery<'a> {
             name,
             path: "",
             method: None,
+            headers: None,
             scope: None,
         }
     }
@@ -3681,8 +3882,16 @@ impl<'a> RouteQuery<'a> {
             name: "",
             path,
             method,
+            headers: None,
             scope: None,
         }
+    }
+
+    /// Add request headers for HTTP route matching.
+    #[must_use]
+    pub fn with_headers(mut self, headers: Option<&'a HashMap<String, String>>) -> Self {
+        self.headers = headers;
+        self
     }
 
     /// Narrow the query to the request's scope.
@@ -5062,7 +5271,7 @@ pub fn resolve_route<'a>(
     config: &'a PolicyConfig,
     query: RouteQuery<'_>,
 ) -> Option<MatchedRoute<'a>> {
-    let mut best: Option<(usize, MatchedRoute<'a>)> = None;
+    let mut best: Option<(RouteSpecificity, MatchedRoute<'a>)> = None;
 
     for route in &config.routes {
         let route_scope = route.meta.as_ref().and_then(|m| m.scope.as_deref());
@@ -5072,14 +5281,17 @@ pub fn resolve_route<'a>(
             (Some(_), _) => continue,                                    // scope mismatch — skip
         };
 
-        let Some((base_specificity, name)) = score_route_match(route, query) else {
+        let Some((mut specificity, name)) = score_route_match(route, query) else {
             continue;
         };
 
-        let total = base_specificity.saturating_add(scope_bonus);
+        specificity.existing = specificity.existing.saturating_add(scope_bonus);
 
-        if best.as_ref().is_none_or(|(s, _)| total > *s) {
-            best = Some((total, MatchedRoute { route, name }));
+        if best
+            .as_ref()
+            .is_none_or(|(best_specificity, _)| specificity > *best_specificity)
+        {
+            best = Some((specificity, MatchedRoute { route, name }));
         }
     }
 
@@ -5091,11 +5303,34 @@ pub fn resolve_route<'a>(
 ///
 /// HTTP scores on its own scale in its own arm, so the four name selectors keep
 /// the buckets and the arithmetic they have.
-fn score_route_match(route: &RouteEntry, query: RouteQuery<'_>) -> Option<(usize, String)> {
+fn score_route_match(
+    route: &RouteEntry,
+    query: RouteQuery<'_>,
+) -> Option<(RouteSpecificity, String)> {
     if query.entity_type == ENTITY_HTTP {
         let selector = route.http.as_ref()?;
+        let headers = selector.header_matchers();
         let score = score_http_match(selector, query.path, query.method)?;
-        return Some((score, matched_http_name(selector, query.path)?));
+        if !http_header_matchers_match(headers, query.headers) {
+            return None;
+        }
+        let (header_count, exact_header_count) = headers.map_or((0, 0), |matchers| {
+            (
+                matchers.len(),
+                matchers
+                    .values()
+                    .filter(|matcher| matches!(matcher, HttpHeaderMatcher::Exact(_)))
+                    .count(),
+            )
+        });
+        return Some((
+            RouteSpecificity {
+                existing: score,
+                header_count,
+                exact_header_count,
+            },
+            matched_http_name(selector, query.path)?,
+        ));
     }
 
     let matcher = match query.entity_type {
@@ -5106,7 +5341,14 @@ fn score_route_match(route: &RouteEntry, query: RouteQuery<'_>) -> Option<(usize
         _ => None,
     }?;
     let score = score_entity_match(Some(matcher), query.name)?;
-    Some((score, matched_selector_name(matcher, query.name)?))
+    Some((
+        RouteSpecificity {
+            existing: score,
+            header_count: 0,
+            exact_header_count: 0,
+        },
+        matched_selector_name(matcher, query.name)?,
+    ))
 }
 
 #[cfg(test)]
@@ -8497,6 +8739,27 @@ routes:
         );
     }
 
+    #[test]
+    fn a_root_prefix_narrowed_by_headers_is_not_the_catch_all() {
+        let cfg = parse_config(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins: []
+routes:
+  - http:
+      path_prefix: /
+      headers: { x-tenant: production }
+"#,
+        )
+        .expect("the fixture must load");
+        assert_eq!(
+            http_routing_gaps(&cfg).len(),
+            1,
+            "requests without the required header still fall through to global policy"
+        );
+    }
+
     /// The routing-off report is gone rather than reworded: hook dispatch
     /// rejects `routes:` outright, so an `http:` route only ever reaches the gap
     /// scan in policy mode and the branch had no input left.
@@ -9815,6 +10078,144 @@ routes:
     /// route matched it.
     fn http_name(config: &PolicyConfig, path: &str, method: Option<&str>) -> Option<String> {
         resolve_route(config, RouteQuery::http(path, method)).map(|matched| matched.name)
+    }
+
+    #[test]
+    fn header_matchers_filter_and_order_http_routes() {
+        let cfg = routed_config(
+            r#"  - http:
+      path_prefix: /v1
+      headers:
+        x-model: { regex: "^meta-.*$" }
+  - http:
+      path_prefix: /v1
+      headers:
+        X-Model: meta-llama
+  - http:
+      path_prefix: /v1
+      headers:
+        x-model: meta-llama
+        x-tenant: production
+"#,
+        );
+
+        let llama_headers = HashMap::from([
+            ("X-MODEL".to_owned(), "meta-llama".to_owned()),
+            ("x-tenant".to_owned(), "production".to_owned()),
+        ]);
+        let matched = resolve_route(
+            &cfg,
+            RouteQuery::http("/v1/chat", Some("POST")).with_headers(Some(&llama_headers)),
+        )
+        .expect("all declared header conditions match");
+        assert_eq!(
+            matched
+                .route
+                .http
+                .as_ref()
+                .and_then(HttpSelector::header_matchers)
+                .map(BTreeMap::len),
+            Some(2),
+            "more matching header conditions win after path and method specificity tie"
+        );
+
+        let llama_only = HashMap::from([("x-model".to_owned(), "meta-llama".to_owned())]);
+        let matched = resolve_route(
+            &cfg,
+            RouteQuery::http("/v1/chat", Some("POST")).with_headers(Some(&llama_only)),
+        )
+        .expect("the exact route and regex route both match");
+        assert!(matches!(
+            matched
+                .route
+                .http
+                .as_ref()
+                .and_then(HttpSelector::header_matchers)
+                .and_then(|headers| headers.get("x-model")),
+            Some(HttpHeaderMatcher::Exact(_))
+        ));
+
+        let mistral = HashMap::from([("x-model".to_owned(), "meta-mistral".to_owned())]);
+        let matched = resolve_route(
+            &cfg,
+            RouteQuery::http("/v1/chat", Some("POST")).with_headers(Some(&mistral)),
+        )
+        .expect("the regex route accepts another matching model value");
+        assert!(matches!(
+            matched
+                .route
+                .http
+                .as_ref()
+                .and_then(HttpSelector::header_matchers)
+                .and_then(|headers| headers.get("x-model")),
+            Some(HttpHeaderMatcher::Regex(_))
+        ));
+
+        assert!(
+            resolve_route(&cfg, RouteQuery::http("/v1/chat", Some("POST"))).is_none(),
+            "a header-qualified route must not match when the host supplies no headers"
+        );
+    }
+
+    #[test]
+    fn header_predicates_are_redacted_from_route_names_and_debug_output() {
+        let yaml = r#"  - http:
+      path_prefix: /v1
+      headers:
+        authorization: "Bearer secret-header-value"
+        x-private-pattern: { regex: "needle-[0-9]+" }
+"#;
+        let first = routed_config(yaml);
+        let repeated = routed_config(yaml);
+        let identity = route_entity_identity(&first.routes[0])
+            .expect("the route declares an HTTP selector")
+            .1
+            .remove(0);
+        let repeated_identity = route_entity_identity(&repeated.routes[0])
+            .expect("the repeated config declares an HTTP selector")
+            .1
+            .remove(0);
+        assert_eq!(
+            identity, repeated_identity,
+            "reloads preserve route identity"
+        );
+        assert!(!identity.contains("secret-header-value"));
+        assert!(!identity.contains("needle-[0-9]+"));
+
+        let debug = format!(
+            "{:?}",
+            first.routes[0].http.as_ref().expect("HTTP selector")
+        );
+        assert!(!debug.contains("secret-header-value"), "{debug}");
+        assert!(!debug.contains("needle-[0-9]+"), "{debug}");
+
+        let changed = routed_config(
+            r#"  - http:
+      path_prefix: /v1
+      headers:
+        authorization: "Bearer different-secret-value"
+        x-private-pattern: { regex: "needle-[0-9]+" }
+"#,
+        );
+        let changed_identity = route_entity_identity(&changed.routes[0])
+            .expect("the changed route declares an HTTP selector")
+            .1
+            .remove(0);
+        assert_ne!(
+            identity, changed_identity,
+            "predicate changes invalidate route keys"
+        );
+
+        let malformed = parse_config(
+            "engine_settings:\n  dispatch: policy\nplugins: []\nroutes:\n  - http:\n      path_prefix: /v1\n      headers: { authorization: { regex: \"private-pattern[\" } }\n",
+        )
+        .expect_err("an invalid regular expression is rejected");
+        let diagnostic = malformed.to_string();
+        assert!(diagnostic.contains("invalid regex"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("private-pattern["),
+            "regex parse diagnostics must not disclose the configured pattern: {diagnostic}"
+        );
     }
 
     /// The prefix a request matched, which is how a case tells two prefix

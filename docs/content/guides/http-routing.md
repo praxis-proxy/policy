@@ -26,7 +26,7 @@ routes:
 ```
 
 The map form takes exactly one of `path:` or `path_prefix:`, optionally
-narrowed by `method:`:
+narrowed by `method:` and request `headers:`:
 
 ```yaml
 routes:
@@ -45,8 +45,64 @@ routes:
         - "allow"
 ```
 
-Anything other than `path`, `path_prefix`, and `method` in that map is
-a load error.
+Header selectors support an exact string or a map with a `regex:` string:
+
+```yaml
+plugins:
+  - name: meta-model-limits
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [read_headers]
+    config:
+      namespace: meta-model
+      bindings:
+        client: http.client_address
+      limits:
+        - max: 100
+          seconds: 60
+          variables: [client]
+
+  - name: meta-llama-limits
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [read_headers]
+    config:
+      namespace: meta-llama
+      bindings:
+        client: http.client_address
+      limits:
+        - max: 20
+          seconds: 60
+          variables: [client]
+
+routes:
+  - http:
+      path_prefix: /v1
+      headers:
+        x-gateway-model-name:
+          regex: "^meta.*$"
+    rate_limits: [meta-model-limits]
+
+  - http:
+      path_prefix: /v1
+      headers:
+        x-gateway-model-name: meta-llama
+    rate_limits: [meta-llama-limits]
+```
+
+Exact values compare case-sensitively. Regexes use Rust regex matching and search
+anywhere in the value unless anchored with `^` and `$`. Header names are
+case-insensitive. Every declared condition must match; a missing header means
+the route does not match. Invalid header names, regexes, and matcher shapes fail
+configuration loading.
+
+These `rate_limits:` entries count requests by client address. Header-selected
+HTTP routes do not provide LLM token accounting: `ratelimit.llm_input` and
+`ratelimit.llm_output` require an `llm:` route or another supported LLM scope.
+The host must supply `http.client_address` from the TCP peer or a trusted proxy.
+
+Anything other than `path`, `path_prefix`, `method`, and `headers` in the
+HTTP selector map is a load error.
 
 ## Precedence
 
@@ -56,6 +112,11 @@ order:
 1. An exact path outranks a prefix.
 2. A longer prefix outranks a shorter one.
 3. A narrower method set breaks a remaining tie.
+4. When path, method, and scope specificity tie, more header conditions
+   outrank fewer.
+5. With the same number of conditions, exact header matches outrank regex
+   matches.
+6. The first declared route wins any remaining tie.
 
 `/api/v1/status` above wins over the `/api/v1` prefix beside it,
 regardless of declaration order.
@@ -66,6 +127,10 @@ prefix is normalized instead: one trailing slash is dropped at parse
 time, so `path_prefix: /api/` and `path_prefix: /api` are the same
 selector. A prefix matches on segment boundaries, so `/api` does not
 match `/apidocs`.
+
+Header conditions are routing inputs. If a policy trusts a header set by a
+gateway or another trusted component, the host must remove any client-supplied
+value and populate the trusted value before policy route resolution.
 
 ## The catch-all
 

@@ -3353,6 +3353,7 @@ dependencies = [
  "openssl",
  "praxis-policy-core",
  "praxis-policy-orchestration",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

@@ -363,7 +363,7 @@ fn resolve_contract_route<'a>(
     )
 }
 
-/// The `http:` route a request's path, method and scope select.
+/// The `http:` route a request's path, method, headers, and scope select.
 fn resolve_http_route<'a>(
     policy_config: &'a PolicyConfig,
     extensions: &Extensions,
@@ -373,10 +373,13 @@ fn resolve_http_route<'a>(
         .http
         .as_deref()
         .and_then(|http| http.method.as_deref());
+    let headers = extensions.http.as_deref().map(|http| &http.request_headers);
     let request_scope = extensions.meta.as_deref().and_then(|m| m.scope.as_deref());
     config::resolve_route(
         policy_config,
-        config::RouteQuery::http(path, method).with_scope(request_scope),
+        config::RouteQuery::http(path, method)
+            .with_headers(headers)
+            .with_scope(request_scope),
     )
 }
 
@@ -4582,9 +4585,12 @@ impl PolicyEngine {
             self.warn_once_if_route_list_is_unreachable(snapshot, hook_name, path);
             routing_config.zip(path).and_then(|(policy_config, path)| {
                 let method = request_line.and_then(|http| http.method.as_deref());
+                let headers = request_line.map(|http| &http.request_headers);
                 config::resolve_route(
                     policy_config,
-                    config::RouteQuery::http(path, method).with_scope(request_scope),
+                    config::RouteQuery::http(path, method)
+                        .with_headers(headers)
+                        .with_scope(request_scope),
                 )
             })
         } else {
@@ -13130,6 +13136,61 @@ routes:
             "only the prefix route's plugin fires, and it reads the path and the \
              entity name exactly as the host set them"
         );
+    }
+
+    #[tokio::test]
+    async fn header_qualified_http_route_uses_the_host_request_headers() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: observer
+    kind: test/record
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+routes:
+  - http:
+      path_prefix: /v1
+      headers: { authorization: "Bearer route-secret-value" }
+    authentication: [observer]
+  - http: { path_prefix: /v1 }
+"#;
+        let (mgr, ledger) = recording_engine(yaml).await;
+        let (events, sink) = capturing();
+
+        let mut selected = http_request(Some("/v1/chat"));
+        Arc::make_mut(selected.http.as_mut().expect("the request has HTTP data"))
+            .request_headers
+            .insert(
+                "Authorization".to_owned(),
+                "Bearer route-secret-value".to_owned(),
+            );
+        let selected_result =
+            dispatch(&mgr, crate::identity::HOOK_IDENTITY_RESOLVE, selected).await;
+        let fallback_result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            http_request(Some("/v1/chat")),
+        )
+        .await;
+
+        assert!(selected_result.continue_processing);
+        assert!(fallback_result.continue_processing);
+        assert_eq!(
+            plugins_that_fired(&ledger),
+            vec!["observer".to_owned()],
+            "only the request carrying the matching header reaches the qualified route"
+        );
+        let traces = events.matching("Resolved route for request");
+        assert_eq!(traces.len(), 2, "each request produces one route trace");
+        assert!(
+            traces
+                .iter()
+                .all(|trace| !trace.contains("route-secret-value")),
+            "route diagnostics must not expose header predicates: {traces:?}"
+        );
+        drop(sink);
     }
 
     #[tokio::test]
