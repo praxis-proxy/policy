@@ -24,6 +24,7 @@
 // plugin's config to enforce either.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use praxis_policy_apl_core::authentication::{AuthenticationCondition, IdentitySlot};
 use praxis_policy_apl_core::route::StructuredInput;
@@ -33,7 +34,7 @@ use praxis_policy_apl_core::{
 };
 
 use crate::context::PluginContext;
-use crate::decision::{DecisionNote, PluginAction};
+use crate::decision::DecisionNote;
 use crate::error::{PluginError, PluginViolation};
 use crate::executor::{ErasedResultFields, PipelineResult};
 use crate::extensions::HttpExtension;
@@ -252,9 +253,9 @@ pub(crate) struct PlanBranch {
     /// Why the branch cannot run, when one of its resolvers could not be
     /// built. Choosing it denies; the other branches still run.
     unavailable: Option<String>,
-    /// What the pipeline must show once the branch has run, set by
+    /// The branch, as a denial names it, set by
     /// [`AuthenticationPlan::push_group`].
-    check: BranchCheck,
+    label: String,
 }
 
 impl PlanBranch {
@@ -275,7 +276,7 @@ impl PlanBranch {
             condition,
             entries,
             unavailable,
-            check: BranchCheck::default(),
+            label: String::new(),
         }
     }
 }
@@ -286,16 +287,49 @@ impl PlanBranch {
 /// The resolvers' own wrappers check the same while they run, but the
 /// executor can skip a resolver or carry on past one, so the engine checks
 /// again on the result.
-#[derive(Clone, Default)]
 pub(crate) struct BranchCheck {
     /// The branch, as a denial names it.
     branch: String,
     fills: Option<IdentitySlot>,
-    /// Each resolver, with how many entries of the request's whole list share
-    /// its name. The decision log records steps by name, and a `config:`
-    /// override keeps its base's name, so a step from another entry must not
-    /// stand in for this one: the log must hold a step for every such entry.
-    resolvers: Vec<(String, usize)>,
+    /// Each resolver, with how far its run on this request got. Read from the
+    /// branch's own handlers rather than the decision log, which names steps
+    /// only by plugin: a `config:` override keeps its base's name, so another
+    /// entry's step could stand in for this one.
+    resolvers: Vec<(String, Arc<AtomicU8>)>,
+}
+
+/// How far a chosen branch's resolver got on a request.
+const NOT_RUN: u8 = 0;
+const STARTED: u8 = 1;
+const COMPLETED: u8 = 2;
+
+impl BranchCheck {
+    /// Append `entries` to `run`, each behind a fresh [`Tracked`], and return
+    /// the check reading their progress.
+    fn track(
+        branch: String,
+        fills: Option<IdentitySlot>,
+        entries: &[HookEntry],
+        run: &mut Vec<HookEntry>,
+    ) -> Self {
+        let mut resolvers = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let progress = Arc::new(AtomicU8::new(NOT_RUN));
+            resolvers.push((entry.plugin_ref.name().to_owned(), Arc::clone(&progress)));
+            run.push(HookEntry {
+                plugin_ref: Arc::clone(&entry.plugin_ref),
+                handler: Arc::new(Tracked {
+                    inner: Arc::clone(&entry.handler),
+                    progress,
+                }),
+            });
+        }
+        Self {
+            branch,
+            fills,
+            resolvers,
+        }
+    }
 }
 
 /// The resolvers a request runs, the notes on how they were chosen, and what
@@ -374,16 +408,6 @@ impl AuthenticationPlan {
                     "branch `{}` of the `first_applicable:` group at entry {index}",
                     branch_label(&branch, position)
                 );
-                let check = BranchCheck {
-                    branch: label.clone(),
-                    fills,
-                    // Counted once the request's list is chosen.
-                    resolvers: branch
-                        .entries
-                        .iter()
-                        .map(|entry| (entry.plugin_ref.name().to_owned(), 0))
-                        .collect(),
-                };
                 let last = branch.entries.len().saturating_sub(1);
                 let entries = branch
                     .entries
@@ -401,7 +425,7 @@ impl AuthenticationPlan {
                     .collect();
                 PlanBranch {
                     entries,
-                    check,
+                    label,
                     ..branch
                 }
             })
@@ -532,12 +556,17 @@ impl AuthenticationPlan {
                         .push(DecisionNote::new("authentication.branch_selected", fields));
                     if let Some(reason) = &branch.unavailable {
                         return Err(unavailable(
-                            format!("{} cannot run: {reason}", branch.check.branch),
+                            format!("{} cannot run: {reason}", branch.label),
                             selection.notes,
                         ));
                     }
-                    selection.entries.extend(branch.entries.iter().cloned());
-                    selection.branches.push(branch.check.clone());
+                    let check = BranchCheck::track(
+                        branch.label.clone(),
+                        *fills,
+                        &branch.entries,
+                        &mut selection.entries,
+                    );
+                    selection.branches.push(check);
                 },
             }
         }
@@ -546,15 +575,6 @@ impl AuthenticationPlan {
                 "no authentication entry applies to the request".to_owned(),
                 selection.notes,
             ));
-        }
-        for check in &mut selection.branches {
-            for (name, entries) in &mut check.resolvers {
-                *entries = selection
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.plugin_ref.name() == name.as_str())
-                    .count();
-            }
         }
         Ok(selection)
     }
@@ -587,10 +607,11 @@ fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
 }
 
 /// The violation when a branch the request chose did not do what it must,
-/// read from the pipeline's result: a resolver of the branch did not run, or
-/// ran without succeeding (an error the executor carried on past, or a block
-/// it ignored), or the branch left its group's `fills:` slot empty. `None`
-/// when every chosen branch kept to that, or the pipeline already denied.
+/// read from its own resolvers and the pipeline's result: a resolver of the
+/// branch did not run, or ran without succeeding (an error the executor
+/// carried on past, or a block it ignored), or the branch left its group's
+/// `fills:` slot empty. `None` when every chosen branch kept to that, or the
+/// pipeline already denied.
 pub(crate) fn unkept_branch(
     checks: &[BranchCheck],
     result: &PipelineResult,
@@ -598,26 +619,16 @@ pub(crate) fn unkept_branch(
     if checks.is_empty() || result.is_denied() {
         return None;
     }
-    let steps = result.decision_log.steps();
     let identity = result
         .modified_payload
         .as_ref()
         .and_then(|payload| payload.as_any().downcast_ref::<IdentityPayload>());
     for check in checks {
-        for (resolver, entries) in &check.resolvers {
-            let ran: Vec<_> = steps
-                .iter()
-                .filter(|step| step.plugin_name == *resolver)
-                .collect();
-            // Fewer steps than entries means one of them was skipped, even if
-            // another entry of the same name succeeded. Any step that did not
-            // succeed counts against the branch, whichever entry it was.
-            let reason = if ran.len() < *entries {
-                Some("did not run")
-            } else if !ran.iter().all(|step| succeeded(&step.action)) {
-                Some("did not complete")
-            } else {
-                None
+        for (resolver, progress) in &check.resolvers {
+            let reason = match progress.load(Ordering::Acquire) {
+                COMPLETED => None,
+                STARTED => Some("did not complete"),
+                _ => Some("did not run"),
             };
             if let Some(reason) = reason {
                 return Some(unkept(
@@ -640,14 +651,6 @@ pub(crate) fn unkept_branch(
         }
     }
     None
-}
-
-/// Whether a resolver's step in the decision log is one it finished.
-fn succeeded(action: &PluginAction) -> bool {
-    matches!(
-        action,
-        PluginAction::Allowed | PluginAction::ModifiedPayload | PluginAction::ModifiedExtensions
-    )
 }
 
 fn unkept(code: &'static str, reason: String) -> PluginViolation {
@@ -731,6 +734,38 @@ fn condition_refusal(
             "an authentication condition could not be evaluated",
         )),
         notes: std::mem::take(notes),
+    }
+}
+
+/// A chosen branch's resolver for one request, recording how far it got: it
+/// completes when it returns a result that continues the pipeline without a
+/// violation. One that is skipped, fails or times out does not.
+struct Tracked {
+    inner: Arc<dyn AnyHookHandler>,
+    progress: Arc<AtomicU8>,
+}
+
+#[async_trait::async_trait]
+impl AnyHookHandler for Tracked {
+    async fn invoke(
+        &self,
+        payload: &dyn PluginPayload,
+        extensions: &Extensions,
+        ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+        self.progress.store(STARTED, Ordering::Release);
+        let result = self.inner.invoke(payload, extensions, ctx).await?;
+        if result
+            .downcast_ref::<ErasedResultFields>()
+            .is_some_and(|fields| fields.continue_processing && fields.violation.is_none())
+        {
+            self.progress.store(COMPLETED, Ordering::Release);
+        }
+        Ok(result)
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
     }
 }
 
@@ -1468,49 +1503,48 @@ mod tests {
         );
     }
 
-    /// A `config:` override keeps its base's name, so two entries can share
-    /// one. A step from one must not count for the other being skipped.
+    /// The check reads the branch's own resolver, not the decision log: a
+    /// `config:` override keeps its base's name, so another entry's step could
+    /// stand in for it.
     #[test]
-    fn a_same_name_step_does_not_stand_in_for_a_skipped_entry() {
-        let check = |entries| BranchCheck {
+    fn a_branch_is_kept_only_when_its_own_resolver_completed() {
+        let check = |progress| BranchCheck {
             branch: "branch `keyed`".to_owned(),
             fills: None,
-            resolvers: vec![("key".to_owned(), entries)],
+            resolvers: vec![("key".to_owned(), Arc::new(AtomicU8::new(progress)))],
         };
-        let result = |steps: usize| {
-            let mut log = crate::decision::DecisionLog::new();
-            for _ in 0..steps {
-                log.record(
-                    "key",
-                    crate::plugin::PluginMode::Sequential,
-                    PluginAction::Allowed,
-                );
-            }
-            PipelineResult::allowed_with(
-                Box::new(IdentityPayload::new(
-                    "t",
-                    crate::identity::payload::TokenSource::default(),
-                )),
-                Extensions::default(),
-                crate::context::PluginContextTable::default(),
-            )
-            .with_decision_log(log)
-        };
+        let mut log = crate::decision::DecisionLog::new();
+        log.record(
+            "key",
+            crate::plugin::PluginMode::Sequential,
+            crate::decision::PluginAction::Allowed,
+        );
+        let result = PipelineResult::allowed_with(
+            Box::new(IdentityPayload::new(
+                "t",
+                crate::identity::payload::TokenSource::default(),
+            )),
+            Extensions::default(),
+            crate::context::PluginContextTable::default(),
+        )
+        .with_decision_log(log);
 
-        let violation = unkept_branch(&[check(2)], &result(1))
-            .expect("one step for two entries of `key` is a skipped entry");
-        assert_eq!(
-            violation.code, VIOLATION_RESOLVER_UNAVAILABLE,
-            "a skipped entry makes the branch unavailable"
-        );
+        for (progress, reason) in [(NOT_RUN, "did not run"), (STARTED, "did not complete")] {
+            let violation = unkept_branch(&[check(progress)], &result)
+                .expect("a step of the same name does not keep the branch");
+            assert_eq!(
+                violation.code, VIOLATION_RESOLVER_UNAVAILABLE,
+                "{reason}: the branch is unavailable"
+            );
+            assert!(
+                violation.reason.contains(reason),
+                "the reason says the resolver {reason}, got {}",
+                violation.reason
+            );
+        }
         assert!(
-            violation.reason.contains("did not run"),
-            "the reason says the resolver did not run, got {}",
-            violation.reason
-        );
-        assert!(
-            unkept_branch(&[check(2)], &result(2)).is_none(),
-            "a step for each entry keeps the branch"
+            unkept_branch(&[check(COMPLETED)], &result).is_none(),
+            "a completed resolver keeps the branch"
         );
     }
 

@@ -866,6 +866,39 @@ async fn a_chosen_branch_whose_resolver_fails_under_on_error_ignore_is_denied() 
     .await;
 }
 
+/// A `config:` override keeps its base's name. An ignored error from a
+/// standalone override must not count against a group running the base.
+#[tokio::test]
+async fn a_same_name_error_outside_the_branch_does_not_deny_it() {
+    let entries = "      - name: erring-key
+        config: { outcome: subject }
+      - first_applicable: { fills: subject, steps: [erring-key] }
+";
+    let yaml =
+        config(entries).replace("config: { outcome: error }", "config: { outcome: subject }");
+    let yaml = yaml.replacen(
+        "      - name: erring-key\n        config: { outcome: subject }",
+        "      - name: erring-key\n        config: { outcome: error }",
+        1,
+    );
+    let ledger: Ledger = Arc::new(Mutex::new(Vec::new()));
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scripted", Box::new(ScriptedFactory(Arc::clone(&ledger))));
+    mgr.load_config_yaml(&yaml)
+        .expect("the configuration loads");
+    mgr.initialize().await.expect("initialize");
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        denial(&result),
+        None,
+        "the branch's own resolver completed: {:?}",
+        result.violation
+    );
+    assert_eq!(subject(&result).as_deref(), Some("erring-key"));
+    assert_eq!(ran(&ledger), ["erring-key", "erring-key"]);
+}
+
 #[tokio::test]
 async fn a_chosen_branch_whose_resolver_is_disabled_is_denied() {
     the_keyed_branch_is_unavailable("idle-key", "`idle-key`", &[]).await;
