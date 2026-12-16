@@ -226,9 +226,9 @@ projection applies equally on misses and hits.
   `/profile/name` is selected, is refused too.
 - Reads through opaque PDP documents or computed subscripts cannot be checked
   statically.
-- Empty keys, such as `/` or `/a//b`, are refused at load. A policy path splits
-  on `.`, so a key that contains `.`, such as `/a.b`, can be projected but not
-  read by policy; a read of `a.b` is checked as `/a/b`.
+- Empty keys, such as `/` or `/a//b`, are refused at load. Response object keys
+  cannot contain `.`, so a response carrying one, such as `{"a.b": 1}`, fails
+  with `metadata.bad_response` before projection runs.
 
 - `key` must list every template reference. One that cannot change the answer
   may go in `key_exempt` with a reason instead; a warning is logged at load and
