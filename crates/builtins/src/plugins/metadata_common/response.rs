@@ -347,8 +347,14 @@ fn projection_container(value: &Value) -> Value {
     }
 }
 
+/// An array index per [RFC 6901 Section 4]: unsigned digits, no leading zero.
+///
+/// [RFC 6901 Section 4]: https://datatracker.ietf.org/doc/html/rfc6901#section-4
 fn array_index(segment: &str) -> Option<usize> {
-    if segment.is_empty() || (segment.len() > 1 && segment.starts_with('0')) {
+    if segment.is_empty()
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
+        || (segment.len() > 1 && segment.starts_with('0'))
+    {
         return None;
     }
     segment.parse().ok()
@@ -649,6 +655,23 @@ mod tests {
             parsed.facts.value(),
             Some(&json!({"roles": [null, {"name": "writer"}]})),
             "array positions remain stable while unselected fields are removed"
+        );
+    }
+
+    #[test]
+    fn rfc_6901_section_4_array_indices_are_unsigned_digits() {
+        let source = json!({"roles": ["reader", "writer"], "flags": {"+1": "kept"}});
+        for signed in ["/roles/+1", "/roles/-0", "/roles/ 1"] {
+            assert_eq!(
+                project(&source, &[signed.to_owned()]),
+                Some(json!({})),
+                "`{signed}` is not an array index"
+            );
+        }
+        assert_eq!(
+            project(&source, &["/flags/+1".to_owned()]),
+            Some(json!({"flags": {"+1": "kept"}})),
+            "`+1` stays a valid object key"
         );
     }
 
