@@ -1015,6 +1015,45 @@ fn a_transform_resolver_beside_a_group_fails_the_load() {
     }
 }
 
+/// Load checks the configured modes; a host can still register a handler in
+/// mode `transform` afterwards, and the guarded list must not run it.
+#[tokio::test]
+async fn a_transform_handler_registered_beside_a_group_is_denied() {
+    let (mgr, ledger) = engine(&format!(
+        "{}      - client-key\n",
+        keyed_or_fallback("header-key")
+    ))
+    .await;
+    let mut cfg = mgr
+        .unregister("client-key")
+        .expect("the resolver was registered")
+        .trusted_config()
+        .clone();
+    cfg.mode = praxis_policy_core::plugin::PluginMode::Transform;
+    mgr.register_handler::<IdentityHook, _>(
+        Arc::new(ScriptedResolver {
+            cfg: cfg.clone(),
+            ledger: Arc::clone(&ledger),
+        }),
+        cfg,
+    )
+    .expect("the handler registers");
+
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("resolver `client-key` runs in mode `transform`"),
+        "{:?}",
+        result.violation
+    );
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+}
+
 #[tokio::test]
 async fn a_transform_resolver_in_a_list_without_a_group_still_loads() {
     let (mgr, _ledger) = engine(&keyed_when_then_fallback("shaping-key")).await;

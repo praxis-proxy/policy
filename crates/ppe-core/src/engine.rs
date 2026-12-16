@@ -5443,6 +5443,22 @@ impl PolicyEngine {
         } else {
             AuthenticationPlan::default()
         };
+        // Load refuses this; a handler registered since can still bring it.
+        let transform = entries.iter().find(|entry| {
+            entry.plugin_ref.mode() == crate::plugin::PluginMode::Transform
+                && folded
+                    .iter()
+                    .flat_map(|entry| entry.resolver_steps())
+                    .any(|step| step.name == entry.plugin_ref.name())
+        });
+        if let Some(transform) = transform.filter(|_| plan.guards_slots()) {
+            plan.refuse(format!(
+                "resolver `{}` runs in mode `transform` in a list with a `first_applicable:` \
+                 group, where its slot collisions could not be denied",
+                transform.plugin_ref.name()
+            ));
+            return RouteEntries::Authentication(Arc::new(plan));
+        }
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {

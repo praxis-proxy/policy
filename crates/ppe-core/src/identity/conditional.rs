@@ -69,7 +69,8 @@ pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 /// configured: a resolver has no `identity.resolve` handler, its `config:`
 /// override could not be built, or it was disabled, failed or was skipped. A
 /// matching `when:` step whose resolver has no handler or whose override could
-/// not be built is denied the same way.
+/// not be built is denied the same way, as is every request on a list with a
+/// group when one of its resolvers is registered in mode `transform`.
 pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
@@ -223,6 +224,8 @@ pub(crate) struct AuthenticationPlan {
     /// Whether every resolver runs behind a [`SlotGuard`]: set for a list
     /// containing a group, so a plain list keeps its behaviour.
     guards_slots: bool,
+    /// Why no request may run the list, set by [`Self::refuse`].
+    refused: Option<String>,
 }
 
 enum Unit {
@@ -315,9 +318,19 @@ impl AuthenticationPlan {
     /// resolvers all run behind a [`SlotGuard`].
     pub(crate) fn guarding_slots() -> Self {
         Self {
-            units: Vec::new(),
             guards_slots: true,
+            ..Self::default()
         }
+    }
+
+    /// Whether every resolver runs behind a [`SlotGuard`].
+    pub(crate) fn guards_slots(&self) -> bool {
+        self.guards_slots
+    }
+
+    /// Deny every request with `auth.resolver_unavailable` for `reason`.
+    pub(crate) fn refuse(&mut self, reason: String) {
+        self.refused = Some(reason);
     }
 
     /// Append resolvers that run on every request.
@@ -432,6 +445,9 @@ impl AuthenticationPlan {
         extensions: &Extensions,
         pdps: &Arc<dyn PdpResolver>,
     ) -> Result<Selection, Refusal> {
+        if let Some(reason) = &self.refused {
+            return Err(unavailable(reason.clone(), Vec::new()));
+        }
         let input = ConditionInput::new(extensions, pdps);
         let mut selection = Selection::default();
         let mut applied = false;
