@@ -13234,6 +13234,10 @@ groups:
                 }));
                 // Long enough for an unblocked load of an empty config to
                 // publish, so a missing lock fails here rather than passing.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a synchronous visitor on a plain test thread, not an async context"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 *self.unchanged.lock().unwrap() = Some(mgr.config_generation() == published);
                 Ok(())

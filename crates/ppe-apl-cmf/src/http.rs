@@ -218,15 +218,33 @@ mod tests {
 
     #[test]
     fn authorization_without_credentials_writes_the_scheme_only() {
-        for header in ["Negotiate", "Bearer   "] {
+        let bag = bag_with_authorization(&[("authorization", "Bearer   ")]);
+        assert_eq!(
+            bag.get_string("http.authorization.scheme"),
+            Some("bearer"),
+            "the text before the space is the scheme"
+        );
+        assert!(
+            !bag.contains("http.authorization.credentials"),
+            "nothing follows the scheme"
+        );
+    }
+
+    /// A value with no space cannot be told from a bare key, so it is read as
+    /// credentials: a lone `Negotiate` gives up its scheme so that a key sent
+    /// without one is never written under the ungated scheme key.
+    #[test]
+    fn authorization_with_no_space_writes_credentials_only() {
+        for header in ["Negotiate", "sk-oai-abc"] {
             let bag = bag_with_authorization(&[("authorization", header)]);
-            assert_eq!(
-                bag.get_string("http.authorization.scheme"),
-                Some(header.trim_end().to_ascii_lowercase().as_str())
-            );
             assert!(
-                !bag.contains("http.authorization.credentials"),
-                "nothing follows the scheme in {header:?}"
+                !bag.contains("http.authorization.scheme"),
+                "{header:?} has no space, so no scheme"
+            );
+            assert_eq!(
+                bag.get_string("http.authorization.credentials"),
+                Some(header),
+                "{header:?} is all credentials"
             );
         }
     }
