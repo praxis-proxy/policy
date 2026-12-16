@@ -1061,6 +1061,10 @@ pub struct HttpMatch {
     /// Request headers that must match. Header names are stored lowercase.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, HttpHeaderMatcher>,
+
+    /// Header-qualified identity computed once while parsing this selector.
+    #[serde(skip)]
+    header_qualified_name: Option<String>,
 }
 
 /// One exact or regular-expression request-header value match.
@@ -1320,6 +1324,7 @@ impl<'de> Deserialize<'de> for HttpSelector {
                         },
                     }
                 }
+                parsed.header_qualified_name = parsed.header_qualified_name();
                 Ok(Self::Match(parsed))
             },
             _ => Err(D::Error::custom(
@@ -3706,6 +3711,11 @@ fn selector_names(selector: &StringOrList) -> Vec<String> {
 /// `/admin` and `/admin/` are two routes matching two different requests, and
 /// each renders its own name.
 fn http_selector_names(selector: &HttpSelector) -> Vec<String> {
+    if let HttpSelector::Match(matched) = selector
+        && let Some(name) = &matched.header_qualified_name
+    {
+        return vec![name.clone()];
+    }
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
         return vec![render_http_selector_name(
@@ -3817,6 +3827,11 @@ fn matched_selector_name(selector: &StringOrList, entity_name: &str) -> Option<S
 /// than from the request. The cache and the annotation table then key on the
 /// config rather than on the traffic.
 fn matched_http_name(selector: &HttpSelector, path: &str) -> Option<String> {
+    if let HttpSelector::Match(matched) = selector
+        && let Some(name) = &matched.header_qualified_name
+    {
+        return Some(name.clone());
+    }
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
         return Some(render_http_selector_name(
@@ -3828,6 +3843,21 @@ fn matched_http_name(selector: &HttpSelector, path: &str) -> Option<String> {
         rendered_exact_name(matched_exact_path(selector, path)?, methods.as_deref()),
         selector.header_matchers(),
     ))
+}
+
+impl HttpMatch {
+    fn header_qualified_name(&self) -> Option<String> {
+        if self.headers.is_empty() {
+            return None;
+        }
+        let methods = rendered_methods(self.method.as_ref());
+        let name = if let Some(prefix) = &self.path_prefix {
+            rendered_prefix_name(prefix, methods.as_deref())
+        } else {
+            rendered_exact_name(self.path.as_deref()?, methods.as_deref())
+        };
+        Some(render_http_selector_name(name, Some(&self.headers)))
+    }
 }
 
 /// The declared exact path a request path equals, borrowed from the selector,
@@ -3849,7 +3879,7 @@ fn matched_exact_path<'a>(selector: &'a HttpSelector, path: &str) -> Option<&'a 
 /// The four name selectors match against `name`. A generic HTTP request matches
 /// on its path, method, and headers instead, because a path is never the name a
 /// request arrives under.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RouteQuery<'a> {
     entity_type: &'a str,
     name: &'a str,
@@ -3857,6 +3887,20 @@ pub struct RouteQuery<'a> {
     method: Option<&'a str>,
     headers: Option<&'a HashMap<String, String>>,
     scope: Option<&'a str>,
+}
+
+impl fmt::Debug for RouteQuery<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RouteQuery")
+            .field("entity_type", &self.entity_type)
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("method", &self.method)
+            .field("headers", &self.headers.map(|_| "[REDACTED]"))
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl<'a> RouteQuery<'a> {
@@ -10216,6 +10260,25 @@ routes:
             !diagnostic.contains("private-pattern["),
             "regex parse diagnostics must not disclose the configured pattern: {diagnostic}"
         );
+    }
+
+    #[test]
+    fn route_query_debug_redacts_request_header_values() {
+        let headers = HashMap::from([
+            (
+                "authorization".to_owned(),
+                "Bearer private-token".to_owned(),
+            ),
+            ("x-tenant".to_owned(), "tenant-private".to_owned()),
+        ]);
+        let debug = format!(
+            "{:?}",
+            RouteQuery::http("/v1/chat", Some("POST")).with_headers(Some(&headers))
+        );
+
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("private-token"), "{debug}");
+        assert!(!debug.contains("tenant-private"), "{debug}");
     }
 
     /// The prefix a request matched, which is how a case tells two prefix

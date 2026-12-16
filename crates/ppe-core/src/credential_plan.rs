@@ -242,10 +242,50 @@ pub struct RoutedCredential {
 /// [`PolicyEngine::bind_credential`]: crate::engine::PolicyEngine::bind_credential
 pub struct CredentialPlan(Box<PlanState>);
 
+/// The route selected by the request before assertions can remove match headers.
+pub(crate) struct RoutePin {
+    name: String,
+    route_index: usize,
+}
+
+impl RoutePin {
+    pub(crate) fn from_matched(
+        snapshot: &RuntimeSnapshot,
+        matched: &crate::config::MatchedRoute<'_>,
+    ) -> Option<Self> {
+        let config = snapshot.policy_config.as_ref()?;
+        let route_index = config
+            .routes
+            .iter()
+            .position(|route| std::ptr::eq(route, matched.route))?;
+        crate::config::route_entity_identity(matched.route)?;
+        Some(Self {
+            name: matched.name.clone(),
+            route_index,
+        })
+    }
+
+    pub(crate) fn resolve<'a>(
+        &self,
+        snapshot: &'a RuntimeSnapshot,
+    ) -> Option<crate::config::MatchedRoute<'a>> {
+        let route = snapshot
+            .policy_config
+            .as_ref()?
+            .routes
+            .get(self.route_index)?;
+        Some(crate::config::MatchedRoute {
+            route,
+            name: self.name.clone(),
+        })
+    }
+}
+
 /// What the decision pinned.
 pub(crate) struct PlanState {
     credential: ResolvedCredential,
     pub(crate) extensions: Extensions,
+    pub(crate) route_pin: Option<RoutePin>,
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
 }
 
@@ -254,11 +294,13 @@ impl CredentialPlan {
     pub(crate) fn new(
         credential: ResolvedCredential,
         extensions: Extensions,
+        route_pin: Option<RoutePin>,
         snapshot: Arc<RuntimeSnapshot>,
     ) -> Self {
         Self(Box::new(PlanState {
             credential,
             extensions,
+            route_pin,
             snapshot,
         }))
     }

@@ -3712,6 +3712,48 @@ routes:
         assert!(!format!("{seen:?}").contains(ANTHROPIC));
     }
 
+    #[tokio::test]
+    async fn a_stripped_http_match_header_does_not_bypass_its_credential_bind_step() {
+        let mounts = Mounts::new();
+        let calls = Calls::default();
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory("test/judge", Box::new(JudgeFactory(Arc::clone(&calls))));
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "plugins:\n{}routes:\n  - http:\n      path: /v1/files\n      headers: {{ authorization: 'Bearer caller' }}\n    credential_bind: [quota]\n    assertions:\n      request:\n        credential: {ALLOW_BOTH}\n  - http: /v1/files\n    assertions:\n      request:\n        credential: {ALLOW_BOTH}\n",
+                judge(
+                    "quota",
+                    "concurrent",
+                    "{ tag: quota, deny: openai_provider }",
+                )
+            ),
+        );
+        engine
+            .load_config(config::parse_config(&yaml).expect("the routes parse"))
+            .expect("the config installs");
+        assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+        engine.initialize().await.expect("initialize");
+
+        let ext = Wire::request(&[("authorization", "Bearer caller")]).onto(http_meta(), alice());
+        let (decision, _background) = engine
+            .invoke_named::<HttpHook>(HOOK_HTTP_REQUEST, HttpPayload, ext, None)
+            .await;
+        assert!(decision.continue_processing, "the request policy allows");
+        assert!(
+            !request_headers(&decision).contains_key("authorization"),
+            "request assertions strip the header after route selection"
+        );
+
+        let plan = decision
+            .credential_plan
+            .expect("the matched route authorizes a credential");
+        let bound = engine.bind_credential(plan, to_openai(), None).await;
+
+        assert_refused(&bound, "quota.exhausted", 403);
+        assert_eq!(tags(&calls), ["quota"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_enforcing_step_that_fails_refuses_the_bind() {
         let mounts = Mounts::new();
