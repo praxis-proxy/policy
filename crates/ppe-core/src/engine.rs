@@ -1301,6 +1301,13 @@ pub struct PolicyEngine {
     /// `annotate_route` after `load_config` has returned, not during.
     runtime_write: Mutex<()>,
 
+    /// Held for a whole config load, from building its plugins through the
+    /// visitor walk, so loads take turns. A visitor reads the live snapshot,
+    /// its decision points included, while it walks the document, and that must
+    /// be the snapshot its own load published. Taken before `runtime_write` and
+    /// never beneath it.
+    config_load: Mutex<()>,
+
     /// Tracks in-flight fire-and-forget background tasks across all
     /// invocations so `shutdown()` can wait for them to drain before
     /// returning. Without this, audit/telemetry tasks spawned by recent
@@ -2145,6 +2152,7 @@ impl PolicyEngine {
             generation: AtomicU64::new(0),
             secrets_revision: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
+            config_load: Mutex::new(()),
             task_tracker: tokio_util::task::TaskTracker::new(),
             visitors: RwLock::new(Vec::new()),
             pdp_factories: RwLock::new(HashMap::new()),
@@ -2256,6 +2264,14 @@ impl PolicyEngine {
     /// half-applied state for the next writer to inherit.
     fn lock_runtime_writer(&self) -> std::sync::MutexGuard<'_, ()> {
         self.runtime_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take the config load lock, ignoring poisoning: a load that panicked
+    /// left whichever snapshot was last published, complete either way.
+    fn lock_config_load(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.config_load
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -2429,6 +2445,7 @@ impl PolicyEngine {
         // a file and the same YAML string must build the same decision points.
         let raw: serde_yaml::Value = serde_yaml::from_str(&content)
             .map_err(|e| config_error(format!("failed to parse config YAML: {e}")))?;
+        let _loading = self.lock_config_load();
         let pdp_router =
             self.build_pdp_router(document_pdp_entries(&raw)?, std::sync::Weak::new())?;
         self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)
@@ -2450,6 +2467,7 @@ impl PolicyEngine {
     /// snapshot is left in place, so a failed load does not disturb in-flight
     /// requests.
     pub fn load_config(&self, policy_config: PolicyConfig) -> Result<(), Box<PluginError>> {
+        let _loading = self.lock_config_load();
         // A typed config carries no `global.pdp`, so the router holds only the
         // host's own resolvers.
         let pdp_router = self.build_pdp_router(&[], std::sync::Weak::new())?;
@@ -2935,6 +2953,10 @@ impl PolicyEngine {
         let parsed_routes: Vec<crate::config::RouteEntry> = policy_config.routes.clone();
         let parsed_plugins: Vec<crate::plugin::PluginConfig> = policy_config.plugins.clone();
 
+        // Held through the visitor walk below, which reads the snapshot this
+        // load publishes: another load publishing in between would hand the
+        // walk that load's decision points, plugins and session store.
+        let _loading = self.lock_config_load();
         // This load's decision points, built before anything is committed so a
         // bad `global.pdp[]` entry leaves the running config in place.
         let pdp_router =
@@ -5322,8 +5344,8 @@ impl PolicyEngine {
             let replaced = !std::ptr::eq(&**live, snapshot);
             // An entry a lookup skipped as stale is replaced, not counted
             // against the cap.
-            let full = cache.len() >= snapshot.route_cache_max_entries
-                && !cache.contains_key(&cache_key);
+            let full =
+                cache.len() >= snapshot.route_cache_max_entries && !cache.contains_key(&cache_key);
             if replaced {
                 false
             } else if full {
@@ -13173,6 +13195,74 @@ groups:
         assert!(
             seen.iter().any(|t| t == "second"),
             "and so must the second; saw {seen:?}"
+        );
+    }
+
+    /// A visitor reads the snapshot its own load published, decision points
+    /// included, so a second load waits for the walk to finish instead of
+    /// publishing beneath it.
+    #[test]
+    fn a_second_load_waits_for_the_visitor_walk() {
+        use crate::visitor::{ConfigVisitor, VisitorError};
+
+        const CONFIG: &str = "engine_settings:\n  dispatch: hooks\n";
+
+        #[derive(Default)]
+        struct Racer {
+            started: AtomicBool,
+            second: Mutex<Option<std::thread::JoinHandle<()>>>,
+            unchanged: Mutex<Option<bool>>,
+        }
+        impl ConfigVisitor for Racer {
+            fn name(&self) -> &str {
+                "racer"
+            }
+            fn visit_global(
+                &self,
+                mgr: &Arc<PolicyEngine>,
+                _yaml: &serde_yaml::Value,
+            ) -> Result<(), VisitorError> {
+                if self.started.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let published = mgr.config_generation();
+                let loader = Arc::clone(mgr);
+                *self.second.lock().unwrap() = Some(std::thread::spawn(move || {
+                    loader
+                        .load_config_yaml(CONFIG)
+                        .expect("the second load succeeds once the first finishes");
+                }));
+                // Long enough for an unblocked load of an empty config to
+                // publish, so a missing lock fails here rather than passing.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                *self.unchanged.lock().unwrap() = Some(mgr.config_generation() == published);
+                Ok(())
+            }
+        }
+
+        let mgr = Arc::new(PolicyEngine::default());
+        let racer = Arc::new(Racer::default());
+        mgr.register_visitor(racer.clone());
+        mgr.load_config_yaml(CONFIG)
+            .expect("the first load succeeds");
+        let published = mgr.config_generation();
+
+        racer
+            .second
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the visitor started a second load")
+            .join()
+            .expect("the second load did not panic");
+        assert_eq!(
+            *racer.unchanged.lock().unwrap(),
+            Some(true),
+            "no other load published while the walk read the snapshot"
+        );
+        assert!(
+            mgr.config_generation() > published,
+            "the second load published after the walk"
         );
     }
 
