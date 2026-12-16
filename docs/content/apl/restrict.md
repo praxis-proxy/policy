@@ -145,9 +145,11 @@ still proceeds on a route with `allow_uncredentialed: true`. It belongs under `p
 the load.
 
 A literal name that no `credential.allow` on the route lists logs a load
-warning, `restrict_credentials_outside_allow`, because every request narrowed to
-it is refused with `credential.reference_not_allowed`. A reference is resolved
-per request and is not checked.
+warning, `restrict_credentials_outside_allow`, because that credential can never
+be selected. A request narrowed to it is refused with
+`credential.reference_not_allowed` when the router picks a provider that needs a
+credential; a keyless provider still proceeds where `allow_uncredentialed:
+true`. A reference is resolved per request and is not checked.
 
 ## Gating happens at the composition layer
 

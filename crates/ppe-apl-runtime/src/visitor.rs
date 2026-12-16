@@ -1482,8 +1482,9 @@ impl ConfigVisitor for AplConfigVisitor {
                     route = %route_key,
                     names = ?unreachable,
                     "this route's `restrict.allow_credentials` names credentials no \
-                     `credential.allow` on the route lists, so a request narrowed to them is \
-                     refused with `credential.reference_not_allowed`. Check the names for a typo",
+                     `credential.allow` on the route lists, so they can never be selected, and a \
+                     provider that needs a credential refuses a request narrowed to them with \
+                     `credential.reference_not_allowed`. Check the names for a typo",
                 );
             }
 
