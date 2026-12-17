@@ -539,13 +539,15 @@ impl RateLimit {
         self.accounting
     }
 
-    /// Log a charge that could not be applied, at most once per interval.
-    fn accounting_error(&self, cause: &dyn Display) {
+    /// Log a charge that could not be applied, with the tokens it left
+    /// uncharged when known, at most once per interval.
+    fn accounting_error(&self, cause: &dyn Display, uncharged_tokens: Option<u64>) {
         if let Some(suppressed) = self.accounting_log.admit() {
             tracing::error!(
                 plugin = %self.config.name,
                 namespace = self.namespace.as_ref(),
                 cause = %cause,
+                uncharged_tokens,
                 suppressed,
                 interval_seconds = FAILURE_LOG_INTERVAL_SECS,
                 "ratelimit accounting error; repeats are counted in `suppressed` and logged once \
@@ -719,13 +721,16 @@ impl HookHandler<CmfHook> for ReportHandler {
         // Taking the context first means a repeated dispatch finds none and
         // cannot charge twice.
         let Some(stored) = ctx.local_state.remove(CONTEXT_KEY) else {
-            core.accounting_error(&"no counter context from the input check");
+            core.accounting_error(&"no counter context from the input check", None);
             return PluginResult::allow();
         };
         let values = match serde_json::from_value::<HashMap<String, String>>(stored) {
             Ok(values) => values,
             Err(error) => {
-                core.accounting_error(&format!("stored counter context is malformed: {error}"));
+                core.accounting_error(
+                    &format!("stored counter context is malformed: {error}"),
+                    None,
+                );
                 return PluginResult::allow();
             },
         };
@@ -736,7 +741,7 @@ impl HookHandler<CmfHook> for ReportHandler {
             .update(&core.namespace, &context, delta, extensions)
             .await
         {
-            core.accounting_error(&error);
+            core.accounting_error(&error, Some(delta));
         }
         PluginResult::allow()
     }
