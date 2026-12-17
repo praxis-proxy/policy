@@ -19,6 +19,9 @@ const PAYLOAD_NAMESPACES: &[&str] = &[
     "custom",
     "http.request_headers",
     "http.response_headers",
+    // The parsed `Authorization` header; its credentials are a copy of a
+    // request header's secret.
+    "http.authorization",
     // The query string is request-derived and may embed a credential (a
     // query-parameter JWT, say), so a diagnostic renders only its type, never
     // its value — the same treatment the header namespaces get. `http.query`
@@ -126,6 +129,10 @@ mod tests {
         assert_eq!(
             payload_namespace("http.response_headers.server"),
             Some("http.response_headers")
+        );
+        assert_eq!(
+            payload_namespace("http.authorization.credentials"),
+            Some("http.authorization")
         );
         // The query string is payload (may embed a credential); it is the leaf
         // `http.query`, matched exactly.

@@ -134,6 +134,11 @@ const NUMBER_SHAPE: &str = "a number is an optional `-`, then digits, then optio
                             more digits; there is no exponent form, and digits are required on \
                             both sides of the dot";
 
+/// Why a header name in a path must be lowercase, named wherever one is not.
+const HEADER_NAME_CASE: &str = "header names are lowercase in the bag whatever case the request \
+                                sent, so a mixed-case name never matches; write \
+                                `http.request_headers['x-api-key']`";
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -327,13 +332,16 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         // An attribute path is a production, not a run of permitted characters.
         // It is dot-separated segments, each non-empty, optionally each followed
-        // by one `[...]` interpolation group holding a nested path.
+        // by one `[...]` subscript holding a nested path or a quoted key. The
+        // token carries the key as the bag spells it: a quoted key becomes a
+        // plain segment, and an interpolation group stays for the evaluator.
         //
         // Every rejection below used to lex clean and then resolve to an absent
         // attribute, which made a predicate silently false and a `require`
         // silently deny: a policy that never matched and never said why.
         let mut has_bracket = false;
         let mut first = true;
+        let mut path = String::new();
         loop {
             let seg_start = self.pos;
             // A segment after the first may carry one leading `$`, which names
@@ -355,28 +363,33 @@ impl<'a> Lexer<'a> {
             if self.pos == seg_start {
                 return Err(self.err_at(seg_start, EMPTY_SEGMENT));
             }
+            path.push_str(
+                self.src
+                    .get(seg_start..self.pos)
+                    .ok_or_else(|| self.err("bad identifier bounds"))?,
+            );
             if self.peek() == Some(b'[') {
                 has_bracket = true;
-                self.lex_subscript()?;
+                self.lex_subscript(&mut path)?;
             }
             if self.peek() == Some(b'.') {
                 self.pos += 1;
+                path.push('.');
                 continue;
             }
             break;
         }
-        let s = self
-            .src
-            .get(start..self.pos)
-            .ok_or_else(|| self.err("bad identifier bounds"))?;
-        if s.starts_with("not.") {
+        if path.starts_with("not.") {
             return Err(self.err_at(start, NOT_IS_RESERVED));
         }
-        // A path with an interpolation group is never a keyword.
-        if has_bracket {
-            return Ok(Tok::Ident(s.to_owned()));
+        if header_name(&path).is_some_and(|name| name.bytes().any(|b| b.is_ascii_uppercase())) {
+            return Err(self.err_at(start, HEADER_NAME_CASE));
         }
-        Ok(match s {
+        // A path with a subscript is never a keyword.
+        if has_bracket {
+            return Ok(Tok::Ident(path));
+        }
+        Ok(match path.as_str() {
             "true" => Tok::BoolLit(true),
             "false" => Tok::BoolLit(false),
             "contains" => Tok::Contains,
@@ -387,7 +400,7 @@ impl<'a> Lexer<'a> {
             // `not in` is the one phrase it is legal in and only the parser sees
             // whether `in` follows. Everywhere else the parser names `!`.
             "not" => Tok::NotWord,
-            _ => Tok::Ident(s.to_owned()),
+            _ => Tok::Ident(path),
         })
     }
 
@@ -402,16 +415,17 @@ impl<'a> Lexer<'a> {
             .unwrap_or(char::REPLACEMENT_CHARACTER)
     }
 
-    /// Consume one `[...]` interpolation group, whose content is a nested
-    /// attribute path the evaluator resolves per request.
+    /// Consume one `[...]` subscript and append it to `path`.
     ///
-    /// The content is a path, not raw text. It used to be raw, so an empty
-    /// subscript, a colon, and a quoted key all lexed clean and then looked up a
-    /// key nothing had. A quoted key was the quiet one: `data.t["a"]` looked up
-    /// the four characters `"a"`, quotes included, so it never matched.
-    fn lex_subscript(&mut self) -> Result<(), ParseError> {
+    /// A quoted subscript names one literal segment, so `a['x-y']` is the key
+    /// `a.x-y`. Otherwise the content is a nested attribute path the evaluator
+    /// resolves per request, and the group stays in the key for it to expand.
+    fn lex_subscript(&mut self, path: &mut String) -> Result<(), ParseError> {
         let open = self.pos;
         self.pos += 1; // `[`
+        if self.peek().is_some_and(crate::lexical::is_quote) {
+            return self.lex_quoted_subscript(open, path);
+        }
         let inner_start = self.pos;
         loop {
             match self.peek() {
@@ -453,6 +467,41 @@ impl<'a> Lexer<'a> {
             ));
         }
         self.pos += 1; // `]`
+        path.push('[');
+        path.push_str(inner);
+        path.push(']');
+        Ok(())
+    }
+
+    /// The quoted form of a subscript, `['x-api-key']`, whose content is one
+    /// literal path segment.
+    ///
+    /// A `.` would make `a['b.c']` the same key as the nested path `a.b.c`, and
+    /// a bracket would read as an interpolation group, so all three are
+    /// refused.
+    fn lex_quoted_subscript(&mut self, open: usize, path: &mut String) -> Result<(), ParseError> {
+        let lit = crate::lexical::read_literal(self.src, self.pos).map_err(|e| self.at(&e))?;
+        if lit.value.is_empty() {
+            return Err(self.err_at(
+                open,
+                "empty quoted subscript; a quoted subscript names one key, as in \
+                 `http.request_headers['x-api-key']`",
+            ));
+        }
+        if lit.value.contains(['.', '[', ']']) {
+            return Err(self.err_at(
+                open,
+                "a quoted subscript names one path segment, so it cannot hold `.`, `[` or `]`; \
+                 write a nested path as `a.b.c`",
+            ));
+        }
+        self.pos = lit.end;
+        if self.peek() != Some(b']') {
+            return Err(self.err("expected `]` after the quoted key in a subscript"));
+        }
+        self.pos += 1;
+        path.push('.');
+        path.push_str(&lit.value);
         Ok(())
     }
 
@@ -481,6 +530,17 @@ impl<'a> Lexer<'a> {
             msg: format!("at character {}: {}", e.at, e.msg),
         }
     }
+}
+
+/// The header name in an `http.request_headers.<name>` or
+/// `http.response_headers.<name>` path, up to any subscript group.
+///
+/// The bag lowercases header names, so these spellings are the bag's.
+fn header_name(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("http.request_headers.")
+        .or_else(|| path.strip_prefix("http.response_headers."))?;
+    Some(rest.split_once('[').map_or(rest, |(name, _)| name))
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -707,6 +767,9 @@ impl<'a> PredParser<'a> {
             Some(Tok::Lt) => Some(CompareOp::Lt),
             Some(Tok::LtEq) => Some(CompareOp::LtEq),
             Some(Tok::Contains) => Some(CompareOp::Contains),
+            // A word rather than a keyword, so an attribute can still be named
+            // `starts_with`: it is an operator only where one is expected.
+            Some(Tok::Ident(word)) if word == "starts_with" => Some(CompareOp::StartsWith),
             _ => None,
         };
 
@@ -718,6 +781,9 @@ impl<'a> PredParser<'a> {
 
         let value = match self.bump() {
             Some(Tok::StringLit(s)) => Literal::String(s),
+            Some(_) if op == CompareOp::StartsWith => {
+                return Err(self.err("`starts_with` takes a string literal on the right"));
+            },
             Some(Tok::IntLit(i)) => Literal::Int(i),
             Some(Tok::FloatLit(f)) => Literal::Float(f),
             Some(Tok::BoolLit(b)) => Literal::Bool(b),
@@ -1734,6 +1800,15 @@ fn parse_step_map(m: &serde_yaml::Mapping, source: &str) -> Result<Step, ParseEr
         msg: "PDP step key must be a string".into(),
     })?;
 
+    // Caught before the shorthand below, which would read a list body as the
+    // effects of a predicate named `first_applicable`.
+    if key.trim() == "first_applicable" {
+        return Err(ParseError::Rule {
+            rule: "first_applicable".into(),
+            msg: "`first_applicable:` groups are supported only in `authentication:`".into(),
+        });
+    }
+
     // Shorthand multi-effect map: `- "predicate": [list]` (multi-effect
     // from one predicate). Detected by a single-key map
     // whose value is a YAML sequence. Single-effect map shorthand
@@ -1929,6 +2004,37 @@ fn unknown_step_map_key(key: &str) -> ParseError {
     }
 }
 
+/// Parse a `when: { <dialect>: <condition> }` map into the call its decision
+/// point evaluates, such as `{ cel: "<expr>" }`.
+///
+/// The condition is passed through as written: what it may be, and whether the
+/// dialect evaluates conditions at all, is the resolver's to say.
+///
+/// # Errors
+///
+/// Returns why the map does not name one built-in dialect.
+pub(crate) fn parse_pdp_condition(map: &serde_yaml::Mapping) -> Result<PdpCall, String> {
+    let mut entries = map.iter();
+    let (Some((key, args)), None) = (entries.next(), entries.next()) else {
+        return Err(
+            "a `when:` map has one key, the decision point that evaluates the condition, such as \
+             `{ cel: \"<expr>\" }`"
+                .to_owned(),
+        );
+    };
+    let key = key.as_str().unwrap_or("");
+    let dialect = PdpDialect::from_builtin_key(key).ok_or_else(|| {
+        format!(
+            "`when:` has unknown key `{key}`; a `when:` map names a decision point, such as `{{ \
+             cel: \"<expr>\" }}`"
+        )
+    })?;
+    Ok(PdpCall {
+        dialect,
+        args: args.clone(),
+    })
+}
+
 /// Parse the canonical `- when: X` `do: Y` rule form. `Y`
 /// may be a single effect string (`do: deny`) or a list of effect
 /// entries (`do: [run(audit), taint(X), deny('msg')]`). Map-form
@@ -1957,9 +2063,12 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
             rule: format!("{m:?}"),
             msg: "`when:` key missing from when/do rule".into(),
         })?;
+    if let serde_yaml::Value::Mapping(map) = when_val {
+        return parse_when_pdp_rule(m, map, source);
+    }
     let predicate = when_val.as_str().ok_or_else(|| ParseError::Rule {
         rule: format!("{when_val:?}"),
-        msg: "`when:` must be a predicate string".into(),
+        msg: "`when:` must be a predicate string or a map such as `{ cel: \"<expr>\" }`".into(),
     })?;
     // `when:` is rule position, so it passes the same guards the string form does.
     let quoted = format!("when: {predicate}");
@@ -1989,6 +2098,38 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
         effects,
         source: source.to_owned(),
     }))
+}
+
+/// Parse a `when:`/`do:` rule whose `when:` is a decision point condition,
+/// `when_map`, such as `{ cel: "<expr>" }`. The resolver checks the condition
+/// when the config loads.
+fn parse_when_pdp_rule(
+    m: &serde_yaml::Mapping,
+    when_map: &serde_yaml::Mapping,
+    source: &str,
+) -> Result<Step, ParseError> {
+    let call = parse_pdp_condition(when_map).map_err(|msg| ParseError::Rule {
+        rule: format!("{when_map:?}"),
+        msg,
+    })?;
+    let do_val = m
+        .get(serde_yaml::Value::String("do".into()))
+        .ok_or_else(|| ParseError::Rule {
+            rule: format!("{m:?}"),
+            msg: "`do:` key missing from when/do rule".into(),
+        })?;
+    let effects = parse_do_body(do_val, source)?;
+    if effects.is_empty() {
+        return Err(ParseError::Rule {
+            rule: format!("{m:?}"),
+            msg: "`do:` produced no effects".into(),
+        });
+    }
+    Ok(Step::WhenPdp {
+        call,
+        effects,
+        source: source.to_owned(),
+    })
 }
 
 /// Parse the shorthand multi-effect map form: `- "predicate": [list]`.
@@ -2482,6 +2623,15 @@ pub(crate) fn step_to_top_level_effect(step: Step) -> Result<Effect, ParseError>
             body: rule.effects,
             source: rule.source,
         }),
+        Step::WhenPdp {
+            call,
+            effects,
+            source,
+        } => Ok(Effect::WhenPdp {
+            call,
+            body: effects,
+            source,
+        }),
         Step::Pdp {
             call,
             on_allow,
@@ -2522,6 +2672,12 @@ fn step_to_effect(step: Step, source: &str) -> Result<Effect, ParseError> {
         // before `parse_step` runs, so this arm only keeps the match
         // exhaustive.
         Step::Restrict { spec } => Ok(Effect::Restrict { spec }),
+        Step::WhenPdp { .. } => Err(ParseError::Rule {
+            rule: source.to_owned(),
+            msg: "conditional rules nested inside `do:` are not supported (use a sibling \
+                  `when:`/`do:` rule instead)"
+                .into(),
+        }),
         Step::Rule(rule) => {
             // A rule does not flatten into an effect list. A conditional one
             // carries a guard the list cannot express, and an unconditional one
@@ -6341,9 +6497,37 @@ route:
     }
 
     #[test]
+    fn a_when_map_names_the_decision_point_that_evaluates_it() {
+        let step = parse_step_yaml("when: { cel: \"subject.id == 'a'\" }\ndo: [deny]").unwrap();
+        let Step::WhenPdp { call, effects, .. } = step else {
+            panic!("expected a decision point rule, got {step:?}");
+        };
+        assert_eq!(call.dialect, crate::step::PdpDialect::Cel);
+        assert_eq!(call.args.as_str(), Some("subject.id == 'a'"));
+        assert_eq!(effects.len(), 1);
+
+        for (yaml, says) in [
+            ("when: { cel: 'true', opa: 'x' }\ndo: deny", "has one key"),
+            ("when: { cell: 'true' }\ndo: deny", "unknown key `cell`"),
+            ("when: { cel: 'true' }\ndo: []", "`do:` produced no effects"),
+        ] {
+            let err = parse_step_yaml(yaml).expect_err(yaml);
+            assert_rejected(err, says);
+        }
+    }
+
+    #[test]
+    fn a_when_map_does_not_nest_inside_do() {
+        let err =
+            parse_step_yaml("when: authenticated\ndo:\n  - when: { cel: 'true' }\n    do: deny")
+                .expect_err("nested rule");
+        assert_rejected(err, "conditional rules nested inside `do:`");
+    }
+
+    #[test]
     fn when_yaml_boolean_is_not_a_predicate_string() {
         let err = parse_step_yaml("when: true\ndo: deny").expect_err("YAML true is a boolean");
-        assert_rejected(err, "`when:` must be a predicate string");
+        assert_rejected(err, "`when:` must be a predicate string or a map");
     }
 
     #[test]

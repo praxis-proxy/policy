@@ -17,14 +17,14 @@
 //   http.status                    : Int     (response half only)
 //   http.request_headers.<name>    : String  (lowercased name)
 //   http.response_headers.<name>   : String  (lowercased name)
+//   http.authorization.scheme      : String  (lowercased)
+//   http.authorization.credentials : String  (case kept)
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::HttpExtension;
+use praxis_policy_core::identity::extract_request_attributes;
 
-use crate::constants::{
-    BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_HOST, BAG_HTTP_METHOD, BAG_HTTP_PATH, BAG_HTTP_QUERY,
-    BAG_HTTP_SCHEME, BAG_HTTP_STATUS,
-};
+use crate::constants::{BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_QUERY, BAG_HTTP_SCHEME, BAG_HTTP_STATUS};
 
 /// Write the request line, the response status, and both header maps into the
 /// bag.
@@ -33,12 +33,10 @@ use crate::constants::{
 /// `http.status >= 500` compares numerically. The host sets it on the response
 /// invocation only, so the key is absent on the request half.
 pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
-    if let Some(method) = &http.method {
-        bag.set(BAG_HTTP_METHOD.to_owned(), method.clone());
-    }
-    if let Some(path) = &http.path {
-        bag.set(BAG_HTTP_PATH.to_owned(), path.clone());
-    }
+    // The method, path, host, request headers and parsed `Authorization`,
+    // written by the function `authentication:` conditions read them through,
+    // so a condition and an `authorization:` rule see the same values.
+    extract_request_attributes(http, bag);
     // The query is surfaced verbatim (no leading `?`) so a policy can gate on
     // it — e.g. `http.query == "service=git-upload-pack"`. It is deliberately
     // NOT folded into `http.path`: the path matcher strips a query by design,
@@ -46,9 +44,6 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     // never interfere. Absent when the request carried no query.
     if let Some(query) = &http.query {
         bag.set(BAG_HTTP_QUERY.to_owned(), query.clone());
-    }
-    if let Some(host) = &http.host {
-        bag.set(BAG_HTTP_HOST.to_owned(), host.clone());
     }
     if let Some(scheme) = &http.scheme {
         bag.set(BAG_HTTP_SCHEME.to_owned(), scheme.clone());
@@ -58,12 +53,6 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     }
     if let Some(status) = http.status {
         bag.set(BAG_HTTP_STATUS.to_owned(), i64::from(status));
-    }
-    for (k, v) in &http.request_headers {
-        bag.set(
-            format!("http.request_headers.{}", k.to_lowercase()),
-            v.clone(),
-        );
     }
     for (k, v) in &http.response_headers {
         bag.set(
@@ -203,5 +192,90 @@ mod tests {
             bag.get_string("http.response_headers.content-type"),
             Some("application/json")
         );
+    }
+
+    #[test]
+    fn authorization_splits_as_the_prefix_gate_does() {
+        for (header, credentials) in [
+            ("Bearer sk-oai-abc", "sk-oai-abc"),
+            ("bearer sk-oai-abc", "sk-oai-abc"),
+            ("BEARER   sk-oai-abc", "sk-oai-abc"),
+            ("Bearer sk-OAI-abc", "sk-OAI-abc"),
+        ] {
+            let bag = bag_with_authorization(&[("Authorization", header)]);
+            assert_eq!(
+                bag.get_string("http.authorization.scheme"),
+                Some("bearer"),
+                "the scheme is lowercased for {header:?}"
+            );
+            assert_eq!(
+                bag.get_string("http.authorization.credentials"),
+                Some(credentials),
+                "the credentials keep their case and lose the spaces for {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_without_credentials_writes_the_scheme_only() {
+        let bag = bag_with_authorization(&[("authorization", "Bearer   ")]);
+        assert_eq!(
+            bag.get_string("http.authorization.scheme"),
+            Some("bearer"),
+            "the text before the space is the scheme"
+        );
+        assert!(
+            !bag.contains("http.authorization.credentials"),
+            "nothing follows the scheme"
+        );
+    }
+
+    /// A value with no space cannot be told from a bare key, so it is read as
+    /// credentials: a lone `Negotiate` gives up its scheme so that a key sent
+    /// without one is never written under the ungated scheme key.
+    #[test]
+    fn authorization_with_no_space_writes_credentials_only() {
+        for header in ["Negotiate", "sk-oai-abc"] {
+            let bag = bag_with_authorization(&[("authorization", header)]);
+            assert!(
+                !bag.contains("http.authorization.scheme"),
+                "{header:?} has no space, so no scheme"
+            );
+            assert_eq!(
+                bag.get_string("http.authorization.credentials"),
+                Some(header),
+                "{header:?} is all credentials"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_writes_nothing_when_absent_blank_or_ambiguous() {
+        for headers in [
+            &[][..],
+            &[("authorization", " Bearer tok")][..],
+            &[("Authorization", "Bearer a"), ("authorization", "Bearer b")][..],
+        ] {
+            let bag = bag_with_authorization(headers);
+            assert!(
+                !bag.contains("http.authorization.scheme")
+                    && !bag.contains("http.authorization.credentials"),
+                "no parsed authorization for {headers:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    fn bag_with_authorization(headers: &[(&str, &str)]) -> AttributeBag {
+        let mut http = HttpExtension::default();
+        for (name, value) in headers {
+            http.set_request_header(*name, *value);
+        }
+        let mut bag = AttributeBag::new();
+        extract_http(&http, &mut bag);
+        bag
     }
 }

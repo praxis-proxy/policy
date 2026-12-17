@@ -161,7 +161,10 @@ fn fully_populated() -> Extensions {
         trace_flags: None,
     };
     let http = HttpExtension {
-        request_headers: HashMap::from([("x-req".to_owned(), "1".to_owned())]),
+        request_headers: HashMap::from([
+            ("x-req".to_owned(), "1".to_owned()),
+            ("authorization".to_owned(), "Bearer tok".to_owned()),
+        ]),
         response_headers: HashMap::from([("x-res".to_owned(), "2".to_owned())]),
         status: Some(200),
         method: Some("POST".to_owned()),

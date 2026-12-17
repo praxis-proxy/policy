@@ -112,7 +112,7 @@ Counters, no key material and no attributes:
 Each also emits `tracing` at `debug` with `alarm = "pdp_decision_cache"`
 and `event` in `{hit, miss, expiry, eviction, generation_invalidated}`.
 
-Tests read [`CachedPdpResolver::stats`](../crates/ppe-apl-runtime/src/decision_cache/wrapper.rs).
+Tests read [`CachedPdpResolver::stats`](../crates/ppe-core/src/pdp/decision_cache/wrapper.rs).
 
 ## Benchmarks and CI
 

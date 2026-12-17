@@ -66,8 +66,8 @@ fn a_pdp_kind_with_no_registered_factory_is_rejected_and_says_what_to_call() {
         "the message must quote the kind: {e}"
     );
     assert!(
-        e.contains("register_pdp_factory"),
-        "and name the call that fixes it: {e}"
+        e.contains("AplOptions.pdp_factories") && e.contains("register_apl"),
+        "and name the option and the call that fix it: {e}"
     );
 }
 
@@ -130,7 +130,7 @@ fn the_removed_key_error_names_the_scope() {
 
 #[test]
 fn a_visitor_error_is_attributed_to_the_visitor() {
-    let e = load_err("global:\n  pdp:\n    - kind: nonexistent\n");
+    let e = load_err("global:\n  session_store:\n    kind: valkey\n");
     assert!(
         e.contains("apl"),
         "the error must name the visitor that raised it: {e}"

@@ -58,6 +58,40 @@ impl DecisionWarning {
     }
 }
 
+/// A choice the engine made for the invocation, outside any plugin, such as
+/// which `first_applicable:` branch of `authentication:` ran.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DecisionNote {
+    code: String,
+    fields: BTreeMap<String, String>,
+}
+
+impl DecisionNote {
+    /// Build one note from a stable code and non-secret fields.
+    #[must_use]
+    pub fn new(
+        code: impl Into<String>,
+        fields: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            fields: fields.into_iter().collect(),
+        }
+    }
+
+    /// Stable machine-readable note code.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Non-secret note context.
+    #[must_use]
+    pub fn fields(&self) -> &BTreeMap<String, String> {
+        &self.fields
+    }
+}
+
 /// What a single plugin did to the request, as the executor saw it.
 ///
 /// Derived from the plugin's returned `PluginResult`, never self-reported.
@@ -223,6 +257,7 @@ fn new_span_id() -> String {
 pub struct DecisionLog {
     steps: Vec<DecisionStep>,
     warnings: Vec<DecisionWarning>,
+    notes: Vec<DecisionNote>,
     verdict: Option<Verdict>,
     span: Option<Span>,
     input_labels: Vec<String>,
@@ -264,6 +299,18 @@ impl DecisionLog {
     #[must_use]
     pub fn warnings(&self) -> &[DecisionWarning] {
         &self.warnings
+    }
+
+    /// Attach a note on a choice the engine made, which audit sinks
+    /// serialize beside the steps.
+    pub fn record_note(&mut self, note: DecisionNote) {
+        self.notes.push(note);
+    }
+
+    /// The engine's notes on this invocation, in the order it made them.
+    #[must_use]
+    pub fn notes(&self) -> &[DecisionNote] {
+        &self.notes
     }
 
     /// Set the terminal verdict, once, at the pipeline's return point and

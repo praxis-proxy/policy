@@ -244,6 +244,45 @@ impl IdentityPayload {
         self.credential_declined
     }
 
+    /// Forget an earlier resolver's decline, so a resolver whose decline is
+    /// final can be told apart from one that ran before it.
+    pub(crate) fn clear_credential_declined(&mut self) {
+        self.credential_declined = false;
+    }
+
+    /// Whether `slot` holds an identity.
+    pub(crate) fn fills(&self, slot: crate::identity::IdentitySlot) -> bool {
+        use crate::identity::IdentitySlot;
+        match slot {
+            IdentitySlot::Subject => self.subject.is_some(),
+            IdentitySlot::Client => self.client.is_some(),
+            IdentitySlot::CallerWorkload => self.caller_workload.is_some(),
+        }
+    }
+
+    /// The slots filled here that `after` holds something else in, cleared or
+    /// another identity. The whole slot is compared, as [`left_behind`] does.
+    pub(crate) fn slots_replaced_by(&self, after: &Self) -> Vec<crate::identity::IdentitySlot> {
+        use crate::identity::IdentitySlot;
+        [
+            (
+                IdentitySlot::Subject,
+                self.subject.is_some() && self.subject != after.subject,
+            ),
+            (
+                IdentitySlot::Client,
+                self.client.is_some() && self.client != after.client,
+            ),
+            (
+                IdentitySlot::CallerWorkload,
+                self.caller_workload.is_some() && self.caller_workload != after.caller_workload,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(slot, replaced)| replaced.then_some(slot))
+        .collect()
+    }
+
     /// Set the header the token came from.
     pub fn with_source_header(mut self, h: impl Into<String>) -> Self {
         self.source_header = Some(h.into());

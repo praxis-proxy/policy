@@ -629,32 +629,73 @@ pub struct RouteEntry {
     pub assertions: Option<crate::assertions::AssertionsConfig>,
 }
 
-/// A parsed `rate_limits:` block, with the same list and object forms as
-/// `authentication:`.
-pub type RouteRateLimitConfig = crate::identity::RouteIdentityConfig;
+/// A parsed `rate_limits:` or `revocation:` block: plugin steps in dispatch
+/// order, and whether the block drops what it inherits.
+///
+/// `authentication:` takes the same list and object forms but has its own
+/// type, [`RouteIdentityConfig`](crate::identity::RouteIdentityConfig).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteStepList {
+    /// The steps, in the order they run. An empty list with
+    /// `replace_inherited: true` opts the scope out of what it inherits.
+    pub steps: Vec<RouteStep>,
 
-/// One `rate_limits:` step: a plugin name and an optional `config:` override.
-pub type RouteRateLimitStep = crate::identity::RouteIdentityStep;
+    /// When true, this block replaces the steps inherited from the scopes
+    /// above it instead of appending to them. Set through the object form
+    /// (`{ replace_inherited: true, steps: [...] }`); the list form is always
+    /// `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_inherited: bool,
+}
 
-/// A parsed `revocation:` block, with the same list and object forms as
-/// `authentication:`.
-pub type RouteRevocationConfig = crate::identity::RouteIdentityConfig;
+/// One step of a [`RouteStepList`]: a plugin name and an optional `config:`
+/// override for this step only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteStep {
+    /// The plugin, as named in the top-level `plugins:` block.
+    pub name: String,
 
-/// A parsed `credential_bind:` block, with the same list and object forms as
-/// `authentication:`.
-pub type RouteCredentialBindConfig = crate::identity::RouteIdentityConfig;
+    /// The step's `config:`, merged over the plugin's own config into an
+    /// override instance. `None` runs the plugin as declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<serde_json::Value>,
+}
 
-/// A structural step-list block: its key names, its error labels, and where it
-/// sits at each of the four config levels.
-pub(crate) struct StepListBlock {
+impl RouteStep {
+    /// A step naming `name` with no override.
+    pub fn bare(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            config_override: None,
+        }
+    }
+}
+
+/// `skip_serializing_if` helper for a flag whose default is `false`.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A parsed `rate_limits:` block.
+pub type RouteRateLimitConfig = RouteStepList;
+
+/// One `rate_limits:` step.
+pub type RouteRateLimitStep = RouteStep;
+
+/// A parsed `revocation:` block.
+pub type RouteRevocationConfig = RouteStepList;
+
+/// A parsed `credential_bind:` block. It takes the list and object forms
+/// `authentication:` does, but its steps are plain plugin steps: a bind has no
+/// conditions to choose between them.
+pub type RouteCredentialBindConfig = RouteStepList;
+
+/// How a step-list block is spelled: its key, its error labels and its key
+/// tables. `authentication:` shares the spelling of its outer form with the
+/// other step lists.
+pub(crate) struct StepListSyntax {
     /// The block's key, as error messages name it.
     key: &'static str,
-    /// The block at a `global.defaults.<entity>:` or `groups.<name>:` section.
-    from_bundle: fn(&PolicyGroup) -> Option<&crate::identity::RouteIdentityConfig>,
-    /// The block at `global:`.
-    from_global: fn(&GlobalConfig) -> Option<&crate::identity::RouteIdentityConfig>,
-    /// The block on a `routes[]` entry.
-    from_route: fn(&RouteEntry) -> Option<&crate::identity::RouteIdentityConfig>,
     /// The object form's key table.
     scope: ConfigScope,
     /// How an error names one step.
@@ -663,11 +704,23 @@ pub(crate) struct StepListBlock {
     step_scope: ConfigScope,
 }
 
-const AUTHENTICATION_BLOCK: StepListBlock = StepListBlock {
+/// A structural step-list block: how it is spelled, and where it sits at each
+/// of the four config levels.
+pub(crate) struct StepListBlock {
+    /// The block's spelling.
+    syntax: StepListSyntax,
+    /// The block at a `global.defaults.<entity>:` or `groups.<name>:` section.
+    from_bundle: fn(&PolicyGroup) -> Option<&RouteStepList>,
+    /// The block at `global:`.
+    from_global: fn(&GlobalConfig) -> Option<&RouteStepList>,
+    /// The block on a `routes[]` entry.
+    from_route: fn(&RouteEntry) -> Option<&RouteStepList>,
+}
+
+/// `authentication:`'s outer form. Its entries are read by praxis-policy-apl-core,
+/// which holds the resolver map form to the keys `step_scope` lists.
+const AUTHENTICATION_SYNTAX: StepListSyntax = StepListSyntax {
     key: "authentication",
-    from_bundle: |bundle| bundle.authentication.as_ref(),
-    from_global: |global| global.authentication.as_ref(),
-    from_route: |route| route.authentication.as_ref(),
     scope: ConfigScope::Authentication,
     step_label: "authentication step",
     step_scope: ConfigScope::AuthenticationStep,
@@ -675,50 +728,89 @@ const AUTHENTICATION_BLOCK: StepListBlock = StepListBlock {
 
 /// The `rate_limits:` block.
 pub(crate) const RATE_LIMITS_BLOCK: StepListBlock = StepListBlock {
-    key: "rate_limits",
+    syntax: StepListSyntax {
+        key: "rate_limits",
+        scope: ConfigScope::RateLimits,
+        step_label: "rate_limits step",
+        step_scope: ConfigScope::RateLimitsStep,
+    },
     from_bundle: |bundle| bundle.rate_limits.as_ref(),
     from_global: |global| global.rate_limits.as_ref(),
     from_route: |route| route.rate_limits.as_ref(),
-    scope: ConfigScope::RateLimits,
-    step_label: "rate_limits step",
-    step_scope: ConfigScope::RateLimitsStep,
 };
 
 /// The `revocation:` block.
 pub(crate) const REVOCATION_BLOCK: StepListBlock = StepListBlock {
-    key: "revocation",
+    syntax: StepListSyntax {
+        key: "revocation",
+        scope: ConfigScope::Revocation,
+        step_label: "revocation step",
+        step_scope: ConfigScope::RevocationStep,
+    },
     from_bundle: |bundle| bundle.revocation.as_ref(),
     from_global: |global| global.revocation.as_ref(),
     from_route: |route| route.revocation.as_ref(),
-    scope: ConfigScope::Revocation,
-    step_label: "revocation step",
-    step_scope: ConfigScope::RevocationStep,
 };
 
 /// The `credential_bind:` block.
 pub(crate) const CREDENTIAL_BIND_BLOCK: StepListBlock = StepListBlock {
-    key: "credential_bind",
+    syntax: StepListSyntax {
+        key: "credential_bind",
+        scope: ConfigScope::CredentialBind,
+        step_label: "credential_bind step",
+        step_scope: ConfigScope::CredentialBindStep,
+    },
     from_bundle: |bundle| bundle.credential_bind.as_ref(),
     from_global: |global| global.credential_bind.as_ref(),
     from_route: |route| route.credential_bind.as_ref(),
-    scope: ConfigScope::CredentialBind,
-    step_label: "credential_bind step",
-    step_scope: ConfigScope::CredentialBindStep,
 };
 
 /// Deserialize the `authentication:` block in a `RouteEntry`. Accepts either a YAML
 /// list (treated as additive — `replace_inherited: false`) or a
 /// YAML map with `replace_inherited: bool?` + `steps: [...]`. Each
-/// step is either a bare plugin name (string) or a map with
-/// `name:` + optional `config:`. Produces friendlier error messages
-/// than `#[serde(untagged)]` would.
+/// step is an authentication entry, which
+/// [`parse_authentication_entry`](praxis_policy_apl_core::parse_authentication_entry)
+/// reads: a resolver, a `when:`/`do:` step, or a `first_applicable:` group.
+/// Produces friendlier error messages than `#[serde(untagged)]` would.
 fn deserialize_route_identity<'de, D>(
     deserializer: D,
 ) -> Result<Option<crate::identity::RouteIdentityConfig>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_step_list(deserializer, &AUTHENTICATION_BLOCK)
+    use serde::de::Error as _;
+
+    let Some((replace_inherited, raw_steps)) =
+        deserialize_block_form(deserializer, &AUTHENTICATION_SYNTAX)?
+    else {
+        return Ok(None);
+    };
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (i, raw) in raw_steps.iter().enumerate() {
+        let at = format!("{} [{i}]", AUTHENTICATION_SYNTAX.step_label);
+        // The resolver map is the one form that predates conditional entries.
+        // Its keys keep core's table, so a removed key such as `on_error:`
+        // still names what replaced it.
+        if let serde_yaml::Value::Mapping(map) = raw
+            && map.contains_key("name")
+        {
+            let unknown = unknown_keys_in(AUTHENTICATION_SYNTAX.step_scope, map, &[]);
+            if !unknown.is_empty() {
+                return Err(D::Error::custom(format!(
+                    "{at} has {}",
+                    unknown_keys_message(AUTHENTICATION_SYNTAX.step_scope, &unknown)
+                )));
+            }
+        }
+        steps.push(
+            praxis_policy_apl_core::parse_authentication_entry(raw, &at)
+                .map_err(D::Error::custom)?,
+        );
+    }
+    Ok(Some(crate::identity::RouteIdentityConfig {
+        steps,
+        replace_inherited,
+    }))
 }
 
 /// Deserialize a `rate_limits:` block, which takes the shapes
@@ -757,14 +849,38 @@ where
 fn deserialize_step_list<'de, D>(
     deserializer: D,
     block: &StepListBlock,
-) -> Result<Option<crate::identity::RouteIdentityConfig>, D::Error>
+) -> Result<Option<RouteStepList>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use crate::identity::RouteIdentityConfig;
     use serde::de::Error as _;
 
-    let key = block.key;
+    let Some((replace_inherited, raw_steps)) = deserialize_block_form(deserializer, &block.syntax)?
+    else {
+        return Ok(None);
+    };
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (i, raw) in raw_steps.into_iter().enumerate() {
+        steps.push(parse_list_step(raw, i, &block.syntax).map_err(D::Error::custom)?);
+    }
+    Ok(Some(RouteStepList {
+        steps,
+        replace_inherited,
+    }))
+}
+
+/// Read a step-list block's outer form: `replace_inherited` and the raw steps,
+/// or `None` when the block is absent or null.
+fn deserialize_block_form<'de, D>(
+    deserializer: D,
+    syntax: &StepListSyntax,
+) -> Result<Option<(bool, Vec<serde_yaml::Value>)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let key = syntax.key;
     // Two-stage: deserialize as opaque YAML so we can discriminate
     // list vs object shape with operator-friendly errors.
     let raw = match Option::<serde_yaml::Value>::deserialize(deserializer)? {
@@ -780,11 +896,11 @@ where
             // bad `steps:` shape is told about the typo. Enforced here rather
             // than from `parse_config`, the way the step map's own set is: this
             // shape is only reachable through the deserializer.
-            let unknown = unknown_keys_in(block.scope, &map, &[]);
+            let unknown = unknown_keys_in(syntax.scope, &map, &[]);
             if !unknown.is_empty() {
                 return Err(D::Error::custom(format!(
                     "`{key}:` has {}",
-                    unknown_keys_message(block.scope, &unknown)
+                    unknown_keys_message(syntax.scope, &unknown)
                 )));
             }
             let replace_inherited =
@@ -800,7 +916,7 @@ where
                     D::Error::custom(format!(
                         "`{key}:` object form requires `steps:` (a list of {}s); did you mean \
                          to write the list form?",
-                        block.step_label
+                        syntax.step_label
                     ))
                 })?;
             let items = steps_val
@@ -816,16 +932,7 @@ where
             )));
         },
     };
-
-    let mut steps = Vec::with_capacity(raw_steps.len());
-    for (i, raw) in raw_steps.into_iter().enumerate() {
-        steps.push(parse_list_step(raw, i, block).map_err(D::Error::custom)?);
-    }
-
-    Ok(Some(RouteIdentityConfig {
-        steps,
-        replace_inherited,
-    }))
+    Ok(Some((replace_inherited, raw_steps)))
 }
 
 /// Parse one step of a step-list block from raw YAML. Accepts either a bare
@@ -836,27 +943,22 @@ where
 fn parse_list_step(
     raw: serde_yaml::Value,
     index: usize,
-    block: &StepListBlock,
-) -> Result<crate::identity::RouteIdentityStep, String> {
-    use crate::identity::RouteIdentityStep;
-
-    let step = block.step_label;
+    syntax: &StepListSyntax,
+) -> Result<RouteStep, String> {
+    let step = syntax.step_label;
     match raw {
         serde_yaml::Value::String(name) => {
             if name.is_empty() {
                 return Err(format!("{step} [{index}] plugin name cannot be empty"));
             }
-            Ok(RouteIdentityStep {
-                name,
-                ..Default::default()
-            })
+            Ok(RouteStep::bare(name))
         },
         serde_yaml::Value::Mapping(map) => {
-            let unknown = unknown_keys_in(block.step_scope, &map, &[]);
+            let unknown = unknown_keys_in(syntax.step_scope, &map, &[]);
             if !unknown.is_empty() {
                 return Err(format!(
                     "{step} [{index}] has {}",
-                    unknown_keys_message(block.step_scope, &unknown)
+                    unknown_keys_message(syntax.step_scope, &unknown)
                 ));
             }
             // Lean on serde's derived Deserialize for the map shape, and
@@ -877,7 +979,7 @@ fn parse_list_step(
             if parsed.name.is_empty() {
                 return Err(format!("{step} [{index}] `name:` cannot be empty"));
             }
-            Ok(RouteIdentityStep {
+            Ok(RouteStep {
                 name: parsed.name,
                 config_override: parsed.config,
             })
@@ -1596,11 +1698,11 @@ const fn apl_term_key(name: &'static str) -> ConfigKey {
     }
 }
 
-const fn wiring_key(name: &'static str) -> ConfigKey {
+const fn wiring_key(name: &'static str, owner: KeyOwner) -> ConfigKey {
     ConfigKey {
         name,
         role: KeyRole::EngineWiring,
-        owner: KeyOwner::Apl,
+        owner,
     }
 }
 
@@ -1636,12 +1738,14 @@ const FIELD_STAGE_KEYS: &[ConfigKey] = &[apl_term_key("args"), apl_term_key("res
 /// declaration at another scope is a load error rather than a warning.
 ///
 /// They travel with [`SECTION_APL_KEYS`] into a section's policy block because
-/// that block is where the APL visitor reads them from; it strips them again
-/// before the policy compiler sees them.
+/// that block is where the APL visitor reads the last two from; it strips all
+/// of them again before the policy compiler sees them. `pdp` is core's: a load
+/// builds the decision points whether or not a visitor is registered, and
+/// `authentication:` conditions use them without one.
 const GLOBAL_WIRING_KEYS: &[ConfigKey] = &[
-    wiring_key("pdp"),
-    wiring_key("session_store"),
-    wiring_key("attribute_files"),
+    wiring_key("pdp", KeyOwner::Core),
+    wiring_key("session_store", KeyOwner::Apl),
+    wiring_key("attribute_files", KeyOwner::Apl),
 ];
 
 /// The keys a config document carries at top level, the [`PolicyConfig`]
@@ -2939,7 +3043,8 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
     if config.dispatch_mode().is_policy() {
         let plugin_names: HashSet<&str> = config.plugins.iter().map(|p| p.name.as_str()).collect();
 
-        // Authentication steps must name a declared plugin.
+        // Every resolver an authentication block names must be a declared
+        // plugin, including those in branches that may never be chosen.
         let validate_authentication =
             |authentication: &Option<crate::identity::RouteIdentityConfig>,
              context: &str|
@@ -2947,7 +3052,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                 let Some(authentication) = authentication else {
                     return Ok(());
                 };
-                for step in &authentication.steps {
+                for step in authentication.resolver_steps() {
                     if !plugin_names.contains(step.name.as_str()) {
                         return Err(Box::new(PluginError::Config {
                             message: format!(
@@ -2957,10 +3062,16 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
                         }));
                     }
                 }
-                Ok(())
+                validate_branch_modes(authentication, &config.plugins, context)
             };
 
         validate_authentication(&config.global.authentication, "global")?;
+        for (entity_type, default) in &config.global.defaults {
+            validate_authentication(
+                &default.authentication,
+                &format!("global.defaults.{entity_type}"),
+            )?;
+        }
 
         // A `global.defaults` key that names no entity type never applies to
         // anything, so a typo there would be silently inert rather than wrong.
@@ -3107,7 +3218,77 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
         validate_revocation(config)?;
         validate_credential_bind(config)?;
     }
+    validate_lists_with_groups(config)?;
 
+    Ok(())
+}
+
+/// Check each `authentication:` list, as a route inherits it, that holds a
+/// `first_applicable:` group.
+///
+/// Refuse two groups that declare the same `fills:`. Each group promises to
+/// fill the slot, and a list with a group fills each slot from one resolver,
+/// so the second group could only ever collide with the first.
+///
+/// Refuse a resolver in mode `transform` anywhere in the list. A list with a
+/// group denies a resolver that writes a slot another already filled, and a
+/// `transform` resolver can write a slot but its denial is dropped, so its
+/// write would be the one that stands.
+fn validate_lists_with_groups(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    let lists = std::iter::once(("the global".to_owned(), None)).chain(
+        config.routes.iter().enumerate().map(|(i, route)| {
+            (
+                format!("route {}:", route_display_name(route, i)),
+                Some(route),
+            )
+        }),
+    );
+    for (label, route) in lists {
+        let entries = fold_authentication_layers(authentication_layers(config, route));
+        let has_group = entries.iter().any(|entry| {
+            matches!(
+                entry,
+                crate::identity::AuthenticationEntry::FirstApplicable(_)
+            )
+        });
+        if !has_group {
+            continue;
+        }
+        let transform = entries
+            .iter()
+            .flat_map(|entry| entry.resolver_steps())
+            .find(|step| {
+                config.plugins.iter().any(|plugin| {
+                    plugin.name == step.name && plugin.mode == crate::plugin::PluginMode::Transform
+                })
+            });
+        if let Some(step) = transform {
+            return Err(config_error(format!(
+                "{label} `authentication:` list has a `first_applicable:` group and runs plugin \
+                 '{}' in mode `transform`; a list with a group denies a resolver that \
+                 overwrites a filled slot, and a `transform` resolver cannot be denied, so \
+                 every resolver in the list must run `sequential`",
+                step.name
+            )));
+        }
+        let mut declared: Vec<crate::identity::IdentitySlot> = Vec::new();
+        for entry in entries {
+            let crate::identity::AuthenticationEntry::FirstApplicable(group) = entry else {
+                continue;
+            };
+            let Some(fills) = group.fills else {
+                continue;
+            };
+            if declared.contains(&fills) {
+                return Err(config_error(format!(
+                    "{label} `authentication:` list has two `first_applicable:` groups declaring \
+                     `fills: {}`; one group fills each slot",
+                    fills.as_str()
+                )));
+            }
+            declared.push(fills);
+        }
+    }
     Ok(())
 }
 
@@ -3204,6 +3385,84 @@ fn validate_rate_limits(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
         check(block, &context, non_http.as_deref(), non_llm.as_deref())?;
     }
     Ok(())
+}
+
+/// Check every resolver in a `first_applicable:` branch runs `sequential`.
+///
+/// A chosen branch must be able to end the request when its resolver declines
+/// and to fill its group's `fills:` slot, and only `sequential` can both block
+/// and modify. `disabled` loads: choosing that branch denies at dispatch.
+fn validate_branch_modes(
+    authentication: &crate::identity::RouteIdentityConfig,
+    plugins: &[PluginConfig],
+    context: &str,
+) -> Result<(), Box<PluginError>> {
+    use crate::plugin::PluginMode;
+
+    for step in branch_steps(authentication) {
+        let Some(plugin) = plugins.iter().find(|p| p.name == step.name) else {
+            continue;
+        };
+        if !matches!(plugin.mode, PluginMode::Sequential | PluginMode::Disabled) {
+            return Err(config_error(format!(
+                "{context} authentication runs plugin '{}' in a `first_applicable:` branch in \
+                 mode `{}`; a branch's resolvers must run `sequential`, the only mode that can \
+                 both end the request on a decline and fill the group's slot",
+                step.name, plugin.mode
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The resolvers in `authentication`'s `first_applicable:` branches.
+fn branch_steps(
+    authentication: &crate::identity::RouteIdentityConfig,
+) -> impl Iterator<Item = &crate::identity::ResolverStep> {
+    authentication
+        .steps
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::identity::AuthenticationEntry::FirstApplicable(group) => Some(group),
+            _ => None,
+        })
+        .flat_map(|group| group.branches.iter())
+        .flat_map(|branch| branch.run.iter())
+}
+
+/// Whether any `authentication:` block has a `when:` step or a
+/// `first_applicable:` group.
+pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool {
+    authentication_sections(config)
+        .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
+}
+
+/// The names of the resolvers in a `first_applicable:` branch or a `when:`
+/// step of any `authentication:` block: global, `global.defaults`, a route's
+/// or a group's.
+pub(crate) fn conditional_resolver_names(
+    config: &PolicyConfig,
+) -> std::collections::BTreeSet<&str> {
+    std::iter::once(&config.global.authentication)
+        .chain(config.global.defaults.values().map(|d| &d.authentication))
+        .chain(config.routes.iter().map(|route| &route.authentication))
+        .chain(
+            config
+                .global
+                .bundles
+                .values()
+                .map(|group| &group.authentication),
+        )
+        .flatten()
+        .flat_map(|block| {
+            let when_steps = block.steps.iter().flat_map(|entry| match entry {
+                crate::identity::AuthenticationEntry::When { run, .. } => run.as_slice(),
+                _ => &[],
+            });
+            branch_steps(block).chain(when_steps)
+        })
+        .map(|step| step.name.as_str())
+        .collect()
 }
 
 /// Check every `revocation:` step and, under `require_revocation`, coverage.
@@ -4137,7 +4396,14 @@ fn authentication_layers<'a>(
 ) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
     // `None`: identity layers reach a request through its route, and threading a
     // request's entity type into that chain is a change to which plugins fire.
-    step_list_layers(config, &AUTHENTICATION_BLOCK, route, None)
+    section_layers(
+        config,
+        route,
+        None,
+        |global| global.authentication.as_ref(),
+        |section| section.authentication.as_ref(),
+        |route| route.authentication.as_ref(),
+    )
 }
 
 /// The layers of `block` that apply to a route, stacked the way
@@ -4150,7 +4416,7 @@ fn step_list_layers<'a>(
     block: &StepListBlock,
     route: Option<&'a RouteEntry>,
     request_entity_type: Option<&'a str>,
-) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
+) -> Vec<SectionLayer<'a, RouteStepList>> {
     section_layers(
         config,
         route,
@@ -4181,13 +4447,22 @@ fn assertions_layers<'a>(
     )
 }
 
-/// Resolve the identity-resolve dispatch list for a specific
-/// entity. The one structural dispatch list policy mode keeps
-/// — consults the global `authentication:` block, the entity type's
+/// Every resolver a route's `authentication:` entries name, in config order.
+///
+/// It reads the global `authentication:` block, the entity type's
 /// `global.defaults.<entity>.authentication:` block, tag-bundle
-/// `authentication:` blocks, and the route's own `authentication:` block
-/// to determine which plugins fire on the `identity.resolve` hook for
-/// this route.
+/// `authentication:` blocks and the route's own block.
+///
+/// **This is not the list a request runs.** A `when:`/`do:` step or a
+/// `first_applicable:` group names resolvers that only run when the request
+/// chooses them, and every one of them is listed here, so running this list
+/// would run resolvers from branches the policy never chose. Requests are
+/// dispatched through the engine, which chooses per request. Use this list to
+/// check, count or prebuild what a route can run.
+///
+/// It was `resolve_identity_plugins_for_route`, a dispatch list until
+/// `authentication:` gained conditions. The rename makes its callers look
+/// again.
 ///
 /// # Inheritance / merge order
 ///
@@ -4203,12 +4478,9 @@ fn assertions_layers<'a>(
 /// author never wrote it, so `dropped_inherited_authentication` names every
 /// route that loses steps that way, once per config load.
 ///
-/// Order matters: returned plugins fire in the order they were
-/// merged. The first plugin's resolved `IdentityPayload` flows into
-/// the second plugin's input via the executor's Sequential-phase
-/// semantics, so global identity contributions land first, then the
-/// entity default's, then tag-bundle, then route-specific overrides /
-/// additions.
+/// Within an entry, resolvers are listed in the order they are written: a
+/// `when:` step's `do:` list, then each branch of a group in turn. When every
+/// entry is unconditional, that is also the order they run in.
 ///
 /// Per-step `config_override` is surfaced as
 /// `ResolvedPlugin.config_overrides` so the standard
@@ -4219,14 +4491,29 @@ fn assertions_layers<'a>(
 /// Returns an empty `Vec` when no layer contributed any steps
 /// (e.g. anonymous routes that explicitly opt out via
 /// `replace_inherited: true` + empty `steps: []`).
-pub fn resolve_identity_plugins_for_route(
+pub fn identity_resolvers_named_by_route(
     config: &PolicyConfig,
     matched: Option<&MatchedRoute<'_>>,
 ) -> Vec<ResolvedPlugin> {
-    // No matched route means there is no route to inherit identity FOR (the
-    // global layer still applies, since the host might be doing per-route hook
-    // routing on the entity type alone with no specific route).
-    fold_step_layers(authentication_layers(config, matched.map(|m| m.route)))
+    authentication_entries_for_route(config, matched)
+        .into_iter()
+        .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
+        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
+        .collect()
+}
+
+/// The `authentication:` entries in force for a request, in inherited order,
+/// honoring `replace_inherited` the way
+/// [`identity_resolvers_named_by_route`] does.
+///
+/// No matched route means there is no route to inherit identity for. The
+/// global layer still applies, since the host might be routing hooks on the
+/// entity type alone.
+pub(crate) fn authentication_entries_for_route<'a>(
+    config: &'a PolicyConfig,
+    matched: Option<&MatchedRoute<'a>>,
+) -> Vec<&'a crate::identity::AuthenticationEntry> {
+    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -4251,7 +4538,7 @@ pub(crate) struct StepRef<'a> {
     block: &'static str,
     source: SectionSource<'a>,
     index: usize,
-    pub(crate) step: &'a crate::identity::RouteIdentityStep,
+    pub(crate) step: &'a RouteStep,
 }
 
 impl StepRef<'_> {
@@ -4301,7 +4588,7 @@ fn step_refs<'a>(
                 .iter()
                 .enumerate()
                 .map(|(index, step)| StepRef {
-                    block: block.key,
+                    block: block.syntax.key,
                     source: layer.source,
                     index,
                     step,
@@ -4322,7 +4609,7 @@ pub(crate) fn steps_for_route<'a>(
     block: &StepListBlock,
     matched: Option<&MatchedRoute<'a>>,
     request_entity_type: Option<&'a str>,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     steps_with_sites(config, block, matched.map(|m| m.route), request_entity_type)
 }
 
@@ -4331,7 +4618,7 @@ fn steps_with_sites<'a>(
     block: &StepListBlock,
     route: Option<&'a RouteEntry>,
     request_entity_type: Option<&'a str>,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     step_refs(config, block, route, request_entity_type)
         .into_iter()
         .map(|resolved| (resolved.site(config, route), resolved.step))
@@ -4343,7 +4630,7 @@ fn steps_with_sites<'a>(
 pub(crate) fn override_steps<'a>(
     config: &'a PolicyConfig,
     block: &StepListBlock,
-) -> Vec<(StepSite, &'a crate::identity::RouteIdentityStep)> {
+) -> Vec<(StepSite, &'a RouteStep)> {
     step_list_blocks(config, block)
         .into_iter()
         .flat_map(|(scope, declared)| {
@@ -4356,7 +4643,7 @@ pub(crate) fn override_steps<'a>(
                 .map(move |(index, step)| {
                     (
                         StepSite {
-                            block: block.key,
+                            block: block.syntax.key,
                             index,
                             section: section.clone(),
                         },
@@ -4416,7 +4703,7 @@ impl StepListScope<'_> {
 fn step_list_blocks<'a>(
     config: &'a PolicyConfig,
     block: &StepListBlock,
-) -> Vec<(StepListScope<'a>, &'a crate::identity::RouteIdentityConfig)> {
+) -> Vec<(StepListScope<'a>, &'a RouteStepList)> {
     let global =
         (block.from_global)(&config.global).map(|declared| (StepListScope::Global, declared));
     let defaults = config
@@ -4451,32 +4738,52 @@ fn step_section_label(source: SectionSource<'_>, route_index: Option<usize>) -> 
 }
 
 /// Stack step-list layers into a dispatch list, honoring `replace_inherited`.
-fn fold_step_layers(
-    layers: Vec<SectionLayer<'_, crate::identity::RouteIdentityConfig>>,
-) -> Vec<ResolvedPlugin> {
-    let mut steps: Vec<&crate::identity::RouteIdentityStep> = Vec::new();
+fn fold_step_layers(layers: Vec<SectionLayer<'_, RouteStepList>>) -> Vec<ResolvedPlugin> {
+    let mut steps: Vec<&RouteStep> = Vec::new();
     for layer in layers {
         if layer.config.replace_inherited {
             steps.clear();
         }
         steps.extend(layer.config.steps.iter());
     }
-
     steps
         .into_iter()
-        .map(|step| ResolvedPlugin {
-            name: step.name.clone(),
-            // Surface config_override under the `config:` key shape
-            // that `create_override_instance` already understands —
-            // it reads `overrides.get("config")` to find the merge
-            // target. Wrapping like this avoids a special-case path.
-            config_overrides: step.config_override.as_ref().map(|cfg| {
-                let mut wrapper = serde_json::Map::new();
-                wrapper.insert("config".to_owned(), cfg.clone());
-                serde_json::Value::Object(wrapper)
-            }),
-        })
+        .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
         .collect()
+}
+
+/// Stack `authentication:` layers into the entries in force, honoring
+/// `replace_inherited`.
+fn fold_authentication_layers<'a>(
+    layers: Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>>,
+) -> Vec<&'a crate::identity::AuthenticationEntry> {
+    let mut entries = Vec::new();
+    for layer in layers {
+        if layer.config.replace_inherited {
+            entries.clear();
+        }
+        entries.extend(layer.config.steps.iter());
+    }
+    entries
+}
+
+/// One step as the dispatch list carries it.
+pub(crate) fn resolved_step(
+    name: &str,
+    config_override: Option<&serde_json::Value>,
+) -> ResolvedPlugin {
+    ResolvedPlugin {
+        name: name.to_owned(),
+        // Surface config_override under the `config:` key shape
+        // that `create_override_instance` already understands —
+        // it reads `overrides.get("config")` to find the merge
+        // target. Wrapping like this avoids a special-case path.
+        config_overrides: config_override.map(|cfg| {
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert("config".to_owned(), cfg.clone());
+            serde_json::Value::Object(wrapper)
+        }),
+    }
 }
 
 /// A route whose inherited `authentication:` steps a tag bundle dropped.
@@ -4539,7 +4846,144 @@ pub(crate) fn dropped_inherited_authentication(
             if layer.config.replace_inherited {
                 steps.clear();
             }
-            steps.extend(layer.config.steps.iter().map(|s| s.name.as_str()));
+            steps.extend(layer.config.resolver_steps().map(|s| s.name.as_str()));
+        }
+    }
+    findings
+}
+
+/// Every `authentication:` block the document writes, with the section that
+/// writes it, named the way load errors name it.
+fn authentication_sections(
+    config: &PolicyConfig,
+) -> impl Iterator<Item = (String, &crate::identity::RouteIdentityConfig)> {
+    let global = config
+        .global
+        .authentication
+        .as_ref()
+        .map(|block| ("global".to_owned(), block));
+    let defaults = config
+        .global
+        .defaults
+        .iter()
+        .filter_map(|(entity_type, default)| {
+            default
+                .authentication
+                .as_ref()
+                .map(|block| (format!("global.defaults.{entity_type}"), block))
+        });
+    let groups = config.global.bundles.iter().filter_map(|(name, group)| {
+        group
+            .authentication
+            .as_ref()
+            .map(|block| (format!("policy group '{name}'"), block))
+    });
+    let routes = config.routes.iter().enumerate().filter_map(|(i, route)| {
+        route
+            .authentication
+            .as_ref()
+            .map(|block| (format!("route {i}"), block))
+    });
+    global
+        .into_iter()
+        .chain(defaults)
+        .chain(groups)
+        .chain(routes)
+}
+
+/// Check every decision point condition of an `authentication:` block against
+/// `pdps`, the decision points the document is loading with.
+///
+/// Parsing checks an APL condition whole, but only the decision point can read
+/// its own. This is separate from the rest of validation because the decision
+/// points exist only once a load has built them. An APL condition's keys are
+/// checked again here, for a config a host built in code.
+///
+/// # Errors
+///
+/// Returns `PluginError::Config` naming the step, when no decision point
+/// evaluates the condition, when it does not compile, or when it reads a
+/// variable other than `http`: nothing else is known before identity is
+/// resolved. Also when an `exclusive: true` group has fewer than two
+/// conditions or its unconditional branch is not last.
+pub(crate) fn validate_authentication_conditions(
+    config: &PolicyConfig,
+    pdps: &dyn praxis_policy_apl_core::step::PdpResolver,
+) -> Result<(), Box<PluginError>> {
+    use crate::identity::{AuthenticationCondition, AuthenticationEntry};
+
+    let check = |condition: &AuthenticationCondition, at: &str| {
+        // YAML parsing checks an APL condition's keys; a host can build one in
+        // code and skip the parser.
+        if let Some(error) = condition.unavailable_key_error() {
+            return Err(config_error(format!("{at}: {error}")));
+        }
+        let AuthenticationCondition::Pdp(call) = condition else {
+            return Ok(());
+        };
+        let key = call.dialect.key();
+        let variables = pdps
+            .condition_variables(call)
+            .map_err(|e| config_error(format!("{at} `when: {{ {key} }}`: {e}")))?;
+        match variables.iter().find(|name| *name != "http") {
+            None => Ok(()),
+            Some(name) => Err(config_error(format!(
+                "{at} `when: {{ {key} }}` reads `{name}`; authentication conditions run before \
+                 identity is resolved, so they read only `http`"
+            ))),
+        }
+    };
+    for (section, block) in authentication_sections(config) {
+        for (i, entry) in block.steps.iter().enumerate() {
+            let at = format!("{section} authentication step [{i}]");
+            match entry {
+                AuthenticationEntry::Resolver(_) => {},
+                AuthenticationEntry::When { condition, .. } => check(condition, &at)?,
+                AuthenticationEntry::FirstApplicable(group) => {
+                    // The parser checks an exclusive group's shape; a group
+                    // built in code skips it, and selection relies on it.
+                    if let Some(error) = group.structure_error() {
+                        return Err(config_error(format!("{at}: {error}")));
+                    }
+                    for (j, branch) in group.branches.iter().enumerate() {
+                        if let Some(condition) = &branch.condition {
+                            check(condition, &format!("{at} branch [{j}]"))?;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A `first_applicable:` branch that can never run, because an unconditional
+/// branch comes before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreachableBranch {
+    /// The section whose `authentication:` holds the group.
+    pub section: String,
+    /// The group's position in that section's list.
+    pub entry: usize,
+    /// The branch's `id:`, or its position in the group.
+    pub branch: String,
+}
+
+/// Every `first_applicable:` branch that can never run.
+pub(crate) fn unreachable_authentication_branches(config: &PolicyConfig) -> Vec<UnreachableBranch> {
+    let mut findings = Vec::new();
+    for (section, block) in authentication_sections(config) {
+        for (entry, step) in block.steps.iter().enumerate() {
+            let crate::identity::AuthenticationEntry::FirstApplicable(group) = step else {
+                continue;
+            };
+            for (position, branch) in group.unreachable_branches() {
+                findings.push(UnreachableBranch {
+                    section: section.clone(),
+                    entry,
+                    branch: branch.id.clone().unwrap_or_else(|| format!("[{position}]")),
+                });
+            }
         }
     }
     findings
@@ -4626,7 +5070,7 @@ pub(crate) fn rate_limits_without_authentication(
         .iter()
         .enumerate()
         .filter_map(|(i, route)| {
-            if !fold_step_layers(authentication_layers(config, Some(route))).is_empty() {
+            if !fold_authentication_layers(authentication_layers(config, Some(route))).is_empty() {
                 return None;
             }
             let limiters: Vec<String> = fold_step_layers(step_list_layers(
@@ -4673,7 +5117,7 @@ pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
         return Vec::new();
     }
     let uncovered = |route: Option<&RouteEntry>| {
-        if fold_step_layers(authentication_layers(config, route)).is_empty() {
+        if fold_authentication_layers(authentication_layers(config, route)).is_empty() {
             return false;
         }
         let layers = step_list_layers(config, &REVOCATION_BLOCK, route, None);
@@ -5451,7 +5895,7 @@ mod tests {
             config,
             RouteQuery::named(entity_type, entity_name).with_scope(request_scope),
         );
-        resolve_identity_plugins_for_route(config, matched.as_ref())
+        identity_resolvers_named_by_route(config, matched.as_ref())
     }
 
     /// The rate-limit counterpart of `identity_for`, as step names.
@@ -6568,7 +7012,11 @@ routes:
                 "authorization",
                 "global:\n  authorization:\n    pre_invocation: [\"deny\"]\n",
             ),
-            ("global", "pdp", "global:\n  pdp:\n    - kind: cel\n"),
+            (
+                "global",
+                "session_store",
+                "global:\n  session_store:\n    kind: memory\n",
+            ),
             (
                 "groups.hr",
                 "authorization",
@@ -6602,6 +7050,7 @@ routes:
             "routes:\n  - tool: t\n    authentication: [jwt]\n",
             "groups:\n  hr:\n    description: x\n",
             "global:\n  authentication: [jwt]\n",
+            "global:\n  pdp:\n    - kind: cel\n",
             "engine_settings:\n  dispatch: hooks\nplugins: []\n",
         ] {
             let raw: serde_yaml::Value = serde_yaml::from_str(yaml).expect("probe YAML parses");
@@ -7511,10 +7960,11 @@ routes:
         let route = &cfg.routes[0];
         let id = route.authentication.as_ref().expect("identity present");
         assert!(!id.replace_inherited);
-        assert_eq!(id.steps.len(), 2);
-        assert_eq!(id.steps[0].name, "corp-jwt");
-        assert!(id.steps[0].config_override.is_none());
-        assert_eq!(id.steps[1].name, "spiffe-attestor");
+        let steps: Vec<_> = id.resolver_steps().collect();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].name, "corp-jwt");
+        assert!(steps[0].config_override.is_none());
+        assert_eq!(steps[1].name, "spiffe-attestor");
     }
 
     #[test]
@@ -7534,8 +7984,8 @@ routes:
         let cfg = parse_config(yaml).unwrap();
         let id = cfg.routes[0].authentication.as_ref().unwrap();
         assert!(id.replace_inherited);
-        assert_eq!(id.steps.len(), 1);
-        assert_eq!(id.steps[0].name, "legacy-basic-auth");
+        let names: Vec<&str> = id.resolver_steps().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["legacy-basic-auth"]);
     }
 
     #[test]
@@ -7554,8 +8004,9 @@ routes:
 "#;
         let cfg = parse_config(yaml).unwrap();
         let id = cfg.routes[0].authentication.as_ref().unwrap();
-        let s0 = &id.steps[0];
+        let s0 = id.resolver_steps().next().expect("one resolver");
         assert_eq!(s0.name, "corp-jwt");
+        assert_eq!(id.steps.len(), 1, "a map entry is one resolver entry");
         let cfg_override = s0.config_override.as_ref().expect("config_override set");
         assert_eq!(
             cfg_override.get("audience").and_then(|v| v.as_str()),
@@ -7625,10 +8076,64 @@ routes:
       - spiffe-attestor
 "#;
         let cfg = parse_config(yaml).unwrap();
-        let steps = &cfg.routes[0].authentication.as_ref().unwrap().steps;
+        let steps: Vec<_> = cfg.routes[0]
+            .authentication
+            .as_ref()
+            .unwrap()
+            .resolver_steps()
+            .collect();
         assert_eq!(steps.len(), 2);
         assert!(steps[0].config_override.is_some());
         assert!(steps[1].config_override.is_none());
+    }
+
+    /// The plugins and a route whose `authentication:` is `entries`, a YAML
+    /// list indented under the key.
+    fn conditional_authentication_yaml(entries: &str) -> String {
+        format!(
+            "engine_settings:\n  dispatch: policy\nplugins:\n  - {{ name: a, kind: builtin, hooks: \
+             [identity.resolve] }}\n  - {{ name: b, kind: builtin, hooks: [identity.resolve] \
+             }}\nroutes:\n  - tool: get_weather\n    authentication:\n{entries}"
+        )
+    }
+
+    #[test]
+    fn an_authentication_entry_error_names_the_step() {
+        let err = parse_config(&conditional_authentication_yaml(
+            "      - a\n      - taint(pii)\n",
+        ))
+        .expect_err("a taint step cannot run in authentication")
+        .to_string();
+        assert!(err.contains("authentication step [1]"), "{err}");
+        assert!(err.contains("`taint`"), "{err}");
+    }
+
+    #[test]
+    fn a_resolver_in_a_branch_must_be_a_declared_plugin() {
+        for entries in [
+            "      - when: \"http.method == 'GET'\"\n        do: [a, missing]\n",
+            "      - first_applicable:\n          steps:\n            - when: \"http.method == \
+             'GET'\"\n              do: [a]\n            - missing\n",
+        ] {
+            let err = parse_config(&conditional_authentication_yaml(entries))
+                .expect_err("an unknown plugin in a branch that may never run is still refused")
+                .to_string();
+            assert!(err.contains("unknown plugin 'missing'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_entity_default_names_a_declared_plugin() {
+        let err = parse_config(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [missing]\n",
+        )
+        .expect_err("an entity default's authentication is checked like any other scope's")
+        .to_string();
+        assert!(
+            err.contains("global.defaults.tool authentication references unknown plugin 'missing'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7711,6 +8216,89 @@ routes:
         assert!(msg.contains("list of steps"), "got: {msg}");
     }
 
+    /// A host can build a condition in code, skipping the parser's key check,
+    /// so the load checks it again.
+    #[test]
+    fn a_condition_built_in_code_is_checked_for_identity_keys() {
+        use crate::identity::{AuthenticationCondition, AuthenticationEntry};
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - when: "http.method == 'GET'"
+      do: [corp-jwt]
+"#;
+        let mut cfg = parse_config(yaml).unwrap();
+        let pdps = crate::pdp::PdpRouter::new();
+        assert!(
+            validate_authentication_conditions(&cfg, &pdps).is_ok(),
+            "a condition on http.method loads"
+        );
+
+        let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+        let AuthenticationEntry::When { condition, .. } = &mut steps[0] else {
+            panic!("the fixture's first step is a `when:` step");
+        };
+        *condition = AuthenticationCondition::Apl {
+            source: "exists(subject.id)".to_owned(),
+            expression: praxis_policy_apl_core::parse_predicate("exists(subject.id)").unwrap(),
+        };
+        let error = validate_authentication_conditions(&cfg, &pdps)
+            .expect_err("a condition reading subject.id fails the load");
+        assert!(
+            error.to_string().contains("reads `subject.id`"),
+            "the error names the key, got {error}"
+        );
+    }
+
+    /// Selection stops at an exclusive group's fallback, so a host moving it
+    /// first in code would skip the conditions the parser made it compare.
+    #[test]
+    fn an_exclusive_group_built_in_code_keeps_its_fallback_last() {
+        use crate::identity::AuthenticationEntry;
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: api-key, kind: builtin, hooks: [identity.resolve] }
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+  - { name: fallback, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - first_applicable:
+        exclusive: true
+        steps:
+          - when: "exists(http.request_headers['x-api-key'])"
+            do: [api-key]
+          - when: "exists(http.request_headers['authorization'])"
+            do: [corp-jwt]
+          - fallback
+"#;
+        let mut cfg = parse_config(yaml).unwrap();
+        let pdps = crate::pdp::PdpRouter::new();
+        assert!(
+            validate_authentication_conditions(&cfg, &pdps).is_ok(),
+            "a fallback-last exclusive group loads"
+        );
+
+        let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+        let AuthenticationEntry::FirstApplicable(group) = &mut steps[0] else {
+            panic!("the fixture's first step is a group");
+        };
+        group.branches.rotate_right(1);
+        let error = validate_authentication_conditions(&cfg, &pdps)
+            .expect_err("a fallback ahead of the conditions fails the load");
+        assert!(
+            error.to_string().contains("must be the last branch"),
+            "the error says where the fallback belongs, got {error}"
+        );
+    }
+
     #[test]
     fn resolve_identity_returns_empty_when_no_route_matches() {
         let yaml = r#"
@@ -7770,7 +8358,7 @@ routes:
     #[test]
     fn resolve_identity_per_step_config_override_surfaces_for_create_override_instance() {
         // `create_override_instance` reads `overrides.get("config")`
-        // — `resolve_identity_plugins_for_route` wraps the step's
+        // — `identity_resolvers_named_by_route` wraps the step's
         // `config_override` under that key so the existing override
         // pathway picks it up without a special case.
         let yaml = r#"
@@ -11130,7 +11718,7 @@ routes:
         let matched = resolve_route(&cfg, RouteQuery::http("/v1/files/q3.pdf", Some("GET")))
             .expect("the prefix covers the request");
 
-        let identity = resolve_identity_plugins_for_route(&cfg, Some(&matched));
+        let identity = identity_resolvers_named_by_route(&cfg, Some(&matched));
         assert_eq!(
             identity.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["corp-jwt", "files-jwt", "files-attestor"],

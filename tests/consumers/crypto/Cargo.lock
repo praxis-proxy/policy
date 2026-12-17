@@ -926,6 +926,7 @@ dependencies = [
  "hmac",
  "http",
  "openssl",
+ "praxis-policy-apl-core",
  "praxis-policy-orchestration",
  "regex",
  "serde",
