@@ -417,6 +417,27 @@ fn resolve_contract_route<'a>(
     )
 }
 
+/// The `http:` route a generic HTTP request matches before its plugins run.
+///
+/// A post-hook revocation check keeps to this route: a plugin on the hook can
+/// rewrite the headers a route selects on, and re-matching on what it left
+/// would run another route's checkers, or none.
+fn http_route_pin(
+    snapshot: &RuntimeSnapshot,
+    extensions: &Extensions,
+) -> Option<crate::credential_plan::RoutePin> {
+    let policy_config = snapshot
+        .policy_config
+        .as_ref()
+        .filter(|config| config.dispatch_mode().is_policy())?;
+    let entity_type = extensions.meta.as_deref()?.entity_type.as_deref()?;
+    if entity_type != ENTITY_HTTP {
+        return None;
+    }
+    let matched = resolve_http_route(policy_config, extensions)?;
+    crate::credential_plan::RoutePin::from_matched(snapshot, &matched)
+}
+
 /// The `http:` route a request's path, method, headers, and scope select.
 fn resolve_http_route<'a>(
     policy_config: &'a PolicyConfig,
@@ -4082,6 +4103,11 @@ impl PolicyEngine {
             );
         }
 
+        let http_pin = match (check_after, route_pin) {
+            (Some(_), None) => http_route_pin(snapshot, &extensions),
+            _ => None,
+        };
+
         let Dispatched {
             mut result,
             tasks,
@@ -4106,7 +4132,7 @@ impl PolicyEngine {
             && let Some(extensions) = result.modified_extensions.as_ref()
         {
             let table = std::mem::take(&mut result.context_table);
-            let post_check_route_pin = route_pin.cloned().or_else(|| {
+            let post_check_route_pin = route_pin.cloned().or(http_pin).or_else(|| {
                 matched.as_ref().and_then(|matched| {
                     crate::credential_plan::RoutePin::from_matched(snapshot, matched)
                 })

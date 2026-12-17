@@ -1107,11 +1107,16 @@ routes:
             _ctx: &mut PluginContext,
         ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
             let mut updated = extensions.cow_copy();
-            if let (Some(http), Some(token)) =
-                (updated.http.as_mut(), updated.http_write_token.as_ref())
-            {
-                http.write(token).request_headers.remove("x-route-select");
-            }
+            let token = updated
+                .http_write_token
+                .as_ref()
+                .expect("write_headers grants a write token");
+            let http = updated
+                .http
+                .as_mut()
+                .expect("write_headers grants the HTTP slot");
+            let removed = http.write(token).request_headers.remove("x-route-select");
+            assert!(removed.is_some(), "the selector header reaches the handler");
             Ok(crate::executor::erase_result(
                 PluginResult::<HttpPayload>::modify_extensions(updated),
             ))
