@@ -40,6 +40,9 @@ pub enum CompareOp {
     /// `<set_key> contains <literal>` — left is a `StringSet` attribute,
     /// right is a string literal.
     Contains,
+    /// `<key> starts_with <literal>` — left is a `String` attribute, right is
+    /// a string literal. False for any other attribute type.
+    StartsWith,
 }
 
 /// Right-hand side of a comparison.
@@ -290,6 +293,20 @@ pub enum Effect {
         /// Human-readable origin, reported when the body denies.
         source: String,
     },
+    /// A `when:`/`do:` rule whose condition a decision point evaluates, such
+    /// as `when: { cel: "<expr>" }`. `body` runs when the condition is true and
+    /// is skipped when it is false. A condition that cannot be evaluated, or is
+    /// not a boolean, denies: unlike a PDP step, it is not a decision that
+    /// `on_error:` could turn into an allow.
+    WhenPdp {
+        /// The condition, as the call its decision point evaluates.
+        call: crate::step::PdpCall,
+        /// Effects run in order when the condition holds.
+        body: Vec<Effect>,
+        /// Human-readable origin, reported when the body or the condition
+        /// denies.
+        source: String,
+    },
     /// External PDP call. `on_allow` / `on_deny` are reaction effect
     /// lists fired against the PDP's decision. Replaces
     /// `Step::Pdp { ... }` — `args`-shape stays identical.
@@ -322,7 +339,9 @@ impl Effect {
             Effect::Sequential(effects) | Effect::Parallel(effects) => {
                 effects.iter().any(Effect::contains_mutation)
             },
-            Effect::When { body, .. } => body.iter().any(Effect::contains_mutation),
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
+                body.iter().any(Effect::contains_mutation)
+            },
             Effect::Pdp {
                 on_allow, on_deny, ..
             } => {
@@ -353,7 +372,9 @@ impl Effect {
             Effect::Sequential(effects) | Effect::Parallel(effects) => {
                 effects.iter().map(Effect::count_elicits).sum()
             },
-            Effect::When { body, .. } => body.iter().map(Effect::count_elicits).sum(),
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
+                body.iter().map(Effect::count_elicits).sum()
+            },
             Effect::Pdp {
                 on_allow, on_deny, ..
             } => {
@@ -378,7 +399,9 @@ impl Effect {
             Effect::Sequential(effects) | Effect::Parallel(effects) => {
                 effects.iter().any(Effect::restricts_credentials)
             },
-            Effect::When { body, .. } => body.iter().any(Effect::restricts_credentials),
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
+                body.iter().any(Effect::restricts_credentials)
+            },
             Effect::Pdp {
                 on_allow, on_deny, ..
             } => on_allow
@@ -405,7 +428,7 @@ impl Effect {
                     effect.collect_fetch_names(names);
                 }
             },
-            Effect::When { body, .. } => {
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
                 for effect in body {
                     effect.collect_fetch_names(names);
                 }
@@ -442,7 +465,7 @@ impl Effect {
                     effect.collect_literal_credentials(names);
                 }
             },
-            Effect::When { body, .. } => {
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
                 for effect in body {
                     effect.collect_literal_credentials(names);
                 }
@@ -498,7 +521,7 @@ impl Effect {
                 }
                 Ok(())
             },
-            Effect::When { body, .. } => {
+            Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
                 for e in body {
                     e.validate_parallel_purity()?;
                 }

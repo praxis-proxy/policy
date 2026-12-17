@@ -57,18 +57,19 @@ pub struct AplOptions {
     /// DynamoDB-backed impls.
     pub session_store: Arc<dyn SessionStore>,
 
-    /// Zero or more code-supplied PDP resolvers. Each is registered
-    /// into the visitor's internal `PdpRouter`, so `pdp(...)` steps
+    /// Zero or more code-supplied PDP resolvers. Each is registered on the
+    /// engine (`PolicyEngine::register_pdp_resolver`), so `pdp(...)` steps
     /// dispatch by dialect across this list **and** any resolvers the
-    /// visitor builds from `global.pdp[]` config entries. An empty
+    /// engine builds from `global.pdp[]` config entries. An empty
     /// list combined with empty `pdp_factories` means no PDP is wired
     /// — routes that call `pdp(...)` surface `PdpError::NoResolver` at
     /// evaluation time, which is the correct behavior for "you forgot
     /// to configure your policy decision point."
     pub pdps: Vec<Arc<dyn PdpResolver>>,
 
-    /// PDP factories the visitor consults when it encounters a
-    /// `global.pdp[]` entry. Each factory advertises a `kind()`
+    /// PDP factories, registered on the engine
+    /// (`PolicyEngine::register_pdp_factory`), which builds each
+    /// `global.pdp[]` entry through one. Each factory advertises a `kind()`
     /// string that matches the YAML block's `kind:` field — e.g.
     /// `cedar-direct`, `opa`. An empty list disables
     /// config-driven PDP wiring; hosts can still supply resolvers via
@@ -117,11 +118,12 @@ impl AplOptions {
 /// the return value is dropped and the visitor lives inside the
 /// engine's visitor list.
 ///
+/// The PDP options are registered on the engine, which builds `global.pdp[]`
+/// through `pdp_factories` at each load before committing the config.
+///
 /// After this call, the next `mgr.load_config_yaml(yaml)` invocation
 /// will walk the visitor: praxis-policy-core's [`visit_plugins`][vp] populates
-/// the APL plugin registry from `&[PluginConfig]`; `visit_global`
-/// processes any `global.pdp[]` entries by dispatching to the
-/// registered `pdp_factories`; the hierarchy walk stacks `global:` /
+/// the APL plugin registry from `&[PluginConfig]`; the hierarchy walk stacks `global:` /
 /// `global.defaults.<entity>:` / `groups.<tag>:` / the route's own
 /// policy terms into compiled routes; one `AplRouteHandler` is installed
 /// per route per phase via [`PolicyEngine::annotate_route`][ar].

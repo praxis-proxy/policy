@@ -84,6 +84,25 @@ fn http_request_with_path(method: &str, path: &str) -> Extensions {
     }
 }
 
+/// A generic-HTTP request carrying these request headers, names as given.
+fn http_request_with_headers(headers: &[(&str, &str)]) -> Extensions {
+    let mut meta = MetaExtension::default();
+    meta.entity_type = Some(ENTITY_HTTP.to_owned());
+    meta.entity_name = Some(ENTITY_NAME_GLOBAL.to_owned());
+    let mut http = HttpExtension {
+        method: Some("POST".to_owned()),
+        ..Default::default()
+    };
+    for (name, value) in headers {
+        http.set_request_header(*name, *value);
+    }
+    Extensions {
+        meta: Some(Arc::new(meta)),
+        http: Some(Arc::new(http)),
+        ..Default::default()
+    }
+}
+
 fn payload() -> MessagePayload {
     MessagePayload {
         message: Message::text(Role::User, "hi"),
@@ -792,4 +811,43 @@ async fn a_bodyless_route_still_receives_the_global_policy() {
         "GET still passes; violation = {:?}",
         allowed.violation
     );
+}
+
+// Admits an API key from either header, using the parsed `Authorization` keys
+// so a lowercase scheme or extra spaces read the way a resolver reads them.
+const API_KEY_HEADERS: &str = r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation:
+      - "require(http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-' | exists(http.request_headers['x-api-key']))"
+"#;
+
+#[tokio::test]
+async fn a_policy_reads_quoted_headers_and_the_parsed_authorization() {
+    let mgr = manager_with(API_KEY_HEADERS).await;
+
+    for (headers, allowed) in [
+        (&[("Authorization", "Bearer sk-oai-abc")][..], true),
+        (&[("authorization", "bearer   sk-oai-abc")][..], true),
+        (&[("X-Api-Key", "sk-oai-abc")][..], true),
+        (&[("Authorization", "Bearer eyJhbGciOi")][..], false),
+        (&[("Authorization", "Bearer SK-OAI-abc")][..], false),
+        (&[][..], false),
+    ] {
+        let (res, _bg) = mgr
+            .invoke_named::<HttpHook>(
+                HOOK_HTTP_REQUEST,
+                HttpPayload,
+                http_request_with_headers(headers),
+                None,
+            )
+            .await;
+        assert_eq!(
+            res.continue_processing, allowed,
+            "headers {headers:?}; violation = {:?}",
+            res.violation
+        );
+    }
 }

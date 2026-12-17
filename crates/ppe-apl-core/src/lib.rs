@@ -20,6 +20,8 @@
 pub mod attribute_source;
 /// The flat attribute bag policies are evaluated against.
 pub mod attributes;
+/// The entries of an `authentication:` block, and their parser.
+pub mod authentication;
 /// Value constraints used by validation pipelines.
 pub mod constraint;
 /// Evaluates rules and effects against an attribute bag.
@@ -51,8 +53,13 @@ pub mod test_util;
 
 pub use attribute_source::{AttributeError, AttributeSource, AttributeTree};
 pub use attributes::{AttributeBag, AttributeExtractor, AttributeValue};
+pub use authentication::{
+    AuthenticationCondition, AuthenticationEntry, AuthenticationParseError, Branch,
+    FirstApplicable, IdentitySlot, ResolverStep, condition_key_allowed, parse_authentication_entry,
+};
 pub use evaluator::{
-    Decision, FieldOutcome, PipelineEvaluation, evaluate_effects, evaluate_pipeline, evaluate_rules,
+    ConditionError, Decision, FieldOutcome, PipelineEvaluation, evaluate_condition,
+    evaluate_condition_contained, evaluate_effects, evaluate_pipeline, evaluate_rules,
 };
 pub use parser::{
     ParseError, RouteYaml, compile_policy_block_value, parse_pipeline, parse_predicate, parse_rule,

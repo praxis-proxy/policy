@@ -18,6 +18,11 @@
 //     regardless of `on_error`.
 //   - a `cel:` step with no `expr` string is a config bug → `PdpError`.
 //
+// A `when: { cel: "..." }` condition chooses whether steps run, so `false`
+// means "skip", not "deny". An error is returned as a `PdpError`, which denies
+// the request. `on_error` is not applied: reading an error as `true` or
+// `false` would silently choose a branch.
+//
 // The cause of any Deny / error is recorded in `PdpDecision.diagnostics`
 // for audit, and is the `rule_source` on the resulting Deny.
 //
@@ -39,7 +44,7 @@ use praxis_policy_apl_core::redact::{TypeLabel, payload_namespace};
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
 
-use crate::pdps::cel::activation::bag_to_context;
+use crate::pdps::cel::activation::{bag_to_context, condition_to_context};
 use crate::pdps::cel::error::BuildError;
 use crate::pdps::stack;
 
@@ -445,6 +450,23 @@ impl std::fmt::Display for GetOrCompileError {
     }
 }
 
+/// Why a compiled program gave no boolean result.
+enum ExecuteError {
+    /// A host function failed to register. `on_error` never applies to it.
+    Registration,
+    /// An evaluation error or a non-boolean result, described without values.
+    Runtime(String),
+}
+
+impl std::fmt::Display for ExecuteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Registration => f.write_str("CEL function registration failed"),
+            Self::Runtime(cause) => f.write_str(cause),
+        }
+    }
+}
+
 #[async_trait]
 impl PdpResolver for CelResolver {
     fn dialect(&self) -> PdpDialect {
@@ -533,6 +555,47 @@ impl PdpResolver for CelResolver {
             Err(_) => Err(PdpError::Dispatch("CEL evaluation task failed".to_owned())),
         }
     }
+
+    /// Compiles into the same cache as evaluation, so a condition the cache has
+    /// no room for fails the load rather than every request that reaches it.
+    fn condition_variables(&self, call: &PdpCall) -> Result<Vec<String>, String> {
+        let program = self
+            .get_or_compile(condition_expression(call)?)
+            .map_err(|e| e.to_string())?;
+        let references = program.references();
+        let mut variables: Vec<String> = references
+            .variables()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        variables.sort_unstable();
+        Ok(variables)
+    }
+
+    async fn evaluate_condition(
+        &self,
+        call: &PdpCall,
+        bag: &AttributeBag,
+        structured: &StructuredInput,
+    ) -> Result<bool, PdpError> {
+        let expr = condition_expression(call).map_err(PdpError::Dispatch)?;
+        let program = self
+            .get_or_compile(expr)
+            .map_err(|e| PdpError::Dispatch(e.to_string()))?;
+        // Off the async worker, as a step is evaluated.
+        let structured = referenced_structured(&program, structured);
+        let bag = bag.clone();
+        let function_setups = self.function_setups.clone();
+        tokio::task::spawn_blocking(move || {
+            stack::guarded(move || {
+                let ctx = condition_to_context(&bag, &structured);
+                Self::execute(&program, ctx, &bag, &structured, &function_setups)
+            })
+        })
+        .await
+        .map_err(|_may_quote_request| PdpError::Dispatch("CEL evaluation task failed".to_owned()))?
+        .map_err(|e| PdpError::Dispatch(e.to_string()))
+    }
 }
 
 /// What a blocking evaluation produced. `on_error` and its logging are applied
@@ -548,8 +611,6 @@ enum Evaluated {
 
 impl CelResolver {
     /// Evaluate a compiled program on the current thread and map the result.
-    /// Host functions register in order, so a later one replaces an earlier one
-    /// of the same name.
     fn decide(
         expr: &str,
         program: &Program,
@@ -558,20 +619,14 @@ impl CelResolver {
         structured: &StructuredInput,
         function_setups: &[Arc<CelFunctionSetup>],
     ) -> Evaluated {
-        let mut ctx = bag_to_context(bag, args, structured);
-        for setup in function_setups {
-            if setup(&mut ctx).is_err() {
-                return Evaluated::RegistrationFailed;
-            }
-        }
-
-        match program.execute(&ctx) {
-            Ok(Value::Bool(true)) => Evaluated::Decision(PdpDecision {
+        let ctx = bag_to_context(bag, args, structured);
+        match Self::execute(program, ctx, bag, structured, function_setups) {
+            Ok(true) => Evaluated::Decision(PdpDecision {
                 cacheable: true,
                 decision: Decision::Allow,
                 diagnostics: vec![],
             }),
-            Ok(Value::Bool(false)) => {
+            Ok(false) => {
                 // Enrich the deny diagnostics with a snapshot of the
                 // values the expression actually references, so an
                 // auditor can see WHY without re-running with debug
@@ -588,10 +643,34 @@ impl CelResolver {
                     diagnostics,
                 })
             },
-            Ok(other) => Evaluated::RuntimeError(format!(
+            Err(ExecuteError::Registration) => Evaluated::RegistrationFailed,
+            Err(ExecuteError::Runtime(cause)) => Evaluated::RuntimeError(cause),
+        }
+    }
+
+    /// Evaluate a compiled program in `ctx` to its boolean result, on the
+    /// current thread. `bag` and `structured` are what `ctx` was built from,
+    /// and only describe an error. `on_error` is not applied here: a step's
+    /// decision applies it, and a condition never does. Host functions
+    /// register in order, so a later one replaces an earlier one of the same
+    /// name.
+    fn execute(
+        program: &Program,
+        mut ctx: Context<'static, 'static>,
+        bag: &AttributeBag,
+        structured: &StructuredInput,
+        function_setups: &[Arc<CelFunctionSetup>],
+    ) -> Result<bool, ExecuteError> {
+        for setup in function_setups {
+            setup(&mut ctx).map_err(|_error| ExecuteError::Registration)?;
+        }
+
+        match program.execute(&ctx) {
+            Ok(Value::Bool(result)) => Ok(result),
+            Ok(other) => Err(ExecuteError::Runtime(format!(
                 "CEL expression must return bool, got {}",
                 value_type(&other)
-            )),
+            ))),
             Err(e) => {
                 // Eval errors are usually undeclared-variable typos.
                 // Enumerate the variables the expression references AND
@@ -610,10 +689,23 @@ impl CelResolver {
                          present: {found:?}; missing: {missing:?})"
                     ));
                 }
-                Evaluated::RuntimeError(cause)
+                Err(ExecuteError::Runtime(cause))
             },
         }
     }
+}
+
+/// The expression text of a `when:` condition, whose args are the bare string.
+/// A `cel:` step's are `{ expr: "..." }`.
+fn condition_expression(call: &PdpCall) -> Result<&str, String> {
+    call.args
+        .as_str()
+        .filter(|expr| !expr.trim().is_empty())
+        .ok_or_else(|| {
+            "a `cel` condition must be a non-empty CEL expression string, such as \
+             `cel: \"'x-api-key' in http.request_headers\"`"
+                .to_owned()
+        })
 }
 
 /// The structured entries the program reads: `llm.request` only when it
@@ -1798,6 +1890,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    fn condition(args: impl Into<serde_yaml::Value>) -> PdpCall {
+        PdpCall {
+            dialect: PdpDialect::Cel,
+            args: args.into(),
+        }
+    }
+
+    fn evaluate_condition(
+        resolver: &CelResolver,
+        expr: &str,
+        bag: &AttributeBag,
+    ) -> Result<bool, String> {
+        // A runtime, since the condition is evaluated on its blocking pool.
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a test runtime")
+            .block_on(resolver.evaluate_condition(
+                &condition(expr),
+                bag,
+                &StructuredInput::default(),
+            ))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_condition_names_the_variables_it_reads() {
+        let r = CelResolver::new();
+        let variables = |expr: &str| r.condition_variables(&condition(expr)).unwrap();
+
+        assert_eq!(
+            variables("'x-api-key' in http.request_headers && http.method == 'GET'"),
+            ["http"]
+        );
+        assert_eq!(variables("subject.id == http.host"), ["http", "subject"]);
+        assert_eq!(
+            variables("http.request_headers.exists(h, h == 'a')"),
+            ["http"]
+        );
+        // A leading dot is the same variable, so it cannot hide one.
+        assert_eq!(variables(".subject.id == 'alice'"), ["subject"]);
+        assert!(variables("true").is_empty());
+    }
+
+    #[test]
+    fn an_invalid_condition_is_refused_at_load() {
+        let r = CelResolver::new();
+        let step_args: serde_yaml::Value = serde_yaml::from_str("expr: 'true'").unwrap();
+        for args in [
+            serde_yaml::Value::Null,
+            true.into(),
+            "".into(),
+            "  \n".into(),
+            step_args,
+        ] {
+            let error = r.condition_variables(&condition(args)).unwrap_err();
+            assert!(error.contains("non-empty CEL expression string"), "{error}");
+        }
+
+        let error = r
+            .condition_variables(&condition("http.method =="))
+            .unwrap_err();
+        assert!(error.contains("CEL compile error"), "{error}");
+
+        let full = CelResolver::new().with_max_cache_entries(0);
+        let error = full.condition_variables(&condition("true")).unwrap_err();
+        assert!(error.contains("cache full"), "{error}");
+    }
+
+    #[test]
+    fn a_condition_is_true_or_false() {
+        let r = CelResolver::new();
+        let bag = bag_with(&[("http.request_headers.x-api-key", "k")]);
+
+        let present = "'x-api-key' in http.request_headers";
+        assert_eq!(evaluate_condition(&r, present, &bag), Ok(true));
+        let absent = "'authorization' in http.request_headers";
+        assert_eq!(evaluate_condition(&r, absent, &bag), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_condition_reads_structured_input() {
+        let structured = StructuredInput::new(None, Some(Arc::new(serde_json::json!({"n": [1]}))));
+        let result = CelResolver::new()
+            .evaluate_condition(
+                &condition("args.n[0] == 1"),
+                &AttributeBag::new(),
+                &structured,
+            )
+            .await;
+        assert!(matches!(result, Ok(true)), "{result:?}");
+    }
+
+    /// `on_error: allow` would otherwise turn each of these into a chosen branch.
+    #[test]
+    fn a_condition_without_a_boolean_result_is_an_error_whatever_on_error_says() {
+        let bag = bag_with(&[("http.request_headers.x-api-key", MARKER)]);
+        for on_error in [OnError::Deny, OnError::Allow] {
+            let r = CelResolver::new().with_on_error(on_error);
+            for (expr, expected) in [
+                ("http.request_headers.missing == 'a'", "no such key"),
+                ("subject.id == 'alice'", "undeclared reference to `subject`"),
+                (
+                    "http.request_headers['x-api-key']",
+                    "must return bool, got string",
+                ),
+                ("http.method ==", "CEL compile error"),
+            ] {
+                let error = evaluate_condition(&r, expr, &bag).unwrap_err();
+                assert!(error.contains(expected), "{expr}: {error}");
+                assert!(!error.contains(MARKER), "{expr}: {error}");
+            }
+        }
+    }
+
+    /// CEL defines `&&` and `||` so that an operand that settles the result
+    /// hides an error in the other, in either order.
+    #[test]
+    fn a_settled_condition_hides_an_error_in_the_other_operand() {
+        let r = CelResolver::new();
+        let bag = bag_with(&[("http.method", "GET")]);
+        let error = "http.missing == 'a'";
+        for (expr, expected) in [
+            (format!("http.method == 'GET' || {error}"), Some(true)),
+            (format!("{error} || http.method == 'GET'"), Some(true)),
+            (format!("{error} && http.method == 'POST'"), Some(false)),
+            (format!("{error} && http.method == 'GET'"), None),
+            (format!("{error} || http.method == 'POST'"), None),
+        ] {
+            assert_eq!(evaluate_condition(&r, &expr, &bag).ok(), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_condition_calls_host_functions() {
+        let r = CelResolver::new()
+            .with_functions(|ctx| ctx.add_function("is_get", |m: Arc<String>| *m == "GET"))
+            .unwrap();
+        let bag = bag_with(&[("http.method", "GET")]);
+        assert_eq!(
+            evaluate_condition(&r, "is_get(http.method)", &bag),
+            Ok(true)
+        );
     }
 
     #[test]

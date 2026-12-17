@@ -53,6 +53,7 @@ serde = { workspace = true }
 # which costs one module and no behavior.
 praxis-policy-apl-core = { workspace = true, features = ["test-util"] }
 praxis-policy-core = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

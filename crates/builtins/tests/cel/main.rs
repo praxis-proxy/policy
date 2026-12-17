@@ -18,6 +18,7 @@
 //! extension: cargo links one executable per test target, and these cases share
 //! their fixtures.
 
+mod conditional_authentication;
 mod decision_cache;
 mod evaluation_offload;
 mod visitor_cel_config;

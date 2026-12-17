@@ -163,6 +163,13 @@ pub const BAG_HTTP_SCHEME: &str = "http.scheme";
 pub const BAG_HTTP_CLIENT_ADDRESS: &str = "http.client_address";
 /// Bag key `http.status`, the response status, set on the response half only.
 pub const BAG_HTTP_STATUS: &str = "http.status";
+/// Key prefix for the parsed `Authorization` request header, as in
+/// `http.authorization.scheme`.
+pub const BAG_HTTP_AUTHORIZATION_PREFIX: &str = "http.authorization.";
+/// Bag key `http.authorization.scheme`, the auth scheme lowercased.
+pub const BAG_HTTP_AUTHORIZATION_SCHEME: &str = "http.authorization.scheme";
+/// Bag key `http.authorization.credentials`, what follows the scheme.
+pub const BAG_HTTP_AUTHORIZATION_CREDENTIALS: &str = "http.authorization.credentials";
 // Normalized request keys require `read_llm_request`. The raw body is a
 // separate structured PDP value at `llm.request`, never an attribute-bag key.
 /// Bag key `llm.input.offered_tools`.

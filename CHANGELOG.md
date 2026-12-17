@@ -78,6 +78,72 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unchanged; allowed requests carry no headers.
   ([#414](https://github.com/praxis-proxy/policy/issues/414))
 
+- **Header conditions in APL.** A quoted subscript names a path segment that
+  is not an identifier, so `http.request_headers['x-api-key']` reads a
+  hyphenated header, including inside `exists(...)`. `starts_with` tests a
+  string prefix against a string literal. The bag gains
+  `http.authorization.scheme` (lowercased) and
+  `http.authorization.credentials`, split the way a resolver's `prefix:`
+  splits the header, under `read_headers`; PDP diagnostics redact both. A
+  value with no space, such as a bare API key, is all credentials and sets no
+  scheme, so a lone `Negotiate` does not match `scheme == 'negotiate'`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Conditional authentication.** An `authentication:` entry can be a
+  `when:`/`do:` step, whose resolvers run only when an APL condition on the
+  request holds, or a `first_applicable:` group, which runs only its first
+  matching branch and may declare the slot it `fills:`. Conditions read only
+  the request line, request headers and parsed `Authorization`, are evaluated
+  strictly, and work without `register_apl`. A decline in a chosen branch is
+  final. New denial codes: `auth.condition_error` when a condition cannot be
+  evaluated, `auth.slot_collision` and `auth.slot_unfilled` when a list
+  containing a group writes a slot twice or a branch leaves its `fills:` slot
+  empty, and `auth.resolver_unavailable` when a chosen branch's resolver is
+  disabled, fails under `on_error: ignore`, or has a `config:` override that
+  cannot be built. Such an override is built when a request first chooses it,
+  within `plugin_timeout`, and a failed build is retried after a backoff. A
+  branch's resolvers must run `mode: sequential` and serve
+  `identity.resolve`, or the load fails. A group with no matching branch, or a
+  list of `when:` steps none of which holds, denies
+  `auth.unrecognized_credential`. Lists without these entries behave as
+  before. See [Choosing a method per
+  request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Exclusive groups.** A `first_applicable:` group with `exclusive: true`
+  evaluates every branch's condition, and a request on which more than one
+  holds, such as an API key in `x-api-key` beside a JWT in `Authorization`, is
+  denied `auth.ambiguous_credential` before any resolver runs. An
+  unconditional branch is the fallback and must come last. The decision log
+  records `authentication.ambiguous_credential` with the branches that held.
+  See [Refusing two credentials for one
+  slot](docs/content/guides/identity-delegation.md#refusing-two-credentials-for-one-slot).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **CEL conditions.** A `when:` in `authentication:` or `authorization:` may be
+  `{ cel: "<expr>" }`, evaluated by the `cel` decision point under
+  `global.pdp`, so the host must enable the `cel` Cargo feature of
+  `praxis-policy` (`features = ["cel"]`, off by default; `builtins` includes
+  it). In `authentication:` it reads only `http`; in `authorization:` it reads
+  what a `cel:` step reads, `subject` and `args` included. It is
+  compiled when the config loads, and a missing `cel` decision point fails the
+  load. `true` runs the `do:` list, `false` skips it, and an error, a
+  non-boolean result, a panic or a 30 second timeout denies,
+  `auth.condition_error` in authentication, whatever `on_error:` says.
+  `PdpResolver` gains `condition_variables` and `evaluate_condition`, which
+  refuse by default, and `evaluate_condition_contained` is public. See [Decision point
+  conditions](docs/content/apl/apl-grammar.md#decision-point-conditions).
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Decision notes.** `DecisionLog::record_note` and `notes()` carry choices the
+  engine makes outside any plugin, as `DecisionNote { code, fields }`. The
+  engine records `authentication.branch_selected`,
+  `authentication.no_branch_matched`, `authentication.ambiguous_credential`
+  and `authentication.condition_error`. The
+  reference audit logger writes them as `decision_notes`, and the OCSF sink as
+  `aid.notes` under `unmapped`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
 - **Delegated token scheme for `delegator/oauth`.** `scheme_prefix` sets the
   text the host writes before the minted token in `default_outbound_header`,
   as `delegator/vault` already allows. It defaults to `"Bearer "`, so existing
@@ -121,6 +187,62 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   by an `llm:` route, even when HTTP or other routes also join that group.
 
 ### Changed
+
+- **Breaking authentication config types.** `RouteIdentityConfig.steps` is a
+  `Vec<AuthenticationEntry>`, and `RouteIdentityStep` is replaced by
+  `ResolverStep`; both are defined in `praxis-policy-apl-core` and re-exported
+  from `praxis_policy_core::identity`. Code that checks every resolver a block
+  names, such as a host validating `config:` overrides, walks
+  `RouteIdentityConfig::resolver_steps()`, which includes resolvers in
+  conditional entries and in branches that may not run. `RouteRateLimitConfig`
+  and `RouteRevocationConfig` are now `RouteStepList`, with `RouteStep` steps.
+  `praxis-policy-core` depends on `praxis-policy-apl-core`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Breaking: a mixed-case header name in APL fails the load.** Header names
+  are lowercase in the attribute bag whatever case the request sent, so a path
+  such as `http.request_headers['X-Api-Key']` or
+  `http.request_headers.Authorization` never matched: it read as absent. Such a
+  rule used to load, and a negated check like `!exists(...)` on it held for
+  every request. It is now a load error in `authorization:`, `when:` and
+  `authentication:` alike, for request and response headers. Write the name in
+  lowercase: `http.request_headers['x-api-key']`.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Breaking: `resolve_identity_plugins_for_route` is now
+  `identity_resolvers_named_by_route`.** It lists every resolver a route's
+  `authentication:` entries name, including those in `when:` steps and
+  `first_applicable:` branches a request may not choose, so it is no longer the
+  list a request runs. A host that ran it as a dispatch list would run
+  resolvers the policy never chose: dispatch through the engine instead. A host
+  that only checks, counts or prebuilds resolvers can switch to the new name.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Decision points are built by the engine.** `global.pdp` loads without
+  `register_apl`, and a bad entry fails the load before the new config goes
+  live. `register_apl` passes `AplOptions.pdp_factories` and `AplOptions.pdps`
+  to the engine; the apl-runtime `decision_cache`, `pdp_factory` and
+  `pdp_router` paths still resolve.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Breaking: `Effect::WhenPdp`.** A `when: { cel: ... }` rule in
+  `authorization:` compiles to a new `Effect` variant, so a host that matches
+  `Effect` exhaustively must add an arm. Its `call.args` is the condition and
+  its `body` the `do:` list.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Dotted header names in CEL.** A header whose name contains a dot is one
+  key in CEL input, so a `cel:` step or the Kubernetes SubjectAccessReview
+  decision point reads the `foo.bar` header as
+  `http.request_headers['foo.bar']`, not `http.request_headers.foo.bar`. A
+  client's `x-api-key.a` header can no longer replace `x-api-key` with a map.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Request attributes have one writer.** The APL bag's `http.method`,
+  `http.path`, `http.host`, `http.request_headers.*` and `http.authorization.*`
+  are written by `praxis_policy_core::identity::extract_request_attributes`,
+  which `extract_http` now calls, so an authentication condition and an
+  authorization rule read the same values. The keys and values are unchanged.
 
 - **Breaking for `audit/ocsf` record consumers:** records declare OCSF
   `1.10.0`, and a signed record carries its signature at
@@ -215,6 +337,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   waits for the one in-flight reload, at most two seconds, rather than denying
   as `auth.directory_unavailable` against the records it is about to replace.
   ([#347](https://github.com/praxis-proxy/policy/issues/347))
+
+- **Route cache after a reload.** A request that resolved its route against
+  the configuration a reload had just replaced could cache what it built after
+  the reload cleared the cache, so later requests ran the old load's plugins
+  until the next clear. It is no longer cached, and each cached entry records
+  the configuration it was built from, so a request still on the old one
+  rebuilds rather than reading what the new one cached, and the reverse.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+
+- **Overlapping config loads.** Two loads running at once could publish in
+  between one load's snapshot and its visitor walk, so APL compiled that load's
+  routes against the other load's decision points, plugins or session store.
+  Loads now take turns, each holding until its walk finishes.
+  ([#379](https://github.com/praxis-proxy/policy/issues/379))
 
 ## [0.8.0] - 2026-12-04
 

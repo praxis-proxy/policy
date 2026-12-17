@@ -420,7 +420,7 @@ routes:
 /// the existing `create_override_instance` pathway. The factory
 /// call count goes up by one each time the route's identity step
 /// is dispatched with an override — proves the wrapper around
-/// `resolve_identity_plugins_for_route` correctly threads the
+/// `identity_resolvers_named_by_route` correctly threads the
 /// override through to `filter_entries_by_route`'s override branch.
 #[tokio::test]
 async fn per_step_config_override_produces_fresh_instance() {

@@ -79,6 +79,10 @@ zeroize = { workspace = true }
 # Shared concurrency primitive used by `executor::run_concurrent_phase`
 # (and praxis-policy-apl-core's `Effect::Parallel`). Leaf crate, no cycles back here.
 praxis-policy-orchestration = { workspace = true }
+# The syntax of an `authentication:` entry: its types, its parser, and the strict
+# evaluation its conditions use. The language crate depends on nothing here, so
+# there is no cycle; the engine still decides how the entries run.
+praxis-policy-apl-core = { workspace = true }
 
 [dev-dependencies]
 # Integration tests (`tests/`) compile against the library without
