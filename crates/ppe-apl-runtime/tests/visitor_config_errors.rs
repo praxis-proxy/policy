@@ -829,6 +829,46 @@ fn subscript_operands_are_validated_against_their_own_envelopes() {
     );
 }
 
+#[test]
+fn a_tool_route_match_entry_loads() {
+    loads(
+        "routes:\n  - tool: get_compensation\n    match:\n      - kind: tool_call\n        \
+         args:\n          salary: redact\n",
+    );
+}
+
+#[test]
+fn an_explicit_http_match_is_rejected() {
+    let err = load_err(
+        "routes:\n  - http: /healthz\n    match:\n      - kind: text\n        result:\n          \
+         text: redact\n",
+    );
+    assert!(
+        err.contains("cannot declare `match:`"),
+        "the message must reject the http match: {err}"
+    );
+}
+
+#[test]
+fn an_inherited_match_does_not_reject_an_http_route() {
+    loads(
+        "global:\n  match:\n    - kind: text\n      result:\n        text: redact\nroutes:\n  - \
+         http: /healthz\n",
+    );
+}
+
+#[test]
+fn a_resource_match_that_names_an_unknown_field_is_rejected() {
+    let err = load_err(
+        "routes:\n  - resource: \"hr://employees/*\"\n    match:\n      - kind: resource\n        \
+         result:\n          ssn: redact\n",
+    );
+    assert!(
+        err.contains("ssn"),
+        "the message must name the field: {err}"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------

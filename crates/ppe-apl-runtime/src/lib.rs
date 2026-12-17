@@ -54,6 +54,7 @@ pub mod elicitation_invoker;
 /// Load-time envelope validation for resource and prompt routes.
 mod envelope_checks;
 /// Folds a plugin's payload edits back into the request.
+mod match_eval;
 mod message_projection;
 /// Rejects plugins whose mode is unsafe inside a `parallel:` block.
 pub mod parallel_safety;
