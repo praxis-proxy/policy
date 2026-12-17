@@ -1417,7 +1417,7 @@ impl<'de> Deserialize<'de> for HttpSelector {
                                 ))
                             })?);
                         },
-                        "headers" => parsed.headers = parse_http_header_matchers(&value)?,
+                        "headers" => parsed.headers = parse_http_header_matchers(value)?,
                         other => {
                             return Err(D::Error::custom(format!(
                                 "unknown key `{other}` under `http:` (accepts {})",
@@ -1438,7 +1438,7 @@ impl<'de> Deserialize<'de> for HttpSelector {
 }
 
 fn parse_http_header_matchers<E: serde::de::Error>(
-    value: &serde_yaml::Value,
+    value: serde_yaml::Value,
 ) -> Result<BTreeMap<String, HttpHeaderMatcher>, E> {
     let serde_yaml::Value::Mapping(entries) = value else {
         return Err(E::custom(
@@ -1465,7 +1465,7 @@ fn parse_http_header_matchers<E: serde::de::Error>(
             )));
         }
         let matcher = match value {
-            serde_yaml::Value::String(exact) => HttpHeaderMatcher::Exact(exact.clone()),
+            serde_yaml::Value::String(exact) => HttpHeaderMatcher::Exact(exact),
             serde_yaml::Value::Mapping(fields) => {
                 let regex_key = serde_yaml::Value::String("regex".to_owned());
                 if fields.len() != 1 || !fields.contains_key(&regex_key) {
@@ -1473,19 +1473,19 @@ fn parse_http_header_matchers<E: serde::de::Error>(
                         "http.headers.{name} must be an exact string or a map with only regex"
                     )));
                 }
-                let pattern = fields
-                    .get(&regex_key)
-                    .and_then(serde_yaml::Value::as_str)
-                    .ok_or_else(|| {
-                        E::custom(format!(
+                let pattern = match fields.into_iter().next() {
+                    Some((_, serde_yaml::Value::String(pattern))) => pattern,
+                    _ => {
+                        return Err(E::custom(format!(
                             "http.headers.{name}.regex must be a regular-expression string"
-                        ))
-                    })?;
-                let compiled = Regex::new(pattern).map_err(|_error| {
+                        )));
+                    },
+                };
+                let compiled = Regex::new(&pattern).map_err(|_error| {
                     E::custom(format!("invalid regex for http.headers.{name}.regex"))
                 })?;
                 HttpHeaderMatcher::Regex(HttpHeaderRegex {
-                    regex: pattern.to_owned(),
+                    regex: pattern,
                     compiled,
                 })
             },

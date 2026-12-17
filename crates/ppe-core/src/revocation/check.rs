@@ -675,6 +675,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_revocation_uses_the_selected_route_after_a_header_is_removed() {
+        let routes = "
+engine_settings:
+  dispatch: policy
+routes:
+  - http:
+      path_prefix: /v1
+      headers: { x-route-select: selected }
+    revocation: [kc]
+  - http: { path_prefix: /v1 }
+";
+        let yaml = format!("{}{}", checker("kc", "{ deny: auth.revoked }"), routes);
+        let parsed = crate::config::parse_config(&merge_plugin_lists(&yaml))
+            .expect("the route fixture parses");
+        let selected_route = parsed
+            .routes
+            .first()
+            .expect("the selected route is configured");
+        let (entity_type, mut names) = crate::config::route_entity_identity(selected_route)
+            .expect("the selected HTTP route has an identity");
+        let route_name = names.remove(0);
+        let (engine, calls) = engine(&yaml).await;
+        let config = PluginConfig {
+            name: "strip-selector".to_owned(),
+            kind: "test/strip-selector".to_owned(),
+            hooks: vec![HOOK_HTTP_RESPONSE.to_owned()],
+            capabilities: ["write_headers".to_owned()].into(),
+            ..Default::default()
+        };
+        engine.annotate_route(
+            entity_type,
+            route_name,
+            None,
+            HOOK_HTTP_RESPONSE,
+            Arc::new(StripSelectorHeader {
+                config: config.clone(),
+            }),
+            config,
+        );
+
+        let mut extensions = response_without_path();
+        let http = Arc::make_mut(extensions.http.as_mut().expect("HTTP response extension"));
+        http.method = Some("GET".to_owned());
+        http.path = Some("/v1/private".to_owned());
+        http.request_headers
+            .insert("x-route-select".to_owned(), "selected".to_owned());
+        let result = engine
+            .invoke_named::<HttpHook>(HOOK_HTTP_RESPONSE, HttpPayload, extensions, None)
+            .await
+            .0;
+
+        assert_eq!(
+            result.violation.map(|violation| violation.code).as_deref(),
+            Some(REVOKED_CODE),
+            "the selected route's checker still refuses after the response handler removes its selector header"
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "the selected checker runs"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unphased_hook_is_never_checked() {
         let (engine, calls) = engine(&format!(
             "{}global:\n  revocation: [kill-list]\nroutes:\n  - tool: t\n",
@@ -807,7 +871,7 @@ mod tests {
     use crate::hooks::metadata::BUILTIN_HOOK_METADATA;
     use crate::hooks::payload::PluginPayload;
     use crate::hooks::trait_def::{HookTypeDef as _, PluginResult};
-    use crate::http_hook::HOOK_HTTP_RESPONSE;
+    use crate::http_hook::{HOOK_HTTP_RESPONSE, HttpHook, HttpPayload};
     use crate::identity::HOOK_IDENTITY_RESOLVE;
     use crate::plugin::{Plugin, PluginConfig};
     use crate::registry::AnyHookHandler;
@@ -1020,6 +1084,41 @@ mod tests {
                 plugin,
                 handlers: vec![(HOOK_REVOCATION_CHECK, Arc::new(CheckerHandler(checker)))],
             })
+        }
+    }
+
+    struct StripSelectorHeader {
+        config: PluginConfig,
+    }
+
+    #[async_trait]
+    impl Plugin for StripSelectorHeader {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for StripSelectorHeader {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &crate::hooks::payload::Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let mut updated = extensions.cow_copy();
+            if let (Some(http), Some(token)) =
+                (updated.http.as_mut(), updated.http_write_token.as_ref())
+            {
+                http.write(token).request_headers.remove("x-route-select");
+            }
+            Ok(crate::executor::erase_result(
+                PluginResult::<HttpPayload>::modify_extensions(updated),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            HttpHook::NAME
         }
     }
 }

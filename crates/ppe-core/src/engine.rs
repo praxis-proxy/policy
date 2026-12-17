@@ -4106,6 +4106,11 @@ impl PolicyEngine {
             && let Some(extensions) = result.modified_extensions.as_ref()
         {
             let table = std::mem::take(&mut result.context_table);
+            let post_check_route_pin = route_pin.cloned().or_else(|| {
+                matched.as_ref().and_then(|matched| {
+                    crate::credential_plan::RoutePin::from_matched(snapshot, matched)
+                })
+            });
             let (violation, table) = self
                 .check_revocation(
                     snapshot,
@@ -4113,7 +4118,7 @@ impl PolicyEngine {
                     extensions,
                     check_point,
                     Some(table),
-                    route_pin,
+                    post_check_route_pin.as_ref(),
                 )
                 .await;
             result.context_table = table.unwrap_or_default();
@@ -5162,10 +5167,9 @@ impl PolicyEngine {
                     .as_ref()
                     .map_or(ENTITY_NAME_GLOBAL, |route| route.name.as_str()),
             )
-        } else if let Some(matched) = pinned_matched {
-            Some(matched.name.as_str())
         } else {
             meta.and_then(|m| m.entity_name.as_deref())
+                .or_else(|| pinned_matched.map(|matched| matched.name.as_str()))
         };
 
         // The route an `assertions:` contract resolves from. A generic-HTTP
@@ -14268,11 +14272,27 @@ routes:
             !selected_result.continue_processing,
             "the matching route denies"
         );
+        assert_eq!(
+            selected_result
+                .violation
+                .as_ref()
+                .map(|violation| violation.code.as_str()),
+            Some("test.denied"),
+            "the matching route's denial reaches the caller"
+        );
         assert!(fallback_result.continue_processing);
         assert!(different_result.continue_processing);
         assert!(
             !repeated_result.continue_processing,
             "the cached route still denies"
+        );
+        assert_eq!(
+            repeated_result
+                .violation
+                .as_ref()
+                .map(|violation| violation.code.as_str()),
+            Some("test.denied"),
+            "the cached route preserves its denial"
         );
         assert_eq!(
             plugins_that_fired(&ledger),

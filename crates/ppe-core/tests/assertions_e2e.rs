@@ -3754,6 +3754,56 @@ routes:
         assert_eq!(tags(&calls), ["quota"]);
     }
 
+    #[tokio::test]
+    async fn an_exact_credential_bind_annotation_survives_a_glob_route_pin() {
+        let mounts = Mounts::new();
+        let calls = Calls::default();
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory("test/judge", Box::new(JudgeFactory(Arc::clone(&calls))));
+        let yaml = mounts.document(
+            &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
+            &format!(
+                "  credential_bind: [global]\nplugins:\n{}routes:\n  - tool: \"chat-*\"\n    assertions: {{ request: {{ credential: {ALLOW_BOTH} }} }}\n",
+                judge("global", "concurrent", "{ tag: global }")
+            ),
+        );
+        engine
+            .load_config(config::parse_config(&yaml).expect("the route parses"))
+            .expect("the config installs");
+        assert!(engine.set_secret_providers(SecretProviderRegistry::with_builtin_backends()));
+        engine.initialize().await.expect("initialize");
+
+        let exact_config: PluginConfig = serde_yaml::from_str(
+            "name: exact\nkind: test/judge\nhooks: [credential.bind]\nmode: concurrent\nconfig: { tag: exact, deny: openai_provider }\n",
+        )
+        .expect("the exact annotation config parses");
+        let exact = Arc::new(Judge {
+            cfg: exact_config.clone(),
+            calls: Arc::clone(&calls),
+        });
+        engine.annotate_route(
+            "tool",
+            "chat-x",
+            None,
+            HOOK_CREDENTIAL_BIND,
+            exact,
+            exact_config,
+        );
+
+        let ext =
+            Wire::request(&[("authorization", "Bearer caller")]).onto(tool_meta("chat-x"), alice());
+        let (decision, _background) = engine
+            .invoke_by_name(HOOK_CMF_TOOL_PRE_INVOKE, Box::new(message()), ext, None)
+            .await;
+        let plan = decision
+            .credential_plan
+            .expect("the glob route authorizes a credential");
+        let bound = engine.bind_credential(plan, to_openai(), None).await;
+
+        assert_refused(&bound, "quota.exhausted", 403);
+        assert_eq!(tags(&calls), ["exact"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_enforcing_step_that_fails_refuses_the_bind() {
         let mounts = Mounts::new();

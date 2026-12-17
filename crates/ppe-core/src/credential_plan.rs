@@ -243,6 +243,7 @@ pub struct RoutedCredential {
 pub struct CredentialPlan(Box<PlanState>);
 
 /// The route selected by the request before assertions can remove match headers.
+#[derive(Clone)]
 pub(crate) struct RoutePin {
     name: String,
     route_index: usize,
