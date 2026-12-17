@@ -24,7 +24,6 @@
 //! the host to render. The reason names no binding, attribute, capability,
 //! limit or namespace; the plugin logs those for the operator.
 
-mod cel;
 mod config;
 mod factory;
 mod handler;

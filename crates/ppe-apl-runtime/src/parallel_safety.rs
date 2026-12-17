@@ -129,7 +129,7 @@ fn walk_effect<L: PluginModeLookup + ?Sized>(
                 walk_effect(e, location, under_parallel, registry, errors);
             }
         },
-        Effect::When { body, .. } => {
+        Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
             // A `when:` body inherits the parallel context of its
             // enclosing scope. Plugin calls inside `when:` under a
             // `parallel:` are still subject to the mode check.

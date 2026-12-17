@@ -12,7 +12,8 @@
 use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{PdpCall, PdpDialect};
-use praxis_policy_core::crypto::{CryptoError, Sha256};
+
+use crate::crypto::{CryptoError, Sha256};
 
 /// 32-byte digest used as the map key. Copyable, comparable, and opaque.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -54,17 +55,17 @@ impl CacheKey {
 }
 
 trait HashSink {
-    fn update(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError>;
+    fn absorb(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError>;
 }
 
 impl HashSink for Sha256 {
-    fn update(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError> {
+    fn absorb(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError> {
         Sha256::update(self, bytes)
     }
 }
 
 impl HashSink for Vec<u8> {
-    fn update(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError> {
+    fn absorb(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), CryptoError> {
         self.extend_from_slice(bytes.as_ref());
         Ok(())
     }
@@ -72,13 +73,13 @@ impl HashSink for Vec<u8> {
 
 fn hash_dialect(hasher: &mut impl HashSink, dialect: &PdpDialect) -> Result<(), CryptoError> {
     match dialect {
-        PdpDialect::Cedar => hasher.update([0_u8])?,
-        PdpDialect::Opa => hasher.update([1_u8])?,
-        PdpDialect::AuthZen => hasher.update([2_u8])?,
-        PdpDialect::NeMo => hasher.update([3_u8])?,
-        PdpDialect::Cel => hasher.update([4_u8])?,
+        PdpDialect::Cedar => hasher.absorb([0_u8])?,
+        PdpDialect::Opa => hasher.absorb([1_u8])?,
+        PdpDialect::AuthZen => hasher.absorb([2_u8])?,
+        PdpDialect::NeMo => hasher.absorb([3_u8])?,
+        PdpDialect::Cel => hasher.absorb([4_u8])?,
         PdpDialect::Custom(name) => {
-            hasher.update([5_u8])?;
+            hasher.absorb([5_u8])?;
             hash_bytes(hasher, name.as_bytes())?;
         },
         // `PdpDialect` is `#[non_exhaustive]` in another crate, so this
@@ -87,7 +88,7 @@ fn hash_dialect(hasher: &mut impl HashSink, dialect: &PdpDialect) -> Result<(), 
         // is the variant name, so each unknown dialect gets its own
         // digest. `Custom` is already handled above.
         other => {
-            hasher.update([255_u8])?;
+            hasher.absorb([255_u8])?;
             hash_bytes(hasher, format!("{other:?}").as_bytes())?;
         },
     }
@@ -108,23 +109,23 @@ fn hash_bag(hasher: &mut impl HashSink, bag: &AttributeBag) -> Result<(), Crypto
 fn hash_attr(hasher: &mut impl HashSink, value: &AttributeValue) -> Result<(), CryptoError> {
     match value {
         AttributeValue::Bool(v) => {
-            hasher.update([0_u8])?;
-            hasher.update([u8::from(*v)])?;
+            hasher.absorb([0_u8])?;
+            hasher.absorb([u8::from(*v)])?;
         },
         AttributeValue::Int(v) => {
-            hasher.update([1_u8])?;
-            hasher.update(v.to_be_bytes())?;
+            hasher.absorb([1_u8])?;
+            hasher.absorb(v.to_be_bytes())?;
         },
         AttributeValue::Float(v) => {
-            hasher.update([2_u8])?;
-            hasher.update(v.to_bits().to_be_bytes())?;
+            hasher.absorb([2_u8])?;
+            hasher.absorb(v.to_bits().to_be_bytes())?;
         },
         AttributeValue::String(v) => {
-            hasher.update([3_u8])?;
+            hasher.absorb([3_u8])?;
             hash_bytes(hasher, v.as_bytes())?;
         },
         AttributeValue::StringSet(set) => {
-            hasher.update([4_u8])?;
+            hasher.absorb([4_u8])?;
             let mut members: Vec<&str> = set.iter().map(String::as_str).collect();
             members.sort_unstable();
             hash_len(hasher, members.len())?;
@@ -132,45 +133,45 @@ fn hash_attr(hasher: &mut impl HashSink, value: &AttributeValue) -> Result<(), C
                 hash_bytes(hasher, member.as_bytes())?;
             }
         },
-        AttributeValue::NonScalar => hasher.update([5_u8])?,
+        AttributeValue::NonScalar => hasher.absorb([5_u8])?,
     }
     Ok(())
 }
 
 fn hash_yaml(hasher: &mut impl HashSink, value: &serde_yaml::Value) -> Result<(), CryptoError> {
     match value {
-        serde_yaml::Value::Null => hasher.update([0_u8])?,
+        serde_yaml::Value::Null => hasher.absorb([0_u8])?,
         serde_yaml::Value::Bool(v) => {
-            hasher.update([1_u8])?;
-            hasher.update([u8::from(*v)])?;
+            hasher.absorb([1_u8])?;
+            hasher.absorb([u8::from(*v)])?;
         },
         serde_yaml::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                hasher.update([2_u8])?;
-                hasher.update(i.to_be_bytes())?;
+                hasher.absorb([2_u8])?;
+                hasher.absorb(i.to_be_bytes())?;
             } else if let Some(u) = n.as_u64() {
-                hasher.update([3_u8])?;
-                hasher.update(u.to_be_bytes())?;
+                hasher.absorb([3_u8])?;
+                hasher.absorb(u.to_be_bytes())?;
             } else if let Some(f) = n.as_f64() {
-                hasher.update([4_u8])?;
-                hasher.update(f.to_bits().to_be_bytes())?;
+                hasher.absorb([4_u8])?;
+                hasher.absorb(f.to_bits().to_be_bytes())?;
             } else {
-                hasher.update([5_u8])?;
+                hasher.absorb([5_u8])?;
             }
         },
         serde_yaml::Value::String(s) => {
-            hasher.update([6_u8])?;
+            hasher.absorb([6_u8])?;
             hash_bytes(hasher, s.as_bytes())?;
         },
         serde_yaml::Value::Sequence(seq) => {
-            hasher.update([7_u8])?;
+            hasher.absorb([7_u8])?;
             hash_len(hasher, seq.len())?;
             for item in seq {
                 hash_yaml(hasher, item)?;
             }
         },
         serde_yaml::Value::Mapping(map) => {
-            hasher.update([8_u8])?;
+            hasher.absorb([8_u8])?;
             let mut pairs: Vec<(Vec<u8>, &serde_yaml::Value)> = map
                 .iter()
                 .map(|(k, v)| canonical_yaml_bytes(k).map(|bytes| (bytes, v)))
@@ -183,7 +184,7 @@ fn hash_yaml(hasher: &mut impl HashSink, value: &serde_yaml::Value) -> Result<()
             }
         },
         serde_yaml::Value::Tagged(tagged) => {
-            hasher.update([9_u8])?;
+            hasher.absorb([9_u8])?;
             hash_bytes(hasher, tagged.tag.to_string().as_bytes())?;
             hash_yaml(hasher, &tagged.value)?;
         },
@@ -201,7 +202,7 @@ fn hash_structured(
     hasher: &mut impl HashSink,
     structured: &StructuredInput,
 ) -> Result<(), CryptoError> {
-    hasher.update([u8::from(structured.too_deep())])?;
+    hasher.absorb([u8::from(structured.too_deep())])?;
     hash_optional_json(
         hasher,
         structured.llm_request().map(std::convert::AsRef::as_ref),
@@ -234,9 +235,9 @@ fn hash_optional_json(
     value: Option<&serde_json::Value>,
 ) -> Result<(), CryptoError> {
     match value {
-        None => hasher.update([0_u8])?,
+        None => hasher.absorb([0_u8])?,
         Some(value) => {
-            hasher.update([1_u8])?;
+            hasher.absorb([1_u8])?;
             hash_json(hasher, value)?;
         },
     }
@@ -245,38 +246,38 @@ fn hash_optional_json(
 
 fn hash_json(hasher: &mut impl HashSink, value: &serde_json::Value) -> Result<(), CryptoError> {
     match value {
-        serde_json::Value::Null => hasher.update([0_u8])?,
+        serde_json::Value::Null => hasher.absorb([0_u8])?,
         serde_json::Value::Bool(v) => {
-            hasher.update([1_u8])?;
-            hasher.update([u8::from(*v)])?;
+            hasher.absorb([1_u8])?;
+            hasher.absorb([u8::from(*v)])?;
         },
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                hasher.update([2_u8])?;
-                hasher.update(i.to_be_bytes())?;
+                hasher.absorb([2_u8])?;
+                hasher.absorb(i.to_be_bytes())?;
             } else if let Some(u) = n.as_u64() {
-                hasher.update([3_u8])?;
-                hasher.update(u.to_be_bytes())?;
+                hasher.absorb([3_u8])?;
+                hasher.absorb(u.to_be_bytes())?;
             } else if let Some(f) = n.as_f64() {
-                hasher.update([4_u8])?;
-                hasher.update(f.to_bits().to_be_bytes())?;
+                hasher.absorb([4_u8])?;
+                hasher.absorb(f.to_bits().to_be_bytes())?;
             } else {
-                hasher.update([5_u8])?;
+                hasher.absorb([5_u8])?;
             }
         },
         serde_json::Value::String(s) => {
-            hasher.update([6_u8])?;
+            hasher.absorb([6_u8])?;
             hash_bytes(hasher, s.as_bytes())?;
         },
         serde_json::Value::Array(items) => {
-            hasher.update([7_u8])?;
+            hasher.absorb([7_u8])?;
             hash_len(hasher, items.len())?;
             for item in items {
                 hash_json(hasher, item)?;
             }
         },
         serde_json::Value::Object(map) => {
-            hasher.update([8_u8])?;
+            hasher.absorb([8_u8])?;
             let mut pairs: Vec<(&str, &serde_json::Value)> =
                 map.iter().map(|(key, val)| (key.as_str(), val)).collect();
             pairs.sort_by(|left, right| left.0.cmp(right.0));
@@ -292,11 +293,11 @@ fn hash_json(hasher: &mut impl HashSink, value: &serde_json::Value) -> Result<()
 
 fn hash_bytes(hasher: &mut impl HashSink, bytes: &[u8]) -> Result<(), CryptoError> {
     hash_len(hasher, bytes.len())?;
-    hasher.update(bytes)
+    hasher.absorb(bytes)
 }
 
 fn hash_len(hasher: &mut impl HashSink, len: usize) -> Result<(), CryptoError> {
-    hasher.update(u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes())
+    hasher.absorb(u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes())
 }
 
 #[cfg(test)]

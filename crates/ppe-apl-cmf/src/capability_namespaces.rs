@@ -166,6 +166,7 @@ const TABLE: &[CapabilityEntry] = &[
             BAG_HTTP_SCHEME,
             BAG_HTTP_CLIENT_ADDRESS,
             BAG_HTTP_STATUS,
+            BAG_HTTP_AUTHORIZATION_PREFIX,
         ],
     },
     CapabilityEntry {

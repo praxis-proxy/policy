@@ -554,7 +554,7 @@ fn a_bundle_under_top_level_groups_resolves() {
         praxis_policy_core::config::RouteQuery::named("tool", "get_compensation"),
     );
     let resolved =
-        praxis_policy_core::config::resolve_identity_plugins_for_route(&config, matched.as_ref());
+        praxis_policy_core::config::identity_resolvers_named_by_route(&config, matched.as_ref());
     assert!(
         resolved.iter().any(|p| p.name == "group-audit"),
         "the route must resolve the bundle's step: {:?}",
@@ -764,11 +764,12 @@ fn an_authentication_step_with_a_name_and_a_config_loads() {
          - name: corp-jwt\n        config: { audience: my-tool }\n",
     )
     .expect("a step naming a plugin with a config override must load");
-    let steps = &config.routes[0]
+    let steps: Vec<_> = config.routes[0]
         .authentication
         .as_ref()
         .expect("the route declares authentication")
-        .steps;
+        .resolver_steps()
+        .collect();
     assert_eq!(steps[0].name, "corp-jwt");
     assert!(
         steps[0].config_override.is_some(),

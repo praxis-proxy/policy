@@ -248,9 +248,11 @@ matches Charlie, the plugin denies with `ratelimit.check_failed` (503)
 before changing this instance's counters. To apply the rule only to Alice,
 put `subject_id == 'alice'` in `conditions`.
 
-Conditions and variables use Limitador CEL (parsed with `cel` 0.12) over
-the binding names, rather than the `cel:` decision point's attribute-bag
-dialect. CEL macros such as
+Conditions and variables run in Limitador's CEL environment: the standard
+library plus the strings and lists extensions, over the configured binding
+names. Functions a host registers for the `cel:` decision point are not
+available here.
+CEL macros such as
 `exists`, `all`, `map`, and `filter` can introduce local names. For example,
 `['/api/'].exists(prefix, path.startsWith(prefix))` needs a binding for
 `path`, not for the local `prefix`. An unbound free name fails the load.
@@ -283,7 +285,7 @@ both `ratelimit.llm_input` and `ratelimit.llm_output`. The plugin requires
 defaults and need not be written. A pre-identity instance cannot bind
 identity-derived attributes. It also cannot key a counter on
 caller-controlled attributes such as `http.request_headers.*`,
-`http.query`, `http.path`, `http.host`, `args.*`, or `custom.*`:
+`http.authorization.*`, `http.query`, `http.path`, `http.host`, `args.*`, or `custom.*`:
 changing a value would start a fresh counter. Those attributes may appear
 in conditions. A post-identity or LLM-input counter keyed on one loads
 with a warning. A pre-identity plugin cannot be listed on a non-HTTP
@@ -401,12 +403,9 @@ Each IPv6 /64 gets its own address key. A client with a larger allocation
 can rotate among /64s. Pair a per-address rule with a coarser rule, such
 as one with no `variables`.
 
-Limitador can panic on a condition that fails at request time, such as
-`int(subject_id)` for a non-numeric subject. The plugin checks conditions
-before calling Limitador and denies evaluation errors with
-`ratelimit.check_failed`. A `catch_unwind` guard contains unexpected
-Limitador panics, which still invoke the host's panic hook. A build with
-`panic = "abort"` cannot contain a panic, so the plugin refuses to load.
+A condition that fails at request time, such as `int(subject_id)` for a
+non-numeric subject, denies with `ratelimit.check_failed` before any counter
+changes. A missing map key in a condition makes it false.
 
 `quota/limitador` serves a different purpose: it checks and reports token
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador

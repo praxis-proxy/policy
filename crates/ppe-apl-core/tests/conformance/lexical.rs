@@ -16,7 +16,7 @@
 //   "fix" it: `007` is the integer 7, and `a & b` needs no spaces.
 
 use praxis_policy_apl_core::test_util::compile_test_route;
-use praxis_policy_apl_core::{parse_pipeline, parse_predicate, parse_rule};
+use praxis_policy_apl_core::{Condition, Expression, parse_pipeline, parse_predicate, parse_rule};
 
 /// The message a predicate is rejected with.
 fn pred_err(src: &str) -> String {
@@ -196,6 +196,66 @@ fn a_quote_inside_a_subscript_is_rejected_as_a_subscript_fault() {
     );
 }
 
+#[test]
+fn a_quoted_subscript_names_one_literal_segment() {
+    for (src, key) in [
+        (
+            "exists(http.request_headers['x-api-key'])",
+            "http.request_headers.x-api-key",
+        ),
+        (
+            "exists(http.request_headers[\"x-api-key\"])",
+            "http.request_headers.x-api-key",
+        ),
+        ("exists(a['b'].c)", "a.b.c"),
+        ("exists(a['it\\'s'])", "a.it's"),
+    ] {
+        assert_eq!(
+            parse_predicate(src).expect("a quoted subscript is a path"),
+            Expression::Condition(Condition::Exists {
+                key: key.to_owned()
+            }),
+            "{src} names the key {key}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_subscript_holding_a_dot_or_bracket_is_rejected() {
+    for src in ["a['b.c'] == 'x'", "a['b[c'] == 'x'", "a['b]c'] == 'x'"] {
+        names_all(
+            &pred_err(src),
+            ["quoted subscript", "path segment"].as_slice(),
+        );
+    }
+}
+
+#[test]
+fn an_empty_quoted_subscript_is_rejected() {
+    names_all(
+        &pred_err("a[''] == 'x'"),
+        ["empty quoted subscript"].as_slice(),
+    );
+}
+
+#[test]
+fn a_header_name_must_be_lowercase() {
+    for src in [
+        "exists(http.request_headers['X-Api-Key'])",
+        "http.request_headers.Authorization == 'x'",
+        "http.response_headers['Content-Type'] == 'x'",
+    ] {
+        names_all(&pred_err(src), ["header names are lowercase"].as_slice());
+    }
+    parse_predicate("exists(http.request_headers['x-api-key'])").expect("a lowercase name parses");
+}
+
+#[test]
+fn a_quoted_subscript_must_close_its_bracket() {
+    names_all(&pred_err("a['b' == 'x'"), ["`]`", "quoted key"].as_slice());
+    names_all(&pred_err("a['b"), ["unterminated"].as_slice());
+}
+
 /// The interpolated form itself keeps working, colon-in-group and all: one
 /// predicate, not a rule with an action.
 #[test]
@@ -251,6 +311,46 @@ fn the_not_in_phrase_still_parses() {
 fn a_doubled_boolean_operator_names_the_single_form() {
     names_all(&pred_err("a && b"), ["&&", "&"].as_slice());
     names_all(&pred_err("a || b"), ["||", "|"].as_slice());
+}
+
+#[test]
+fn starts_with_is_an_operator_after_a_path() {
+    let parsed = format!(
+        "{:?}",
+        parse_predicate("http.authorization.credentials starts_with 'sk-oai-'")
+            .expect("starts_with compares a path with a string")
+    );
+    assert!(
+        parsed.contains("StartsWith"),
+        "parsed as the operator: {parsed}"
+    );
+}
+
+#[test]
+fn an_attribute_named_starts_with_still_parses() {
+    let bare = format!(
+        "{:?}",
+        parse_predicate("starts_with").expect("a bare attribute")
+    );
+    assert!(
+        bare.contains("IsTrue"),
+        "a bare `starts_with` is an attribute: {bare}"
+    );
+    let compared = format!(
+        "{:?}",
+        parse_predicate("starts_with == 'x'").expect("an attribute on the left")
+    );
+    assert!(
+        compared.contains("Eq"),
+        "`starts_with` on the left is the attribute: {compared}"
+    );
+}
+
+#[test]
+fn starts_with_takes_a_string_literal() {
+    for src in ["a starts_with 1", "a starts_with true", "a starts_with b"] {
+        names_all(&pred_err(src), ["starts_with", "string literal"].as_slice());
+    }
 }
 
 /// Whitespace around `&` is not significant and never was, despite a comment
