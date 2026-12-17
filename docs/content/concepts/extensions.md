@@ -200,21 +200,16 @@ constraint.
 
 ### Gating an action rather than a slot
 
-`perform_http` is the odd one out. Every capability above gates a *slot*
-of contextual state, widening or narrowing what a plugin can see and
-set. `perform_http` gates an action: reaching outside the process at
-all.
+Two capabilities grant permission to perform an external operation:
 
-It is the one capability where withholding it stops the call rather than
-degrading it. A plugin denied `read_claims` sees fewer attributes and
-carries on; a plugin denied its IdP call but carrying on regardless
-would decide without the answer it needed, which fails open. The
-engine therefore refuses to start and names the plugin and the
-capability to add.
-
-Any plugin that fetches JWKS, exchanges a token, or dispatches a CIBA
-prompt must declare it. See [Builtins](../reference/builtins.md) for how the bundled
-ones do.
+- `perform_http` allows outbound HTTP calls. Plugins that fetch JWKS,
+  exchange a token, or dispatch a CIBA prompt must declare it. The engine
+  rejects their configuration if the grant is missing.
+- `check_persistent_ratelimit` allows `ratelimit/limitador` to check and
+  update Redis counters. The factory requires it when loading a policy
+  with `storage: redis`. If a route override withholds it, the handler
+  denies the request before contacting Redis. See
+  [Rate Limiting](../guides/rate-limiting.md).
 
 `read_secret:<name>` also gates something other than a slot: one declared
 secret, which a plugin exchanges for a handle during initialization. It names
