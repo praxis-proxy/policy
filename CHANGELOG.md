@@ -31,6 +31,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   slow check can return 503 in the default mode. A slow token report can
   finish without a confirmed charge.
 
+- **Breaking for Rust callers of `CompiledRoute` and `RouteYaml`.**
+  `CompiledRoute` gains a public `matches` field and is not `non_exhaustive`,
+  so an exhaustive struct literal no longer compiles. `..Default::default()`
+  still fills that field. `RouteYaml.matches` is `pub(crate)`, so an external
+  caller cannot use struct update syntax, including `..Default::default()`.
+  Construct it with `RouteYaml::default()` and then assign the public fields.
+  serde still reads a document that omits `matches`. The minor version bump
+  belongs to the next release.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

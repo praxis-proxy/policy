@@ -24,6 +24,29 @@ praxis-policy (facade)
  -> praxis-policy-core
 ```
 
+### Compiling a `match` block
+
+The public APL compiler accepts `match` in a policy block passed directly
+to `compile_policy_block_value`. This example declares an input rule for
+text parts.
+
+```rust
+use praxis_policy_apl_core::{compile_policy_block_value, rules::Phase};
+
+let block = serde_yaml::from_str(r#"
+match:
+  - kind: text
+    args: {text: redact}
+"#)?;
+let route = compile_policy_block_value("example", &block)?;
+assert!(route.declared_phases().contains(Phase::Args));
+```
+
+The runtime cannot yet evaluate individual parts. When the pre-invocation
+handler runs this route, it denies the request before redaction. The
+violation identifies `example.match[0]` and reports
+`a match entry is not evaluated on this path`.
+
 ## Bundled extensions
 
 These ship in one published crate, `praxis-policy-builtins`, each behind
