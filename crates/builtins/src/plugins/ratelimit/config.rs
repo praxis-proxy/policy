@@ -247,6 +247,16 @@ pub(super) struct RateLimitConfig {
     pub namespace: String,
     #[serde(default)]
     pub unit: AccountingUnit,
+    #[serde(default)]
+    pub storage: Storage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Storage {
+    #[default]
+    Memory,
+    Redis,
 }
 
 #[derive(Debug, Deserialize)]
