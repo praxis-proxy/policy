@@ -51,7 +51,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPublicKey as _;
 use rsa::pkcs8::{EncodePrivateKey as _, LineEnding};
 use rsa::traits::PublicKeyParts as _;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::{Value, json};
 
 const ISS: &str = "https://idp.test.local";
@@ -70,17 +70,19 @@ fn build_jwks_with_kid(public: &RsaPublicKey, kid: &str) -> Value {
             "alg": "RS256",
             "kid": kid,
             "n": base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(public.n().to_bytes_be()),
+                .encode(public.n().to_be_bytes_trimmed_vartime()),
             "e": base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(public.e().to_bytes_be()),
+                .encode(public.e().to_be_bytes_trimmed_vartime()),
         }]
     })
 }
 
 fn build_jwks(public: &RsaPublicKey) -> Value {
     use base64::Engine as _;
-    let n_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let e_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+    let n_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(public.n().to_be_bytes_trimmed_vartime());
+    let e_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(public.e().to_be_bytes_trimmed_vartime());
     json!({
         "keys": [{
             "kty": "RSA",
@@ -169,7 +171,7 @@ fn install(mgr: &Arc<PolicyEngine>, http: &Arc<FakeTransport>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn initialize_fetches_jwks_and_validates_token() {
     // 1. Generate a keypair and serve its public key as a JWKS.
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -253,7 +255,7 @@ async fn initialize_fetches_jwks_and_validates_token() {
 /// `PolicyEngine::initialize()`.
 #[tokio::test(flavor = "multi_thread")]
 async fn skipping_initialize_rejects_with_untrusted_issuer() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -335,9 +337,9 @@ fn build_jwks_two_keys(
             "alg": "RS256",
             "kid": kid,
             "n": base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(k.n().to_bytes_be()),
+                .encode(k.n().to_be_bytes_trimmed_vartime()),
             "e": base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(k.e().to_bytes_be()),
+                .encode(k.e().to_be_bytes_trimmed_vartime()),
         })
     };
     json!({
@@ -365,7 +367,7 @@ fn mint_jwt_with_kid(private_pem: &str, kid: &str, claims: Value) -> String {
 /// first key (A) and reject the valid token as `signature_invalid`.
 #[tokio::test(flavor = "multi_thread")]
 async fn kid_selects_correct_key_when_jwks_has_multiple() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_a = RsaPrivateKey::new(&mut rng, 2048).expect("rsa a");
     let priv_b = RsaPrivateKey::new(&mut rng, 2048).expect("rsa b");
     let pub_a = RsaPublicKey::from(&priv_a);
@@ -426,7 +428,7 @@ async fn kid_selects_correct_key_when_jwks_has_multiple() {
 /// from forgery at the audit layer.
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_kid_yields_unknown_kid_violation() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -585,7 +587,7 @@ async fn a_transient_jwks_failure_is_retried() {
 /// empty key.
 #[tokio::test(flavor = "multi_thread")]
 async fn jwks_unreachable_at_initialize_soft_fails() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let priv_pem = priv_key
         .to_pkcs8_pem(LineEnding::LF)
@@ -781,7 +783,7 @@ async fn every_misconfigured_issuer_is_named_in_one_message() {
 ///     not silently drops the update)
 #[tokio::test(flavor = "multi_thread")]
 async fn jwks_refresh_picks_up_rotated_key() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_a = RsaPrivateKey::new(&mut rng, 2048).expect("rsa a");
     let priv_b = RsaPrivateKey::new(&mut rng, 2048).expect("rsa b");
     let pub_a = RsaPublicKey::from(&priv_a);
@@ -954,7 +956,7 @@ fn unknown_kid_payload(priv_pem: &str) -> IdentityPayload {
 /// operation into an incident.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_unknown_kids_produce_one_fetch() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1001,7 +1003,7 @@ async fn concurrent_unknown_kids_produce_one_fetch() {
 /// `kid`s would be a denial-of-service pointed at your own `IdP`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_unknown_kid_inside_the_floor_does_not_refetch() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1043,7 +1045,7 @@ async fn a_second_unknown_kid_inside_the_floor_does_not_refetch() {
 /// for that issuer until someone restarted the gateway again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_boot_fetch_recovers_on_a_later_request() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1102,7 +1104,7 @@ async fn a_failed_boot_fetch_recovers_on_a_later_request() {
 /// no test in the previous suite had this shape.
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_works_after_the_initialize_runtime_is_dropped() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key_a = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_a = RsaPublicKey::from(&priv_key_a);
     let priv_key_b = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
@@ -1240,7 +1242,7 @@ fn valid_payload(priv_pem: &str) -> IdentityPayload {
 /// second attempt inside this one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_a_request_waits_on_makes_one_attempt() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1289,7 +1291,7 @@ async fn a_refresh_a_request_waits_on_makes_one_attempt() {
 /// blocking fetch in front of the answer anyway.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_but_valid_token_survives_a_failing_refresh() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1338,7 +1340,7 @@ async fn a_stale_but_valid_token_survives_a_failing_refresh() {
 /// answer immediately.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_stale_but_valid_requests_do_not_queue_behind_a_refresh() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
@@ -1411,7 +1413,7 @@ async fn concurrent_stale_but_valid_requests_do_not_queue_behind_a_refresh() {
 /// fail-closed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_revalidates_conditionally_and_a_304_keeps_the_keys() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa");
     let pub_key = RsaPublicKey::from(&priv_key);
     let priv_pem = priv_key
