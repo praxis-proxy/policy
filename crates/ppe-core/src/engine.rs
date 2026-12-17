@@ -1448,6 +1448,7 @@ fn normalize_and_validate(
     has_visitor: bool,
 ) -> Result<PolicyConfig, Box<PluginError>> {
     crate::config::fold_groups_into_bundles(&mut config);
+    crate::config::name_header_routes(&mut config);
     crate::config::validate_config(&config)?;
     // After the fold, so the bundle walk sees top-level `groups:` in the store
     // every resolver reads. All three load entry points share this function,

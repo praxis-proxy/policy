@@ -20,9 +20,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::hash::{BuildHasher as _, Hash, Hasher, RandomState};
 use std::path::Path;
-use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,6 +30,7 @@ use crate::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL,
 };
 use crate::error::PluginError;
+use crate::identity::credential::single_header_ci;
 use crate::plugin::PluginConfig;
 
 /// Top-level PPE configuration.
@@ -1114,7 +1113,7 @@ impl StringOrList {
 /// equality, which keeps `http:` consistent with the name selectors and makes
 /// breadth explicit. The map form asks for a segment-boundary prefix with
 /// `path_prefix:`, or an exact path with `path:`, and may narrow either by
-/// `method:` and `headers:`.
+/// `method:` and/or `headers:`.
 ///
 /// ```yaml
 /// http: /healthz                                   # one exact path
@@ -1164,7 +1163,9 @@ pub struct HttpMatch {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, HttpHeaderMatcher>,
 
-    /// Header-qualified identity computed once while parsing this selector.
+    /// The route name when `headers` is set, assigned from the route's position
+    /// when the config is normalized. The configured values stay out of it
+    /// because route names reach logs and operator reports.
     #[serde(skip)]
     header_qualified_name: Option<String>,
 }
@@ -1192,16 +1193,12 @@ impl HttpHeaderMatcher {
         }
     }
 
-    fn hash_identity<H: Hasher>(&self, state: &mut H) {
+    /// What two matchers must share to accept the same values: the kind and
+    /// the configured string.
+    fn key(&self) -> (bool, &str) {
         match self {
-            Self::Exact(value) => {
-                "exact".hash(state);
-                value.hash(state);
-            },
-            Self::Regex(regex) => {
-                "regex".hash(state);
-                regex.regex.hash(state);
-            },
+            Self::Exact(value) => (false, value),
+            Self::Regex(regex) => (true, &regex.regex),
         }
     }
 }
@@ -1426,7 +1423,6 @@ impl<'de> Deserialize<'de> for HttpSelector {
                         },
                     }
                 }
-                parsed.header_qualified_name = parsed.header_qualified_name();
                 Ok(Self::Match(parsed))
             },
             _ => Err(D::Error::custom(
@@ -1564,6 +1560,7 @@ pub fn parse_config(yaml: &str) -> Result<PolicyConfig, Box<PluginError>> {
             message: format!("failed to parse config YAML: {e}"),
         })?;
     fold_groups_into_bundles(&mut config);
+    name_header_routes(&mut config);
     validate_config(&config)?;
     Ok(config)
 }
@@ -3092,8 +3089,31 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
         // linear in the number of routes.
         let mut claimed_names: HashMap<(&str, Option<&str>), HashMap<String, usize>> =
             HashMap::new();
+        // Header-qualified routes are named by position, so the name check
+        // cannot catch two that select the same requests. The later one would
+        // never match.
+        let mut header_selectors: Vec<(Option<&str>, HttpMatchKey<'_>, usize)> = Vec::new();
 
         for (i, route) in config.routes.iter().enumerate() {
+            if let Some(HttpSelector::Match(matched)) = &route.http
+                && !matched.headers.is_empty()
+            {
+                let scope = route.meta.as_ref().and_then(|m| m.scope.as_deref());
+                let key = matched.match_key();
+                if let Some((_, _, first)) = header_selectors
+                    .iter()
+                    .find(|(seen_scope, seen, _)| *seen_scope == scope && *seen == key)
+                {
+                    return Err(Box::new(PluginError::Config {
+                        message: format!(
+                            "routes {first} and {i} declare the same http selector, \
+                             headers included; route {i} would never match"
+                        ),
+                    }));
+                }
+                header_selectors.push((scope, key, i));
+            }
+
             let declared: Vec<&str> = [
                 ("tool", route.tool.is_some()),
                 ("resource", route.resource.is_some()),
@@ -3852,22 +3872,24 @@ fn score_http_match(selector: &HttpSelector, path: &str, method: Option<&str>) -
     Some(path_score.saturating_add(method_narrowing_bonus(selector.method())))
 }
 
+/// Whether every header condition matches the request.
+///
+/// A condition compares the whole value the host supplied under that name. A
+/// host that combines repeated field lines with `", "`, as [RFC 9110 Section
+/// 5.3] allows, supplies them as one value, so `a` sent twice reads `a, a` and
+/// does not equal `a`. A missing header, or two names differing only in case,
+/// matches nothing.
+///
+/// [RFC 9110 Section 5.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-5.3
 fn http_header_matchers_match(
     matchers: Option<&BTreeMap<String, HttpHeaderMatcher>>,
     headers: Option<&HashMap<String, String>>,
 ) -> bool {
     matchers.is_none_or(|matchers| {
         matchers.iter().all(|(name, matcher)| {
-            let Some(headers) = headers else {
-                return false;
-            };
-            let mut matching_headers = headers
-                .iter()
-                .filter(|(request_name, _)| request_name.eq_ignore_ascii_case(name));
-            let Some((_, value)) = matching_headers.next() else {
-                return false;
-            };
-            matching_headers.next().is_none() && matcher.matches(value)
+            headers
+                .and_then(|headers| single_header_ci(headers, name).ok())
+                .is_some_and(|value| matcher.matches(value))
         })
     })
 }
@@ -3977,20 +3999,12 @@ fn http_selector_names(selector: &HttpSelector) -> Vec<String> {
     }
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
-        return vec![render_http_selector_name(
-            rendered_prefix_name(prefix, methods.as_deref()),
-            selector.header_matchers(),
-        )];
+        return vec![rendered_prefix_name(prefix, methods.as_deref())];
     }
     selector
         .exact_paths()
         .iter()
-        .map(|declared| {
-            render_http_selector_name(
-                rendered_exact_name(declared, methods.as_deref()),
-                selector.header_matchers(),
-            )
-        })
+        .map(|declared| rendered_exact_name(declared, methods.as_deref()))
         .collect()
 }
 
@@ -4012,36 +4026,6 @@ fn rendered_exact_name(declared: &str, methods: Option<&str>) -> String {
         Some(methods) => format!("{methods} path:{declared}"),
         None => declared.to_owned(),
     }
-}
-
-fn render_http_selector_name(
-    name: String,
-    headers: Option<&BTreeMap<String, HttpHeaderMatcher>>,
-) -> String {
-    let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
-        return name;
-    };
-    // Route identities feed annotation lookup and cache keys, which are also
-    // exposed in diagnostics. Hash the canonical configured selector with a
-    // process-random key so secret header predicates cannot be recovered from
-    // logs or guessed with an offline dictionary. The same key is used for all
-    // route rendering in this process, keeping identities stable across reloads.
-    static HASHERS: OnceLock<[RandomState; 2]> = OnceLock::new();
-    let hashers = HASHERS.get_or_init(|| [RandomState::new(), RandomState::new()]);
-    let fingerprint = hashers.each_ref().map(|build_hasher| {
-        let mut hasher = build_hasher.build_hasher();
-        "praxis-http-route-identity-v1".hash(&mut hasher);
-        name.hash(&mut hasher);
-        for (header, matcher) in headers {
-            header.hash(&mut hasher);
-            matcher.hash_identity(&mut hasher);
-        }
-        hasher.finish()
-    });
-    format!(
-        "header-match:{:016x}{:016x}",
-        fingerprint[0], fingerprint[1]
-    )
 }
 
 /// The method set a selector narrows by, or `None` when it accepts any method.
@@ -4093,29 +4077,74 @@ fn matched_http_name(selector: &HttpSelector, path: &str) -> Option<String> {
     }
     let methods = rendered_methods(selector.method());
     if let Some(prefix) = selector.path_prefix() {
-        return Some(render_http_selector_name(
-            rendered_prefix_name(prefix, methods.as_deref()),
-            selector.header_matchers(),
-        ));
+        return Some(rendered_prefix_name(prefix, methods.as_deref()));
     }
-    Some(render_http_selector_name(
-        rendered_exact_name(matched_exact_path(selector, path)?, methods.as_deref()),
-        selector.header_matchers(),
+    Some(rendered_exact_name(
+        matched_exact_path(selector, path)?,
+        methods.as_deref(),
     ))
 }
 
 impl HttpMatch {
-    fn header_qualified_name(&self) -> Option<String> {
+    /// The name of a header-qualified route at `index` in `routes:`, such as
+    /// `routes[3] prefix:/v1 headers:x-gateway-model-name:exact`. Two routes can
+    /// differ only in a header value, and the value stays out of the name, so
+    /// the position is what keeps it unique. It starts with `routes[`, which no
+    /// request path or rendered selector can equal.
+    fn header_route_name(&self, index: usize) -> Option<String> {
         if self.headers.is_empty() {
             return None;
         }
         let methods = rendered_methods(self.method.as_ref());
-        let name = if let Some(prefix) = &self.path_prefix {
-            rendered_prefix_name(prefix, methods.as_deref())
-        } else {
-            rendered_exact_name(self.path.as_deref()?, methods.as_deref())
+        let selector = match (&self.path_prefix, methods) {
+            (Some(prefix), methods) => rendered_prefix_name(prefix, methods.as_deref()),
+            (None, Some(methods)) => format!("{methods} path:{}", self.path.as_deref()?),
+            (None, None) => format!("path:{}", self.path.as_deref()?),
         };
-        Some(render_http_selector_name(name, Some(&self.headers)))
+        let headers: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(name, matcher)| match matcher {
+                HttpHeaderMatcher::Exact(_) => format!("{name}:exact"),
+                HttpHeaderMatcher::Regex(_) => format!("{name}:regex"),
+            })
+            .collect();
+        Some(format!(
+            "routes[{index}] {selector} headers:{}",
+            headers.join(",")
+        ))
+    }
+
+    /// Equal for two selectors that accept exactly the same requests. It
+    /// carries the configured header values, so it is compared and never shown.
+    fn match_key(&self) -> HttpMatchKey<'_> {
+        (
+            self.path.as_deref(),
+            self.path_prefix.as_deref(),
+            normalized_methods(self.method.as_ref()),
+            self.headers
+                .iter()
+                .map(|(name, matcher)| (name.as_str(), matcher.key()))
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// Path, prefix, method set, and each header's name, matcher kind and value.
+type HttpMatchKey<'a> = (
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<Vec<String>>,
+    Vec<(&'a str, (bool, &'a str))>,
+);
+
+/// Name every header-qualified `http:` route from its position in `routes:`.
+/// Every load path runs this before validation, which checks the names.
+pub(crate) fn name_header_routes(config: &mut PolicyConfig) {
+    for (index, route) in config.routes.iter_mut().enumerate() {
+        if let Some(HttpSelector::Match(matched)) = route.http.as_mut() {
+            matched.header_qualified_name = matched.header_route_name(index);
+        }
     }
 }
 
@@ -6855,6 +6884,7 @@ plugins:
     fn typed_config(yaml: &str) -> PolicyConfig {
         let mut config: PolicyConfig = serde_yaml::from_str(yaml).expect("deserialize");
         fold_groups_into_bundles(&mut config);
+        name_header_routes(&mut config);
         config
     }
 
@@ -10789,54 +10819,150 @@ routes:
         );
     }
 
+    /// A host that combines repeated field lines supplies `a, a` for `a` sent
+    /// twice. Neither the exact route nor a pattern that excludes the comma
+    /// takes it, so it reaches the route without header conditions instead of a
+    /// broader header route.
     #[test]
-    fn header_predicates_are_redacted_from_route_names_and_debug_output() {
+    fn a_combined_repeated_header_matches_no_header_condition() {
+        let cfg = routed_config(
+            r#"  - http:
+      path_prefix: /v1
+      headers:
+        x-model: meta-llama
+  - http:
+      path_prefix: /v1
+      headers:
+        x-model: { regex: "^meta-[a-z0-9.-]+$" }
+  - http:
+      path_prefix: /v1
+"#,
+        );
+        for (headers, case) in [
+            (
+                HashMap::from([("x-model".to_owned(), "meta-llama, meta-llama".to_owned())]),
+                "a value sent twice",
+            ),
+            (
+                HashMap::from([("x-model".to_owned(), "meta-llama, gpt-4".to_owned())]),
+                "two different values",
+            ),
+            (
+                HashMap::from([
+                    ("x-model".to_owned(), "meta-llama".to_owned()),
+                    ("X-Model".to_owned(), "meta-llama".to_owned()),
+                ]),
+                "two names differing only in case",
+            ),
+        ] {
+            let matched = resolve_route(
+                &cfg,
+                RouteQuery::http("/v1/chat", Some("POST")).with_headers(Some(&headers)),
+            )
+            .expect("the route without header conditions matches");
+            assert!(
+                matched
+                    .route
+                    .http
+                    .as_ref()
+                    .and_then(HttpSelector::header_matchers)
+                    .is_none_or(BTreeMap::is_empty),
+                "{case} must not select a header route"
+            );
+        }
+    }
+
+    #[test]
+    fn the_http_routing_guide_header_example_loads_and_routes_as_described() {
+        let guide = include_str!("../../../docs/content/guides/http-routing.md");
+        let example = guide
+            .split("```yaml\n")
+            .filter_map(|block| block.split("```").next())
+            .find(|block| block.contains("other-model-limits"))
+            .expect("the guide carries the header-condition example");
+        let cfg = parse_config(&format!("engine_settings:\n  dispatch: policy\n{example}"))
+            .expect("the guide's example loads");
+
+        let limits_for = |model: Option<&str>| {
+            let headers: HashMap<String, String> = model
+                .map(|model| HashMap::from([("x-praxis-model".to_owned(), model.to_owned())]))
+                .unwrap_or_default();
+            let matched = resolve_route(
+                &cfg,
+                RouteQuery::http("/v1/chat/completions", Some("POST")).with_headers(Some(&headers)),
+            )
+            .expect("every /v1 request matches a route");
+            matched
+                .route
+                .rate_limits
+                .as_ref()
+                .and_then(|limits| limits.steps.first())
+                .map(|step| step.name.clone())
+        };
+        assert_eq!(
+            limits_for(Some("meta-llama")).as_deref(),
+            Some("meta-llama-limits"),
+            "the exact route outranks the regex route"
+        );
+        assert_eq!(
+            limits_for(Some("meta-mistral")).as_deref(),
+            Some("meta-model-limits"),
+            "another meta model takes the regex route"
+        );
+        for model in [Some("meta-llama, meta-llama"), Some("gpt-4"), None] {
+            assert_eq!(
+                limits_for(model).as_deref(),
+                Some("other-model-limits"),
+                "{model:?} falls to the route without header conditions"
+            );
+        }
+    }
+
+    #[test]
+    fn header_route_names_carry_position_and_header_names_but_no_values() {
         let yaml = r#"  - http:
       path_prefix: /v1
       headers:
         authorization: "Bearer secret-header-value"
         x-private-pattern: { regex: "needle-[0-9]+" }
+  - http:
+      path: /v1/files
+      method: post
+      headers: { X-Tenant: production }
 "#;
-        let first = routed_config(yaml);
-        let repeated = routed_config(yaml);
-        let identity = route_entity_identity(&first.routes[0])
-            .expect("the route declares an HTTP selector")
-            .1
-            .remove(0);
-        let repeated_identity = route_entity_identity(&repeated.routes[0])
-            .expect("the repeated config declares an HTTP selector")
-            .1
-            .remove(0);
+        let config = routed_config(yaml);
+        let names: Vec<String> = config
+            .routes
+            .iter()
+            .map(|route| {
+                route_entity_identity(route)
+                    .expect("the route declares an HTTP selector")
+                    .1
+                    .remove(0)
+            })
+            .collect();
         assert_eq!(
-            identity, repeated_identity,
-            "reloads preserve route identity"
+            names,
+            [
+                "routes[0] prefix:/v1 headers:authorization:exact,x-private-pattern:regex",
+                "routes[1] POST path:/v1/files headers:x-tenant:exact",
+            ],
+            "a header route is named by position, selector, header names and matcher kinds"
         );
-        assert!(!identity.contains("secret-header-value"));
-        assert!(!identity.contains("needle-[0-9]+"));
+        assert_eq!(
+            route_entity_identity(&routed_config(yaml).routes[0])
+                .expect("the route declares an HTTP selector")
+                .1,
+            names[..1],
+            "the same config names its routes the same way on every load"
+        );
 
         let debug = format!(
             "{:?}",
-            first.routes[0].http.as_ref().expect("HTTP selector")
+            config.routes[0].http.as_ref().expect("HTTP selector")
         );
         assert!(!debug.contains("secret-header-value"), "{debug}");
         assert!(!debug.contains("needle-[0-9]+"), "{debug}");
-
-        let changed = routed_config(
-            r#"  - http:
-      path_prefix: /v1
-      headers:
-        authorization: "Bearer different-secret-value"
-        x-private-pattern: { regex: "needle-[0-9]+" }
-"#,
-        );
-        let changed_identity = route_entity_identity(&changed.routes[0])
-            .expect("the changed route declares an HTTP selector")
-            .1
-            .remove(0);
-        assert_ne!(
-            identity, changed_identity,
-            "predicate changes invalidate route keys"
-        );
 
         let malformed = parse_config(
             "engine_settings:\n  dispatch: policy\nplugins: []\nroutes:\n  - http:\n      path_prefix: /v1\n      headers: { authorization: { regex: \"private-pattern[\" } }\n",
@@ -10847,6 +10973,32 @@ routes:
         assert!(
             !diagnostic.contains("private-pattern["),
             "regex parse diagnostics must not disclose the configured pattern: {diagnostic}"
+        );
+    }
+
+    #[test]
+    fn two_header_routes_selecting_the_same_requests_fail_the_load() {
+        let error = parse_config(
+            "engine_settings:\n  dispatch: policy\nplugins: []\nroutes:\n  - http:\n      path_prefix: /v1\n      headers: { x-model: meta-llama }\n  - http:\n      path_prefix: /v1/\n      headers: { X-Model: meta-llama }\n",
+        )
+        .expect_err("the second route could never match");
+        let message = error.to_string();
+        assert!(
+            message.contains("routes 0 and 1 declare the same http selector"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("meta-llama"),
+            "the error names routes, not values: {message}"
+        );
+
+        let config = routed_config(
+            "  - http:\n      path_prefix: /v1\n      headers: { x-model: meta-llama }\n  - http:\n      path_prefix: /v1\n      headers: { x-model: meta-mistral }\n  - http:\n      path_prefix: /v1\n      headers: { x-model: { regex: meta-llama } }\n",
+        );
+        assert_eq!(
+            config.routes.len(),
+            3,
+            "a different value or matcher kind is a different selector"
         );
     }
 
