@@ -446,6 +446,41 @@ impl AplConfigVisitor {
                 return Err(msg.into());
             }
         }
+        for (index, entry) in compiled.matches.iter().enumerate() {
+            for (phase, effects) in [
+                ("pre_invocation", &entry.pre_invocation),
+                ("post_invocation", &entry.post_invocation),
+            ] {
+                let mut failure: Option<String> = None;
+                walk_effects(effects, &mut |effect| {
+                    if failure.is_some() {
+                        return;
+                    }
+                    match effect {
+                        Effect::Pdp { call, .. } => {
+                            if let Err(msg) = router.validate_call(call) {
+                                failure = Some(format!(
+                                    "{scope}: match[{index}].{phase}: invalid {:?} step: {msg}",
+                                    call.dialect
+                                ));
+                            }
+                        },
+                        Effect::WhenPdp { call, .. } => {
+                            if let Err(msg) = router.condition_variables(call) {
+                                failure = Some(format!(
+                                    "{scope}: match[{index}].{phase}: invalid `when: {{ {} }}` condition: {msg}",
+                                    call.dialect.key()
+                                ));
+                            }
+                        },
+                        _ => {},
+                    }
+                });
+                if let Some(msg) = failure {
+                    return Err(msg.into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -475,6 +510,46 @@ impl AplConfigVisitor {
             });
             if let Some(msg) = failure {
                 return Err(msg.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate each match entry's PDP against the values that part can supply.
+    ///
+    /// A tool call and a prompt request carry an argument map. A text or result
+    /// part does not, so a match-only PDP is not checked against the parent
+    /// route's first tool call.
+    fn validate_match_pdp_input(
+        &self,
+        scope: &str,
+        compiled: &CompiledRoute,
+    ) -> Result<(), VisitorError> {
+        let router = self.pdp_router();
+        for (index, entry) in compiled.matches.iter().enumerate() {
+            let input = praxis_policy_apl_core::step::StructuredInputAvailability {
+                llm_request: true,
+                args: entry.structured_args_available(),
+            };
+            for (phase, effects) in [
+                ("pre_invocation", &entry.pre_invocation),
+                ("post_invocation", &entry.post_invocation),
+            ] {
+                let mut failure = None;
+                walk_effects(effects, &mut |effect| {
+                    if failure.is_none()
+                        && let Effect::Pdp { call, .. } = effect
+                        && let Err(msg) = router.validate_call_with_input(call, input)
+                    {
+                        failure = Some(format!(
+                            "{scope}: match[{index}].{phase}: invalid {:?} step: {msg}",
+                            call.dialect
+                        ));
+                    }
+                });
+                if let Some(msg) = failure {
+                    return Err(msg.into());
+                }
             }
         }
         Ok(())
@@ -1078,8 +1153,13 @@ impl ConfigVisitor for AplConfigVisitor {
         // same mapping the entity routes below read, so the phase a hook
         // installs under is decided in one place. `None` is unreachable for
         // ENTITY_HTTP; skipping rather than crashing matches visit_routes.
-        let installs_pre_handler = declares_pre_phase(&compiled);
-        let installs_post_handler = declares_post_phase(&compiled);
+        // HTTP has no content parts. The catch-all keeps the global
+        // authorization and drops inherited `match:` entries, so a
+        // match-only global policy does not install an HTTP handler.
+        let mut http_compiled = compiled.clone();
+        http_compiled.matches.clear();
+        let installs_pre_handler = declares_pre_phase(&http_compiled);
+        let installs_post_handler = declares_post_phase(&http_compiled);
         if !installs_pre_handler && !installs_post_handler && compiled.response.is_some() {
             tracing::warn!(
                 "APL visitor: global.response is set but global declares no steps \
@@ -1100,7 +1180,7 @@ impl ConfigVisitor for AplConfigVisitor {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let route_arc = Arc::new(compiled.clone());
+            let route_arc = Arc::new(http_compiled);
             // `read_headers` and `read_query` are granted to every synthetic policy
             // handler in `install_handler`, so the baseline is passed as-is here.
             if installs_pre_handler {
@@ -1360,7 +1440,18 @@ impl ConfigVisitor for AplConfigVisitor {
                 reject_field_stages_without_fields(entity_type, &scope, &route_layer)?;
                 reject_unknown_field_paths(entity_type, &scope, &route_layer)?;
                 reject_writes_to_read_only_fields(entity_type, &scope, &route_layer)?;
+                if entity_type == ENTITY_HTTP && !route_layer.matches.is_empty() {
+                    return Err(format!(
+                        "route '{route_key}': an `http:` route cannot declare `match:`. An HTTP \
+                         payload has no content parts. Inherited content matches are ignored for \
+                         HTTP."
+                    )
+                    .into());
+                }
                 effective.apply_layer(route_layer);
+            }
+            if entity_type == ENTITY_HTTP {
+                effective.matches.clear();
             }
 
             // Route-level denial response (transpiled `denyWith`), parsed
@@ -1380,6 +1471,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     args: entity_type == ENTITY_TOOL,
                 },
             )?;
+            self.validate_match_pdp_input(&format!("routes.{route_key}"), &effective)?;
 
             if let Some(assertions) = parsed.assertions.clone() {
                 assertion_layers.push(assertions);
@@ -1825,6 +1917,15 @@ fn install_handler(
     walk_effects(effects, &mut |effect| {
         has_pdp |= matches!(effect, Effect::Pdp { .. } | Effect::WhenPdp { .. });
     });
+    for entry in &route.matches {
+        let match_effects = match phase {
+            Phase::Pre => &entry.pre_invocation,
+            Phase::Post => &entry.post_invocation,
+        };
+        walk_effects(match_effects, &mut |effect| {
+            has_pdp |= matches!(effect, Effect::Pdp { .. } | Effect::WhenPdp { .. });
+        });
+    }
 
     let mut handler = AplRouteHandler::new(
         plugin_config.clone(),
