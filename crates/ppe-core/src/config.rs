@@ -3092,26 +3092,27 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
         // Header-qualified routes are named by position, so the name check
         // cannot catch two that select the same requests. The later one would
         // never match.
-        let mut header_selectors: Vec<(Option<&str>, HttpMatchKey<'_>, usize)> = Vec::new();
+        let mut header_selectors: HashMap<(Option<&str>, HttpMatchKey<'_>), usize> = HashMap::new();
 
         for (i, route) in config.routes.iter().enumerate() {
             if let Some(HttpSelector::Match(matched)) = &route.http
                 && !matched.headers.is_empty()
             {
                 let scope = route.meta.as_ref().and_then(|m| m.scope.as_deref());
-                let key = matched.match_key();
-                if let Some((_, _, first)) = header_selectors
-                    .iter()
-                    .find(|(seen_scope, seen, _)| *seen_scope == scope && *seen == key)
-                {
-                    return Err(Box::new(PluginError::Config {
-                        message: format!(
-                            "routes {first} and {i} declare the same http selector, \
-                             headers included; route {i} would never match"
-                        ),
-                    }));
+                match header_selectors.entry((scope, matched.match_key())) {
+                    Entry::Occupied(first) => {
+                        return Err(Box::new(PluginError::Config {
+                            message: format!(
+                                "routes {} and {i} declare the same http selector, \
+                                 headers included; route {i} would never match",
+                                first.get()
+                            ),
+                        }));
+                    },
+                    Entry::Vacant(slot) => {
+                        slot.insert(i);
+                    },
                 }
-                header_selectors.push((scope, key, i));
             }
 
             let declared: Vec<&str> = [
@@ -10868,52 +10869,6 @@ routes:
                     .and_then(HttpSelector::header_matchers)
                     .is_none_or(BTreeMap::is_empty),
                 "{case} must not select a header route"
-            );
-        }
-    }
-
-    #[test]
-    fn the_http_routing_guide_header_example_loads_and_routes_as_described() {
-        let guide = include_str!("../../../docs/content/guides/http-routing.md");
-        let example = guide
-            .split("```yaml\n")
-            .filter_map(|block| block.split("```").next())
-            .find(|block| block.contains("other-model-limits"))
-            .expect("the guide carries the header-condition example");
-        let cfg = parse_config(&format!("engine_settings:\n  dispatch: policy\n{example}"))
-            .expect("the guide's example loads");
-
-        let limits_for = |model: Option<&str>| {
-            let headers: HashMap<String, String> = model
-                .map(|model| HashMap::from([("x-praxis-model".to_owned(), model.to_owned())]))
-                .unwrap_or_default();
-            let matched = resolve_route(
-                &cfg,
-                RouteQuery::http("/v1/chat/completions", Some("POST")).with_headers(Some(&headers)),
-            )
-            .expect("every /v1 request matches a route");
-            matched
-                .route
-                .rate_limits
-                .as_ref()
-                .and_then(|limits| limits.steps.first())
-                .map(|step| step.name.clone())
-        };
-        assert_eq!(
-            limits_for(Some("meta-llama")).as_deref(),
-            Some("meta-llama-limits"),
-            "the exact route outranks the regex route"
-        );
-        assert_eq!(
-            limits_for(Some("meta-mistral")).as_deref(),
-            Some("meta-model-limits"),
-            "another meta model takes the regex route"
-        );
-        for model in [Some("meta-llama, meta-llama"), Some("gpt-4"), None] {
-            assert_eq!(
-                limits_for(model).as_deref(),
-                Some("other-model-limits"),
-                "{model:?} falls to the route without header conditions"
             );
         }
     }

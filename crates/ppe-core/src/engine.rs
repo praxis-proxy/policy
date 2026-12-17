@@ -419,9 +419,10 @@ fn resolve_contract_route<'a>(
 
 /// The `http:` route a generic HTTP request matches before its plugins run.
 ///
-/// A post-hook revocation check keeps to this route: a plugin on the hook can
-/// rewrite the headers a route selects on, and re-matching on what it left
-/// would run another route's checkers, or none.
+/// A post-hook revocation check keeps to this route, or to none when the
+/// request matched none: a plugin on the hook can rewrite the headers a route
+/// selects on, and re-matching on what it left would run another route's
+/// checkers, or none.
 fn http_route_pin(
     snapshot: &RuntimeSnapshot,
     extensions: &Extensions,
@@ -434,8 +435,12 @@ fn http_route_pin(
     if entity_type != ENTITY_HTTP {
         return None;
     }
-    let matched = resolve_http_route(policy_config, extensions)?;
-    crate::credential_plan::RoutePin::from_matched(snapshot, &matched)
+    // Without a readable path nothing was matched, so there is nothing to keep.
+    match_path(extensions)?;
+    match resolve_http_route(policy_config, extensions) {
+        Some(matched) => crate::credential_plan::RoutePin::from_matched(snapshot, &matched),
+        None => Some(crate::credential_plan::RoutePin::no_route()),
+    }
 }
 
 /// The `http:` route a request's path, method, headers, and scope select.
@@ -4083,9 +4088,12 @@ impl PolicyEngine {
             None => None,
         };
         if let Some(violation) = refused_before {
-            let matched = route_pin
-                .and_then(|pin| pin.resolve(snapshot))
-                .or_else(|| resolve_contract_route(snapshot, &extensions));
+            let matched = match route_pin {
+                Some(pin) => pin
+                    .resolve(snapshot)
+                    .and_then(crate::credential_plan::PinnedMatch::into_route),
+                None => resolve_contract_route(snapshot, &extensions),
+            };
             return (
                 self.finish(
                     snapshot,
@@ -4231,7 +4239,7 @@ impl PolicyEngine {
     ) -> Dispatched<'snapshot> {
         let hook_type = HookType::new(hook_name);
         let hook_entries = snapshot.registry.entries_for_hook(&hook_type);
-        let pinned_matched = match route_pin {
+        let pinned = match route_pin {
             Some(pin) => match pin.resolve(snapshot) {
                 Some(matched) => Some(matched),
                 None => {
@@ -4264,9 +4272,10 @@ impl PolicyEngine {
             // contract written on a route holds whether or not this hook has a
             // plugin on it.
             return Dispatched {
-                matched: pinned_matched
-                    .clone()
-                    .or_else(|| resolve_contract_route(snapshot, &extensions)),
+                matched: match &pinned {
+                    Some(pinned) => pinned.route().cloned(),
+                    None => resolve_contract_route(snapshot, &extensions),
+                },
                 result: PipelineResult::allowed_with(
                     payload,
                     extensions,
@@ -4283,7 +4292,7 @@ impl PolicyEngine {
                 hook_entries,
                 &extensions,
                 hook_name,
-                pinned_matched.as_ref(),
+                pinned.as_ref(),
             )
             .await
         {
@@ -5116,8 +5125,9 @@ impl PolicyEngine {
         entries: &[crate::registry::HookEntry],
         extensions: &Extensions,
         hook_name: &str,
-        pinned_matched: Option<&config::MatchedRoute<'snapshot>>,
+        pinned: Option<&crate::credential_plan::PinnedMatch<'snapshot>>,
     ) -> Result<(RouteEntries, Option<config::MatchedRoute<'snapshot>>), RouteResolutionError> {
+        let pinned_matched = pinned.and_then(crate::credential_plan::PinnedMatch::route);
         // A route only exists when the configuration turns routing on, so the
         // whole selector feature is behind this.
         let routing_config = snapshot
@@ -5139,8 +5149,8 @@ impl PolicyEngine {
         // four MCP entity types arrive under the name they are known by, so
         // they need no derivation and keep resolving after the lookups below.
         let http_matched = if entity_type == Some(ENTITY_HTTP) {
-            if let Some(matched) = pinned_matched {
-                Some(matched.clone())
+            if let Some(pinned) = pinned {
+                pinned.route().cloned()
             } else {
                 let request_line = extensions.http.as_deref();
                 // Whatever precedes a `?`, which is the router's own input: it
@@ -5209,12 +5219,13 @@ impl PolicyEngine {
             && let (Some(policy_config), Some(entity_type), Some(resolved_name)) =
                 (routing_config, entity_type, resolved_name)
         {
-            pinned_matched.cloned().or_else(|| {
-                config::resolve_route(
+            match pinned {
+                Some(pinned) => pinned.route().cloned(),
+                None => config::resolve_route(
                     policy_config,
                     config::RouteQuery::named(entity_type, resolved_name).with_scope(request_scope),
-                )
-            })
+                ),
+            }
         } else {
             None
         };

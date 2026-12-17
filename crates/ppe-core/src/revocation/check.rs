@@ -697,23 +697,7 @@ routes:
             .expect("the selected HTTP route has an identity");
         let route_name = names.remove(0);
         let (engine, calls) = engine(&yaml).await;
-        let config = PluginConfig {
-            name: "strip-selector".to_owned(),
-            kind: "test/strip-selector".to_owned(),
-            hooks: vec![HOOK_HTTP_RESPONSE.to_owned()],
-            capabilities: ["write_headers".to_owned()].into(),
-            ..Default::default()
-        };
-        engine.annotate_route(
-            entity_type,
-            route_name,
-            None,
-            HOOK_HTTP_RESPONSE,
-            Arc::new(StripSelectorHeader {
-                config: config.clone(),
-            }),
-            config,
-        );
+        SetSelectorHeader::annotate(&engine, entity_type, &route_name, None);
 
         let mut extensions = response_without_path();
         let http = Arc::make_mut(extensions.http.as_mut().expect("HTTP response extension"));
@@ -735,6 +719,38 @@ routes:
             calls.load(Ordering::Acquire),
             1,
             "the selected checker runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_revocation_stays_global_after_a_header_is_added() {
+        let (engine, calls) = engine(&format!(
+            "{}engine_settings:\n  dispatch: policy\nglobal:\n  revocation: [kc]\nroutes:\n  \
+             - http:\n      path_prefix: /v1\n      headers: {{ x-route-select: selected }}\n    \
+             revocation:\n      replace_inherited: true\n      steps: []\n",
+            checker("kc", "{ deny: auth.revoked }")
+        ))
+        .await;
+        SetSelectorHeader::annotate(&engine, ENTITY_HTTP, ENTITY_NAME_GLOBAL, Some("selected"));
+
+        let mut extensions = response_without_path();
+        let http = Arc::make_mut(extensions.http.as_mut().expect("HTTP response extension"));
+        http.method = Some("GET".to_owned());
+        http.path = Some("/v1/private".to_owned());
+        let result = engine
+            .invoke_named::<HttpHook>(HOOK_HTTP_RESPONSE, HttpPayload, extensions, None)
+            .await
+            .0;
+
+        assert_eq!(
+            result.violation.map(|violation| violation.code).as_deref(),
+            Some(REVOKED_CODE),
+            "a response that matched no route stays under the global checker after a handler \
+             adds the header of a route that opts out of revocation"
+        );
+        assert!(
+            calls.load(Ordering::Acquire) >= 1,
+            "the global checker runs"
         );
     }
 
@@ -1087,19 +1103,50 @@ routes:
         }
     }
 
-    struct StripSelectorHeader {
+    /// A response handler that sets the `x-route-select` request header to
+    /// `value`, or removes it when `value` is `None`.
+    struct SetSelectorHeader {
         config: PluginConfig,
+        value: Option<&'static str>,
+    }
+
+    impl SetSelectorHeader {
+        fn annotate(
+            engine: &PolicyEngine,
+            entity_type: &str,
+            name: &str,
+            value: Option<&'static str>,
+        ) {
+            let config = PluginConfig {
+                name: "set-selector".to_owned(),
+                kind: "test/set-selector".to_owned(),
+                hooks: vec![HOOK_HTTP_RESPONSE.to_owned()],
+                capabilities: ["write_headers".to_owned()].into(),
+                ..Default::default()
+            };
+            engine.annotate_route(
+                entity_type,
+                name,
+                None,
+                HOOK_HTTP_RESPONSE,
+                Arc::new(Self {
+                    config: config.clone(),
+                    value,
+                }),
+                config,
+            );
+        }
     }
 
     #[async_trait]
-    impl Plugin for StripSelectorHeader {
+    impl Plugin for SetSelectorHeader {
         fn config(&self) -> &PluginConfig {
             &self.config
         }
     }
 
     #[async_trait]
-    impl AnyHookHandler for StripSelectorHeader {
+    impl AnyHookHandler for SetSelectorHeader {
         async fn invoke(
             &self,
             _payload: &dyn PluginPayload,
@@ -1115,8 +1162,16 @@ routes:
                 .http
                 .as_mut()
                 .expect("write_headers grants the HTTP slot");
-            let removed = http.write(token).request_headers.remove("x-route-select");
-            assert!(removed.is_some(), "the selector header reaches the handler");
+            let headers = &mut http.write(token).request_headers;
+            let previous = match self.value {
+                Some(value) => headers.insert("x-route-select".to_owned(), value.to_owned()),
+                None => headers.remove("x-route-select"),
+            };
+            assert_eq!(
+                previous.is_some(),
+                self.value.is_none(),
+                "the handler sees the request headers it changes"
+            );
             Ok(crate::executor::erase_result(
                 PluginResult::<HttpPayload>::modify_extensions(updated),
             ))

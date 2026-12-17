@@ -51,85 +51,51 @@ HTTP selector map is a load error.
 ## Header conditions
 
 A `headers:` map narrows a route by request header. Each entry takes an
-exact string or a map with a `regex:` string. This example limits requests
-per model, with the model promoted from the request body into a reserved
-header (see [Trusted headers](#trusted-headers)):
+exact string or a map with a `regex:` string. This example decides who may
+use which model, with the model promoted from the request body into a
+reserved header (see [Trusted headers](#trusted-headers)):
 
 ```yaml
-plugins:
-  - name: meta-model-limits
-    kind: ratelimit/limitador
-    hooks: [ratelimit.pre_identity]
-    capabilities: [read_headers]
-    config:
-      namespace: meta-model
-      bindings:
-        client: http.client_address
-      limits:
-        - max: 100
-          seconds: 60
-          variables: [client]
-
-  - name: meta-llama-limits
-    kind: ratelimit/limitador
-    hooks: [ratelimit.pre_identity]
-    capabilities: [read_headers]
-    config:
-      namespace: meta-llama
-      bindings:
-        client: http.client_address
-      limits:
-        - max: 20
-          seconds: 60
-          variables: [client]
-
-  - name: other-model-limits
-    kind: ratelimit/limitador
-    hooks: [ratelimit.pre_identity]
-    capabilities: [read_headers]
-    config:
-      namespace: other-model
-      bindings:
-        client: http.client_address
-      limits:
-        - max: 10
-          seconds: 60
-          variables: [client]
-
 routes:
   - http:
       path_prefix: /v1
       headers:
         x-praxis-model:
           regex: "^meta-[a-z0-9.-]+$"
-    rate_limits: [meta-model-limits]
+    authorization:
+      pre_invocation:
+        - "require(role.meta_users)"
 
   - http:
       path_prefix: /v1
       headers:
         x-praxis-model: meta-llama
-    rate_limits: [meta-llama-limits]
+    authorization:
+      pre_invocation:
+        - "require(role.llama_users)"
 
   - http:
       path_prefix: /v1
-    rate_limits: [other-model-limits]
+    authorization:
+      pre_invocation:
+        - "deny"
 ```
 
-Only the winning route's `rate_limits:` run, so a `meta-llama` request
-counts against `meta-llama-limits` and not against `meta-model-limits`.
+Only the winning route's policy runs, so a `meta-llama` request needs
+`llama_users` and `meta_users` alone does not admit it.
 
 Header names are case-insensitive. Exact values compare case-sensitively,
 as the Praxis router and Gateway API do; write `regex: "(?i)^meta-llama$"`
-for a case-insensitive match. A regex searches anywhere in the value unless
-anchored with `^` and `$`. Invalid header names, regexes, and matcher shapes
-fail the load.
+for a case-insensitive match. Invalid header names, regexes, and matcher
+shapes fail the load.
 
 Every condition on a route must match, and a condition compares the whole
 value the host supplies. A host that receives a header more than once joins
 the lines with `", "` (Praxis does), so `meta-llama` sent twice reads
-`meta-llama, meta-llama`. That equals no exact value, and the pattern above
-cannot match it because it excludes the comma. Write patterns that cannot
-match a comma.
+`meta-llama, meta-llama`. That equals no exact value. A regex searches
+anywhere in the value, so an unanchored `meta-llama` still matches
+`meta-llama, gpt-4`; anchor patterns with `^` and `$` and exclude the comma,
+as the pattern above does.
 
 A condition that does not match, including on a header that is absent or
 that the host could not read, means the route does not match, and the
@@ -142,10 +108,13 @@ Logs and reports name a header-qualified route by its position and its
 header names, such as `routes[1] prefix:/v1 headers:x-praxis-model:exact`.
 The configured values never appear.
 
-These `rate_limits:` entries count requests by client address. Header-selected
-HTTP routes do not provide LLM token accounting: `ratelimit.llm_input` and
-`ratelimit.llm_output` require an `llm:` route or another supported LLM scope.
-The host must supply `http.client_address` from the TCP peer or a trusted proxy.
+A hook matches only on the headers present when it runs. Praxis runs
+`ratelimit.pre_identity` at request-head admission, before body filters
+such as `json_body_field`, so it matches a request on the route without
+header conditions and is not run again once the header exists. Select a
+route's `authorization:` and `assertions:` by a promoted header, since they
+run in the request phase. For limits per model, use an `llm:` route with
+`ratelimit.llm_input`.
 
 ## Precedence
 
@@ -154,16 +123,18 @@ order:
 
 1. An exact path outranks a prefix.
 2. A longer prefix outranks a shorter one.
-3. A narrower method set breaks a remaining tie.
-4. When path, method, and scope specificity tie, more header conditions
-   outrank fewer.
-5. With the same number of conditions, exact header matches outrank regex
+3. A route whose `meta.scope` matches the request's scope outranks an
+   unscoped one.
+4. A narrower method set breaks a remaining tie.
+5. More header conditions outrank fewer.
+6. With the same number of conditions, exact header matches outrank regex
    matches.
-6. The first declared route wins any remaining tie.
+7. The first declared route wins any remaining tie.
 
-Steps 1 to 4 are the [Gateway API `HTTPRoute`] order, which the Praxis
-router follows too. Step 5 is PPE's own. Path comes first, so a route on
-`/v1/chat` without headers outranks a header-qualified route on `/v1`.
+Steps 1, 2, 4 and 5 are the [Gateway API `HTTPRoute`] order, which the
+Praxis router follows too. Scope (step 3) and exact over regex (step 6) are
+PPE's own. Path comes first, so a route on `/v1/chat` without headers
+outranks a header-qualified route on `/v1`.
 
 `/api/v1/status` above wins over the `/api/v1` prefix beside it,
 regardless of declaration order.

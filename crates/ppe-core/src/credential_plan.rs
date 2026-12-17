@@ -243,8 +243,14 @@ pub struct RoutedCredential {
 pub struct CredentialPlan(Box<PlanState>);
 
 /// The route selected by the request before assertions can remove match headers.
+///
+/// "No route matched" is pinned too: a plugin that adds a selector header must
+/// not move a request that matched nothing onto a route that matches it now.
 #[derive(Clone)]
-pub(crate) struct RoutePin {
+pub(crate) struct RoutePin(Option<PinnedRoute>);
+
+#[derive(Clone)]
+struct PinnedRoute {
     name: String,
     route_index: usize,
 }
@@ -260,25 +266,55 @@ impl RoutePin {
             .iter()
             .position(|route| std::ptr::eq(route, matched.route))?;
         crate::config::route_entity_identity(matched.route)?;
-        Some(Self {
+        Some(Self(Some(PinnedRoute {
             name: matched.name.clone(),
             route_index,
-        })
+        })))
     }
 
-    pub(crate) fn resolve<'a>(
-        &self,
-        snapshot: &'a RuntimeSnapshot,
-    ) -> Option<crate::config::MatchedRoute<'a>> {
+    /// A pin recording that resolution ran and matched no route.
+    pub(crate) fn no_route() -> Self {
+        Self(None)
+    }
+
+    /// What the pin holds in `snapshot`, or `None` when the snapshot no longer
+    /// holds the pinned route.
+    pub(crate) fn resolve<'a>(&self, snapshot: &'a RuntimeSnapshot) -> Option<PinnedMatch<'a>> {
+        let Some(pinned) = &self.0 else {
+            return Some(PinnedMatch::NoRoute);
+        };
         let route = snapshot
             .policy_config
             .as_ref()?
             .routes
-            .get(self.route_index)?;
-        Some(crate::config::MatchedRoute {
+            .get(pinned.route_index)?;
+        Some(PinnedMatch::Route(crate::config::MatchedRoute {
             route,
-            name: self.name.clone(),
-        })
+            name: pinned.name.clone(),
+        }))
+    }
+}
+
+/// A resolved [`RoutePin`]: the route the request matched, or none.
+#[derive(Clone)]
+pub(crate) enum PinnedMatch<'a> {
+    NoRoute,
+    Route(crate::config::MatchedRoute<'a>),
+}
+
+impl<'a> PinnedMatch<'a> {
+    pub(crate) fn route(&self) -> Option<&crate::config::MatchedRoute<'a>> {
+        match self {
+            Self::NoRoute => None,
+            Self::Route(matched) => Some(matched),
+        }
+    }
+
+    pub(crate) fn into_route(self) -> Option<crate::config::MatchedRoute<'a>> {
+        match self {
+            Self::NoRoute => None,
+            Self::Route(matched) => Some(matched),
+        }
     }
 }
 
