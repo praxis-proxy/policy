@@ -1213,6 +1213,316 @@ fn write_annotations(target: &mut HashMap<String, Value>, value: Option<&Value>)
     }
 }
 
+/// Project one content part the way a `match:` entry addresses it.
+///
+/// Tool calls and prompt requests project their argument map. A tool result
+/// projects its content value. Text and thinking project `{"text": ...}`.
+pub(crate) fn project_content_part(part: &ContentPart) -> Value {
+    match part {
+        ContentPart::Text { text } | ContentPart::Thinking { text } => json!({ "text": text }),
+        ContentPart::ToolCall { content } => clone_arguments(&content.arguments),
+        ContentPart::PromptRequest { content } => clone_arguments(&content.arguments),
+        ContentPart::ToolResult { content } => content.content.clone(),
+        ContentPart::ResourceRef { content } => project_resource_ref_args(content),
+        ContentPart::Resource { content } => project_resource_result(content),
+        ContentPart::PromptResult { content } => project_prompt_result(content),
+        ContentPart::Image { .. }
+        | ContentPart::Video { .. }
+        | ContentPart::Audio { .. }
+        | ContentPart::Document { .. } => json!({}),
+    }
+}
+
+/// Read one field from a content part's match projection.
+pub(crate) fn field_on_content_part(part: &ContentPart, path: &[String]) -> Option<Value> {
+    let mut value = project_content_part(part);
+    for segment in path {
+        value = match value {
+            Value::Object(map) => map.get(segment)?.clone(),
+            Value::Array(items) => {
+                let index = segment.parse::<usize>().ok()?;
+                items.get(index)?.clone()
+            },
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+/// A one-part copy of `message` holding `content[index]`.
+///
+/// # Errors
+///
+/// Returns an error when `index` is outside the content list.
+pub(crate) fn isolate_content_part(message: &Message, index: usize) -> Result<Message, String> {
+    let Some(part) = message.content.get(index) else {
+        return Err(format!("content index {index} is outside the message"));
+    };
+    let mut isolated = message.clone();
+    isolated.content = vec![part.clone()];
+    Ok(isolated)
+}
+
+/// Replace `content[index]` with the single part a match plugin returned.
+///
+/// The content list length stays the same. Kind, name, and protocol identity
+/// must match the part that was sent.
+///
+/// # Errors
+///
+/// Returns an error when the plugin inserted, removed, or retyped the part.
+pub(crate) fn splice_one_part(
+    shared: &mut Message,
+    index: usize,
+    returned: &Message,
+) -> Result<(), String> {
+    if returned.role != shared.role {
+        return Err(
+            "a match plugin changed the message role; the selected part must be replaced in place"
+                .to_owned(),
+        );
+    }
+    if returned.content.len() != 1 {
+        return Err(format!(
+            "a match plugin returned {} content parts; the selected part must be replaced in place",
+            returned.content.len()
+        ));
+    }
+    if index >= shared.content.len() {
+        return Err(format!(
+            "content index {index} is outside the message after a match plugin returned"
+        ));
+    }
+    let returned_part = returned.content.first().cloned().ok_or_else(|| {
+        "a match plugin returned no content part; the selected part must be replaced in place"
+            .to_owned()
+    })?;
+    {
+        let Some(current) = shared.content.get(index) else {
+            return Err(format!(
+                "content index {index} is outside the message after a match plugin returned"
+            ));
+        };
+        if !same_part_identity(current, &returned_part) {
+            return Err(
+            "a match plugin changed the selected part's kind or identity; the part must be replaced in place"
+                .to_owned(),
+            );
+        }
+    }
+    let Some(slot) = shared.content.get_mut(index) else {
+        return Err(format!(
+            "content index {index} is outside the message after a match plugin returned"
+        ));
+    };
+    *slot = returned_part;
+    Ok(())
+}
+
+/// Replay leaf writes onto one content part.
+///
+/// An empty write list does nothing. A changed content-list length is refused
+/// before the part is touched.
+///
+/// # Errors
+///
+/// Returns an error when the list length changed, the part's shape cannot
+/// take the writes, or the projection is not a value that part can store.
+pub(crate) fn replay_part_writes(
+    message: &mut Message,
+    index: usize,
+    content_len: usize,
+    writes: Vec<FieldWrite>,
+) -> Result<(), String> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    if message.content.len() != content_len || index >= message.content.len() {
+        return Err(format!(
+            "the content list changed before match write-back at index {index}"
+        ));
+    }
+    let mut projected = {
+        let Some(part) = message.content.get(index) else {
+            return Err(format!(
+                "the content list changed before match write-back at index {index}"
+            ));
+        };
+        project_content_part(part)
+    };
+    apply_written_paths(&mut projected, writes, Projection::Tool, true).map_err(|error| {
+        format!(
+            "match write-back at content index {index} failed: {}",
+            error.reason("match")
+        )
+    })?;
+    let Some(slot) = message.content.get_mut(index) else {
+        return Err(format!(
+            "the content list changed before match write-back at index {index}"
+        ));
+    };
+    write_projected_part(slot, &projected)
+}
+
+fn write_projected_part(part: &mut ContentPart, value: &Value) -> Result<(), String> {
+    match part {
+        ContentPart::Text { text } | ContentPart::Thinking { text } => {
+            let Some(obj) = value.as_object() else {
+                return Err(
+                    "a match write replaced a text part with a value that is not an object"
+                        .to_owned(),
+                );
+            };
+            *text = match obj.get("text") {
+                Some(Value::String(body)) => body.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(_) => {
+                    return Err("a match write stored a non-string in a text part".to_owned());
+                },
+            };
+            Ok(())
+        },
+        ContentPart::ToolCall { content } => write_argument_map(&mut content.arguments, value),
+        ContentPart::PromptRequest { content } => write_argument_map(&mut content.arguments, value),
+        ContentPart::ToolResult { content } => {
+            content.content = value.clone();
+            Ok(())
+        },
+        ContentPart::ResourceRef { content } => {
+            write_resource_ref(content, value).map_err(|error| error.reason("match"))
+        },
+        ContentPart::Resource { content } => {
+            write_resource(content, value).map_err(|error| error.reason("match"))
+        },
+        ContentPart::PromptResult { content } => {
+            write_prompt_result(content, value).map_err(|error| error.reason("match"))
+        },
+        ContentPart::Image { .. }
+        | ContentPart::Video { .. }
+        | ContentPart::Audio { .. }
+        | ContentPart::Document { .. } => {
+            Err("a match write addressed a media part, which has no field projection".to_owned())
+        },
+    }
+}
+
+fn write_argument_map(arguments: &mut HashMap<String, Value>, value: &Value) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err(
+            "a match write replaced a tool or prompt argument map with a non-object".to_owned(),
+        );
+    };
+    *arguments = obj
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Ok(())
+}
+
+/// Whether two parts are the same protocol value at one index.
+///
+/// Text, thinking, and media have no protocol id, so kind is enough while the
+/// content list length stays fixed. Resource identity is the URI plus the
+/// request id. `resource_request_id` is not a per-entry id by itself.
+fn same_part_identity(left: &ContentPart, right: &ContentPart) -> bool {
+    match (left, right) {
+        (ContentPart::Text { .. }, ContentPart::Text { .. })
+        | (ContentPart::Thinking { .. }, ContentPart::Thinking { .. })
+        | (ContentPart::Image { .. }, ContentPart::Image { .. })
+        | (ContentPart::Video { .. }, ContentPart::Video { .. })
+        | (ContentPart::Audio { .. }, ContentPart::Audio { .. })
+        | (ContentPart::Document { .. }, ContentPart::Document { .. }) => true,
+        (ContentPart::ToolCall { content: left }, ContentPart::ToolCall { content: right }) => {
+            left.tool_call_id == right.tool_call_id
+                && left.name == right.name
+                && left.namespace == right.namespace
+        },
+        (ContentPart::ToolResult { content: left }, ContentPart::ToolResult { content: right }) => {
+            left.tool_call_id == right.tool_call_id && left.tool_name == right.tool_name
+        },
+        (ContentPart::Resource { content: left }, ContentPart::Resource { content: right }) => {
+            left.uri == right.uri && left.resource_request_id == right.resource_request_id
+        },
+        (
+            ContentPart::ResourceRef { content: left },
+            ContentPart::ResourceRef { content: right },
+        ) => left.uri == right.uri && left.resource_request_id == right.resource_request_id,
+        (
+            ContentPart::PromptRequest { content: left },
+            ContentPart::PromptRequest { content: right },
+        ) => {
+            left.prompt_request_id == right.prompt_request_id
+                && left.name == right.name
+                && left.server_id == right.server_id
+        },
+        (
+            ContentPart::PromptResult { content: left },
+            ContentPart::PromptResult { content: right },
+        ) => {
+            left.prompt_request_id == right.prompt_request_id
+                && left.prompt_name == right.prompt_name
+        },
+        _ => false,
+    }
+}
+
+/// True when another part shares this part's protocol address.
+///
+/// Text, thinking, and media are addressed by index, so they are not ambiguous.
+pub(crate) fn part_address_ambiguous(message: &Message, index: usize) -> bool {
+    let Some(part) = message.content.get(index) else {
+        return true;
+    };
+    let addressed = matches!(
+        part,
+        ContentPart::ToolCall { .. }
+            | ContentPart::ToolResult { .. }
+            | ContentPart::Resource { .. }
+            | ContentPart::ResourceRef { .. }
+            | ContentPart::PromptRequest { .. }
+            | ContentPart::PromptResult { .. }
+    );
+    if !addressed {
+        return false;
+    }
+    message
+        .content
+        .iter()
+        .filter(|other| same_address(part, other))
+        .count()
+        != 1
+}
+
+fn same_address(left: &ContentPart, right: &ContentPart) -> bool {
+    match (left, right) {
+        (ContentPart::ToolCall { content: left }, ContentPart::ToolCall { content: right }) => {
+            left.tool_call_id == right.tool_call_id
+        },
+        (ContentPart::ToolResult { content: left }, ContentPart::ToolResult { content: right }) => {
+            left.tool_call_id == right.tool_call_id
+        },
+        (ContentPart::Resource { content: left }, ContentPart::Resource { content: right }) => {
+            left.uri == right.uri
+        },
+        (
+            ContentPart::ResourceRef { content: left },
+            ContentPart::ResourceRef { content: right },
+        ) => left.uri == right.uri,
+        (
+            ContentPart::PromptRequest { content: left },
+            ContentPart::PromptRequest { content: right },
+        ) => left.prompt_request_id == right.prompt_request_id && left.name == right.name,
+        (
+            ContentPart::PromptResult { content: left },
+            ContentPart::PromptResult { content: right },
+        ) => {
+            left.prompt_request_id == right.prompt_request_id
+                && left.prompt_name == right.prompt_name
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,

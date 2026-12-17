@@ -604,31 +604,52 @@ impl AplRouteHandler {
         let elicitations_dyn: Arc<dyn praxis_policy_apl_core::step::ElicitationInvoker> =
             elicitations.clone();
 
-        let decision = match self.phase {
-            Phase::Pre => {
-                evaluate_pre(
-                    &self.route,
-                    &mut bag,
-                    &mut route_payload,
-                    &self.pdp,
-                    &invoker_dyn,
-                    &delegations_dyn,
-                    &elicitations_dyn,
-                )
-                .await
-            },
-            Phase::Post => {
-                evaluate_post(
-                    &self.route,
-                    &mut bag,
-                    &mut route_payload,
-                    &self.pdp,
-                    &invoker_dyn,
-                    &delegations_dyn,
-                    &elicitations_dyn,
-                )
-                .await
-            },
+        let decision = if self.route.matches.is_empty() {
+            match self.phase {
+                Phase::Pre => {
+                    evaluate_pre(
+                        &self.route,
+                        &mut bag,
+                        &mut route_payload,
+                        &self.pdp,
+                        &invoker_dyn,
+                        &delegations_dyn,
+                        &elicitations_dyn,
+                    )
+                    .await
+                },
+                Phase::Post => {
+                    evaluate_post(
+                        &self.route,
+                        &mut bag,
+                        &mut route_payload,
+                        &self.pdp,
+                        &invoker_dyn,
+                        &delegations_dyn,
+                        &elicitations_dyn,
+                    )
+                    .await
+                },
+            }
+        } else {
+            let phase = match self.phase {
+                Phase::Pre => praxis_policy_apl_core::step::DispatchPhase::Pre,
+                Phase::Post => praxis_policy_apl_core::step::DispatchPhase::Post,
+            };
+            crate::match_eval::evaluate_content_matches(
+                &self.route,
+                phase,
+                self.projection,
+                &mut route_payload,
+                &mut bag,
+                &invoker,
+                &invoker_dyn,
+                &self.pdp,
+                &delegations_dyn,
+                &elicitations_dyn,
+                self.structured_input,
+            )
+            .await
         };
 
         // Drain Session-scoped taints (from `taint(label, session)` /
