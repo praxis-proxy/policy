@@ -2330,8 +2330,12 @@ dependencies = [
  "metrics",
  "moka",
  "postcard",
+ "r2d2",
+ "redis",
+ "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "tonic-build",
  "tracing",
  "uuid",
@@ -3447,6 +3451,7 @@ dependencies = [
  "praxis-policy-plugin-audit-logger",
  "praxis-policy-plugin-pii-scanner",
  "praxis-policy-test-utils",
+ "redis",
  "serde_json",
  "tokio",
  "yaml_serde",
@@ -3666,6 +3671,17 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "r2d2"
+version = "0.8.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51de85fb3fb6524929c8a2eb85e6b6d363de4e8c48f9e2c2eac4944abc181c93"
+dependencies = [
+ "log",
+ "parking_lot",
+ "scheduled-thread-pool",
+]
 
 [[package]]
 name = "rand"
@@ -4079,6 +4095,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "scheduled-thread-pool"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cbc66816425a074528352f5789333ecff06ca41b36b0b0efdfbb29edc391a19"
+dependencies = [
+ "parking_lot",
 ]
 
 [[package]]

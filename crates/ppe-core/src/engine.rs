@@ -1231,10 +1231,8 @@ struct AnnotationKey {
 
 /// Keeps config replacement from crossing an in-progress initialization.
 ///
-/// The counter rather than a boolean preserves the barrier if two callers
-/// initialize concurrently and one returns before the other. The runtime
-/// writer serializes entering initialization with the final publication step
-/// of [`PolicyEngine::load_config`].
+/// The runtime writer serializes entering initialization with the final
+/// publication step of [`PolicyEngine::load_config`].
 struct InitializationInFlight<'a> {
     count: &'a AtomicUsize,
 }
@@ -1315,9 +1313,9 @@ pub struct PolicyEngine {
     /// the nested primitive has a boundary above it to apply the contract.
     executor_depth: AtomicUsize,
 
-    /// Whether `initialize()` has been called. Atomic so lifecycle methods
-    /// can be `&self` and the engine itself can sit behind `Arc`.
-    initialized: AtomicBool,
+    /// Present from successful initialization until shutdown completes. Each
+    /// lifecycle has its own teardown so a late waiter cannot shut down a restart.
+    teardown: arc_swap::ArcSwapOption<Teardown>,
 
     /// How many `initialize()` calls are currently past their lifecycle gate.
     /// A config load cannot publish while this is non-zero: initialization
@@ -1325,6 +1323,9 @@ pub struct PolicyEngine {
     /// replacing the document between those steps could pair one document's
     /// bindings with another document's policy.
     initializations_in_flight: AtomicUsize,
+
+    /// Shared by callers initializing the same lifecycle.
+    initialization: Mutex<Arc<tokio::sync::OnceCell<()>>>,
 
     /// Monotonic config-generation counter. Bumped every time the runtime
     /// snapshot is swapped for registry, policy, or plugin changes. External
@@ -1427,6 +1428,33 @@ pub struct PolicyEngine {
 
     /// Plugin instances built for route overrides, until they are shut down.
     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
+}
+
+#[derive(Default)]
+struct Teardown {
+    complete: tokio::sync::OnceCell<()>,
+    // Keep the original instances alive if a retry follows config replacement.
+    snapshot: std::sync::OnceLock<Arc<RuntimeSnapshot>>,
+    finished: Mutex<hashbrown::HashSet<uuid::Uuid>>,
+}
+
+impl Teardown {
+    async fn shut_down(&self, plugin: &PluginRef) -> Result<(), Box<PluginError>> {
+        let finished = || {
+            self.finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if finished().contains(&plugin.id()) {
+            return Ok(());
+        }
+
+        // Cancellation may interrupt the hook. Only a returned hook (even an
+        // error) should be skipped when another caller resumes teardown.
+        let result = plugin.plugin().shutdown().await;
+        finished().insert(plugin.id());
+        result
+    }
 }
 
 /// Fold top-level `groups:` into the internal bundle store and validate, the
@@ -2220,8 +2248,9 @@ impl PolicyEngine {
             route_request_assertions_unreachable_warned: AtomicBool::new(false),
             route_response_assertions_unreachable_warned: AtomicBool::new(false),
             executor_depth: AtomicUsize::new(0),
-            initialized: AtomicBool::new(false),
+            teardown: arc_swap::ArcSwapOption::empty(),
             initializations_in_flight: AtomicUsize::new(0),
+            initialization: Mutex::new(Arc::default()),
             generation: Arc::new(AtomicU64::new(0)),
             secrets_revision: AtomicU64::new(0),
             runtime_write: Mutex::new(()),
@@ -2646,7 +2675,7 @@ impl PolicyEngine {
         if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
             return Err(config_load_during_initialization());
         }
-        if self.initialized.load(Ordering::Acquire) || self.installed_secrets().is_some() {
+        if self.is_initialized() || self.installed_secrets().is_some() {
             let document_installed = self.load_runtime().policy_config.is_some();
             refuse_changed_secrets(
                 self.installed_secrets().as_deref(),
@@ -2696,7 +2725,7 @@ impl PolicyEngine {
         // with initialize() entering or completing while those factories ran.
         let lifecycle = if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
             Err(config_load_during_initialization())
-        } else if self.initialized.load(Ordering::Acquire) || self.installed_secrets().is_some() {
+        } else if self.is_initialized() || self.installed_secrets().is_some() {
             let document_installed = current.policy_config.is_some();
             refuse_changed_secrets(
                 self.installed_secrets().as_deref(),
@@ -2707,7 +2736,7 @@ impl PolicyEngine {
             Ok(())
         };
         let registered = lifecycle.and_then(|()| {
-            let content_key = if self.initialized.load(Ordering::Acquire) {
+            let content_key = if self.is_initialized() {
                 let empty = crate::secrets::SecretStore::empty();
                 let installed = self.installed_secrets();
                 let store = installed.as_deref().unwrap_or(&empty);
@@ -2783,8 +2812,7 @@ impl PolicyEngine {
             });
         }
         crate::config::validate_config(&policy_config)?;
-        let defer_reads =
-            key.is_none() && !self.initialized.load(Ordering::Acquire) && baseline.is_none();
+        let defer_reads = key.is_none() && !self.is_initialized() && baseline.is_none();
         let mut resolved = if defer_reads {
             None
         } else {
@@ -2806,7 +2834,7 @@ impl PolicyEngine {
             if self.generation.load(Ordering::Acquire) != seen_generation
                 || self.secrets_revision.load(Ordering::Acquire) != seen_secrets_revision
                 || !same_published_store(baseline.as_ref(), current_store.as_ref())
-                || (defer_reads && self.initialized.load(Ordering::Acquire))
+                || (defer_reads && self.is_initialized())
             {
                 return Err(config_changed_during_secret_resolution());
             }
@@ -3741,7 +3769,7 @@ impl PolicyEngine {
     ///
     /// Calls `plugin.initialize_with()` on each, handing it the host
     /// services its capabilities allow. Must be called before invoking
-    /// any hooks. Idempotent — calling twice has no effect.
+    /// any hooks. Concurrent callers share successful initialization.
     ///
     /// # Errors
     ///
@@ -3753,20 +3781,26 @@ impl PolicyEngine {
     ///
     /// [`PluginError::Crypto`]: crate::error::PluginError::Crypto
     pub async fn initialize(&self) -> Result<(), Box<PluginError>> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        let initialization = Arc::clone(&self.lock_initialization());
+        initialization
+            .get_or_try_init(|| self.initialize_lifecycle())
+            .await
+            .map(|_| ())
+    }
 
+    fn lock_initialization(&self) -> std::sync::MutexGuard<'_, Arc<tokio::sync::OnceCell<()>>> {
+        self.initialization
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn initialize_lifecycle(&self) -> Result<(), Box<PluginError>> {
         // Serialize this transition with load_config's final publication
         // check. Once the writer is released, config loads are refused until
         // this guard drops, so every later initialization step sees one
         // document and its matching secret declarations.
         let _initialization = {
             let writer = self.lock_runtime_writer();
-            if self.initialized.load(Ordering::Acquire) {
-                drop(writer);
-                return Ok(());
-            }
             self.initializations_in_flight
                 .fetch_add(1, Ordering::AcqRel);
             drop(writer);
@@ -3900,7 +3934,7 @@ impl PolicyEngine {
             Err(e) => error!("effect log recovery failed at startup: {e}"),
         }
 
-        self.initialized.store(true, Ordering::Release);
+        self.teardown.store(Some(Arc::default()));
         info!("PolicyEngine initialized successfully");
         Ok(())
     }
@@ -3914,11 +3948,22 @@ impl PolicyEngine {
     /// no further `register_*` / `invoke_*` should be called. New
     /// fire-and-forget tasks spawned after `close()` will not be tracked
     /// (the `TaskTracker` is single-shot by design).
+    ///
+    /// Overlapping calls share one teardown. If a call is cancelled, the
+    /// next caller retries any interrupted hook and skips completed hooks.
+    /// A plugin being shut down must not await this method on the same engine.
     pub async fn shutdown(&self) {
-        if !self.initialized.load(Ordering::Acquire) {
+        let Some(teardown) = self.teardown.load_full() else {
             return;
-        }
+        };
 
+        teardown
+            .complete
+            .get_or_init(|| self.shut_down(&teardown))
+            .await;
+    }
+
+    async fn shut_down(&self, teardown: &Teardown) {
         info!("Shutting down PolicyEngine");
 
         // Drain in-flight fire-and-forget tasks BEFORE tearing down
@@ -3930,19 +3975,16 @@ impl PolicyEngine {
         self.task_tracker.close();
         self.task_tracker.wait().await;
 
-        let snapshot = self.load_runtime();
+        let snapshot = teardown.snapshot.get_or_init(|| self.load_runtime());
         for name in snapshot.registry.plugin_names() {
-            if let Some(plugin_ref) = snapshot.registry.get(&name) {
-                let plugin = plugin_ref.plugin().clone();
-
-                if let Err(e) = plugin.shutdown().await {
-                    error!("Error shutting down plugin '{}': {}", name, e);
-                    // Continue — don't let one plugin's failure block others
-                }
+            if let Some(plugin_ref) = snapshot.registry.get(&name)
+                && let Err(e) = teardown.shut_down(&plugin_ref).await
+            {
+                error!("Error shutting down plugin '{}': {}", name, e);
             }
         }
         for (site, instance) in snapshot.step_overrides.iter() {
-            if let Err(e) = instance.plugin_ref.plugin().shutdown().await {
+            if let Err(e) = teardown.shut_down(&instance.plugin_ref).await {
                 error!(
                     "Error shutting down a {} override of '{}': {}",
                     site.block,
@@ -3966,7 +4008,13 @@ impl PolicyEngine {
         self.mutate_runtime(|_| ());
         self.clear_routing_cache();
 
-        self.initialized.store(false, Ordering::Release);
+        {
+            // Publish a fresh initialization cell together with the end of
+            // teardown. Existing callers keep their original lifecycle's cell.
+            let mut initialization = self.lock_initialization();
+            self.teardown.store(None);
+            *initialization = Arc::default();
+        }
         info!("PolicyEngine shutdown complete");
     }
 
@@ -6429,7 +6477,7 @@ impl PolicyEngine {
 
     /// Whether the engine has been initialized.
     pub fn is_initialized(&self) -> bool {
-        self.initialized.load(Ordering::Acquire)
+        self.teardown.load().is_some()
     }
 
     /// Unregister a plugin by name.
@@ -17822,6 +17870,123 @@ mod rate_limit_dispatch_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const SHUTDOWN_OVERRIDES: &str = "routes:
+  - tool: t
+    rate_limits:
+      - { name: user-a, config: { tag: a } }
+      - { name: user-b, config: { tag: b } }
+";
+
+    #[tokio::test]
+    async fn overlapping_initializers_cannot_replace_teardown() {
+        for wait_during_shutdown in [true, false] {
+            let (engine, probe) = limiter_engine_unloaded();
+            engine
+                .load_config(
+                    config::parse_config(&format!("{LIMITERS}{SHUTDOWN_OVERRIDES}")).unwrap(),
+                )
+                .unwrap();
+            probe.pause_initialize.store(true, Ordering::Release);
+            probe.pause_at.store(1, Ordering::Release);
+            let mut first = std::pin::pin!(engine.initialize());
+            let mut second = std::pin::pin!(engine.initialize());
+
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(probe.inits.load(Ordering::Acquire), 1);
+
+            probe.resume_initialize.notify_one();
+            first.await.unwrap();
+            let mut shutdown = std::pin::pin!(engine.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            if wait_during_shutdown {
+                second.as_mut().await.unwrap();
+            }
+
+            tokio::join!(shutdown, engine.shutdown());
+            if !wait_during_shutdown {
+                second.await.unwrap();
+            }
+
+            assert_eq!(probe.inits.load(Ordering::Acquire), 6);
+            assert_eq!(probe.shutdowns.load(Ordering::Acquire), 6);
+            assert!(!engine.is_initialized());
+            engine.initialize().await.unwrap();
+            engine.shutdown().await;
+            assert_eq!(probe.inits.load(Ordering::Acquire), 12);
+            assert_eq!(probe.shutdowns.load(Ordering::Acquire), 12);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_override_shutdown_retries_original_instances_after_reload() {
+        use futures::FutureExt as _;
+
+        let yaml = format!("{LIMITERS}{SHUTDOWN_OVERRIDES}");
+        let (engine, probe) = limiter_engine(&yaml).await;
+        probe.pause_at.store(6, Ordering::Release);
+
+        assert!(engine.shutdown().now_or_never().is_none());
+        assert_eq!(probe.shutdowns.load(Ordering::Acquire), 6);
+        let replacement_probe = Probe::default();
+        engine.register_factory(
+            "test/replacement",
+            Box::new(LimiterFactory(replacement_probe.clone())),
+        );
+        let replacement = yaml
+            .replace(KIND, "test/replacement")
+            .replace("edge-", "replacement-edge-")
+            .replace("user-", "replacement-user-");
+        engine
+            .load_config(config::parse_config(&replacement).unwrap())
+            .unwrap();
+        assert_eq!(replacement_probe.built.load(Ordering::Acquire), 6);
+
+        engine.shutdown().await;
+
+        assert_eq!(
+            probe.shutdowns.load(Ordering::Acquire),
+            7,
+            "only the interrupted instance from the original config should retry"
+        );
+        assert_eq!(replacement_probe.shutdowns.load(Ordering::Acquire), 0);
+        assert!(!engine.is_initialized());
+    }
+
+    #[tokio::test]
+    async fn overlapping_shutdowns_call_each_plugin_and_override_once() {
+        for pause_at in [2, 6] {
+            let (engine, probe) = limiter_engine(&format!("{LIMITERS}{SHUTDOWN_OVERRIDES}")).await;
+            probe.pause_at.store(pause_at, Ordering::Release);
+
+            tokio::join!(engine.shutdown(), engine.shutdown());
+
+            assert_eq!(probe.shutdowns.load(Ordering::Acquire), 6);
+            assert!(!engine.is_initialized());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_retries_only_unfinished_plugins_and_overrides() {
+        use futures::FutureExt as _;
+
+        for pause_at in [2, 6] {
+            let (engine, probe) = limiter_engine(&format!("{LIMITERS}{SHUTDOWN_OVERRIDES}")).await;
+            probe.pause_at.store(pause_at, Ordering::Release);
+
+            assert!(engine.shutdown().now_or_never().is_none());
+            assert_eq!(probe.shutdowns.load(Ordering::Acquire), pause_at);
+            engine.shutdown().await;
+
+            assert_eq!(
+                probe.shutdowns.load(Ordering::Acquire),
+                7,
+                "only the interrupted hook retries"
+            );
+            assert!(!engine.is_initialized());
+        }
+    }
+
     #[tokio::test]
     async fn override_instances_are_shut_down_with_the_engine() {
         let (engine, probe) = limiter_engine(&format!(
@@ -17987,6 +18152,9 @@ mod rate_limit_dispatch_tests {
         built: AtomicUsize,
         inits: AtomicUsize,
         shutdowns: AtomicUsize,
+        pause_at: AtomicUsize,
+        pause_initialize: AtomicBool,
+        resume_initialize: tokio::sync::Notify,
     }
 
     impl std::ops::Deref for Probe {
@@ -18024,6 +18192,7 @@ mod rate_limit_dispatch_tests {
         cfg: PluginConfig,
         probe: Probe,
         count: AtomicU64,
+        shut_down: AtomicBool,
     }
 
     impl Limiter {
@@ -18032,6 +18201,7 @@ mod rate_limit_dispatch_tests {
                 cfg,
                 probe: probe.clone(),
                 count: AtomicU64::new(0),
+                shut_down: AtomicBool::new(false),
             }
         }
 
@@ -18053,7 +18223,11 @@ mod rate_limit_dispatch_tests {
             if self.setting("fail_init") == Some(&serde_json::Value::Bool(true)) {
                 return Err(config_error(INIT_FAILURE.to_owned()));
             }
+            self.shut_down.store(false, Ordering::Release);
             self.probe.inits.fetch_add(1, Ordering::AcqRel);
+            if self.probe.pause_initialize.swap(false, Ordering::AcqRel) {
+                self.probe.resume_initialize.notified().await;
+            }
             if let Some(name) = self
                 .setting("read_secret")
                 .and_then(serde_json::Value::as_str)
@@ -18077,7 +18251,14 @@ mod rate_limit_dispatch_tests {
         }
 
         async fn shutdown(&self) -> Result<(), Box<PluginError>> {
-            self.probe.shutdowns.fetch_add(1, Ordering::AcqRel);
+            let entry = self.probe.shutdowns.fetch_add(1, Ordering::AcqRel) + 1;
+            if entry == self.probe.pause_at.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !self.shut_down.swap(true, Ordering::AcqRel),
+                "duplicate shutdown"
+            );
             Ok(())
         }
     }

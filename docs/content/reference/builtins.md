@@ -24,7 +24,7 @@ name it by `kind`.
 | `valkey` | session store | `valkey` | Persist Session Taint labels across processes. CIBA can use the same server for approvals. See [Session Taint](../apl/tainting.md). |
 | `vault` | secret provider | `secrets-vault` | Resolve `secret:` references from Vault KV v2. Not auto-registered: it needs an `HttpTransport` the host supplies. |
 | `quota` | policy plugin | `experimental-quota` | Enforce a per-principal token budget through Limitador. Experimental and excluded from `builtins`. |
-| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` | Count requests at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, or token usage at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`, listed under `rate_limits:`, and deny with 429. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
+| `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` or `experimental-ratelimit-redis` | Count requests with in-memory counters (default) or shared Redis counters at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, listed under `rate_limits:`, and deny with 429. Token accounting uses either store at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
 
 The default session store is in-process memory. It needs no feature and
 no `kind`, but labels in it do not survive a reload or reach a second
@@ -86,7 +86,8 @@ praxis-policy = { version = "0.8.0", features = ["jwt", "cedar"] }
 | `valkey` | the Valkey session store, and the redis and TLS stack it carries |
 | `secrets-vault` | the Vault KV v2 secret provider. Not auto-registered: it needs an `HttpTransport` the host supplies |
 | `experimental-quota` | the opt-in Limitador-backed token quota plugin; excluded from `builtins` |
-| `experimental-ratelimit` | the opt-in in-process Limitador request rate limit plugin for the rate-limit hooks; excluded from `builtins` |
+| `experimental-ratelimit` | the opt-in Limitador request rate limiter with in-memory counters; excluded from `builtins` |
+| `experimental-ratelimit-redis` | includes `experimental-ratelimit` and enables `storage: redis` with a host-provided connection provider |
 | `http-hyper` | a default outbound HTTP transport, off by default |
 
 The default build is the engine alone, so a host that needs only the
