@@ -209,7 +209,7 @@ impl RateLimit {
         let accounting = typed
             .accounting()
             .map_err(|message| config_error(name, message))?;
-        let namespace: Namespace = typed.namespace.into();
+        let namespace: Namespace = typed.limiter_namespace().into();
         let mut limits = Vec::with_capacity(typed.limits.len());
         let mut computed_rules = Vec::new();
         let mut referenced = BTreeSet::new();

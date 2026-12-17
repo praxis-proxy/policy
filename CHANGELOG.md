@@ -45,7 +45,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `storage: memory`. To share request or token counters across engines, enable the
   `experimental-ratelimit-redis` feature, register the host's provider with
   `RateLimitFactory::with_redis_provider`, and configure `storage: redis`
-  with the `check_persistent_ratelimit` capability.
+  with the `check_persistent_ratelimit` capability. Request and token
+  budgets in one namespace keep separate counters, and a Redis namespace
+  must not contain `#`.
 
 - **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
   cache a Bearer token over HTTPS, and a source `401` retires the token and

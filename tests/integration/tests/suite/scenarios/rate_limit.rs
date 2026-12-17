@@ -449,6 +449,56 @@ routes:
         );
     }
 
+    pub(crate) async fn keeps_request_and_token_counters_apart(url: String) {
+        let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+        let yaml = format!(
+            "plugins:
+  - name: requests
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      limits: [{{max: 1, seconds: 600}}]
+  - name: tokens
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      unit: tokens
+      missing_usage_charge: 1
+      limits: [{{max: 1, seconds: 600}}]
+routes:
+  - llm: '*'
+    rate_limits: [requests, tokens]"
+        );
+        let client = redis::Client::open(url).expect("valid test endpoint");
+        let engine = load_engine(
+            &yaml,
+            Arc::new(client.get_connection_manager().await.expect("provider")),
+        )
+        .await;
+
+        let first = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert!(
+            first.continue_processing,
+            "the request charge must not use up the token budget with equal rules: {:?}",
+            first.violation
+        );
+        let second = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        let violation = second
+            .violation
+            .expect("the second request exceeds the request budget");
+        assert_eq!(
+            violation.plugin_name.as_deref(),
+            Some("requests"),
+            "the request limiter, not the token limiter, denies"
+        );
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
