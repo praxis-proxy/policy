@@ -343,7 +343,9 @@ them contribute handlers or capabilities; retain the existing HTTP
 route evaluation. An explicit `match:` on an `http:` route is a
 load error. Guard the payload family before accessing a message or
 entering the match loop, so a global content policy does not break
-HTTP requests.
+HTTP requests. Until match entries are evaluated, `evaluate_pre` and
+`evaluate_post` deny a route that still carries them. HTTP must drop
+inherited entries before those calls.
 
 ### Interaction with entity routes
 
@@ -651,10 +653,10 @@ exact bug this feature exists to fix.
 - `CmfPluginInvoker` grows the per-part dispatch mode.
   `PluginInvocation::Field` carries the content index, and so does
   `PluginInvocation::Step` when `run()` comes from a match entry.
-- `visitor.rs` parses `match:` from YAML config. The `match:` key
-  must be extracted from the route block before calling
-  `compile_policy_block_value`, which does not recognize it. The
-  same key is legal on `global`, `default`, and tag blocks.
+- `RouteYaml` accepts `match:`, and `compile_policy_block_value`
+  compiles it into `CompiledRoute.matches`. The visitor does not
+  extract the key before compiling. The same key is legal on
+  `global`, `default`, and tag blocks.
 - Per-view projection functions in `message_projection.rs`.
 - Reuse `record_field_write` / `apply_written_paths` per index and
   extend `ResultIdentity` to select that index. Publish route writes
@@ -900,8 +902,8 @@ Unit tests:
   can be changed on Post, while no-match phase gating is unchanged.
 - `apply_layer` appends match entries, global first.
 - A complete YAML route with `match:` loads and stores its entries
-  in `CompiledRoute.matches`; the visitor removes `match:` before
-  compiling the remaining policy block.
+  in `CompiledRoute.matches`. `compile_policy_block_value` accepts
+  the key. The visitor does not remove it first.
 
 Integration tests:
 
@@ -970,7 +972,7 @@ Backward compatibility tests:
 | 1 | Should `match:` support `authorization:` / `deny` inside entries? | Yes. Same `pre_invocation` / `post_invocation` shape as a route. A deny in any entry denies the message. Decisions combine deny-overrides. | Decided |
 | 2 | Should taint inside a match entry scope to the part or the message? | Message. Taint is allowed in a match entry and accumulates on the message. | Decided |
 | 3 | Should `match:` support `parallel:` blocks? | No for v1 — complexity without clear benefit. | Proposed |
-| 4 | Glob syntax for `name` — same as route selectors? | Yes, validate the pattern at load and use the same glob syntax. | Proposed |
+| 4 | Glob syntax for `name` — same as route selectors? | Yes, validate the pattern at load and use the same glob syntax. Reuse `ppe_core::config::Pattern` (wildmatch). Do not add a second glob. The matcher and this check are PR 2. | Proposed |
 | 5 | Should `index` be 0-based or 1-based? | 0-based, matching Rust/JSON convention. It is the position in `message.content`. | Decided |
 | 6 | How does `args:` target a tool call produced in an LLM output? | By content type. A `tool_call` runs `args:` wherever it appears, including in an LLM response. A `tool_result` runs `result:`. | Decided |
 | 7 | Does v1 address messages inside `PromptResult.messages`? | No. [Issue #419] tracks the nested address, evaluation model, implementation, and host serialization contract. #76 stays open for its implementation criteria. | Deferred |
@@ -981,11 +983,15 @@ Backward compatibility tests:
 ### Suggested PR breakdown
 
 1. **PR 1 — Data structures**: `MatchEntry`, `CompiledRoute.matches`,
-   `apply_layer` append, `declared_phases()`, `ViewMatcher` logic,
-   `evaluate_field_rules`, load errors for a match-entry `""` /
-   `delegate` / `restrict` / `require_approval`, envelope checks,
-   unit tests.
-2. **PR 2 — Runtime**: per-view projection, the match loop in
+   `apply_layer` append, `declared_phases()`, load errors for a
+   match-entry `""` / `delegate` / `restrict` / `require_approval`,
+   envelope checks, unit tests. `evaluate_field_rules` and the
+   matcher / `name` glob validation are not in this PR.
+   `refuse_unenforced_match` stands in for them.
+2. **PR 2 — Runtime**: `evaluate_field_rules`, the matcher, and
+   `name` glob validation using `ppe_core::config::Pattern`
+   (wildmatch), the same syntax as route selectors. Also per-view
+   projection, the match loop in
    `AplRouteHandler`, per-view bag, per-part plugin dispatch for
    field stages and for match-entry `run()`, per-index write storage
    and replay using #305's `apply_written_paths`, and arbitrary-index
@@ -995,8 +1001,9 @@ Backward compatibility tests:
    #1583's host contract, preserving part identity,
    policy-evaluated serialization, and unsupported multi-entry
    rejection. Do not introduce a separate diff or approval commit API.
-3. **PR 3 — Config parsing**: `visitor.rs` reads `match:` from YAML
-   on route, global, default, and tag blocks, validation,
-   config-level tests.
+3. **PR 3 — Config parsing**: `visitor.rs` passes route, global,
+   default, and tag blocks to `compile_policy_block_value`, which
+   already accepts `match:`. It does not extract the key first.
+   Validation and config-level tests.
 4. **PR 4 — E2E tests + docs**: integration tests, backward-compat
    tests, DSL spec update.
