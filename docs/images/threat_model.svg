@@ -51,7 +51,7 @@
   <text x="1345" y="208" font-size="24" fill="#161616" text-anchor="middle">tools &#183; backends</text>
 
   <rect x="1200" y="260" width="290" height="70" rx="10" fill="#f0f0f0"/>
-  <text x="1345" y="303" font-size="24" fill="#161616" text-anchor="middle">other agents (A2A)</text>
+  <text x="1345" y="303" font-size="24" fill="#161616" text-anchor="middle">other agents</text>
 
   <rect x="1200" y="355" width="290" height="90" rx="10" fill="#f0f0f0"/>
   <text x="1345" y="392" font-size="24" fill="#161616" text-anchor="middle">prompts &#183; resources</text>

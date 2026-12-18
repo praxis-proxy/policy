@@ -61,8 +61,8 @@ Enforcement is three concerns, separated cleanly:
 | Common Message Format (CMF) | What APL evaluates: a protocol-agnostic envelope carrying identity, labels, delegation, and content. |
 | Pipeline (hooks, plugins, execution) | How effects run. The mechanism that executes a policy's effects at the boundary. |
 
-APL leads. CMF gives policy a uniform thing to evaluate across tools, A2A
-methods, inference, prompts, and resources. The pipeline is the supporting
+APL leads. CMF gives policy a uniform thing to evaluate across tools,
+inference, prompts, resources, and HTTP requests. The pipeline is the supporting
 execution layer: it is what lets a policy effect call a PDP, mint a token, scan
 for PII, or write an audit record. You reach for it when you extend the set of
 effects available to policy, not when you write policy.
