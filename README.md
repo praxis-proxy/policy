@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![crates.io](https://img.shields.io/crates/v/praxis-policy.svg)](https://crates.io/crates/praxis-policy)
 [![docs.rs](https://img.shields.io/docsrs/praxis-policy)](https://docs.rs/praxis-policy)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue.svg)](rust-toolchain.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue.svg)](.github/workflows/msrv.yaml)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy?ref=badge_shield)
 
 A policy enforcement runtime covering both standard policy use cases as well as AI inference and agents. It decides who may call which tool, what data comes back, and where that data is allowed to go next.
@@ -85,7 +85,7 @@ Without `builtins`, you get the engine alone and no extensions compiled in. Name
 
 For the FIPS profile, disable defaults and select `fips`, optionally with `api-key` and `jwt-openssl-fips`; the host should require `crypto_capability_report().fips_profile_is_safe()` before serving. `PolicyEngine::initialize()` checks that the shared SHA-256 backend works. This profile rejects keyed content provenance, which requires HMAC; unkeyed content provenance remains available through SHA-256. See [FIPS](docs/content/guides/fips.md).
 
-The crates are versioned together and released together, so a single `0.9.0` requirement covers the set. Requires Rust 1.92 or newer.
+The crates are versioned together and released together, so a single `0.9.0` requirement covers the set. Policy requires Rust 1.92 or newer, as checked by the MSRV workflow. [The development toolchain pin](rust-toolchain.toml) also selects the compiler for CI's stable jobs and releases.
 
 ## Documentation
 

@@ -14,7 +14,7 @@
 //! Conditions run before identity is resolved, so they may read only the HTTP
 //! request attributes [`condition_key_allowed`] names. An APL condition is
 //! checked against them here and evaluated with
-//! [`evaluate_condition`](crate::evaluate_condition), which never lets `&`,
+//! [`evaluate_condition`], which never lets `&`,
 //! `|` or `!` hide an error. A decision point checks and evaluates its own
 //! conditions, so this module passes them through as written.
 //!
