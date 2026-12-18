@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 -->
 
-<i>Policy Engine enforcement for Praxis.</i>
+<i>Policy enforcement for AI agents.</i>
 
 [![CI](https://github.com/praxis-proxy/policy/actions/workflows/ci.yml/badge.svg)](https://github.com/praxis-proxy/policy/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
@@ -11,9 +11,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.92-blue.svg)](rust-toolchain.toml)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy?ref=badge_shield)
 
-Policy engine for [Praxis](https://github.com/praxis-proxy/praxis), covering both standard policy use cases as well as AI inference and agents.
-
-A typed, phased plugin runtime and policy evaluator for agent traffic. It decides who may call which tool, what data comes back, and where that data is allowed to go next.
+A policy enforcement runtime for AI agents, built for [Praxis](https://github.com/praxis-proxy/praxis). It decides who may call which tool, what data comes back, and where that data is allowed to go next, and covers standard HTTP policy as well as AI inference and agent traffic.
 
 ![Agent traffic passes through PPE, which reads verified identity from an IdP and labels from a session store, applies policy, effects and plugins, then forwards or blocks the call to tools, agents, models and resources.](docs/images/ppe_overview.svg)
 
