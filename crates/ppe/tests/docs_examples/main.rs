@@ -39,7 +39,7 @@
 // PDPs, and `basic_recipe.rs` sends a Basic credential through the block
 // marked `<!-- evaluate: basic-htpasswd -->`. `cel_condition.rs` loads the block
 // marked `<!-- evaluate: cel-authentication-condition -->` with its plugins
-// built. None of these markers changes how this file validates the block.
+// built, and `readme.rs` does the same for the README's example. None of these markers changes how this file validates the block.
 
 #![allow(
     missing_docs,
@@ -65,6 +65,8 @@ mod basic_recipe;
 mod cel_condition;
 #[cfg(all(feature = "opa", feature = "cel"))]
 mod llm_request;
+#[cfg(feature = "jwt")]
+mod readme;
 
 /// Indent every non-empty line of a block by `spaces`, so it can be spliced
 /// into a document at depth.
