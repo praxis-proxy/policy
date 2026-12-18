@@ -67,7 +67,7 @@ Runnable end-to-end [demos](https://github.com/praxis-proxy/demos) with Praxis:
 | Demo | Shows |
 |------|-------|
 | [MCP access control](https://github.com/praxis-proxy/demos/tree/main/demos/policy-engine) | Identity-aware enforcement on MCP tools, prompts and resources with Cedar, CEL or OPA: delegation, human approval, redaction, PII blocking and Session Taint |
-| [Provider credential injection](https://github.com/praxis-proxy/demos/tree/main/demos/policy-credential-injection) | Each caller's entitled provider key bound to the request after routing, with every unclear case refused and no default-key fallback |
+| [LLM provider credential injection](https://github.com/praxis-proxy/demos/tree/main/demos/policy-credential-injection) | Each caller's entitled LLM provider key bound to the request after routing, with every unclear case refused and no default-key fallback |
 | [Signed audit trail](https://github.com/praxis-proxy/demos/tree/main/demos/policy-engine-audit) | Every decision as a signed, hash-chained OCSF record, receipted by an append-only ledger |
 | [Decisions on external metadata](https://github.com/praxis-proxy/demos/tree/main/demos/policy-metadata) | Decisions on live facts fetched with `metadata/http`, with caching and fail-closed behavior |
 | [Vault credential delegation](https://github.com/praxis-proxy/demos/tree/main/demos/ppe-vault-delegation) | Per-user GitHub credentials delegated from Vault |
