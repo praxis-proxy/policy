@@ -59,9 +59,8 @@ base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 # The backend comes from the builtins `jwt` feature that `suite` enables.
 jsonwebtoken = { workspace = true, optional = true }
-# Pinned to 0.8 for rsa 0.9's rand_core; see `crates/builtins/Cargo.toml`.
 rand = { workspace = true, optional = true }
-rsa = { workspace = true, optional = true, features = ["pem"] }
+rsa = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

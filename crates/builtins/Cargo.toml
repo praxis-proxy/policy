@@ -221,9 +221,9 @@ limitador = { workspace = true, optional = true }
 
 # `jsonwebtoken` parses tokens, selects JWKS keys and validates claims. Since
 # v10 the crypto backend is a separate choice, and with none selected it panics
-# at first verify. The `jwt` feature selects `aws_lc_rs`: `rust_crypto` would
-# pull the pure-Rust `rsa` crate, which carries RUSTSEC-2023-0071 (Marvin)
-# with no fixed release, into every consumer's runtime tree.
+# at first verify. The `jwt` feature selects `aws_lc_rs`, so the pure-Rust
+# `rsa` crate that `rust_crypto` pulls in stays out of every consumer's
+# runtime tree.
 # `jwt-openssl-fips` selects neither and installs Policy's OpenSSL provider.
 # This is the only place a backend is chosen, so no dev-dependency can pull
 # AWS-LC into a FIPS build through feature unification.
@@ -441,20 +441,15 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 
 # RSA keypair + JWK fixtures for the JWT tests. `rsa` generates keypairs;
-# `pkcs8` encodes them in the PEM format jsonwebtoken accepts.
-rsa = { workspace = true, features = ["pem"] }
+# `pkcs8` encodes them in the PEM format jsonwebtoken accepts. `pkcs1v15`
+# gives the FIPS suite's oracle `Pkcs1v15Sign` for RS256 tokens.
+rsa = { workspace = true, features = ["pkcs1v15"] }
 
 # P-256 keys for the DPoP tests, derived from fixed scalars at test time so no
 # private key is checked in. Already in the lockfile via the OCSF reference sink.
 p256 = { workspace = true }
 
-# rsa 0.9's `RsaPrivateKey::new(&mut rng, bits)` takes an rng
-# implementing `rand_core::CryptoRngCore` — `rand::thread_rng()`
-# satisfies that. Pinned to 0.8: rsa 0.9 (latest stable) depends on
-# rand_core 0.6, and every later rand tracks a rand_core that no longer
-# implements it (0.9 -> rand_core 0.9, 0.10 -> rand_core 0.10). rsa 0.10
-# is the fix and is still pre-release, so this stays until it ships;
-# `dependabot.yml` ignores rand majors for the same reason.
+# Randomness for RSA key generation in the JWT tests.
 rand = { workspace = true }
 
 # Spins a real `valkey/valkey` container for the session-store integration

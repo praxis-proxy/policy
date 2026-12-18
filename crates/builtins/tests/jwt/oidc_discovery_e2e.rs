@@ -26,7 +26,7 @@ use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
 use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::traits::PublicKeyParts as _;
 use serde_json::{Value, json};
@@ -605,8 +605,8 @@ fn jwks(kids: &[&str]) -> String {
         .map(|kid| {
             json!({
                 "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
-                "n": b64.encode(public.n().to_bytes_be()),
-                "e": b64.encode(public.e().to_bytes_be()),
+                "n": b64.encode(public.n().to_be_bytes_trimmed_vartime()),
+                "e": b64.encode(public.e().to_be_bytes_trimmed_vartime()),
             })
         })
         .collect();
