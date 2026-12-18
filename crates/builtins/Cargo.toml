@@ -119,7 +119,7 @@ oauth-introspection = ["_engine-core", "_plugins", "_actor_chain", "dep:base64",
 experimental-quota = ["_engine-core", "_plugins"]
 # Experimental budget admission: reads the Metering Service's precomputed
 # admission flags. Not covered by semver.
-experimental-budget = ["_engine-core", "_plugins"]
+experimental-budget = ["_engine-core", "_engine-apl-cmf", "_plugins"]
 # Embedded request limiter. The PoC uses only Limitador's in-memory store.
 experimental-ratelimit = [
   "_engine-core",

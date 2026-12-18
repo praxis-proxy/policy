@@ -16,7 +16,7 @@ CARGO ?= cargo
 WORKSPACE_TEST_FEATURES := \
 	praxis-policy-core/crypto-rustcrypto,praxis-policy-apl-cmf/crypto-rustcrypto,praxis-policy-apl-runtime/crypto-rustcrypto \
 	praxis-policy-builtins/crypto-rustcrypto,praxis-policy-builtins/jwt,praxis-policy-builtins/api-key,praxis-policy-builtins/basic,praxis-policy-builtins/kubernetes-token-review,praxis-policy-builtins/metadata-http,praxis-policy-builtins/oauth,praxis-policy-builtins/delegator-vault,praxis-policy-builtins/elicitation-ciba,praxis-policy-builtins/oauth-introspection,praxis-policy-builtins/experimental-budget,praxis-policy-builtins/experimental-quota,praxis-policy-builtins/experimental-ratelimit,praxis-policy-builtins/cedar,praxis-policy-builtins/cel,praxis-policy-builtins/kubernetes-sar,praxis-policy-builtins/opa,praxis-policy-builtins/valkey,praxis-policy-builtins/secrets-vault \
-	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit-redis \
+	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-budget,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit-redis \
 	ppe-benches/dhat-heap \
 	praxis-policy-test-utils/experimental-ratelimit \
 	praxis-policy-tests-integration/experimental-ratelimit-redis,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit \
