@@ -417,7 +417,33 @@ fn resolve_contract_route<'a>(
     )
 }
 
-/// The `http:` route a request's path, method and scope select.
+/// The `http:` route a generic HTTP request matches before its plugins run.
+///
+/// A post-hook revocation check keeps to this route, or to none when the
+/// request matched none: a plugin on the hook can rewrite the headers a route
+/// selects on, and re-matching on what it left would run another route's
+/// checkers, or none.
+fn http_route_pin(
+    snapshot: &RuntimeSnapshot,
+    extensions: &Extensions,
+) -> Option<crate::credential_plan::RoutePin> {
+    let policy_config = snapshot
+        .policy_config
+        .as_ref()
+        .filter(|config| config.dispatch_mode().is_policy())?;
+    let entity_type = extensions.meta.as_deref()?.entity_type.as_deref()?;
+    if entity_type != ENTITY_HTTP {
+        return None;
+    }
+    // Without a readable path nothing was matched, so there is nothing to keep.
+    match_path(extensions)?;
+    match resolve_http_route(policy_config, extensions) {
+        Some(matched) => crate::credential_plan::RoutePin::from_matched(snapshot, &matched),
+        None => Some(crate::credential_plan::RoutePin::no_route()),
+    }
+}
+
+/// The `http:` route a request's path, method, headers, and scope select.
 fn resolve_http_route<'a>(
     policy_config: &'a PolicyConfig,
     extensions: &Extensions,
@@ -427,10 +453,13 @@ fn resolve_http_route<'a>(
         .http
         .as_deref()
         .and_then(|http| http.method.as_deref());
+    let headers = extensions.http.as_deref().map(|http| &http.request_headers);
     let request_scope = extensions.meta.as_deref().and_then(|m| m.scope.as_deref());
     config::resolve_route(
         policy_config,
-        config::RouteQuery::http(path, method).with_scope(request_scope),
+        config::RouteQuery::http(path, method)
+            .with_headers(headers)
+            .with_scope(request_scope),
     )
 }
 
@@ -1041,7 +1070,7 @@ pub(crate) struct RuntimeSnapshot {
     factory_context: crate::factory::FactoryContext,
 
     /// Parsed PPE config (when loaded from file). Used for route resolution.
-    policy_config: Option<PolicyConfig>,
+    pub(crate) policy_config: Option<PolicyConfig>,
 
     /// The decision points of the load that built this snapshot: the host's
     /// resolvers and the `global.pdp[]` set. Committed with the routes that
@@ -1452,6 +1481,7 @@ fn normalize_and_validate(
     has_visitor: bool,
 ) -> Result<PolicyConfig, Box<PluginError>> {
     crate::config::fold_groups_into_bundles(&mut config);
+    crate::config::name_header_routes(&mut config);
     crate::config::validate_config(&config)?;
     // After the fold, so the bundle walk sees top-level `groups:` in the store
     // every resolver reads. All three load entry points share this function,
@@ -4053,6 +4083,28 @@ impl PolicyEngine {
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
     ) -> (PipelineResult, BackgroundTasks) {
+        self.dispatch_with_route_pin(
+            snapshot,
+            executor,
+            hook_name,
+            payload,
+            extensions,
+            context_table,
+            None,
+        )
+        .await
+    }
+
+    async fn dispatch_with_route_pin(
+        &self,
+        snapshot: &Arc<RuntimeSnapshot>,
+        executor: &crate::executor::Invocation<'_>,
+        hook_name: &str,
+        payload: Box<dyn PluginPayload>,
+        extensions: Extensions,
+        context_table: Option<PluginContextTable>,
+        route_pin: Option<&crate::credential_plan::RoutePin>,
+    ) -> (PipelineResult, BackgroundTasks) {
         let mut context_table =
             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
         // Gated on the snapshot, not left to the revocation dispatch to find
@@ -4069,7 +4121,14 @@ impl PolicyEngine {
         let refused_before = match check_before {
             Some(check_point) => {
                 let (violation, table) = self
-                    .check_revocation(snapshot, executor, &extensions, check_point, context_table)
+                    .check_revocation(
+                        snapshot,
+                        executor,
+                        &extensions,
+                        check_point,
+                        context_table,
+                        route_pin,
+                    )
                     .await;
                 context_table = table;
                 violation
@@ -4077,7 +4136,12 @@ impl PolicyEngine {
             None => None,
         };
         if let Some(violation) = refused_before {
-            let matched = resolve_contract_route(snapshot, &extensions);
+            let matched = match route_pin {
+                Some(pin) => pin
+                    .resolve(snapshot)
+                    .and_then(crate::credential_plan::PinnedMatch::into_route),
+                None => resolve_contract_route(snapshot, &extensions),
+            };
             return (
                 self.finish(
                     snapshot,
@@ -4096,6 +4160,11 @@ impl PolicyEngine {
             );
         }
 
+        let http_pin = match (check_after, route_pin) {
+            (Some(_), None) => http_route_pin(snapshot, &extensions),
+            _ => None,
+        };
+
         let Dispatched {
             mut result,
             tasks,
@@ -4109,6 +4178,7 @@ impl PolicyEngine {
                 payload,
                 extensions,
                 context_table,
+                route_pin,
             )
             .await;
 
@@ -4119,8 +4189,20 @@ impl PolicyEngine {
             && let Some(extensions) = result.modified_extensions.as_ref()
         {
             let table = std::mem::take(&mut result.context_table);
+            let post_check_route_pin = route_pin.cloned().or(http_pin).or_else(|| {
+                matched.as_ref().and_then(|matched| {
+                    crate::credential_plan::RoutePin::from_matched(snapshot, matched)
+                })
+            });
             let (violation, table) = self
-                .check_revocation(snapshot, executor, extensions, check_point, Some(table))
+                .check_revocation(
+                    snapshot,
+                    executor,
+                    extensions,
+                    check_point,
+                    Some(table),
+                    post_check_route_pin.as_ref(),
+                )
                 .await;
             result.context_table = table.unwrap_or_default();
             if let Some(violation) = violation {
@@ -4164,6 +4246,7 @@ impl PolicyEngine {
         extensions: &Extensions,
         check_point: crate::revocation::CheckPoint,
         context_table: Option<PluginContextTable>,
+        route_pin: Option<&crate::credential_plan::RoutePin>,
     ) -> (
         Option<crate::error::PluginViolation>,
         Option<PluginContextTable>,
@@ -4172,13 +4255,14 @@ impl PolicyEngine {
             return (None, context_table);
         };
         // Boxed because the dispatch this enters is the one that called here.
-        let (mut result, _background) = Box::pin(self.dispatch(
+        let (mut result, _background) = Box::pin(self.dispatch_with_route_pin(
             snapshot,
             executor,
             crate::revocation::HOOK_REVOCATION_CHECK,
             Box::new(asked.clone()),
             extensions.clone(),
             context_table,
+            route_pin,
         ))
         .await;
         let context_table = std::mem::take(&mut result.context_table);
@@ -4199,9 +4283,28 @@ impl PolicyEngine {
         payload: Box<dyn PluginPayload>,
         extensions: Extensions,
         context_table: Option<PluginContextTable>,
+        route_pin: Option<&crate::credential_plan::RoutePin>,
     ) -> Dispatched<'snapshot> {
         let hook_type = HookType::new(hook_name);
         let hook_entries = snapshot.registry.entries_for_hook(&hook_type);
+        let pinned = match route_pin {
+            Some(pin) => match pin.resolve(snapshot) {
+                Some(matched) => Some(matched),
+                None => {
+                    return Dispatched {
+                        result: PipelineResult::denied(
+                            crate::credential_plan::unavailable(),
+                            extensions,
+                            context_table.unwrap_or_default(),
+                        ),
+                        tasks: BackgroundTasks::empty(),
+                        matched: None,
+                        refused: Some(payload),
+                    };
+                },
+            },
+            None => None,
+        };
         // No registered entries AND no route annotations → nothing to
         // do. Allow-and-pass-through. We can't short-circuit on
         // `hook_entries.is_empty()` alone, because route annotations
@@ -4217,7 +4320,10 @@ impl PolicyEngine {
             // contract written on a route holds whether or not this hook has a
             // plugin on it.
             return Dispatched {
-                matched: resolve_contract_route(snapshot, &extensions),
+                matched: match &pinned {
+                    Some(pinned) => pinned.route().cloned(),
+                    None => resolve_contract_route(snapshot, &extensions),
+                },
                 result: PipelineResult::allowed_with(
                     payload,
                     extensions,
@@ -4229,7 +4335,13 @@ impl PolicyEngine {
         }
 
         let (entries, matched) = match self
-            .filter_entries_by_route(snapshot, hook_entries, &extensions, hook_name)
+            .filter_entries_by_route(
+                snapshot,
+                hook_entries,
+                &extensions,
+                hook_name,
+                pinned.as_ref(),
+            )
             .await
         {
             Ok(resolved) => resolved,
@@ -4423,13 +4535,14 @@ impl PolicyEngine {
             let provenance = plan.snapshot.executor.capture_provenance();
             let executor = plan.snapshot.executor.for_captured_invocation(provenance);
             let (mut result, _background) = self
-                .dispatch(
+                .dispatch_with_route_pin(
                     &plan.snapshot,
                     &executor,
                     HOOK_CREDENTIAL_BIND,
                     Box::new(PlanState::request(&row, destination)),
                     plan.extensions.clone(),
                     Some(context_table),
+                    plan.route_pin.as_ref(),
                 )
                 .await;
             context_table = std::mem::take(&mut result.context_table);
@@ -4933,10 +5046,25 @@ impl PolicyEngine {
                 if let Some(credential) = contract.credential
                     && let Some(extensions) = result.modified_extensions.clone()
                 {
+                    let route_pin = match matched {
+                        Some(matched) => {
+                            let Some(route_pin) =
+                                crate::credential_plan::RoutePin::from_matched(snapshot, matched)
+                            else {
+                                return (
+                                    deny_allowed(crate::credential_plan::unavailable(), result),
+                                    None,
+                                );
+                            };
+                            Some(route_pin)
+                        },
+                        None => None,
+                    };
                     result =
                         result.with_credential_plan(crate::credential_plan::CredentialPlan::new(
                             credential,
                             extensions,
+                            route_pin,
                             Arc::clone(snapshot),
                         ));
                 }
@@ -5045,7 +5173,9 @@ impl PolicyEngine {
         entries: &[crate::registry::HookEntry],
         extensions: &Extensions,
         hook_name: &str,
+        pinned: Option<&crate::credential_plan::PinnedMatch<'snapshot>>,
     ) -> Result<(RouteEntries, Option<config::MatchedRoute<'snapshot>>), RouteResolutionError> {
+        let pinned_matched = pinned.and_then(crate::credential_plan::PinnedMatch::route);
         // A route only exists when the configuration turns routing on, so the
         // whole selector feature is behind this.
         let routing_config = snapshot
@@ -5054,7 +5184,11 @@ impl PolicyEngine {
             .filter(|config| config.dispatch_mode().is_policy());
 
         let meta = extensions.meta.as_deref();
-        let entity_type = meta.and_then(|m| m.entity_type.as_deref());
+        let pinned_entity_type = pinned_matched
+            .and_then(|matched| config::route_entity_identity(matched.route))
+            .map(|(entity_type, _)| entity_type);
+        let entity_type =
+            pinned_entity_type.or_else(|| meta.and_then(|m| m.entity_type.as_deref()));
         let request_scope = meta.and_then(|m| m.scope.as_deref());
 
         // A generic HTTP request has to be matched before anything is looked
@@ -5063,39 +5197,46 @@ impl PolicyEngine {
         // four MCP entity types arrive under the name they are known by, so
         // they need no derivation and keep resolving after the lookups below.
         let http_matched = if entity_type == Some(ENTITY_HTTP) {
-            let request_line = extensions.http.as_deref();
-            // Whatever precedes a `?`, which is the router's own input: it
-            // matches on `rewritten_path` when a rewrite filter set one and
-            // strips a query off it, and on a request URI's path otherwise,
-            // which carries no query to begin with. A host that puts one in
-            // the path anyway lands on the same route the router picks.
-            let path = match_path(extensions);
-            // Matching runs on the path exactly as it arrived, because that is
-            // the path the host's router matches on. Normalizing first would
-            // let PPE resolve a different route than the one the request is
-            // actually forwarded to.
-            //
-            // The normalizer still runs, and its `Ok` value is deliberately
-            // discarded: it is a fail-closed guard here, not the matcher. Do
-            // not wire its output back into the query below.
-            if let Err(cause) = path.map(http_path::normalize_match_path).transpose() {
-                // An unreadable path denies rather than falling through to the
-                // global policy: a path PPE cannot read is one it cannot claim
-                // to have matched the router on. Without an `http:` route
-                // nothing could have answered for the path anyway, so nothing
-                // is denied.
-                if routing_config.is_some_and(declares_http_route) {
-                    return Err(cause.into());
+            if let Some(pinned) = pinned {
+                pinned.route().cloned()
+            } else {
+                let request_line = extensions.http.as_deref();
+                // Whatever precedes a `?`, which is the router's own input: it
+                // matches on `rewritten_path` when a rewrite filter set one and
+                // strips a query off it, and on a request URI's path otherwise,
+                // which carries no query to begin with. A host that puts one in
+                // the path anyway lands on the same route the router picks.
+                let path = match_path(extensions);
+                // Matching runs on the path exactly as it arrived, because that is
+                // the path the host's router matches on. Normalizing first would
+                // let PPE resolve a different route than the one the request is
+                // actually forwarded to.
+                //
+                // The normalizer still runs, and its `Ok` value is deliberately
+                // discarded: it is a fail-closed guard here, not the matcher. Do
+                // not wire its output back into the query below.
+                if let Err(cause) = path.map(http_path::normalize_match_path).transpose() {
+                    // An unreadable path denies rather than falling through to the
+                    // global policy: a path PPE cannot read is one it cannot claim
+                    // to have matched the router on. Without an `http:` route
+                    // nothing could have answered for the path anyway, so nothing
+                    // is denied.
+                    if routing_config.is_some_and(declares_http_route) {
+                        return Err(cause.into());
+                    }
                 }
+                self.warn_once_if_route_list_is_unreachable(snapshot, hook_name, path);
+                routing_config.zip(path).and_then(|(policy_config, path)| {
+                    let method = request_line.and_then(|http| http.method.as_deref());
+                    let headers = request_line.map(|http| &http.request_headers);
+                    config::resolve_route(
+                        policy_config,
+                        config::RouteQuery::http(path, method)
+                            .with_headers(headers)
+                            .with_scope(request_scope),
+                    )
+                })
             }
-            self.warn_once_if_route_list_is_unreachable(snapshot, hook_name, path);
-            routing_config.zip(path).and_then(|(policy_config, path)| {
-                let method = request_line.and_then(|http| http.method.as_deref());
-                config::resolve_route(
-                    policy_config,
-                    config::RouteQuery::http(path, method).with_scope(request_scope),
-                )
-            })
         } else {
             None
         };
@@ -5113,6 +5254,7 @@ impl PolicyEngine {
             )
         } else {
             meta.and_then(|m| m.entity_name.as_deref())
+                .or_else(|| pinned_matched.map(|matched| matched.name.as_str()))
         };
 
         // The route an `assertions:` contract resolves from. A generic-HTTP
@@ -5125,10 +5267,13 @@ impl PolicyEngine {
             && let (Some(policy_config), Some(entity_type), Some(resolved_name)) =
                 (routing_config, entity_type, resolved_name)
         {
-            config::resolve_route(
-                policy_config,
-                config::RouteQuery::named(entity_type, resolved_name).with_scope(request_scope),
-            )
+            match pinned {
+                Some(pinned) => pinned.route().cloned(),
+                None => config::resolve_route(
+                    policy_config,
+                    config::RouteQuery::named(entity_type, resolved_name).with_scope(request_scope),
+                ),
+            }
         } else {
             None
         };
@@ -12014,7 +12159,7 @@ routes:
 
         let entries = old.registry.entries_for_hook(&hook_type);
         let resolved = mgr
-            .filter_entries_by_route(&old, entries, &ext, "test_hook")
+            .filter_entries_by_route(&old, entries, &ext, "test_hook", None)
             .await;
         assert!(resolved.is_ok(), "the old snapshot still resolves");
         assert_eq!(
@@ -12026,7 +12171,7 @@ routes:
         let live = mgr.load_runtime();
         let entries = live.registry.entries_for_hook(&hook_type);
         let resolved = mgr
-            .filter_entries_by_route(&live, entries, &ext, "test_hook")
+            .filter_entries_by_route(&live, entries, &ext, "test_hook", None)
             .await;
         assert!(resolved.is_ok(), "the live snapshot resolves");
         assert_eq!(
@@ -12042,7 +12187,7 @@ routes:
         let next = mgr.load_runtime();
         let entries = next.registry.entries_for_hook(&hook_type);
         let resolved = mgr
-            .filter_entries_by_route(&next, entries, &ext, "test_hook")
+            .filter_entries_by_route(&next, entries, &ext, "test_hook", None)
             .await;
         assert!(resolved.is_ok(), "the new snapshot resolves");
         let cache = mgr.route_cache.read().unwrap();
@@ -13911,7 +14056,21 @@ plugins:
                         .as_ref()
                         .and_then(|meta| meta.entity_name.clone()),
                 });
-            let result: PluginResult<TestPayload> = PluginResult::allow();
+            let denies = self
+                .cfg
+                .config
+                .as_ref()
+                .and_then(|config| config.get("deny"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let result: PluginResult<TestPayload> = if denies {
+                PluginResult::deny(crate::error::PluginViolation::new(
+                    "test.denied",
+                    "the route probe denied",
+                ))
+            } else {
+                PluginResult::allow()
+            };
             Ok(crate::executor::erase_result(result))
         }
 
@@ -14140,6 +14299,106 @@ routes:
             "only the prefix route's plugin fires, and it reads the path and the \
              entity name exactly as the host set them"
         );
+    }
+
+    #[tokio::test]
+    async fn header_qualified_http_route_uses_the_host_request_headers() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: observer
+    kind: test/record
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+    config: { deny: true }
+routes:
+  - http:
+      path_prefix: /v1
+      headers: { authorization: "Bearer route-secret-value" }
+    authentication: [observer]
+  - http: { path_prefix: /v1 }
+"#;
+        let (mgr, ledger) = recording_engine(yaml).await;
+        let (events, sink) = capturing();
+
+        let mut selected = http_request(Some("/v1/chat"));
+        Arc::make_mut(selected.http.as_mut().expect("the request has HTTP data"))
+            .request_headers
+            .insert(
+                "Authorization".to_owned(),
+                "Bearer route-secret-value".to_owned(),
+            );
+        let selected_result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            selected.clone(),
+        )
+        .await;
+        let fallback_result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            http_request(Some("/v1/chat")),
+        )
+        .await;
+        let mut different = http_request(Some("/v1/chat"));
+        Arc::make_mut(different.http.as_mut().expect("the request has HTTP data"))
+            .request_headers
+            .insert(
+                "authorization".to_owned(),
+                "Bearer another-value".to_owned(),
+            );
+        let different_result =
+            dispatch(&mgr, crate::identity::HOOK_IDENTITY_RESOLVE, different).await;
+        let repeated_result =
+            dispatch(&mgr, crate::identity::HOOK_IDENTITY_RESOLVE, selected).await;
+
+        assert!(
+            !selected_result.continue_processing,
+            "the matching route denies"
+        );
+        assert_eq!(
+            selected_result
+                .violation
+                .as_ref()
+                .map(|violation| violation.code.as_str()),
+            Some("test.denied"),
+            "the matching route's denial reaches the caller"
+        );
+        assert!(fallback_result.continue_processing);
+        assert!(different_result.continue_processing);
+        assert!(
+            !repeated_result.continue_processing,
+            "the cached route still denies"
+        );
+        assert_eq!(
+            repeated_result
+                .violation
+                .as_ref()
+                .map(|violation| violation.code.as_str()),
+            Some("test.denied"),
+            "the cached route preserves its denial"
+        );
+        assert_eq!(
+            plugins_that_fired(&ledger),
+            vec!["observer".to_owned(), "observer".to_owned()],
+            "only matching-header requests reach the denying route"
+        );
+        assert_eq!(
+            mgr.routing_cache_size(),
+            2,
+            "each route has one cache entry"
+        );
+        let traces = events.matching("Resolved route for request");
+        assert_eq!(traces.len(), 2, "each cache entry is resolved once");
+        assert!(
+            traces
+                .iter()
+                .all(|trace| !trace.contains("route-secret-value")),
+            "route diagnostics must not expose header predicates: {traces:?}"
+        );
+        drop(sink);
     }
 
     #[tokio::test]
