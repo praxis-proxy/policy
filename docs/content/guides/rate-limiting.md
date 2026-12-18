@@ -435,9 +435,10 @@ global:
   rate_limits: [edge]
 ```
 
-Equivalent rules in the same namespace share counters on the same Redis
-database, even if their accounting units differ. Use separate namespaces
-for request and token budgets, including when changing a policy's `unit`.
+Equivalent rules with the same `unit` in the same namespace share counters
+on the same Redis database. Request and token budgets never share a
+counter, even in one namespace: token counters use the namespace with a
+`#tokens` suffix, so a Redis namespace must not contain `#`.
 Changing only `max` preserves the active count across a reload.
 Changing the window selects a different counter. Concurrent checks can
 overshoot a limit.

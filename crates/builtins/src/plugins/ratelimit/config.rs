@@ -53,6 +53,11 @@ pub(super) const DEFAULT_COUNTER_CAPACITY: u64 = 10_000; // qualified counters
 // half the range for the timestamp keeps that addition representable.
 const MAX_WINDOW_SECONDS: u64 = 9_223_372_036_854; // half the u64 microsecond range
 
+/// Ends the Limitador namespace of a `unit: tokens` instance. Limitador keys a
+/// counter without the unit, so this keeps a token budget off the Redis counter
+/// of a request budget with equal rules in the same namespace.
+const TOKEN_NAMESPACE_SUFFIX: &str = "#tokens";
+
 /// Bag attributes the caller picks freely, or a host commonly fills from
 /// caller input, so a counter keyed on one can be reset by changing it. An
 /// entry ending in `.` matches every key under it.
@@ -286,6 +291,9 @@ impl RateLimitConfig {
         if self.namespace.trim().is_empty() {
             return Err("namespace must be non-empty".to_owned());
         }
+        if matches!(self.storage, Storage::Redis) && self.namespace.contains('#') {
+            return Err("a Redis namespace must not contain '#'".to_owned());
+        }
         if self.counter_capacity == 0 {
             return Err("counter_capacity must be greater than zero".to_owned());
         }
@@ -340,6 +348,15 @@ impl RateLimitConfig {
             (AccountingUnit::Requests, Some(_)) => {
                 Err("`missing_usage_charge` requires `unit: tokens`".to_owned())
             },
+        }
+    }
+
+    /// The Limitador namespace: `namespace` for requests, and `namespace`
+    /// with a `#tokens` suffix for tokens.
+    pub(super) fn limiter_namespace(&self) -> String {
+        match self.unit {
+            AccountingUnit::Requests => self.namespace.clone(),
+            AccountingUnit::Tokens => format!("{}{TOKEN_NAMESPACE_SUFFIX}", self.namespace),
         }
     }
 }
@@ -451,6 +468,15 @@ mod tests {
                 }),
                 "limits[1] max and seconds must be greater than zero",
             ),
+            (
+                "Redis namespace with '#'",
+                serde_json::json!({
+                    "namespace": "n#tokens",
+                    "storage": "redis",
+                    "limits": [{"max": 1, "seconds": 1}],
+                }),
+                "a Redis namespace must not contain '#'",
+            ),
         ] {
             let config: RateLimitConfig = serde_json::from_value(config)?;
             let result = config.validate();
@@ -469,6 +495,37 @@ mod tests {
             "limits": [{"max": 1, "seconds": 1}],
         }))?;
         assert_eq!(config.validate(), Ok(()), "a minimal config must validate");
+        Ok(())
+    }
+
+    #[test]
+    fn a_memory_namespace_may_contain_a_hash() -> Result<(), serde_json::Error> {
+        let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+            "namespace": "n#tokens",
+            "limits": [{"max": 1, "seconds": 1}],
+        }))?;
+        assert_eq!(
+            config.validate(),
+            Ok(()),
+            "memory counters are never shared, so '#' stays allowed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_counters_get_their_own_limiter_namespace() -> Result<(), serde_json::Error> {
+        for (unit, expected) in [("requests", "tenant-a"), ("tokens", "tenant-a#tokens")] {
+            let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+                "namespace": "tenant-a",
+                "unit": unit,
+                "limits": [{"max": 1, "seconds": 1}],
+            }))?;
+            assert_eq!(
+                config.limiter_namespace(),
+                expected,
+                "unit {unit} must select its own Limitador namespace"
+            );
+        }
         Ok(())
     }
 
