@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 // -----------------------------------------------------------------------------
 // Request Types
@@ -11,7 +12,8 @@ use async_trait::async_trait;
 ///
 /// The tenant is not a subject kind: it is carried by [`AdmissionIdentity`]
 /// and always read.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SubjectKind {
     /// One group the caller belongs to, as a plain name.
     Group,

@@ -15,5 +15,7 @@
 
 /// The admission read contract and its request and result types.
 pub mod backend;
+/// Plugin configuration and its load validation.
+pub mod config;
 /// The single normalization applied to identity and resource values.
 pub mod normalize;
