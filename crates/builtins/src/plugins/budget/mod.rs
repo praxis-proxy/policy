@@ -13,5 +13,7 @@
 //!
 //! [`normalize`]: normalize::normalize
 
+/// The admission read contract and its request and result types.
+pub mod backend;
 /// The single normalization applied to identity and resource values.
 pub mod normalize;
