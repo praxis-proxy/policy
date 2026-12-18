@@ -26,7 +26,7 @@ routes:
 ```
 
 The map form takes exactly one of `path:` or `path_prefix:`, optionally
-narrowed by `method:`:
+narrowed by `method:` and request `headers:`:
 
 ```yaml
 routes:
@@ -45,8 +45,76 @@ routes:
         - "allow"
 ```
 
-Anything other than `path`, `path_prefix`, and `method` in that map is
-a load error.
+Anything other than `path`, `path_prefix`, `method`, and `headers` in the
+HTTP selector map is a load error.
+
+## Header conditions
+
+A `headers:` map narrows a route by request header. Each entry takes an
+exact string or a map with a `regex:` string. This example decides who may
+use which model, with the model promoted from the request body into a
+reserved header (see [Trusted headers](#trusted-headers)):
+
+```yaml
+routes:
+  - http:
+      path_prefix: /v1
+      headers:
+        x-praxis-model:
+          regex: "^meta-[a-z0-9.-]+$"
+    authorization:
+      pre_invocation:
+        - "require(role.meta_users)"
+
+  - http:
+      path_prefix: /v1
+      headers:
+        x-praxis-model: meta-llama
+    authorization:
+      pre_invocation:
+        - "require(role.llama_users)"
+
+  - http:
+      path_prefix: /v1
+    authorization:
+      pre_invocation:
+        - "deny"
+```
+
+Only the winning route's policy runs, so a `meta-llama` request needs
+`llama_users` and `meta_users` alone does not admit it.
+
+Header names are case-insensitive. Exact values compare case-sensitively,
+as the Praxis router and Gateway API do; write `regex: "(?i)^meta-llama$"`
+for a case-insensitive match. Invalid header names, regexes, and matcher
+shapes fail the load.
+
+Every condition on a route must match, and a condition compares the whole
+value the host supplies. A host that receives a header more than once joins
+the lines with `", "` (Praxis does), so `meta-llama` sent twice reads
+`meta-llama, meta-llama`. That equals no exact value. A regex searches
+anywhere in the value, so an unanchored `meta-llama` still matches
+`meta-llama, gpt-4`; anchor patterns with `^` and `$` and exclude the comma,
+as the pattern above does.
+
+A condition that does not match, including on a header that is absent or
+that the host could not read, means the route does not match, and the
+request goes to the next best route or to global policy. A header-qualified
+route usually carries the stricter policy, so give the path a route without
+header conditions whose policy is at least as strict, as the last route
+above does.
+
+Logs and reports name a header-qualified route by its position and its
+header names, such as `routes[1] prefix:/v1 headers:x-praxis-model:exact`.
+The configured values never appear.
+
+A hook matches only on the headers present when it runs. Praxis runs
+`ratelimit.pre_identity` at request-head admission, before body filters
+such as `json_body_field`, so it matches a request on the route without
+header conditions and is not run again once the header exists. Select a
+route's `authorization:` and `assertions:` by a promoted header, since they
+run in the request phase. For limits per model, use an `llm:` route with
+`ratelimit.llm_input`.
 
 ## Precedence
 
@@ -55,10 +123,23 @@ order:
 
 1. An exact path outranks a prefix.
 2. A longer prefix outranks a shorter one.
-3. A narrower method set breaks a remaining tie.
+3. A route whose `meta.scope` matches the request's scope outranks an
+   unscoped one.
+4. A narrower method set breaks a remaining tie.
+5. More header conditions outrank fewer.
+6. With the same number of conditions, exact header matches outrank regex
+   matches.
+7. The first declared route wins any remaining tie.
+
+Steps 1, 2, 4 and 5 are the [Gateway API `HTTPRoute`] order, which the
+Praxis router follows too. Scope (step 3) and exact over regex (step 6) are
+PPE's own. Path comes first, so a route on `/v1/chat` without headers
+outranks a header-qualified route on `/v1`.
 
 `/api/v1/status` above wins over the `/api/v1` prefix beside it,
 regardless of declaration order.
+
+[Gateway API `HTTPRoute`]: https://gateway-api.sigs.k8s.io/reference/spec/#httprouterule
 
 Exact paths compare byte for byte. `/admin` and `/admin/` are two
 different paths, and a route declaring one does not match the other. A
@@ -66,6 +147,19 @@ prefix is normalized instead: one trailing slash is dropped at parse
 time, so `path_prefix: /api/` and `path_prefix: /api` are the same
 selector. A prefix matches on segment boundaries, so `/api` does not
 match `/apidocs`.
+
+## Trusted headers
+
+A header condition decides which policy applies, so the header must be one
+the client cannot set. With Praxis, use a reserved `x-praxis-*` header, such
+as one `json_body_field` promotes from the request body: Praxis refuses a
+client request that carries a reserved header, and passes PPE the value the
+trusted filter set. Any other host must remove a client-supplied value and
+set the trusted one before PPE resolves the route.
+
+Each hook call resolves its route from the request headers the host passes
+it. A host must pass the same request headers to every hook of a request,
+or a header that changes between hooks can put them under different routes.
 
 ## The catch-all
 

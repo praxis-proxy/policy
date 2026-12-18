@@ -928,6 +928,7 @@ dependencies = [
  "openssl",
  "praxis-policy-apl-core",
  "praxis-policy-orchestration",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
