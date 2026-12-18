@@ -36,7 +36,7 @@ impl SubjectKind {
 }
 
 /// One normalized identity value of a given kind.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Subject {
     /// The normalized value, never empty.
     pub id: String,
@@ -45,7 +45,7 @@ pub struct Subject {
 }
 
 /// Who a request is admitted for: the tenant plus every bound subject.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AdmissionIdentity {
     /// Every subject bound for this request; may be empty.
     pub subjects: Vec<Subject>,
@@ -54,7 +54,7 @@ pub struct AdmissionIdentity {
 }
 
 /// What a request asks for. An absent dimension is omitted from the read.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResourceDimensions {
     /// The requested model, as the client named it.
     pub model: Option<String>,
@@ -68,7 +68,8 @@ pub struct ResourceDimensions {
 
 /// The admission state the Metering Service wrote, folded most-restrictive
 /// across every key read.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AdmissionState {
     /// Within budget, or no budget applies.
     Allowed,

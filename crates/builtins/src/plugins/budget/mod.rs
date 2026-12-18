@@ -17,5 +17,12 @@
 pub mod backend;
 /// Plugin configuration and its load validation.
 pub mod config;
+/// Constructs the plugin from configuration.
+pub mod factory;
+/// The admission read and the report handed to the usage event.
+pub mod handlers;
 /// The single normalization applied to identity and resource values.
 pub mod normalize;
+mod subjects;
+
+pub use factory::{BudgetFactory, KIND};
