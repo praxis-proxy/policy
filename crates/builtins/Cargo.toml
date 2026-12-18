@@ -29,6 +29,7 @@ features = [
   "delegator-vault",
   "elicitation-ciba",
   "oauth-introspection",
+  "experimental-budget",
   "experimental-quota",
   "experimental-ratelimit",
   "cedar",
@@ -116,6 +117,9 @@ oauth-introspection = ["_engine-core", "_plugins", "_actor_chain", "dep:base64",
 # Experimental per-consumer token quota against a standalone Limitador. Calls go
 # through the host transport, so no direct HTTP dependency is needed here.
 experimental-quota = ["_engine-core", "_plugins"]
+# Experimental budget admission: reads the Metering Service's precomputed
+# admission flags. Not covered by semver.
+experimental-budget = ["_engine-core", "_plugins"]
 # Embedded request limiter. The PoC uses only Limitador's in-memory store.
 experimental-ratelimit = [
   "_engine-core",
@@ -541,6 +545,11 @@ required-features = ["opa"]
 name = "valkey"
 path = "tests/valkey/main.rs"
 required-features = ["valkey"]
+
+[[test]]
+name = "budget"
+path = "tests/budget/main.rs"
+required-features = ["experimental-budget"]
 
 [[test]]
 name = "quota"
