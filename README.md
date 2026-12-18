@@ -11,7 +11,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.92-blue.svg)](rust-toolchain.toml)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy?ref=badge_shield)
 
-A policy enforcement runtime covering both standard policy use cases as well as AI inference and agents. It decides who may call which tool, what data comes back, and where that data is allowed to go next, and covers standard HTTP policy as well as AI inference.
+A policy enforcement runtime covering both standard policy use cases as well as AI inference and agents. It decides who may call which tool, what data comes back, and where that data is allowed to go next.
 
 ![Agent traffic passes through PPE, which reads verified identity from an IdP and labels from a session store, applies policy, effects and plugins, then forwards or blocks the call to tools, agents, models and resources.](docs/images/ppe_overview.svg)
 
@@ -48,7 +48,7 @@ routes:
 
 | Area | Supported |
 |------|-----------|
-| **Traffic** | MCP tools, prompts and resources; A2A; LLM inference (`llm:` routes); HTTP routes by path, method and header |
+| **Traffic** | MCP tools, prompts and resources; LLM inference (`llm:` routes); HTTP routes by path, method and header |
 | **Identity** | JWT (JWKS, OIDC discovery, DPoP), API keys, HTTP Basic, Kubernetes TokenReview, OAuth introspection; per-request method choice; RFC 8693 `act` delegation chains |
 | **Authorization** | APL predicates, Cedar, CEL, OPA/Rego, Kubernetes SubjectAccessReview; external facts from `metadata/http`; token revocation checks |
 | **Delegation** | OAuth token exchange (RFC 8693), Vault-stored credentials, routed provider credentials bound after routing |
