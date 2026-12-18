@@ -21,6 +21,8 @@ pub mod config;
 pub mod factory;
 /// The admission read and the report handed to the usage event.
 pub mod handlers;
+/// The [`backend::AdmissionBackend`] over the `metering-admission` crate.
+pub mod metering;
 /// The single normalization applied to identity and resource values.
 pub mod normalize;
 mod subjects;

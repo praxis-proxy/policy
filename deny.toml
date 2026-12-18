@@ -76,5 +76,7 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# No git dependencies: every crate resolves from crates.io.
-allow-git = []
+# Every crate resolves from crates.io, except metering-admission, read from git
+# until it is published. No PPE release ships before then; remove this entry
+# when it is.
+allow-git = ["https://github.com/redhat-et/pricetag-metering"]

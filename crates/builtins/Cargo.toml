@@ -119,7 +119,7 @@ oauth-introspection = ["_engine-core", "_plugins", "_actor_chain", "dep:base64",
 experimental-quota = ["_engine-core", "_plugins"]
 # Experimental budget admission: reads the Metering Service's precomputed
 # admission flags. Not covered by semver.
-experimental-budget = ["_engine-core", "_engine-apl-cmf", "_plugins"]
+experimental-budget = ["_engine-core", "_engine-apl-cmf", "_plugins", "dep:metering-admission"]
 # Embedded request limiter. The PoC uses only Limitador's in-memory store.
 experimental-ratelimit = [
   "_engine-core",
@@ -215,6 +215,13 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 # A unique key per OAuth mint attempt, so recovery can tell attempts apart.
 uuid = { workspace = true }
 zeroize = { workspace = true }
+
+# --- experimental-budget -----------------------------------------------------
+
+# Computes admission keys and folds the flags; the plugin never names a key.
+# It enables redis's native-tls feature unconditionally, which brings
+# native-tls into the graph although only `new_with_store` is used.
+metering-admission = { workspace = true, optional = true }
 
 # --- experimental-ratelimit --------------------------------------------------
 
