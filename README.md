@@ -19,7 +19,7 @@ A typed, phased plugin runtime and policy evaluator for agent traffic. It decide
 
 ## What it does
 
-PPE sits between a caller and every capability it can reach. For each call it resolves who is asking, evaluates the policy attached to that operation, and applies the resulting effects before anything reaches the backend.
+PPE is a reference monitor that sits between an agent and every capability it can reach. For each call it resolves who is asking, evaluates the policy attached to that operation, and applies the resulting effects before anything reaches the backend.
 
 A policy authenticates the caller, then applies rules per operation:
 
@@ -71,7 +71,7 @@ Runnable end-to-end [demos](https://github.com/praxis-proxy/demos) with Praxis:
 | [Signed audit trail](https://github.com/praxis-proxy/demos/tree/main/demos/policy-engine-audit) | Every decision as a signed, hash-chained OCSF record, receipted by an append-only ledger |
 | [Decisions on external metadata](https://github.com/praxis-proxy/demos/tree/main/demos/policy-metadata) | Decisions on live facts fetched with `metadata/http`, with caching and fail-closed behavior |
 | [Vault credential delegation](https://github.com/praxis-proxy/demos/tree/main/demos/ppe-vault-delegation) | Per-user GitHub credentials delegated from Vault |
-| [Per-agent rate limiting](https://github.com/praxis-proxy/demos/tree/main/demos/ratelimit-agents-requests) | Per-agent request rate limiting with a `429` before the model runs |
+| [Rate limiting](https://github.com/praxis-proxy/demos/tree/main/demos/ratelimit-agents-requests) | Per-agent request rate limiting with a `429` before the model runs |
 
 ## Using it
 
