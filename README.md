@@ -19,7 +19,9 @@ A typed, phased plugin runtime and policy evaluator for agent traffic. It decide
 
 ## What it does
 
-PPE is a reference monitor that sits between an agent and every capability it can reach. For each call it resolves who is asking, evaluates the policy attached to that operation, and applies the resulting effects before anything reaches the backend.
+PPE is a deterministic reference monitor between an agent and every capability it invokes: tools, prompts, resources, inference providers and A2A methods. The agent's model chooses the operation; PPE decides what actually happens, using security state the model cannot observe or influence: verified identity, delegation chains and the session's information-flow labels.
+
+Every operation runs the same policy-defined sequence: resolve identity, validate arguments, evaluate policy, transform the result, run post-policy checks. Delegation, human approval, Session Taint and the decision log all happen inside that sequence rather than as separate systems.
 
 A policy authenticates the caller, then applies rules per operation:
 
