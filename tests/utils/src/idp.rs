@@ -22,7 +22,7 @@ use praxis_policy_core::http_testing::FakeTransport;
 use rand::SeedableRng as _;
 use rsa::pkcs8::{EncodePrivateKey as _, LineEnding};
 use rsa::traits::PublicKeyParts as _;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::{Value, json};
 
 use crate::fixtures::CLIENT_SECRET;
@@ -90,8 +90,8 @@ pub fn jwks() -> Value {
             "use": "sig",
             "alg": "RS256",
             "kid": KID,
-            "n": b64.encode(keys().public.n().to_bytes_be()),
-            "e": b64.encode(keys().public.e().to_bytes_be()),
+            "n": b64.encode(keys().public.n().to_be_bytes_trimmed_vartime()),
+            "e": b64.encode(keys().public.e().to_be_bytes_trimmed_vartime()),
         }]
     })
 }
@@ -131,8 +131,8 @@ pub fn foreign_jwk(kid: &str) -> Value {
         "use": "sig",
         "alg": "RS256",
         "kid": kid,
-        "n": b64.encode(foreign_keys().public.n().to_bytes_be()),
-        "e": b64.encode(foreign_keys().public.e().to_bytes_be()),
+        "n": b64.encode(foreign_keys().public.n().to_be_bytes_trimmed_vartime()),
+        "e": b64.encode(foreign_keys().public.e().to_be_bytes_trimmed_vartime()),
     })
 }
 

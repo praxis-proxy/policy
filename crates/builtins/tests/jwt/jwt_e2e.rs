@@ -96,9 +96,9 @@ fn inline_jwk_plugin_config(kid: &str) -> PluginConfig {
     use rsa::pkcs8::DecodePublicKey as _;
     use rsa::traits::PublicKeyParts as _;
 
-    let public = rsa::RsaPublicKey::from_public_key_pem(&common::keypair().public_pem)
+    let public = rsa::PublicKey::from_public_key_pem(&common::keypair().public_pem)
         .expect("the test public PEM parses");
-    let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let b64 = |bytes: Box<[u8]>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     plugin_config(json!({
         "claim_mapper": "standard",
         "trusted_issuers": [{
@@ -110,8 +110,8 @@ fn inline_jwk_plugin_config(kid: &str) -> PluginConfig {
                 "jwk": {
                     "kty": "RSA",
                     "kid": kid,
-                    "n": b64(public.n().to_bytes_be()),
-                    "e": b64(public.e().to_bytes_be()),
+                    "n": b64(public.n().to_be_bytes_trimmed_vartime()),
+                    "e": b64(public.e().to_be_bytes_trimmed_vartime()),
                 },
             },
             "leeway_seconds": 60,

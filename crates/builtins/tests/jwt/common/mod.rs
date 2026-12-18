@@ -36,7 +36,7 @@ use praxis_policy_core::identity::{
 };
 use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use rsa::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::{Value, json};
 
 pub(crate) const TEST_ISSUER: &str = "https://idp.test.local";
@@ -52,7 +52,7 @@ pub(crate) struct Keypair {
 pub(crate) fn keypair() -> &'static Keypair {
     static KP: OnceLock<Keypair> = OnceLock::new();
     KP.get_or_init(|| {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA");
         let pub_key = RsaPublicKey::from(&priv_key);
         Keypair {
