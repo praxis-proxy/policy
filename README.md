@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 -->
 
-<i>Policy enforcement for AI agents.</i>
+<i>Policy enforcement for agent traffic in [Praxis](https://github.com/praxis-proxy/praxis).</i>
 
 [![CI](https://github.com/praxis-proxy/policy/actions/workflows/ci.yml/badge.svg)](https://github.com/praxis-proxy/policy/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
@@ -11,13 +11,13 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.92-blue.svg)](rust-toolchain.toml)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpraxis-proxy%2Fpolicy?ref=badge_shield)
 
-A policy enforcement runtime for AI agents, built for [Praxis](https://github.com/praxis-proxy/praxis). It decides who may call which tool, what data comes back, and where that data is allowed to go next, and covers standard HTTP policy as well as AI inference and agent traffic.
+A policy enforcement runtime for agent traffic. It decides who may call which tool, what data comes back, and where that data is allowed to go next, and covers standard HTTP policy as well as AI inference.
 
 ![Agent traffic passes through PPE, which reads verified identity from an IdP and labels from a session store, applies policy, effects and plugins, then forwards or blocks the call to tools, agents, models and resources.](docs/images/ppe_overview.svg)
 
 ## What it does
 
-PPE is a deterministic reference monitor between an agent and every capability it invokes: tools, prompts, resources, inference providers and A2A methods. The agent's model chooses the operation; PPE decides what actually happens, using security state the model cannot observe or influence: verified identity, delegation chains and the session's information-flow labels.
+PPE is a deterministic reference monitor between an agent and every capability it invokes: tools, prompts, resources, inference providers, A2A methods and HTTP endpoints. It decides each call using security state the model cannot see or change: verified identity, delegation chains and the session's information-flow labels.
 
 Every operation runs the same policy-defined sequence: resolve identity, validate arguments, evaluate policy, transform the result, run post-policy checks. Delegation, human approval, Session Taint and the decision log all happen inside that sequence rather than as separate systems.
 
