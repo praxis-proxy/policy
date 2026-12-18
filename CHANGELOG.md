@@ -17,353 +17,178 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-17
+
 ### Added
 
-- **Routed provider credentials.** A route can bind the credential of the
-  provider its router chose. `assertions.request.credential` maps the router's
-  Kubernetes Secret reference to a declared secret, limits it to named clusters,
-  and presents it as a bearer token or an API key. Routes opt in with `allow:`,
-  and `restrict: { allow_credentials: ... }` narrows the set per caller, for
-  example from a fetched subscription. An allow then carries
-  `PipelineResult::credential_plan`, which a host passes to the new
-  `PolicyEngine::bind_credential` once it has routed. The caller's
-  `authorization` and `x-api-key` never travel with a bound credential. Load
-  warns when a static `present:` key on another header would travel with it,
-  and when a literal `allow_credentials` name is in no `credential.allow` on
-  the route.
-
-- **`credential.bind` hook.** `credential_bind:` lists plugins to ask once the
-  provider is known, on `global:`, entity defaults, groups and routes. They see
-  names, never the key, and a `concurrent` step that fails refuses the request.
-
-- **`present:` on `secret.<name>` header entries.** `bearer` or
-  `{ api_key: <header> }` writes a static secret the way its provider expects,
-  removes the caller's credentials beside it, and denies when the secret cannot
-  be sent.
-
-- **Shared Redis rate-limit counters.** `ratelimit/limitador` defaults to
-  `storage: memory`. To share request or token counters across engines, enable the
-  `experimental-ratelimit-redis` feature, register the host's provider with
-  `RateLimitFactory::with_redis_provider`, and configure `storage: redis`
-  with the `check_persistent_ratelimit` capability. Request and token
-  budgets in one namespace keep separate counters, and a Redis namespace
-  must not contain `#`.
-
-- **Resilient `metadata/http` sources.** OAuth2 client credentials obtain and
-  cache a Bearer token over HTTPS, and a source `401` retires the token and
-  every answer cached under it before one refreshed retry. Caches revalidate
-  with `ETag`, honor a tighter `Cache-Control: max-age`, and may serve a
-  last-good value for `max_stale_seconds` after a transient failure; a
-  definitive refusal, such as a 403, drops that value first. A
-  per-source concurrency limit and rolling-window circuit breaker bound
-  upstream load, and identical misses share one call. Callout audit events
-  report the method, latency and retry count.
-
-- **Shared outbound callout TLS, tracing and metrics.** A `metadata/http`
-  source may name a host-owned `request.tls_profile`; its OAuth token request
-  uses the same profile. With the bundled transport, `TlsProfile` holds extra
-  trust roots and an optional mTLS identity and is bound to the HTTPS
-  destinations it may serve; an unknown profile, or one not bound to the
-  source or token endpoint, fails the load and is refused again before every
-  request. Pools are kept apart per profile, and `replace_tls_profiles`
-  rotates material. Hosts may opt in to W3C `traceparent` propagation with
-  `HyperTransport::with_trace_context_propagation()`; outbound spans inherit
-  the inbound sampled flag and `tracestate` is never sent.
-  `PolicyEngine::set_callout_observer` installs a `CalloutObserver`, and the
-  bundled `CalloutMetrics` keeps bounded per-source counters with Prometheus
-  text output. `InitExtensions::validate_http_request` lets a plugin check a
-  request against the host transport at load.
-  ([#256](https://github.com/praxis-proxy/policy/issues/256),
-  [#257](https://github.com/praxis-proxy/policy/issues/257),
-  [#260](https://github.com/praxis-proxy/policy/issues/260))
-
-- **Rate-limit headers on 429.** A `ratelimit/limitador` denial now carries
-  Limitador's draft-03 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
-  `X-RateLimit-Reset` under `details["http.headers"]`, describing the same
-  counter as `retry_after_seconds`, at all three rate-limit hooks.
-  `X-RateLimit-Reset` is the seconds until that counter resets, and is absent
-  when it has no expiry. `Retry-After` and the other `details` keys are
-  unchanged; allowed requests carry no headers.
-  ([#414](https://github.com/praxis-proxy/policy/issues/414))
-
-- **Header conditions in APL.** A quoted subscript names a path segment that
-  is not an identifier, so `http.request_headers['x-api-key']` reads a
-  hyphenated header, including inside `exists(...)`. `starts_with` tests a
-  string prefix against a string literal. The bag gains
-  `http.authorization.scheme` (lowercased) and
-  `http.authorization.credentials`, split the way a resolver's `prefix:`
-  splits the header, under `read_headers`; PDP diagnostics redact both. A
-  value with no space, such as a bare API key, is all credentials and sets no
-  scheme, so a lone `Negotiate` does not match `scheme == 'negotiate'`.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
+- **Routed provider credentials.** `assertions.request.credential` binds the
+  credential of the provider a router chose, limited to named clusters and
+  presented as a bearer token or API key. Routes opt in with `allow:`, and
+  `restrict: { allow_credentials: ... }` narrows the set per caller. An allow
+  carries `PipelineResult::credential_plan`, which the host passes to
+  `PolicyEngine::bind_credential` after routing; the caller's credentials never
+  travel with it. `credential_bind:` plugins see names, never keys, and
+  `present:` on `secret.<name>` header entries writes a static secret the way
+  its provider expects.
+  ([#446](https://github.com/praxis-proxy/policy/pull/446))
+- **HTTP header route matching.** An `http:` selector takes a `headers:` map of
+  exact values or `{ regex: ... }` matchers. More conditions outrank fewer and
+  exact outranks regex, after path, scope and method. Invalid names, regexes or
+  shapes fail the load; logs name the route by header names, never values.
+  ([#454](https://github.com/praxis-proxy/policy/pull/454))
 - **Conditional authentication.** An `authentication:` entry can be a
-  `when:`/`do:` step, whose resolvers run only when an APL condition on the
-  request holds, or a `first_applicable:` group, which runs only its first
-  matching branch and may declare the slot it `fills:`. Conditions read only
-  the request line, request headers and parsed `Authorization`, are evaluated
-  strictly, and work without `register_apl`. A decline in a chosen branch is
-  final. New denial codes: `auth.condition_error` when a condition cannot be
-  evaluated, `auth.slot_collision` and `auth.slot_unfilled` when a list
-  containing a group writes a slot twice or a branch leaves its `fills:` slot
-  empty, and `auth.resolver_unavailable` when a chosen branch's resolver is
-  disabled, fails under `on_error: ignore`, or has a `config:` override that
-  cannot be built. Such an override is built when a request first chooses it,
-  within `plugin_timeout`, and a failed build is retried after a backoff. A
-  branch's resolvers must run `mode: sequential` and serve
-  `identity.resolve`, or the load fails. A group with no matching branch, or a
-  list of `when:` steps none of which holds, denies
-  `auth.unrecognized_credential`. Lists without these entries behave as
-  before. See [Choosing a method per
-  request](docs/content/guides/identity-delegation.md#choosing-a-method-per-request).
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Exclusive groups.** A `first_applicable:` group with `exclusive: true`
-  evaluates every branch's condition, and a request on which more than one
-  holds, such as an API key in `x-api-key` beside a JWT in `Authorization`, is
-  denied `auth.ambiguous_credential` before any resolver runs. An
-  unconditional branch is the fallback and must come last. The decision log
-  records `authentication.ambiguous_credential` with the branches that held.
-  See [Refusing two credentials for one
-  slot](docs/content/guides/identity-delegation.md#refusing-two-credentials-for-one-slot).
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **CEL conditions.** A `when:` in `authentication:` or `authorization:` may be
-  `{ cel: "<expr>" }`, evaluated by the `cel` decision point under
-  `global.pdp`, so the host must enable the `cel` Cargo feature of
-  `praxis-policy` (`features = ["cel"]`, off by default; `builtins` includes
-  it). In `authentication:` it reads only `http`; in `authorization:` it reads
-  what a `cel:` step reads, `subject` and `args` included. It is
-  compiled when the config loads, and a missing `cel` decision point fails the
-  load. `true` runs the `do:` list, `false` skips it, and an error, a
-  non-boolean result, a panic or a 30 second timeout denies,
-  `auth.condition_error` in authentication, whatever `on_error:` says.
-  `PdpResolver` gains `condition_variables` and `evaluate_condition`, which
-  refuse by default, and `evaluate_condition_contained` is public. See [Decision point
-  conditions](docs/content/apl/apl-grammar.md#decision-point-conditions).
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Decision notes.** `DecisionLog::record_note` and `notes()` carry choices the
-  engine makes outside any plugin, as `DecisionNote { code, fields }`. The
-  engine records `authentication.branch_selected`,
-  `authentication.no_branch_matched`, `authentication.ambiguous_credential`
-  and `authentication.condition_error`. The
-  reference audit logger writes them as `decision_notes`, and the OCSF sink as
-  `aid.notes` under `unmapped`.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Delegated token scheme for `delegator/oauth`.** `scheme_prefix` sets the
-  text the host writes before the minted token in `default_outbound_header`,
-  as `delegator/vault` already allows. It defaults to `"Bearer "`, so existing
-  configurations are unchanged; `""` sends the token bare, for headers such as
-  `X-Api-Key`. A prefix containing a control character fails the load, in
-  both `delegator/oauth` and `delegator/vault`.
-  ([#139](https://github.com/praxis-proxy/policy/issues/139))
-
-- **Delegation chain from the `act` claim.** A `role: user` `identity/jwt` or
-  `oauth/introspection` resolver reads an RFC 8693 `act` claim, from the token
-  or the introspection answer, into the delegation chain, so
-  `delegation.depth`, `delegated`, `delegation.origin_subject_id`,
-  `delegation.actor_subject_id` and `delegation.age_seconds` carry real values
-  instead of being constant. The chain is taken as presented and its depth is
-  never capped. A malformed `act` (not an object, or naming no actor `sub`; JSON
-  `null` counts as absent), and a `client` or `caller_workload` credential that
-  carries `act`, is denied with `auth.mapping_failed` rather than passing as a
-  direct call. A `role: user` resolver that sets the subject replaces any chain
-  an earlier resolver left; `identity/api-key`, `identity/basic` and
-  `identity/kubernetes-token-review` clear it. `IdentityPayload::merge` and
-  `apply_to_extensions` bind the chain to the subject the same way: a payload
-  with a subject replaces the chain, clearing it when the subject has none. `delegation.depth` counts nested
-  `act` claims that RFC 8693 calls informational and only reflects what the
-  issuing STS nested, so treat a depth limit as best effort and enforce a hard
-  limit at the STS.
-
-- **Cached-input and reasoning token counts.** `TokenUsage` adds
-  `cached_input_tokens`, `reasoning_tokens` and `reasoning_in_output`, and the
-  completion slot writes `llm.output.tokens.cached_input` and
-  `llm.output.tokens.reasoning` (aliases `completion.tokens.cached_input` and
-  `completion.tokens.reasoning`) when the host reports them. An unreported
-  count leaves its key absent; a reported zero is written.
-  ([#413](https://github.com/praxis-proxy/policy/issues/413))
-
-- **Token-denominated rate limiting.** `ratelimit/limitador` now counts token
-  usage with `unit: tokens` and `missing_usage_charge` on
-  `ratelimit.llm_input` and `ratelimit.llm_output`. The input hook checks
-  whether the budget is already exhausted without charging; the output hook
-  charges `total_tokens` or the fallback when the host dispatches it. The pair
-  is valid on `llm:` routes, `global`, `global.defaults.llm`, or a group joined
-  by an `llm:` route, even when HTTP or other routes also join that group.
+  `when:`/`do:` step or a `first_applicable:` group that runs its first
+  matching branch and may declare the slot it `fills:`. `exclusive: true`
+  denies `auth.ambiguous_credential` when more than one branch holds. Failures
+  deny with `auth.condition_error`, `auth.slot_collision`,
+  `auth.slot_unfilled` or `auth.resolver_unavailable`; lists without these
+  entries behave as before.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **APL header conditions and CEL `when:`.** Quoted subscripts such as
+  `http.request_headers['x-api-key']`, a `starts_with` operator, and
+  `http.authorization.scheme` and `.credentials` attributes. A `when:` in
+  `authentication:` or `authorization:` may be `{ cel: "<expr>" }`, compiled at
+  load by the `cel` decision point; an error, non-boolean, panic or timeout
+  denies.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **Decision notes.** `DecisionLog::record_note` records engine choices, such
+  as `authentication.branch_selected`, written by the reference audit logger as
+  `decision_notes` and by the OCSF sink under `unmapped`.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **Delegation chain from the `act` claim.** `role: user` `identity/jwt` and
+  `oauth/introspection` resolvers read an RFC 8693 `act` claim into the
+  delegation chain, so `delegation.*` attributes carry real values. A malformed
+  `act`, or one on a `client` or `caller_workload` credential, denies with
+  `auth.mapping_failed`.
+  ([#337](https://github.com/praxis-proxy/policy/pull/337))
+- **`delegator/oauth` `scheme_prefix`.** Sets the text written before the
+  minted token; defaults to `"Bearer "`, and `""` sends it bare. A prefix with a
+  control character fails the load, here and in `delegator/vault`.
+  ([#421](https://github.com/praxis-proxy/policy/pull/421))
+- **Token rate limiting.** `ratelimit/limitador` counts tokens with
+  `unit: tokens` and `missing_usage_charge` on `ratelimit.llm_input` (check
+  only) and `ratelimit.llm_output` (charge).
+  ([#417](https://github.com/praxis-proxy/policy/pull/417))
+- **Rate-limit headers on 429.** `ratelimit/limitador` denials carry draft-03
+  `X-RateLimit-Limit`, `-Remaining` and `-Reset` under
+  `details["http.headers"]`.
+  ([#424](https://github.com/praxis-proxy/policy/pull/424))
+- **Shared Redis rate-limit counters.** With the
+  `experimental-ratelimit-redis` feature, a host registers its provider with
+  `RateLimitFactory::with_redis_provider` and configures `storage: redis` under
+  the `check_persistent_ratelimit` capability. Request and token budgets in one
+  namespace keep separate counters.
+  ([#435](https://github.com/praxis-proxy/policy/pull/435),
+  [#457](https://github.com/praxis-proxy/policy/pull/457))
+- **Resilient `metadata/http` sources.** OAuth2 client-credentials tokens are
+  cached and retired on `401`; caches revalidate with `ETag`, honor
+  `Cache-Control: max-age`, and may serve stale for `max_stale_seconds`.
+  Per-source concurrency limits, a circuit breaker and single-flight misses
+  bound upstream load.
+  ([#427](https://github.com/praxis-proxy/policy/pull/427))
+- **Shared `metadata/http` response cache.** `cache.store` selects a Valkey
+  backend shared across processes, keyed by an operator HMAC secret, with a
+  namespace-wide refusal epoch on `401`. `response.projection` selects JSON
+  Pointer paths before publish or cache, and the load fails when a policy reads
+  an unprojected path. `max_entry_bytes` and `on_oversize` bound entries.
+  ([#445](https://github.com/praxis-proxy/policy/pull/445))
+- **Outbound callout TLS, tracing and metrics.** Host-owned
+  `request.tls_profile` with extra roots and mTLS, bound to its destinations;
+  opt-in W3C `traceparent` propagation; `PolicyEngine::set_callout_observer`
+  and bounded `CalloutMetrics` with Prometheus output.
+  ([#437](https://github.com/praxis-proxy/policy/pull/437))
+- **Cached-input and reasoning token counts.** `TokenUsage` and the completion
+  slot carry `cached_input` and `reasoning` token counts when the host reports
+  them.
+  ([#433](https://github.com/praxis-proxy/policy/pull/433))
 
 ### Changed
 
 - **Breaking authentication config types.** `RouteIdentityConfig.steps` is a
-  `Vec<AuthenticationEntry>`, and `RouteIdentityStep` is replaced by
-  `ResolverStep`; both are defined in `praxis-policy-apl-core` and re-exported
-  from `praxis_policy_core::identity`. Code that checks every resolver a block
-  names, such as a host validating `config:` overrides, walks
-  `RouteIdentityConfig::resolver_steps()`, which includes resolvers in
-  conditional entries and in branches that may not run. `RouteRateLimitConfig`
-  and `RouteRevocationConfig` are now `RouteStepList`, with `RouteStep` steps.
-  `praxis-policy-core` depends on `praxis-policy-apl-core`.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Breaking: a mixed-case header name in APL fails the load.** Header names
-  are lowercase in the attribute bag whatever case the request sent, so a path
-  such as `http.request_headers['X-Api-Key']` or
-  `http.request_headers.Authorization` never matched: it read as absent. Such a
-  rule used to load, and a negated check like `!exists(...)` on it held for
-  every request. It is now a load error in `authorization:`, `when:` and
-  `authentication:` alike, for request and response headers. Write the name in
-  lowercase: `http.request_headers['x-api-key']`.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Breaking: `resolve_identity_plugins_for_route` is now
-  `identity_resolvers_named_by_route`.** It lists every resolver a route's
-  `authentication:` entries name, including those in `when:` steps and
-  `first_applicable:` branches a request may not choose, so it is no longer the
-  list a request runs. A host that ran it as a dispatch list would run
-  resolvers the policy never chose: dispatch through the engine instead. A host
-  that only checks, counts or prebuilds resolvers can switch to the new name.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
+  `Vec<AuthenticationEntry>` and `RouteIdentityStep` becomes `ResolverStep`;
+  use `resolver_steps()` to walk every named resolver. Rate-limit and
+  revocation configs are `RouteStepList`. `resolve_identity_plugins_for_route`
+  is renamed `identity_resolvers_named_by_route` and is not a dispatch list.
+  `Effect` gains `WhenPdp`.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **Breaking: mixed-case header names in APL fail the load.** They never
+  matched, since bag header names are lowercase. A header name containing a dot
+  is now one key in CEL input.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
 - **Decision points are built by the engine.** `global.pdp` loads without
-  `register_apl`, and a bad entry fails the load before the new config goes
-  live. `register_apl` passes `AplOptions.pdp_factories` and `AplOptions.pdps`
-  to the engine; the apl-runtime `decision_cache`, `pdp_factory` and
-  `pdp_router` paths still resolve.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Breaking: `Effect::WhenPdp`.** A `when: { cel: ... }` rule in
-  `authorization:` compiles to a new `Effect` variant, so a host that matches
-  `Effect` exhaustively must add an arm. Its `call.args` is the condition and
-  its `body` the `do:` list.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Dotted header names in CEL.** A header whose name contains a dot is one
-  key in CEL input, so a `cel:` step or the Kubernetes SubjectAccessReview
-  decision point reads the `foo.bar` header as
-  `http.request_headers['foo.bar']`, not `http.request_headers.foo.bar`. A
-  client's `x-api-key.a` header can no longer replace `x-api-key` with a map.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Request attributes have one writer.** The APL bag's `http.method`,
-  `http.path`, `http.host`, `http.request_headers.*` and `http.authorization.*`
-  are written by `praxis_policy_core::identity::extract_request_attributes`,
-  which `extract_http` now calls, so an authentication condition and an
-  authorization rule read the same values. The keys and values are unchanged.
-
-- **Host API for rate limiting.** Hosts constructing `Extensions` with a
-  full struct literal must supply the new `check_persistent_ratelimit`
-  field. Hosts matching `Capability` exhaustively must handle
-  `Capability::CheckPersistentRatelimit`.
-
-- **Breaking for `audit/ocsf` record consumers:** records declare OCSF
-  `1.10.0`, and a signed record carries its signature at
-  `attestation_list[0].signatures[0].value` instead of
-  `unmapped.signature_b64`. The key id stays at `unmapped.signature_key_id`.
-  The signing rule is unchanged, and `sign::signature_value` reads either
-  location, so earlier records still verify.
-  ([#400](https://github.com/praxis-proxy/policy/issues/400))
-
-- **`identity/jwt` requires `mode: sequential`.** A JWT resolver in any other
-  mode now fails to load, as every other identity resolver already does. In
-  `transform` a refused token, such as a bad signature or a malformed `act`,
-  was ignored and the request went on without that identity, making
-  authentication silently optional; the other modes could not fill the
-  identity at all. Migration: set `mode: sequential`, or omit `mode`.
-
-- **`oauth/introspection` requires an audience.** The `identity:` block must
-  list `audiences` or set the new `skip_audience_validation: true`, as
-  `identity/jwt` already requires; a block with neither, or both, fails to
-  load. Without an audience, a token the issuer minted for any other client was
-  accepted. Migration: add the audiences this service accepts, or set
-  `skip_audience_validation: true` for an issuer whose answers carry no `aud`.
-
-- **401 transport errors.** `HttpTransportError` adds `UnauthorizedIo` and
-  `UnauthorizedResponseTooLarge`. `HyperTransport` returns them instead of `Io`
-  and `ResponseTooLarge` when a `401` body fails to read or exceeds its ceiling,
-  so a caller can still retire the refused credential. Neither is retried.
-
-- **Breaking: `HttpRequestError` is `#[non_exhaustive]` and reports
-  attempts.** `Transport(HttpTransportError)` is now
-  `Transport { error, attempts }`, where `attempts` counts dispatched
-  attempts and is zero for a request refused before dispatch. Every transport
-  failure, retried or not, uses this one variant. New `transport_error()` and
-  `attempts()` accessors read it without matching. Migration: replace
-  `HttpRequestError::Transport(e)` patterns with
-  `HttpRequestError::Transport { error: e, .. }` and add a fallback arm; build
-  values with `HttpRequestError::from(HttpTransportError)`.
-
-- **Breaking Rust API addition.** Routed provider credentials add public
-  fields, so struct literals must set them or end with `..Default::default()`
-  where the type has one: `credential_bind` on `GlobalConfig`, `PolicyGroup`
-  and `RouteEntry`; `credential` on `DirectionBlock` and `ResolvedContract`;
-  `present` on `HeaderEntry` and `ResolvedHeader`; `credential_constraint` on
-  `Extensions` and `OwnedExtensions`; `allow_credentials` on
-  `CandidateConstraint` and `RestrictSpec`. Exhaustive matches must handle
-  `RouteResolutionError::CredentialBindUnavailable` and the new `ConfigScope`
-  variants.
-
-- **Breaking Rust API addition.** `RequestExtension` adds `trace_flags`, the
-  inbound W3C `trace-flags`. Struct literals must set it, or end with
-  `..Default::default()`.
-
-- **Breaking Rust API addition.** `OAuthDelegatorConfig` adds
-  `scheme_prefix`; struct literals must set it, to `"Bearer "` for the
-  previous behaviour.
-  ([#139](https://github.com/praxis-proxy/policy/issues/139))
-
-- **Breaking Rust API addition.** `TokenUsage` adds `cached_input_tokens`,
-  `reasoning_tokens` and `reasoning_in_output`; struct literals must set them
-  or end with `..Default::default()`. Serialized usage without the new fields
-  still deserializes.
-  ([#413](https://github.com/praxis-proxy/policy/issues/413))
+  `register_apl`, and a bad entry fails the load.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **Breaking: `identity/jwt` requires `mode: sequential`, and
+  `oauth/introspection` requires `audiences` or
+  `skip_audience_validation: true`.**
+  ([#337](https://github.com/praxis-proxy/policy/pull/337))
+- **Breaking for `audit/ocsf` consumers.** Records declare OCSF `1.10.0`, and
+  signatures move to `attestation_list[0].signatures[0].value`;
+  `sign::signature_value` reads either location.
+  ([#412](https://github.com/praxis-proxy/policy/pull/412))
+- **Breaking HTTP callout errors.** `HttpRequestError` is `#[non_exhaustive]`
+  and `Transport { error, attempts }` reports dispatched attempts.
+  `HttpTransportError` adds `UnauthorizedIo` and `UnauthorizedResponseTooLarge`.
+  ([#427](https://github.com/praxis-proxy/policy/pull/427))
+- **Breaking Rust API additions.** Struct literals and exhaustive matches must
+  account for routed credential fields and variants
+  ([#446](https://github.com/praxis-proxy/policy/pull/446)),
+  `RequestExtension::trace_flags`
+  ([#437](https://github.com/praxis-proxy/policy/pull/437)),
+  `OAuthDelegatorConfig::scheme_prefix`
+  ([#421](https://github.com/praxis-proxy/policy/pull/421)), new `TokenUsage`
+  fields ([#433](https://github.com/praxis-proxy/policy/pull/433)), and
+  `Extensions::check_persistent_ratelimit` with
+  `Capability::CheckPersistentRatelimit`
+  ([#435](https://github.com/praxis-proxy/policy/pull/435)).
+- **Limitador 0.16.0.** Rate-limit conditions run in Limitador's own CEL
+  environment, sharing the `cel` crate with the decision point. A missing map
+  key makes a condition false, and `panic = "abort"` builds are no longer
+  refused.
+  ([#434](https://github.com/praxis-proxy/policy/pull/434))
+- **Dependency updates.** Limitador 0.15.0
+  ([#429](https://github.com/praxis-proxy/policy/pull/429)), CEL 0.16.1
+  ([#428](https://github.com/praxis-proxy/policy/pull/428)), serde_json
+  1.0.157 ([#430](https://github.com/praxis-proxy/policy/pull/430)), ecdsa
+  0.17.1 for the yanked 0.17.0 (RUSTSEC-2026-0675, P-521 only; unused here)
+  ([#447](https://github.com/praxis-proxy/policy/pull/447)), and getrandom,
+  http, redis, rustls, sha2 and rcgen updates and lockfile refreshes
+  ([#464](https://github.com/praxis-proxy/policy/pull/464)).
 
 ### Fixed
 
-- **CEL evaluation off the async worker.** The `cel` decision point now runs
-  each evaluation on Tokio's blocking pool, as `opa` does. A slow expression no
-  longer stalls the other requests on its worker thread, and the executor's
-  per-handler timeout fires on time and reports the route handler as timed out.
-  An evaluation that has started still runs to completion; its result is
-  discarded. A panic in a custom CEL function fails the step with a fixed
-  dispatch error under either `on_error` mode, without the panic message.
-  `CelResolver` now needs a Tokio runtime when called directly.
-  ([#449](https://github.com/praxis-proxy/policy/issues/449))
+- **CEL evaluation off the async worker.** The `cel` decision point runs on
+  Tokio's blocking pool, so a slow expression no longer stalls its worker and
+  timeouts fire on time.
+  ([#452](https://github.com/praxis-proxy/policy/pull/452))
+- **Duplicate plugin shutdown.** Overlapping `shutdown` calls share one
+  teardown, and a cancelled shutdown resumes without replaying hooks that
+  already returned.
+  ([#453](https://github.com/praxis-proxy/policy/pull/453))
+- **Route cache and overlapping loads.** A request racing a reload no longer
+  caches plugins from the replaced config, and concurrent loads no longer
+  compile APL against each other's decision points or plugins.
+  ([#448](https://github.com/praxis-proxy/policy/pull/448))
+- **Bounded token fallback.** `missing_usage_charge` above `u32::MAX` fails the
+  load, so large fallbacks cannot wrap a counter.
+  ([#417](https://github.com/praxis-proxy/policy/pull/417))
+- **Inline JWK `kid`.** An `identity/jwt` inline JWK that declares a `kid`
+  now verifies tokens naming it.
+  ([#422](https://github.com/praxis-proxy/policy/pull/422))
+- **API key file reloads.** Reloads publish in order under one lock, off the
+  async worker, so a revoked key cannot be restored by a racing reload.
+  ([#423](https://github.com/praxis-proxy/policy/pull/423))
 
-- **Bounded token rate-limit fallback.** `ratelimit/limitador` rejects
-  `missing_usage_charge` values above 4,294,967,295 (`u32::MAX`) at load, matching
-  the range of reported token counts. A few large fallback reports can no longer
-  wrap the embedded counter and reopen an exhausted budget.
+### Internal
 
-- **Inline JWK `kid`.** An `identity/jwt` `decoding_key: { kind: jwk }` that
-  declares a `kid` now verifies tokens whose header names that `kid`; they
-  were denied as `auth.unknown_kid`. Tokens without a `kid` still verify, and
-  any other `kid` is still refused.
-  ([#190](https://github.com/praxis-proxy/policy/issues/190))
-
-- **API key file reloads.** The `identity/api-key` `file` provider now reads,
-  parses and publishes a reload under one lock, so two reloads straddling a
-  file replacement can no longer publish in reverse order and restore a revoked
-  key. The request-path reload runs on the blocking pool instead of the async
-  worker. After an idle period past `max_staleness_secs`, a burst of lookups
-  waits for the one in-flight reload, at most two seconds, rather than denying
-  as `auth.directory_unavailable` against the records it is about to replace.
-  ([#347](https://github.com/praxis-proxy/policy/issues/347))
-
-- **Route cache after a reload.** A request that resolved its route against
-  the configuration a reload had just replaced could cache what it built after
-  the reload cleared the cache, so later requests ran the old load's plugins
-  until the next clear. It is no longer cached, and each cached entry records
-  the configuration it was built from, so a request still on the old one
-  rebuilds rather than reading what the new one cached, and the reverse.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
-
-- **Overlapping config loads.** Two loads running at once could publish in
-  between one load's snapshot and its visitor walk, so APL compiled that load's
-  routes against the other load's decision points, plugins or session store.
-  Loads now take turns, each holding until its walk finishes.
-  ([#379](https://github.com/praxis-proxy/policy/issues/379))
+- Proposals for Budget Admission
+  ([#418](https://github.com/praxis-proxy/policy/pull/418)) and the tenant
+  boundary model ([#411](https://github.com/praxis-proxy/policy/pull/411)); a
+  plan for routed provider credential injection
+  ([#415](https://github.com/praxis-proxy/policy/pull/415)).
+- Update the maintainers list and the PR review tracker workflow.
+- Use the same Valkey image for coverage and integration CI.
+  ([#463](https://github.com/praxis-proxy/policy/pull/463))
 
 ## [0.8.0] - 2026-12-04
 
@@ -1757,7 +1582,8 @@ First release. The engine was extracted from another project rather than written
 
 - **191 lint rules configured across rustc, clippy and rustdoc,** every one at an explicit level. Anything that could silently change an enforcement decision is denied; [`docs/dev/lints.md`](docs/dev/lints.md) explains each group that is not.
 
-[Unreleased]: https://github.com/praxis-proxy/policy/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/praxis-proxy/policy/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/praxis-proxy/policy/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/praxis-proxy/policy/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/praxis-proxy/policy/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/praxis-proxy/policy/compare/v0.5.0...v0.6.0
