@@ -17,6 +17,7 @@
 //! - `delegator_oauth` (`oauth`) — kind `delegator/oauth`
 //! - `delegator_vault` (`delegator-vault`) — kind `delegator/vault`
 //! - `elicitation_ciba` (`elicitation-ciba`) — kind `elicitation/ciba`
+//! - `budget` (`experimental-budget`): admission-flag normalization
 //! - `quota` (`experimental-quota`) — kind `quota/limitador`
 //! - `ratelimit` (`experimental-ratelimit`): kind `ratelimit/limitador`
 //! - `oauth_introspection` (`oauth-introspection`): kind `oauth/introspection`
@@ -47,6 +48,9 @@ pub mod elicitation_ciba;
 
 #[cfg(feature = "delegator-vault")]
 pub mod delegator_vault;
+
+#[cfg(feature = "experimental-budget")]
+pub mod budget;
 
 #[cfg(feature = "experimental-quota")]
 pub mod quota;
