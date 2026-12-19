@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::match_entry::{ContentKind, MatchEntry, route_only_effect};
 use crate::pipeline::{FieldRule, Pipeline, ScanKind, Stage, TaintScope, TypeCheck};
 use crate::plugin_decl::PluginOverride;
 use crate::rules::{CompareOp, CompiledRoute, Condition, Effect, Expression, Literal, Rule};
@@ -3270,8 +3271,8 @@ fn parse_taint_scope(s: &str, src: &str) -> Result<TaintScope, ParseError> {
 #[derive(Debug, Default, Deserialize)]
 /// One route's raw blocks, before compilation.
 ///
-/// `deny_unknown_fields` is what keeps a policy from being dropped: the four
-/// fields below are the whole APL body, and a catch-all here would swallow a
+/// `deny_unknown_fields` is what keeps a policy from being dropped: the fields
+/// below are the whole APL body, and a catch-all here would swallow a
 /// removed spelling into a route that compiles empty. Safe because the struct
 /// has no `#[serde(flatten)]`. A section's structural keys never reach this
 /// shape: the APL runtime copies only the policy terms into the block it
@@ -3297,6 +3298,35 @@ pub struct RouteYaml {
     /// `plugins:` declaration at dispatch time.
     #[serde(default)]
     pub plugins: HashMap<String, PluginOverride>,
+
+    /// `match:` entries. Each one selects content parts and runs its own
+    /// field rules and authorization against that part.
+    #[serde(default, rename = "match")]
+    pub matches: Vec<MatchYaml>,
+}
+
+/// One raw `match:` entry, before its field chains and authorization compile.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchYaml {
+    /// Content-part kind. Absent matches every kind.
+    #[serde(default)]
+    kind: Option<ContentKind>,
+    /// Exact name or glob. Absent matches every name.
+    #[serde(default)]
+    name: Option<String>,
+    /// Position in `message.content`.
+    #[serde(default)]
+    index: Option<u64>,
+    /// Argument-side field chains.
+    #[serde(default)]
+    args: HashMap<String, String>,
+    /// Result-side field chains.
+    #[serde(default)]
+    result: HashMap<String, String>,
+    /// The entry's authorization block. `None` means the key was absent.
+    #[serde(default, deserialize_with = "authorization_block")]
+    authorization: Option<AuthorizationYaml>,
 }
 
 /// Read the `authorization:` value, treating an explicit null as a block that
@@ -3412,6 +3442,304 @@ fn compile_declared_pipeline(half: &str, field: &str, chain: &str) -> Result<Pip
     Ok(pipeline)
 }
 
+/// Compile `match:` entries.
+///
+/// An empty field path is a load error here. A route-level empty path keeps
+/// today's skip. `delegate()`, `restrict()`, and elicitation stay route-level.
+fn compile_match_entries(source: &str, raw: &[MatchYaml]) -> Result<Vec<MatchEntry>, ParseError> {
+    let mut entries = Vec::with_capacity(raw.len());
+    for (i, raw_entry) in raw.iter().enumerate() {
+        let entry_source = format!("{source}.match[{i}]");
+        if raw_entry
+            .name
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(ParseError::Rule {
+                rule: format!("{entry_source}.name"),
+                msg: "a match `name` must be an exact name or a glob".into(),
+            });
+        }
+        if let Some(kind) = raw_entry.kind
+            && !kind_has_name(kind)
+            && raw_entry.name.is_some()
+        {
+            return Err(ParseError::Rule {
+                rule: format!("{entry_source}.name"),
+                msg: format!(
+                    "`{}` has no name. Remove `name`, or select a part that has one",
+                    content_kind_name(kind)
+                ),
+            });
+        }
+        let index = match raw_entry.index {
+            Some(value) => Some(usize::try_from(value).map_err(|error| ParseError::Rule {
+                rule: format!("{entry_source}.index"),
+                msg: format!("index {value} does not fit this target: {error}"),
+            })?),
+            None => None,
+        };
+        reject_empty_authorization(&entry_source, raw_entry.authorization.as_ref())?;
+        let mut entry = MatchEntry {
+            kind: raw_entry.kind,
+            name: raw_entry.name.clone(),
+            index,
+            source: entry_source.clone(),
+            ..MatchEntry::default()
+        };
+        for (half, fields, out) in [
+            ("args", &raw_entry.args, &mut entry.args),
+            ("result", &raw_entry.result, &mut entry.result),
+        ] {
+            // A YAML map has no order, and `HashMap` iteration follows the hash
+            // seed. Overlapping paths such as `obj` and `obj.key` would then
+            // redact different values on each load. Path order is stable.
+            let mut ordered: Vec<_> = fields.iter().collect();
+            ordered.sort_by(|left, right| left.0.cmp(right.0));
+            for (field, chain) in ordered {
+                if field.is_empty() {
+                    return Err(ParseError::Rule {
+                        rule: format!("{entry_source}.{half}"),
+                        msg: "an empty field path in a match entry is a load error. A route-level \
+                              empty path still skips at runtime"
+                            .into(),
+                    });
+                }
+                if matches!(
+                    raw_entry.kind,
+                    Some(ContentKind::Text | ContentKind::Thinking)
+                ) && field != "text"
+                {
+                    return Err(ParseError::Rule {
+                        rule: format!("{entry_source}.{half}.{field}"),
+                        msg: "a text or thinking part projects to `text`. Address that field"
+                            .into(),
+                    });
+                }
+                let pipeline = compile_declared_pipeline(half, field, chain)?;
+                out.push(FieldRule {
+                    field: field.clone(),
+                    pipeline,
+                    source: format!("{entry_source}.{half}.{field}"),
+                });
+            }
+        }
+        let (auth_pre, auth_post) = raw_entry
+            .authorization
+            .as_ref()
+            .map(|authorization| {
+                (
+                    authorization.pre_invocation.clone().unwrap_or_default(),
+                    authorization.post_invocation.clone().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        for (phase, steps, out) in [
+            ("pre_invocation", &auth_pre, &mut entry.pre_invocation),
+            ("post_invocation", &auth_post, &mut entry.post_invocation),
+        ] {
+            for (step_index, step_yaml) in steps.iter().enumerate() {
+                let step_source = format!("{entry_source}.{phase}[{step_index}]");
+                let step = parse_step(step_yaml, &step_source)?;
+                let effect = step_to_top_level_effect(step)?;
+                if phase == "post_invocation" {
+                    let mut fetches = Vec::new();
+                    effect.collect_fetch_names(&mut fetches);
+                    if !fetches.is_empty() {
+                        return Err(ParseError::Rule {
+                            rule: step_source,
+                            msg: "`fetch(...)` is allowed only in authorization.pre_invocation"
+                                .into(),
+                        });
+                    }
+                }
+                if let Some(found) = route_only_effect(&effect) {
+                    return Err(ParseError::Rule {
+                        rule: step_source,
+                        msg: format!(
+                            "`{found}` stays on the route in v1. A match entry cannot delegate, \
+                             restrict, or request approval"
+                        ),
+                    });
+                }
+                reject_non_text_field_op(raw_entry.kind, phase, &effect, &entry_source)?;
+                out.push(effect);
+            }
+        }
+        reject_unrunnable_field_block(&entry)?;
+        if entry.args.is_empty()
+            && entry.result.is_empty()
+            && entry.pre_invocation.is_empty()
+            && entry.post_invocation.is_empty()
+        {
+            return Err(ParseError::Rule {
+                rule: entry_source,
+                msg: "a match entry declares no field rules and no authorization step".into(),
+            });
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// A field block the selected kind never runs is a load error.
+///
+/// A tool call, a prompt request, and a resource reference are addressed with
+/// `args:`. A tool result, a resource, and a prompt result are addressed with
+/// `result:`. An entry that names no kind can select either, so both blocks
+/// stay legal there. Text-like parts run `args:` before the call and `result:`
+/// after it.
+fn reject_unrunnable_field_block(entry: &MatchEntry) -> Result<(), ParseError> {
+    let Some(kind) = entry.kind else {
+        return Ok(());
+    };
+    let (half, runs) =
+        if !entry.args.is_empty() && !entry.runs_args_on_pre() && !entry.runs_args_on_post() {
+            ("args", "result")
+        } else if !entry.result.is_empty() && !entry.runs_result_on_post() {
+            ("result", "args")
+        } else {
+            return Ok(());
+        };
+    Err(ParseError::Rule {
+        rule: format!("{}.{half}", entry.source),
+        msg: format!(
+            "a `{}` match runs `{runs}:`, not `{half}:`",
+            content_kind_name(kind)
+        ),
+    })
+}
+
+/// The `kind:` token for a content part.
+fn content_kind_name(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::Text => "text",
+        ContentKind::Thinking => "thinking",
+        ContentKind::ToolCall => "tool_call",
+        ContentKind::ToolResult => "tool_result",
+        ContentKind::Resource => "resource",
+        ContentKind::ResourceRef => "resource_ref",
+        ContentKind::PromptRequest => "prompt_request",
+        ContentKind::PromptResult => "prompt_result",
+        ContentKind::Image => "image",
+        ContentKind::Video => "video",
+        ContentKind::Audio => "audio",
+        ContentKind::Document => "document",
+    }
+}
+
+/// A text or thinking part has one field, `text`. A field operation on any
+/// other path would not address the part.
+///
+/// The operation also has to name the side that kind runs in this phase.
+/// A tool call keeps `args.` on Post. Text uses `result.` on Post and `args.`
+/// before the call. An entry that names no kind can select either side, so
+/// its operations stay legal. Nested effects are checked the same way.
+fn reject_non_text_field_op(
+    kind: Option<ContentKind>,
+    phase: &str,
+    effect: &Effect,
+    source: &str,
+) -> Result<(), ParseError> {
+    let Some(kind) = kind else {
+        return Ok(());
+    };
+    match effect {
+        Effect::FieldOp { path, .. } => reject_field_op_path(kind, phase, path, source),
+        Effect::Sequential(effects) | Effect::Parallel(effects) => {
+            for effect in effects {
+                reject_non_text_field_op(Some(kind), phase, effect, source)?;
+            }
+            Ok(())
+        },
+        Effect::When { body, .. } | Effect::WhenPdp { body, .. } => {
+            for effect in body {
+                reject_non_text_field_op(Some(kind), phase, effect, source)?;
+            }
+            Ok(())
+        },
+        Effect::Pdp {
+            on_allow, on_deny, ..
+        } => {
+            for effect in on_allow.iter().chain(on_deny) {
+                reject_non_text_field_op(Some(kind), phase, effect, source)?;
+            }
+            Ok(())
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Whether this kind exposes a name a `name:` selector can match.
+///
+/// Text, thinking, and media parts do not. A `name:` selector on one of them
+/// matches nothing.
+fn kind_has_name(kind: ContentKind) -> bool {
+    matches!(
+        kind,
+        ContentKind::ToolCall
+            | ContentKind::ToolResult
+            | ContentKind::Resource
+            | ContentKind::ResourceRef
+            | ContentKind::PromptRequest
+            | ContentKind::PromptResult
+    )
+}
+
+/// The field side a content kind carries in one authorization phase.
+///
+/// This matches the runtime: tool calls, prompt requests, and resource
+/// references stay on `args` in both phases. Tool results, resources, and
+/// prompt results stay on `result`. Text-like parts use `args` before the
+/// call and `result` after it.
+fn field_side_token(kind: ContentKind, phase: &str) -> &'static str {
+    match kind {
+        ContentKind::ToolCall | ContentKind::PromptRequest | ContentKind::ResourceRef => "args",
+        ContentKind::ToolResult | ContentKind::Resource | ContentKind::PromptResult => "result",
+        ContentKind::Text
+        | ContentKind::Thinking
+        | ContentKind::Image
+        | ContentKind::Video
+        | ContentKind::Audio
+        | ContentKind::Document => {
+            if phase == "post_invocation" {
+                "result"
+            } else {
+                "args"
+            }
+        },
+    }
+}
+
+fn reject_field_op_path(
+    kind: ContentKind,
+    phase: &str,
+    path: &str,
+    source: &str,
+) -> Result<(), ParseError> {
+    let side = field_side_token(kind, phase);
+    let Some(field) = path
+        .strip_prefix(side)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return Err(ParseError::Rule {
+            rule: format!("{source}.{path}"),
+            msg: format!(
+                "a `{}` match addresses this part with `{side}.` in `{phase}`. `{path}` cannot \
+                 run there",
+                content_kind_name(kind)
+            ),
+        });
+    };
+    if matches!(kind, ContentKind::Text | ContentKind::Thinking) && field != "text" {
+        return Err(ParseError::Rule {
+            rule: format!("{source}.{path}"),
+            msg: "a text or thinking part projects to `text`. Address that field".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Compile one deserialized route block into the validated effect tree.
 fn compile_apl_blocks(source: &str, raw: RouteYaml) -> Result<CompiledRoute, ParseError> {
     reject_empty_authorization(source, raw.authorization.as_ref())?;
@@ -3465,6 +3793,7 @@ fn compile_apl_blocks(source: &str, raw: RouteYaml) -> Result<CompiledRoute, Par
         }
     }
     route.plugin_overrides = raw.plugins;
+    route.matches = compile_match_entries(source, &raw.matches)?;
 
     if let Some(duplicate) = route.duplicate_fetch_name() {
         return Err(ParseError::Rule {
@@ -5874,6 +6203,296 @@ result:
         assert_eq!(compiled.pre_invocation.len(), 1);
         assert_eq!(compiled.result.len(), 1);
         assert_eq!(compiled.result[0].field, "ssn");
+    }
+
+    #[test]
+    fn match_entry_compiles_and_a_tool_call_registers_the_post_phase() {
+        let yaml = r#"
+match:
+  - kind: tool_call
+    name: get_compensation
+    authorization:
+      post_invocation:
+        - when: "!role.hr"
+          do: "deny('hr role required')"
+    args:
+      salary: redact
+"#;
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_policy_block_value("routes.llm:claude", &value).expect("compile");
+        assert_eq!(compiled.matches.len(), 1);
+        assert_eq!(
+            compiled.matches[0].name.as_deref(),
+            Some("get_compensation")
+        );
+        assert!(
+            compiled.matches[0]
+                .args
+                .iter()
+                .any(|rule| rule.field == "salary")
+        );
+        assert!(!compiled.matches[0].post_invocation.is_empty());
+        let phases = compiled.declared_phases();
+        assert!(phases.contains(crate::rules::Phase::Result));
+        assert!(phases.contains(crate::rules::Phase::PostInvocation));
+    }
+
+    #[test]
+    fn match_entry_resource_ref_args_register_the_post_phase() {
+        let yaml = r#"
+match:
+  - kind: resource_ref
+    args:
+      selector: redact
+"#;
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_policy_block_value("routes.resource:hr", &value).expect("compile");
+        assert!(compiled.matches[0].runs_args_on_post());
+        assert!(!compiled.matches[0].runs_result_on_post());
+        let phases = compiled.declared_phases();
+        assert!(phases.contains(crate::rules::Phase::Args));
+        assert!(phases.contains(crate::rules::Phase::Result));
+    }
+
+    #[test]
+    fn a_field_block_with_no_phase_for_its_kind_is_rejected() {
+        for (yaml, needle) in [
+            (
+                "match:\n  - kind: tool_call\n    result:\n      salary: redact\n",
+                "a `tool_call` match runs `args:`, not `result:`",
+            ),
+            (
+                "match:\n  - kind: tool_call\n    args:\n      salary: redact\n    result:\n      \
+                 bonus: redact\n",
+                "not `result:`",
+            ),
+            (
+                "match:\n  - kind: prompt_request\n    result:\n      name: redact\n",
+                "a `prompt_request` match runs `args:`, not `result:`",
+            ),
+            (
+                "match:\n  - kind: resource_ref\n    result:\n      uri: redact\n",
+                "a `resource_ref` match runs `args:`, not `result:`",
+            ),
+            (
+                "match:\n  - kind: tool_result\n    args:\n      output: redact\n",
+                "a `tool_result` match runs `result:`, not `args:`",
+            ),
+            (
+                "match:\n  - kind: resource\n    args:\n      uri: redact\n",
+                "a `resource` match runs `result:`, not `args:`",
+            ),
+            (
+                "match:\n  - kind: prompt_result\n    args:\n      description: redact\n",
+                "a `prompt_result` match runs `result:`, not `args:`",
+            ),
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let err = compile_policy_block_value("route", &value)
+                .expect_err("the field block has no phase for this kind")
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "expected {needle} in {err} for {yaml}"
+            );
+        }
+
+        for yaml in [
+            "match:\n  - result:\n      text: redact\n",
+            "match:\n  - kind: text\n    result:\n      text: redact\n",
+            "match:\n  - kind: text\n    args:\n      text: redact\n",
+            "match:\n  - kind: tool_result\n    result:\n      output: redact\n",
+            "match:\n  - kind: image\n    args:\n      alt: redact\n    result:\n      alt: \
+             redact\n",
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            compile_policy_block_value("route", &value)
+                .unwrap_or_else(|err| panic!("this block can run: {yaml}: {err}"));
+        }
+    }
+
+    #[test]
+    fn a_name_selector_on_a_nameless_kind_is_rejected() {
+        for (yaml, needle) in [
+            (
+                "match:\n  - kind: text\n    name: greeting\n    result:\n      text: redact\n",
+                "`text` has no name",
+            ),
+            (
+                "match:\n  - kind: image\n    name: \"*\"\n    args:\n      alt: redact\n",
+                "`image` has no name",
+            ),
+            (
+                "match:\n  - kind: thinking\n    name: trace\n    result:\n      text: redact\n",
+                "`thinking` has no name",
+            ),
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let err = compile_policy_block_value("route", &value)
+                .expect_err("this kind has no name")
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "expected {needle} in {err} for {yaml}"
+            );
+        }
+        for yaml in [
+            "match:\n  - name: get_compensation\n    args:\n      salary: redact\n",
+            "match:\n  - kind: tool_call\n    name: get_comp*\n    args:\n      salary: redact\n",
+            "match:\n  - kind: resource\n    name: hr://employees/*\n    result:\n      content: \
+             redact\n",
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            compile_policy_block_value("route", &value)
+                .unwrap_or_else(|err| panic!("this name can match: {yaml}: {err}"));
+        }
+    }
+
+    #[test]
+    fn a_field_operation_on_the_wrong_side_for_its_phase_is_rejected() {
+        for (yaml, needle) in [
+            (
+                r#"
+match:
+  - kind: text
+    authorization:
+      post_invocation:
+        - when: role.hr
+          do: "args.text | redact"
+"#,
+                "with `result.` in `post_invocation`",
+            ),
+            (
+                r#"
+match:
+  - kind: text
+    authorization:
+      pre_invocation:
+        - when: role.hr
+          do: "result.text | redact"
+"#,
+                "with `args.` in `pre_invocation`",
+            ),
+            (
+                r#"
+match:
+  - kind: tool_call
+    authorization:
+      post_invocation:
+        - when: exists(args.salary)
+          do: "result.salary | redact"
+"#,
+                "`result.salary` cannot run there",
+            ),
+            (
+                r#"
+match:
+  - kind: text
+    authorization:
+      post_invocation:
+        - when: role.hr
+          do: "result.salary | redact"
+"#,
+                "projects to `text`",
+            ),
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let err = compile_policy_block_value("route", &value)
+                .expect_err("this field operation cannot run")
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "expected {needle} in {err} for {yaml}"
+            );
+        }
+        for yaml in [
+            r#"
+match:
+  - kind: text
+    authorization:
+      post_invocation:
+        - when: role.hr
+          do: "result.text | redact"
+"#,
+            r#"
+match:
+  - kind: tool_call
+    authorization:
+      post_invocation:
+        - when: exists(args.salary)
+          do: "args.salary | redact"
+"#,
+            r#"
+match:
+  - authorization:
+      post_invocation:
+        - when: exists(result.salary)
+          do: "result.salary | redact"
+"#,
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            compile_policy_block_value("route", &value)
+                .unwrap_or_else(|err| panic!("this field operation can run: {yaml}: {err}"));
+        }
+    }
+
+    #[test]
+    fn overlapping_match_field_paths_compile_in_path_order() {
+        let yaml = "match:\n  - kind: tool_result\n    result:\n      obj.key: redact\n      obj: \
+                    redact\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_policy_block_value("route", &value).expect("compile");
+        let fields: Vec<_> = compiled.matches[0]
+            .result
+            .iter()
+            .map(|rule| rule.field.as_str())
+            .collect();
+        assert_eq!(fields, vec!["obj", "obj.key"]);
+    }
+
+    #[test]
+    fn match_entry_rejects_route_only_effects_and_an_empty_path() {
+        for (yaml, needle) in [
+            (
+                "match:\n  - kind: tool_call\n    authorization:\n      pre_invocation:\n        - \
+                 \"delegate(workday)\"\n",
+                "delegate()",
+            ),
+            (
+                "match:\n  - kind: tool_call\n    authorization:\n      pre_invocation:\n        - \
+                 restrict: { deny_models: [\"openai/*\"] }\n",
+                "restrict()",
+            ),
+            (
+                "match:\n  - kind: tool_call\n    authorization:\n      pre_invocation:\n        - \
+                 \"require_approval(approver, from: user.manager)\"\n",
+                "elicitation",
+            ),
+            (
+                "match:\n  - kind: text\n    result:\n      \"\": redact\n",
+                "empty field path",
+            ),
+            (
+                "match:\n  - kind: text\n    result:\n      salary: redact\n",
+                "projects to `text`",
+            ),
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let err = compile_policy_block_value("route", &value)
+                .expect_err("the entry is not valid in a match")
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "expected {needle} in {err} for {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_level_empty_field_path_still_loads() {
+        let yaml = "args:\n  \"\": redact\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        compile_policy_block_value("route", &value).expect("a route-level empty path still loads");
     }
 
     #[test]
