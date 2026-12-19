@@ -100,6 +100,13 @@ impl AttributeBag {
         self.attrs.insert(key.into(), value.into());
     }
 
+    /// Remove `prefix` and every key under `prefix.`.
+    pub fn clear_prefix(&mut self, prefix: &str) {
+        let dotted = format!("{prefix}.");
+        self.attrs
+            .retain(|key, _| key != prefix && !key.starts_with(&dotted));
+    }
+
     /// Merge all attributes from `other`, replacing keys already present.
     pub fn extend(&mut self, other: Self) {
         self.attrs.extend(other.attrs);

@@ -617,18 +617,58 @@ pub(crate) fn route_uses_metadata(
     pdp: Option<&dyn PdpResolver>,
 ) -> bool {
     let mut uses_metadata = false;
-    let mut visit = |effect: &Effect| {
-        uses_metadata |= effect_uses_metadata(effect, request_half, pdp);
-    };
     let (effects, field_rules) = if request_half {
         (&route.pre_invocation, &route.args)
     } else {
         (&route.post_invocation, &route.result)
     };
-    walk_effects(effects, &mut visit);
+    {
+        let mut visit = |effect: &Effect| {
+            uses_metadata |= effect_uses_metadata(effect, request_half, pdp);
+        };
+        walk_effects(effects, &mut visit);
+        for entry in &route.matches {
+            let entry_effects = if request_half {
+                &entry.pre_invocation
+            } else {
+                &entry.post_invocation
+            };
+            walk_effects(entry_effects, &mut visit);
+        }
+    }
 
     for field_rule in field_rules {
         uses_metadata |= stages_use_metadata(&field_rule.pipeline.stages);
+    }
+
+    for entry in &route.matches {
+        if request_half {
+            if entry.runs_args_on_pre() {
+                for field_rule in &entry.args {
+                    uses_metadata |= stages_use_metadata(&field_rule.pipeline.stages);
+                }
+            }
+        } else {
+            if entry.runs_args_on_post() {
+                for field_rule in &entry.args {
+                    uses_metadata |= stages_use_metadata(&field_rule.pipeline.stages);
+                }
+            }
+            if entry.args_side_on_post() {
+                walk_effects(&entry.post_invocation, &mut |effect| {
+                    if let Effect::FieldOp { path, stages } = effect
+                        && path.starts_with("args.")
+                    {
+                        uses_metadata |= stages_use_metadata(stages);
+                    }
+                });
+            }
+            if entry.runs_result_on_post() {
+                for field_rule in &entry.result {
+                    uses_metadata |= stages_use_metadata(&field_rule.pipeline.stages);
+                }
+            }
+        }
     }
 
     uses_metadata
@@ -908,7 +948,54 @@ pub(crate) fn collect_plugin_names(route: &CompiledRoute) -> Vec<String> {
             }
         }
     }
+    for entry in &route.matches {
+        let args_side = entry.args_side_on_post();
+        walk_effects(&entry.pre_invocation, &mut |effect| {
+            remember_plugin(effect, true, &mut out, &mut seen);
+        });
+        walk_effects(&entry.post_invocation, &mut |effect| {
+            remember_plugin(effect, false, &mut out, &mut seen);
+            if args_side
+                && let Effect::FieldOp { path, stages } = effect
+                && path.starts_with("args.")
+            {
+                remember_stage_plugins(stages, &mut out, &mut seen);
+            }
+        });
+        for field_rule in entry.args.iter().chain(entry.result.iter()) {
+            remember_stage_plugins(&field_rule.pipeline.stages, &mut out, &mut seen);
+        }
+    }
     out
+}
+
+fn remember_plugin(
+    effect: &Effect,
+    request_half: bool,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match effect {
+        Effect::Plugin { name } => {
+            if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        },
+        Effect::FieldOp { path, stages } if field_op_runs_in_half(path, request_half) => {
+            remember_stage_plugins(stages, out, seen);
+        },
+        _ => {},
+    }
+}
+
+fn remember_stage_plugins(stages: &[Stage], out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for stage in stages {
+        if let Stage::Plugin { name } = stage
+            && seen.insert(name.clone())
+        {
+            out.push(name.clone());
+        }
+    }
 }
 
 /// The plugin names a `CompiledRoute` reaches, split by which half reaches
@@ -987,7 +1074,41 @@ pub(crate) fn collect_plugin_names_by_half(route: &CompiledRoute) -> (Vec<String
     extend_unique(&mut pre, stage_names(&route.args));
     let mut post = names_in(&route.post_invocation, false);
     extend_unique(&mut post, stage_names(&route.result));
+    for entry in &route.matches {
+        extend_unique(&mut pre, names_in(&entry.pre_invocation, true));
+        if entry.runs_args_on_pre() {
+            extend_unique(&mut pre, stage_names(&entry.args));
+        }
+        extend_unique(&mut post, names_in(&entry.post_invocation, false));
+        if entry.runs_args_on_post() {
+            extend_unique(&mut post, stage_names(&entry.args));
+        }
+        if entry.args_side_on_post() {
+            extend_unique(&mut post, args_field_op_names(&entry.post_invocation));
+        }
+        if entry.runs_result_on_post() {
+            extend_unique(&mut post, stage_names(&entry.result));
+        }
+    }
     (pre, post)
+}
+
+fn args_field_op_names(effects: &[Effect]) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_effects(effects, &mut |effect| {
+        if let Effect::FieldOp { path, stages } = effect
+            && path.starts_with("args.")
+        {
+            for stage in stages {
+                if let Stage::Plugin { name } = stage
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+            }
+        }
+    });
+    out
 }
 
 /// Return `(plugin, hook)` pairs for effects whose family fixes the hook.

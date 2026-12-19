@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::constraint::StringSetSpec;
+use crate::match_entry::MatchEntry;
 
 /// Comparison operators in DSL predicates.
 ///
@@ -699,6 +700,11 @@ pub struct CompiledRoute {
     /// wins on collision. `None` leaves the host's default denial behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<DenyResponse>,
+
+    /// Content-part match entries. Empty means today's whole-message behavior.
+    /// `apply_layer` appends them, global first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<MatchEntry>,
 }
 
 impl CompiledRoute {
@@ -725,6 +731,9 @@ impl CompiledRoute {
         if !self.post_invocation.is_empty() {
             set.insert(Phase::PostInvocation);
         }
+        for entry in &self.matches {
+            entry.declare_phases(&mut set);
+        }
         set
     }
 
@@ -744,6 +753,11 @@ impl CompiledRoute {
         let mut names = Vec::new();
         for effect in &self.pre_invocation {
             effect.collect_fetch_names(&mut names);
+        }
+        for entry in &self.matches {
+            for effect in &entry.pre_invocation {
+                effect.collect_fetch_names(&mut names);
+            }
         }
         names
     }
@@ -783,6 +797,8 @@ impl CompiledRoute {
     ///   only in self stay; fields only in `more_specific` are added.
     /// - **`plugin_overrides`**: `HashMap` merge; `more_specific` wins
     ///   on key collisions, otherwise prefix's entries fill gaps.
+    /// - **`matches`**: appended, like the effect lists. Every matching
+    ///   entry runs, so a later layer does not replace an earlier one.
     ///
     /// `self.route_key` is preserved — `apply_layer` doesn't overwrite
     /// identity, just policy content.
@@ -811,6 +827,7 @@ impl CompiledRoute {
         // plugin_overrides: HashMap::extend overwrites on key collision,
         // which is exactly the more_specific-wins semantic.
         self.plugin_overrides.extend(more_specific.plugin_overrides);
+        self.matches.extend(more_specific.matches);
 
         // response: deliberately NOT layered. A custom denial response is
         // scope-local — the entity-less HTTP handler carries the `global`
@@ -998,6 +1015,48 @@ mod tests {
 
         // route_key preserved (apply_layer doesn't touch identity).
         assert_eq!(effective.route_key, "route.get_compensation");
+    }
+
+    #[test]
+    fn apply_layer_appends_match_entries_and_a_tool_call_registers_post() {
+        use crate::match_entry::{ContentKind, MatchEntry};
+        use crate::pipeline::{FieldRule, Pipeline};
+
+        let mut global = CompiledRoute::new("global");
+        global.matches.push(MatchEntry {
+            kind: Some(ContentKind::Thinking),
+            source: "global.match[0]".into(),
+            ..MatchEntry::default()
+        });
+        global.matches[0].result.push(FieldRule {
+            field: "text".into(),
+            pipeline: Pipeline::default(),
+            source: "global.match[0].result.text".into(),
+        });
+
+        let mut route = CompiledRoute::new("route");
+        route.matches.push(MatchEntry {
+            kind: Some(ContentKind::ToolCall),
+            source: "route.match[0]".into(),
+            ..MatchEntry::default()
+        });
+        route.matches[0].args.push(FieldRule {
+            field: "salary".into(),
+            pipeline: Pipeline::default(),
+            source: "route.match[0].args.salary".into(),
+        });
+
+        global.apply_layer(route);
+        assert_eq!(global.matches.len(), 2);
+        assert_eq!(global.matches[0].source, "global.match[0]");
+        assert_eq!(global.matches[1].source, "route.match[0]");
+
+        let phases = global.declared_phases();
+        assert!(phases.contains(Phase::Result));
+        assert!(
+            phases.contains(Phase::Args),
+            "a tool-call args block also runs when the call is invoked"
+        );
     }
 
     #[test]
