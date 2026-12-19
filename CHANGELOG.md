@@ -104,6 +104,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking Rust API addition.** `RoutePayload` adds `field_side`. A struct
+  literal that set `args`, `result`, and `structured` no longer compiles.
+  Migration: `RoutePayload::from_parts(args, result, structured)`. Leave the
+  side unset so the hook phase still chooses it. A match entry sets the side
+  on the payload it builds for one part.
+
+- **APL addresses one content part.** A `match` entry now selects one CMF
+  content part by kind, name, or index, and field rules and authorization run
+  on that part. This changes existing message handling. A route without
+  `match` still treats the message as it does today.
+  ([#76](https://github.com/praxis-proxy/policy/issues/76),
+  [#201](https://github.com/praxis-proxy/policy/pull/201))
+
 - **Breaking authentication config types.** `RouteIdentityConfig.steps` is a
   `Vec<AuthenticationEntry>` and `RouteIdentityStep` becomes `ResolverStep`;
   use `resolver_steps()` to walk every named resolver. Rate-limit and

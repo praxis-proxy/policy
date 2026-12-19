@@ -96,6 +96,24 @@ pub fn validate_parallel_plugin_modes<L: PluginModeLookup + ?Sized>(
             );
         }
     }
+    // Match entries are stacked onto the effective route, including entries
+    // inherited from a broader layer. They schedule the same effects.
+    for entry in &route.matches {
+        for (phase_name, effects) in [
+            ("pre_invocation", entry.pre_invocation.as_slice()),
+            ("post_invocation", entry.post_invocation.as_slice()),
+        ] {
+            for (idx, effect) in effects.iter().enumerate() {
+                walk_effect(
+                    effect,
+                    &format!("{}.{phase_name}[{idx}]", entry.source),
+                    false,
+                    registry,
+                    &mut errors,
+                );
+            }
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -330,6 +348,25 @@ mod tests {
         let err = validate_parallel_plugin_modes(&route, &reg).unwrap_err();
         assert!(err.contains("`a`"), "names a: {err}");
         assert!(err.contains("`b`"), "names b: {err}");
+    }
+
+    #[test]
+    fn a_match_entry_parallel_uses_the_same_mode_gate() {
+        let reg = MockLookup::new().with("mutator", PluginMode::Sequential);
+        let mut route = CompiledRoute::new("test_route");
+        route
+            .matches
+            .push(praxis_policy_apl_core::match_entry::MatchEntry {
+                pre_invocation: vec![rule(vec![parallel_plugin("mutator")])],
+                source: "routes.test_route.match[0]".into(),
+                ..praxis_policy_apl_core::match_entry::MatchEntry::default()
+            });
+        let err = validate_parallel_plugin_modes(&route, &reg).unwrap_err();
+        assert!(err.contains("mutator"), "names plugin: {err}");
+        assert!(
+            err.contains("routes.test_route.match[0].pre_invocation"),
+            "names the match entry: {err}"
+        );
     }
 
     #[test]
