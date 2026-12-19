@@ -85,7 +85,7 @@ Without `builtins`, you get the engine alone and no extensions compiled in. Name
 
 For the FIPS profile, disable defaults and select `fips`, optionally with `api-key` and `jwt-openssl-fips`; the host should require `crypto_capability_report().fips_profile_is_safe()` before serving. `PolicyEngine::initialize()` checks that the shared SHA-256 backend works. This profile rejects keyed content provenance, which requires HMAC; unkeyed content provenance remains available through SHA-256. See [FIPS](docs/content/guides/fips.md).
 
-The crates are versioned together and released together, so a single `0.9.0` requirement covers the set. Policy requires Rust 1.92 or newer, as checked by the MSRV workflow. [The development toolchain pin](rust-toolchain.toml) also selects the compiler for CI's stable jobs and releases.
+The crates are versioned together and released together, so a single `0.9.0` requirement covers the set. Policy requires Rust 1.92 or newer, as checked by the MSRV workflow. [The development toolchain pin](rust-toolchain.toml) also selects the compiler for regular CI builds and releases.
 
 ## Documentation
 
