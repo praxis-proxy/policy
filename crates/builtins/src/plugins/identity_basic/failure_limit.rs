@@ -314,11 +314,15 @@ impl Drop for RecoveryLease {
         // Saturating, not wrapping: a count that reached zero and underflowed
         // would read as full and refuse every recovery for the life of the
         // process, which is the outage this path exists to avoid.
-        let _ = self.in_flight.fetch_update(
+        let mut held = self.in_flight.load(std::sync::atomic::Ordering::Acquire);
+        while let Err(current) = self.in_flight.compare_exchange_weak(
+            held,
+            held.saturating_sub(1),
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
-            |held| Some(held.saturating_sub(1)),
-        );
+        ) {
+            held = current;
+        }
     }
 }
 

@@ -44,6 +44,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the coverage toolchain
+        id: coverage-toolchain
+        run: |
+          toolchain=$(make coverage-toolchain)
+          echo "version=$toolchain" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$toolchain" --profile minimal --component llvm-tools-preview
+          rustc +"$toolchain" --version --verbose
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -52,8 +59,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: ${{ runner.os }}-cargo-coverage-
+          key: ${{ runner.os }}-cargo-coverage-${{ steps.coverage-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-coverage-${{ steps.coverage-toolchain.outputs.version }}-
       # cargo-llvm-cov installs itself through the Makefile target, the same
       # way it does locally. Cached via ~/.cargo/bin so it is built once.
       - name: Floor and LCOV report

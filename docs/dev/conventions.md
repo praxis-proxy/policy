@@ -130,6 +130,15 @@ and produces `lcov.info`. The floor only ratchets up,
 never down. The Makefile is the authority on coverage
 flags and exclusions; `ppe-benches` is excluded.
 
+`make coverage-toolchain` prints the pinned Rust version. Coverage uses
+that compiler and its LLVM tools to keep line counts comparable across
+development toolchain updates. Install it before running coverage locally.
+
+```console
+rustup toolchain install "$(make coverage-toolchain)" --profile minimal --component llvm-tools-preview
+make coverage
+```
+
 Coverage uses the expanded `WORKSPACE_TEST_FEATURES`
 RustCrypto profile and includes ignored tests. FIPS is
 excluded; its behavior is checked by `make

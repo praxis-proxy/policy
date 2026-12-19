@@ -137,9 +137,9 @@ impl CredentialCache {
         &self,
         key: String,
         mint_fn: F,
-    ) -> Result<Served, Arc<PluginViolation>>
+    ) -> Result<Served, Arc<Box<PluginViolation>>>
     where
-        F: std::future::Future<Output = Result<Mint, PluginViolation>>,
+        F: std::future::Future<Output = Result<Mint, Box<PluginViolation>>>,
     {
         let entry = self
             .inner
@@ -278,7 +278,7 @@ mod tests {
 
         let err = cache
             .get_or_mint(key.clone(), async {
-                Err(PluginViolation::new("test.fail", "boom"))
+                Err(Box::new(PluginViolation::new("test.fail", "boom")))
             })
             .await
             .unwrap_err();

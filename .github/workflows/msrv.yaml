@@ -3,9 +3,7 @@
 
 name: MSRV
 
-# The declared minimum supported Rust version must actually build the tree.
-# rust-toolchain.toml pins the same version, so this job proves the declaration
-# in Cargo.toml `rust-version` is honest rather than aspirational.
+# Check the minimum supported Rust version declared in Cargo.toml.
 
 on:
   push:
@@ -32,6 +30,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read workspace MSRV
+        id: msrv
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["rust-version"]
+          # Test the first patch release when the manifest specifies a minor.
+          if version.count(".") == 1:
+              version += ".0"
+          print(f"version={version}")
+          PY
+      - name: Install the MSRV toolchain
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -40,10 +55,12 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: ${{ runner.os }}-cargo-msrv-
-      - run: cargo check --workspace --all-targets
-      # Without this the MSRV claim is unproven against cedar-policy,
-      # regorus, redis and jsonwebtoken: they sit behind features that a
-      # default-feature check does not enable.
-      - run: make check
+          key: ${{ runner.os }}-cargo-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-msrv-${{ steps.msrv.outputs.version }}-
+      - name: Check the workspace feature matrix at the MSRV
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        run: |
+          rustc --version
+          cargo --version
+          make check CARGO='cargo --locked'

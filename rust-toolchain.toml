@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
 
-# Pin the toolchain so local builds, CI, and the release pipeline agree. This
-# version is also the project MSRV, mirrored in Cargo.toml `rust-version` and
-# clippy.toml `msrv`. Bump all three together.
+# Pin the development, CI, and release toolchain. The separate MSRV workflow
+# uses the workspace `rust-version` in Cargo.toml.
 
 [toolchain]
-channel = "1.96.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt", "rust-analyzer", "llvm-tools-preview"]

@@ -72,6 +72,7 @@ help:
 	@echo "Supply chain & coverage:"
 	@echo "  audit             cargo deny check (advisories, licenses, bans, sources)"
 	@echo "  coverage          Coverage summary, gated at COVERAGE_FLOOR percent"
+	@echo "  coverage-toolchain  Print the Rust version used for coverage"
 	@echo "  mutants           Run mutation testing (cargo-mutants)"
 	@echo "  semver            Check semver compatibility (cargo-semver-checks)"
 	@echo ""
@@ -528,6 +529,15 @@ audit:
 # The coverage workflow calls this target rather than repeating the threshold, so
 # this is the only copy of the number.
 COVERAGE_FLOOR ?= 96
+
+# Keep line attribution comparable across development toolchain updates.
+COVERAGE_TOOLCHAIN := 1.96.0
+
+.PHONY: coverage-toolchain
+coverage-toolchain:
+	@printf '%s\n' "$(COVERAGE_TOOLCHAIN)"
+
+coverage coverage-lcov: export RUSTUP_TOOLCHAIN := $(COVERAGE_TOOLCHAIN)
 
 # The expanded default feature set reaches the test targets behind `test-util`,
 # without which the compiler's test scaffolding and everything it covers fall outside the floor.
