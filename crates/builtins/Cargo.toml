@@ -454,8 +454,8 @@ rand = { workspace = true }
 
 # Spins a real `valkey/valkey` container for the session-store integration
 # tests; those are `#[ignore]`d by default.
-testcontainers-modules = { version = "0.15", features = ["valkey"] }
-testcontainers = "0.27"
+testcontainers-modules = { version = "0.16", features = ["valkey"] }
+testcontainers = "0.29.2"
 
 # Criterion drives the quota plugin's added-latency benchmark, matching the
 # workspace standard (ppe-benches). `async_tokio` (set in the workspace dep)
