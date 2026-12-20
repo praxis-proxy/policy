@@ -49,6 +49,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   run that phase in its scope. An annotation a host installs with
   `annotate_route` applies only when a route with that name and scope wins,
   or when no route matches.
+- **A declined credential no longer makes a resolver optional.** A resolver
+  that declines a value it does not recognize (a missing `prefix:`, another
+  scheme, a JWT from another issuer) was excused whenever any slot was
+  filled. A valid user token plus `x-partner-key: x` was admitted with no
+  client, though the same request without the header was denied
+  `auth.missing_credential`. The request is now denied with
+  `auth.unrecognized_credential` unless a resolver for the declining
+  resolver's role fills that slot, so several populations for one slot keep
+  working. A flat list whose resolvers for different slots share one header,
+  so that either may authenticate, now denies; use a `first_applicable:`
+  group. `IdentityPayload::mark_credential_declined` now takes the declining
+  resolver's `TokenRole`.
 - **A name no route matches runs `global`.** A tool, prompt, resource or model
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other

@@ -955,14 +955,15 @@ impl AnyHookHandler for FinalDecline {
         extensions: &Extensions,
         ctx: &mut PluginContext,
     ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
-        let declined_before = payload
+        let mut declined_before = Vec::new();
+        let result = match payload
             .as_any()
             .downcast_ref::<IdentityPayload>()
-            .filter(|identity| identity.credential_declined());
-        let result = match declined_before {
+            .filter(|identity| identity.credential_declined())
+        {
             Some(identity) => {
                 let mut cleared = identity.clone();
-                cleared.clear_credential_declined();
+                declined_before = cleared.take_credential_declines();
                 self.inner.invoke(&cleared, extensions, ctx).await?
             },
             None => self.inner.invoke(payload, extensions, ctx).await?,
@@ -987,8 +988,12 @@ impl AnyHookHandler for FinalDecline {
                      credential",
                 ));
             },
-            // The earlier decline still counts for the rest of the pipeline.
-            Some(identity) if declined_before.is_some() => identity.mark_credential_declined(),
+            // The earlier declines still count for the rest of the pipeline.
+            Some(identity) => {
+                for role in declined_before {
+                    identity.mark_credential_declined(role);
+                }
+            },
             _ => {},
         }
         Ok(erased)

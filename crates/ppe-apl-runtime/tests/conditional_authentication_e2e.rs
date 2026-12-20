@@ -7,7 +7,7 @@
 //
 // The resolvers are scripted. Each records that it ran and does what its
 // `config.outcome` says: fill `subject` (or `client`) with its own name,
-// decline the credential, or deny it. Which resolver runs is decided by the request's
+// decline the credential for `subject` (or `client`), or deny it. Which resolver runs is decided by the request's
 // headers through the entries' conditions, which is what these tests check.
 
 #![allow(
@@ -31,7 +31,7 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    ClientExtension, HttpExtension, MetaExtension, SubjectExtension,
+    ClientExtension, HttpExtension, MetaExtension, SubjectExtension, TokenRole,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
@@ -107,7 +107,8 @@ impl HookHandler<IdentityHook> for ScriptedResolver {
             .unwrap_or("subject");
         let mut updated = payload.clone();
         match outcome {
-            "decline" => updated.mark_credential_declined(),
+            "decline" => updated.mark_credential_declined(TokenRole::User),
+            "decline-client" => updated.mark_credential_declined(TokenRole::Client),
             "client" => {
                 updated.client = Some(ClientExtension {
                     client_id: self.cfg.name.clone(),
@@ -224,6 +225,7 @@ fn config(entries: &str) -> String {
         ("header-key", "subject", ""),
         ("token-review", "subject", ""),
         ("decliner", "decline", ""),
+        ("partner-key", "decline-client", ""),
         ("fallback", "subject", ""),
         ("client-key", "client", ""),
         ("erring-key", "error", "    on_error: ignore\n"),
@@ -573,6 +575,33 @@ async fn a_decline_in_a_when_do_step_still_falls_through() {
         subject(&result).as_deref(),
         Some("fallback"),
         "the fallback fills the subject"
+    );
+}
+
+#[tokio::test]
+async fn a_client_decline_in_a_when_do_step_is_not_excused_by_a_subject() {
+    let (mgr, ledger) = engine(
+        "      - fallback
+      - when: \"exists(http.request_headers['x-partner-key'])\"
+        do: [partner-key]
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[("x-partner-key", "x")]).await;
+
+    assert_eq!(
+        denial(&result),
+        Some("auth.unrecognized_credential"),
+        "a declined client credential leaves the client unauthenticated"
+    );
+    assert_eq!(ran(&ledger), ["fallback", "partner-key"]);
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "without the header the step does not run"
     );
 }
 

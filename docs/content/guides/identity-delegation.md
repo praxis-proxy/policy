@@ -177,9 +177,16 @@ uses. (Full group / defaults syntax: [Configuration](../reference/configuration.
 
 ## Choosing a method per request
 
-An `authentication:` list runs every resolver it names. When callers on one
-route present different credentials, an entry can choose its resolvers from the
-request instead:
+An `authentication:` list runs every resolver it names. A resolver declines a
+credential it does not recognize, such as a value without its `prefix:`,
+another scheme or a JWT from another issuer, so that another resolver for the
+same `role:` can take it. If no resolver fills that role's slot, the request is
+denied with `auth.unrecognized_credential`, even when other slots are filled.
+To accept one credential or another for different slots, use a
+`first_applicable:` group.
+
+When callers on one route present different credentials, an entry can choose
+its resolvers from the request instead:
 
 <!-- validate: fragment -->
 ```yaml
@@ -1440,11 +1447,11 @@ The standard map reads `sub` into `subject.id` and `scope` into
 `role: client`.
 
 The resolver declines a value without the configured prefix, and a JWT whose
-`iss` names a different issuer, so another resolver can take it. Neither is
-sent to the endpoint. Every other value at the location is sent, opaque or
-not. If two IdPs issue opaque tokens to the same header, each one's tokens
-reach the other's endpoint, so give each its own route or credential
-location.
+`iss` names a different issuer, so another resolver for the same `role:` can
+take it. Neither is sent to the endpoint. Every other value at the location
+is sent, opaque or not. If two IdPs issue opaque tokens to the same header,
+each one's tokens reach the other's endpoint, so give each its own route or
+credential location.
 
 The token is kept for later plugins under its role, with `issuer` recorded
 as the issuer that vouched for it. A delegator can exchange it, and the
@@ -1709,9 +1716,9 @@ offline. Do not make it world-readable.
 - **A credential under another scheme gets no challenge.** A `Bearer` token
   sent to a route with only a Basic resolver is declined rather than denied,
   so that a Basic and a Bearer resolver can share one `Authorization`
-  header. When every resolver declines, the engine denies as
-  `auth.unrecognized_credential` itself. That denial carries no
-  `WWW-Authenticate`.
+  header. When no resolver for the Basic resolver's `role:` fills its slot,
+  the engine denies as `auth.unrecognized_credential` itself. That denial
+  carries no `WWW-Authenticate`.
 
 #### Basic denial codes
 

@@ -385,7 +385,7 @@ impl HookHandler<IdentityHook> for BasicIdentityResolver {
             // has no channel to contribute one.
             Err(ExtractionError::WrongPrefix) => {
                 let mut updated = payload.clone();
-                updated.mark_credential_declined();
+                updated.mark_credential_declined(self.settings.role.clone());
                 return PluginResult::modify_payload(updated);
             },
             Err(ExtractionError::Ambiguous) => {

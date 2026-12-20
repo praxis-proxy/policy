@@ -227,7 +227,7 @@ impl HookHandler<IdentityHook> for IntrospectionPlugin {
         };
         let token = match resolution.location.raw_from_ext(payload.headers(), ext) {
             Ok(token) => token,
-            Err(ExtractionError::WrongPrefix) => return declined(payload),
+            Err(ExtractionError::WrongPrefix) => return declined(payload, &resolution.role),
             Err(error) => {
                 return PluginResult::deny(extraction_violation(
                     &error,
@@ -242,7 +242,7 @@ impl HookHandler<IdentityHook> for IntrospectionPlugin {
             .as_deref()
             .is_some_and(|named| named != self.settings.issuer)
         {
-            return declined(payload);
+            return declined(payload, &resolution.role);
         }
 
         let answer = match self.client.answer(ext, &token).await {
@@ -347,10 +347,10 @@ fn standard_map() -> Result<ClaimMapConfig, String> {
 }
 
 /// Leave the payload as it was and say the credential is not this
-/// resolver's, so the next resolver can take it.
-fn declined(payload: &IdentityPayload) -> PluginResult<IdentityPayload> {
+/// resolver's, so another resolver for `role` can take it.
+fn declined(payload: &IdentityPayload, role: &TokenRole) -> PluginResult<IdentityPayload> {
     let mut updated = payload.clone();
-    updated.mark_credential_declined();
+    updated.mark_credential_declined(role.clone());
     PluginResult::modify_payload(updated)
 }
 
