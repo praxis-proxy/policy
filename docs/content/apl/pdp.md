@@ -59,7 +59,10 @@ global:
 A `pdp:` entry may carry an optional `cache:` block with positive
 `ttl_seconds` and `max_entries`. Omission leaves evaluation uncached.
 The cache stores Allow and Deny only when the resolver marks the result as
-cacheable; dispatch errors are never stored.
+cacheable; dispatch errors are never stored. The `cel` and `opa` resolvers
+never mark a decision from an error as cacheable, including an
+`on_error: allow` or `on_error: deny` fallback: the current request follows
+`on_error`, and the next one evaluates again.
 External PDP policy can still go stale until the TTL expires. See
 [PDP decision cache](../../pdp-decision-cache.md).
 

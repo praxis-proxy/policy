@@ -418,6 +418,9 @@ impl CelResolver {
     ///
     /// Compile errors do NOT come through here — see
     /// [`Self::compile_error_decision`].
+    ///
+    /// No error decision is cacheable: a cause may be transient, so the next
+    /// request evaluates again.
     fn on_error_decision(&self, cause: String) -> PdpDecision {
         match self.on_error {
             OnError::Allow => {
@@ -427,13 +430,13 @@ impl CelResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
-                    cacheable: true,
+                    cacheable: false,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
-                cacheable: true,
+                cacheable: false,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "cel".to_owned(),
@@ -454,7 +457,7 @@ impl CelResolver {
              Denying request regardless of on_error mode."
         );
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -469,7 +472,7 @@ impl CelResolver {
         tracing::error!("CEL function registration failed during evaluation; denying request");
         let cause = "CEL function registration failed".to_owned();
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -1261,6 +1264,7 @@ mod tests {
             .unwrap();
         assert!(matches!(out.decision, Decision::Deny { .. }));
         assert_eq!(out.diagnostics, ["CEL function registration failed"]);
+        assert!(!out.cacheable, "a registration failure is not cached");
     }
 
     /// For non-stdlib names, a later `with_functions` callback can overwrite
@@ -1414,6 +1418,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.decision, Decision::Allow);
+    }
+
+    /// An error may be transient, so a decision cache must not keep serving its
+    /// fallback. An evaluated result stays cacheable.
+    #[tokio::test]
+    async fn error_decisions_are_not_cacheable() {
+        let bag = bag_with(&[("subject.id", "alice")]);
+        for on_error in [OnError::Allow, OnError::Deny] {
+            let r = CelResolver::new().with_on_error(on_error);
+            let runtime = r
+                .evaluate(&cel_call("nonexistent.field == 1"), &bag)
+                .await
+                .unwrap();
+            assert!(!runtime.cacheable, "{on_error:?}: runtime error fallback");
+            let compile = r.evaluate(&cel_call("1 +"), &bag).await.unwrap();
+            assert!(!compile.cacheable, "{on_error:?}: compile error deny");
+            let evaluated = r
+                .evaluate(&cel_call("subject.id == 'alice'"), &bag)
+                .await
+                .unwrap();
+            assert!(evaluated.cacheable, "{on_error:?}: evaluated allow");
+        }
+        let full = CelResolver::new()
+            .with_on_error(OnError::Allow)
+            .with_max_cache_entries(1);
+        let _ = full.evaluate(&cel_call("true"), &bag).await.unwrap();
+        let rejected = full.evaluate(&cel_call("false"), &bag).await.unwrap();
+        assert_eq!(rejected.decision, Decision::Allow, "cache-full fallback");
+        assert!(!rejected.cacheable, "cache-full fallback");
     }
 
     #[tokio::test]

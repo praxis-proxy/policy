@@ -193,6 +193,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   set a value the factory refuses. An unknown `on_error` now fails the load
   instead of being dropped. The docs now say that `disable`
   lasts until reload. Adds `PolicyEngine::validate_route_override`.
+- **CEL and OPA no longer cache an error decision.** With a `cache:` block,
+  the allow that `on_error: allow` gives on an evaluation error was stored
+  and served for `ttl_seconds`, so one transient error (a full CEL compile
+  cache, a failing host function, a Rego time builtin) admitted every later
+  identical request without evaluating it. No decision produced by an error
+  is cached now, under either `on_error`, including the compile error and
+  CEL function registration denies. The current request still follows
+  `on_error`, and the next one evaluates again.
+- **The quota plugin refuses a `mode` or `on_error` that cannot enforce.**
+  `quota/limitador` loaded with `mode: audit`, `transform`,
+  `fire_and_forget` or `concurrent`, where an over-budget deny was dropped,
+  and with a plugin `on_error: ignore` or `disable`, where a failed check let
+  the request on. It now requires `mode: sequential` and `on_error: fail`,
+  the defaults, as `ratelimit/limitador` does, including in a route
+  `plugins:` override. The quota's own `config.on_error` (`deny` or `allow`)
+  is unchanged.
 
 ## [0.9.0] - 2026-12-17
 

@@ -422,6 +422,9 @@ impl OpaResolver {
     /// fail-open flag is never silent in production. (Compile errors, package
     /// collisions, and cache-full rejections do NOT come through here — they
     /// always deny via `compile_error_decision`.)
+    ///
+    /// No error decision is cacheable: a cause may be transient, so the next
+    /// request evaluates again.
     fn on_error_decision(&self, cause: String) -> PdpDecision {
         match self.on_error {
             OnError::Allow => {
@@ -431,13 +434,13 @@ impl OpaResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
-                    cacheable: true,
+                    cacheable: false,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
-                cacheable: true,
+                cacheable: false,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "opa".to_owned(),
@@ -457,7 +460,7 @@ impl OpaResolver {
             "OPA fail-closed condition — denying the request regardless of on_error mode."
         );
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "opa".to_owned(),
@@ -1518,6 +1521,46 @@ msg := "not a decision"
             .await
             .unwrap();
         assert_eq!(allow.decision, Decision::Allow);
+    }
+
+    /// An error may be transient, so a decision cache must not keep serving its
+    /// fallback. An evaluated result stays cacheable.
+    #[tokio::test]
+    async fn error_decisions_are_not_cacheable() {
+        for on_error in [OnError::Allow, OnError::Deny] {
+            let r =
+                resolver(&[STRING_RESULT, ALLOW_WITH_DEFAULT], on_error).with_max_cache_entries(0);
+            let fallback = r
+                .evaluate(&call("data.authz.msg", None), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(!fallback.cacheable, "{on_error:?}: on_error fallback");
+            let compile = r
+                .evaluate(
+                    &call("data.x.allow", Some("package x\nallow if {")),
+                    &bag("alice"),
+                )
+                .await
+                .unwrap();
+            assert!(!compile.cacheable, "{on_error:?}: compile error deny");
+            let full = r
+                .evaluate(
+                    &call("data.x.allow", Some("package x\nallow := true")),
+                    &bag("alice"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(full.decision, Decision::Deny { .. }),
+                "{on_error:?}"
+            );
+            assert!(!full.cacheable, "{on_error:?}: cache-full deny");
+            let evaluated = r
+                .evaluate(&call("data.authz.allow", None), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(evaluated.cacheable, "{on_error:?}: evaluated decision");
+        }
     }
 
     /// An inline module with a Rego syntax error always denies, even under
