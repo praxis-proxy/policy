@@ -166,6 +166,10 @@ pub struct Extensions {
     #[serde(skip)]
     pub http_transport: HttpTransportSlot,
 
+    /// Whether this invocation may check persistent rate-limit counters.
+    #[serde(skip)]
+    pub check_persistent_ratelimit: bool,
+
     /// Whether this plugin may perform an irreversible external effect, and
     /// where the record goes. Set by the executor per plugin, NOT serialized.
     ///
@@ -215,6 +219,7 @@ impl Clone for Extensions {
             metadata: self.metadata.clone(),
             custom: self.custom.clone(),
             http_transport: self.http_transport.detached(),
+            check_persistent_ratelimit: false,
             effect_log: crate::effect::EffectLogSlot::default(),
             http_write_token: None,
             labels_write_token: None,

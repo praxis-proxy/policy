@@ -12,7 +12,7 @@
   <rect x="470" y="10" width="870" height="95" rx="8" fill="#f5f5f5"/>
   <text x="905" y="70" font-size="40" fill="#161616" text-anchor="middle">agent</text>
   <line x1="905" y1="108" x2="905" y2="178" stroke="#8d8d8d" stroke-width="5" marker-end="url(#ah)"/>
-  <text x="940" y="158" font-size="33" fill="#161616">MCP &#183; a2a &#183; inference</text>
+  <text x="940" y="158" font-size="33" fill="#161616">MCP &#183; HTTP &#183; inference</text>
 
   <!-- the reference monitor -->
   <rect x="470" y="188" width="870" height="330" rx="14" fill="#161616"/>
@@ -22,7 +22,7 @@
   <text x="592" y="346" font-size="24" fill="#525252" text-anchor="middle">CEL, Cedar, OPA</text>
   <rect x="705" y="272" width="430" height="100" rx="8" fill="#f5f5f5"/>
   <text x="920" y="312" font-size="27" fill="#161616" font-style="italic" text-anchor="middle">allow/deny &#183; redact &#183;</text>
-  <text x="920" y="346" font-size="27" fill="#161616" font-style="italic" text-anchor="middle">delegate &#183; escalate &#183; taint</text>
+  <text x="920" y="346" font-size="27" fill="#161616" font-style="italic" text-anchor="middle">delegate &#183; approval &#183; taint</text>
   <rect x="1150" y="272" width="165" height="100" rx="8" fill="#f5f5f5"/>
   <text x="1232" y="330" font-size="28" fill="#161616" text-anchor="middle">Plugins</text>
   <rect x="495" y="392" width="820" height="100" rx="8" fill="#f5f5f5"/>

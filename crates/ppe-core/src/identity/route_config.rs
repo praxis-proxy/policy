@@ -33,8 +33,10 @@
 //     - legacy-basic-auth
 // ```
 //
-// Each step is either a bare plugin name (string) or a map with
-// `name:` + optional `config:`:
+// Each entry is a resolver (a bare plugin name, `run(name)`, or a map with
+// `name:` + optional `config:`), a `when:`/`do:` step that runs its resolvers
+// when a condition on the request holds, or a `first_applicable:` group that
+// runs the first branch whose condition holds:
 //
 // ```yaml
 // authentication:
@@ -42,8 +44,23 @@
 //   - name: spiffe-attestor          # map form
 //     config:
 //       verify_attestation: strict
+//   - when: "exists(http.request_headers['x-workload-token'])"
+//     do: [workload-token]
+//   - first_applicable:
+//       fills: subject
+//       steps:
+//         - when: "http.authorization.scheme == 'bearer'"
+//           do: [cluster-token]
+//         - session-cookie
 // ```
+//
+// The entries' syntax belongs to praxis-policy-apl-core, which parses them the
+// way it parses `authorization:`'s steps; how they run belongs to the engine.
 
+pub use praxis_policy_apl_core::authentication::{
+    AuthenticationCondition, AuthenticationEntry, Branch, FirstApplicable, IdentitySlot,
+    ResolverStep,
+};
 use serde::{Deserialize, Serialize};
 
 /// A route's parsed `authentication:` block. Drives dispatch of the
@@ -57,21 +74,26 @@ use serde::{Deserialize, Serialize};
 /// Inheritance walks `global → entity default → tags → route`,
 /// appending each layer's steps to the running list. A layer setting
 /// `replace_inherited` drops everything accumulated before it
-/// first. See `crate::config::resolve_identity_plugins_for_route`,
+/// first. See `crate::config::identity_resolvers_named_by_route`,
 /// which is where the merge lives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteIdentityConfig {
-    /// Ordered list of identity steps to run. Empty list is valid:
+    /// Ordered list of authentication entries. Empty list is valid:
     /// `authentication: { replace_inherited: true, steps: [] }` is
     /// the "explicitly opt out of inherited identity" knob.
-    pub steps: Vec<RouteIdentityStep>,
+    ///
+    /// An entry can hold several resolvers, in a `when:`/`do:` step or a
+    /// group's branches. Code that checks every resolver a block names, such
+    /// as a host validating config overrides, walks
+    /// [`resolver_steps`](Self::resolver_steps) rather than this list.
+    pub steps: Vec<AuthenticationEntry>,
 
     /// When true, this block replaces any inherited identity steps
     /// instead of appending to them. Set via the object-form YAML
     /// (`authentication: { replace_inherited: true, steps: [...] }`).
     /// The list-form YAML always produces `false`.
     ///
-    /// `crate::config::resolve_identity_plugins_for_route` honors the
+    /// `crate::config::identity_resolvers_named_by_route` honors the
     /// flag at every scope it can be written at. On a route it drops
     /// every inherited layer. On an entity default or a tag bundle it
     /// drops what stacked before it, while the layers after it and the
@@ -82,52 +104,22 @@ pub struct RouteIdentityConfig {
     pub replace_inherited: bool,
 }
 
-/// One step in the identity-phase pipeline. Points at a plugin
-/// registered under the `identity.resolve` hook, optionally with a
-/// per-call config override.
-///
-/// # Cumulative stacking
-///
-/// At runtime, every step in the block runs. Each step's resolved
-/// `IdentityPayload` accumulates — handlers contribute orthogonal
-/// slots (JWT → `subject`; SPIFFE → `caller_workload`; agent
-/// resolver → `agent`) so they compose without collision in the
-/// common case.
-///
-/// # Failure handling
-///
-/// A step's failure handling is the `on_error:` of the plugin's own
-/// `plugins:` declaration. A step carried its own for a while and
-/// nothing read it, so the key is gone rather than duplicated.
-///
-/// # Per-step config override
-///
-/// `config_override` reuses the existing per-call override
-/// pathway. When present, the framework's
-/// `create_override_instance` builds a new plugin instance with
-/// the merged config and dispatches into it for this route.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RouteIdentityStep {
-    /// Plugin name — must match an entry in the top-level
-    /// `plugins:` block that registers under `identity.resolve`.
-    pub name: String,
-
-    /// Optional config override applied for this step only.
-    /// `None` means "use the plugin's configured defaults from the
-    /// `plugins:` declaration." Stored as `serde_json::Value` to
-    /// match the existing `create_override_instance` interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_override: Option<serde_json::Value>,
-}
-
-impl RouteIdentityStep {
-    /// Convenience for tests / programmatic construction: build a
-    /// bare step that just names a plugin with no overrides.
-    pub fn bare(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Default::default()
-        }
+impl RouteIdentityConfig {
+    /// Every resolver the block names, in declaration order, including those
+    /// in `when:`/`do:` steps and in group branches that may never be chosen.
+    ///
+    /// Each names a plugin registered under the `identity.resolve` hook. Its
+    /// failure handling is the `on_error:` of the plugin's own `plugins:`
+    /// declaration. A `config_override` reuses the per-call override pathway:
+    /// `create_override_instance` builds an instance with the merged config.
+    ///
+    /// The resolvers that run on a request compose: each contributes the slot
+    /// it fills (JWT → `subject`; SPIFFE → `caller_workload`) to the
+    /// accumulating `IdentityPayload`.
+    pub fn resolver_steps(&self) -> impl Iterator<Item = &ResolverStep> {
+        self.steps
+            .iter()
+            .flat_map(AuthenticationEntry::resolver_steps)
     }
 }
 
@@ -150,11 +142,19 @@ fn is_false(b: &bool) -> bool {
 mod tests {
     use super::*;
 
+    fn bare(name: &str) -> AuthenticationEntry {
+        AuthenticationEntry::Resolver(ResolverStep::bare(name))
+    }
+
     #[test]
-    fn bare_step_has_no_overrides() {
-        let s = RouteIdentityStep::bare("corp-jwt");
-        assert_eq!(s.name, "corp-jwt");
-        assert!(s.config_override.is_none());
+    fn resolver_steps_walks_into_conditions_and_every_branch() {
+        let config: RouteIdentityConfig = serde_yaml::from_str(
+            "steps:\n  - a\n  - { when: \"http.method == 'GET'\", do: [b, c] }\n  - \
+             first_applicable: { steps: [ { when: \"http.method == 'POST'\", do: [d] }, e ] }\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = config.resolver_steps().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
     }
 
     #[test]
@@ -169,7 +169,7 @@ mod tests {
         // `replace_inherited: false` should round-trip as absent —
         // it's the default and clutters the YAML otherwise.
         let c = RouteIdentityConfig {
-            steps: vec![RouteIdentityStep::bare("corp-jwt")],
+            steps: vec![bare("corp-jwt")],
             replace_inherited: false,
         };
         let yaml = serde_yaml::to_string(&c).unwrap();
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn serializes_with_explicit_replace_inherited() {
         let c = RouteIdentityConfig {
-            steps: vec![RouteIdentityStep::bare("legacy-basic-auth")],
+            steps: vec![bare("legacy-basic-auth")],
             replace_inherited: true,
         };
         let yaml = serde_yaml::to_string(&c).unwrap();

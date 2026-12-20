@@ -550,6 +550,9 @@ pub fn apply_decision(ev: &mut Value, decisions: &DecisionLog) {
     if !decisions.warnings().is_empty() {
         un.insert("aid.warnings".into(), json!(decisions.warnings()));
     }
+    if !decisions.notes().is_empty() {
+        un.insert("aid.notes".into(), json!(decisions.notes()));
+    }
 
     // The invocation's node identity in the decision graph (W3C ids;
     // child-span model, where the parent is the causal edge).

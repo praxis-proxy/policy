@@ -2864,3 +2864,101 @@ routes:
         "the refusal must name the block and the scope: {msg}"
     );
 }
+
+// =====================================================================
+// Header conditions: the HTTP routing guide's example
+// =====================================================================
+
+/// The header-condition example from `docs/content/guides/http-routing.md`,
+/// read from the guide so the two cannot drift.
+fn guide_header_example() -> String {
+    let guide = include_str!("../../../docs/content/guides/http-routing.md");
+    let example = guide
+        .split("```yaml\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.contains("x-praxis-model"))
+        .expect("the guide carries the header-condition example");
+    format!("engine_settings:\n  dispatch: policy\n{example}")
+}
+
+/// An authenticated request to `/v1/chat/completions` holding `roles`, with
+/// `model` in `x-praxis-model` when given.
+fn model_request(model: Option<&str>, roles: &[&str]) -> Extensions {
+    let mut ext = authenticated_request("POST", "/v1/chat/completions");
+    ext.security = Some(Arc::new(SecurityExtension {
+        subject: Some(SubjectExtension {
+            id: Some("alice".to_owned()),
+            roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let mut http = HttpExtension {
+        method: Some("POST".to_owned()),
+        path: Some("/v1/chat/completions".to_owned()),
+        ..Default::default()
+    };
+    if let Some(model) = model {
+        http.set_request_header("x-praxis-model", model);
+    }
+    ext.http = Some(Arc::new(http));
+    ext
+}
+
+#[tokio::test]
+async fn the_guide_header_example_admits_each_model_by_its_own_route() {
+    let (mgr, _ledger) = engine_with(&guide_header_example()).await;
+    let both = ["meta_users", "llama_users"];
+
+    let cases: [(Option<&str>, &[&str], bool, &str); 7] = [
+        (
+            Some("meta-llama"),
+            &["llama_users"],
+            true,
+            "the exact route admits its role",
+        ),
+        (
+            Some("meta-llama"),
+            &["meta_users"],
+            false,
+            "the exact route outranks the regex route, so meta_users alone is refused",
+        ),
+        (
+            Some("meta-mistral"),
+            &["meta_users"],
+            true,
+            "the regex route admits another meta model",
+        ),
+        (
+            Some("meta-mistral"),
+            &["llama_users"],
+            false,
+            "the regex route needs meta_users",
+        ),
+        (
+            Some("meta-llama, meta-llama"),
+            &both,
+            false,
+            "a repeated header matches no header route and falls to the deny route",
+        ),
+        (
+            Some("gpt-4"),
+            &both,
+            false,
+            "another model falls to the deny route",
+        ),
+        (
+            None,
+            &both,
+            false,
+            "a missing header falls to the deny route",
+        ),
+    ];
+    for (model, roles, allowed, why) in cases {
+        assert_eq!(
+            fire(&mgr, HOOK_HTTP_REQUEST, model_request(model, roles)).await,
+            allowed,
+            "{model:?} with {roles:?}: {why}"
+        );
+    }
+}

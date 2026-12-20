@@ -269,6 +269,11 @@ fn has_read_access(policy: &SlotPolicy, capabilities: &HashSet<String>) -> bool 
     if policy.read_cap == Some(Capability::ReadSubject) {
         return has_any_subject_capability(capabilities);
     }
+    // A header write needs the headers to rewrite, so write_headers implies
+    // read_headers.
+    if policy.read_cap == Some(Capability::ReadHeaders) {
+        return capabilities.contains(&cap_str(Capability::WriteHeaders));
+    }
     false
 }
 
@@ -324,6 +329,8 @@ pub fn filter_extensions(extensions: &Extensions, capabilities: &HashSet<String>
         meta: extensions.meta.clone(),
         custom: extensions.custom.clone(),
         http_transport: extensions.http_transport.detached(),
+        check_persistent_ratelimit: capabilities
+            .contains(&cap_str(Capability::CheckPersistentRatelimit)),
         // Pass through like `custom` (ungated in v1): the APL engine
         // writes this output slot, and passing it through keeps a later
         // plugin's `merge_owned` from clobbering it back to `None`.
@@ -645,6 +652,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn persistent_ratelimit_grant_is_scoped_to_the_filtered_view() {
+        let caps = ["check_persistent_ratelimit".to_owned()].into();
+        let granted = filter_extensions(&Extensions::default(), &caps);
+        assert!(granted.check_persistent_ratelimit);
+        assert!(!granted.clone().check_persistent_ratelimit);
+        assert!(!filter_extensions(&granted, &HashSet::new()).check_persistent_ratelimit);
+    }
+
     #[tokio::test]
     async fn perform_http_grants_the_transport() {
         let ext = extensions_with_transport();
@@ -846,6 +862,26 @@ mod tests {
         );
         // Still no agent access
         assert!(filtered.agent.is_none());
+    }
+
+    #[test]
+    fn write_headers_implies_read_headers() {
+        let ext = make_full_extensions();
+        let caps: HashSet<String> = ["write_headers".to_owned()].into();
+        let filtered = filter_extensions(&ext, &caps);
+
+        assert_eq!(
+            filtered
+                .http
+                .as_ref()
+                .and_then(|http| http.get_header("Authorization")),
+            Some("Bearer token123"),
+            "a plugin allowed to rewrite headers sees the headers it rewrites"
+        );
+        assert!(
+            filtered.agent.is_none(),
+            "write_headers grants no other slot"
+        );
     }
 
     #[test]

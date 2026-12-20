@@ -41,7 +41,7 @@ fips = ["dep:openssl"]
 # or injecting plugin faults enable it as a dev-dependency:
 #
 #     [dev-dependencies]
-#     praxis-policy-core = { version = "0.8.0", features = ["test-util"] }
+#     praxis-policy-core = { version = "0.9.0", features = ["test-util"] }
 test-util = []
 
 [dependencies]
@@ -53,6 +53,7 @@ async-trait = { workspace = true }
 # client, no runtime, no TLS. PPE never performs HTTP itself; a host
 # installs an `HttpTransport`.
 http = { workspace = true }
+regex = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -82,6 +83,10 @@ zeroize = { workspace = true }
 # background work, on Tokio under `tokio` and inline otherwise. Leaf crate, no
 # cycles back here.
 praxis-policy-orchestration = { workspace = true }
+# The syntax of an `authentication:` entry: its types, its parser, and the strict
+# evaluation its conditions use. The language crate depends on nothing here, so
+# there is no cycle; the engine still decides how the entries run.
+praxis-policy-apl-core = { workspace = true }
 
 [dev-dependencies]
 # Integration tests (`tests/`) compile against the library without

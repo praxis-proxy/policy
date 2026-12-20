@@ -64,20 +64,34 @@ pub enum ExtractionError {
     Malformed,
 }
 
-fn strip_prefix_ignore_case<'v>(value: &'v str, prefix: &str) -> Option<&'v str> {
-    let (head, tail) = value.split_at_checked(prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
-}
-
-fn map_parse_error(e: http_credential::CredentialParseError) -> ExtractionError {
-    use http_credential::CredentialParseError;
-    match e {
-        CredentialParseError::Duplicate { .. } => ExtractionError::Ambiguous,
-        _ => ExtractionError::Malformed,
+/// Split an `Authorization`-style value into its auth scheme and credentials.
+///
+/// The scheme is the text before the first space, as sent. The credentials are
+/// the text after that space and any further spaces, or `None` when the value
+/// has no space. A prefix gate splits a value the same way, so a policy that
+/// reads these parts agrees with the resolver about which credential is which.
+///
+/// ```
+/// use praxis_policy_core::identity::credential::split_auth_scheme;
+///
+/// assert_eq!(split_auth_scheme("Bearer   sk-oai-a"), ("Bearer", Some("sk-oai-a")));
+/// assert_eq!(split_auth_scheme("Negotiate"), ("Negotiate", None));
+/// ```
+pub fn split_auth_scheme(value: &str) -> (&str, Option<&str>) {
+    match value.split_once(' ') {
+        Some((scheme, rest)) => (scheme, Some(rest.trim_start_matches(' '))),
+        None => (value, None),
     }
 }
 
-fn single_header_ci<'h>(
+/// The one value of a header, matched without ASCII case.
+///
+/// # Errors
+///
+/// [`ExtractionError::Missing`] when no entry matches, and
+/// [`ExtractionError::Ambiguous`] when entries differing only in case both
+/// match.
+pub fn single_header_ci<'h>(
     headers: &'h HashMap<String, String>,
     name: &str,
 ) -> Result<&'h str, ExtractionError> {
@@ -90,6 +104,14 @@ fn single_header_ci<'h>(
         (None, _) => Err(ExtractionError::Missing),
         (Some(value), None) => Ok(value),
         (Some(_), Some(_)) => Err(ExtractionError::Ambiguous),
+    }
+}
+
+fn map_parse_error(e: http_credential::CredentialParseError) -> ExtractionError {
+    use http_credential::CredentialParseError;
+    match e {
+        CredentialParseError::Duplicate { .. } => ExtractionError::Ambiguous,
+        _ => ExtractionError::Malformed,
     }
 }
 
@@ -192,12 +214,10 @@ impl CredentialLocation {
                 .ok_or(ExtractionError::WrongPrefix);
         };
 
-        let after_scheme =
-            strip_prefix_ignore_case(raw, scheme).ok_or(ExtractionError::WrongPrefix)?;
-        let credential = after_scheme.trim_start_matches(' ');
-        if credential.len() == after_scheme.len() {
-            return Err(ExtractionError::WrongPrefix);
-        }
+        let (presented, credential) = split_auth_scheme(raw);
+        let credential = credential
+            .filter(|_| presented.eq_ignore_ascii_case(scheme))
+            .ok_or(ExtractionError::WrongPrefix)?;
 
         credential
             .starts_with(leader.trim_start_matches(' '))
@@ -329,21 +349,56 @@ mod tests {
     ///
     /// [RFC 9110 Section 11.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-11.1
     #[test]
-    fn strip_prefix_ignore_case_preserves_existing_behavior() {
+    fn split_auth_scheme_separates_scheme_from_credentials() {
+        assert_eq!(split_auth_scheme("Bearer tok"), ("Bearer", Some("tok")));
+        assert_eq!(split_auth_scheme("bearer   tok"), ("bearer", Some("tok")));
         assert_eq!(
-            strip_prefix_ignore_case("Bearer tok", "Bearer"),
-            Some(" tok")
+            split_auth_scheme("Bearer tok more"),
+            ("Bearer", Some("tok more"))
+        );
+        assert_eq!(split_auth_scheme("Bearer "), ("Bearer", Some("")));
+        assert_eq!(split_auth_scheme("Bearer"), ("Bearer", None));
+        assert_eq!(
+            split_auth_scheme("Bearer\ttok"),
+            ("Bearer\ttok", None),
+            "only a space separates the scheme, as the prefix gate reads it"
+        );
+        assert_eq!(split_auth_scheme(" Bearer tok"), ("", Some("Bearer tok")));
+    }
+
+    #[test]
+    fn prefix_gate_refuses_what_the_split_does_not_separate() {
+        let loc = CredentialLocation::new(
+            Credential::Header {
+                name: "Authorization".into(),
+            },
+            Some("Bearer ".into()),
+        );
+        assert_eq!(loc.gate("Bearer"), Err(ExtractionError::WrongPrefix));
+        assert_eq!(loc.gate("Bearertok"), Err(ExtractionError::WrongPrefix));
+        assert_eq!(loc.gate("Bearer\ttok"), Err(ExtractionError::WrongPrefix));
+        assert_eq!(loc.gate(" Bearer tok"), Err(ExtractionError::WrongPrefix));
+        assert_eq!(
+            loc.gate("Bearer   "),
+            Err(ExtractionError::Empty),
+            "a scheme followed by spaces alone is an empty credential, not another resolver's"
+        );
+    }
+
+    #[test]
+    fn single_header_ci_reports_case_variants_as_ambiguous() {
+        let headers = HashMap::from([
+            ("Authorization".to_owned(), "Bearer a".to_owned()),
+            ("authorization".to_owned(), "Bearer b".to_owned()),
+        ]);
+        assert_eq!(
+            single_header_ci(&headers, "authorization"),
+            Err(ExtractionError::Ambiguous)
         );
         assert_eq!(
-            strip_prefix_ignore_case("bearer tok", "Bearer"),
-            Some(" tok")
+            single_header_ci(&HashMap::new(), "authorization"),
+            Err(ExtractionError::Missing)
         );
-        assert_eq!(
-            strip_prefix_ignore_case("BEARER tok", "Bearer"),
-            Some(" tok")
-        );
-        assert_eq!(strip_prefix_ignore_case("Basic tok", "Bearer"), None);
-        assert_eq!(strip_prefix_ignore_case("Be", "Bearer"), None);
     }
 
     // -----------------------------------------------------------------------------

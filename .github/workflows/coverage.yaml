@@ -30,7 +30,7 @@ jobs:
       contents: read
     services:
       valkey:
-        image: valkey/valkey:8.1.10
+        image: valkey/valkey:8.1.10@sha256:640c5e62cea04b6d6f2084232651d0cc70362d31f4f805e7be94dbed6855e8f2
         ports:
           - 6379:6379
         options: >-

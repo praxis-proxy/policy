@@ -66,7 +66,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 # MSRV. Keep in sync with rust-toolchain.toml `channel` and clippy.toml `msrv`.
 rust-version = "1.92"
@@ -171,9 +171,9 @@ mcf = { version = "0.6.0", default-features = false, features = ["base64"] }
 # directly.
 subtle = "2.6.1"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem"] }
-# rsa 0.9 uses rand_core 0.6, which rand 0.8 implements.
-rand = "0.8.8"
-rsa = "0.9.10"
+# Keep the JWT fixture generator and RSA on rand_core 0.10.
+rand = "0.10.5"
+rsa = "0.10.0"
 # Minimal tokio feature floor for crates that take `tokio = { workspace = true }`
 # without their own `features`. Production code uses time, sync, task/spawn and
 # a multi-threaded runtime; `net` and `io` appear only in tests, and the HTTP
@@ -258,13 +258,13 @@ limitador = { version = "0.16.0", default-features = false }
 # The keys are package names, which still carry the engine's previous naming.
 # Renaming them is a manifest change across every crate and lands separately, so
 # that the import stays a move and the rename stays a rename.
-praxis-policy-core = { path = "crates/ppe-core", version = "0.8.0", default-features = false }
-praxis-policy-orchestration = { path = "crates/ppe-orchestration", version = "0.8.0", default-features = false }
-praxis-policy-apl-core = { path = "crates/ppe-apl-core", version = "0.8.0", default-features = false }
-praxis-policy-apl-cmf = { path = "crates/ppe-apl-cmf", version = "0.8.0", default-features = false }
-praxis-policy-apl-runtime = { path = "crates/ppe-apl-runtime", version = "0.8.0", default-features = false }
-praxis-policy-builtins = { path = "crates/builtins", version = "0.8.0", default-features = false }
-praxis-policy = { path = "crates/ppe", version = "0.8.0" }
+praxis-policy-core = { path = "crates/ppe-core", version = "0.9.0", default-features = false }
+praxis-policy-orchestration = { path = "crates/ppe-orchestration", version = "0.9.0", default-features = false }
+praxis-policy-apl-core = { path = "crates/ppe-apl-core", version = "0.9.0", default-features = false }
+praxis-policy-apl-cmf = { path = "crates/ppe-apl-cmf", version = "0.9.0", default-features = false }
+praxis-policy-apl-runtime = { path = "crates/ppe-apl-runtime", version = "0.9.0", default-features = false }
+praxis-policy-builtins = { path = "crates/builtins", version = "0.9.0", default-features = false }
+praxis-policy = { path = "crates/ppe", version = "0.9.0" }
 # Unpublished, so path only.
 praxis-policy-test-utils = { path = "tests/utils" }
 praxis-policy-plugin-audit-logger = { path = "reference/plugins/audit-logger" }
@@ -294,7 +294,7 @@ debug = "line-tables-only"
 # RSA key generation in test fixtures takes seconds unoptimized, paid once per
 # test process under nextest. Optimizing just the bignum stack cuts it to well
 # under a second without touching how workspace code is built.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 
 [profile.dev.package.rsa]

@@ -161,7 +161,10 @@ fn fully_populated() -> Extensions {
         trace_flags: None,
     };
     let http = HttpExtension {
-        request_headers: HashMap::from([("x-req".to_owned(), "1".to_owned())]),
+        request_headers: HashMap::from([
+            ("x-req".to_owned(), "1".to_owned()),
+            ("authorization".to_owned(), "Bearer tok".to_owned()),
+        ]),
         response_headers: HashMap::from([("x-res".to_owned(), "2".to_owned())]),
         status: Some(200),
         method: Some("POST".to_owned()),
@@ -275,8 +278,8 @@ fn fully_populated() -> Extensions {
         .expect("metadata fixture installs");
 
     // Named field by field rather than spread from `Default`, so a slot added
-    // to the container also breaks this file. The three non-slot fields carry
-    // write tokens and host handles, which the bridge never reads.
+    // to the container also breaks this file. Invocation grants, write tokens
+    // and host handles are outside the attribute bag.
     Extensions {
         security: Some(Arc::new(security)),
         delegation: Some(Arc::new(delegation)),
@@ -304,6 +307,7 @@ fn fully_populated() -> Extensions {
         labels_write_token: None,
         delegation_write_token: None,
         http_transport: Default::default(),
+        check_persistent_ratelimit: false,
         effect_log: Default::default(),
     }
 }

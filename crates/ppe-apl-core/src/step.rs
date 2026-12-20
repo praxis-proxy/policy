@@ -43,6 +43,13 @@ pub(crate) enum Step {
     /// Predicate-and-action rule.
     Rule(Rule),
 
+    /// A `when:`/`do:` rule whose condition a decision point evaluates.
+    WhenPdp {
+        call: PdpCall,
+        effects: Vec<crate::rules::Effect>,
+        source: String,
+    },
+
     /// External PDP call. `on_deny` / `on_allow` are reaction Step lists
     /// that fire based on the PDP's decision.
     Pdp {
@@ -396,6 +403,19 @@ impl PdpDialect {
             _ => None,
         }
     }
+
+    /// The key that names the dialect: the inverse of
+    /// [`Self::from_builtin_key`], or a custom dialect's name.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Cedar => "cedar",
+            Self::Opa => "opa",
+            Self::AuthZen => "authzen",
+            Self::NeMo => "nemo",
+            Self::Cel => "cel",
+            Self::Custom(name) => name,
+        }
+    }
 }
 
 /// External policy-decision dispatch. Implemented by Cedar, OPA HTTP
@@ -483,6 +503,49 @@ pub trait PdpResolver: Send + Sync {
         }
         Ok(())
     }
+
+    /// Check a `when:` condition at config load and name the top-level
+    /// variables it reads, such as `http`.
+    ///
+    /// A block that limits what its conditions may read checks the names, so
+    /// a resolver need not know which block the condition is in. The default
+    /// refuses: a resolver that does not evaluate conditions cannot be used in
+    /// `when:`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the condition is invalid. The caller names the step.
+    fn condition_variables(&self, call: &PdpCall) -> Result<Vec<String>, String> {
+        Err(conditions_unsupported(&call.dialect))
+    }
+
+    /// Evaluate a `when:` condition: `true`, `false`, or an error.
+    ///
+    /// Unlike [`Self::evaluate`], a condition that cannot be evaluated or is
+    /// not a boolean is an error, whatever the resolver is configured to
+    /// decide on one. Read as a decision, it would silently choose a branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PdpError` when the condition has no boolean result, and by
+    /// default, when the resolver does not evaluate conditions.
+    async fn evaluate_condition(
+        &self,
+        call: &PdpCall,
+        bag: &crate::attributes::AttributeBag,
+        structured: &crate::route::StructuredInput,
+    ) -> Result<bool, PdpError> {
+        let _ = (bag, structured);
+        Err(PdpError::Dispatch(conditions_unsupported(&call.dialect)))
+    }
+}
+
+/// Why a resolver that does not evaluate conditions refuses one.
+fn conditions_unsupported(dialect: &PdpDialect) -> String {
+    format!(
+        "the `{}` decision point does not evaluate `when:` conditions",
+        dialect.key()
+    )
 }
 
 fn yaml_references_metadata(value: &serde_yaml::Value) -> bool {
@@ -1440,6 +1503,19 @@ mod tests {
         );
         assert_eq!(PdpDialect::from_builtin_key("nemo"), Some(PdpDialect::NeMo));
         assert_eq!(PdpDialect::from_builtin_key("cel"), Some(PdpDialect::Cel));
+    }
+
+    #[test]
+    fn key_is_the_inverse_of_from_builtin_key() {
+        for key in ["cedar", "opa", "authzen", "nemo", "cel"] {
+            assert_eq!(
+                PdpDialect::from_builtin_key(key)
+                    .as_ref()
+                    .map(PdpDialect::key),
+                Some(key)
+            );
+        }
+        assert_eq!(PdpDialect::Custom("workload".to_owned()).key(), "workload");
     }
 
     // An unknown key is `None`, so a caller has to decide rather than be handed a

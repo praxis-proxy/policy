@@ -186,3 +186,18 @@ fn one_redundant_trailing_colon_on_the_key_is_tolerated() {
         PdpDialect::Cedar
     );
 }
+
+/// A group belongs to `authentication:`. In `authorization:` its map body read as
+/// an unknown dialect, and a list body as a predicate named `first_applicable`.
+#[test]
+fn a_first_applicable_group_is_refused_outside_authentication() {
+    for block in [
+        "first_applicable:\n  steps: [a]\n",
+        "first_applicable: [a]\n",
+    ] {
+        names_all(
+            &step_err(block),
+            ["`first_applicable:`", "only in `authentication:`"].as_slice(),
+        );
+    }
+}

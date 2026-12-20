@@ -63,7 +63,9 @@ its scope's set is a load error naming the scope and the set.
 | `routes[]` | `tool`, `resource`, `prompt`, `llm`, `http`, `meta`, `groups`, `plugins`, `authentication`, `rate_limits`, `revocation`, `credential_bind`, `assertions`, `response`, `authorization`, `args`, `result` |
 | `engine_settings:` | `dispatch`, `plugin_timeout`, `audit_timeout_milliseconds`, `short_circuit_on_deny`, `route_cache_max_entries`, `require_revocation`, `effect_log_path`, `effect_log_compaction_threshold`, `capture_content_provenance`, `content_provenance_key`, `audit_stream_namespace` |
 | an `authentication:` block | `steps`, `replace_inherited` |
-| an `authentication:` step | `name`, `config` |
+| an `authentication:` step | `name`, `config`; or `when`, `do`, `id`; or `first_applicable` |
+| a `first_applicable:` group | `fills`, `exclusive`, `steps` |
+| a `first_applicable:` branch | `name`, `config`; or `when`, `do`, `id` |
 | a `rate_limits:` block | `steps`, `replace_inherited` |
 | a `rate_limits:` step | `name`, `config` |
 | a `revocation:` block | `steps`, `replace_inherited` |
@@ -235,7 +237,17 @@ global:
 an optional `cache:` block with positive `ttl_seconds` and
 `max_entries` (keep the cap modest; removal is `O(n)`); omission
 leaves evaluation uncached. See
-[PDP decision cache](../../pdp-decision-cache.md). `session_store:`
+[PDP decision cache](../../pdp-decision-cache.md). The engine builds
+these at load, before the config goes live, so they work without
+`register_apl`; a `when: { cel: ... }` condition needs a `kind: cel`
+entry, and `kind: cel` loads only when the host enables the `cel`
+Cargo feature of `praxis-policy` (`features = ["cel"]`, off by
+default; `builtins` includes it). The feature compiles the factory in
+but does not register it: `install_builtins` does, through
+`register_apl`, and a host that skips both calls
+`engine.register_pdp_factory(Arc::new(CelPdpFactory::new()))` before
+loading, or `kind: cel` fails the load.
+Condition calls are never cached. `session_store:`
 selects where Session Taint labels live; without it, labels stay in an
 in-process memory store and do not survive a reload or reach a second
 replica. `attribute_files:` loads the operator-maintained tree policy

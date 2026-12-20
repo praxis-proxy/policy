@@ -22,12 +22,6 @@ maximum-db-staleness = "P30D"
 # transitive dependency that does not exist here, and the other is the
 # rustls-pemfile entry below, which is retained for a different reason.
 ignore = [
-    # --- Dev-only: RSA keypair generation in the JWT extension's tests ---
-    # Marvin timing sidechannel in `rsa`, with no fixed release. `rsa` is a
-    # dev-dependency only, for fixture key generation. The runtime uses the
-    # aws-lc backend, not the pure-Rust backend that would pull `rsa` into the
-    # shipped tree, so it never reaches consumers.
-    "RUSTSEC-2023-0071",
     # --- Opt-in: Limitador under the experimental-ratelimit feature ---
     # `paste` is unmaintained. It is a proc macro in Limitador's `cel` 0.12, so
     # it runs at build time only, and no `cel` 0.12 release drops it.
@@ -36,8 +30,6 @@ ignore = [
     # `heapless-cas`, which pulls it in; on targets with native atomics it
     # re-exports `core` atomics, and Limitador gives no way to turn it off.
     "RUSTSEC-2023-0089",
-    # Unmaintained `astral-tokio-tar`, dev-only via testcontainers.
-    "RUSTSEC-2026-0440",
     # --- Runtime: date/time support in the engine and bundled PDPs ---
     # `chrono` is unmaintained with no patched release. It provides timestamps
     # in the engine and is also required by Cedar, CEL, and OPA; removing our

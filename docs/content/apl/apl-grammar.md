@@ -19,13 +19,14 @@ defect.
 
 ## Where APL appears
 
-APL has three syntactic positions:
+APL has four syntactic positions:
 
 | Position | YAML location | Accepted form |
 |---|---|---|
 | Rule | an entry in `authorization.pre_invocation:` or `authorization.post_invocation:` | a predicate with an optional action, or an action |
 | Step | the same phase lists | a rule, plugin call, taint, delegation, elicitation, PDP call, or step map |
 | Stage | a field value in `args:` or `result:` | a pipe-separated field pipeline |
+| Condition | `when:` in an `authentication:` entry | a predicate reading only request attributes, or a `{ cel: ... }` map; see [Authentication conditions](#authentication-conditions) |
 
 A phase list can contain both rules and steps. A string entry that begins with a
 step verb is parsed as a step; any other string entry is parsed as a rule.
@@ -90,7 +91,7 @@ path       = segment { "." tail } [ subscript ]
              { "." tail [ subscript ] } ;
 tail       = [ "$" ] segment ;
 segment    = ( letter | "_" ) { letter | digit | "_" } ;
-subscript  = "[" path "]" ;
+subscript  = "[" ( path | literal ) "]" ;
 letter     = "A" | ... | "Z" | "a" | ... | "z" ;
 digit      = "0" | ... | "9" ;
 ```
@@ -102,8 +103,20 @@ nested path whose resolved value supplies the lookup key:
 data.tenants[subject.tenant].data_region
 ```
 
-String literals are not valid subscripts. For example, `data.t[subject.id]` is
-valid and `data.t["id"]` is invalid.
+A quoted subscript names one path segment literally, for a key that is not an
+identifier, such as a hyphenated header name. This reads the key
+`http.request_headers.x-api-key`:
+
+<!-- validate: apl-predicate -->
+```apl
+exists(http.request_headers['x-api-key'])
+```
+
+A quoted subscript cannot be empty or contain `.`, `[`, or `]`, so
+`a['b.c']` is invalid; write the nested path `a.b.c` instead. The bag
+lowercases header names whatever case the request sent, so a header name under
+`http.request_headers` or `http.response_headers` must be written in lowercase.
+`['X-Api-Key']` is a parse error.
 
 A segment after the first may start with one `$`. These name reserved
 framework leaves, such as the provenance of acquired metadata:
@@ -146,7 +159,8 @@ atom          = "(" predicate ")"
               | membership
               | path ;
 comparison    = path comparison_op operand ;
-comparison_op = "==" | "!=" | ">" | ">=" | "<" | "<=" | "contains" ;
+comparison_op = "==" | "!=" | ">" | ">=" | "<" | "<=" | "contains"
+              | "starts_with" ;
 operand       = literal | number | "true" | "false" ;
 membership    = path [ "not" ] "in" path ;
 require_args  = predicate { "," predicate } ;
@@ -160,7 +174,7 @@ Precedence, from loosest to tightest:
 | 2 | `\|` |
 | 3 | `&` |
 | 4 | `!` |
-| 5 | comparisons, `contains`, `in`, `not in` |
+| 5 | comparisons, `contains`, `starts_with`, `in`, `not in` |
 
 A bare path is true when its value is truthy. `exists(path)` is true when the
 key is present, regardless of its value. A JSON `null` or object under
@@ -174,6 +188,41 @@ attribute containing a set:
 subject.department in data.restricted_departments
 subject.department not in data.allowed_departments
 ```
+
+`starts_with` tests a string prefix, case-sensitively. Its right operand must
+be a string literal, and it is false when the attribute is absent or not a
+string. It is an operator only after a path, so an attribute named
+`starts_with` still parses:
+
+<!-- validate: apl-predicate -->
+```apl
+http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'
+```
+
+### Authentication conditions
+
+A `when:` in an `authentication:` entry is a predicate with two restrictions.
+It reads only `http.request_headers.*`, `http.authorization.scheme`,
+`http.authorization.credentials`, `http.path`, `http.method` and `http.host`,
+and any other key is a load error naming it. It is also evaluated strictly. In
+a rule, a definite operand settles `&` or `|` even when the other operand
+cannot be evaluated, so `http.path == '/health' | http.method > 1` is true for
+a request to `/health`, although `http.method > 1` compares a string with a
+number. In a condition,
+every operand is evaluated, any error is the result whatever the order of the
+operands, and `!` passes an error through. The error denies the request with
+`auth.condition_error`, because a condition chooses which credential to trust.
+Reading a header the request carries under two spellings is an error too.
+
+A `when:` may instead be a map naming a decision point, such as
+`when: { cel: "'x-api-key' in http.request_headers" }`. The expression is
+CEL, not APL, and follows CEL's rules; see [Decision point
+conditions](#decision-point-conditions).
+
+A bare string in an `authentication:` list is a resolver name, while in
+`authorization:` it is a rule. `run(name)` means the same in both. See
+[Choosing a method per
+request](../guides/identity-delegation.md#choosing-a-method-per-request).
 
 ### `require`
 
@@ -267,7 +316,7 @@ The following steps use YAML maps:
 
 | Key | Form |
 |---|---|
-| `when:` with `do:` | conditional step |
+| `when:` with `do:` | conditional step; `when:` is a predicate or a [decision point condition](#decision-point-conditions) |
 | `sequential:` | ordered group |
 | `parallel:` | concurrent group |
 | `delegate:` | map form of delegation |
@@ -301,6 +350,34 @@ one quoted or bare argument in parentheses. A custom dialect is named inside
 ```
 
 Custom dialect names are resolved at runtime.
+
+### Decision point conditions
+
+A `when:` whose value is a one-key map is evaluated by the decision point the
+key names, and only `cel` evaluates conditions today. The value is the
+expression itself, not a map with `expr:`:
+
+<!-- validate: phase-list -->
+```yaml
+- when: { cel: 'subject.id != "" && args.amount > 1000' }
+  do: ["deny('amount needs approval', 'payments.approval')"]
+```
+
+CEL is compiled in only when the host enables the `cel` Cargo feature of
+`praxis-policy`, which is off by default:
+
+```toml
+praxis-policy = { version = "0.9.0", features = ["cel"] }  # or ["builtins"]
+```
+
+The config must also have a `- kind: cel` entry under `global.pdp`. The
+condition is checked when the config loads: a missing `cel` decision point,
+another dialect, or an expression that does not compile fails the load. At
+request time, `true` runs the `do:` list, `false` skips it, and anything else
+denies, whatever the decision point's `on_error:` says. In `authorization:`
+the expression reads everything a `cel:` step reads, including `subject`,
+`args` and `llm.request`; in `authentication:` it reads only `http`. Such a
+rule cannot nest inside another `do:` list.
 
 ---
 
@@ -360,7 +437,6 @@ doubled `|`.
 | `a && b` | `a & b` |
 | a doubled disjunction operator | `a \| b` |
 | `not authenticated` | `!authenticated` |
-| `data.t["key"]` | a path-valued subscript such as `data.t[subject.key]` |
 | `'x' == attribute` | `attribute == 'x'` |
 | `attribute == other_attribute` | `attribute in other_attribute` when the right side is a set |
 | `require(a): allow` | an explicit predicate whose meaning permits `allow` |

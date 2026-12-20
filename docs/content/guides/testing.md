@@ -25,7 +25,7 @@ To assert on what a policy block compiles to, without an engine, use the
 
 ```toml
 [dev-dependencies]
-praxis-policy-apl-core = { version = "0.8.0", features = ["test-util"] }
+praxis-policy-apl-core = { version = "0.9.0", features = ["test-util"] }
 ```
 
 `compile_test_policy(source, yaml)` compiles a document with a `route:`
@@ -266,7 +266,7 @@ when its variables are unset, so `--include-ignored` stays green.
 
 | Variable | Selects |
 |----------|---------|
-| `VALKEY_TEST_URL` | Scenarios 08 and 09 with the Valkey session store |
+| `VALKEY_TEST_URL` | Scenarios 08 and 09 with the Valkey session store, and shared rate-limit counters across engines and policy reload |
 | `PPE_KEYCLOAK_URL` | Scenarios 01 to 06 and 12, and an agent token revoked through introspection, against the `policy-demo` realm |
 | `PPE_CIBA_AUTO_APPROVE` | With `PPE_KEYCLOAK_URL`, scenario 11 through a CIBA channel that approves on its own |
 | `VAULT_ADDR`, `VAULT_ROLE_ID`, `VAULT_SECRET_ID` | The secret assertion read from Vault `secret/hr-mcp#api_key` |
@@ -289,7 +289,7 @@ docker run -d --rm --name ppe-keycloak -p 127.0.0.1:8081:8081 \
   quay.io/keycloak/keycloak:26.6.3 start-dev --import-realm --http-port=8081
 docker run -d --rm --name ppe-valkey -p 127.0.0.1:6379:6379 valkey/valkey:8.1.10
 PPE_KEYCLOAK_URL=http://localhost:8081 VALKEY_TEST_URL=redis://127.0.0.1:6379 \
-  cargo test --features experimental-ratelimit -p praxis-policy-tests-integration \
+  cargo test --features experimental-ratelimit-redis -p praxis-policy-tests-integration \
   -- --ignored --nocapture scenarios::live::
 docker stop ppe-keycloak ppe-valkey
 ```

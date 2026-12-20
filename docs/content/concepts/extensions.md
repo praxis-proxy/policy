@@ -34,7 +34,7 @@ keys. A prefix ending in `.` matches any key beneath it (`role.` matches
 | Metadata | immutable facts acquired from an external policy information source, with trusted provenance | `metadata.<instance>.*` | `read_metadata` |
 | Meta | entity metadata: type, name, tags, scope, properties | `meta.*` | unrestricted |
 | Request | environment, request id, timestamp, trace and span ids | `request.*` | unrestricted |
-| HTTP | request line (method, path, query, host, scheme) and request/response headers (lowercased) | `http.method`, `http.path`, `http.query`, `http.host`, `http.scheme`, `http.client_address`, `http.request_headers.*`, `http.response_headers.*` | `read_headers` for headers and non-query request-line fields; `write_headers` for header writes; `read_query` for raw `http.query` |
+| HTTP | request line (method, path, query, host, scheme) and request/response headers (lowercased) | `http.method`, `http.path`, `http.query`, `http.host`, `http.scheme`, `http.client_address`, `http.request_headers.*`, `http.response_headers.*`, `http.authorization.*` | `read_headers` for headers and non-query request-line fields; `write_headers` for header writes; `read_query` for raw `http.query` |
 | LLM | model id, provider, capabilities | `llm.model.id`, `llm.model.provider`, `llm.model.capabilities` | unrestricted |
 | LLM request | the host-parsed inference request body, and its normalized parts: ordered instructions, offered tools, tool choice, sampling parameters | the body is not flattened; OPA, CEL, and Cedar read it as `llm.request`. The typed parts flatten to `llm.input.offered_tools`, `llm.input.stop_sequences`, `llm.input.tool_choice`, `llm.input.forced_tool`, `llm.input.max_tokens`, `llm.input.candidate_count`, `llm.input.temperature`, `llm.input.top_p`, `llm.input.stream`, `llm.input.instructions_digest` | `read_llm_request` |
 | MCP | tool, resource, or prompt metadata | `mcp.*` (`mcp.tool.*`, `mcp.resource.*`, `mcp.prompt.*`) | unrestricted |
@@ -147,7 +147,7 @@ plugins:
 | `read_workload` | `caller_workload.*`, `this_workload.*` |
 | `read_delegation` | `delegation.*`, `delegated` |
 | `read_agent` | `agent.*` |
-| `read_headers` | `http.method`, `http.path`, `http.host`, `http.scheme`, `http.client_address`, `http.request_headers.*`, `http.response_headers.*`; excludes raw `http.query` |
+| `read_headers` | `http.method`, `http.path`, `http.host`, `http.scheme`, `http.client_address`, `http.request_headers.*`, `http.response_headers.*`, `http.authorization.*`; excludes raw `http.query` |
 | `read_query` | raw `http.query` only; may include credentials |
 | `read_llm_request` | `llm.input.offered_tools`, `llm.input.stop_sequences`, `llm.input.tool_choice`, `llm.input.forced_tool`, `llm.input.max_tokens`, `llm.input.candidate_count`, `llm.input.temperature`, `llm.input.top_p`, `llm.input.stream`, `llm.input.instructions_digest`; also gates the parsed request body on `Extensions.llm_request` |
 | `read_metadata` | `metadata.<instance>.*` |
@@ -200,21 +200,16 @@ constraint.
 
 ### Gating an action rather than a slot
 
-`perform_http` is the odd one out. Every capability above gates a *slot*
-of contextual state, widening or narrowing what a plugin can see and
-set. `perform_http` gates an action: reaching outside the process at
-all.
+Two capabilities grant permission to perform an external operation:
 
-It is the one capability where withholding it stops the call rather than
-degrading it. A plugin denied `read_claims` sees fewer attributes and
-carries on; a plugin denied its IdP call but carrying on regardless
-would decide without the answer it needed, which fails open. The
-engine therefore refuses to start and names the plugin and the
-capability to add.
-
-Any plugin that fetches JWKS, exchanges a token, or dispatches a CIBA
-prompt must declare it. See [Builtins](../reference/builtins.md) for how the bundled
-ones do.
+- `perform_http` allows outbound HTTP calls. Plugins that fetch JWKS,
+  exchange a token, or dispatch a CIBA prompt must declare it. The engine
+  rejects their configuration if the grant is missing.
+- `check_persistent_ratelimit` allows `ratelimit/limitador` to check and
+  update Redis counters. The factory requires it when loading a policy
+  with `storage: redis`. If a route override withholds it, the handler
+  denies the request before contacting Redis. See
+  [Rate Limiting](../guides/rate-limiting.md).
 
 `read_secret:<name>` also gates something other than a slot: one declared
 secret, which a plugin exchanges for a handle during initialization. It names

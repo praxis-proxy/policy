@@ -8,8 +8,8 @@
 # bundled plugins, PDPs and session stores. Each is behind a feature, so the bare
 # dependency is the engine alone, no plugins compiled.
 #
-#   praxis-policy = { version = "0.8.0", features = ["builtins"] }      # stable builtins
-#   praxis-policy = { version = "0.8.0", features = ["jwt", "cedar"] }  # a subset
+#   praxis-policy = { version = "0.9.0", features = ["builtins"] }      # stable builtins
+#   praxis-policy = { version = "0.9.0", features = ["jwt", "cedar"] }  # a subset
 #
 # then `praxis_policy::install_builtins(&mgr)` registers every enabled factory and
 # installs the APL config visitor in one call.
@@ -140,6 +140,10 @@ experimental-ratelimit = [
   "_builtin",
   "experimental",
   "praxis-policy-builtins/experimental-ratelimit",
+]
+experimental-ratelimit-redis = [
+  "experimental-ratelimit",
+  "praxis-policy-builtins/experimental-ratelimit-redis",
 ]
 
 # A default `HttpTransport` for hosts that inject none, built on hyper.

@@ -43,7 +43,7 @@ pub mod attribute_source;
 pub mod candidate_constraint;
 /// Dispatches plugin steps to one hook family's hooks.
 pub mod cmf_invoker;
-/// Optional bounded cache around PDP Allow/Deny decisions.
+/// The PDP decision cache, re-exported from `praxis_policy_core::pdp`.
 pub mod decision_cache;
 /// Dispatches delegation steps to the delegation hook.
 pub mod delegation_invoker;
@@ -59,9 +59,9 @@ mod message_projection;
 pub mod parallel_safety;
 /// What a field stage can address on a hook payload.
 pub mod payload_fields;
-/// Builds a decision point from config, with the host services it may use.
+/// `PdpFactory` and `PdpHostServices`, re-exported from `praxis_policy_core::pdp`.
 pub mod pdp_factory;
-/// Routes a decision point call to the resolver for its dialect.
+/// `PdpRouter`, re-exported from `praxis_policy_core::pdp`.
 pub mod pdp_router;
 /// Wires the runtime into a policy engine.
 pub mod register;
