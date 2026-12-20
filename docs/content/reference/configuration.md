@@ -509,6 +509,31 @@ kept distinct from a policy's own deny because no rule was reached.
 For authorizing plain HTTP requests rather than named entities, see
 [HTTP Routing](../guides/http-routing.md).
 
+## Resource names with dot segments
+
+A `tool:`, `resource:`, `prompt:` or `llm:` selector is a string glob: `*`
+matches any run of characters, `/` included, and `?` any one character.
+An exact name outranks a list, a list outranks a glob, and a glob outranks
+`"*"`; the first declared route wins a tie.
+
+Since `*` crosses `/`, `file:///srv/public/*` also matches
+`file:///srv/public/x/../secret/key`, which a backend that resolves dot
+segments serves from outside `/srv/public`. When at least one `resource:`
+route is declared, a resource name with a `.` or `..` path segment is
+denied with the violation code `resource_dot_segment` and a 400-class
+status before any route is matched. The segment can be written literally
+or as `%2e`, can be bounded by `/`, `\`, `%2f` or `%5c`, and ends at a
+`;`, `?` or `#`, so `file:///srv/public/..?x` is refused too.
+
+Only hierarchical names are checked: names with no scheme, names whose
+scheme is followed by `/` or `\`, and names with a scheme a URL parser
+always reads as a path (`file`, `ftp`, `http`, `https`, `ws`, `wss`), so
+`file:a/../b` is checked. Opaque names such as `urn:x:..` are not, and an
+encoded separator on its own (`repo://org%2Fname`) is never refused. The
+check runs whether or not the hook has anything to dispatch, so a route
+with only an `assertions:` contract cannot be reached through a dot segment
+either.
+
 ## Secrets and key material
 
 There is no `${ENV}` substitution in configuration fields. A secret has

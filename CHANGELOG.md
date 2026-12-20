@@ -19,6 +19,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **A resource name with a dot segment is denied.** Route globs match as
+  text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
+  matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
+  a backend that resolves dot segments serves from outside the subtree.
+  When a `resource:` route is declared, a hierarchical resource name with a
+  literal or `%2e`-encoded `.` or `..` segment is now denied with
+  `resource_dot_segment` (400) before any route matches, including
+  `..?x`, `..#f` and slash-less special schemes such as `file:a/../b`.
+  Opaque names such as `urn:` and encoded separators like `%2F` on their
+  own are unaffected.
+- **A `?` glob no longer ranks as an exact name.** `tool: "hr-?"` scored
+  like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
+  route table and APL dispatch could disagree on the route. It now ranks as
+  a glob, below an exact name or a list.
 - **A name no route matches runs `global`.** A tool, prompt, resource or model
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other

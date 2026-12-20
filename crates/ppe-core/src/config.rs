@@ -3763,7 +3763,7 @@ fn score_entity_match(matcher: Option<&StringOrList>, entity_name: &str) -> Opti
     }
     let score = match matcher {
         StringOrList::Single(p) if p.as_str() == "*" => SPECIFICITY_WILDCARD,
-        StringOrList::Single(p) if p.as_str().contains('*') => SPECIFICITY_GLOB,
+        StringOrList::Single(p) if p.as_str().contains(['*', '?']) => SPECIFICITY_GLOB,
         StringOrList::List(_) => SPECIFICITY_NAME_LIST,
         StringOrList::Single(_) => SPECIFICITY_EXACT_NAME,
     };
@@ -6604,6 +6604,33 @@ routes:
             matched_name(&config, "tool", "hr-compensation", None).as_deref(),
             Some("hr-compensation"),
             "the exact selector outranks the glob that also matches",
+        );
+    }
+
+    /// `?` is a glob too, so it ranks below an exact name declared after it.
+    #[test]
+    fn test_exact_match_beats_question_mark_glob() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins: []
+routes:
+  - tool: "hr-?"
+    authorization:
+      pre_invocation: ["allow"]
+  - tool: hr-a
+    authorization:
+      pre_invocation: ["deny"]
+"#;
+        let config = parse_config(yaml).unwrap();
+        assert_eq!(
+            matched_name(&config, "tool", "hr-a", None).as_deref(),
+            Some("hr-a"),
+            "the exact selector outranks the `?` glob that also matches",
+        );
+        assert_eq!(
+            matched_name(&config, "tool", "hr-b", None).as_deref(),
+            Some("hr-?")
         );
     }
 

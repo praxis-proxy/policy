@@ -31,7 +31,7 @@ use hashbrown::HashMap;
 use praxis_policy_apl_core::step::PdpResolver;
 use tracing::{error, info, trace, warn};
 
-use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
+use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL, ENTITY_RESOURCE};
 use crate::config::{self, PolicyConfig, config_error};
 use crate::context::PluginContextTable;
 use crate::error::PluginError;
@@ -52,6 +52,10 @@ pub const DEFAULT_ROUTE_CACHE_MAX_ENTRIES: usize = 10_000;
 /// Violation code for a request whose path the engine could not read.
 /// Stable, so a host can map it without matching on the reason text.
 pub const VIOLATION_UNREADABLE_REQUEST_PATH: &str = "unreadable_request_path";
+
+/// Violation code for a resource name with a `.` or `..` segment in its path.
+/// Stable, so a host can map it without matching on the reason text.
+pub const VIOLATION_RESOURCE_DOT_SEGMENT: &str = "resource_dot_segment";
 
 /// Violation code for a request an `assertions:` entry refused to forward
 /// because its source gave no value that can be sent. Stable, so a host can map
@@ -79,8 +83,9 @@ const DETAIL_HTTP_STATUS: &str = "http.status";
 ///
 /// Resolving no route is not an error: the request falls back to the global
 /// policy, as it always has. This is produced when the request line cannot be
-/// read at all and at least one `http:` route is declared, when a request
-/// carries no entity metadata under a configured policy, and when a
+/// read at all and at least one `http:` route is declared, when a resource name
+/// has a dot segment and at least one `resource:` route is declared, when a
+/// request carries no entity metadata under a configured policy, and when a
 /// `rate_limits:` step has no limiter in the running snapshot. Matching uses the
 /// path as given, so the engine and the host's router read one string; a string
 /// that breaks the rules of a path is one the engine cannot vouch is the string
@@ -95,6 +100,11 @@ pub enum RouteResolutionError {
     /// The request path broke a rule that makes a path readable.
     #[error("the request path cannot be read: {0}")]
     UnreadablePath(#[from] http_path::PathError),
+
+    /// A resource name has a `.` or `..` segment in its path, which a glob
+    /// matches as text and a backend may resolve to a name outside it.
+    #[error("the resource name has a `.` or `..` path segment")]
+    ResourceDotSegment,
 
     /// The request carried no entity metadata, and the configuration declares
     /// a policy that is written in terms of it.
@@ -120,11 +130,10 @@ pub enum RouteResolutionError {
 
 impl RouteResolutionError {
     /// The denial a host turns into a wire-level status. `400` for an
-    /// unreadable path or an unidentified request, because the request itself
-    /// is malformed rather than forbidden: the engine is missing something the
-    /// host was supposed to supply, and no rule was ever reached to forbid
-    /// anything. `503` for a missing limiter or checker, because the fault is
-    /// the engine's state, not the request.
+    /// unreadable path, a resource dot segment or an unidentified request,
+    /// because the request itself is malformed rather than forbidden and no
+    /// rule was ever reached to forbid anything. `503` for a missing limiter or
+    /// checker, because the fault is the engine's state, not the request.
     fn violation(self) -> crate::error::PluginViolation {
         match self {
             Self::UnreadablePath(cause) => crate::error::PluginViolation::new(
@@ -132,6 +141,10 @@ impl RouteResolutionError {
                 cause.to_string(),
             )
             .with_proto_error_code(400),
+            Self::ResourceDotSegment => {
+                crate::error::PluginViolation::new(VIOLATION_RESOURCE_DOT_SEGMENT, self.to_string())
+                    .with_proto_error_code(400)
+            },
             Self::UnidentifiedRequest => {
                 crate::error::PluginViolation::new(VIOLATION_UNIDENTIFIED_REQUEST, self.to_string())
                     .with_proto_error_code(400)
@@ -155,6 +168,24 @@ impl RouteResolutionError {
 /// is only worth denying over when a route could have answered for it.
 fn declares_http_route(config: &PolicyConfig) -> bool {
     config.routes.iter().any(|route| route.http.is_some())
+}
+
+/// Whether the configuration declares any `resource:` route. Without one
+/// every resource name runs the same policy, so a dot segment changes nothing.
+fn declares_resource_route(config: &PolicyConfig) -> bool {
+    config.routes.iter().any(|route| route.resource.is_some())
+}
+
+/// Whether a resource name is refused before any route is resolved for it: it
+/// has a dot segment and a `resource:` route could match it as text.
+fn refuses_resource_name(
+    routing_config: Option<&PolicyConfig>,
+    entity_type: Option<&str>,
+    entity_name: Option<&str>,
+) -> bool {
+    entity_type == Some(ENTITY_RESOURCE)
+        && entity_name.is_some_and(crate::resource_uri::has_dot_segment)
+        && routing_config.is_some_and(declares_resource_route)
 }
 
 /// Whether the configuration declares a policy at all.
@@ -4326,6 +4357,29 @@ impl PolicyEngine {
         // allowed rather than denied on such a hook. Nothing would have
         // enforced on it either way.
         if snapshot.has_nothing_to_dispatch(hook_name, hook_entries) {
+            // Route filtering has not run, so the name is checked here too: a
+            // contract would otherwise resolve from a route the name climbs out
+            // of.
+            let meta = extensions.meta.as_deref();
+            if refuses_resource_name(
+                snapshot
+                    .policy_config
+                    .as_ref()
+                    .filter(|config| config.dispatch_mode().is_policy()),
+                meta.and_then(|m| m.entity_type.as_deref()),
+                meta.and_then(|m| m.entity_name.as_deref()),
+            ) {
+                return Dispatched {
+                    result: PipelineResult::denied(
+                        RouteResolutionError::ResourceDotSegment.violation(),
+                        extensions,
+                        context_table.unwrap_or_default(),
+                    ),
+                    tasks: BackgroundTasks::empty(),
+                    matched: None,
+                    refused: Some(payload),
+                };
+            }
             // Route filtering has not run, so the route is resolved here: a
             // contract written on a route holds whether or not this hook has a
             // plugin on it.
@@ -5204,7 +5258,8 @@ impl PolicyEngine {
     /// # Errors
     ///
     /// [`RouteResolutionError`] when an HTTP request's path cannot be read and
-    /// the configuration declares at least one `http:` route.
+    /// the configuration declares at least one `http:` route, or a resource
+    /// name has a dot segment and it declares a `resource:` route.
     async fn filter_entries_by_route<'snapshot>(
         &self,
         snapshot: &'snapshot RuntimeSnapshot,
@@ -5294,6 +5349,12 @@ impl PolicyEngine {
             meta.and_then(|m| m.entity_name.as_deref())
                 .or_else(|| pinned_matched.map(|matched| matched.name.as_str()))
         };
+
+        // A glob matches a resource name as text, so `public/*` also matches
+        // `public/x/../secret`. Refused before any lookup, cached or not.
+        if refuses_resource_name(routing_config, entity_type, resolved_name) {
+            return Err(RouteResolutionError::ResourceDotSegment);
+        }
 
         // The route an `assertions:` contract resolves from. A generic-HTTP
         // request matched above; a named entity matches on the slow path below,

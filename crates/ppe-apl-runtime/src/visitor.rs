@@ -2341,6 +2341,7 @@ mod tests {
     use praxis_policy_core::cmf::enums::Role;
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
     use praxis_policy_core::config::{HttpSelector, Pattern, StringOrList};
+    use praxis_policy_core::engine::VIOLATION_RESOURCE_DOT_SEGMENT;
     use praxis_policy_core::error::PluginViolation;
     use praxis_policy_core::extensions::{Extensions, HttpExtension, MetaExtension};
     use praxis_policy_core::factory::{PluginFactory, PluginInstance};
@@ -4097,5 +4098,103 @@ global:
         assert!(!mgr.has_hooks_for(HOOK_CMF_TOOL_PRE_INVOKE));
         assert!(!mgr.has_hooks_for(super::HOOK_CMF_LLM_INPUT));
         assert!(!pre_allows(&mgr, ENTITY_TOOL, "anything").await);
+    }
+
+    /// `*` crosses `/`, so a broad resource glob also matches a URI that
+    /// climbs out of its subtree. A backend that resolves dot segments would
+    /// serve the deeper file under the broader route's policy.
+    #[tokio::test]
+    async fn a_resource_uri_with_dot_segments_is_denied_before_a_glob_matches() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - resource: "file:///srv/public/secret/*"
+    authorization:
+      pre_invocation:
+        - "deny"
+  - resource: "file:///srv/public/*"
+  - resource: "*"
+    authorization:
+      pre_invocation:
+        - "deny"
+"#,
+        )
+        .await;
+        let resource = super::ENTITY_RESOURCE;
+        assert!(!pre_allows(&mgr, resource, "file:///srv/public/secret/key").await);
+        assert!(!pre_allows(&mgr, resource, "file:///etc/passwd").await);
+        for allowed in [
+            "file:///srv/public/readme",
+            "file:///srv/public/v1.2/..notes",
+            "file:///srv/public/a%2Fb",
+        ] {
+            assert!(pre_allows(&mgr, resource, allowed).await, "{allowed}");
+        }
+        for uri in [
+            "file:///srv/public/x/../secret/key",
+            "file:///srv/public/x/%2e%2e/secret/key",
+            "file:///srv/public/x/.%2E/secret/key",
+            "file:///srv/public/./secret/key",
+            "file:///srv/public/../../etc/passwd",
+            "file:///srv/public/x/..",
+            "file:///srv/public/x\\..\\secret\\key",
+        ] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    super::HOOK_CMF_RESOURCE_PRE_FETCH,
+                    payload(),
+                    named_request(resource, uri),
+                    None,
+                )
+                .await;
+            assert!(!result.continue_processing, "{uri} must deny");
+            let violation = result.violation.expect("a denial carries a violation");
+            assert_eq!(violation.code, VIOLATION_RESOURCE_DOT_SEGMENT, "{uri}");
+        }
+    }
+
+    /// A route with only an `assertions:` contract leaves the hook nothing to
+    /// run, so the engine returns before route filtering. The name is refused
+    /// there too, or the contract would resolve from the route it climbs out of.
+    #[tokio::test]
+    async fn a_resource_dot_segment_is_denied_when_only_a_contract_applies() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - resource: "file:///srv/public/*"
+    assertions:
+      request:
+        headers:
+          - name: x-public-reader
+            from: subject.id
+"#,
+        )
+        .await;
+        let resource = super::ENTITY_RESOURCE;
+        assert!(pre_allows(&mgr, resource, "file:///srv/public/readme").await);
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_RESOURCE_PRE_FETCH,
+                payload(),
+                named_request(resource, "file:///srv/public/..?x"),
+                None,
+            )
+            .await;
+        assert!(!result.continue_processing, "a dot segment must deny");
+        let violation = result.violation.expect("a denial carries a violation");
+        assert_eq!(violation.code, VIOLATION_RESOURCE_DOT_SEGMENT);
+    }
+
+    /// Without a `resource:` route every resource name runs `global`, so a dot
+    /// segment selects nothing and is not refused.
+    #[tokio::test]
+    async fn a_resource_dot_segment_is_not_refused_without_a_resource_route() {
+        let mgr =
+            engine_with("engine_settings:\n  dispatch: policy\nroutes:\n  - tool: known\n").await;
+        assert!(pre_allows(&mgr, super::ENTITY_RESOURCE, "file:///srv/x/../y").await);
     }
 }
