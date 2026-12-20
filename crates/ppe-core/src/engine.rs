@@ -6800,6 +6800,17 @@ impl PolicyEngine {
         if inline.is_empty() {
             return;
         }
+        // Under a runtime, a refusal means a shutdown has closed admission.
+        // That shutdown tears down every tracked instance once its drain is
+        // done, and a dropped one leaves them to the next retirement, so the
+        // request preparing an override never waits on another's shutdown.
+        if praxis_policy_orchestration::runs_detached() {
+            self.route_instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(inline);
+            return;
+        }
         let _retiring = InlineRetirement::begin(self);
         // Tracked again until each shutdown returns, so a caller that drops
         // this future leaves the rest to the next retirement or to `shutdown`.
@@ -9487,6 +9498,59 @@ plugins:
             "`a`, `b` and `current` each finish shutting down once"
         );
         assert!(engine.route_instances.lock().unwrap().is_empty());
+    }
+
+    /// A request preparing an override under Tokio never waits for another
+    /// instance's shutdown: with admission closed, the shutdown that closed it
+    /// takes the retired instance instead.
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_retirement_refused_by_closed_admission_does_not_hold_the_request() {
+        use futures::FutureExt as _;
+
+        /// Never finishes shutting down.
+        struct NeverShutsDown(PluginConfig);
+
+        #[async_trait]
+        impl Plugin for NeverShutsDown {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                std::future::pending().await
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        engine.initialize().await.expect("initialize");
+        let retired: Arc<dyn Plugin> = Arc::new(NeverShutsDown(make_config(
+            "retired",
+            10,
+            PluginMode::Sequential,
+        )));
+        engine.track_route_instance(&retired).await;
+        let weak = Arc::downgrade(&retired);
+        drop(retired);
+        engine.task_tracker.close();
+
+        let current: Arc<dyn Plugin> = Arc::new(AllowPlugin {
+            cfg: make_config("current", 10, PluginMode::Sequential),
+        });
+        assert!(
+            engine
+                .track_route_instance(&current)
+                .now_or_never()
+                .is_some(),
+            "the request does not wait for the retired instance's shutdown"
+        );
+        let tracked = engine.route_instances.lock().unwrap();
+        assert_eq!(tracked.len(), 2, "the retired instance stays for shutdown");
+        assert!(
+            tracked
+                .iter()
+                .any(|instance| Arc::ptr_eq(instance, &weak.upgrade().unwrap()))
+        );
     }
 
     #[test]

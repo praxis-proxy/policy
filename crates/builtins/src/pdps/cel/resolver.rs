@@ -110,13 +110,15 @@ pub type CelFunctionSetup =
 
 /// Evaluates CEL expressions, caching compiled programs under a bounded cap.
 ///
-/// With the policy `tokio` feature on and a Tokio runtime driving the call,
-/// each evaluation runs on its blocking pool. The caller is free to stop
-/// waiting, but an evaluation that has started runs to completion and its
-/// result is discarded. Otherwise it runs inline and the call blocks until the
-/// evaluation returns: on the calling thread under the `*_blocking` methods,
-/// and on the runtime worker itself when a host built without the feature
-/// drives the call on Tokio, where a caller's timeout cannot interrupt it.
+/// When `praxis-policy-orchestration`'s `tokio` feature is in effect and a
+/// Tokio runtime drives the call, each evaluation runs on its blocking pool.
+/// The policy `tokio` feature turns that feature on, and so can any other
+/// crate in the build. The caller is free to stop waiting, but an evaluation
+/// that has started runs to completion and its result is discarded.
+/// Otherwise it runs inline and the call blocks until the evaluation returns:
+/// on the calling thread under the `*_blocking` methods, which drive the call
+/// there even on a runtime thread, and on the runtime worker itself when the
+/// feature is not in effect, where a caller's timeout cannot interrupt it.
 pub struct CelResolver {
     dialect: PdpDialect,
     on_error: OnError,

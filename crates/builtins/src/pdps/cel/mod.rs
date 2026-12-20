@@ -123,13 +123,15 @@
 // plugin steps that populate the bag *before* the `cel:` step runs.
 //
 // Its cost grows with the expression and the input, and a macro such as
-// `exists` or `map` can walk a large client-supplied list. So with the policy
-// `tokio` feature on and a runtime driving the call, the resolver runs each
-// evaluation on the blocking pool and awaits the result, which keeps the
-// calling worker free for other requests and lets the executor's per-handler
-// timeout fire on time. Otherwise it evaluates inline, and a timeout is
-// checked once it returns. That includes a host built without the feature
-// that drives the call on Tokio: the evaluation then blocks the worker.
+// `exists` or `map` can walk a large client-supplied list. So when
+// `praxis-policy-orchestration`'s `tokio` feature is in effect (the policy
+// `tokio` feature enables it, as can any other crate in the build) and a
+// runtime drives the call, the resolver runs each evaluation on the blocking
+// pool and awaits the result, which keeps the calling worker free for other
+// requests and lets the executor's per-handler timeout fire on time. Otherwise
+// it evaluates inline, and a timeout is checked once it returns: under the
+// `*_blocking` methods, which drive the call on the calling thread, and on a
+// Tokio worker when the feature is not in effect, where it blocks the worker.
 //
 // A blocking evaluation that has started cannot be cancelled. When its caller
 // times out, it runs to completion and its result is discarded. Custom
