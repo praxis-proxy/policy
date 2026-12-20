@@ -32,6 +32,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `RawCredentialsExtension::delegation_unmet`, so a host can strip or refuse
   the caller's credential when delegation applied to the request but produced
   none. See "When a delegation fails" in the identity and delegation guide.
+- **The host gets the caller's credentials back after a `delegate` step.**
+  A plugin's extensions were merged back by replacing the whole
+  `raw_credentials` slot with the plugin's capability-filtered view. When the
+  route's plugins held no `read_inbound_credentials`, a `delegate` step, minted
+  or failed, returned `inbound_tokens` empty, so the host could not strip the
+  caller's credential next to a minted token or when `delegation_unmet` was
+  set. The merge now keeps `inbound_tokens` from the request, only adds new
+  `delegated_tokens` entries, and never clears `delegation_unmet`, so a plugin
+  can no longer clear or replace those fields either.
 - **The OAuth delegator refuses attenuation it cannot enforce, and a
   `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
   `attenuation` with `actions` or `resource_template` and ignored both, so the

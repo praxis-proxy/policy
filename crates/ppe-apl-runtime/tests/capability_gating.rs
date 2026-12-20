@@ -1253,6 +1253,188 @@ routes:
     assert_eq!(token.outbound_prefix, "token ");
 }
 
+/// Delegate that mints a token, or mints nothing when `mint` is false.
+struct HostCredentialDelegate {
+    cfg: PluginConfig,
+    mint: bool,
+}
+
+#[async_trait]
+impl Plugin for HostCredentialDelegate {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<TokenDelegateHook> for HostCredentialDelegate {
+    async fn handle(
+        &self,
+        payload: &DelegationPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<DelegationPayload> {
+        let mut updated = payload.clone();
+        if self.mint {
+            updated.delegated_token = Some(RawDelegatedToken::new(
+                "minted-token",
+                "Authorization",
+                "api",
+                Vec::new(),
+                Utc::now() + Duration::seconds(300),
+            ));
+        }
+        PluginResult::modify_payload(updated)
+    }
+}
+
+struct HostCredentialDelegateFactory {
+    mint: bool,
+}
+
+impl PluginFactory for HostCredentialDelegateFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(HostCredentialDelegate {
+            cfg: config.clone(),
+            mint: self.mint,
+        });
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                HOOK_TOKEN_DELEGATE,
+                Arc::new(TypedHandlerAdapter::<TokenDelegateHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+/// Run one `cmf.tool_pre_invoke` through the production route handler with
+/// the default baseline, for a caller presenting a user JWT on
+/// `Authorization`. Returns the raw credentials the host gets back, or the
+/// host's own when the pipeline reported no change.
+async fn host_raw_credentials(yaml: &str, mint: bool) -> RawCredentialsExtension {
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory(
+        "host-credential-delegate",
+        Box::new(HostCredentialDelegateFactory { mint }),
+    );
+    register_apl(
+        &mgr,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: None,
+        },
+    );
+    mgr.load_config_yaml(yaml).expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    let mut raw = RawCredentialsExtension::default();
+    raw.inbound_tokens.insert(
+        TokenRole::User,
+        RawInboundToken::new(
+            "caller-jwt",
+            Credential::Header {
+                name: "Authorization".into(),
+            },
+            TokenKind::Jwt,
+        ),
+    );
+    let ext = Extensions {
+        meta: Some(Arc::new(meta_for_tool("get_weather"))),
+        raw_credentials: Some(Arc::new(raw)),
+        ..Default::default()
+    };
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext.clone(), None)
+        .await;
+    assert!(
+        result.continue_processing,
+        "the route should allow: {:?}",
+        result.violation
+    );
+    result
+        .modified_extensions
+        .unwrap_or(ext)
+        .raw_credentials
+        .as_deref()
+        .cloned()
+        .expect("raw credentials reach the host")
+}
+
+fn caller_jwt(raw: &RawCredentialsExtension) -> Option<&str> {
+    raw.inbound_tokens
+        .get(&TokenRole::User)
+        .map(|token| token.token.as_str())
+}
+
+const DELEGATE_ROUTE: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: exchanger
+    kind: host-credential-delegate
+    hooks: [token.delegate]
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "delegate(exchanger, target: api, on_error: continue)"
+"#;
+
+/// A delegation that minted nothing reports `delegation_unmet` and still
+/// hands the host the caller's credential, so the host can strip it. The
+/// delegator holds no `read_inbound_credentials`.
+#[tokio::test]
+async fn failed_delegation_keeps_inbound_credentials_for_the_host() {
+    let raw = host_raw_credentials(DELEGATE_ROUTE, false).await;
+    assert!(
+        raw.delegation_unmet,
+        "the host must learn delegation failed"
+    );
+    assert!(raw.delegated_tokens.is_empty(), "nothing was minted");
+    assert_eq!(
+        caller_jwt(&raw),
+        Some("caller-jwt"),
+        "the capability filter must not erase the host's inbound credential"
+    );
+}
+
+/// A minted token reaches the host next to the caller's credential, which
+/// the host needs to know what to strip. The delegator holds no
+/// `read_inbound_credentials`.
+#[tokio::test]
+async fn minted_delegation_keeps_inbound_credentials_for_the_host() {
+    let raw = host_raw_credentials(DELEGATE_ROUTE, true).await;
+    assert!(!raw.delegation_unmet, "a minted token meets the delegation");
+    assert_eq!(raw.delegated_tokens.len(), 1, "one minted token");
+    assert_eq!(
+        caller_jwt(&raw),
+        Some("caller-jwt"),
+        "the capability filter must not erase the host's inbound credential"
+    );
+}
+
+/// A route with no delegation leaves the caller's credential in place.
+#[tokio::test]
+async fn identity_only_route_keeps_inbound_credentials_for_the_host() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "allow"
+"#;
+    let raw = host_raw_credentials(YAML, false).await;
+    assert!(!raw.delegation_unmet);
+    assert!(raw.delegated_tokens.is_empty());
+    assert_eq!(caller_jwt(&raw), Some("caller-jwt"));
+}
+
 /// Predicate-only route: no plugins, just `require(authenticated)`.
 /// APL evaluates this against the attribute bag built from the
 /// (capability-filtered) Extensions view the handler sees. Default
