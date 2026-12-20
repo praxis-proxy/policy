@@ -237,36 +237,6 @@ fn declares_assertions(config: &PolicyConfig) -> bool {
         || config.routes.iter().any(|route| route.assertions.is_some())
 }
 
-/// Whether any named route uses a glob selector.
-///
-/// This avoids resolving routes before annotation lookup in exact/list-only configs.
-fn declares_glob_named_routes(config: &PolicyConfig) -> bool {
-    config.routes.iter().any(|route| {
-        [
-            route.tool.as_ref(),
-            route.resource.as_ref(),
-            route.prompt.as_ref(),
-            route.llm.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(is_glob_selector)
-    })
-}
-
-/// Whether a selector can match a different name through wildcards.
-///
-/// `*` and `?` are the whole set: `wildmatch` defines no others and no escapes,
-/// so `hr-[a-z]` is the literal eight characters rather than a character class.
-/// A literal selector needs nothing here, because its annotation key and the
-/// request name agree whenever it matches.
-fn is_glob_selector(selector: &config::StringOrList) -> bool {
-    match selector {
-        config::StringOrList::Single(pattern) => pattern.as_str().contains(['*', '?']),
-        config::StringOrList::List(_) => false,
-    }
-}
-
 /// Turn a refused assertion into a denial, keeping what the pipeline recorded.
 ///
 /// `PipelineResult::denied` constructs with no errors and no metadata, so a bare
@@ -1191,9 +1161,6 @@ pub(crate) struct RuntimeSnapshot {
     /// under. Read on the generic-HTTP path when a request carries no readable
     /// path, for the same reason its authentication counterpart is.
     http_routes_declaring_assertions: Arc<[String]>,
-
-    /// Whether any named route uses a glob selector.
-    declares_glob_named_routes: bool,
 
     /// The secret store published with this snapshot.
     ///
@@ -2135,7 +2102,6 @@ fn snapshot_from_config(
         && config::declares_conditional_authentication(&policy_config);
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
-    let declares_glob_named_routes = declares_glob_named_routes(&policy_config);
     RuntimeSnapshot {
         registry,
         executor,
@@ -2159,7 +2125,6 @@ fn snapshot_from_config(
         step_overrides,
         declares_assertions,
         http_routes_declaring_assertions,
-        declares_glob_named_routes,
         secrets,
     }
 }
@@ -2272,7 +2237,6 @@ impl PolicyEngine {
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
             http_routes_declaring_assertions: Arc::from(Vec::new()),
-            declares_glob_named_routes: false,
             secrets: None,
         };
         Self {
@@ -5356,30 +5320,34 @@ impl PolicyEngine {
             return Err(RouteResolutionError::ResourceDotSegment);
         }
 
-        // The route an `assertions:` contract resolves from. A generic-HTTP
-        // request matched above; a named entity matches on the slow path below,
-        // which a cache hit skips, so it is matched here instead when a contract
-        // could need it. Guarded on the config declaring one, because that walk
-        // is exactly what the route cache exists to avoid.
+        // The route a named entity resolves to, matched once and shared by the
+        // annotation lookup, the `assertions:` contract and the structural lists
+        // below, so all of them run the same route. Matched here because both
+        // the annotation lookup and a cache hit skip the slow path. Guarded on
+        // something reading it, because that walk is what the route cache
+        // exists to avoid. `Some(None)` records that no route matched.
         let early_named = if entity_type != Some(ENTITY_HTTP)
-            && snapshot.declares_assertions
+            && (snapshot.declares_assertions
+                || !snapshot.route_annotations.is_empty()
+                || !snapshot.entity_catchalls.is_empty())
             && let (Some(policy_config), Some(entity_type), Some(resolved_name)) =
                 (routing_config, entity_type, resolved_name)
         {
-            match pinned {
+            Some(match pinned {
                 Some(pinned) => pinned.route().cloned(),
                 None => config::resolve_route(
                     policy_config,
                     config::RouteQuery::named(entity_type, resolved_name).with_scope(request_scope),
                 ),
-            }
+            })
         } else {
             None
         };
+        let named_matched = early_named.as_ref().and_then(Option::as_ref);
 
-        // Route annotation short-circuit: if the request's
-        // (entity_type, resolved_name) has an annotation that handles this
-        // hook, return a one-entry list containing the annotated handler.
+        // Route annotation short-circuit: if the route the request resolved to
+        // has an annotation that handles this hook, return a one-entry list
+        // containing the annotated handler.
         // External orchestrators (APL via praxis-policy-apl-runtime; future Rego/Cedar)
         // register annotations to drive plugin dispatch under their own
         // semantics instead of praxis-policy-core's imperative chain. Underlying
@@ -5388,72 +5356,33 @@ impl PolicyEngine {
         if (!snapshot.route_annotations.is_empty() || !snapshot.entity_catchalls.is_empty())
             && let (Some(et), Some(en)) = (entity_type, resolved_name)
         {
-            // Scoped lookup first (specific wins); unscoped lookup
-            // falls back as a "global default" — matches the
-            // specificity tiebreaker `resolve_route` uses.
-            // Lookup is keyed on the hook name as well, so a route
-            // can install distinct handlers per phase.
-            let scoped = request_scope.and_then(|s| {
+            let annotation = |name: &str, scope: Option<&str>| {
                 snapshot.route_annotations.get(&AnnotationKey {
                     entity_type: et.to_owned(),
-                    entity_name: en.to_owned(),
-                    scope: Some(s.to_owned()),
+                    entity_name: name.to_owned(),
+                    scope: scope.map(str::to_owned),
                     hook_name: hook_name.to_owned(),
                 })
-            });
-            let candidate = scoped.or_else(|| {
-                snapshot.route_annotations.get(&AnnotationKey {
-                    entity_type: et.to_owned(),
-                    entity_name: en.to_owned(),
-                    scope: None,
-                    hook_name: hook_name.to_owned(),
-                })
-            });
-            // Glob annotations are keyed by their pattern, not the request name.
-            // Resolve only when a glob exists, reusing assertion resolution when available.
-            let glob_matched = if candidate.is_none() && snapshot.declares_glob_named_routes {
-                early_named.as_ref().map_or_else(
-                    || {
-                        routing_config.and_then(|policy_config| {
-                            config::resolve_route(
-                                policy_config,
-                                config::RouteQuery::named(et, en).with_scope(request_scope),
-                            )
-                        })
-                    },
-                    |matched| {
-                        Some(config::MatchedRoute {
-                            route: matched.route,
-                            name: matched.name.clone(),
-                        })
-                    },
-                )
-            } else {
-                None
             };
-            // An equal name was already checked above.
-            let candidate = candidate.or_else(|| {
-                let matched = glob_matched.as_ref()?;
-                if matched.name == en {
-                    return None;
-                }
-                let scoped = request_scope.and_then(|s| {
-                    snapshot.route_annotations.get(&AnnotationKey {
-                        entity_type: et.to_owned(),
-                        entity_name: matched.name.clone(),
-                        scope: Some(s.to_owned()),
-                        hook_name: hook_name.to_owned(),
-                    })
-                });
-                scoped.or_else(|| {
-                    snapshot.route_annotations.get(&AnnotationKey {
-                        entity_type: et.to_owned(),
-                        entity_name: matched.name.clone(),
-                        scope: None,
-                        hook_name: hook_name.to_owned(),
-                    })
-                })
-            });
+            // The route that won is looked up under its own name and scope,
+            // which load validation keeps unique per entity type. Looking the
+            // request's name up instead could pick a route `resolve_route`
+            // ranked lower, such as a scoped list over an unscoped exact name,
+            // and authorize against another body than the one authenticating.
+            // Keyed on the hook name too, so a route can install distinct
+            // handlers per phase.
+            let candidate = match http_matched.as_ref().or(named_matched) {
+                Some(matched) => annotation(
+                    &matched.name,
+                    matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
+                ),
+                // No route matched, or routing is off, so no route can be
+                // outranked: the HTTP global handler or an annotation the host
+                // installed directly, by the request's own coordinates.
+                None => request_scope
+                    .and_then(|s| annotation(en, Some(s)))
+                    .or_else(|| annotation(en, None)),
+            };
             // A named entity no route claims runs `global` and its entity
             // default. Every route stacks both, so a route that matched but
             // annotated nothing for this hook has nothing the catch-all would add.
@@ -5465,7 +5394,7 @@ impl PolicyEngine {
             if let Some(entry) = candidate {
                 return Ok((
                     RouteEntries::flat(vec![entry.clone()]),
-                    contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                    contract_route(snapshot, http_matched.as_ref(), named_matched),
                 ));
             }
         }
@@ -5481,7 +5410,7 @@ impl PolicyEngine {
                 .collect();
             return Ok((
                 RouteEntries::flat(filtered),
-                contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
             ));
         };
 
@@ -5504,7 +5433,7 @@ impl PolicyEngine {
             }
             return Ok((
                 RouteEntries::flat(entries.to_vec()),
-                contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
             ));
         };
 
@@ -5547,7 +5476,7 @@ impl PolicyEngine {
             {
                 return Ok((
                     cached.entries.clone(),
-                    contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                    contract_route(snapshot, http_matched.as_ref(), named_matched),
                 ));
             }
         }
@@ -5559,9 +5488,9 @@ impl PolicyEngine {
         // than scanning the route table again.
         let name_matched = if entity_type == ENTITY_HTTP {
             None
-        } else if early_named.is_some() {
-            // Already resolved above, for the cache-hit path. Reused rather
-            // than resolved a second time.
+        } else if let Some(early_named) = early_named {
+            // Already resolved above. Reused rather than resolved a second
+            // time, so every consumer reads the same route.
             early_named
         } else {
             config::resolve_route(
@@ -14766,10 +14695,26 @@ plugins:
         );
     }
 
+    /// One path served by an unscoped route and by a route scoped to
+    /// `tenant-a`, so the two contribute the same name in two scopes.
+    const HTTP_ROUTES_SCOPED_YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - http:
+      path_prefix: /v1/files
+  - http:
+      path_prefix: /v1/files
+    meta:
+      scope: tenant-a
+"#;
+
+    /// The annotation is the one of the route that won, so a scoped route's
+    /// annotation answers in its scope and the unscoped one everywhere else.
     #[tokio::test]
     async fn a_scoped_annotation_wins_over_an_unscoped_one_for_a_resolved_name() {
-        let (mgr, _ledger) = recording_engine(HTTP_ROUTES_YAML).await;
-        let (entity_type, resolved_name) = first_route_identity(HTTP_ROUTES_YAML);
+        let (mgr, _ledger) = recording_engine(HTTP_ROUTES_SCOPED_YAML).await;
+        let (entity_type, resolved_name) = first_route_identity(HTTP_ROUTES_SCOPED_YAML);
         let annotated: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         for (tag, scope) in [("scoped", Some("tenant-a".to_owned())), ("unscoped", None)] {

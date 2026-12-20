@@ -33,6 +33,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
   route table and APL dispatch could disagree on the route. It now ranks as
   a glob, below an exact name or a list.
+- **Authorization runs the route that authentication, assertions and
+  credentials run.** APL dispatch looked a name up under the request's
+  scope first, so with `tool: delete_records` (unscoped) and
+  `tool: [delete_records, list_records]` scoped to `tenant-a`, a call in
+  `tenant-a` ran the scoped list's `authorization:` while every other list
+  followed the exact route that the route table ranks higher. Dispatch now
+  runs the annotations of the route that won. A scoped route that declares
+  nothing for a phase no longer lets an unscoped route for the same name
+  run that phase in its scope. An annotation a host installs with
+  `annotate_route` applies only when a route with that name and scope wins,
+  or when no route matches.
 - **A name no route matches runs `global`.** A tool, prompt, resource or model
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other

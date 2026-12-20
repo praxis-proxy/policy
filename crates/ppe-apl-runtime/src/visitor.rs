@@ -3356,6 +3356,89 @@ routes:
         );
     }
 
+    /// Whether a tool pre hook allows `name` in `scope`.
+    async fn scoped_tool_allows(mgr: &Arc<PolicyEngine>, name: &str, scope: &str) -> bool {
+        let ext = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(ENTITY_TOOL.to_owned()),
+                entity_name: Some(name.to_owned()),
+                scope: Some(scope.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(HOOK_CMF_TOOL_PRE_INVOKE, payload(), ext, None)
+            .await;
+        result.continue_processing
+    }
+
+    /// An unscoped exact name outranks a scoped list in `resolve_route`, so
+    /// authorization runs the exact route's body too, in either order.
+    #[tokio::test]
+    async fn a_scoped_list_route_does_not_outrank_an_unscoped_exact_route() {
+        let exact = "  - tool: delete_records\n    authorization:\n      \
+                     pre_invocation: [\"deny\"]\n";
+        let list = "  - tool: [delete_records, list_records]\n    meta:\n      \
+                    scope: tenant-a\n    authorization:\n      pre_invocation: [\"allow\"]\n";
+        for routes in [[exact, list], [list, exact]] {
+            let yaml = format!(
+                "engine_settings:\n  dispatch: policy\nroutes:\n{}{}",
+                routes[0], routes[1]
+            );
+            let parsed = praxis_policy_core::config::parse_config(&yaml).expect("parse");
+            let matched = praxis_policy_core::config::resolve_route(
+                &parsed,
+                praxis_policy_core::config::RouteQuery::named(ENTITY_TOOL, "delete_records")
+                    .with_scope(Some("tenant-a")),
+            )
+            .expect("a route matches");
+            assert!(
+                matched
+                    .route
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.scope.as_deref())
+                    .is_none(),
+                "the route matcher picks the unscoped exact route"
+            );
+
+            let mgr = engine_with(&yaml).await;
+            assert!(
+                !scoped_tool_allows(&mgr, "delete_records", "tenant-a").await,
+                "the exact route won, so its deny runs"
+            );
+            assert!(
+                scoped_tool_allows(&mgr, "list_records", "tenant-a").await,
+                "only the scoped list names list_records"
+            );
+        }
+    }
+
+    /// A scoped exact route wins its scope even when it declares nothing for
+    /// the hook: the unscoped route for the same name does not run in its place.
+    #[tokio::test]
+    async fn a_scoped_exact_route_replaces_the_unscoped_one_in_its_scope() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: export
+    authorization:
+      pre_invocation: ["deny"]
+  - tool: export
+    meta:
+      scope: tenant-a
+    authorization:
+      post_invocation: ["allow"]
+"#,
+        )
+        .await;
+        assert!(scoped_tool_allows(&mgr, "export", "tenant-a").await);
+        assert!(!scoped_tool_allows(&mgr, "export", "tenant-b").await);
+    }
+
     /// One `http:` route declaring both halves.
     const HTTP_ROUTE_BOTH_HALVES: &str = r#"
 engine_settings:

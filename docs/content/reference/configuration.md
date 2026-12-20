@@ -514,7 +514,11 @@ For authorizing plain HTTP requests rather than named entities, see
 A `tool:`, `resource:`, `prompt:` or `llm:` selector is a string glob: `*`
 matches any run of characters, `/` included, and `?` any one character.
 An exact name outranks a list, a list outranks a glob, and a glob outranks
-`"*"`; the first declared route wins a tie.
+`"*"`; the first declared route wins a tie. The selector kind decides before
+scope: a route whose `meta.scope` matches the request's scope outranks an
+unscoped route of the same kind only, so an unscoped `tool: a` outranks
+`tool: [a, b]` scoped to the request's scope. Authentication, authorization,
+assertions and credentials all run the one route that wins.
 
 Since `*` crosses `/`, `file:///srv/public/*` also matches
 `file:///srv/public/x/../secret/key`, which a backend that resolves dot
