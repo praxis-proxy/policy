@@ -180,6 +180,11 @@ A bare path is true when its value is truthy. `exists(path)` is true when the
 key is present, regardless of its value. A JSON `null` or object under
 `args` or `result` counts as present.
 
+A member name of `args` or `result` may contain `.`: `{"payment.amount": 5}`
+is read as `args.payment.amount`. When two fields flatten to the same key, as
+in `{"payment": {"amount": 1}, "payment.amount": 5}`, the route denies the call
+with `args.ambiguous_key`, or the response with `result.ambiguous_key`.
+
 The attribute must be on the left of a comparison. The right operand is a
 literal, number, or Boolean. Use `in` or `not in` to test a value against an
 attribute containing a set:

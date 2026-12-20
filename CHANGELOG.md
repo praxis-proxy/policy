@@ -222,6 +222,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   the defaults, as `ratelimit/limitador` does, including in a route
   `plugins:` override. The quota's own `config.on_error` (`deny` or `allow`)
   is unchanged.
+- **Payload fields that flatten to one attribute key are refused.**
+  `{"payment": {"amount": 1000000}, "payment.amount": 5}` wrote both values to
+  `args.payment.amount`, and the decoy could win, so a predicate on the nested
+  value judged the one the tool ignores. Such a call now denies with
+  `args.ambiguous_key`, and such a response with `result.ambiguous_key`. A
+  dotted member name that collides with nothing is still accepted.
+  `extract_args`, `extract_result`, `BagBuilder::with_args` and
+  `BagBuilder::with_result` now return `Result<_, AmbiguousKey>`.
 
 ## [0.9.0] - 2026-12-17
 

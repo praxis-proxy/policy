@@ -101,7 +101,7 @@ pub use llm::{extract_llm, extract_llm_request};
 pub use mcp::extract_mcp;
 pub use meta::extract_meta;
 pub use metadata::{extract_metadata, project_structured_metadata};
-pub use payload::{extract_args, extract_data, extract_result};
+pub use payload::{AmbiguousKey, extract_args, extract_data, extract_result};
 pub use provenance::extract_provenance;
 pub use request::extract_request;
 pub use security::{extract_client, extract_security, extract_workload};
@@ -116,7 +116,7 @@ use praxis_policy_core::extensions::{DelegationExtension, Extensions, SecurityEx
 /// let bag = BagBuilder::new()
 ///     .with_security(&sec)
 ///     .with_delegation(&del)
-///     .with_args(&payload.args)
+///     .with_args(&payload.args)?
 ///     .build();
 /// ```
 ///
@@ -173,15 +173,21 @@ impl BagBuilder {
     }
 
     /// Bridge the call arguments into `args.*` keys.
-    pub fn with_args(mut self, args: &serde_json::Value) -> Self {
-        extract_args(args, &mut self.bag);
-        self
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+    pub fn with_args(mut self, args: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+        extract_args(args, &mut self.bag)?;
+        Ok(self)
     }
 
     /// Bridge the response into `result.*` keys.
-    pub fn with_result(mut self, result: &serde_json::Value) -> Self {
-        extract_result(result, &mut self.bag);
-        self
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+    pub fn with_result(mut self, result: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+        extract_result(result, &mut self.bag)?;
+        Ok(self)
     }
 
     /// Flatten a static attribute tree into the `data.*` namespace.
