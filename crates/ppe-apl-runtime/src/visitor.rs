@@ -671,12 +671,12 @@ impl AplConfigVisitor {
     /// with no `routes:` at all still reaches those plugins, which is why this
     /// cannot wait for a route.
     ///
-    /// `global.defaults.<entity>:` and a bundle install nothing and match nothing:
-    /// they only stack onto routes, and `visit_route` records what the *effective*
-    /// route reaches, layers included. They used to record here too, which made
-    /// an orphan group or an unused entity default report its plugins as
-    /// reachable when no dispatch path existed. The hook pair is unknown here
-    /// either way, since it is fixed by the route's entity family.
+    /// `global.defaults.<entity>:` and a bundle install nothing of their own:
+    /// they stack onto routes, and an entity default also onto its entity's
+    /// catch-all, and `visit_route` records what each reaches, layers included.
+    /// They used to record here too, which made an orphan group report its
+    /// plugins as reachable when no dispatch path existed. The hook pair is
+    /// unknown here either way, since it is fixed by the entity family.
     ///
     /// The reference set is [`crate::dispatch_plan::collect_plugin_names_by_half`]'s,
     /// merged: a layer has no hook to split the halves by, but it has to name
@@ -964,6 +964,7 @@ impl ConfigVisitor for AplConfigVisitor {
     }
 
     fn visit_complete(&self, mgr: &Arc<PolicyEngine>) -> Result<(), VisitorError> {
+        self.install_entity_catchalls(mgr);
         self.report_unreachable_plugins(mgr)
     }
 
@@ -1111,6 +1112,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     None,
                     hook_request,
                     Phase::Pre,
+                    InstallSlot::Route,
                     Arc::clone(&route_arc),
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1129,6 +1131,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     None,
                     hook_response,
                     Phase::Post,
+                    InstallSlot::Route,
                     route_arc,
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1180,10 +1183,9 @@ impl ConfigVisitor for AplConfigVisitor {
         reject_field_stages_without_fields(entity_type, &source, &compiled)?;
         reject_unknown_field_paths(entity_type, &source, &compiled)?;
         reject_writes_to_read_only_fields(entity_type, &source, &compiled)?;
-        // No reachability tally here. This installs no handler and matches no
-        // request: it stacks onto routes, and `visit_route` records what the
-        // effective route reaches. Recording at compile time meant a default for
-        // an entity type no route declares reported its plugins as reachable.
+        // No reachability tally here. This installs no handler of its own: it
+        // stacks onto routes and onto its entity's catch-all, and `visit_route`
+        // records what each reaches, under the hook pair of its entity.
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1233,6 +1235,57 @@ impl ConfigVisitor for AplConfigVisitor {
         mgr: &Arc<PolicyEngine>,
         yaml: &serde_yaml::Value,
         parsed: &RouteEntry,
+    ) -> Result<(), VisitorError> {
+        self.visit_route_in(mgr, yaml, parsed, InstallSlot::Route)
+    }
+}
+
+impl AplConfigVisitor {
+    /// Install what a named entity no route matches runs: `global` plus its
+    /// `global.defaults.<entity>`, stacked the way a `<entity>: "*"` route
+    /// would stack them. A route, an explicit `*` included, still wins.
+    ///
+    /// An entity type these layers cannot apply to is reported and skipped
+    /// rather than failing the load. Any route of that type would fail it, so
+    /// only a type with no routes gets here.
+    fn install_entity_catchalls(&self, mgr: &Arc<PolicyEngine>) {
+        for entity_type in [ENTITY_TOOL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_LLM] {
+            let has_layers = {
+                let state = self
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.global_layer.is_some() || state.default_layers.contains_key(entity_type)
+            };
+            if !has_layers {
+                continue;
+            }
+            let mut selector = serde_yaml::Mapping::new();
+            selector.insert(entity_type.into(), ENTITY_NAME_GLOBAL.into());
+            let yaml = serde_yaml::Value::Mapping(selector);
+            let installed = serde_yaml::from_value::<RouteEntry>(yaml.clone())
+                .map_err(|error| -> VisitorError { Box::new(error) })
+                .and_then(|parsed| self.visit_route_in(mgr, &yaml, &parsed, InstallSlot::CatchAll));
+            if let Err(error) = installed {
+                tracing::warn!(
+                    alarm = "entity_catchall_skipped",
+                    entity_type,
+                    %error,
+                    "`global` and `global.defaults.{entity_type}` cannot apply to a \
+                     {entity_type} no route names, so such a call runs no authorization policy. \
+                     Fix the layer, or route every {entity_type} the host can send",
+                );
+            }
+        }
+    }
+
+    /// The body of `visit_route`, which also installs each entity catch-all.
+    fn visit_route_in(
+        &self,
+        mgr: &Arc<PolicyEngine>,
+        yaml: &serde_yaml::Value,
+        parsed: &RouteEntry,
+        slot: InstallSlot,
     ) -> Result<(), VisitorError> {
         // Before any early return: an `authentication:` list reaches its
         // plugins whether or not the route carries a policy body, so a route
@@ -1301,9 +1354,11 @@ impl ConfigVisitor for AplConfigVisitor {
             // disambiguate scoped vs unscoped routes for the same
             // entity — otherwise two same-named annotations share one
             // cached plan and the second's overrides leak into the first.
-            let route_key = match &scope {
-                Some(s) => format!("{entity_type}:{entity_name}@{s}"),
-                None => format!("{entity_type}:{entity_name}"),
+            let route_key = match (&scope, slot) {
+                // Apart from an explicit `<entity>: "*"` route's key.
+                (_, InstallSlot::CatchAll) => format!("{entity_type} catch-all"),
+                (Some(s), InstallSlot::Route) => format!("{entity_type}:{entity_name}@{s}"),
+                (None, InstallSlot::Route) => format!("{entity_type}:{entity_name}"),
             };
             let state = self
                 .state
@@ -1562,6 +1617,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     scope.clone(),
                     hook_pre,
                     Phase::Pre,
+                    slot,
                     Arc::clone(&route_arc),
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1580,6 +1636,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     scope.clone(),
                     hook_post,
                     Phase::Post,
+                    slot,
                     route_arc,
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1723,6 +1780,15 @@ fn assertions_block(yaml: &serde_yaml::Value) -> Result<Option<AssertionsConfig>
 
 #[allow(clippy::too_many_arguments)]
 /// Install one synthetic APL handler with the route's effective capabilities.
+/// Where [`install_handler`] puts a handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallSlot {
+    /// A route annotation, keyed by the route's own name and scope.
+    Route,
+    /// The catch-all for a named entity no route matches.
+    CatchAll,
+}
+
 fn install_handler(
     mgr: &Arc<PolicyEngine>,
     entity_type: &str,
@@ -1730,6 +1796,7 @@ fn install_handler(
     scope: Option<String>,
     hook_name: &str,
     phase: Phase,
+    slot: InstallSlot,
     route: Arc<CompiledRoute>,
     plugin_registry: &Arc<PluginRegistry>,
     dispatch_cache: &Arc<DispatchCache>,
@@ -1843,14 +1910,22 @@ fn install_handler(
     if let Some(pdp) = pdp {
         handler = handler.with_pdp(pdp);
     }
-    let replaced = mgr.annotate_route(
-        entity_type.to_owned(),
-        entity_name.to_owned(),
-        scope.clone(),
-        hook_name.to_owned(),
-        Arc::new(handler),
-        plugin_config,
-    );
+    let replaced = match slot {
+        InstallSlot::Route => mgr.annotate_route(
+            entity_type.to_owned(),
+            entity_name.to_owned(),
+            scope.clone(),
+            hook_name.to_owned(),
+            Arc::new(handler),
+            plugin_config,
+        ),
+        InstallSlot::CatchAll => mgr.annotate_entity_catchall(
+            entity_type.to_owned(),
+            hook_name.to_owned(),
+            Arc::new(handler),
+            plugin_config,
+        ),
+    };
     if replaced {
         // A handler already stood at these coordinates and has just been
         // dropped. Nothing in the table records where it came from, so saying
@@ -3903,5 +3978,124 @@ routes:
         );
         let err = load_with_strict_pdp(&group).expect_err("group");
         assert!(err.contains("groups.g: post_invocation"), "{err}");
+    }
+
+    fn named_request(entity_type: &str, name: &str) -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(entity_type.to_owned()),
+                entity_name: Some(name.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// Whether the pre hook of `entity_type` allows a call to `name`.
+    async fn pre_allows(mgr: &Arc<PolicyEngine>, entity_type: &str, name: &str) -> bool {
+        let (hook, _) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(hook, payload(), named_request(entity_type, name), None)
+            .await;
+        result.continue_processing
+    }
+
+    const NAMED_ENTITIES: [&str; 4] = [
+        ENTITY_TOOL,
+        super::ENTITY_PROMPT,
+        super::ENTITY_RESOURCE,
+        super::ENTITY_LLM,
+    ];
+
+    /// `global` governs every request, so a name no route matches gets it too,
+    /// whether or not its entity type has routes.
+    #[tokio::test]
+    async fn an_unrouted_entity_call_runs_the_global_policy() {
+        for routes in ["", "routes:\n  - tool: known\n  - prompt: known\n"] {
+            let mgr = engine_with(&format!(
+                "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+                 pre_invocation:\n      - \"deny\"\n{routes}"
+            ))
+            .await;
+            for entity_type in NAMED_ENTITIES {
+                assert!(
+                    !pre_allows(&mgr, entity_type, "delete_records").await,
+                    "an unrouted {entity_type} must run global (routes: {routes:?})"
+                );
+            }
+        }
+    }
+
+    /// An unrouted name stacks its own entity default and no other.
+    #[tokio::test]
+    async fn an_unrouted_entity_call_runs_its_own_entity_default() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    tool:
+      authorization:
+        pre_invocation:
+          - "deny"
+routes:
+  - prompt: known
+"#,
+        )
+        .await;
+        assert!(!pre_allows(&mgr, ENTITY_TOOL, "delete_records").await);
+        assert!(pre_allows(&mgr, super::ENTITY_PROMPT, "other").await);
+    }
+
+    /// An explicit `<entity>: "*"` route outranks the implicit catch-all,
+    /// which still covers the entity types the route does not name.
+    #[tokio::test]
+    async fn an_explicit_wildcard_route_outranks_the_entity_catchall() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation:
+      - "http.method == 'PATCH': deny"
+routes:
+  - tool: "*"
+    authorization:
+      pre_invocation:
+        - "deny"
+"#,
+        )
+        .await;
+        assert!(
+            !pre_allows(&mgr, ENTITY_TOOL, "anything").await,
+            "the explicit route governs every tool"
+        );
+        assert!(
+            pre_allows(&mgr, super::ENTITY_PROMPT, "anything").await,
+            "global alone governs an unrouted prompt"
+        );
+    }
+
+    /// The catch-all re-applies `global`, so it must not change how a host
+    /// reads the dispatch shape: a global-only policy still wires no entity hook.
+    #[tokio::test]
+    async fn the_entity_catchall_is_not_reported_as_a_wired_hook() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation:
+      - "deny"
+"#,
+        )
+        .await;
+        assert!(mgr.has_hooks_for(HOOK_HTTP_REQUEST));
+        assert!(!mgr.has_hooks_for(HOOK_CMF_TOOL_PRE_INVOKE));
+        assert!(!mgr.has_hooks_for(super::HOOK_CMF_LLM_INPUT));
+        assert!(!pre_allows(&mgr, ENTITY_TOOL, "anything").await);
     }
 }

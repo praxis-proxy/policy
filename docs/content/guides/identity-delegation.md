@@ -99,7 +99,7 @@ narrow:
 | Global | every request | `global.authentication` | always-on global policy |
 | Default (per entity type) | every tool / prompt / resource | — | `global.defaults.<tool\|prompt\|resource>` |
 | Group | routes that join `<name>` (via `groups:` or a matching tag) | `groups.<name>.authentication` | `groups.<name>.authorization` / `plugins` |
-| Route (entity) | one route (a `tool: "*"` route is the catch-all) | route `authentication:` | route `authorization:` steps / `plugins:` |
+| Route (entity) | one route (a `tool: "*"` route replaces the implicit catch-all) | route `authentication:` | route `authorization:` steps / `plugins:` |
 
 `delegate(...)` is not route-only. Place it (or a
 `token.delegate` plugin) at the matching layer:

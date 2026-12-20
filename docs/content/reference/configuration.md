@@ -483,6 +483,23 @@ load refuses the request with `credential.bind_unavailable` (503). Steps take no
 `when:`. To depend on the caller, narrow the credentials in
 [`authorization:`](../guides/provider-credentials.md#narrow-by-caller) instead.
 
+## Requests that match no route
+
+A tool, prompt, resource or model that no route names still runs
+`global.authorization` and its own `global.defaults.<entity>`, stacked the
+way a route stacks them. Every route inherits `global`, so not routing a name
+is no way around it. A `tool: "*"` route, or the same for another entity type,
+replaces this for that type.
+
+A layer that cannot apply to an entity type with no routes, such as a field
+stage that type does not carry, is skipped for it with the
+`entity_catchall_skipped` alarm. A call of that type then runs no
+authorization policy.
+
+`PolicyEngine::has_hooks_for` does not count this. A policy with only
+`global` still reports no entity hook, so a host that judges such traffic at
+`http.request` keeps doing so.
+
 ## Requests with no entity
 
 A request carrying no entity metadata resolves no route. It is denied

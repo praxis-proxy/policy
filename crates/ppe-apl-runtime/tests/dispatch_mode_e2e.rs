@@ -605,16 +605,16 @@ routes:
     }
 }
 
-/// An entity default is the same shape as a bundle: it stacks, so a default for
-/// an entity type no route declares reaches nothing.
+/// An entity default also stacks onto its entity's catch-all, so a default for
+/// an entity type no route declares still reaches its plugin.
 #[test]
-fn an_entity_default_with_no_route_of_that_type_reaches_nothing() {
-    let e = load_err(
+fn an_entity_default_with_no_route_of_that_type_reaches_the_catchall() {
+    loads(
         "
 plugins:
   - name: audit-log
     kind: builtin
-    hooks: [cmf.tool_pre_invoke]
+    hooks: [cmf.prompt_pre_invoke]
 global:
   defaults:
     prompt:
@@ -628,7 +628,6 @@ routes:
         - \"require(authenticated)\"
 ",
     );
-    assert!(e.contains("audit-log"), "the message must name it: {e}");
 }
 
 /// With a route of that entity type, the default is reachable.

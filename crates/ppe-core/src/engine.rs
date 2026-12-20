@@ -182,6 +182,7 @@ fn declares_a_policy(config: &PolicyConfig, snapshot: &RuntimeSnapshot) -> bool 
         || config.global.revocation.is_some()
         || config.global.credential_bind.is_some()
         || !snapshot.route_annotations.is_empty()
+        || !snapshot.entity_catchalls.is_empty()
 }
 
 /// Whether any level declares an `assertions:` block.
@@ -1110,6 +1111,12 @@ pub(crate) struct RuntimeSnapshot {
     /// `run(name)` references inside APL rules).
     route_annotations: HashMap<AnnotationKey, crate::registry::HookEntry>,
 
+    /// The handler for a named entity no route matches, keyed by
+    /// `(entity_type, hook_name)`. It runs `global` plus the entity's
+    /// `global.defaults`. Kept apart from `route_annotations` so
+    /// [`PolicyEngine::has_hooks_for`] still reports only what a route wired.
+    entity_catchalls: HashMap<(String, String), crate::registry::HookEntry>,
+
     /// The `http:` routes that declare `authentication:`, by the name each
     /// resolves under. Derived from `policy_config` when the snapshot is built,
     /// so the identity hook reads an answer instead of walking the route table
@@ -1214,6 +1221,7 @@ impl RuntimeSnapshot {
     ) -> bool {
         entries.is_empty()
             && self.route_annotations.is_empty()
+            && self.entity_catchalls.is_empty()
             && !self.declares_structural_steps(hook_name)
     }
 }
@@ -2105,6 +2113,7 @@ fn snapshot_from_config(
         pdp_router,
         route_cache_max_entries,
         route_annotations: HashMap::new(),
+        entity_catchalls: HashMap::new(),
         http_routes_declaring_authentication,
         http_routes_declaring_rate_limits,
         http_routes_declaring_revocation,
@@ -2217,6 +2226,7 @@ impl PolicyEngine {
             pdp_router: Arc::new(crate::pdp::PdpRouter::new()),
             route_cache_max_entries: config.route_cache_max_entries,
             route_annotations: HashMap::new(),
+            entity_catchalls: HashMap::new(),
             http_routes_declaring_authentication: Arc::from(Vec::new()),
             http_routes_declaring_rate_limits: Arc::from(Vec::new()),
             http_routes_declaring_revocation: Arc::from(Vec::new()),
@@ -4828,6 +4838,34 @@ impl PolicyEngine {
         self.mutate_runtime(|snap| snap.route_annotations.insert(key, entry).is_some())
     }
 
+    /// Install the handler for a named entity of `entity_type` that no route
+    /// matches, at `hook_name`. A route annotation for the name, exact or glob,
+    /// wins over it. Returns whether a handler was already installed there.
+    ///
+    /// Not counted by [`Self::has_hooks_for`]: it re-applies `global`, which a
+    /// host that dispatches no entity hooks already runs at `http.request`.
+    pub fn annotate_entity_catchall<H>(
+        &self,
+        entity_type: impl Into<String>,
+        hook_name: impl Into<String>,
+        handler: Arc<H>,
+        config: crate::plugin::PluginConfig,
+    ) -> bool
+    where
+        H: crate::plugin::Plugin + crate::registry::AnyHookHandler + 'static,
+    {
+        let key = (entity_type.into(), hook_name.into());
+        let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
+            handler.clone(),
+            config,
+        ));
+        let entry = crate::registry::HookEntry {
+            plugin_ref,
+            handler,
+        };
+        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, entry).is_some())
+    }
+
     /// Remove a route annotation for a specific hook. No-op when no
     /// annotation exists for the key. Bumps the generation so downstream
     /// caches invalidate.
@@ -5286,7 +5324,7 @@ impl PolicyEngine {
         // semantics instead of praxis-policy-core's imperative chain. Underlying
         // `plugins:` entries stay in the registry for the orchestrator
         // to dispatch into by-name via `invoke_entries`.
-        if !snapshot.route_annotations.is_empty()
+        if (!snapshot.route_annotations.is_empty() || !snapshot.entity_catchalls.is_empty())
             && let (Some(et), Some(en)) = (entity_type, resolved_name)
         {
             // Scoped lookup first (specific wins); unscoped lookup
@@ -5354,6 +5392,14 @@ impl PolicyEngine {
                         hook_name: hook_name.to_owned(),
                     })
                 })
+            });
+            // A named entity no route claims runs `global` and its entity
+            // default. Every route stacks both, so a route that matched but
+            // annotated nothing for this hook has nothing the catch-all would add.
+            let candidate = candidate.or_else(|| {
+                snapshot
+                    .entity_catchalls
+                    .get(&(et.to_owned(), hook_name.to_owned()))
             });
             if let Some(entry) = candidate {
                 return Ok((

@@ -17,6 +17,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **A name no route matches runs `global`.** A tool, prompt, resource or model
+  that no route named was allowed without `global.authorization` or its
+  `global.defaults.<entity>`, so adding a route for one tool left every other
+  tool ungoverned. It now runs both, the way a route stacks them, and an
+  explicit `<entity>: "*"` route still replaces that. A policy that left a name
+  unrouted to keep it open now applies `global` to it.
+  `PolicyEngine::has_hooks_for` does not count the new catch-all.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
