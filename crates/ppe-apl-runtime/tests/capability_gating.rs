@@ -1162,7 +1162,6 @@ plugins:
       - read_subject
       - read_claims
       - read_metadata
-      - write_delegated_tokens
 routes:
   - tool: get_weather
     authorization:
@@ -1244,7 +1243,7 @@ routes:
     assert_eq!(
         raw.delegated_tokens.len(),
         1,
-        "write_delegated_tokens must survive the outer APL handler"
+        "the minted token must survive the outer APL handler"
     );
     let (key, token) = raw.delegated_tokens.iter().next().unwrap();
     assert_eq!(key.delegator_name, "vault-github");

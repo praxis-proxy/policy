@@ -455,7 +455,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [read_inbound_credentials, write_delegated_tokens]
+    capabilities: [read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"              # this PPE instance's own OAuth client
@@ -890,7 +890,6 @@ plugins:
       - read_inbound_credentials
       - read_subject
       - read_claims
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       kv_mount: secret
@@ -975,7 +974,6 @@ plugins:
       - perform_http
       - read_inbound_credentials
       - read_workload
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: "agents/{{identity}}/github"
@@ -1031,7 +1029,7 @@ plugins:
   - name: legacy-vault
     kind: delegator/vault
     hooks: [token.delegate]
-    capabilities: [perform_http, write_delegated_tokens]
+    capabilities: [perform_http]
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: shared/legacy-api
@@ -1202,7 +1200,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [perform_http, read_inbound_credentials, write_delegated_tokens]
+    capabilities: [perform_http, read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"

@@ -422,6 +422,19 @@ mod identity_check_tests {
     }
 
     #[test]
+    fn delegate_steps_are_found_only_in_their_own_half() {
+        let nested = Effect::Sequential(vec![delegate_step("oauth", None)]);
+        let route = route_with(vec![nested.clone()]);
+        assert!(half_has_delegate_step(&route, true));
+        assert!(!half_has_delegate_step(&route, false));
+
+        let mut route = route_with(Vec::new());
+        route.post_invocation = vec![nested];
+        assert!(!half_has_delegate_step(&route, true));
+        assert!(half_has_delegate_step(&route, false));
+    }
+
+    #[test]
     fn a_step_with_no_subject_defaults_to_user() {
         // The invoker defaults an unspecified subject to `user`, so an
         // unannotated step does exchange the caller's credential.
@@ -572,6 +585,20 @@ pub(crate) fn collect_delegate_plugin_names(route: &CompiledRoute) -> Vec<String
     walk_effects(&route.pre_invocation, &mut visit);
     walk_effects(&route.post_invocation, &mut visit);
     out
+}
+
+/// Whether a route half runs a `delegate(...)` step, nested ones included.
+pub(crate) fn half_has_delegate_step(route: &CompiledRoute, request_half: bool) -> bool {
+    let effects = if request_half {
+        &route.pre_invocation
+    } else {
+        &route.post_invocation
+    };
+    let mut found = false;
+    walk_effects(effects, &mut |effect| {
+        found |= matches!(effect, Effect::Delegate(_));
+    });
+    found
 }
 
 /// Walk a `CompiledRoute` and return the unique elicitation-plugin names
@@ -1053,8 +1080,8 @@ pub(crate) fn route_capability_union(
     }
     // Delegate steps (`delegate(name, ...)`). Without this, a
     // delegator plugin that declares `capabilities:
-    // [read_inbound_credentials, write_delegated_tokens]` in YAML
-    // gets those stripped at the AplRouteHandler boundary — the
+    // [read_inbound_credentials]` in YAML gets it stripped at the
+    // AplRouteHandler boundary — the
     // synthetic handler doesn't union its caps in, so the executor
     // filters out the inbound bearer before DelegationPluginInvoker
     // dispatches, and the delegator handler sees an empty token.

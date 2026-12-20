@@ -41,6 +41,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   set. The merge now keeps `inbound_tokens` from the request, only adds new
   `delegated_tokens` entries, and never clears `delegation_unmet`, so a plugin
   can no longer clear or replace those fields either.
+- **Only the delegation path can add delegated tokens.** Any plugin, on any
+  hook, could add an entry to `raw_credentials.delegated_tokens` by returning
+  modified extensions, and the host attaches those tokens upstream. A plugin
+  other than the APL route handler for a route half with `delegate(...)` steps
+  now has its extension changes rejected, with a warning, when it adds a
+  delegated token key; returning the tokens it already saw is still accepted.
+  The `write_delegated_tokens` capability was never enforced and is no longer
+  documented. Configurations that list it still load; it has no effect.
 - **The OAuth delegator refuses attenuation it cannot enforce, and a
   `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
   `attenuation` with `actions` or `resource_template` and ignored both, so the

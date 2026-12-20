@@ -452,6 +452,27 @@ impl Extensions {
             || modified.credential_constraint.as_ref() == self.credential_constraint.as_deref()
     }
 
+    /// Whether `modified` adds no delegated token key, or comes from the
+    /// framework's delegation path that may add one. Returning keys already
+    /// present is an echo, not an addition.
+    pub(crate) fn delegated_tokens_write_ok(
+        &self,
+        modified: &OwnedExtensions,
+        may_add: bool,
+    ) -> bool {
+        if may_add {
+            return true;
+        }
+        let Some(returned) = modified.raw_credentials.as_deref() else {
+            return true;
+        };
+        let canonical = self.raw_credentials.as_deref();
+        returned
+            .delegated_tokens
+            .keys()
+            .all(|key| canonical.is_some_and(|raw| raw.delegated_tokens.contains_key(key)))
+    }
+
     /// Narrow the credential set by what the policy handler returned. The
     /// result only ever intersects, so a handler that dropped the slot leaves
     /// the standing set in force.

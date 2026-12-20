@@ -74,8 +74,8 @@ pub use metadata::{
 pub use monotonic::{DeclassifierToken, MonotonicSet};
 pub use provenance::ProvenanceExtension;
 pub use raw_credentials::{
-    Credential, DelegationKey, DelegationMode, RawCredentialsExtension, RawDelegatedToken,
-    RawInboundToken, TokenKind, TokenRole,
+    CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS, Credential, DelegationKey, DelegationMode,
+    RawCredentialsExtension, RawDelegatedToken, RawInboundToken, TokenKind, TokenRole,
 };
 pub use request::RequestExtension;
 pub use routing::{

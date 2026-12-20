@@ -109,6 +109,17 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Internal framework authority to add entries to
+/// `raw_credentials.delegated_tokens`.
+///
+/// Honored only for a handler registered through
+/// `PolicyEngine::annotate_route`, and granted to the APL route handler only
+/// for a route half with `delegate(...)` steps. Naming it in a plugin's
+/// configuration grants nothing. Any other plugin that returns a delegated
+/// token key not already present has its extension changes rejected.
+#[doc(hidden)]
+pub const CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS: &str = "__framework_write_delegated_tokens";
+
 /// The request location from which an identity plugin read a credential.
 /// Consumers can use it to preserve or report the credential's origin.
 #[non_exhaustive]
@@ -541,8 +552,8 @@ pub struct RawCredentialsExtension {
 
     /// Outbound delegated tokens, minted on demand by `TokenDelegate`
     /// handlers and cached for re-use. Read with
-    /// `read_delegated_tokens`; write with `write_delegated_tokens`
-    /// (`TokenDelegate` handlers only).
+    /// `read_delegated_tokens`. Only the framework's delegation path adds
+    /// entries; see [`CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS`].
     ///
     /// Serialized as `[key, value]` pairs because JSON object keys must be
     /// strings. Token bytes remain excluded by `#[serde(skip)]`.

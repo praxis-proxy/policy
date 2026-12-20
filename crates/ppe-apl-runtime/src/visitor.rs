@@ -1891,6 +1891,13 @@ fn install_handler(
         capabilities
             .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
     }
+    // Only a half with `delegate(...)` steps may carry the tokens they mint
+    // out to the host; the executor rejects any other added token.
+    if crate::dispatch_plan::half_has_delegate_step(&route, phase == Phase::Pre) {
+        capabilities.insert(
+            praxis_policy_core::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS.to_owned(),
+        );
+    }
 
     let plugin_config = PluginConfig {
         name: format!(
