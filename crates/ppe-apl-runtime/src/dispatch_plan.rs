@@ -435,6 +435,37 @@ mod identity_check_tests {
     }
 
     #[test]
+    fn plugin_framework_capabilities_never_reach_the_handler() {
+        let mut registry = PluginRegistry::new();
+        registry.insert(
+            "oauth".to_owned(),
+            praxis_policy_apl_core::plugin_decl::PluginDeclaration {
+                name: "oauth".to_owned(),
+                kind: "delegator/oauth".to_owned(),
+                hooks: vec!["token.delegate".to_owned()],
+                capabilities: vec![
+                    "read_inbound_credentials".to_owned(),
+                    praxis_policy_core::extensions::CAP_FRAMEWORK_PUBLISH_METADATA.to_owned(),
+                    praxis_policy_core::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS.to_owned(),
+                ],
+                config: None,
+                on_error: None,
+                extra: std::collections::HashMap::new(),
+            },
+        );
+        let route = route_with(vec![delegate_step("oauth", None)]);
+        let caps = route_capability_union(&route, &registry, true);
+        assert!(caps.contains("read_inbound_credentials"));
+        assert!(
+            !caps
+                .iter()
+                .any(|cap| cap
+                    .starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)),
+            "{caps:?}"
+        );
+    }
+
+    #[test]
     fn a_step_with_no_subject_defaults_to_user() {
         // The invoker defaults an unspecified subject to `user`, so an
         // unannotated step does exchange the caller's credential.
@@ -1122,6 +1153,12 @@ pub(crate) fn route_capability_union(
     if !elicit_plugins.is_empty() {
         caps.insert("read_headers".to_owned());
     }
+    // Framework capabilities come only from the handler's own install, never
+    // from the plugins it runs. Load refuses them in YAML; this also covers
+    // plugins a host registers in code.
+    caps.retain(|cap| {
+        !cap.starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)
+    });
     caps
 }
 

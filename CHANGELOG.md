@@ -49,6 +49,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   delegated token key; returning the tokens it already saw is still accepted.
   The `write_delegated_tokens` capability was never enforced and is no longer
   documented. Configurations that list it still load; it has no effect.
+- **Framework-only capabilities cannot be granted from configuration.** A
+  plugin entry or route `plugins:` override could list a `__framework_*`
+  capability, and the APL route handler, which the framework registers, took
+  every capability of the plugins its route runs, so the YAML could grant it
+  framework authority, such as publishing metadata on a route with no fetch
+  step. Such an entry now fails the load, and the handler never takes a
+  `__framework_*` capability from a plugin, including one a host registers in
+  code.
 - **The OAuth delegator refuses attenuation it cannot enforce, and a
   `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
   `attenuation` with `actions` or `resource_template` and ignored both, so the

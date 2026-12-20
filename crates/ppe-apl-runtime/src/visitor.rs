@@ -2079,8 +2079,9 @@ fn validate_secret_narrowing(
     Ok(())
 }
 
-/// Refuse a route `plugins:` override whose `config` or `on_error` the
-/// plugin's factory would refuse, or one with an unknown `on_error`. An
+/// Refuse a route `plugins:` override that grants a framework-only capability,
+/// whose `config` or `on_error` the plugin's factory would refuse, or with an
+/// unknown `on_error`. An
 /// `on_error`-only override runs the shared instance without a factory call,
 /// so without this it could set a value the plugin's own entry may not.
 fn validate_plugin_overrides(
@@ -2094,6 +2095,16 @@ fn validate_plugin_overrides(
         let Some(plugin_override) = route.plugin_overrides.get(name) else {
             continue;
         };
+        if let Some(cap) = plugin_override.capabilities.iter().flatten().find(|cap| {
+            cap.starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)
+        }) {
+            return Err(format!(
+                "{location}: the `plugins:` override of `{name}` grants `{cap}`; capabilities \
+                 starting with `{}` are granted only by the framework",
+                praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX
+            )
+            .into());
+        }
         let on_error = match plugin_override.on_error.as_deref() {
             None => None,
             Some(value) => Some(crate::dispatch_plan::parse_on_error(value).ok_or_else(|| {

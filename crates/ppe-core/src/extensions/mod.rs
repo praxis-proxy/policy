@@ -49,6 +49,12 @@ pub mod security;
 /// Mutability tiers and capability definitions.
 pub mod tiers;
 
+/// Prefix of capabilities only the framework grants, to the handlers it
+/// registers. A plugin entry or route override that names one is refused at
+/// load, and the APL handler never takes one from the plugins it runs.
+#[doc(hidden)]
+pub const FRAMEWORK_CAPABILITY_PREFIX: &str = "__framework_";
+
 // Re-export containers
 pub use container::{Extensions, OwnedExtensions};
 
