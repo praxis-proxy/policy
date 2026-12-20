@@ -1352,6 +1352,41 @@ pub struct PdpDecision {
     pub diagnostics: Vec<String>,
 }
 
+impl PdpDecision {
+    /// Deny for a PDP step whose evaluation ran past its iteration or time
+    /// budget, with
+    /// [`EVALUATION_BUDGET_EXCEEDED_CODE`](crate::route::EVALUATION_BUDGET_EXCEEDED_CODE).
+    /// Not cacheable, since a time budget depends on load.
+    pub fn evaluation_budget_exceeded() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: evaluation exceeded its budget",
+            crate::route::EVALUATION_BUDGET_EXCEEDED_CODE,
+        )
+    }
+
+    /// Deny for a PDP step refused because its decision point already runs as
+    /// many evaluations as it allows, with
+    /// [`EVALUATION_CAPACITY_EXCEEDED_CODE`](crate::route::EVALUATION_CAPACITY_EXCEEDED_CODE).
+    /// Not cacheable, since capacity frees up.
+    pub fn evaluation_capacity_exceeded() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: too many evaluations in progress",
+            crate::route::EVALUATION_CAPACITY_EXCEEDED_CODE,
+        )
+    }
+
+    fn not_evaluated(reason: &str, code: &str) -> Self {
+        Self {
+            cacheable: false,
+            decision: Decision::Deny {
+                reason: Some(reason.to_owned()),
+                rule_source: code.to_owned(),
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
 /// What a plugin returned.
 #[derive(Debug, Clone)]
 pub struct PluginOutcome {

@@ -41,6 +41,14 @@ pub const MAX_STRUCTURED_DEPTH: usize = 128;
 /// nests deeper than [`MAX_STRUCTURED_DEPTH`].
 pub const INPUT_TOO_DEEP_CODE: &str = "pdp.input_too_deep";
 
+/// Violation code for a PDP step whose evaluation ran past its iteration or
+/// time budget.
+pub const EVALUATION_BUDGET_EXCEEDED_CODE: &str = "pdp.evaluation_budget_exceeded";
+
+/// Violation code for a PDP step refused because its decision point already
+/// runs as many evaluations as it allows at once.
+pub const EVALUATION_CAPACITY_EXCEEDED_CODE: &str = "pdp.evaluation_capacity_exceeded";
+
 /// Violation code for a PDP step that requires an absent request document.
 pub const LLM_REQUEST_MISSING_CODE: &str = "pdp.llm_request_missing";
 

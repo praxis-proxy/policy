@@ -145,6 +145,45 @@ request denies with the code `pdp.input_too_deep` and a reason that quotes no
 value, and the engine never runs. A scalar is depth 1, and each enclosing
 array or object adds one. APL-only steps are unaffected.
 
+### Evaluation limits
+
+A CEL comprehension (`all`, `exists`, `map`, `filter`) or a Rego join over a
+client-supplied array, such as tool arguments or a request's `tools`, can cost
+far more than the request size suggests. CEL and OPA evaluate on Tokio's
+blocking pool, which the host shares, so each bounds its work:
+
+| Key | Engine | Default | Bounds |
+|---|---|---|---|
+| `max_iterations` | CEL | `100000` | Comprehension iterations in one evaluation, nested ones included. |
+| `max_evaluation_ms` | OPA | `1000` | Wall-clock time of one evaluation. |
+| `max_concurrent_evaluations` | CEL, OPA | `64` | Evaluations of one decision point in progress at once. |
+
+Set them on the `global.pdp` entry; each must be a positive integer:
+
+```yaml
+global:
+  pdp:
+    - kind: cel
+      max_iterations: 500000
+    - kind: opa
+      max_evaluation_ms: 250
+      max_concurrent_evaluations: 128
+      modules:
+        - |
+          package authz
+          default allow := false
+          allow if count(input.args.items) <= 100
+```
+
+An evaluation past its budget denies the step with
+`pdp.evaluation_budget_exceeded`. When every slot is in use, a new step
+denies at once with `pdp.evaluation_capacity_exceeded` rather than waiting.
+Both deny whatever `on_error` says, and neither is stored in the decision
+cache. In a CEL `when:` condition, either is an evaluation error, which
+denies. An evaluation keeps its slot until it stops, even after the step's
+30 second timeout gave up on it. A CEL evaluation stops at its next
+iteration once its caller gives up; an OPA one stops at its time budget.
+
 ### Types across engines
 
 | JSON | OPA | CEL | Cedar |

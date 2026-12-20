@@ -19,6 +19,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join
+  over a client-supplied array had no iteration or time budget, and when the
+  step's 30 second timeout fired, the evaluation kept its blocking thread
+  until it finished, so repeated requests could fill the shared blocking
+  pool. CEL now stops at `max_iterations` (default 100000) comprehension
+  iterations, or at its next iteration once its caller gives up. OPA stops at
+  `max_evaluation_ms` (default 1000). Each decision point runs at most
+  `max_concurrent_evaluations` (default 64) evaluations at once, counting
+  those whose caller gave up. Past a budget the step denies with
+  `pdp.evaluation_budget_exceeded`, and past the cap at once with
+  `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
+  `when:` condition errors, which denies. A policy that legitimately needs
+  more must raise the limit on its `global.pdp` entry.
 - **A failed delegation never grants.** A delegator registered with
   `on_error: ignore` handed back its input unchanged when it failed, and the
   runtime read that as a successful exchange: it set `delegation.granted` with
