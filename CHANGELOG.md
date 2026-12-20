@@ -70,6 +70,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   catch-all at each hook, `global` included, so a host that dispatches an
   entity type but buffers a response only where a post hook is wired can also
   judge an unrouted name's response against `global` response rules.
+- **An `authentication:` override that cannot be built denies.** A plain
+  resolver step with its own `config:`, such as a stricter audience on one
+  route, fell back to the plugin's own config when the override could not be
+  built (the factory rejected it, or its initialization failed), so the route
+  lost its narrowing while the broader resolver still authenticated. Such a
+  step is now built when a request first runs it, as a `when:` step or branch
+  override is, and while it cannot be built every request that runs it is
+  denied with `auth.resolver_unavailable` and alarm
+  `authentication_override_unavailable` names the route and resolver. The
+  config still loads, and a failed build is retried with backoff. A build
+  that outlasts `plugin_timeout` now denies too.
 
 ## [0.9.0] - 2026-12-17
 

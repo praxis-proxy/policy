@@ -275,7 +275,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; a plain step's or a matching `when:` step's `config:` override could not be built; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -289,6 +289,17 @@ request chooses it, within `plugin_timeout`, and kept. A request that chooses
 an unused branch's override does not wait for the others. A failed build
 denies the request and is retried after one second, then after a backoff
 that doubles up to 30 seconds.
+
+A plain step's `config:` override, in any `authentication:` list, is built
+the same way, the first time a request on the route runs it. While it cannot
+be built, because the factory rejects the merged config, the instance has no
+`identity.resolve` handler, or its initialization fails or outlasts
+`plugin_timeout`, every request that runs it is denied with
+`auth.resolver_unavailable`. The plugin never runs with its own `config:` in
+the override's place, since the override is usually the narrower one, such as
+a stricter audience. Each failed build raises alarm
+`authentication_override_unavailable`, naming the route and the resolver. The
+config still loads, and routes without the override keep serving.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and

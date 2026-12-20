@@ -354,13 +354,15 @@ fn keep_branches(
     }
 }
 
-/// Builds the `config:` overrides an `authentication:` plan chooses, each
+/// Builds the `config:` overrides an `authentication:` plan runs, each
 /// within `deadline`: a request waits on the build, so one that hangs must
 /// not hold it past the budget a resolver gets.
 struct OverrideBuilder<'a> {
     engine: &'a PolicyEngine,
     context: &'a crate::factory::FactoryContext,
     deadline: std::time::Duration,
+    /// The matched route's name, for the alarm a failed build raises.
+    route: Option<&'a str>,
 }
 
 #[async_trait::async_trait]
@@ -373,13 +375,19 @@ impl crate::identity::conditional::BuildOverride for OverrideBuilder<'_> {
         let built = self
             .engine
             .create_override_instance(base, overrides, self.context);
-        if let Ok(entry) = tokio::time::timeout(self.deadline, built).await {
-            return entry;
+        let outcome = tokio::time::timeout(self.deadline, built).await;
+        if let Ok(Some(entry)) = outcome {
+            return Some(entry);
         }
         warn!(
+            alarm = "authentication_override_unavailable",
+            route = self.route.unwrap_or("(no route matched)"),
             resolver = base.plugin_ref.name(),
+            timed_out = outcome.is_err(),
             deadline_seconds = self.deadline.as_secs(),
-            "an authentication override was not built within plugin_timeout",
+            "an authentication `config:` override could not be built, so requests that run it \
+             are denied with auth.resolver_unavailable rather than run with the plugin's own \
+             config",
         );
         None
     }
@@ -830,6 +838,23 @@ fn validate_branch_handlers(
         }
     }
     Ok(())
+}
+
+/// The registered entries for the plugins `resolved` names, in its order. A
+/// name with no handler for the hook is left out. A `config:` override is not
+/// built here: a list carrying one runs as an [`AuthenticationPlan`], which
+/// denies while the override cannot be built.
+///
+/// [`AuthenticationPlan`]: crate::identity::conditional::AuthenticationPlan
+fn registered_entries(
+    entries: &[crate::registry::HookEntry],
+    resolved: &[config::ResolvedPlugin],
+) -> Vec<crate::registry::HookEntry> {
+    resolved
+        .iter()
+        .filter_map(|plugin| entries.iter().find(|e| e.plugin_ref.name() == plugin.name))
+        .cloned()
+        .collect()
 }
 
 /// The entries one rate-limit hook dispatches for a request, in `rate_limits:`
@@ -4444,6 +4469,7 @@ impl PolicyEngine {
                             .as_ref()
                             .map_or(30, |config| config.engine_settings.plugin_timeout),
                     ),
+                    route: matched.as_ref().map(|route| route.name.as_str()),
                 };
                 match plan.select(&extensions, &pdps, &builder).await {
                     Ok(selection) => (
@@ -5660,14 +5686,7 @@ impl PolicyEngine {
             // traffic runs `global` alone, so it authenticates with `global`.
             Some(StructuralList::Authentication) => {
                 let request_entity_type = (entity_type != ENTITY_HTTP).then_some(entity_type);
-                self.authentication_entries(
-                    snapshot,
-                    policy_config,
-                    entries,
-                    matched,
-                    request_entity_type,
-                )
-                .await
+                Self::authentication_entries(policy_config, entries, matched, request_entity_type)
             },
             Some(StructuralList::Revocation) => {
                 let checkers = step_entries(
@@ -5731,7 +5750,7 @@ impl PolicyEngine {
             ),
             None => {
                 let resolved = config::resolve_plugins_for_entity(policy_config);
-                RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await)
+                RouteEntries::flat(registered_entries(entries, &resolved))
             },
         };
 
@@ -5856,14 +5875,12 @@ impl PolicyEngine {
 
     /// The `identity.resolve` entries for a route's `authentication:` list.
     ///
-    /// A list of plain resolvers is the flat list it has always been. A list
-    /// with a `when:`/`do:` step or a `first_applicable:` group becomes a plan,
-    /// each entry holding the handlers it runs, so that building override
-    /// instances stays on the cache-miss path and only the choice is made per
-    /// request.
-    async fn authentication_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
+    /// A list of plain resolvers with no `config:` override is the flat list
+    /// it has always been. Any other list becomes a plan, each entry holding
+    /// the handlers it runs and only the choice made per request. A plan
+    /// builds a `config:` override when a request first runs it, and denies
+    /// while it cannot be built rather than run the plugin's own config.
+    fn authentication_entries(
         policy_config: &PolicyConfig,
         entries: &[crate::registry::HookEntry],
         matched: Option<&config::MatchedRoute<'_>>,
@@ -5874,11 +5891,15 @@ impl PolicyEngine {
 
         let folded =
             config::authentication_entries_for_route(policy_config, matched, request_entity_type);
-        if folded.iter().all(|entry| entry.is_unconditional()) {
-            // Only a list without conditions may run the named list as is.
+        let plain = folded.iter().all(|entry| entry.is_unconditional())
+            && folded
+                .iter()
+                .flat_map(|entry| entry.resolver_steps())
+                .all(|step| step.config_override.is_none());
+        if plain {
             let resolved =
                 config::identity_resolvers_for_request(policy_config, matched, request_entity_type);
-            return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
+            return RouteEntries::flat(registered_entries(entries, &resolved));
         }
 
         // A list with a group checks every resolver's slots; one with only
@@ -5910,10 +5931,7 @@ impl PolicyEngine {
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {
-                    let run = self
-                        .resolver_entries(snapshot, entries, std::slice::from_ref(step))
-                        .await;
-                    plan.push_always(run);
+                    plan.push_always(Self::plain_entries(entries, step));
                 },
                 AuthenticationEntry::When { id, condition, run } => {
                     // A matching step runs exactly what it names, as a branch does.
@@ -5938,18 +5956,13 @@ impl PolicyEngine {
         RouteEntries::Authentication(Arc::new(plan))
     }
 
-    /// The entries for `steps`, through the same pathway as a flat list.
-    async fn resolver_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
+    /// The step for a plain resolver entry. As in a flat list, a resolver with
+    /// no `identity.resolve` handler is left out.
+    fn plain_entries(
         entries: &[crate::registry::HookEntry],
-        steps: &[crate::identity::ResolverStep],
-    ) -> Vec<crate::registry::HookEntry> {
-        let resolved: Vec<_> = steps
-            .iter()
-            .map(|step| config::resolved_step(&step.name, step.config_override.as_ref()))
-            .collect();
-        self.resolved_entries(snapshot, entries, &resolved).await
+        step: &crate::identity::ResolverStep,
+    ) -> Vec<crate::identity::conditional::PlanStep> {
+        Self::branch_entries(entries, std::slice::from_ref(step)).unwrap_or_default()
     }
 
     /// `run`, unless a resolver runs in a mode a branch's resolvers may not.
@@ -6005,35 +6018,6 @@ impl PolicyEngine {
                 })
             })
             .collect()
-    }
-
-    /// The entries for a resolved plugin list, in resolution order. A plugin
-    /// with config overrides runs an override instance when its factory can
-    /// build one.
-    async fn resolved_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        entries: &[crate::registry::HookEntry],
-        resolved: &[config::ResolvedPlugin],
-    ) -> Vec<crate::registry::HookEntry> {
-        let mut filtered = Vec::new();
-        for resolved_plugin in resolved {
-            if let Some(entry) = entries
-                .iter()
-                .find(|e| e.plugin_ref.name() == resolved_plugin.name)
-            {
-                if let Some(overrides) = &resolved_plugin.config_overrides
-                    && let Some(override_entry) = self
-                        .create_override_instance(entry, overrides, &snapshot.factory_context)
-                        .await
-                {
-                    filtered.push(override_entry);
-                    continue;
-                }
-                filtered.push(entry.clone());
-            }
-        }
-        filtered
     }
 
     /// Warn once when an `http:` route's structural list cannot apply because
@@ -6481,7 +6465,7 @@ impl PolicyEngine {
     /// `local_state` in the context table, isolating per-instance
     /// state from the base for the same reason.
     ///
-    /// Returns `None` (and the caller falls back to the base entry) if:
+    /// Returns `None`, and the plan denies the request, if:
     /// - no factory is available for the plugin's kind,
     /// - the factory fails to create the instance,
     /// - the new instance has no handler for the target hook,
@@ -17303,6 +17287,165 @@ routes:
             std::fs::remove_dir_all(other).expect("remove replacement fixture");
         }
         (old, next)
+    }
+
+    #[tokio::test]
+    async fn an_authentication_override_that_cannot_be_built_denies_instead_of_running_the_base() {
+        let (mgr, ledger) = rejecting_engine(UNBUILDABLE_OVERRIDE_YAML).await;
+
+        let result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("delete_records"),
+        )
+        .await;
+
+        assert!(
+            !result.continue_processing,
+            "an override that cannot be built must deny, not run the base resolver"
+        );
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            Some(crate::identity::conditional::VIOLATION_RESOLVER_UNAVAILABLE),
+            "the denial names the unavailable resolver"
+        );
+        assert!(
+            plugins_that_fired(&ledger).is_empty(),
+            "no resolver runs in the override's place"
+        );
+
+        let other = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("read_records"),
+        )
+        .await;
+        assert!(
+            other.continue_processing,
+            "a route without the broken override keeps serving: {:?}",
+            other.violation
+        );
+        assert_eq!(
+            plugins_that_fired(&ledger),
+            ["corp-jwt"],
+            "the other route runs the base resolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbuildable_override_beside_a_when_step_denies_instead_of_running_the_base() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+  - name: workload
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config:
+          reject: true
+      - when: "exists(http.request_headers['x-workload-token'])"
+        do: [workload]
+"#;
+        let (mgr, ledger) = rejecting_engine(yaml).await;
+
+        let result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("delete_records"),
+        )
+        .await;
+
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            Some(crate::identity::conditional::VIOLATION_RESOLVER_UNAVAILABLE),
+            "a plain step's unbuildable override denies in a conditional list too"
+        );
+        assert!(
+            plugins_that_fired(&ledger).is_empty(),
+            "no resolver runs in the override's place"
+        );
+    }
+
+    /// A route whose `authentication:` override the factory refuses, beside
+    /// one that runs the plugin as declared.
+    const UNBUILDABLE_OVERRIDE_YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config:
+          reject: true
+  - tool: read_records
+    authentication: [corp-jwt]
+"#;
+
+    /// A [`RecordingFactory`] that refuses any config carrying `reject: true`,
+    /// as a factory refuses an override it cannot build.
+    struct RejectingFactory(Ledger);
+
+    impl crate::factory::PluginFactory for RejectingFactory {
+        fn create(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
+            let rejects = config
+                .config
+                .as_ref()
+                .and_then(|c| c.get("reject"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if rejects {
+                return Err(Box::new(PluginError::Config {
+                    message: "the override config is rejected".to_owned(),
+                }));
+            }
+            RecordingFactory(Arc::clone(&self.0)).create(config)
+        }
+    }
+
+    /// An initialized engine serving [`RejectingFactory`] plugins for `yaml`.
+    async fn rejecting_engine(yaml: &str) -> (PolicyEngine, Ledger) {
+        register_fixture_hooks();
+        let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut factories = PluginFactoryRegistry::new();
+        factories.register(
+            "test/reject",
+            Box::new(RejectingFactory(Arc::clone(&ledger))),
+        );
+        let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+        let mgr = PolicyEngine::from_config(parsed, &factories).expect("the engine builds");
+        mgr.initialize().await.expect("initialize");
+        (mgr, ledger)
+    }
+
+    fn tool_request(name: &str) -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some(name.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
     }
 }
 
