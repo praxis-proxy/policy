@@ -19,6 +19,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **A `DPoP` proof is consumed once per process, not once per resolver
+  instance.** `JwtIdentityFactory` gave every resolver it built its own
+  in-memory replay store. A route `authentication:` step with its own
+  `config:` builds a second instance, and MCP tools share one URL, so a proof
+  accepted on one tool was accepted again on a route that overrides the
+  resolver; a policy reload also started with an empty store. The default
+  factory now keeps one store per configured issuer for the process, shared by
+  every resolver that trusts the issuer, so the replay is denied as
+  `auth.dpop_replay`, and one issuer's traffic cannot fill the store another
+  issuer's proofs need. A full store still fails closed: it never evicts a live
+  entry and denies new proofs for its issuer as
+  `auth.dpop_replay_unavailable`. The facade now exports `ReplayGuard`,
+  `InMemoryReplayGuard` and its default capacities, and `ValkeyReplayGuard`
+  with the new `ValkeyReplayGuard::from_config`, which connects with a
+  session-store `ValkeyConfig`, so a host can size the store or share it
+  across instances through `JwtIdentityFactory::with_replay_guard`. See "The
+  replay window" in the identity and delegation guide.
 - **A resource name with a dot segment is denied.** Route globs match as
   text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
   matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which

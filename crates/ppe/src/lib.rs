@@ -266,6 +266,13 @@ pub use praxis_policy_builtins::plugins::identity_basic::{
     BasicIdentityFactory, KIND as BASIC_KIND,
 };
 #[cfg(feature = "_jwt")]
+pub use praxis_policy_builtins::plugins::identity_jwt::dpop::{
+    DEFAULT_REPLAY_CAPACITY, DEFAULT_REPLAY_CAPACITY_PER_KEY, InMemoryReplayGuard, ReplayGuard,
+    ReplayUnavailable,
+};
+#[cfg(all(feature = "_jwt", feature = "valkey"))]
+pub use praxis_policy_builtins::plugins::identity_jwt::dpop_valkey::ValkeyReplayGuard;
+#[cfg(feature = "_jwt")]
 pub use praxis_policy_builtins::plugins::identity_jwt::{
     JwtIdentityFactory, JwtIdentityFactoryWithReplay, KIND as JWT_KIND,
 };

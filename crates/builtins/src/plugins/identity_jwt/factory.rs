@@ -47,7 +47,8 @@
 // Hosts call `mgr.register_factory("identity/jwt", Box::new(JwtIdentityFactory))`
 // before `load_config_yaml`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use praxis_policy_core::{
     error::PluginError,
@@ -58,7 +59,7 @@ use praxis_policy_core::{
 };
 
 use crate::plugins::identity_jwt::JwtIdentityResolver;
-use crate::plugins::identity_jwt::dpop::ReplayGuard;
+use crate::plugins::identity_jwt::dpop::{InMemoryReplayGuard, ReplayGuard};
 
 /// The plugin `kind:` string operators write in PPE YAML to declare
 /// a JWT identity resolver.
@@ -67,6 +68,14 @@ pub const KIND: &str = "identity/jwt";
 /// Factory for `kind: identity/jwt` plugins. Instantiates a
 /// `JwtIdentityResolver` from the `config:` block and registers it on
 /// the `identity.resolve` hook.
+///
+/// Every resolver it builds, in any engine of the process, records `DPoP`
+/// proofs in an in-memory replay store per configured issuer, shared by every
+/// resolver that trusts that issuer. A route's `config:` override and a policy
+/// reload therefore see the proofs the base instance accepted, and one
+/// issuer's traffic cannot fill the store another issuer's proofs need. The
+/// stores cover one process; use [`Self::with_replay_guard`] to share one
+/// across gateway instances.
 pub struct JwtIdentityFactory;
 
 impl JwtIdentityFactory {
@@ -99,9 +108,61 @@ impl PluginFactory for JwtIdentityFactoryWithReplay {
     }
 }
 
+/// The replay stores of the resolvers [`JwtIdentityFactory`] builds, one per
+/// configured `issuer`, each with the default capacities.
+///
+/// The key is the `issuer` string of a `trusted_issuers` entry, so the set is
+/// bounded by configuration, never by requests. A resolver trusting several
+/// issuers takes one store for each, and every entry names an issuer, OIDC
+/// discovery included, so no resolver lacks a key. Sharing a store across the
+/// resolvers of one issuer is safe: entries are keyed by issuer, signing key
+/// and proof id, and a proof for another URL or method fails its checks before
+/// it reaches the store.
+///
+/// There is no cap on the number of issuers: a reload naming new issuers adds
+/// stores. A store no resolver holds is dropped once its proofs have expired,
+/// so retired issuers do not accumulate.
+#[derive(Default)]
+struct IssuerReplayGuards {
+    guards: Mutex<HashMap<String, Arc<InMemoryReplayGuard>>>,
+}
+
+impl IssuerReplayGuards {
+    /// The store for `issuer`, created on first use. Every caller gets the same
+    /// `Arc` for one issuer while any resolver holds it, which a request's
+    /// proof record relies on to be reused from the gate to the route.
+    fn get(&self, issuer: &str, now: i64) -> Arc<dyn ReplayGuard> {
+        let mut guards = self.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only this map clones a store, under this lock, so a count of one
+        // cannot grow while the store is dropped.
+        guards.retain(|_, guard| Arc::strong_count(guard) > 1 || !guard.is_idle(now));
+        let guard = guards
+            .entry(issuer.to_owned())
+            .or_insert_with(|| Arc::new(InMemoryReplayGuard::default()));
+        let shared: Arc<dyn ReplayGuard> = Arc::<InMemoryReplayGuard>::clone(guard);
+        shared
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.guards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// A resolver whose issuers use the process's replay stores.
+fn default_resolver(config: &PluginConfig) -> Result<JwtIdentityResolver, Box<PluginError>> {
+    static GUARDS: LazyLock<IssuerReplayGuards> = LazyLock::new(IssuerReplayGuards::default);
+    JwtIdentityResolver::with_issuer_replay_guards(config.clone(), |issuer| {
+        GUARDS.get(issuer, chrono::Utc::now().timestamp())
+    })
+}
+
 impl PluginFactory for JwtIdentityFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
-        let resolver = Arc::new(JwtIdentityResolver::new(config.clone())?);
+        let resolver = Arc::new(default_resolver(config)?);
         let handler = Arc::new(TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(
             &resolver,
         )));
@@ -216,6 +277,111 @@ mod tests {
                 .create(&cfg(config))
                 .unwrap_or_else(|_| panic!("'{name}' must build through the factory"));
         }
+    }
+
+    fn issuer_config(issuers: &[&str], claim_mapper: &str) -> PluginConfig {
+        let trusted: Vec<_> = issuers
+            .iter()
+            .map(|issuer| {
+                serde_json::json!({
+                    "issuer": issuer,
+                    "audiences": ["test-aud"],
+                    "algorithms": ["HS256"],
+                    "decoding_key": { "kind": "secret", "secret": "test-secret" },
+                })
+            })
+            .collect();
+        cfg(serde_json::json!({ "trusted_issuers": trusted, "claim_mapper": claim_mapper }))
+    }
+
+    fn guard_of(resolver: &JwtIdentityResolver, issuer: &str) -> Arc<dyn ReplayGuard> {
+        Arc::clone(resolver.replay_guard(issuer).expect("a guard per issuer"))
+    }
+
+    /// Resolvers for one issuer, such as a base instance, a route override and a
+    /// reloaded engine's, share its store by address, which is what lets a
+    /// request's proof record carry from the gate to the route. Another issuer,
+    /// even on the same resolver, has its own.
+    #[test]
+    fn resolvers_for_one_issuer_share_its_replay_store() {
+        const A: &str = "https://shares-a.example";
+        const B: &str = "https://shares-b.example";
+        let base = default_resolver(&issuer_config(&[A], "standard")).expect("base");
+        let route = default_resolver(&issuer_config(&[A], "keycloak")).expect("override");
+        let both = default_resolver(&issuer_config(&[B, A], "standard")).expect("two issuers");
+
+        let guard = guard_of(&base, A);
+        assert!(Arc::ptr_eq(&guard, &guard_of(&route, A)), "route override");
+        assert!(Arc::ptr_eq(&guard, &guard_of(&both, A)), "multi-issuer");
+        assert!(!Arc::ptr_eq(&guard, &guard_of(&both, B)), "another issuer");
+    }
+
+    /// One issuer at its overall capacity, about ten signing keys at the per-key
+    /// quota, must not deny proofs for another issuer.
+    #[tokio::test]
+    async fn a_full_store_for_one_issuer_leaves_another_issuers_proofs_alone() {
+        use crate::plugins::identity_jwt::dpop::{
+            DEFAULT_REPLAY_CAPACITY, DEFAULT_REPLAY_CAPACITY_PER_KEY,
+        };
+        const A: &str = "https://noisy.example";
+        const B: &str = "https://quiet.example";
+        let noisy = default_resolver(&issuer_config(&[A], "standard")).expect("noisy");
+        let quiet = default_resolver(&issuer_config(&[B], "standard")).expect("quiet");
+        let now = chrono::Utc::now().timestamp();
+
+        let full = guard_of(&noisy, A);
+        for n in 0..DEFAULT_REPLAY_CAPACITY {
+            let scope = format!("{A}\u{1f}key-{}", n / DEFAULT_REPLAY_CAPACITY_PER_KEY);
+            assert_eq!(
+                full.first_use(&scope, &n.to_string(), now + 600, now).await,
+                Ok(true)
+            );
+        }
+        assert!(
+            full.first_use(&format!("{A}\u{1f}fresh"), "1", now + 600, now)
+                .await
+                .is_err(),
+            "the noisy issuer's store is full"
+        );
+
+        assert_eq!(
+            guard_of(&quiet, B)
+                .first_use(&format!("{B}\u{1f}key"), "1", now + 600, now)
+                .await,
+            Ok(true),
+            "another issuer's new proof must still be recorded"
+        );
+    }
+
+    /// A store no resolver holds is dropped once it holds no live proof, and
+    /// kept while it does, so a reload still sees the proofs before it.
+    #[tokio::test]
+    async fn a_retired_issuers_store_is_dropped_once_its_proofs_expire() {
+        let guards = IssuerReplayGuards::default();
+        let kept = guards.get("https://kept.example", 0);
+        let live = guards.get("https://live.example", 0);
+        assert_eq!(live.first_use("s", "1", 100, 0).await, Ok(true));
+        drop(live);
+        drop(guards.get("https://idle.example", 0));
+
+        let _other = guards.get("https://other.example", 50);
+        assert_eq!(
+            guards.len(),
+            3,
+            "the idle store is dropped, the live one kept"
+        );
+        assert_eq!(
+            guards
+                .get("https://live.example", 50)
+                .first_use("s", "1", 100, 50)
+                .await,
+            Ok(false),
+            "the retained store still holds its proof"
+        );
+
+        let _later = guards.get("https://other.example", 100);
+        assert_eq!(guards.len(), 2, "the expired store is dropped");
+        assert!(Arc::ptr_eq(&kept, &guards.get("https://kept.example", 100)));
     }
 
     /// The factory propagates construction failure rather than registering a

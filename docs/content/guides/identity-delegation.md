@@ -2066,28 +2066,60 @@ holds the key.
 
 ### The replay window
 
-The default factory remembers each accepted `jti` in this gateway instance's
-memory for twice the `iat` window plus one second after first use (121 seconds
-with the default window). This also covers a proof first seen near the end of
-one gateway's window and later seen by a gateway whose clock is behind. It
-holds at most 10,000 live proofs per key and 100,000 in all. Rebuilding the
-resolver starts a fresh store. Use this default only for a single instance.
+The default factory remembers each accepted `jti` in this process's memory
+for twice the `iat` window plus one second after first use (121 seconds with
+the default window). This also covers a proof first seen near the end of one
+gateway's window and later seen by a gateway whose clock is behind.
 
-For several instances, the embedding host must register a factory with a
-shared replay guard. With the `jwt` and `valkey` features, the host can pass
-its existing `deadpool_redis::Pool` to `ValkeyReplayGuard`. Register this
-factory after `install_builtins`, if the host uses that helper:
+The default factory keeps one store per configured `issuer`, the string in a
+`trusted_issuers` entry, and every resolver it builds that trusts the issuer
+shares that issuer's store: the plugin's base instance, each route
+`authentication:` step with its own `config:`, and the resolvers of a later
+engine built on a policy reload. A resolver that trusts several issuers uses
+the store of the issuer whose entry accepted the token. MCP tools share one
+URL, so a proof for one tool passes every other tool's `htu` check; the shared
+store makes it a replay on all of them, not once per instance. Sharing is safe
+whatever an override changes. Entries are keyed by issuer, signing key and
+`jti`, and a proof for another issuer, method or URL fails before it reaches
+the store. Each `jti` is kept for the window of the resolver that accepted it
+first, so give overrides of one issuer the same `iat_window_seconds`.
+
+Each issuer's store holds at most 10,000 live proofs per key (issuer and
+signing key) and 100,000 in all, across every resolver in the process that
+trusts the issuer. A full store fails closed: it never evicts a live `jti` to
+make room, and denies each new proof for that issuer as
+`auth.dpop_replay_unavailable` until entries expire. Ten keys sending proofs at
+their quota can fill it, and each needs a token bound to it. Other issuers
+keep their own stores, so one issuer's traffic cannot deny another's proofs.
+Stores are created from configuration only, one per issuer; a reload that
+names new issuers adds stores, and a store no resolver uses any more is
+dropped once its proofs expire. To size the store differently, register a
+factory with your own guard. That guard is shared by every issuer the
+factory's resolvers trust, so size it for all of them:
 
 ```rust
 use std::sync::Arc;
-use praxis_policy_builtins::plugins::identity_jwt::{
-    JwtIdentityFactory, KIND,
-    dpop_valkey::ValkeyReplayGuard,
-};
+use praxis_policy::{InMemoryReplayGuard, JWT_KIND, JwtIdentityFactory};
 
-// `pool` is a host-owned deadpool_redis::Pool for the shared Valkey database.
-let guard = Arc::new(ValkeyReplayGuard::new(pool, "dpop:replay:v1"));
-engine.register_factory(KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+let guard = Arc::new(InMemoryReplayGuard::new(400_000, 10_000));
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+```
+
+The default covers one process. For several instances, the embedding host
+must register a factory with a shared replay guard. With the `jwt` and
+`valkey` features, `ValkeyReplayGuard::from_config` connects with the
+`ValkeyConfig` of a `global.session_store` block, or `ValkeyReplayGuard::new`
+takes the host's own `deadpool_redis::Pool`. Register this factory after
+`install_builtins`, if the host uses that helper:
+
+```rust
+use std::sync::Arc;
+use praxis_policy::{JWT_KIND, JwtIdentityFactory, ValkeyConfig, ValkeyReplayGuard};
+
+// `block` is the `global.session_store` mapping, as a serde_yaml::Value.
+let cfg = ValkeyConfig::from_value(&block)?;
+let guard = Arc::new(ValkeyReplayGuard::from_config(&cfg, "dpop:replay:v1")?);
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
 ```
 
 Every instance must use the same Valkey database and prefix. The guard uses an
@@ -2115,10 +2147,9 @@ guard is not consulted a second time. A failed verification records nothing.
 A route `authentication:` step with its own `config:` builds a second
 resolver instance. The record is shared through the table rather than kept
 per instance, so the route's instance reuses the gate's verification when the
-two share a replay guard. That is the case when the host registered the
-factory with `JwtIdentityFactory::with_replay_guard`. With the default
-factory each instance has its own in-memory guard, and the record does not
-cross between them.
+two share a replay guard. Every instance one factory builds shares its
+guard, with the default factory and with
+`JwtIdentityFactory::with_replay_guard`.
 
 This holds only when the host passes the `PipelineResult.context_table` from
 one `identity.resolve` of the request into the next, as

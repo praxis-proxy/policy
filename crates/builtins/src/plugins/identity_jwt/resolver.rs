@@ -153,9 +153,11 @@ pub struct JwtIdentityResolver {
     /// `RawCredentialsExtension.inbound_tokens`.
     role: TokenRole,
     location: CredentialLocation,
-    /// Remembers accepted `DPoP` proof ids. Uses an in-memory guard by default;
-    /// hosts can inject a shared guard for replay detection across instances.
-    replay: Arc<dyn ReplayGuard>,
+    /// Remembers accepted `DPoP` proof ids, by configured issuer. [`Self::new`]
+    /// gives each resolver its own in-memory guard for all its issuers; the
+    /// factory shares one per issuer across the process, and hosts can inject a
+    /// shared guard for replay detection across instances.
+    replay: std::collections::HashMap<String, Arc<dyn ReplayGuard>>,
 }
 
 // Implement `Debug` manually because `cfg` and `pending_jwks` may contain HMAC
@@ -181,6 +183,10 @@ impl JwtIdentityResolver {
     /// the runtime `TrustedIssuer` list, and resolves the claim
     /// mapper by name.
     ///
+    /// The resolver gets its own in-memory replay guard, which no other
+    /// resolver sees. `JwtIdentityFactory` shares one per issuer across the
+    /// process.
+    ///
     /// Returns `PluginError::Config` for any config-time failure:
     /// missing config block, malformed JSON, no trusted issuers,
     /// unparsable decoding key, unknown claim mapper, etc.
@@ -203,6 +209,19 @@ impl JwtIdentityResolver {
     pub fn with_replay_guard(
         cfg: PluginConfig,
         replay: Arc<dyn ReplayGuard>,
+    ) -> Result<Self, Box<PluginError>> {
+        Self::with_issuer_replay_guards(cfg, |_| Arc::clone(&replay))
+    }
+
+    /// Build a resolver that records the proofs for each configured issuer in
+    /// the guard `guard_for` returns for that issuer's `issuer` string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PluginError::Config` for invalid resolver or issuer settings.
+    pub(crate) fn with_issuer_replay_guards(
+        cfg: PluginConfig,
+        guard_for: impl Fn(&str) -> Arc<dyn ReplayGuard>,
     ) -> Result<Self, Box<PluginError>> {
         #[cfg(feature = "jwt-openssl-fips")]
         crate::plugins::identity_jwt::openssl_fips::ensure_provider()?;
@@ -349,6 +368,11 @@ impl JwtIdentityResolver {
         //   * JwksUrl decoding keys → deferred to initialize() so
         //     the host's PolicyEngine can drive the HTTP fetches
         //     concurrently across all resolvers.
+        let issuer_names: Vec<String> = typed
+            .trusted_issuers
+            .iter()
+            .map(|i| i.issuer.clone())
+            .collect();
         let mut trusted_issuers: Vec<Arc<TrustedIssuer>> = Vec::new();
         let mut pending_jwks: Vec<TrustedIssuerConfig> = Vec::new();
         for raw in typed.trusted_issuers {
@@ -520,6 +544,14 @@ impl JwtIdentityResolver {
             );
         }
 
+        // Last, so a config that fails to load asks for no guard.
+        let replay = issuer_names
+            .into_iter()
+            .map(|issuer| {
+                let guard = guard_for(&issuer);
+                (issuer, guard)
+            })
+            .collect();
         Ok(Self {
             cfg,
             trusted_issuers: std::sync::RwLock::new(trusted_issuers),
@@ -529,6 +561,12 @@ impl JwtIdentityResolver {
             location,
             replay,
         })
+    }
+
+    /// The replay guard recording proofs for `issuer`.
+    #[cfg(test)]
+    pub(crate) fn replay_guard(&self, issuer: &str) -> Option<&Arc<dyn ReplayGuard>> {
+        self.replay.get(issuer)
     }
 }
 
@@ -1526,7 +1564,14 @@ impl JwtIdentityResolver {
         let url = request_url(http, issuer.dpop.external_base_url.as_deref())
             .map_err(|reason| denial(CONFIG_ERROR, reason))?;
 
-        let verifier = DpopVerifier::new(&issuer.dpop, self.replay.as_ref());
+        // Every configured issuer has a guard, so a miss is a fault: deny.
+        let Some(replay) = self.replay.get(&issuer.issuer) else {
+            return Err(denial(
+                dpop_codes::DPOP_REPLAY_UNAVAILABLE,
+                format!("no replay guard for issuer '{}'", issuer.issuer),
+            ));
+        };
+        let verifier = DpopVerifier::new(&issuer.dpop, replay.as_ref());
         let request = PopRequest {
             issuer: &issuer.issuer,
             access_token: token,

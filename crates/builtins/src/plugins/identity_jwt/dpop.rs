@@ -16,9 +16,12 @@
 //! certificate-bound token ([RFC 8705]) or a WIMSE proof token would be others.
 //!
 //! [`ReplayGuard`] remembers each accepted proof's `jti` for as long as the
-//! proof counts as recent. [`InMemoryReplayGuard`] covers one gateway instance.
-//! A host running several instances can inject guards backed by one store;
-//! `ValkeyReplayGuard` is supplied when the `valkey` feature is enabled.
+//! proof counts as recent. [`InMemoryReplayGuard`] covers one process; the
+//! default factory keeps one per configured issuer and shares it across every
+//! resolver it builds for that issuer, route overrides and reloads included,
+//! so one issuer's traffic cannot fill another's store. A host running several
+//! instances can inject guards backed by one store; `ValkeyReplayGuard` is
+//! supplied when the `valkey` feature is enabled.
 //!
 //! A host may resolve identity more than once for one request, for example at
 //! the HTTP gate and again at the tool. [`DpopVerifier::verify_in`] records each
@@ -188,11 +191,13 @@ impl ReplayState {
 
 /// A [`ReplayGuard`] in this process's memory.
 ///
-/// Correct for a single gateway instance; the store starts empty when the
-/// resolver is rebuilt, for example on a configuration reload. Expired entries
-/// are pruned in expiry order on every call. Bounded twice: per key, so one
-/// client cannot crowd out the rest, and overall. A full store reports itself
-/// unavailable, so the proof is denied rather than accepted unchecked.
+/// Correct for one process, when every resolver in it shares the guard for an
+/// issuer, as with the default factory. A resolver given its own guard, such
+/// as through `JwtIdentityResolver::new`, starts empty. Expired entries are
+/// pruned in expiry order on every call. Bounded twice: per key, so one client
+/// cannot crowd out the rest, and overall. A full store never evicts a live
+/// entry: it reports itself unavailable, so a new proof is denied rather than
+/// accepted unchecked, and a held one is still a replay.
 pub struct InMemoryReplayGuard {
     state: Mutex<ReplayState>,
     capacity: usize,
@@ -217,6 +222,16 @@ impl InMemoryReplayGuard {
             capacity,
             capacity_per_key,
         }
+    }
+
+    /// Whether the guard holds no live proof at `now`. Prunes what expired.
+    pub(crate) fn is_idle(&self, now: i64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.prune(now);
+        state.seen.is_empty()
     }
 }
 
@@ -409,7 +424,8 @@ struct ProofRecord {
     ath: String,
     /// The address of the replay guard that consumed the proof. Base and
     /// override instances of one resolver share a guard, and with it its
-    /// record, only when the host injected the same guard into both.
+    /// record, when both got the same guard for the issuer: from the default
+    /// factory, or injected by the host.
     replay_guard: usize,
     /// When the guard forgets the proof, Unix seconds.
     expires_at: i64,
@@ -908,6 +924,26 @@ mod tests {
             guard.first_use("s", "d", 100, 30).await,
             Err(ReplayUnavailable(_))
         ));
+    }
+
+    /// Keys at their quota can fill the store. It then refuses every new proof,
+    /// even from a key with none stored, and never evicts a live id to make
+    /// room, so a held proof is still a replay.
+    #[tokio::test]
+    async fn a_store_full_of_other_keys_refuses_new_proofs_and_keeps_its_ids() {
+        let guard = InMemoryReplayGuard::new(4, 2);
+        for (scope, id) in [("a", "1"), ("a", "2"), ("b", "1"), ("b", "2")] {
+            assert_eq!(guard.first_use(scope, id, 100, 0).await, Ok(true));
+        }
+        assert!(matches!(
+            guard.first_use("quiet", "1", 100, 0).await,
+            Err(ReplayUnavailable(_))
+        ));
+        assert_eq!(
+            guard.first_use("a", "1", 100, 0).await,
+            Ok(false),
+            "a full store still answers for the ids it holds"
+        );
     }
 
     #[test]
