@@ -61,8 +61,12 @@ around it by rewording the email.
 
 ## Persistence and isolation
 
-Session Taint labels live in a session store. The default is in-process memory;
-the bundled `valkey` store persists them across processes and restarts:
+Session Taint labels live in a session store. The default is in-process memory,
+capped at 100,000 sessions (`MemorySessionStore::with_capacity` sets another
+cap). A full store never evicts or expires a session, since that would drop its
+taint: a request that would start a new session is denied with
+`session.capacity_exceeded`, and existing sessions keep working. The bundled
+`valkey` store persists labels across processes and restarts:
 
 ```yaml
 global:

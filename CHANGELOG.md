@@ -263,6 +263,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   false. An integer now equals a float only when the float is a whole number
   that converts back to that exact integer. `1 == 1.0` and `0 == -0.0` still
   hold, and `NaN` equals no integer.
+- **Session keys are unambiguous, and the memory store is bounded.** A
+  session key hashed `{sub}:{session_id}` or `{sub}:{actor}:{aud}`, cut to 64
+  bits, so an `agent.session_id` (the client `X-Session-Id`) of
+  `agent-007:gateway` named the identity-tier bucket of another agent acting
+  for the same user, and subject `alice:ops` with session `x` shared a bucket
+  with `alice` and `ops:x`. Keys are now the full SHA-256 of a domain tag, the
+  tier and length-prefixed fields. The in-process `MemorySessionStore` grew
+  without bound; it now holds at most `DEFAULT_MAX_SESSIONS` (100,000)
+  sessions, or the cap given to `MemorySessionStore::with_capacity`. A full
+  store never evicts or expires a session, which would drop its taint: a
+  request that needs a new session is denied with `session.capacity_exceeded`,
+  and existing sessions keep working. `SessionStoreError` gains
+  `CapacityExceeded`. **Upgrade note:** every session key changes, so labels
+  a Valkey store wrote before the upgrade are no longer read: a session
+  tainted before the upgrade starts clean after it. Keys are one-way hashes,
+  so no migration can carry them over. Upgrade when no tainted session needs
+  to survive. The store hashes keys again under `key_prefix`, so old and new
+  keys cannot be told apart by name; set `ttl_seconds` to let the old ones
+  expire.
 
 ### Documentation
 

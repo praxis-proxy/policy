@@ -780,6 +780,49 @@ async fn append_failure_fails_request_closed() {
     );
 }
 
+/// A full memory store refuses a new session's taint with the distinct
+/// `session.capacity_exceeded` violation, never evicting an existing session
+/// to make room; a session it already holds keeps working.
+#[tokio::test]
+async fn full_memory_store_denies_a_new_session_and_keeps_existing_ones() {
+    let store = Arc::new(MemorySessionStore::with_capacity(1));
+    let mgr = tagger_manager_with_store(Arc::clone(&store) as Arc<dyn SessionStore>).await;
+    let call = |sid: &str| {
+        let (mut ext, key) = session_ext_and_key(sid, "alice");
+        set_tool_meta(&mut ext, "get_weather");
+        let mgr = Arc::clone(&mgr);
+        async move {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+                .await;
+            (result, key)
+        }
+    };
+
+    let (first, first_key) = call("sess-first").await;
+    assert!(first.continue_processing, "{:?}", first.violation);
+
+    let (second, second_key) = call("sess-second").await;
+    assert!(
+        !second.continue_processing,
+        "a new session past capacity is denied"
+    );
+    assert_eq!(
+        second.violation.as_ref().map(|v| v.code.as_str()),
+        Some("session.capacity_exceeded"),
+    );
+
+    let (again, _) = call("sess-first").await;
+    assert!(again.continue_processing, "{:?}", again.violation);
+
+    let snapshot = store.snapshot();
+    assert!(
+        snapshot.contains_key(&first_key),
+        "the existing session is kept"
+    );
+    assert!(!snapshot.contains_key(&second_key));
+}
+
 // Same tagger route as `TAGGER_ROUTE_YAML`, but with a route-level
 // `response:` block — proves the fail-closed session-store denials
 // (`session.load_failed` / `session.persist_failed`) decorate their

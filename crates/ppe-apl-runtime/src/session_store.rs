@@ -49,6 +49,11 @@ pub enum SessionStoreError {
     /// expected representation. Callers fail closed on this.
     #[error("session store backend error: {0}")]
     Backend(String),
+    /// The store is at capacity and refuses to start a new session. It never
+    /// evicts one instead: dropping a session's labels would turn a tainted
+    /// session clean. Callers fail closed on this too.
+    #[error("session store is full; refusing a new session")]
+    CapacityExceeded,
 }
 
 /// Pluggable session-state backend. Implementations must be `Send + Sync`
@@ -112,23 +117,46 @@ pub trait SessionStoreFactory: Send + Sync {
     ) -> Result<Arc<dyn SessionStore>, Box<dyn std::error::Error + Send + Sync>>;
 }
 
+/// Default cap on the sessions a [`MemorySessionStore`] holds.
+pub const DEFAULT_MAX_SESSIONS: usize = 100_000;
+
 /// In-process `SessionStore` backed by a `HashMap` of `HashSet`s. Suitable
 /// for tests, single-process deployments, and as the default when no
 /// distributed store is configured. Cloning the store via `Arc` shares
 /// state across all consumers.
-#[derive(Default)]
+///
+/// Holds at most `max_sessions` sessions and never evicts or expires one,
+/// since either would drop a live session's taint. Past the cap,
+/// `append_labels` for a new session returns
+/// [`SessionStoreError::CapacityExceeded`]; existing sessions keep working.
 pub struct MemorySessionStore {
     /// `RwLock` because reads (`load_labels` at request start) outnumber
     /// writes (append at request end) in steady state — and lock
     /// contention is bounded by the per-session level of concurrency,
     /// not request volume.
     inner: RwLock<HashMap<String, HashSet<String>>>,
+    max_sessions: usize,
+}
+
+impl Default for MemorySessionStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_SESSIONS)
+    }
 }
 
 impl MemorySessionStore {
-    /// A new instance with nothing registered or stored yet.
+    /// A new store with nothing stored yet, capped at
+    /// [`DEFAULT_MAX_SESSIONS`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A new store holding at most `max_sessions` sessions.
+    pub fn with_capacity(max_sessions: usize) -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+            max_sessions,
+        }
     }
 
     /// Snapshot the entire store. Test/diagnostic helper — production
@@ -166,6 +194,9 @@ impl SessionStore for MemorySessionStore {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !w.contains_key(session_id) && w.len() >= self.max_sessions {
+            return Err(SessionStoreError::CapacityExceeded);
+        }
         let entry = w.entry(session_id.to_owned()).or_default();
         for l in labels {
             entry.insert(l.clone());
@@ -186,6 +217,43 @@ impl SessionStore for MemorySessionStore {
 )]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_default_store_is_bounded() {
+        let store = MemorySessionStore::new();
+        for i in 0..=DEFAULT_MAX_SESSIONS {
+            let _ = store
+                .append_labels(&format!("{i:016x}"), &["secret".to_owned()])
+                .await;
+        }
+        assert_eq!(store.snapshot().len(), DEFAULT_MAX_SESSIONS);
+    }
+
+    #[tokio::test]
+    async fn a_full_store_refuses_a_new_session_and_keeps_existing_ones() {
+        let store = MemorySessionStore::with_capacity(1);
+        store.append_labels("a", &["X".to_owned()]).await.unwrap();
+
+        let err = store
+            .append_labels("b", &["Y".to_owned()])
+            .await
+            .expect_err("a new session past capacity is refused");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+        assert!(store.load_labels("b").await.unwrap().is_empty());
+
+        // The existing session is never evicted and still takes labels.
+        store.append_labels("a", &["Z".to_owned()]).await.unwrap();
+        let mut labels = store.load_labels("a").await.unwrap();
+        labels.sort();
+        assert_eq!(labels, vec!["X".to_owned(), "Z".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_append_to_a_full_store_is_not_refused() {
+        let store = MemorySessionStore::with_capacity(0);
+        store.append_labels("a", &[]).await.unwrap();
+        assert!(store.snapshot().is_empty());
+    }
 
     #[tokio::test]
     async fn load_for_unknown_session_is_empty() {

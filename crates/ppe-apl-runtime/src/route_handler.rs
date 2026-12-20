@@ -75,7 +75,7 @@ use crate::message_projection::{
 };
 use crate::payload_fields::PayloadFields;
 use crate::pdp_router::PdpRouter;
-use crate::session_store::SessionStore;
+use crate::session_store::{SessionStore, SessionStoreError};
 
 /// JSON-RPC error code the host emits when a phase suspends on a pending
 /// elicitation: "request not complete — retry echoing the elicitation id."
@@ -866,7 +866,9 @@ impl AplRouteHandler {
 
         // Append fail-closed with merge precedence:
         //   - decision Allow + append Err → flip to Deny with a
-        //     distinguished `session.persist_failed` violation.
+        //     distinguished `session.persist_failed` violation, or
+        //     `session.capacity_exceeded` when a full store refused a new
+        //     session.
         //   - decision Deny + append Err → keep the original policy
         //     violation (preserve attribution); the request is already
         //     denied. The append failure surfaces only as the alarm.
@@ -884,10 +886,16 @@ impl AplRouteHandler {
             );
             if continue_processing {
                 continue_processing = false;
-                let mut v = PluginViolation::new(
-                    "session.persist_failed",
-                    "session state could not be persisted",
-                );
+                let mut v = match e {
+                    SessionStoreError::CapacityExceeded => PluginViolation::new(
+                        "session.capacity_exceeded",
+                        "session store is full; no new session can be started",
+                    ),
+                    SessionStoreError::Backend(_) => PluginViolation::new(
+                        "session.persist_failed",
+                        "session state could not be persisted",
+                    ),
+                };
                 decorate_denial_response(&mut v, self.route.response.as_ref());
                 violation = Some(v);
             }

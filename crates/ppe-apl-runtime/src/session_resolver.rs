@@ -10,7 +10,7 @@
 // or to a fresh value and escape its own tainted session. Either defeats
 // `session.labels`-based deny policies outright. If a deployment ever needs
 // client-supplied grouping, the shape to use is a subject-bound hash
-// (`sha256(subject_id : client_value)`), never the raw header value.
+// (see "Key encoding" below), never the raw header value.
 //
 // The resolver walks these tiers in order, returning the first hit:
 //
@@ -19,7 +19,7 @@
 //      session is and wrote it here (for the FFI/AuthBridge path this
 //      is the client `X-Session-Id` header / A2A contextId). Highest
 //      priority among sources, but **subject-bound** before use
-//      (`sha256(subject_id : value)`): the raw value is attacker-chosen,
+//      (hashed with the subject): the raw value is attacker-chosen,
 //      so it must only scope state WITHIN the authenticated subject,
 //      never across principals. Falls through when no subject is present.
 //
@@ -30,7 +30,7 @@
 //      bound** the same way (a signed claim is per-issuer and may repeat
 //      across principals, so the key must still include the subject).
 //
-//   2. `identity`   — derived: sha256(sub : caller_workload : this_workload)[:16].
+//   2. `identity`   — derived: hash of (sub, caller_workload, this_workload).
 //      No special infrastructure needed; the triple is already populated
 //      by the JWT identity plugin's claim mapping. Same user + same agent +
 //      same gateway = same session, stable across token refresh (the
@@ -45,6 +45,14 @@
 // payloads — those have already been mapped by upstream identity
 // plugins (the JWT identity plugin). The resolver stays free of crypto /
 // parsing logic.
+//
+// # Key encoding
+//
+// Every key is the full hex sha256 of a domain tag, the tier name, then the
+// tier's fields, each length-prefixed (an absent field has its own marker).
+// The encoding is injective, so a value chosen for one field or tier never
+// equals another's: `alice` + `ops:x` differs from `alice:ops` + `x`, and an
+// agent session id of `agent-007:gw` cannot name an identity bucket.
 
 use praxis_policy_core::crypto::{CryptoError, Sha256};
 use praxis_policy_core::extensions::Extensions;
@@ -75,28 +83,50 @@ impl SessionSource {
     }
 }
 
-/// 16 hex chars (64 bits) of `sha256(raw)`. Shared by the identity tier
-/// and the subject-binding of the Agent/TokenClaim tiers so all derived
-/// session ids have one keying scheme.
-fn short_hash(raw: &str) -> Result<String, CryptoError> {
+/// Domain tag hashed ahead of every session key. Bump it with any change to
+/// the encoding below.
+const SESSION_KEY_DOMAIN: &str = "praxis-policy/session-key/v2";
+
+/// Hash one optional field: `0` when absent, else `1`, its byte length as a
+/// big-endian `u64`, then the bytes. No two field lists share an encoding.
+fn hash_field(hasher: &mut Sha256, field: Option<&str>) -> Result<(), CryptoError> {
+    let Some(field) = field else {
+        return hasher.update([0]);
+    };
+    hasher.update([1])?;
+    hasher.update((field.len() as u64).to_be_bytes())?;
+    hasher.update(field.as_bytes())
+}
+
+/// The full hex `sha256` of the domain tag, the tier and `fields`. The tier is
+/// part of the input, so a value from one tier never names another tier's
+/// bucket.
+fn session_key(source: SessionSource, fields: &[Option<&str>]) -> Result<String, CryptoError> {
     let mut hasher = Sha256::new()?;
-    hasher.update(raw.as_bytes())?;
+    hash_field(&mut hasher, Some(SESSION_KEY_DOMAIN))?;
+    hash_field(&mut hasher, Some(source.as_str()))?;
+    for field in fields {
+        hash_field(&mut hasher, *field)?;
+    }
     let digest = hasher.finalize()?;
-    Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Bind a client/upstream-supplied raw session value to the authenticated
-/// subject: `sha256(subject_id : raw)`. This is the subject-bound shape the
-/// module doc prescribes for the (previously raw) Agent and `TokenClaim` tiers,
-/// so a session id chosen by one principal cannot address another principal's
-/// session bucket. Returns `None` when there is no authenticated subject — a
-/// bare client value has no safe scope, consistent with the identity tier,
-/// which also requires a subject.
-fn subject_scoped(subject_id: Option<&str>, raw: &str) -> Result<Option<String>, CryptoError> {
+/// subject and its tier, so a session id chosen by one principal cannot
+/// address another principal's bucket, nor a bucket of another tier. Returns
+/// `None` when there is no authenticated subject: a bare client value has no
+/// safe scope, consistent with the identity tier, which also requires a
+/// subject.
+fn subject_scoped(
+    subject_id: Option<&str>,
+    source: SessionSource,
+    raw: &str,
+) -> Result<Option<String>, CryptoError> {
     let Some(sub) = subject_id else {
         return Ok(None);
     };
-    Ok(Some(short_hash(&format!("{sub}:{raw}"))?))
+    Ok(Some(session_key(source, &[Some(sub), Some(raw)])?))
 }
 
 /// Resolve a session id from the request's `Extensions`. Returns
@@ -107,8 +137,8 @@ fn subject_scoped(subject_id: Option<&str>, raw: &str) -> Result<Option<String>,
 /// Identity-tier (2) requires at minimum `security.subject.id` to be
 /// populated — without an end-user identifier there's no meaningful
 /// session boundary to hash against. The other two identity-triple
-/// components (`caller_workload`, `this_workload`) fall back to the
-/// `"-"` sentinel when absent, which keeps the hash defined but
+/// components (`caller_workload`, `this_workload`) are hashed as absent
+/// when missing, which keeps the hash defined but
 /// degrades to a (sub, *, *) session — usually fine for demos with
 /// a single gateway and single agent.
 ///
@@ -133,7 +163,7 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     if let Some(agent) = ext.agent.as_deref()
         && let Some(sid) = agent.session_id.as_deref()
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, sid)?
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::Agent, sid)?
     {
         return Ok(Some((bound, SessionSource::Agent)));
     }
@@ -145,7 +175,7 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
         && let Some(subj) = sec.subject.as_ref()
         && let Some(sid) = subj.claim_str("session_id")
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, sid.as_ref())?
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::TokenClaim, sid.as_ref())?
     {
         return Ok(Some((bound, SessionSource::TokenClaim)));
     }
@@ -156,22 +186,20 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     if let Some(sec) = ext.security.as_deref() {
         let sub = sec.subject.as_ref().and_then(|s| s.id.as_deref());
         if let Some(sub) = sub {
-            // Fall back to `-` so a missing component degrades the
+            // A missing component is hashed as absent, which degrades the
             // session to (sub, *, *) rather than the resolver silently
             // returning None. Important for demos where the gateway
             // hasn't yet attested its own `this_workload` identity.
             let actor = sec
                 .caller_workload
                 .as_ref()
-                .and_then(|w| w.client_id.as_deref())
-                .unwrap_or("-");
+                .and_then(|w| w.client_id.as_deref());
             let aud = sec
                 .this_workload
                 .as_ref()
-                .and_then(|w| w.client_id.as_deref())
-                .unwrap_or("-");
-            let raw = format!("{sub}:{actor}:{aud}");
-            return Ok(Some((short_hash(&raw)?, SessionSource::Identity)));
+                .and_then(|w| w.client_id.as_deref());
+            let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
+            return Ok(Some((key, SessionSource::Identity)));
         }
     }
 
@@ -202,8 +230,8 @@ mod tests {
         super::resolve_session(ext).expect("selected SHA-256 backend is available")
     }
 
-    fn subject_scoped(subject: Option<&str>, raw: &str) -> String {
-        super::subject_scoped(subject, raw)
+    fn subject_scoped(subject: Option<&str>, source: SessionSource, raw: &str) -> String {
+        super::subject_scoped(subject, source, raw)
             .expect("selected SHA-256 backend is available")
             .expect("subject is present")
     }
@@ -247,8 +275,14 @@ mod tests {
         let ext = extensions_with_agent_and_subject("sess-upstream", "alice");
         let (sid, src) = resolve_session(&ext).expect("should resolve");
         assert_eq!(src, SessionSource::Agent);
-        assert_eq!(sid, subject_scoped(Some("alice"), "sess-upstream"));
-        assert_eq!(sid, "68755f41a98324d6");
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "sess-upstream")
+        );
+        assert_eq!(
+            sid,
+            "6c57effa3496c2d84c665e0136ca87869194154b82cb58de4078aff16468de99"
+        );
         assert_ne!(sid, "sess-upstream", "raw client value must not be the key");
     }
 
@@ -329,7 +363,10 @@ mod tests {
 
         let (sid, src) = resolve_session(&ext).unwrap();
         assert_eq!(src, SessionSource::Agent);
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-agent"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "from-agent")
+        );
     }
 
     #[test]
@@ -363,7 +400,10 @@ mod tests {
             SessionSource::Agent,
             "agent tier must win over identity tier when both are available",
         );
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-agent"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "from-agent")
+        );
     }
 
     #[test]
@@ -382,7 +422,11 @@ mod tests {
         // Subject-bound, not the raw claim value.
         assert_eq!(
             sid,
-            subject_scoped(Some("alice@corp.com"), "sess-from-token-789")
+            subject_scoped(
+                Some("alice@corp.com"),
+                SessionSource::TokenClaim,
+                "sess-from-token-789"
+            )
         );
         assert_ne!(sid, "sess-from-token-789");
     }
@@ -498,7 +542,10 @@ mod tests {
             SessionSource::TokenClaim,
             "token-claim tier must win over identity tier when both are available",
         );
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-claim"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::TokenClaim, "from-claim")
+        );
     }
 
     // The client-supplied `X-PPE-Session-Id` header tier is
@@ -527,9 +574,12 @@ mod tests {
 
         let (sid, src) = resolve_session(&ext).expect("should resolve");
         assert_eq!(src, SessionSource::Identity);
-        assert_eq!(sid, "a0cd6df24fe19df1");
-        // 16 hex chars of the sha256 digest.
-        assert_eq!(sid.len(), 16);
+        assert_eq!(
+            sid,
+            "ffc25705589ef3a8b5405d61c2b25b4761fe283cdebfc7d061371dcbf92fbb65"
+        );
+        // The full sha256 digest, 64 hex chars.
+        assert_eq!(sid.len(), 64);
         assert!(sid.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
@@ -613,29 +663,76 @@ mod tests {
     }
 
     #[test]
-    fn separator_format_collides_when_subject_contains_colon() {
-        // Document — but do not silently ignore — the colon-separator
-        // format's known ambiguity. A colon inside subject_id collides
-        // with one inside the raw value: both
-        //   subject="alice:foo", raw="bar"
-        // and
-        //   subject="alice",     raw="foo:bar"
-        // hash the same string "alice:foo:bar" and thus produce the
-        // same session key.
-        //
-        // JWT `sub` claims are conventionally opaque URNs or emails,
-        // which in practice don't carry colons. This test asserts the
-        // collision exists so a future migration that introduces
-        // colon-bearing subject IDs (or changes the separator format
-        // unilaterally) breaks the build and forces a deliberate
-        // re-design — most likely a length-prefixed format like
-        // `{sub_len}:{sub}:{raw}`.
-        let a = subject_scoped(Some("alice:foo"), "bar");
-        let b = subject_scoped(Some("alice"), "foo:bar");
-        assert_eq!(
-            a, b,
-            "current format collides; if subject IDs can contain colons, switch to length-prefix",
-        );
+    fn a_colon_in_the_subject_does_not_shift_into_the_session_id() {
+        // Fields are length-prefixed, so `alice:ops` + `x` and `alice` +
+        // `ops:x` are different inputs, not the same `alice:ops:x` string.
+        let a = extensions_with_agent_and_subject("ops:x", "alice");
+        let b = extensions_with_agent_and_subject("x", "alice:ops");
+        let (a_sid, _) = resolve_session(&a).expect("a");
+        let (b_sid, _) = resolve_session(&b).expect("b");
+        assert_ne!(a_sid, b_sid, "two subjects must not share a session bucket");
+    }
+
+    #[test]
+    fn an_agent_session_id_cannot_address_an_identity_bucket() {
+        // A client-chosen session id spelling `{actor}:{aud}` must not land
+        // in the identity bucket of another agent acting for the same user.
+        let identity = extensions_with_security(SecurityExtension {
+            subject: Some(subject_with_claims(Some("alice@corp.com"), &[])),
+            caller_workload: Some(WorkloadIdentity {
+                client_id: Some("agent-007".into()),
+                ..Default::default()
+            }),
+            this_workload: Some(WorkloadIdentity {
+                client_id: Some("praxis-gateway".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (identity_sid, src) = resolve_session(&identity).expect("identity tier");
+        assert_eq!(src, SessionSource::Identity);
+
+        let chosen =
+            extensions_with_agent_and_subject("agent-007:praxis-gateway", "alice@corp.com");
+        let (agent_sid, src) = resolve_session(&chosen).expect("agent tier");
+        assert_eq!(src, SessionSource::Agent);
+        assert_ne!(agent_sid, identity_sid, "tiers must not share a key space");
+    }
+
+    #[test]
+    fn the_same_value_as_agent_session_id_and_signed_claim_keys_different_buckets() {
+        // The tier is part of the key: a client-supplied session id cannot
+        // name the bucket of an issuer-signed session claim.
+        let header = extensions_with_agent_and_subject("sess-1", "alice");
+        let claim = extensions_with_security(SecurityExtension {
+            subject: Some(subject_with_claims(
+                Some("alice"),
+                &[("session_id", "sess-1")],
+            )),
+            ..Default::default()
+        });
+        let (header_sid, src) = resolve_session(&header).unwrap();
+        assert_eq!(src, SessionSource::Agent);
+        let (claim_sid, src) = resolve_session(&claim).unwrap();
+        assert_eq!(src, SessionSource::TokenClaim);
+        assert_ne!(header_sid, claim_sid);
+    }
+
+    #[test]
+    fn an_absent_workload_and_a_workload_named_dash_key_different_buckets() {
+        let mk = |actor: Option<&str>| {
+            extensions_with_security(SecurityExtension {
+                subject: Some(subject_with_claims(Some("alice"), &[])),
+                caller_workload: actor.map(|a| WorkloadIdentity {
+                    client_id: Some(a.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let (absent, _) = resolve_session(&mk(None)).unwrap();
+        let (dash, _) = resolve_session(&mk(Some("-"))).unwrap();
+        assert_ne!(absent, dash);
     }
 
     #[test]
