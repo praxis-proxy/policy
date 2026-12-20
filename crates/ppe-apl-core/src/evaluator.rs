@@ -2820,6 +2820,53 @@ mod tests {
     }
 
     #[test]
+    fn equality_is_typed_while_ordering_coerces_numeric_strings() {
+        let decide = |source: &str, value: AttributeValue| {
+            let rule = crate::parser::parse_rule(source, "test").expect("the rule parses");
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", value);
+            evaluate_rules(&[rule], &bag)
+        };
+        let denied = |source: &str, value: AttributeValue| {
+            matches!(decide(source, value), Decision::Deny { .. })
+        };
+        let string = |s: &str| AttributeValue::String(s.to_owned());
+
+        assert!(
+            !denied("args.amount == 0: deny", string("0")),
+            "`==` does not coerce: the string \"0\" is not the number 0"
+        );
+        assert!(
+            !denied(r#"args.amount == "0": deny"#, AttributeValue::Int(0)),
+            "`==` does not coerce: the number 0 is not the string \"0\""
+        );
+        assert!(
+            !denied("args.amount == true: deny", string("true")),
+            "`==` does not coerce: the string \"true\" is not the Boolean true"
+        );
+        assert!(
+            denied("args.amount == 0: deny", AttributeValue::Float(0.0)),
+            "`==` compares an integer and a float by value"
+        );
+        assert!(
+            denied("args.amount != 0: deny", string("0")),
+            "`!=` is the negation of `==`, so it holds across types"
+        );
+        assert!(
+            denied("args.amount <= 0: deny", string("0")),
+            "ordering coerces the numeric string \"0\""
+        );
+        assert!(
+            !denied("args.amount < 0: deny", string("0")),
+            "a coerced numeric string orders by value, not fail-closed"
+        );
+        assert!(
+            denied("args.amount < 0: deny", AttributeValue::Bool(true)),
+            "ordering a Boolean is unorderable and fails closed"
+        );
+    }
+
+    #[test]
     fn missing_key_not_eq_is_true() {
         // Duality: `x != "admin"` must match `!(x == "admin")` when x
         // is absent. Returning false for NotEq let

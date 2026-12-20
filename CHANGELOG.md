@@ -249,6 +249,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `pdp.input_too_deep` limit. Rego that read a dotted header through nested
   fields (`input.http.request_headers["x"]["y"]`) must use the full name.
 
+### Documentation
+
+- **APL comparison types are documented.** `==` and `!=` are typed: the
+  string `"0"` does not equal the number `0`, so `!=` holds between them,
+  while `<`, `<=`, `>` and `>=` coerce numeric strings. The APL grammar now
+  says so, shows how an equality-shaped deny rule misses a differently typed
+  argument, and recommends an `args:` type validator or an allow-list rule.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
