@@ -248,6 +248,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   key of its own, and a dotted header name no longer counts toward the
   `pdp.input_too_deep` limit. Rego that read a dotted header through nested
   fields (`input.http.request_headers["x"]["y"]`) must use the full name.
+- **APL `==` between an integer and a float is exact.** The integer was
+  converted to a float first, so above 2^53 distinct values compared equal:
+  `args.n == 9007199254740992.0` held for `9007199254740993`, and `!=` was
+  false. An integer now equals a float only when the float is a whole number
+  that converts back to that exact integer. `1 == 1.0` and `0 == -0.0` still
+  hold, and `NaN` equals no integer.
 
 ### Documentation
 

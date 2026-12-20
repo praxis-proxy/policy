@@ -209,7 +209,8 @@ http.authorization.scheme == 'bearer' & http.authorization.credentials starts_wi
 `==` and `!=` are typed. An argument keeps its JSON type, and `==` is false
 between values of different types: a string equals only a string, a Boolean
 only a Boolean, and a number only a number. An integer and a float compare by
-value, so `args.n == 1` holds for `1.0`. Nothing else is coerced, so
+exact value, so `args.n == 1` holds for `1.0`, but an integer past 2^53 does
+not equal the float it would round to. Nothing else is coerced, so
 `args.amount == 0` is false for the string `"0"`, `args.amount == "0"` is false
 for the number `0`, and `args.flag == true` is false for the string `"true"`.
 

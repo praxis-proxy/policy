@@ -322,24 +322,29 @@ enum OrderOp {
     LtEq,
 }
 
-#[allow(
-    clippy::useless_vec,
-    unused_mut,
-    clippy::cast_precision_loss,
-    reason = "mixed int/float comparison has no exact common type; the same-type \
-              arms above are exact and handle the cases where one exists"
-)]
 fn values_eq(attr: &AttributeValue, lit: &Literal) -> bool {
     match (attr, lit) {
         (AttributeValue::Bool(a), Literal::Bool(b)) => a == b,
         (AttributeValue::Int(a), Literal::Int(b)) => a == b,
         (AttributeValue::Float(a), Literal::Float(b)) => a == b,
         (AttributeValue::String(a), Literal::String(b)) => a == b,
-        // Int↔Float promotion for equality (matches AttributeBag::get_float).
-        (AttributeValue::Int(a), Literal::Float(b)) => (*a as f64) == *b,
-        (AttributeValue::Float(a), Literal::Int(b)) => *a == (*b as f64),
+        (AttributeValue::Int(a), Literal::Float(b)) => int_eq_float(*a, *b),
+        (AttributeValue::Float(a), Literal::Int(b)) => int_eq_float(*b, *a),
         _ => false,
     }
+}
+
+/// Exact mixed equality: `f` must be a whole number in the `i64` range that
+/// converts back to `i`. Promoting `i` to `f64` instead would make 2^53 + 1
+/// equal 2^53. `NaN` and infinities equal no integer; `-0.0` equals `0`.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`f` is whole and inside the i64 range, so the cast is exact"
+)]
+fn int_eq_float(i: i64, f: f64) -> bool {
+    // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
+    const I64_END: f64 = 9.223_372_036_854_776e18;
+    f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) && f as i64 == i
 }
 
 fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<bool, ()> {
@@ -2348,6 +2353,49 @@ mod tests {
             ),
             "10000 < 10000.5 must hold"
         );
+    }
+
+    /// Mixed int/float `==` is exact: an integer past 2^53 must not equal
+    /// the float it rounds onto, in either operand order.
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the lossy conversion is the premise under test"
+    )]
+    fn mixed_int_float_equality_is_exact() {
+        let big = 9_007_199_254_740_993_i64; // 2^53 + 1
+        let boundary = 9_007_199_254_740_992_i64; // 2^53
+        let eq_both_ways = |i: i64, f: f64| {
+            let mut bag = AttributeBag::default();
+            bag.set("args.n", AttributeValue::Int(i));
+            let int_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Float(f), &bag);
+            let int_ne = eval_comparison("args.n", CompareOp::NotEq, &Literal::Float(f), &bag);
+            bag.set("args.n", AttributeValue::Float(f));
+            let float_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Int(i), &bag);
+            assert_eq!(
+                int_attr, float_attr,
+                "`==` must be symmetric for {i} and {f}"
+            );
+            assert_eq!(int_ne, !int_attr, "`!=` must negate `==` for {i} and {f}");
+            int_attr
+        };
+
+        assert!(!eq_both_ways(big, boundary as f64), "2^53 + 1 is not 2^53");
+        assert!(eq_both_ways(boundary, boundary as f64), "2^53 is exact");
+        assert!(eq_both_ways(1, 1.0), "1 == 1.0");
+        assert!(!eq_both_ways(1, 1.5), "1 != 1.5");
+        assert!(eq_both_ways(0, -0.0), "0 == -0.0");
+        assert!(!eq_both_ways(0, f64::NAN), "NaN equals nothing");
+        assert!(
+            !eq_both_ways(i64::MAX, f64::INFINITY),
+            "infinity equals no integer"
+        );
+        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range.
+        assert!(
+            !eq_both_ways(i64::MAX, i64::MAX as f64),
+            "i64::MAX is not 2^63"
+        );
+        assert!(eq_both_ways(i64::MIN, i64::MIN as f64), "i64::MIN is -2^63");
     }
 
     fn deny(reason: &str) -> Effect {
