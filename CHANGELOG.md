@@ -230,6 +230,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   dotted member name that collides with nothing is still accepted.
   `extract_args`, `extract_result`, `BagBuilder::with_args` and
   `BagBuilder::with_result` now return `Result<_, AmbiguousKey>`.
+- **A dotted name too deep to nest denies instead of aborting the host.** CEL
+  and OPA nest the flat bag by its dots, one level per name, and recursed once
+  per level. One argument, result or (for OPA) header name holding about 100k
+  dots overflowed the stack and aborted the whole process. A bag key that
+  splits into more than `MAX_STRUCTURED_DEPTH` (128) names now denies the CEL,
+  OPA or `kubernetes-sar` step with `pdp.input_too_deep`, whatever `on_error`
+  says, and a CEL `when:` condition errors, which denies.
+  `bag_to_context`, `bag_to_input`, `build_input` and `build_rego_input` now
+  return `Result<_, KeyTooDeep>`, and `PdpDecision::input_too_deep` builds the
+  shared deny.
 
 ## [0.9.0] - 2026-12-17
 

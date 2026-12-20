@@ -70,8 +70,8 @@ pub use plugin_decl::{
 };
 pub use route::{
     EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
-    LLM_REQUEST_MISSING_CODE, MAX_STRUCTURED_DEPTH, RouteDecision, RoutePayload, StructuredInput,
-    evaluate_post, evaluate_pre, evaluate_route, get_dotted,
+    KeyTooDeep, LLM_REQUEST_MISSING_CODE, MAX_STRUCTURED_DEPTH, RouteDecision, RoutePayload,
+    StructuredInput, evaluate_post, evaluate_pre, evaluate_route, get_dotted,
 };
 pub use rules::{
     CompareOp, CompiledRoute, Condition, DenyResponse, Effect, Expression, Literal, Phase,

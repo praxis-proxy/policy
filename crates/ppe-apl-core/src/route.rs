@@ -37,9 +37,18 @@ use crate::step::{
 /// `serde_json` applies when parsing. See [`StructuredInput::too_deep`].
 pub const MAX_STRUCTURED_DEPTH: usize = 128;
 
-/// Violation code for a PDP step refused because its structured input
-/// nests deeper than [`MAX_STRUCTURED_DEPTH`].
+/// Violation code for a PDP step refused because its structured input, or a
+/// bag key split on its dots, nests deeper than [`MAX_STRUCTURED_DEPTH`].
 pub const INPUT_TOO_DEEP_CODE: &str = "pdp.input_too_deep";
+
+/// A bag key that splits into more than [`MAX_STRUCTURED_DEPTH`] names.
+///
+/// A PDP that nests the flat bag by its dots refuses such a key instead of
+/// building one level per name, so a client-chosen name cannot exhaust the
+/// stack. A PDP step then denies with [`INPUT_TOO_DEEP_CODE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an attribute key nests deeper than {MAX_STRUCTURED_DEPTH} levels")]
+pub struct KeyTooDeep;
 
 /// Violation code for a PDP step whose evaluation ran past its iteration or
 /// time budget.

@@ -700,7 +700,7 @@ async fn evaluate_pdp_contained(
         return Ok(llm_request_missing());
     }
     if structured.too_deep() {
-        return Ok(input_too_deep());
+        return Ok(crate::step::PdpDecision::input_too_deep());
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -738,22 +738,6 @@ fn llm_request_missing() -> crate::step::PdpDecision {
         decision: Decision::Deny {
             reason: Some("PDP step denied: LLM request document is missing".to_owned()),
             rule_source: crate::route::LLM_REQUEST_MISSING_CODE.to_owned(),
-        },
-        diagnostics: Vec::new(),
-    }
-}
-
-/// Deny for a PDP step whose structured input is too deep. The reason names
-/// no value from the input.
-fn input_too_deep() -> crate::step::PdpDecision {
-    crate::step::PdpDecision {
-        cacheable: true,
-        decision: Decision::Deny {
-            reason: Some(format!(
-                "PDP step denied: structured input nests deeper than {} levels",
-                crate::route::MAX_STRUCTURED_DEPTH
-            )),
-            rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
         },
         diagnostics: Vec::new(),
     }

@@ -1353,6 +1353,24 @@ pub struct PdpDecision {
 }
 
 impl PdpDecision {
+    /// Deny for a PDP step whose input nests deeper than
+    /// [`MAX_STRUCTURED_DEPTH`](crate::route::MAX_STRUCTURED_DEPTH), with
+    /// [`INPUT_TOO_DEEP_CODE`](crate::route::INPUT_TOO_DEEP_CODE). The reason
+    /// names no value from the input.
+    pub fn input_too_deep() -> Self {
+        Self {
+            cacheable: true,
+            decision: Decision::Deny {
+                reason: Some(format!(
+                    "PDP step denied: structured input nests deeper than {} levels",
+                    crate::route::MAX_STRUCTURED_DEPTH
+                )),
+                rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
     /// Deny for a PDP step whose evaluation ran past its iteration or time
     /// budget, with
     /// [`EVALUATION_BUDGET_EXCEEDED_CODE`](crate::route::EVALUATION_BUDGET_EXCEEDED_CODE).

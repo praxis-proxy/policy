@@ -678,13 +678,14 @@ impl PdpResolver for CelResolver {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             stack::guarded(move || {
-                let ctx = condition_to_context(&bag, &structured);
+                let ctx = condition_to_context(&bag, &structured)
+                    .map_err(|e| PdpError::Dispatch(e.to_string()))?;
                 Self::execute(&program, ctx, &bag, &structured, &function_setups, &bounds)
+                    .map_err(|e| PdpError::Dispatch(e.to_string()))
             })
         })
         .await
         .map_err(|_may_quote_request| PdpError::Dispatch("CEL evaluation task failed".to_owned()))?
-        .map_err(|e| PdpError::Dispatch(e.to_string()))
     }
 }
 
@@ -742,7 +743,10 @@ impl CelResolver {
         function_setups: &[Arc<CelFunctionSetup>],
         bounds: &Bounds,
     ) -> Evaluated {
-        let ctx = bag_to_context(bag, args, structured);
+        // A key too deep to nest denies whatever `on_error` says.
+        let Ok(ctx) = bag_to_context(bag, args, structured) else {
+            return Evaluated::Decision(PdpDecision::input_too_deep());
+        };
         match Self::execute(program, ctx, bag, structured, function_setups, bounds) {
             Ok(true) => Evaluated::Decision(PdpDecision {
                 cacheable: true,
@@ -1037,7 +1041,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use praxis_policy_apl_core::route::{
-        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE,
+        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
+        MAX_STRUCTURED_DEPTH,
     };
 
     fn cel_call(expr: &str) -> PdpCall {
@@ -2271,6 +2276,85 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(eval_error_category(&error, &refs), expected);
         }
+    }
+
+    /// A bag key below `args` that splits into `segments` dotted names.
+    fn dotted_args_key(segments: usize) -> String {
+        format!("args.{}z", "a.".repeat(segments - 2))
+    }
+
+    fn denied_too_deep(out: &PdpDecision) -> bool {
+        matches!(
+            &out.decision,
+            Decision::Deny { rule_source, .. } if rule_source == INPUT_TOO_DEEP_CODE
+        )
+    }
+
+    /// One shallow member name holding 100k dots passes the structured-depth
+    /// check. Split into a 100k-level tree, it overflowed the stack and aborted
+    /// the process. It denies instead, even under `on_error: allow`, on a
+    /// runtime as a host would run it.
+    #[test]
+    fn a_key_with_too_many_dotted_segments_denies_without_overflowing() {
+        let mut bag = AttributeBag::new();
+        bag.set(dotted_args_key(100_000), 1_i64);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = runtime
+            .block_on(async move {
+                tokio::spawn(async move {
+                    CelResolver::new()
+                        .with_on_error(OnError::Allow)
+                        .evaluate(&cel_call("true"), &bag)
+                        .await
+                })
+                .await
+                .expect("the evaluation task must not die")
+            })
+            .unwrap();
+        assert!(denied_too_deep(&out), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_key_may_split_into_as_many_segments_as_structured_input_nests() {
+        let r = CelResolver::new();
+        for (segments, too_deep) in [
+            (MAX_STRUCTURED_DEPTH, false),
+            (MAX_STRUCTURED_DEPTH + 1, true),
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set(dotted_args_key(segments), 1_i64);
+            let out = r.evaluate(&cel_call("true"), &bag).await.unwrap();
+            assert_eq!(denied_too_deep(&out), too_deep, "{segments}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_condition_errors_on_a_key_with_too_many_dotted_segments() {
+        let mut bag = AttributeBag::new();
+        bag.set(dotted_args_key(MAX_STRUCTURED_DEPTH + 1), 1_i64);
+        let error = evaluate_condition(&CelResolver::new(), "true", &bag).unwrap_err();
+        assert!(error.contains("nests deeper"), "{error}");
+    }
+
+    /// A header name is one segment, however many dots it holds.
+    #[tokio::test]
+    async fn a_dotted_header_name_is_not_too_deep() {
+        let mut bag = AttributeBag::new();
+        bag.set(
+            format!(
+                "http.request_headers.{}z",
+                "a.".repeat(MAX_STRUCTURED_DEPTH)
+            ),
+            "1",
+        );
+        let out = CelResolver::new()
+            .evaluate(&cel_call("true"), &bag)
+            .await
+            .unwrap();
+        assert_eq!(out.decision, Decision::Allow, "{out:?}");
     }
 
     #[tokio::test]

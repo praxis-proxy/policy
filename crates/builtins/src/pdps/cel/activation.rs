@@ -20,6 +20,10 @@
 // and the scalar is dropped with a warning. A header name is never split, so
 // `http.request_headers['x.y']` reads the `x.y` header.
 //
+// A key that splits into more than `MAX_STRUCTURED_DEPTH` names is refused
+// with `KeyTooDeep` rather than nested, so the recursion below stays shallow
+// whatever names a client sends.
+//
 // Structured input is overlaid on the bag tree. Structured `args` replaces
 // the whole bag-derived `args` variable, and `llm.request` is added to the
 // `llm` map beside the bag's other `llm.*` fields. An absent entry leaves the
@@ -30,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use cel::{Context, Value};
 use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
 use praxis_policy_apl_core::redact::payload_namespace;
-use praxis_policy_apl_core::route::StructuredInput;
+use praxis_policy_apl_core::route::{KeyTooDeep, MAX_STRUCTURED_DEPTH, StructuredInput};
 
 /// Build a CEL evaluation context from the policy bag plus the `cel:`
 /// step's extra args.
@@ -52,11 +56,16 @@ use praxis_policy_apl_core::route::StructuredInput;
 /// The returned context also carries CEL's standard function/macro library
 /// (via `Context::default`), so `has()`, `size()`, `all()`, `exists()`,
 /// `map()`, `filter()`, string methods, etc. are all available.
+///
+/// # Errors
+///
+/// [`KeyTooDeep`] when a bag key splits into more than
+/// [`MAX_STRUCTURED_DEPTH`] names.
 pub fn bag_to_context(
     bag: &AttributeBag,
     extra_args: &serde_yaml::Value,
     structured: &StructuredInput,
-) -> Context<'static, 'static> {
+) -> Result<Context<'static, 'static>, KeyTooDeep> {
     let mut ctx = Context::default();
 
     // 1. Author-supplied extra args first (so the bag overrides on
@@ -79,7 +88,7 @@ pub fn bag_to_context(
     //    shadows an author-supplied extra arg with the same name — the
     //    bag wins by design, but a silent shadow can mask a typo in the
     //    author's args block.
-    let mut root = build_tree(bag, structured.metadata().is_none());
+    let mut root = build_tree(bag, structured.metadata().is_none())?;
     overlay_structured(&mut root, structured);
     for (name, node) in root {
         if extra_names.contains(&name) {
@@ -92,7 +101,7 @@ pub fn bag_to_context(
         ctx.add_variable_from_value(name, node_to_value(node));
     }
 
-    ctx
+    Ok(ctx)
 }
 
 /// Build the evaluation context for a `when:` condition: the variables
@@ -104,8 +113,8 @@ pub fn bag_to_context(
 pub(crate) fn condition_to_context(
     bag: &AttributeBag,
     structured: &StructuredInput,
-) -> Context<'static, 'static> {
-    let mut root = build_tree(bag, structured.metadata().is_none());
+) -> Result<Context<'static, 'static>, KeyTooDeep> {
+    let mut root = build_tree(bag, structured.metadata().is_none())?;
     overlay_structured(&mut root, structured);
     let http = root
         .entry("http".to_owned())
@@ -120,7 +129,7 @@ pub(crate) fn condition_to_context(
     for (name, node) in root {
         ctx.add_variable_from_value(name, node_to_value(node));
     }
-    ctx
+    Ok(ctx)
 }
 
 /// Overlay structured input on the bag tree.
@@ -164,8 +173,12 @@ enum Node {
     Branch(BTreeMap<String, Node>),
 }
 
-/// Build the top-level namespace tree from the flat, dotted bag.
-fn build_tree(bag: &AttributeBag, include_metadata: bool) -> BTreeMap<String, Node> {
+/// Build the top-level namespace tree from the flat, dotted bag, refusing a
+/// key that would nest deeper than [`MAX_STRUCTURED_DEPTH`].
+fn build_tree(
+    bag: &AttributeBag,
+    include_metadata: bool,
+) -> Result<BTreeMap<String, Node>, KeyTooDeep> {
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
     for (key, value) in bag.iter() {
         if (!include_metadata && (key == "metadata" || key.starts_with("metadata.")))
@@ -173,9 +186,13 @@ fn build_tree(bag: &AttributeBag, include_metadata: bool) -> BTreeMap<String, No
         {
             continue;
         }
-        insert(&mut root, key, &segments(key), attr_to_value(value));
+        let segments = segments(key);
+        if segments.len() > MAX_STRUCTURED_DEPTH {
+            return Err(KeyTooDeep);
+        }
+        insert(&mut root, key, &segments, attr_to_value(value));
     }
-    root
+    Ok(root)
 }
 
 /// A bag key split into the maps it nests under.
@@ -196,7 +213,8 @@ fn segments(key: &str) -> Vec<&str> {
 }
 
 /// Insert a leaf at the dotted path, creating intermediate branches.
-/// Namespace-wins on leaf/branch collisions (see module docs).
+/// Namespace-wins on leaf/branch collisions (see module docs). Recurses once
+/// per segment, which [`build_tree`] bounds.
 fn insert(level: &mut BTreeMap<String, Node>, full_key: &str, segments: &[&str], leaf: Value) {
     // `bag.iter()` never yields empty keys today, but iterator
     // contracts can drift — return cleanly rather than panic if a
@@ -361,7 +379,8 @@ mod tests {
     }
 
     fn truthy(expr: &str, bag: &AttributeBag) -> bool {
-        let ctx = bag_to_context(bag, &serde_yaml::Value::Null, &StructuredInput::default());
+        let ctx =
+            bag_to_context(bag, &serde_yaml::Value::Null, &StructuredInput::default()).unwrap();
         matches!(run_cel(expr, &ctx), Ok(Value::Bool(true)))
     }
 
@@ -369,7 +388,7 @@ mod tests {
         bag: &AttributeBag,
         structured: &StructuredInput,
     ) -> Context<'static, 'static> {
-        bag_to_context(bag, &serde_yaml::Value::Null, structured)
+        bag_to_context(bag, &serde_yaml::Value::Null, structured).unwrap()
     }
 
     fn with_args(args: serde_json::Value) -> StructuredInput {
@@ -551,7 +570,7 @@ mod tests {
             "resource:\n  kind: document\n  sensitivity: 3\nsubject: shadowed\nsubject.id: shadowed\n",
         )
         .unwrap();
-        let ctx = bag_to_context(&bag, &args, &StructuredInput::default());
+        let ctx = bag_to_context(&bag, &args, &StructuredInput::default()).unwrap();
         // Author-supplied `resource` is visible.
         assert!(matches!(
             run_cel(
@@ -605,12 +624,12 @@ mod tests {
         let mut bag = AttributeBag::new();
         let absent = "!('x-api-key' in http.request_headers)";
         assert!(
-            holds(absent, &condition_to_context(&bag, &structured)),
+            holds(absent, &condition_to_context(&bag, &structured).unwrap()),
             "an empty bag still has request_headers to test membership in"
         );
 
         bag.set("http.method", "GET");
-        let ctx = condition_to_context(&bag, &structured);
+        let ctx = condition_to_context(&bag, &structured).unwrap();
         assert!(
             holds(absent, &ctx),
             "request_headers is present when only the method is set"
@@ -621,7 +640,7 @@ mod tests {
         );
 
         bag.set("http.request_headers.x-api-key", "k");
-        let ctx = condition_to_context(&bag, &structured);
+        let ctx = condition_to_context(&bag, &structured).unwrap();
         assert!(
             holds("http.request_headers['x-api-key'] == 'k'", &ctx),
             "a header the request sent is read from request_headers"

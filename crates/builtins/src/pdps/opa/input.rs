@@ -25,6 +25,10 @@
 // AND `delegation.depth`), the namespace (object) wins and the scalar leaf is
 // dropped with a `tracing::warn!`, matching the CEL resolver.
 //
+// A key that splits into more than `MAX_STRUCTURED_DEPTH` names is refused
+// with `KeyTooDeep` rather than nested, so the recursion below stays shallow
+// whatever member or header names a client sends.
+//
 // Structured input is overlaid after the bag tree is built. Structured `args`
 // replaces the whole bag-derived `args` subtree, so a field's type never
 // depends on whether the flattener could represent it. `llm.request` is added
@@ -35,11 +39,16 @@ use std::collections::BTreeMap;
 
 use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
 use praxis_policy_apl_core::redact::payload_namespace;
-use praxis_policy_apl_core::route::StructuredInput;
+use praxis_policy_apl_core::route::{KeyTooDeep, MAX_STRUCTURED_DEPTH, StructuredInput};
 use serde_json::{Map, Number, Value};
 
 /// Build the bag-only JSON input used by callers of the original OPA mapping.
-pub fn bag_to_input(bag: &AttributeBag) -> Value {
+///
+/// # Errors
+///
+/// [`KeyTooDeep`] when a bag key splits into more than
+/// [`MAX_STRUCTURED_DEPTH`] names.
+pub fn bag_to_input(bag: &AttributeBag) -> Result<Value, KeyTooDeep> {
     build_input(bag, &StructuredInput::default())
 }
 
@@ -50,8 +59,13 @@ pub fn bag_to_input(bag: &AttributeBag) -> Value {
 /// fields. Structured `args` then replaces `input.args`, and a structured
 /// request document becomes `input.llm.request`. The result is always a JSON
 /// object (an empty bag with no structured input yields `{}`).
-pub fn build_input(bag: &AttributeBag, structured: &StructuredInput) -> Value {
-    let mut root = bag_to_map(bag, structured.metadata().is_none());
+///
+/// # Errors
+///
+/// [`KeyTooDeep`] when a bag key splits into more than
+/// [`MAX_STRUCTURED_DEPTH`] names.
+pub fn build_input(bag: &AttributeBag, structured: &StructuredInput) -> Result<Value, KeyTooDeep> {
+    let mut root = bag_to_map(bag, structured.metadata().is_none())?;
     if let Some(metadata) = structured.metadata() {
         root.insert("metadata".to_owned(), Value::clone(metadata));
     } else {
@@ -77,12 +91,20 @@ pub fn build_input(bag: &AttributeBag, structured: &StructuredInput) -> Value {
     if let Some(args) = structured.args() {
         root.insert("args".to_owned(), Value::clone(args));
     }
-    Value::Object(root)
+    Ok(Value::Object(root))
 }
 
 /// Build Regorus input without cloning structured JSON into an intermediate tree.
-pub fn build_rego_input(bag: &AttributeBag, structured: &StructuredInput) -> regorus::Value {
-    let mut root = bag_to_map(bag, structured.metadata().is_none());
+///
+/// # Errors
+///
+/// [`KeyTooDeep`] when a bag key splits into more than
+/// [`MAX_STRUCTURED_DEPTH`] names.
+pub fn build_rego_input(
+    bag: &AttributeBag,
+    structured: &StructuredInput,
+) -> Result<regorus::Value, KeyTooDeep> {
+    let mut root = bag_to_map(bag, structured.metadata().is_none())?;
     let bag_args = root.remove("args");
     let bag_llm = root.remove("llm");
     let bag_metadata = root.remove("metadata");
@@ -131,7 +153,7 @@ pub fn build_rego_input(bag: &AttributeBag, structured: &StructuredInput) -> reg
     if let Some(args) = args {
         output.insert(regorus::Value::from("args"), args);
     }
-    regorus::Value::from(output)
+    Ok(regorus::Value::from(output))
 }
 
 fn json_to_rego(value: &Value) -> regorus::Value {
@@ -153,8 +175,12 @@ fn json_to_rego(value: &Value) -> regorus::Value {
     }
 }
 
-/// Rebuild the flat bag into a nested JSON object.
-fn bag_to_map(bag: &AttributeBag, include_metadata: bool) -> Map<String, Value> {
+/// Rebuild the flat bag into a nested JSON object, refusing a key that would
+/// nest deeper than [`MAX_STRUCTURED_DEPTH`].
+fn bag_to_map(
+    bag: &AttributeBag,
+    include_metadata: bool,
+) -> Result<Map<String, Value>, KeyTooDeep> {
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
     for (key, value) in bag.iter() {
         if (!include_metadata && (key == "metadata" || key.starts_with("metadata.")))
@@ -163,9 +189,12 @@ fn bag_to_map(bag: &AttributeBag, include_metadata: bool) -> Map<String, Value> 
             continue;
         }
         let segments: Vec<&str> = key.split('.').collect();
+        if segments.len() > MAX_STRUCTURED_DEPTH {
+            return Err(KeyTooDeep);
+        }
         insert(&mut root, key, &segments, attr_to_value(value));
     }
-    node_map_to_map(root)
+    Ok(node_map_to_map(root))
 }
 
 /// A bag key as it may appear in a log line. Keys below a payload namespace
@@ -181,7 +210,8 @@ enum Node {
 }
 
 /// Insert a leaf at the dotted path, creating intermediate branches.
-/// Namespace-wins on leaf/branch collisions (see module docs).
+/// Namespace-wins on leaf/branch collisions (see module docs). Recurses once
+/// per segment, which [`bag_to_map`] bounds.
 fn insert(level: &mut BTreeMap<String, Node>, full_key: &str, segments: &[&str], leaf: Value) {
     // `bag.iter()` never yields empty keys today, but return cleanly rather
     // than panic if a future bag implementation emits one.
@@ -311,7 +341,7 @@ mod tests {
                 format!("package t\nresult if {{ {expr} }}\n"),
             )
             .unwrap();
-        engine.set_input(build_rego_input(bag, structured));
+        engine.set_input(build_rego_input(bag, structured).unwrap());
         engine
             .eval_rule("data.t.result".to_owned())
             .unwrap()
@@ -338,7 +368,7 @@ mod tests {
         engine
             .add_policy("t.rego".to_owned(), "package t\nv := input\n".to_owned())
             .unwrap();
-        engine.set_input(build_rego_input(bag, structured));
+        engine.set_input(build_rego_input(bag, structured).unwrap());
         let v = engine.eval_rule("data.t.v".to_owned()).unwrap();
         serde_json::from_str(&v.to_json_str().unwrap()).unwrap()
     }
@@ -450,7 +480,7 @@ mod tests {
         // Emitted as the JSON integer 2 (not 2.0), so an author comparing to an
         // integer literal gets the natural result.
         assert_eq!(
-            bag_to_input(&bag)["delegation"]["depth"],
+            bag_to_input(&bag).unwrap()["delegation"]["depth"],
             serde_json::json!(2)
         );
         assert!(rego_eval("input.delegation.depth == 2", &bag));
@@ -481,7 +511,10 @@ mod tests {
     #[test]
     fn empty_bag_still_registers_empty_metadata() {
         let bag = AttributeBag::new();
-        assert_eq!(bag_to_input(&bag), serde_json::json!({"metadata": {}}));
+        assert_eq!(
+            bag_to_input(&bag).unwrap(),
+            serde_json::json!({"metadata": {}})
+        );
     }
 
     #[test]
