@@ -4183,6 +4183,76 @@ global:
         assert!(!pre_allows(&mgr, ENTITY_TOOL, "anything").await);
     }
 
+    /// Whether the post hook of `entity_type` lets the response to `name` through.
+    async fn post_allows(mgr: &Arc<PolicyEngine>, entity_type: &str, name: &str) -> bool {
+        let (_, hook) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(hook, payload(), named_request(entity_type, name), None)
+            .await;
+        result.continue_processing
+    }
+
+    /// A host that buffers a response only where a hook is wired must learn
+    /// that an unrouted name's catch-all has response steps, without the
+    /// catch-all changing what `has_hooks_for` reports.
+    #[tokio::test]
+    async fn an_unrouted_entity_reports_its_catchall_response_steps() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    tool:
+      authorization:
+        post_invocation:
+          - "deny"
+routes:
+  - prompt: known
+"#,
+        )
+        .await;
+        assert!(!mgr.has_hooks_for(super::HOOK_CMF_TOOL_POST_INVOKE));
+        assert!(mgr.has_entity_catchall_for(super::HOOK_CMF_TOOL_POST_INVOKE));
+        assert!(!mgr.has_entity_catchall_for(HOOK_CMF_TOOL_PRE_INVOKE));
+        assert!(!mgr.has_entity_catchall_for(super::HOOK_CMF_PROMPT_POST_INVOKE));
+        assert!(
+            !post_allows(&mgr, ENTITY_TOOL, "delete_records").await,
+            "the response of an unrouted tool runs its entity default"
+        );
+        assert!(post_allows(&mgr, super::ENTITY_PROMPT, "known").await);
+    }
+
+    /// `global` response steps reach every entity family's catch-all, and an
+    /// authorization-only `global` gives a host no response to judge.
+    #[tokio::test]
+    async fn global_response_steps_reach_every_entity_catchall() {
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+             post_invocation:\n      - \"deny\"\n",
+        )
+        .await;
+        assert!(mgr.has_hooks_for(HOOK_HTTP_RESPONSE));
+        for entity_type in NAMED_ENTITIES {
+            let (pre, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+            assert!(!mgr.has_hooks_for(post), "{post} stays unwired");
+            assert!(mgr.has_entity_catchall_for(post), "{post}");
+            assert!(!mgr.has_entity_catchall_for(pre), "{pre}");
+            assert!(!post_allows(&mgr, entity_type, "anything").await, "{post}");
+        }
+
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+             pre_invocation:\n      - \"deny\"\n",
+        )
+        .await;
+        for entity_type in NAMED_ENTITIES {
+            let (pre, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+            assert!(mgr.has_entity_catchall_for(pre), "{pre}");
+            assert!(!mgr.has_entity_catchall_for(post), "{post}");
+        }
+    }
+
     /// `*` crosses `/`, so a broad resource glob also matches a URI that
     /// climbs out of its subtree. A backend that resolves dot segments would
     /// serve the deeper file under the broader route's policy.

@@ -498,7 +498,11 @@ authorization policy.
 
 `PolicyEngine::has_hooks_for` does not count this. A policy with only
 `global` still reports no entity hook, so a host that judges such traffic at
-`http.request` keeps doing so.
+`http.request` keeps doing so. `PolicyEngine::has_entity_catchall_for` reports
+it per hook. A host that already dispatches entity hooks and buffers a
+response only where a post hook is wired adds this for each post hook, so a
+`post_invocation:` or `result:` rule in `global` or `global.defaults.<entity>`
+also judges an unrouted name's response.
 
 ## Requests with no entity
 

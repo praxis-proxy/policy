@@ -6487,6 +6487,22 @@ impl PolicyEngine {
                 && crate::revocation::check_points(hook_name) != (None, None))
     }
 
+    /// Whether a named entity no route matches runs steps at `hook_name`:
+    /// the catch-all that stacks `global` and `global.defaults.<entity>`
+    /// declares a step for that phase.
+    ///
+    /// [`Self::has_hooks_for`] does not count the catch-all, so a host can keep
+    /// choosing its dispatch shape from it. A host that already dispatches
+    /// entity hooks and decides per hook whether to buffer and judge a
+    /// response should OR this in for each post hook. Otherwise an unrouted
+    /// name's response skips the `global` and default rules its request ran.
+    pub fn has_entity_catchall_for(&self, hook_name: &str) -> bool {
+        self.load_runtime()
+            .entity_catchalls
+            .keys()
+            .any(|(_, hook)| hook == hook_name)
+    }
+
     /// Look up a plugin by name. Returns an `Arc<PluginRef>` clone — works
     /// with the snapshot-based dispatch model where the registry sits
     /// behind a transient `Arc<RuntimeSnapshot>` guard. `Arc<PluginRef>`
