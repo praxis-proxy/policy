@@ -3458,6 +3458,21 @@ pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool
         .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
 }
 
+/// Every `authentication:` step with a `config:` override, and the section
+/// declaring it, including the resolvers of `when:` steps and group branches.
+pub(crate) fn authentication_override_steps(
+    config: &PolicyConfig,
+) -> Vec<(String, &crate::identity::ResolverStep)> {
+    authentication_sections(config)
+        .flat_map(|(section, block)| {
+            block
+                .resolver_steps()
+                .filter(|step| step.config_override.is_some())
+                .map(move |step| (section.clone(), step))
+        })
+        .collect()
+}
+
 /// The names of the resolvers in a `first_applicable:` branch or a `when:`
 /// step of any `authentication:` block: global, `global.defaults`, a route's
 /// or a group's.

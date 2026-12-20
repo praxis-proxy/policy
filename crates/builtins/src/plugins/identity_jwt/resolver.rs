@@ -69,7 +69,7 @@ use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::identity::credential::{CredentialLocation, ExtractionError};
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
-use praxis_policy_core::plugin::{Plugin, PluginConfig, PluginMode};
+use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
 
 use crate::actor_chain;
 use crate::plugins::identity_jwt::claim_map::JWT_MAPPING_PROFILE;
@@ -218,6 +218,18 @@ impl JwtIdentityResolver {
                     "plugin '{}' ({KIND}): an identity resolver needs `mode: sequential`, \
                      which can refuse a token; mode {} cannot",
                     cfg.name, cfg.mode
+                ),
+            }));
+        }
+        // Under `ignore` or `disable` an error, timeout or panic would let the
+        // request on without its token checked. The other resolvers refuse
+        // both too.
+        if cfg.on_error != OnError::Fail {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' ({KIND}): an identity resolver needs `on_error: fail`; \
+                     `on_error: {}` would admit a request whose token was never checked",
+                    cfg.name, cfg.on_error
                 ),
             }));
         }

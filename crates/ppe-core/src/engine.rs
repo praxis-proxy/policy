@@ -677,6 +677,35 @@ fn merge_override_config(base: &PluginConfig, override_config: &serde_json::Valu
     merged
 }
 
+/// The config a route `plugins:` override describes. `capabilities` and
+/// `on_error` replace the base values, though a route may only narrow the
+/// secrets the plugin's own entry grants, and `config` replaces the base
+/// `config` wholesale.
+///
+/// # Errors
+///
+/// A `config` that does not convert to JSON.
+fn route_override_config(
+    base: &PluginConfig,
+    config_override: Option<&serde_yaml::Value>,
+    capabilities_override: Option<&std::collections::HashSet<String>>,
+    on_error_override: Option<crate::plugin::OnError>,
+) -> Result<PluginConfig, String> {
+    let mut merged = base.clone();
+    if let Some(caps) = capabilities_override {
+        merged.capabilities = narrow_secret_grants(&base.capabilities, caps, &base.name);
+    }
+    if let Some(on_error) = on_error_override {
+        merged.on_error = on_error;
+    }
+    if let Some(config) = config_override {
+        let config = serde_json::to_value(config)
+            .map_err(|e| format!("the override `config:` does not convert to JSON: {e}"))?;
+        merged.config = Some(config);
+    }
+    Ok(merged)
+}
+
 /// A route's capability list, with its `read_secret:` grants limited to the
 /// ones the plugin's own entry holds.
 ///
@@ -834,6 +863,59 @@ fn validate_branch_handlers(
                 "plugin '{name}' runs in a `first_applicable:` branch or a `when:` step but \
                  serves no `{HOOK_IDENTITY_RESOLVE}` handler, so choosing it could never \
                  resolve an identity"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `authentication:` step whose `config:` override is not a
+/// mapping, is rejected by the plugin's factory, or builds an instance with no
+/// `identity.resolve` handler. The instance is dropped: a request builds and
+/// initializes its own within `plugin_timeout`, and denies while it cannot.
+///
+/// Must run with no engine lock held, for the reason
+/// [`create_plugin_instances`] gives.
+fn validate_authentication_overrides(
+    config: &PolicyConfig,
+    factories: &[Arc<dyn crate::factory::PluginFactory>],
+    context: &crate::factory::FactoryContext,
+) -> Result<(), Box<PluginError>> {
+    use crate::identity::HOOK_IDENTITY_RESOLVE;
+
+    for (section, step) in config::authentication_override_steps(config) {
+        let Some(override_config) = step.config_override.as_ref() else {
+            continue;
+        };
+        let Some((base, factory)) = config
+            .plugins
+            .iter()
+            .zip(factories)
+            .find(|(plugin, _)| plugin.name == step.name)
+        else {
+            continue;
+        };
+        let where_declared = format!("`{section}` authentication step (plugin '{}')", step.name);
+        if !override_config.is_object() {
+            return Err(config_error(format!(
+                "{where_declared}: the step's `config:` must be a mapping"
+            )));
+        }
+        let merged = merge_override_config(base, override_config);
+        let scoped = context.for_plugin(factory.needs_session_store_context(&merged));
+        let instance = factory.create_with(&merged, &scoped).map_err(|e| {
+            config_error(format!(
+                "{where_declared}: the plugin's factory rejects the step's `config:` override: {e}"
+            ))
+        })?;
+        if !instance
+            .handlers
+            .iter()
+            .any(|(hook, _)| *hook == HOOK_IDENTITY_RESOLVE)
+        {
+            return Err(config_error(format!(
+                "{where_declared}: the instance built for the step's `config:` override serves \
+                 no `{HOOK_IDENTITY_RESOLVE}` handler"
             )));
         }
     }
@@ -2780,6 +2862,7 @@ impl PolicyEngine {
         };
         let instances = create_plugin_instances(&policy_config.plugins, &factories, context)?;
         validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_overrides(&policy_config, &factories, context)?;
         let step_overrides = create_step_overrides(&policy_config, &factories, context)?;
 
         // Build the new snapshot from the current one — copy-on-write so
@@ -3293,6 +3376,11 @@ impl PolicyEngine {
             &crate::factory::FactoryContext::default(),
         )?;
         validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_overrides(
+            &policy_config,
+            &resolved,
+            &crate::factory::FactoryContext::default(),
+        )?;
         let step_overrides = create_step_overrides(
             &policy_config,
             &resolved,
@@ -6244,6 +6332,61 @@ impl PolicyEngine {
         );
     }
 
+    /// Check a route `plugins:` override's `config` and `on_error` at load:
+    /// the plugin's factory must accept them merged as
+    /// [`Self::build_override_entries`] merges them. An `on_error`-only
+    /// override otherwise never reaches the factory. The plugin's own
+    /// capabilities are kept, since a route that narrows them fails on its
+    /// first request, as documented. The instance is dropped without
+    /// initializing it.
+    ///
+    /// # Errors
+    ///
+    /// The factory's refusal, or no factory for the plugin's kind.
+    pub fn validate_route_override(
+        &self,
+        plugin_name: &str,
+        config_override: Option<&serde_yaml::Value>,
+        on_error_override: Option<crate::plugin::OnError>,
+    ) -> Result<(), String> {
+        let snapshot = self.load_runtime();
+        // An unregistered plugin, such as a `disabled` one, has no instance
+        // for a route to override.
+        let Some((_, base)) = snapshot
+            .registry
+            .entries_for_plugin(plugin_name)
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let merged = route_override_config(
+            base.plugin_ref.trusted_config(),
+            config_override,
+            None,
+            on_error_override,
+        )?;
+        // Released before `create_with`, as in `build_override_entries`.
+        let factory = self
+            .factories
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&merged.kind);
+        let Some(factory) = factory else {
+            return Err(format!(
+                "no factory is registered for kind `{}`",
+                merged.kind
+            ));
+        };
+        let scoped = snapshot
+            .factory_context
+            .for_plugin(factory.needs_session_store_context(&merged));
+        factory
+            .create_with(&merged, &scoped)
+            .map(drop)
+            .map_err(|e| format!("the plugin's factory rejects the override: {e}"))
+    }
+
     /// Build per-hook `HookEntry`s for a plugin with optional route-
     /// level overrides. Used by external orchestrators (notably
     /// praxis-policy-apl-runtime's dispatch plan) that need to splice per-route plugin
@@ -6309,19 +6452,22 @@ impl PolicyEngine {
             // Unreachable: the is_empty() check above already returned.
             return Vec::new();
         };
-        let mut merged_config = base_ref.trusted_config().clone();
-
-        // Capabilities: override replaces base when present, except that a
-        // route may only narrow the secrets the plugin's own entry grants.
-        if let Some(caps) = capabilities_override {
-            merged_config.capabilities =
-                narrow_secret_grants(&base_ref.trusted_config().capabilities, caps, plugin_name);
-        }
-
-        // on_error: override replaces base when present.
-        if let Some(oe) = on_error_override {
-            merged_config.on_error = oe;
-        }
+        let merged_config = match route_override_config(
+            base_ref.trusted_config(),
+            config_override,
+            capabilities_override,
+            on_error_override,
+        ) {
+            Ok(merged) => merged,
+            Err(e) => {
+                error!(
+                    plugin = %plugin_name,
+                    error = %e,
+                    "build_override_entries: the route override is unusable",
+                );
+                return Vec::new();
+            },
+        };
 
         // A base instance that took a secret at initialization keeps the
         // handle, so sharing it would let a route that dropped the grant keep
@@ -6352,25 +6498,7 @@ impl PolicyEngine {
         }
 
         // Factory path: a config override, or a dropped secret grant on the
-        // base config. Convert a YAML override value into the JSON shape
-        // `PluginConfig.config` carries (YAML is a superset of JSON so serde
-        // re-serialization is safe). Per spec, override `config` replaces the
-        // base `config` wholesale.
-        if let Some(cfg_yaml) = config_override {
-            let cfg_json = match serde_json::to_value(cfg_yaml) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!(
-                        plugin = %plugin_name,
-                        error = %e,
-                        "build_override_entries: YAML→JSON config conversion failed",
-                    );
-                    return Vec::new();
-                },
-            };
-            merged_config.config = Some(cfg_json);
-        }
-
+        // base config.
         let kind = merged_config.kind.clone();
         // The registry lock is released before `create_with` runs. It is
         // host-supplied code and may re-enter the engine; taking the write side
@@ -16106,7 +16234,11 @@ routes:
         assert!(!entries.is_empty(), "dispatch-plan override runs");
 
         let blocks = seen.lock().unwrap().clone();
-        assert_eq!(blocks.len(), 3, "base and both override paths ran");
+        assert_eq!(
+            blocks.len(),
+            4,
+            "base, the load-time override check and both override paths ran"
+        );
         assert!(
             blocks.iter().all(|block| {
                 block
@@ -16115,7 +16247,7 @@ routes:
                     .and_then(serde_yaml::Value::as_str)
                     == Some("memory")
             }),
-            "both override paths receive the YAML session store"
+            "the load-time check and both override paths receive the YAML session store"
         );
 
         mgr.load_config(PolicyConfig::default())
@@ -17353,7 +17485,7 @@ routes:
     authentication:
       - name: corp-jwt
         config:
-          reject: true
+          fail_init: true
       - when: "exists(http.request_headers['x-workload-token'])"
         do: [workload]
 "#;
@@ -17377,7 +17509,7 @@ routes:
         );
     }
 
-    /// A route whose `authentication:` override the factory refuses, beside
+    /// A route whose `authentication:` override fails to initialize, beside
     /// one that runs the plugin as declared.
     const UNBUILDABLE_OVERRIDE_YAML: &str = r#"
 engine_settings:
@@ -17393,13 +17525,66 @@ routes:
     authentication:
       - name: corp-jwt
         config:
-          reject: true
+          fail_init: true
   - tool: read_records
     authentication: [corp-jwt]
 "#;
 
+    #[tokio::test]
+    async fn an_authentication_override_the_factory_rejects_fails_the_load() {
+        let plain = UNBUILDABLE_OVERRIDE_YAML.replace("fail_init: true", "reject: true");
+        let in_a_when_step = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+global:
+  authentication:
+    - when: "exists(http.request_headers['x-token'])"
+      do:
+        - name: corp-jwt
+          config:
+            reject: true
+"#;
+        let not_a_mapping = UNBUILDABLE_OVERRIDE_YAML
+            .replace("config:\n          fail_init: true", "config: [reject]");
+        for (yaml, expected) in [
+            (plain.as_str(), "rejects the step's `config:` override"),
+            (in_a_when_step, "rejects the step's `config:` override"),
+            (not_a_mapping.as_str(), "must be a mapping"),
+        ] {
+            register_fixture_hooks();
+            let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut factories = PluginFactoryRegistry::new();
+            factories.register(
+                "test/reject",
+                Box::new(RejectingFactory(Arc::clone(&ledger))),
+            );
+            let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+            let Err(e) = PolicyEngine::from_config(parsed.clone(), &factories) else {
+                panic!("an override the factory refuses must fail the load:\n{yaml}")
+            };
+            assert!(e.to_string().contains(expected), "{e}");
+
+            let engine = PolicyEngine::default();
+            engine.register_factory(
+                "test/reject",
+                Box::new(RejectingFactory(Arc::clone(&ledger))),
+            );
+            let Err(e) = engine.load_config(parsed) else {
+                panic!("a reload must refuse the override too:\n{yaml}")
+            };
+            assert!(e.to_string().contains(expected), "{e}");
+        }
+    }
+
     /// A [`RecordingFactory`] that refuses any config carrying `reject: true`,
-    /// as a factory refuses an override it cannot build.
+    /// as a factory refuses an override it cannot build, and builds a plugin
+    /// whose initialization fails for one carrying `fail_init: true`.
     struct RejectingFactory(Ledger);
 
     impl crate::factory::PluginFactory for RejectingFactory {
@@ -17407,18 +17592,48 @@ routes:
             &self,
             config: &PluginConfig,
         ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
-            let rejects = config
-                .config
-                .as_ref()
-                .and_then(|c| c.get("reject"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if rejects {
+            let flag = |key: &str| {
+                config
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.get(key))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            if flag("reject") {
                 return Err(Box::new(PluginError::Config {
                     message: "the override config is rejected".to_owned(),
                 }));
             }
-            RecordingFactory(Arc::clone(&self.0)).create(config)
+            let mut instance = RecordingFactory(Arc::clone(&self.0)).create(config)?;
+            if flag("fail_init") {
+                instance.plugin = Arc::new(FailsToInitialize {
+                    cfg: config.clone(),
+                });
+            }
+            Ok(instance)
+        }
+    }
+
+    /// A plugin whose initialization always fails.
+    struct FailsToInitialize {
+        cfg: PluginConfig,
+    }
+
+    #[async_trait]
+    impl Plugin for FailsToInitialize {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+
+        async fn initialize(&self) -> Result<(), Box<PluginError>> {
+            Err(Box::new(PluginError::Config {
+                message: "initialization fails".to_owned(),
+            }))
+        }
+
+        async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+            Ok(())
         }
     }
 

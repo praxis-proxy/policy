@@ -93,6 +93,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `authentication_override_unavailable` names the route and resolver. The
   config still loads, and a failed build is retried with backoff. A build
   that outlasts `plugin_timeout` now denies too.
+- **The JWT resolver refuses a lenient `on_error`, and overrides are checked
+  at load.** `identity/jwt` was the only bundled identity resolver that loaded
+  with `on_error: ignore` or `disable`. Under `ignore` a resolver error,
+  timeout or panic let the request on without checking its token. Under
+  `disable` the first one turned the resolver off for every later request
+  until reload. It now refuses any `on_error` but `fail` at load, as the
+  others do. An `authentication:` step's `config:` override, in a plain step,
+  a `when:` step or a branch, is now checked by the plugin's factory at load
+  and fails the load if the factory refuses it, if it is not a mapping, or if
+  the instance serves no `identity.resolve`. A request still builds the
+  override and denies with `auth.resolver_unavailable` while its
+  initialization fails. A route's `plugins:` override has its `config:` and
+  `on_error:` checked by the plugin's factory at load too, so an
+  `on_error`-only override, which runs without a factory call, can no longer
+  set a value the factory refuses. An unknown `on_error` now fails the load
+  instead of being dropped. The docs now say that `disable`
+  lasts until reload. Adds `PolicyEngine::validate_route_override`.
 
 ## [0.9.0] - 2026-12-17
 

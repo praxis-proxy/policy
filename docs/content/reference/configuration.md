@@ -94,7 +94,13 @@ covering every entity route.
 
 `plugins:` changes shape by mode. Under `dispatch: policy` it is a map
 of per-plugin overrides. The list form, which activated a chain, is a
-load error; invoke a plugin with `run(name)` instead.
+load error; invoke a plugin with `run(name)` instead. An override's
+`config:` and `on_error:` are checked by the plugin's factory at load, as the
+plugin's own entry is, so a value the factory refuses fails the load. An
+`on_error` other than `fail`, `ignore` or `disable` fails it too. A
+`capabilities:` override is not part of that check; see
+[Reading a secret from a plugin](#reading-a-secret-from-a-plugin) for
+when narrowing one fails.
 
 ## Plugins
 
@@ -107,7 +113,7 @@ it may see.
 | `kind` | which implementation, for example `identity/jwt` |
 | `hooks` | the hook points it registers on |
 | `mode` | `sequential` (default), `transform`, `audit`, `concurrent`, `fire_and_forget`, or `disabled`; see [Execution modes](../concepts/pipeline.md#execution-modes) |
-| `on_error` | `fail` (default), `ignore`, or `disable` |
+| `on_error` | `fail` (default), `ignore`, or `disable`; `disable` turns the plugin off after its first failure until the config is reloaded, see [Execution modes](../concepts/pipeline.md#execution-modes) |
 | `capabilities` | declared context access, see [Extensions](../concepts/extensions.md) |
 | `config` | plugin-specific settings |
 

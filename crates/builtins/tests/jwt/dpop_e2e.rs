@@ -42,7 +42,7 @@ use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
-use praxis_policy_core::plugin::{PluginConfig, PluginMode};
+use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use serde_json::{Value, json};
 #[cfg(feature = "valkey")]
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -1173,7 +1173,11 @@ async fn a_route_override_reuses_the_gates_proof_through_a_shared_guard() {
         "the route's instance must reuse the gate's verification: {:?}",
         tool.violation
     );
-    assert_eq!(built.load(Ordering::SeqCst), 2, "base and route instances");
+    assert_eq!(
+        built.load(Ordering::SeqCst),
+        3,
+        "base and route instances, and the route override's load-time check"
+    );
     assert_eq!(guard.calls(), 1, "the shared guard consumed the proof once");
     let fresh = resolve_at(&engine, &token, &once, ENTITY_TOOL, "get_weather", None).await;
     assert_eq!(
@@ -1316,6 +1320,25 @@ fn a_resolver_in_a_mode_that_cannot_refuse_fails_at_load() {
     let mut cfg = required();
     cfg.mode = PluginMode::Sequential;
     JwtIdentityResolver::new(cfg).expect("sequential loads and keeps the record");
+}
+
+/// `ignore` would admit a request whose token was never checked when the
+/// resolver errors, times out or panics, and `disable` would do so for every
+/// later request too. Like every other identity resolver, only `fail` loads.
+#[test]
+fn a_resolver_with_a_lenient_on_error_fails_at_load() {
+    for on_error in [OnError::Ignore, OnError::Disable] {
+        for mut cfg in [required(), plugin_config(json!({}))] {
+            cfg.on_error = on_error;
+            let Err(e) = JwtIdentityResolver::new(cfg) else {
+                panic!("on_error {on_error} must not load")
+            };
+            assert!(e.to_string().contains("on_error: fail"), "{e}");
+        }
+    }
+    let mut cfg = required();
+    cfg.on_error = OnError::Fail;
+    JwtIdentityResolver::new(cfg).expect("on_error: fail loads");
 }
 
 // -----------------------------------------------------------------------------

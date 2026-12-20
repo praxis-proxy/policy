@@ -1067,6 +1067,7 @@ impl ConfigVisitor for AplConfigVisitor {
             )?;
         }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
+        validate_plugin_overrides("global", &compiled, mgr)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1480,6 +1481,7 @@ impl AplConfigVisitor {
             if idx == 0 {
                 warn_unreferenced_plugin_overrides(&effective);
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
+                validate_plugin_overrides(&route_key, &effective, mgr)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -2047,6 +2049,37 @@ fn validate_secret_narrowing(
                  on this route will fail",
             );
         }
+    }
+    Ok(())
+}
+
+/// Refuse a route `plugins:` override whose `config` or `on_error` the
+/// plugin's factory would refuse, or one with an unknown `on_error`. An
+/// `on_error`-only override runs the shared instance without a factory call,
+/// so without this it could set a value the plugin's own entry may not.
+fn validate_plugin_overrides(
+    location: &str,
+    route: &CompiledRoute,
+    engine: &PolicyEngine,
+) -> Result<(), VisitorError> {
+    let mut names: Vec<&String> = route.plugin_overrides.keys().collect();
+    names.sort_unstable();
+    for name in names {
+        let Some(plugin_override) = route.plugin_overrides.get(name) else {
+            continue;
+        };
+        let on_error = match plugin_override.on_error.as_deref() {
+            None => None,
+            Some(value) => Some(crate::dispatch_plan::parse_on_error(value).ok_or_else(|| {
+                format!(
+                    "{location}: the `plugins:` override of `{name}` sets unknown `on_error: \
+                     {value}`; use `fail`, `ignore` or `disable`"
+                )
+            })?),
+        };
+        engine
+            .validate_route_override(name, plugin_override.config.as_ref(), on_error)
+            .map_err(|e| format!("{location}: the `plugins:` override of `{name}`: {e}"))?;
     }
     Ok(())
 }

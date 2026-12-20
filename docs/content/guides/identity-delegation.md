@@ -43,6 +43,12 @@ Each resolver reads from one wire location — header, cookie, or query
 parameter — named in the `credential:` block. See
 [Configuration — Credential location](../reference/configuration.md#credential-location).
 
+Every bundled identity resolver, `identity/jwt` included, runs with
+`mode: sequential` and `on_error: fail`, and refuses any other `on_error` at
+load. Under `ignore` a resolver that errors, panics or times out would let
+the request on without checking its credential, and under `disable` it would
+stop resolving for every later request until the next reload.
+
 > **Delegation and non-header credentials.** Delegated tokens are
 > attached to the upstream call as HTTP headers (Bearer tokens). When
 > the inbound credential came from a cookie or query parameter, the
@@ -297,16 +303,22 @@ an unused branch's override does not wait for the others. A failed build
 denies the request and is retried after one second, then after a backoff
 that doubles up to 30 seconds.
 
-A plain step's `config:` override, in any `authentication:` list, is built
-the same way, the first time a request on the route runs it. While it cannot
-be built, because the factory rejects the merged config, the instance has no
-`identity.resolve` handler, or its initialization fails or outlasts
-`plugin_timeout`, every request that runs it is denied with
-`auth.resolver_unavailable`. The plugin never runs with its own `config:` in
-the override's place, since the override is usually the narrower one, such as
-a stricter audience. Each failed build raises alarm
-`authentication_override_unavailable`, naming the route and the resolver. The
-config still loads, and routes without the override keep serving.
+Every `config:` override in an `authentication:` list, in a plain step, a
+`when:` step or a branch, is checked at load: it must be a mapping, the
+plugin's factory must accept the merged config, and the instance must serve
+`identity.resolve`. An override that fails any of these fails the load, as
+the plugin's own entry would. The instance built for the check is dropped
+without being initialized.
+
+A plain step's `config:` override is then built the same way as a branch's,
+the first time a request on the route runs it. While it cannot be built,
+because its initialization fails or outlasts `plugin_timeout`, every request
+that runs it is denied with `auth.resolver_unavailable`. The plugin never
+runs with its own `config:` in the override's place, since the override is
+usually the narrower one, such as a stricter audience. Each failed build
+raises alarm `authentication_override_unavailable`, naming the route and the
+resolver. The config still loads, and routes without the override keep
+serving.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and

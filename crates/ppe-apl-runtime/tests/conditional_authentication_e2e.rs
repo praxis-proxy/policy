@@ -64,6 +64,7 @@ impl Plugin for ScriptedResolver {
 
     /// With `config.init` set, records `init <name>` in the ledger. `init:
     /// pending` never finishes, and `init: flaky` fails during an [`OUTAGE`].
+    /// `init: broken` always fails, and records nothing.
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
         let Some(init) = self
             .cfg
@@ -74,6 +75,11 @@ impl Plugin for ScriptedResolver {
         else {
             return Ok(());
         };
+        if init == "broken" {
+            return Err(Box::new(CoreError::Config {
+                message: "the scripted resolver cannot start".to_owned(),
+            }));
+        }
         self.ledger
             .lock()
             .unwrap()
@@ -166,7 +172,7 @@ impl AnyHookHandler for FailingResolver {
 
 /// Builds a [`ScriptedResolver`]. `outcome: error` serves a
 /// [`FailingResolver`], `outcome: unbound` serves no handler at all, and
-/// `reject: true` is a config the factory refuses.
+/// `reject: true` is a config the factory refuses, which fails the load.
 struct ScriptedFactory(Ledger);
 
 impl PluginFactory for ScriptedFactory {
@@ -951,11 +957,28 @@ async fn a_chosen_branch_whose_resolver_is_disabled_is_denied() {
 #[tokio::test]
 async fn a_chosen_branch_whose_override_cannot_be_built_is_denied() {
     the_keyed_branch_is_unavailable(
-        "{ name: header-key, config: { reject: true } }",
+        "{ name: header-key, config: { init: broken } }",
         "the `config:` override of resolver `header-key` could not be built",
         &[],
     )
     .await;
+}
+
+/// A factory that refuses an override is not left to a request to find out.
+#[test]
+fn an_override_the_factory_refuses_fails_the_load() {
+    let rejected = "{ name: header-key, config: { reject: true } }";
+    for entries in [
+        keyed_or_fallback(rejected),
+        keyed_when_then_fallback(rejected),
+    ] {
+        let error = load_error(&entries);
+        assert!(
+            error.contains("rejects the step's `config:` override")
+                && error.contains("refuses `reject: true`"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -993,7 +1016,7 @@ fn keyed_when_then_fallback(resolver: &str) -> String {
 #[tokio::test]
 async fn a_matching_when_step_whose_override_cannot_be_built_is_denied() {
     let (mgr, ledger) = engine(&keyed_when_then_fallback(
-        "{ name: header-key, config: { reject: true } }",
+        "{ name: header-key, config: { init: broken } }",
     ))
     .await;
 

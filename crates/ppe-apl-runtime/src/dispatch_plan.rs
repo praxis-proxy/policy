@@ -349,7 +349,7 @@ fn capabilities_override(route: &CompiledRoute, name: &str) -> Option<HashSet<St
     Some(declared.iter().cloned().collect())
 }
 
-fn parse_on_error(s: &str) -> Option<OnError> {
+pub(crate) fn parse_on_error(s: &str) -> Option<OnError> {
     match s.to_ascii_lowercase().as_str() {
         "fail" => Some(OnError::Fail),
         "ignore" => Some(OnError::Ignore),
