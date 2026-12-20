@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -85,6 +86,18 @@ pub trait SessionStore: Send + Sync {
         session_id: &str,
         labels: &[String],
     ) -> Result<(), SessionStoreError>;
+
+    /// [`Self::append_labels`] for a session owned by `owner`, an opaque id
+    /// of its subject (the runtime passes a hash). A store may count sessions
+    /// per owner to cap them. The default ignores the owner.
+    async fn append_owned_labels(
+        &self,
+        _owner: &str,
+        session_id: &str,
+        labels: &[String],
+    ) -> Result<(), SessionStoreError> {
+        self.append_labels(session_id, labels).await
+    }
 }
 
 /// Factory the visitor consults when it encounters a
@@ -120,22 +133,40 @@ pub trait SessionStoreFactory: Send + Sync {
 /// Default cap on the sessions a [`MemorySessionStore`] holds.
 pub const DEFAULT_MAX_SESSIONS: usize = 100_000;
 
+/// Default cap on the sessions one subject holds in a [`MemorySessionStore`],
+/// so about 100 subjects are needed to fill [`DEFAULT_MAX_SESSIONS`].
+pub const DEFAULT_MAX_SESSIONS_PER_SUBJECT: usize = 1_000;
+
+/// Least time between two warnings that one cap of a memory store refused a
+/// new session.
+const CAPACITY_WARNING_INTERVAL: Duration = Duration::from_secs(60); // 1 minute
+
+/// The `kind:` of the built-in memory store factory.
+const MEMORY_KIND: &str = "memory";
+
 /// In-process `SessionStore` backed by a `HashMap` of `HashSet`s. Suitable
 /// for tests, single-process deployments, and as the default when no
 /// distributed store is configured. Cloning the store via `Arc` shares
 /// state across all consumers.
 ///
-/// Holds at most `max_sessions` sessions and never evicts or expires one,
-/// since either would drop a live session's taint. Past the cap,
-/// `append_labels` for a new session returns
-/// [`SessionStoreError::CapacityExceeded`]; existing sessions keep working.
+/// Holds at most `max_sessions` sessions, and at most
+/// `max_sessions_per_subject` for one owner passed to
+/// [`SessionStore::append_owned_labels`]. It never evicts or expires a
+/// session, since either would drop a live session's taint. Past a cap, a
+/// new session's first append returns [`SessionStoreError::CapacityExceeded`];
+/// existing sessions keep working. A refusal logs a warning with alarm
+/// `session_store_capacity_exceeded`, naming the cap and its limit, at most
+/// once a minute per cap. [`SessionStore::append_labels`] names no
+/// owner, so only the global cap applies to it.
 pub struct MemorySessionStore {
     /// `RwLock` because reads (`load_labels` at request start) outnumber
     /// writes (append at request end) in steady state — and lock
     /// contention is bounded by the per-session level of concurrency,
-    /// not request volume.
-    inner: RwLock<HashMap<String, HashSet<String>>>,
+    /// not request volume. Behind an `Arc` so a config reload can apply new
+    /// limits to the same sessions.
+    inner: Arc<RwLock<MemoryState>>,
     max_sessions: usize,
+    max_sessions_per_subject: usize,
 }
 
 impl Default for MemorySessionStore {
@@ -146,16 +177,24 @@ impl Default for MemorySessionStore {
 
 impl MemorySessionStore {
     /// A new store with nothing stored yet, capped at
-    /// [`DEFAULT_MAX_SESSIONS`].
+    /// [`DEFAULT_MAX_SESSIONS`] and [`DEFAULT_MAX_SESSIONS_PER_SUBJECT`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A new store holding at most `max_sessions` sessions.
+    /// A new store holding at most `max_sessions` sessions, and
+    /// [`DEFAULT_MAX_SESSIONS_PER_SUBJECT`] per subject.
     pub fn with_capacity(max_sessions: usize) -> Self {
+        Self::with_limits(max_sessions, DEFAULT_MAX_SESSIONS_PER_SUBJECT)
+    }
+
+    /// A new store holding at most `max_sessions` sessions, and at most
+    /// `max_sessions_per_subject` for one subject.
+    pub fn with_limits(max_sessions: usize, max_sessions_per_subject: usize) -> Self {
         Self {
-            inner: RwLock::new(HashMap::new()),
+            inner: Arc::default(),
             max_sessions,
+            max_sessions_per_subject,
         }
     }
 
@@ -166,7 +205,50 @@ impl MemorySessionStore {
         self.inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
             .clone()
+    }
+
+    /// Union `labels` into the session, first checking the caps when the
+    /// session is new.
+    fn append(
+        &self,
+        owner: Option<&str>,
+        session_id: &str,
+        labels: &[String],
+    ) -> Result<(), SessionStoreError> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let w = &mut *guard;
+        if !w.sessions.contains_key(session_id) {
+            if w.sessions.len() >= self.max_sessions {
+                w.global_refusals
+                    .refused(Instant::now(), "global", self.max_sessions);
+                return Err(SessionStoreError::CapacityExceeded);
+            }
+            if let Some(owner) = owner {
+                let held = w.sessions_per_owner.entry(owner.to_owned()).or_default();
+                if *held >= self.max_sessions_per_subject {
+                    w.subject_refusals.refused(
+                        Instant::now(),
+                        "per_subject",
+                        self.max_sessions_per_subject,
+                    );
+                    return Err(SessionStoreError::CapacityExceeded);
+                }
+                *held = held.saturating_add(1);
+            }
+        }
+        let entry = w.sessions.entry(session_id.to_owned()).or_default();
+        for l in labels {
+            entry.insert(l.clone());
+        }
+        Ok(())
     }
 }
 
@@ -177,7 +259,8 @@ impl SessionStore for MemorySessionStore {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(r.get(session_id)
+        Ok(r.sessions
+            .get(session_id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default())
     }
@@ -187,22 +270,152 @@ impl SessionStore for MemorySessionStore {
         session_id: &str,
         labels: &[String],
     ) -> Result<(), SessionStoreError> {
-        if labels.is_empty() {
-            return Ok(());
-        }
-        let mut w = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !w.contains_key(session_id) && w.len() >= self.max_sessions {
-            return Err(SessionStoreError::CapacityExceeded);
-        }
-        let entry = w.entry(session_id.to_owned()).or_default();
-        for l in labels {
-            entry.insert(l.clone());
-        }
-        Ok(())
+        self.append(None, session_id, labels)
     }
+
+    async fn append_owned_labels(
+        &self,
+        owner: &str,
+        session_id: &str,
+        labels: &[String],
+    ) -> Result<(), SessionStoreError> {
+        self.append(Some(owner), session_id, labels)
+    }
+}
+
+/// Sessions and per-owner counts of a [`MemorySessionStore`]. An owner is
+/// counted only once it holds a session, so this map is no larger than the
+/// sessions map.
+#[derive(Default)]
+struct MemoryState {
+    sessions: HashMap<String, HashSet<String>>,
+    sessions_per_owner: HashMap<String, usize>,
+    global_refusals: CapacityRefusals,
+    subject_refusals: CapacityRefusals,
+}
+
+/// Refusals by one cap of a [`MemorySessionStore`], warned about at most once
+/// per [`CAPACITY_WARNING_INTERVAL`] so a client retrying in a loop cannot
+/// flood the log. The warning names neither the session nor the subject.
+#[derive(Default)]
+struct CapacityRefusals {
+    last_warning: Option<Instant>,
+    unreported: u64,
+}
+
+impl CapacityRefusals {
+    /// Count a refusal at `now` and warn when the interval has passed.
+    fn refused(&mut self, now: Instant, cap: &'static str, limit: usize) {
+        if let Some(refusals) = self.due(now) {
+            tracing::warn!(
+                alarm = "session_store_capacity_exceeded",
+                cap,
+                limit,
+                refusals,
+                "memory session store refused a new session at its cap"
+            );
+        }
+    }
+
+    /// Count a refusal at `now`; the refusals since the last warning when a
+    /// warning is due.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        self.unreported = self.unreported.saturating_add(1);
+        if self
+            .last_warning
+            .is_some_and(|at| now.saturating_duration_since(at) < CAPACITY_WARNING_INTERVAL)
+        {
+            return None;
+        }
+        self.last_warning = Some(now);
+        Some(std::mem::take(&mut self.unreported))
+    }
+}
+
+/// Builds `global.session_store: { kind: memory }`. Every store it builds
+/// shares one set of sessions, so a reload that keeps `kind: memory` keeps
+/// the labels and applies only the new limits. Registered on every
+/// [`crate::AplConfigVisitor`]; a host factory of the same kind replaces it.
+#[derive(Default)]
+pub(crate) struct MemorySessionStoreFactory {
+    state: Arc<RwLock<MemoryState>>,
+}
+
+impl SessionStoreFactory for MemorySessionStoreFactory {
+    fn kind(&self) -> &str {
+        MEMORY_KIND
+    }
+
+    fn build(
+        &self,
+        config: &serde_yaml::Value,
+    ) -> Result<Arc<dyn SessionStore>, Box<dyn std::error::Error + Send + Sync>> {
+        let MemoryStoreConfig {
+            max_sessions,
+            max_sessions_per_subject,
+        } = MemoryStoreConfig::from_value(config)?;
+        Ok(Arc::new(MemorySessionStore {
+            inner: Arc::clone(&self.state),
+            max_sessions,
+            max_sessions_per_subject,
+        }))
+    }
+}
+
+/// Limits of a `kind: memory` block. `max_sessions_per_subject` defaults
+/// to the smaller of [`DEFAULT_MAX_SESSIONS_PER_SUBJECT`] and
+/// `max_sessions`.
+struct MemoryStoreConfig {
+    max_sessions: usize,
+    max_sessions_per_subject: usize,
+}
+
+impl MemoryStoreConfig {
+    /// Parse and validate the block. Unknown keys are refused, so a
+    /// misspelled limit cannot silently fall back to its default.
+    fn from_value(config: &serde_yaml::Value) -> Result<Self, String> {
+        let mut max_sessions = DEFAULT_MAX_SESSIONS;
+        let mut max_sessions_per_subject = None;
+        for (key, value) in config.as_mapping().into_iter().flatten() {
+            match key.as_str() {
+                Some("kind") => {},
+                Some(field @ "max_sessions") => max_sessions = positive(field, value)?,
+                Some(field @ "max_sessions_per_subject") => {
+                    max_sessions_per_subject = Some(positive(field, value)?);
+                },
+                other => {
+                    let name = other.map_or_else(|| format!("{key:?}"), str::to_owned);
+                    return Err(format!(
+                        "unknown field `{name}`, expected `max_sessions` or \
+                         `max_sessions_per_subject`"
+                    ));
+                },
+            }
+        }
+        let max_sessions_per_subject = match max_sessions_per_subject {
+            None => DEFAULT_MAX_SESSIONS_PER_SUBJECT.min(max_sessions),
+            Some(n) if n <= max_sessions => n,
+            Some(n) => {
+                return Err(format!(
+                    "max_sessions_per_subject ({n}) must not exceed max_sessions \
+                     ({max_sessions})"
+                ));
+            },
+        };
+        Ok(Self {
+            max_sessions,
+            max_sessions_per_subject,
+        })
+    }
+}
+
+/// Read `value` as an integer of at least 1.
+fn positive(field: &str, value: &serde_yaml::Value) -> Result<usize, String> {
+    value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| format!("{field} must be an integer of at least 1"))
 }
 
 #[cfg(test)]
@@ -246,6 +459,152 @@ mod tests {
         let mut labels = store.load_labels("a").await.unwrap();
         labels.sort();
         assert_eq!(labels, vec!["X".to_owned(), "Z".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_subject_at_its_quota_is_refused_while_another_starts_a_session() {
+        let store = MemorySessionStore::with_limits(10, 1);
+        let label = ["X".to_owned()];
+        store
+            .append_owned_labels("alice", "a1", &label)
+            .await
+            .unwrap();
+
+        let err = store
+            .append_owned_labels("alice", "a2", &label)
+            .await
+            .expect_err("a second alice session is past her quota");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+
+        store
+            .append_owned_labels("bob", "b1", &label)
+            .await
+            .expect("another subject still starts a session");
+        store
+            .append_owned_labels("alice", "a1", &["Y".to_owned()])
+            .await
+            .expect("alice's existing session keeps taking labels");
+        assert_eq!(
+            store.snapshot().len(),
+            2,
+            "the refused session is not stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_append_with_no_owner_meets_only_the_global_cap() {
+        let store = MemorySessionStore::with_limits(2, 1);
+        store.append_labels("a", &["X".to_owned()]).await.unwrap();
+        store.append_labels("b", &["X".to_owned()]).await.unwrap();
+        let err = store
+            .append_labels("c", &["X".to_owned()])
+            .await
+            .expect_err("the global cap still applies");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_memory_store_keeps_its_sessions_and_takes_new_limits() {
+        let factory = MemorySessionStoreFactory::default();
+        let yaml = |extra: &str| -> serde_yaml::Value {
+            serde_yaml::from_str(&format!("kind: memory\n{extra}")).unwrap()
+        };
+        let first = factory.build(&yaml("")).unwrap();
+        first
+            .append_owned_labels("alice", "a1", &["secret".to_owned()])
+            .await
+            .unwrap();
+
+        let reloaded = factory
+            .build(&yaml("max_sessions: 5\nmax_sessions_per_subject: 1\n"))
+            .unwrap();
+        assert_eq!(
+            reloaded.load_labels("a1").await.unwrap(),
+            vec!["secret".to_owned()],
+            "a reload must not drop a session's taint"
+        );
+        let err = reloaded
+            .append_owned_labels("alice", "a2", &["X".to_owned()])
+            .await
+            .expect_err("the reloaded per-subject limit applies to counted sessions");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+    }
+
+    #[test]
+    fn memory_store_limits_default_and_validate() {
+        let parse =
+            |yaml: &str| MemoryStoreConfig::from_value(&serde_yaml::from_str(yaml).unwrap());
+        let cfg = parse("kind: memory").unwrap();
+        assert_eq!(cfg.max_sessions, DEFAULT_MAX_SESSIONS);
+        assert_eq!(
+            cfg.max_sessions_per_subject,
+            DEFAULT_MAX_SESSIONS_PER_SUBJECT
+        );
+        assert_eq!(
+            DEFAULT_MAX_SESSIONS_PER_SUBJECT, 1_000,
+            "about 100 subjects, not 10, must be needed to fill the global cap"
+        );
+
+        let cfg = parse("kind: memory\nmax_sessions: 7").unwrap();
+        assert_eq!(
+            cfg.max_sessions_per_subject, 7,
+            "the per-subject default never exceeds max_sessions"
+        );
+
+        for bad in [
+            "max_sessions: 0",
+            "max_sessions_per_subject: 0",
+            "max_sessions: 3\nmax_sessions_per_subject: 4",
+            "max_session: 3",
+        ] {
+            assert!(
+                parse(&format!("kind: memory\n{bad}")).is_err(),
+                "`{bad}` must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_default_store_refuses_a_subject_past_one_thousand_sessions() {
+        let store = MemorySessionStore::new();
+        let label = ["X".to_owned()];
+        for i in 0..DEFAULT_MAX_SESSIONS_PER_SUBJECT {
+            store
+                .append_owned_labels("alice", &format!("a{i}"), &label)
+                .await
+                .unwrap();
+        }
+        let err = store
+            .append_owned_labels("alice", "one-too-many", &label)
+            .await
+            .expect_err("the per-subject default must refuse the next new session");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+        store
+            .append_owned_labels("bob", "b0", &label)
+            .await
+            .expect("another subject keeps its own quota");
+    }
+
+    #[test]
+    fn capacity_warnings_are_rate_limited_and_count_refusals() {
+        let mut refusals = CapacityRefusals::default();
+        let start = Instant::now();
+        assert_eq!(refusals.due(start), Some(1), "the first refusal warns");
+        assert_eq!(
+            refusals.due(start),
+            None,
+            "a refusal within the interval is counted"
+        );
+        assert_eq!(
+            refusals.due(start + CAPACITY_WARNING_INTERVAL - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            refusals.due(start + CAPACITY_WARNING_INTERVAL),
+            Some(3),
+            "the next warning reports every refusal since the last one"
+        );
+        assert_eq!(refusals.due(start + CAPACITY_WARNING_INTERVAL), None);
     }
 
     #[tokio::test]

@@ -146,6 +146,9 @@ where
     /// (no claim, no header, no subject id) — hydration + persistence
     /// become no-ops in that case.
     session_id: Option<String>,
+    /// Owner of `session_id` (a hash of the subject), passed to the store
+    /// so it can cap sessions per subject.
+    session_owner: Option<String>,
     /// Pluggable session-scoped state backend. `Arc<dyn SessionStore>`
     /// rather than a generic so a single invoker type works for memory /
     /// Redis / future-distributed stores without monomorphization churn.
@@ -191,12 +194,17 @@ where
         // header → identity-derived → none). Snapshotted before
         // hydration so the lookup is independent of the COW write
         // that hydration performs.
+        let hash_failed = |error: praxis_policy_core::crypto::CryptoError| {
+            tracing::error!(alarm = "policy_crypto_failure", op = "session_id", %error);
+            SessionStoreError::Backend("session id hashing failed".to_owned())
+        };
         let session_id: Option<String> = crate::session_resolver::resolve_session(&extensions)
-            .map_err(|error| {
-                tracing::error!(alarm = "policy_crypto_failure", op = "session_id", %error);
-                SessionStoreError::Backend("session id hashing failed".to_owned())
-            })?
+            .map_err(hash_failed)?
             .map(|(sid, _src)| sid);
+        let session_owner = match session_id {
+            Some(_) => crate::session_resolver::session_owner(&extensions).map_err(hash_failed)?,
+            None => None,
+        };
 
         // Hydration: union the session's accumulated labels into the
         // request's security labels. Skipped when there's no session_id
@@ -222,6 +230,7 @@ where
             payload_modified: AtomicBool::new(false),
             plan,
             session_id,
+            session_owner,
             session_store,
             initial_labels,
             project_structured_metadata: true,
@@ -366,7 +375,14 @@ where
             .collect();
         drop(current); // release the lock before the await
         if !new_labels.is_empty() {
-            self.session_store.append_labels(sid, &new_labels).await?;
+            match &self.session_owner {
+                Some(owner) => {
+                    self.session_store
+                        .append_owned_labels(owner, sid, &new_labels)
+                        .await?;
+                },
+                None => self.session_store.append_labels(sid, &new_labels).await?,
+            }
         }
         Ok(())
     }

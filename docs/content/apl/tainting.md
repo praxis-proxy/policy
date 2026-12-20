@@ -61,12 +61,40 @@ around it by rewording the email.
 
 ## Persistence and isolation
 
-Session Taint labels live in a session store. The default is in-process memory,
-capped at 100,000 sessions (`MemorySessionStore::with_capacity` sets another
-cap). A full store never evicts or expires a session, since that would drop its
-taint: a request that would start a new session is denied with
-`session.capacity_exceeded`, and existing sessions keep working. The bundled
-`valkey` store persists labels across processes and restarts:
+Session Taint labels live in a session store. The default is in-process
+memory, capped at 100,000 sessions in all and 1,000 per subject. Session ids
+are client-chosen, so the per-subject cap keeps one subject minting fresh ids
+from taking every slot. Set both with `kind: memory`:
+
+```yaml
+global:
+  session_store:
+    kind: memory
+    max_sessions: 100000
+    max_sessions_per_subject: 1000
+```
+
+Each limit must be at least 1, the per-subject limit must not exceed
+`max_sessions`, and an unknown key fails the load. Without
+`max_sessions_per_subject`, it is 1,000 or `max_sessions`, whichever is
+smaller. Reloading config into the same engine keeps the stored labels while
+the block stays `kind: memory`; adding or removing the block switches to
+another store, which starts empty, as does a host that builds a new engine per
+reload.
+
+The memory store fails closed. It never evicts or expires a session, since that
+would drop its taint: when either cap is reached, a request that would start a
+new session is denied with `session.capacity_exceeded`, and existing sessions
+keep working. A refusal logs a warning with alarm
+`session_store_capacity_exceeded`, naming the cap (`global` or `per_subject`)
+and its limit but not the session or subject, at most once a minute per cap.
+A session takes a slot when its first label is stored. The
+per-subject cap counts by `security.subject.id`. Unauthenticated requests have
+no session, so they take no slot, but a subject id shared by many callers (a
+shared service account, say) shares one quota. Slots are freed only when the
+process restarts, so a long-running or multi-replica deployment should use the
+bundled `valkey` store with `ttl_seconds` set to the real session lifetime. It
+persists labels across processes and restarts:
 
 ```yaml
 global:

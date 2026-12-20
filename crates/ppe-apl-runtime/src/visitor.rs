@@ -110,7 +110,7 @@ use crate::message_projection::Projection;
 use crate::pdp_factory::PdpFactory;
 use crate::pdp_router::PdpRouter;
 use crate::route_handler::{AplRouteHandler, HookFamily, Phase};
-use crate::session_store::{SessionStore, SessionStoreFactory};
+use crate::session_store::{MemorySessionStoreFactory, SessionStore, SessionStoreFactory};
 
 /// Legacy alias for the tool-family pre hook. Kept exported for
 /// callers that wired against the v0 visitor constants — the
@@ -203,9 +203,10 @@ pub struct AplConfigVisitor {
     /// can set this to an empty set.
     base_capabilities: std::collections::HashSet<String>,
     /// Factories the visitor consults for a `global.session_store`
-    /// block. Keyed by the factory's `kind()`. Empty by default, in
-    /// which case the constructor-supplied store (typically
-    /// `MemorySessionStore`) stays active.
+    /// block. Keyed by the factory's `kind()`. Holds the built-in
+    /// `memory` factory by default; with no block, the
+    /// constructor-supplied store (typically `MemorySessionStore`) stays
+    /// active.
     session_store_factories: HashMap<String, Arc<dyn SessionStoreFactory>>,
 }
 
@@ -216,7 +217,7 @@ impl AplConfigVisitor {
         session_store: Arc<dyn SessionStore>,
         engine: Weak<PolicyEngine>,
     ) -> Self {
-        Self {
+        let mut visitor = Self {
             state: RwLock::new(VisitorState::default()),
             dispatch_cache,
             session_store: RwLock::new(session_store),
@@ -224,7 +225,9 @@ impl AplConfigVisitor {
             engine,
             base_capabilities: default_base_capabilities(),
             session_store_factories: HashMap::new(),
-        }
+        };
+        visitor.register_session_store_factory(Arc::new(MemorySessionStoreFactory::default()));
+        visitor
     }
 
     /// Register a code-supplied PDP resolver on the engine. The first

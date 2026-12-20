@@ -87,6 +87,9 @@ impl SessionSource {
 /// the encoding below.
 const SESSION_KEY_DOMAIN: &str = "praxis-policy/session-key/v2";
 
+/// Domain tag hashed ahead of a session owner id.
+const SESSION_OWNER_DOMAIN: &str = "praxis-policy/session-owner/v1";
+
 /// Hash one optional field: `0` when absent, else `1`, its byte length as a
 /// big-endian `u64`, then the bytes. No two field lists share an encoding.
 fn hash_field(hasher: &mut Sha256, field: Option<&str>) -> Result<(), CryptoError> {
@@ -205,6 +208,29 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
 
     // Tier 3: no session.
     Ok(None)
+}
+
+/// The owner of the request's session: the hex `sha256` of a domain tag and
+/// the subject id, which a store may count sessions under. `None` without a
+/// subject; every tier of [`resolve_session`] needs one, so a resolved
+/// session always has an owner. All tiers of one subject share it.
+///
+/// # Errors
+/// Returns an error if the selected SHA-256 provider cannot derive the id.
+pub(crate) fn session_owner(ext: &Extensions) -> Result<Option<String>, CryptoError> {
+    let Some(sub) = ext
+        .security
+        .as_deref()
+        .and_then(|s| s.subject.as_ref())
+        .and_then(|s| s.id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new()?;
+    hash_field(&mut hasher, Some(SESSION_OWNER_DOMAIN))?;
+    hash_field(&mut hasher, Some(sub))?;
+    let digest = hasher.finalize()?;
+    Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 #[cfg(test)]
@@ -733,6 +759,32 @@ mod tests {
         let (absent, _) = resolve_session(&mk(None)).unwrap();
         let (dash, _) = resolve_session(&mk(Some("-"))).unwrap();
         assert_ne!(absent, dash);
+    }
+
+    #[test]
+    fn every_session_of_one_subject_has_one_owner() {
+        let owner = |sid: &str, sub: &str| {
+            super::session_owner(&extensions_with_agent_and_subject(sid, sub))
+                .unwrap()
+                .expect("a subject owns its sessions")
+        };
+        assert_eq!(
+            owner("s1", "alice"),
+            owner("s2", "alice"),
+            "fresh session ids stay under one owner"
+        );
+        assert_ne!(owner("s1", "alice"), owner("s1", "bob"));
+        assert_ne!(
+            owner("s1", "alice"),
+            "alice",
+            "the owner is a hash, not the subject"
+        );
+        assert!(
+            super::session_owner(&Extensions::default())
+                .unwrap()
+                .is_none(),
+            "no subject, no owner"
+        );
     }
 
     #[test]

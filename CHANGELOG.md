@@ -282,6 +282,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   to survive. The store hashes keys again under `key_prefix`, so old and new
   keys cannot be told apart by name; set `ttl_seconds` to let the old ones
   expire.
+- **One subject can no longer fill the memory session store.** Session ids
+  are client-chosen, so one subject minting fresh ids could take all 100,000
+  `MemorySessionStore` slots and lock every other subject out of new
+  sessions. The store now also caps sessions per subject, 1,000 by default,
+  so about 100 subjects are needed to fill the global cap. A subject at its
+  quota is denied a new session with `session.capacity_exceeded`; other
+  subjects and existing sessions are unaffected. Each refusal is counted and
+  logged with alarm `session_store_capacity_exceeded`, naming the cap and its
+  limit, at most once a minute per cap. Both limits are now settable in YAML with
+  `global.session_store: { kind: memory, max_sessions, max_sessions_per_subject }`,
+  validated at load (each at least 1, the per-subject limit no larger than
+  `max_sessions`, unknown keys refused). Reloading config into the same
+  engine with `kind: memory` keeps the stored labels. `SessionStore` gains `append_owned_labels`, whose
+  default calls `append_labels`, so existing implementations still build;
+  `MemorySessionStore::with_limits` and `DEFAULT_MAX_SESSIONS_PER_SUBJECT`
+  are new.
 
 ### Documentation
 
