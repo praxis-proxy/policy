@@ -684,8 +684,6 @@ Keep PRs reviewable. The contribution rules are:
   `Cargo.toml`/`Cargo.lock`, tests, docs, examples, and
   benchmarks do not count toward the limit. Split larger
   changes into a stack of reviewable PRs.
-- **Description**: every PR must explain what it does
-  and why.
 - **Commit format**: subjects follow the conventional
   commit format above.
 - **DCO**: every commit carries a `Signed-off-by`
