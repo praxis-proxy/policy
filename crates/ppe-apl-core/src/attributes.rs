@@ -100,6 +100,11 @@ impl AttributeBag {
         self.attrs.insert(key.into(), value.into());
     }
 
+    /// Remove the value at `key`, returning it if present.
+    pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
+        self.attrs.remove(key)
+    }
+
     /// Merge all attributes from `other`, replacing keys already present.
     pub fn extend(&mut self, other: Self) {
         self.attrs.extend(other.attrs);

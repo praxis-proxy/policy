@@ -25,7 +25,9 @@
 //   4. Pulls the resulting `DelegationPayload` from the
 //      `PipelineResult`, applies it to the shared `Extensions` (via
 //      `apply_to_extensions`), and returns a `DelegationOutcome` with
-//      the granted_* fields extracted from the minted token.
+//      the granted_* fields extracted from the minted token. A result
+//      with no minted token is an error, and any outcome but a minted
+//      token sets `raw_credentials.delegation_unmet` for the host.
 //
 // # Shared extensions
 //
@@ -93,7 +95,24 @@ impl DelegationPluginInvoker {
 
 #[async_trait]
 impl DelegationInvoker for DelegationPluginInvoker {
+    /// Run one `delegate(...)` step. Any outcome but a minted credential
+    /// sets `raw_credentials.delegation_unmet`, so the host never forwards
+    /// the caller's credential in the delegated one's place.
     async fn delegate(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
+        let result = self.dispatch(step).await;
+        if !matches!(&result, Ok(outcome) if outcome.decision == Decision::Allow) {
+            let mut ext = self.extensions.lock().await;
+            let mut raw = ext.raw_credentials.as_deref().cloned().unwrap_or_default();
+            raw.delegation_unmet = true;
+            ext.raw_credentials = Some(Arc::new(raw));
+        }
+        result
+    }
+}
+
+impl DelegationPluginInvoker {
+    /// Dispatch `step` to its delegator. Allows only when it minted a token.
+    async fn dispatch(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
         // Resolve the plugin's token.delegate entry out of
         // `self.plan.delegation_entries`. Routes that don't reference this
         // plugin in `pre_invocation:` / `post_invocation:` at compile time
@@ -257,29 +276,28 @@ impl DelegationInvoker for DelegationPluginInvoker {
                 step.plugin_name,
             ))
         })?;
+        // A failure stepped over by a lenient `on_error`, or a delegator in a
+        // mode that drops its output, hands back the payload unchanged.
+        // Nothing was minted, so nothing may be granted or applied.
+        let Some(tok) = resolved.delegated_token.clone() else {
+            return Err(DelegationError::Dispatch(format!(
+                "plugin `{}` minted no credential",
+                step.plugin_name,
+            )));
+        };
 
         {
             let mut ext_lock = self.extensions.lock().await;
-            let merged = resolved.clone().apply_to_extensions(ext_lock.clone());
+            let merged = resolved.apply_to_extensions(ext_lock.clone());
             *ext_lock = merged;
         }
 
         // Extract granted_* for the evaluator to surface into the bag.
-        let (granted_permissions, granted_audience, granted_expires_at) =
-            match resolved.delegated_token {
-                Some(tok) => (
-                    tok.scopes,
-                    Some(tok.audience),
-                    Some(tok.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-                ),
-                None => (Vec::new(), None, None),
-            };
-
         Ok(DelegationOutcome {
             decision: Decision::Allow,
-            granted_permissions,
-            granted_audience,
-            granted_expires_at,
+            granted_permissions: tok.scopes,
+            granted_audience: Some(tok.audience),
+            granted_expires_at: Some(tok.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         })
     }
 }

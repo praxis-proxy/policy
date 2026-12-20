@@ -422,6 +422,7 @@ route:
         .as_ref()
         .expect("raw_credentials present");
     assert_eq!(raw.delegated_tokens.len(), 1, "one minted token");
+    assert!(!raw.delegation_unmet, "a minted token meets the delegation");
     let token = raw.delegated_tokens.values().next().unwrap();
     assert_eq!(token.audience, "workday-api");
     assert_eq!(token.scopes, vec!["read_compensation"]);
@@ -983,5 +984,246 @@ route:
     assert!(
         !obs.saw_inbound_token_for_user,
         "without read_inbound_credentials, inbound token must be hidden",
+    );
+}
+
+// ---------------------------------------------------------------------
+// Failed delegations: no grant facts without a credential
+// ---------------------------------------------------------------------
+
+/// A delegator whose handler panics, which the executor contains.
+struct PanickingDelegate {
+    cfg: PluginConfig,
+}
+
+#[async_trait]
+impl Plugin for PanickingDelegate {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<TokenDelegateHook> for PanickingDelegate {
+    async fn handle(
+        &self,
+        _payload: &DelegationPayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<DelegationPayload> {
+        panic!("simulated delegator failure");
+    }
+}
+
+/// Register a delegator whose handler panics under `on_error: ignore`,
+/// so the executor steps over the failure and returns the payload unchanged.
+async fn ignoring_failing_delegate(name: &str) -> Arc<PolicyEngine> {
+    let mut cfg = delegate_cfg(name);
+    cfg.on_error = OnError::Ignore;
+    let plugin = Arc::new(PanickingDelegate { cfg: cfg.clone() });
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_handler::<TokenDelegateHook, _>(plugin, cfg)
+        .expect("register delegate plugin");
+    mgr.initialize().await.expect("initialize");
+    mgr
+}
+
+/// Evaluate the policy's route for a request carrying a user bearer token.
+/// Returns the decision, the bag after evaluation, and the request's
+/// extensions as the host would receive them.
+async fn run_route(
+    mgr: &Arc<PolicyEngine>,
+    cfg: &praxis_policy_apl_core::test_util::TestPolicy,
+) -> (Decision, AttributeBag, Extensions) {
+    let cache = DispatchCache::new();
+    let route = &cfg.route;
+    let plan = cache.get_or_build(route, &cfg.plugins, mgr).await;
+    let session_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let invoker = Arc::new(
+        CmfPluginInvoker::for_request(
+            Arc::clone(mgr),
+            ext_with_bearer("eyJ.fake.user-jwt"),
+            praxis_policy_core::cmf::MessagePayload {
+                message: praxis_policy_core::cmf::Message::text(
+                    praxis_policy_core::cmf::enums::Role::User,
+                    "any",
+                ),
+            },
+            Arc::clone(&plan),
+            session_store,
+        )
+        .await
+        .expect("for_request"),
+    );
+    let delegations = Arc::new(DelegationPluginInvoker::new(
+        Arc::clone(mgr),
+        invoker.extensions_arc(),
+        invoker.plan_arc(),
+    ));
+    let mut bag = praxis_policy_apl_cmf::BagBuilder::new()
+        .with_extensions(&invoker.current_extensions().await)
+        .expect("selected SHA-256 backend is available")
+        .with_route_key(&route.route_key)
+        .build();
+    let mut payload = RoutePayload::new(serde_json::Value::Null);
+    let decision = evaluate_route(
+        route,
+        &mut bag,
+        &mut payload,
+        &(Arc::new(AllowPdp) as Arc<dyn praxis_policy_apl_core::PdpResolver>),
+        &(invoker.clone() as Arc<dyn praxis_policy_apl_core::PluginInvoker>),
+        &(delegations as Arc<dyn praxis_policy_apl_core::DelegationInvoker>),
+        &(Arc::new(praxis_policy_apl_core::NoopElicitationInvoker)
+            as Arc<dyn praxis_policy_apl_core::ElicitationInvoker>),
+    )
+    .await;
+    (decision.decision, bag, invoker.current_extensions().await)
+}
+
+fn minted_tokens(ext: &Extensions) -> usize {
+    ext.raw_credentials
+        .as_ref()
+        .map_or(0, |raw| raw.delegated_tokens.len())
+}
+
+/// Whether the host is told a delegation ran and minted nothing.
+fn delegation_unmet(ext: &Extensions) -> bool {
+    ext.raw_credentials
+        .as_ref()
+        .is_some_and(|raw| raw.delegation_unmet)
+}
+
+/// A delegator failure stepped over by plugin-level `on_error: ignore`
+/// mints nothing, so the step fails under its default `on_error: deny`.
+#[tokio::test]
+async fn ignored_delegator_failure_denies_the_step() {
+    let mgr = ignoring_failing_delegate("workday-oauth").await;
+    let yaml = r#"
+plugins:
+  - name: workday-oauth
+    kind: test
+    hooks: [token.delegate]
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(workday-oauth, target: workday)"
+      - "require(delegation.granted)"
+"#;
+    let cfg = compile_test_policy("any", yaml).expect("compile route YAML");
+    let (decision, bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert_eq!(minted_tokens(&ext), 0, "no token was minted");
+    assert!(
+        delegation_unmet(&ext),
+        "the host must learn delegation failed"
+    );
+    assert!(!bag.contains("delegation.granted"), "nothing was granted");
+    assert!(
+        matches!(decision, Decision::Deny { .. }),
+        "a delegation that minted nothing must deny, got {decision:?}"
+    );
+}
+
+/// Under step-level `on_error: continue`, an ignored delegator failure lets
+/// the route go on without `delegation.granted`.
+#[tokio::test]
+async fn ignored_delegator_failure_under_continue_grants_nothing() {
+    let mgr = ignoring_failing_delegate("workday-oauth").await;
+    let yaml = r#"
+plugins:
+  - name: workday-oauth
+    kind: test
+    hooks: [token.delegate]
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(workday-oauth, target: workday, on_error: continue)"
+"#;
+    let cfg = compile_test_policy("any", yaml).expect("compile route YAML");
+    let (decision, bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert_eq!(decision, Decision::Allow, "continue lets the route proceed");
+    assert_eq!(minted_tokens(&ext), 0, "no token was minted");
+    assert!(
+        delegation_unmet(&ext),
+        "the host must not forward the caller's credential in place of the missing one"
+    );
+    assert!(!bag.contains("delegation.granted"), "nothing was granted");
+}
+
+/// A failed delegation clears the grant facts an earlier one in the same
+/// phase left in the bag.
+#[tokio::test]
+async fn failed_delegation_clears_earlier_grant_facts() {
+    let ledger: Arc<Mutex<Vec<DelegateCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let workday = Arc::new(RecordingDelegate {
+        cfg: delegate_cfg("workday-oauth"),
+        ledger: Arc::clone(&ledger),
+        grant_scopes: Some(vec!["read_compensation".to_owned()]),
+        grant_audience: "workday-api".to_owned(),
+        deny_code: None,
+        observed_extensions: Arc::new(Mutex::new(None)),
+    });
+    let payroll = Arc::new(RecordingDelegate {
+        cfg: delegate_cfg("payroll-oauth"),
+        ledger: Arc::clone(&ledger),
+        grant_scopes: None,
+        grant_audience: String::new(),
+        deny_code: Some("idp.refused".to_owned()),
+        observed_extensions: Arc::new(Mutex::new(None)),
+    });
+    let yaml = r#"
+plugins:
+  - name: workday-oauth
+    kind: test
+    hooks: [token.delegate]
+  - name: payroll-oauth
+    kind: test
+    hooks: [token.delegate]
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(workday-oauth, target: workday-api, permissions: [read_compensation])"
+      - "delegate(payroll-oauth, target: payroll-api, on_error: continue)"
+      - "require(delegation.granted)"
+"#;
+    let (mgr, cfg, _cache) = build_setup(
+        "fanout",
+        yaml,
+        vec![
+            (
+                "workday-oauth".to_owned(),
+                workday,
+                delegate_cfg("workday-oauth"),
+            ),
+            (
+                "payroll-oauth".to_owned(),
+                payroll,
+                delegate_cfg("payroll-oauth"),
+            ),
+        ],
+    )
+    .await;
+    let (decision, bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert_eq!(ledger.lock().unwrap().len(), 2, "both delegators ran");
+    assert_eq!(minted_tokens(&ext), 1, "the first delegation's token stays");
+    assert!(
+        delegation_unmet(&ext),
+        "the second delegation minted nothing"
+    );
+    for key in [
+        "delegation.granted",
+        "delegation.granted.permissions",
+        "delegation.granted.audience",
+        "delegation.granted.expires_at",
+    ] {
+        assert!(
+            !bag.contains(key),
+            "`{key}` must not outlive the failed delegation"
+        );
+    }
+    assert!(
+        matches!(decision, Decision::Deny { .. }),
+        "the latest delegation failed, got {decision:?}"
     );
 }

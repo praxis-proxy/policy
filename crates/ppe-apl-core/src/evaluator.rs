@@ -473,9 +473,9 @@ fn looks_like_attribute_ref(s: &str) -> bool {
 ///   (reactions can override with their own deny, but cannot turn a deny
 ///   into an allow).
 /// - `Effect::Plugin` — invoke; Allow continues, Deny returns.
-/// - `Effect::Delegate` — mint downstream credential; writes
-///   `delegation.granted.*` keys back into the bag; deny-on-failure unless
-///   the step's `on_error` overrides.
+/// - `Effect::Delegate` — mint downstream credential; clears the previous
+///   `delegation.granted.*` keys and writes them back only when a credential
+///   was minted; deny-on-failure unless the step's `on_error` overrides.
 /// - `Effect::Taint` — record the label; never halts.
 /// - `Effect::FieldOp` — apply a pipe chain to `args.X` / `result.X`;
 ///   may set `args_modified` / `result_modified`.
@@ -887,66 +887,71 @@ async fn dispatch_effect(
         },
 
         Effect::Delegate(delegate_step) => {
-            match delegations.delegate(delegate_step).await {
-                Ok(outcome) => match &outcome.decision {
-                    Decision::Allow => {
-                        // Surface granted_* keys into the bag so
-                        // downstream rules in this same step list can
-                        // read them (`require(delegation.granted.permissions
-                        // contains "X")`, etc.).
-                        use crate::step::delegation_bag_keys as bk;
+            use crate::step::delegation_bag_keys as bk;
 
-                        bag.set(bk::GRANTED, AttributeValue::Bool(true));
-                        if !outcome.granted_permissions.is_empty() {
-                            let set: std::collections::HashSet<String> =
-                                outcome.granted_permissions.iter().cloned().collect();
-                            bag.set(bk::GRANTED_PERMISSIONS, AttributeValue::StringSet(set));
-                        }
-                        if let Some(aud) = &outcome.granted_audience {
+            // Grant facts describe the latest attempt only, so a failure
+            // never leaves an earlier attempt's facts behind.
+            for key in [
+                bk::GRANTED,
+                bk::GRANTED_PERMISSIONS,
+                bk::GRANTED_AUDIENCE,
+                bk::GRANTED_EXPIRES_AT,
+            ] {
+                bag.remove(key);
+            }
+            let failure = match delegations.delegate(delegate_step).await {
+                // An allow with no audience minted nothing: not a grant.
+                Ok(outcome) if outcome.decision == Decision::Allow => {
+                    match &outcome.granted_audience {
+                        Some(aud) => {
+                            // Surface granted_* keys into the bag so
+                            // downstream rules in this same step list can
+                            // read them (`require(delegation.granted.permissions
+                            // contains "X")`, etc.).
+                            bag.set(bk::GRANTED, AttributeValue::Bool(true));
+                            if !outcome.granted_permissions.is_empty() {
+                                let set: std::collections::HashSet<String> =
+                                    outcome.granted_permissions.iter().cloned().collect();
+                                bag.set(bk::GRANTED_PERMISSIONS, AttributeValue::StringSet(set));
+                            }
                             bag.set(bk::GRANTED_AUDIENCE, aud.clone());
-                        }
-                        if let Some(exp) = &outcome.granted_expires_at {
-                            bag.set(bk::GRANTED_EXPIRES_AT, exp.clone());
-                        }
-                        EffectOutcome::Continue
-                    },
-                    Decision::Deny { .. } => {
-                        // Apply the step's on_error policy. Default
-                        // ("deny") halts; "continue" lets the pipeline
-                        // keep going so subsequent rules can branch on
-                        // the absent `delegation.granted` flag.
-                        let on_error = delegate_step
-                            .on_error
-                            .as_deref()
-                            .unwrap_or("deny")
-                            .to_ascii_lowercase();
-                        if on_error == "continue" {
-                            EffectOutcome::Continue
-                        } else {
-                            EffectOutcome::Halt(outcome.decision)
-                        }
-                    },
-                },
-                Err(e) => {
-                    // Transport / lookup failure. on_error treats this
-                    // the same way as a plugin-side deny.
-                    let on_error = delegate_step
-                        .on_error
-                        .as_deref()
-                        .unwrap_or("deny")
-                        .to_ascii_lowercase();
-                    if on_error == "continue" {
-                        EffectOutcome::Continue
-                    } else {
-                        EffectOutcome::Halt(Decision::Deny {
+                            if let Some(exp) = &outcome.granted_expires_at {
+                                bag.set(bk::GRANTED_EXPIRES_AT, exp.clone());
+                            }
+                            return EffectOutcome::Continue;
+                        },
+                        None => Decision::Deny {
                             reason: Some(format!(
-                                "delegate `{}` error: {}",
-                                delegate_step.plugin_name, e
+                                "delegate `{}` produced no credential",
+                                delegate_step.plugin_name
                             )),
                             rule_source: delegate_step.source.clone(),
-                        })
+                        },
                     }
                 },
+                Ok(outcome) => outcome.decision,
+                // Transport / lookup failure. on_error treats this
+                // the same way as a plugin-side deny.
+                Err(e) => Decision::Deny {
+                    reason: Some(format!(
+                        "delegate `{}` error: {}",
+                        delegate_step.plugin_name, e
+                    )),
+                    rule_source: delegate_step.source.clone(),
+                },
+            };
+            // Apply the step's on_error policy. Default ("deny") halts;
+            // "continue" lets the pipeline keep going so subsequent rules
+            // can branch on the absent `delegation.granted` flag.
+            let on_error = delegate_step
+                .on_error
+                .as_deref()
+                .unwrap_or("deny")
+                .to_ascii_lowercase();
+            if on_error == "continue" {
+                EffectOutcome::Continue
+            } else {
+                EffectOutcome::Halt(failure)
             }
         },
 
@@ -2951,6 +2956,72 @@ mod tests {
             Decision::Allow,
             "a missing amount is not Unorderable"
         );
+    }
+
+    /// A delegation invoker that allows without minting a credential.
+    struct AllowsWithoutCredential;
+
+    #[async_trait::async_trait]
+    impl DelegationInvoker for AllowsWithoutCredential {
+        async fn delegate(
+            &self,
+            _step: &crate::step::DelegateStep,
+        ) -> Result<crate::step::DelegationOutcome, crate::step::DelegationError> {
+            Ok(crate::step::DelegationOutcome {
+                decision: Decision::Allow,
+                granted_permissions: vec!["read".into()],
+                granted_audience: None,
+                granted_expires_at: None,
+            })
+        }
+    }
+
+    /// An allow with no minted credential is a failed delegation: it grants
+    /// nothing, clears earlier grant facts, and follows the step's `on_error`.
+    #[tokio::test]
+    async fn delegate_allow_without_credential_grants_nothing() {
+        use crate::step::delegation_bag_keys as bk;
+
+        for (on_error, denies) in [(None, true), (Some("continue".to_owned()), false)] {
+            let mut bag = AttributeBag::new();
+            bag.set(bk::GRANTED, true);
+            bag.set(bk::GRANTED_AUDIENCE, "earlier-api");
+            let steps = vec![Effect::Delegate(crate::step::DelegateStep {
+                plugin_name: "idp".into(),
+                config_override: None,
+                on_error,
+                source: "delegate.test".into(),
+            })];
+            let decision = evaluate_effects(
+                &steps,
+                &mut bag,
+                &(Arc::new(FakePdp {
+                    decision: Decision::Allow,
+                }) as Arc<dyn PdpResolver>),
+                &null_plugins(),
+                &(Arc::new(AllowsWithoutCredential) as Arc<dyn DelegationInvoker>),
+                &noop_elicitations(),
+                crate::step::DispatchPhase::Pre,
+                &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+            )
+            .await
+            .decision;
+
+            assert_eq!(
+                matches!(decision, Decision::Deny { .. }),
+                denies,
+                "{decision:?}"
+            );
+            assert!(!bag.contains(bk::GRANTED), "no credential, no grant");
+            assert!(
+                !bag.contains(bk::GRANTED_AUDIENCE),
+                "earlier facts are cleared"
+            );
+            assert!(
+                !bag.contains(bk::GRANTED_PERMISSIONS),
+                "no credential, no permissions"
+            );
+        }
     }
 
     #[tokio::test]

@@ -19,6 +19,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **A failed delegation never grants.** A delegator registered with
+  `on_error: ignore` handed back its input unchanged when it failed, and the
+  runtime read that as a successful exchange: it set `delegation.granted` with
+  no minted credential, so `require(delegation.granted)` passed and the host
+  forwarded the caller's own credential. A grant fact from an earlier
+  `delegate` step also outlived a later step that failed under
+  `on_error: continue`. A `delegate` step now succeeds only when its delegator
+  mints a credential; anything else follows the step's `on_error`, which
+  denies by default. Each step clears the `delegation.granted*` attributes
+  before it runs. A step that mints nothing also sets the new
+  `RawCredentialsExtension::delegation_unmet`, so a host can strip or refuse
+  the caller's credential when delegation applied to the request but produced
+  none. See "When a delegation fails" in the identity and delegation guide.
 - **A `DPoP` proof is consumed once per process, not once per resolver
   instance.** `JwtIdentityFactory` gave every resolver it built its own
   in-memory replay store. A route `authentication:` step with its own

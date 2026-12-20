@@ -548,6 +548,17 @@ pub struct RawCredentialsExtension {
     /// strings. Token bytes remain excluded by `#[serde(skip)]`.
     #[serde(default, with = "delegated_tokens_as_pairs")]
     pub delegated_tokens: HashMap<DelegationKey, RawDelegatedToken>,
+
+    /// Whether a `delegate(...)` step ran for this request and minted no
+    /// credential: the delegator denied or failed, or a lenient `on_error`
+    /// stepped over its failure. Set by the delegation invoker and never
+    /// cleared within a request.
+    ///
+    /// A host that finds this set and `delegated_tokens` empty must not
+    /// forward the caller's inbound credential in the delegated one's place:
+    /// strip it or refuse the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_unmet: bool,
 }
 
 /// Serialize `delegated_tokens` as pairs so its structured keys work in JSON.
@@ -615,6 +626,21 @@ mod delegated_tokens_as_pairs {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_unmet_serializes_only_when_set() {
+        let raw = RawCredentialsExtension::default();
+        let json = serde_json::to_string(&raw).unwrap();
+        assert!(!json.contains("delegation_unmet"), "{json}");
+
+        let raw = RawCredentialsExtension {
+            delegation_unmet: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&raw).unwrap();
+        let back: RawCredentialsExtension = serde_json::from_str(&json).unwrap();
+        assert!(back.delegation_unmet, "{json}");
+    }
 
     #[test]
     fn raw_inbound_token_serializes_without_secret() {

@@ -959,7 +959,9 @@ pub trait DelegationInvoker: Send + Sync {
 /// `delegation.granted` flag is not set (absent → falsy).
 #[derive(Debug, Clone)]
 pub struct DelegationOutcome {
-    /// Whether the exchange was permitted.
+    /// Whether the exchange was permitted. An `Allow` with no
+    /// `granted_audience` minted nothing, so the evaluator treats it as a
+    /// failed delegation.
     pub decision: Decision,
     /// Permissions the `IdP` actually granted on the minted token. Empty
     /// when the call failed or the plugin returned no token.
@@ -1438,11 +1440,12 @@ pub mod delegation_bag_keys {
     pub const GRANTED_AUDIENCE: &str = "delegation.granted.audience";
     /// `String` — token expiry as RFC 3339.
     pub const GRANTED_EXPIRES_AT: &str = "delegation.granted.expires_at";
-    /// `Bool` — set to `true` after a successful `delegate(...)`
-    /// step. Lets policy branch on success without inspecting the
+    /// `Bool` — set to `true` after a `delegate(...)` step that minted a
+    /// credential. Lets policy branch on success without inspecting the
     /// `granted_permissions` set: `require(delegation.granted)`. Absent
     /// (i.e. evaluates to false) when no delegate step has run OR
-    /// when the most recent one denied.
+    /// when the most recent one minted nothing. Each step clears all
+    /// `delegation.granted*` keys before it runs.
     pub const GRANTED: &str = "delegation.granted";
 }
 

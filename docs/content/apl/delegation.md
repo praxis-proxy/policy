@@ -222,11 +222,16 @@ context:
 
 | Attribute | Meaning |
 |-----------|---------|
+| `delegation.granted` | True when the latest `delegate` step minted a credential. |
 | `delegation.granted.permissions` | Scopes the IdP actually granted on the minted token. |
 | `delegation.depth` | How many delegations deep this request is. |
 | `delegated` | True when the request is acting under a delegated credential. |
 | `delegation.origin_subject_id` | The original subject at the head of the chain. |
 | `delegation.actor_subject_id` | The acting subject for this hop. |
+
+A `delegate` step clears the `delegation.granted` attributes before it runs and
+sets them only when it mints a credential, so a failed step leaves none behind.
+See [When a delegation fails](../guides/identity-delegation.md#when-a-delegation-fails).
 
 These let policy reason about the chain itself, for example
 `require(!delegated)` to refuse delegated calls, `require(delegation.actor_subject_id == "agent-a")`
