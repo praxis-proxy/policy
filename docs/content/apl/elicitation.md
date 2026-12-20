@@ -71,9 +71,40 @@ While pending, the phase suspends rather than denies. The decision stays
 JSON-RPC `-32120` ("not complete — retry echoing this id"). The forward rule
 is one clause: *forward only when the decision is `Allow` and nothing is
 pending.* Expiry, channel error, a genuine denial, or a failed validation all
-fail closed (default `on_error: deny`).
+fail closed.
 
 ![The elicitation suspend-and-resume flow: an agent request hits require_approval, which opens a Keycloak CIBA backchannel and returns -32120 with an elicitation id; agent retries hit a non-blocking status check that keeps returning pending until the channel resolves; validate then verifies genuineness and scope over the live args, forwarding to the tool when approved and sufficient, and failing closed on denial, expiry, or invalid responses](../../images/apl_elicitation_flow.svg)
+
+### Failures and `on_error`
+
+`on_error` (default `deny`) covers channel failures. A dispatch that fails
+follows it. When the plugin checks or validates an approval, only a channel
+that cannot be reached follows it: `elicitation.no_transport`,
+`elicitation.egress_denied`, `elicitation.op_timeout` and
+`elicitation.op_unreachable`. Any other failure there, such as the OP
+rejecting the poll (`elicitation.op_rejected`) or a malformed OP answer
+(`elicitation.bad_response`), leaves the approval unproven and denies.
+With `on_error: continue`, a channel failure lets the call through without
+an approval.
+
+An approval that does not hold for this call always denies, whatever
+`on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
+these are verdicts on what the caller presented, not channel failures:
+
+| Code | Cause |
+|------|-------|
+| `elicitation.unknown_id` | The channel does not hold the id: invented, spent, or already expired from the store. |
+| `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
+| `elicitation.expired` | The approval expired before anyone answered. |
+| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
+| `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
+
+A genuine denial by the approver also always denies, with the step's rule
+source as the code. An elicitation plugin reports an id it does not hold
+with `elicitation.unknown_id` and a binding mismatch with
+`elicitation.binding_mismatch`, and an unreachable channel with one of the
+four channel codes above. On a check or validate, any other plugin
+violation denies.
 
 ## The CIBA channel plugin
 

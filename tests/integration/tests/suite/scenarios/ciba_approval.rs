@@ -122,7 +122,7 @@ async fn an_expired_approval_denies_the_adjustment() {
         secrets.extend(&planted(&call));
         let out = host.call(call).await;
         assert_eq!(out.denied_at, Some(Stage::Request));
-        assert_eq!(out.violation_code(), Some(APPROVAL_STEP));
+        assert_eq!(out.violation_code(), Some("elicitation.expired"));
         assert_eq!(out.proto_error_code(), None, "a deny, not a retry signal");
         assert_eq!(upstream_calls(&host), 0, "not applied");
         out.assert_no_leaks(&secrets);

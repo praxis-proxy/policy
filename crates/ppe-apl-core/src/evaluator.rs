@@ -1212,10 +1212,11 @@ async fn dispatch_effect(
 /// the runtime's `scope`-over-args sufficiency check before allowing the
 /// phase to continue.
 ///
-/// Failure handling follows the step's `on_error` (default `deny`,
-/// fail-closed). An explicit human *denial* always halts regardless of
-/// `on_error` — `on_error` governs channel/validation *failures*, not a
-/// valid "no" from the approver.
+/// Channel failures follow the step's `on_error` (default `deny`,
+/// fail-closed). An approval that does not hold for this call always
+/// halts regardless of `on_error`: a human *denial*, an unknown or
+/// mismatched id, expiry, an invalid response, or an unmet `scope`. The id
+/// comes from the caller, so `continue` must not turn it into a bypass.
 ///
 /// While the human hasn't answered, the phase *suspends*: the step yields
 /// an [`EffectOutcome::Pending`] carrying the bundle the host turns into a
@@ -1229,10 +1230,11 @@ async fn dispatch_elicitation(
 ) -> EffectOutcome {
     use crate::step::{
         ElicitationError, ElicitationOutcome, ElicitationStatus, elicitation_bag_keys as bk,
+        elicitation_codes,
     };
 
-    // `on_error` applies to *failures* (channel error, invalid response,
-    // expiry, still-pending) — not to a genuine denial.
+    // `on_error` applies to channel failures only, never to a verdict on
+    // the presented approval.
     let on_error_continue = step
         .on_error
         .as_deref()
@@ -1249,10 +1251,19 @@ async fn dispatch_elicitation(
         }
     };
     let fail = |reason: String| fail_with_code(reason, None);
+    let reject = |reason: String, code: &str| {
+        EffectOutcome::Halt(Decision::Deny {
+            reason: Some(reason),
+            rule_source: code.to_owned(),
+        })
+    };
     let invocation_failure = |op: &str, error: ElicitationError| {
         let code = error.code().map(str::to_owned);
         let reason = format!("elicitation {op} failed: {error}");
-        if matches!(error, ElicitationError::StoreUnavailable { .. }) {
+        if matches!(
+            error,
+            ElicitationError::StoreUnavailable { .. } | ElicitationError::Rejected { .. }
+        ) {
             EffectOutcome::Halt(Decision::Deny {
                 reason: Some(reason),
                 rule_source: code.unwrap_or_else(|| step.source.clone()),
@@ -1338,7 +1349,10 @@ async fn dispatch_elicitation(
         },
         ElicitationStatus::Expired => {
             bag.set(bk::STATUS, "expired".to_owned());
-            fail("elicitation expired before a response".to_owned())
+            reject(
+                "elicitation expired before a response".to_owned(),
+                elicitation_codes::EXPIRED,
+            )
         },
         ElicitationStatus::Resolved {
             outcome: ElicitationOutcome::Denied,
@@ -1367,26 +1381,31 @@ async fn dispatch_elicitation(
                 let why = validation
                     .reason
                     .unwrap_or_else(|| "response failed validation".to_owned());
-                return fail(format!("elicitation invalid: {why}"));
+                return reject(
+                    format!("elicitation invalid: {why}"),
+                    elicitation_codes::INVALID,
+                );
             }
 
             // Sufficiency (runtime): evaluate `scope` against the live
             // args. Kept in APL because the channel (Keycloak CIBA) can't
-            // bind args — no RFC 9396 RAR.
+            // bind args — no RFC 9396 RAR. Any outcome but `true` leaves
+            // the call uncovered.
             if let Some(scope_src) = &step.scope {
-                match crate::parser::parse_predicate(scope_src) {
+                let unmet = match crate::parser::parse_predicate(scope_src) {
                     Ok(expr) => match eval_expression(&expr, bag) {
-                        Ok(true) => {},
+                        Ok(true) => None,
                         Ok(false) => {
-                            return fail(format!("elicitation scope not satisfied: `{scope_src}`"));
+                            Some(format!("elicitation scope not satisfied: `{scope_src}`"))
                         },
-                        Err(err) => return fail(err.reason()),
+                        Err(err) => Some(err.reason()),
                     },
-                    Err(e) => {
-                        return fail(format!(
-                            "elicitation scope `{scope_src}` failed to parse: {e}"
-                        ));
-                    },
+                    Err(e) => Some(format!(
+                        "elicitation scope `{scope_src}` failed to parse: {e}"
+                    )),
+                };
+                if let Some(reason) = unmet {
+                    return reject(reason, elicitation_codes::SCOPE_NOT_SATISFIED);
                 }
             }
 
@@ -4323,6 +4342,63 @@ mod tests {
         }
     }
 
+    /// Elicitation invoker for a retry: `check` answers as scripted and
+    /// `validate` returns `valid`. Dispatch never runs, since the bag
+    /// already carries the caller's id.
+    struct RetryElicitor {
+        check: fn() -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError>,
+        valid: bool,
+    }
+
+    #[async_trait]
+    impl crate::step::ElicitationInvoker for RetryElicitor {
+        async fn dispatch(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationDispatch, crate::step::ElicitationError> {
+            unreachable!("a retry carries its id")
+        }
+
+        async fn check(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+        ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
+            (self.check)()
+        }
+
+        async fn validate(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+        ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
+            Ok(crate::step::ElicitationValidation {
+                valid: self.valid,
+                approver: None,
+                intent_id: None,
+                reason: None,
+            })
+        }
+    }
+
+    fn approved() -> crate::step::ElicitationStatus {
+        crate::step::ElicitationStatus::Resolved {
+            outcome: crate::step::ElicitationOutcome::Approved,
+        }
+    }
+
+    /// Run `effect` as a retry that echoes a caller-supplied id.
+    async fn run_retry(
+        effect: Effect,
+        invoker: RetryElicitor,
+        bag: &mut AttributeBag,
+    ) -> StepsEvaluation {
+        bag.set("elicitation.id", "caller-supplied");
+        let invoker: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(invoker);
+        run_elicit(effect, &invoker, bag).await
+    }
+
     fn unavailable_error() -> crate::step::ElicitationError {
         crate::step::ElicitationError::StoreUnavailable {
             code: "elicitation.store_unavailable".into(),
@@ -5958,6 +6034,105 @@ mod tests {
                 assert_eq!(bag.get_string("elicitation.id"), Some("req-1"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_presented_id_that_does_not_hold_halts_despite_on_error_continue() {
+        let cases: [(&str, RetryElicitor, Option<&str>, &str); 5] = [
+            (
+                "unknown id",
+                RetryElicitor {
+                    check: || {
+                        Err(crate::step::ElicitationError::Rejected {
+                            code: "elicitation.unknown_id".into(),
+                            reason: "unknown elicitation id".into(),
+                        })
+                    },
+                    valid: true,
+                },
+                None,
+                "elicitation.unknown_id",
+            ),
+            (
+                "expired",
+                RetryElicitor {
+                    check: || Ok(crate::step::ElicitationStatus::Expired),
+                    valid: true,
+                },
+                None,
+                "elicitation.expired",
+            ),
+            (
+                "invalid",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: false,
+                },
+                None,
+                "elicitation.invalid",
+            ),
+            (
+                "scope unmet",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: true,
+                },
+                Some("args.amount <= 25000"),
+                "elicitation.scope_not_satisfied",
+            ),
+            (
+                "scope unresolvable",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: true,
+                },
+                Some("args.missing <= 25000"),
+                "elicitation.scope_not_satisfied",
+            ),
+        ];
+        for (case, invoker, scope, code) in cases {
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", 90_000_i64);
+            let eval = run_retry(elicit_effect(scope, Some("continue")), invoker, &mut bag).await;
+            assert!(
+                matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == code),
+                "{case}: {:?}",
+                eval.decision
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_failure_on_retry_still_honors_on_error_continue() {
+        let invoker = RetryElicitor {
+            check: || {
+                Err(crate::step::ElicitationError::HandlerViolation {
+                    code: "elicitation.op_unreachable".into(),
+                    reason: "OP unreachable".into(),
+                })
+            },
+            valid: true,
+        };
+        let mut bag = AttributeBag::new();
+        let eval = run_retry(elicit_effect(None, Some("continue")), invoker, &mut bag).await;
+        assert_eq!(eval.decision, Decision::Allow);
+
+        let invoker = RetryElicitor {
+            check: || {
+                Err(crate::step::ElicitationError::HandlerViolation {
+                    code: "elicitation.op_unreachable".into(),
+                    reason: "OP unreachable".into(),
+                })
+            },
+            valid: true,
+        };
+        let mut bag = AttributeBag::new();
+        let eval = run_retry(elicit_effect(None, None), invoker, &mut bag).await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.op_unreachable"),
+            "{:?}",
+            eval.decision
+        );
     }
 
     #[tokio::test]

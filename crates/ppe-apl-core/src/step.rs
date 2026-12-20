@@ -1218,6 +1218,17 @@ pub enum ElicitationError {
         reason: String,
     },
 
+    /// The presented id did not validate: the channel does not know it, or
+    /// it belongs to another route, tool, or requester. The id comes from
+    /// the caller, so this always halts, even with `on_error: continue`.
+    #[error("elicitation id rejected {code}: {reason}")]
+    Rejected {
+        /// Stable violation code supplied by the runtime bridge.
+        code: String,
+        /// Human-readable failure detail.
+        reason: String,
+    },
+
     /// Approval state is unknown. This always halts, even when the step sets
     /// `on_error: continue`.
     #[error("elicitation storage unavailable {code}: {reason}")]
@@ -1233,7 +1244,9 @@ impl ElicitationError {
     /// Stable plugin code, when the failure came from a handler denial.
     pub fn code(&self) -> Option<&str> {
         match self {
-            Self::HandlerViolation { code, .. } | Self::StoreUnavailable { code, .. } => Some(code),
+            Self::HandlerViolation { code, .. }
+            | Self::Rejected { code, .. }
+            | Self::StoreUnavailable { code, .. } => Some(code),
             _ => None,
         }
     }
@@ -1530,6 +1543,18 @@ pub mod elicitation_bag_keys {
     /// `String` — when the elicitation expires (RFC 3339), when the
     /// channel reported one at dispatch.
     pub const EXPIRES_AT: &str = "elicitation.expires_at";
+}
+
+/// Violation codes for an approval that did not hold for this call. These
+/// always deny, whatever the step's `on_error` says: `on_error` covers
+/// channel failures, not a caller presenting an id that does not apply.
+pub mod elicitation_codes {
+    /// The approval expired before anyone answered.
+    pub const EXPIRED: &str = "elicitation.expired";
+    /// The channel judged the response not genuine.
+    pub const INVALID: &str = "elicitation.invalid";
+    /// The approval's `scope` does not cover the live request.
+    pub const SCOPE_NOT_SATISFIED: &str = "elicitation.scope_not_satisfied";
 }
 
 #[cfg(test)]

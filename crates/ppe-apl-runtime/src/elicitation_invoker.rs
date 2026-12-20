@@ -37,8 +37,9 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use praxis_policy_core::elicitation::{
-    ElicitationHook, ElicitationOp, ElicitationOutcomeKind, ElicitationPayload,
-    ElicitationStatusKind,
+    BINDING_MISMATCH_CODE, CHANNEL_FAILURE_CODES, ElicitationHook, ElicitationOp,
+    ElicitationOutcomeKind, ElicitationPayload, ElicitationStatusKind, STORE_UNAVAILABLE_CODE,
+    UNKNOWN_ID_CODE,
 };
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -139,12 +140,25 @@ impl ElicitationPluginInvoker {
             )
             .await;
 
+        // A check or validate judges whether an approval holds, for an id the
+        // caller presented or one just dispatched. Only a channel that could
+        // not be reached may follow `on_error` there; any other failure leaves
+        // the approval unproven, so it denies.
+        let judging = op != "dispatch";
         if !result.continue_processing {
             return Err(match result.violation {
                 Some(v) => {
                     let reason = format!("{op}: plugin `{plugin_name}` halted: {}", v.reason);
-                    if v.code == praxis_policy_core::elicitation::STORE_UNAVAILABLE_CODE {
+                    if v.code == STORE_UNAVAILABLE_CODE {
                         ElicitationError::StoreUnavailable {
+                            code: v.code,
+                            reason,
+                        }
+                    } else if v.code == UNKNOWN_ID_CODE
+                        || v.code == BINDING_MISMATCH_CODE
+                        || (judging && !CHANNEL_FAILURE_CODES.contains(&v.code.as_str()))
+                    {
+                        ElicitationError::Rejected {
                             code: v.code,
                             reason,
                         }
@@ -155,17 +169,32 @@ impl ElicitationPluginInvoker {
                         }
                     }
                 },
-                None => ElicitationError::Handler(format!(
-                    "{op}: plugin `{plugin_name}` halted without violation detail"
-                )),
+                None => unproven(
+                    judging,
+                    format!("{op}: plugin `{plugin_name}` halted without violation detail"),
+                ),
             });
         }
 
         ElicitationPayload::from_pipeline_result(&result).ok_or_else(|| {
-            ElicitationError::Handler(format!(
-                "{op}: plugin `{plugin_name}` returned allow but no ElicitationPayload"
-            ))
+            unproven(
+                judging,
+                format!("{op}: plugin `{plugin_name}` returned allow but no ElicitationPayload"),
+            )
         })
+    }
+}
+
+/// A plugin failure with no code. On a check or validate it denies as
+/// invalid; on dispatch it stays a handler error that follows `on_error`.
+fn unproven(judging: bool, reason: String) -> ElicitationError {
+    if judging {
+        ElicitationError::Rejected {
+            code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+            reason,
+        }
+    } else {
+        ElicitationError::Handler(reason)
     }
 }
 

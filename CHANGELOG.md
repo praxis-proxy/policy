@@ -111,6 +111,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   session-store `ValkeyConfig`, so a host can size the store or share it
   across instances through `JwtIdentityFactory::with_replay_guard`. See "The
   replay window" in the identity and delegation guide.
+- **`on_error: continue` on an elicitation step no longer skips approval
+  for an id the caller supplies.** The caller sets `X-Policy-Elicitation-Id`,
+  so an invented, spent or expired id, or an approval whose `scope` did not
+  cover the call, failed validation and `continue` forwarded the call with no
+  approval. These now always deny, with `elicitation.unknown_id`,
+  `elicitation.binding_mismatch`, `elicitation.expired`, `elicitation.invalid`
+  or `elicitation.scope_not_satisfied`. Under the default `on_error: deny`,
+  an expired, invalid or out-of-scope approval now reports one of these codes
+  instead of the step's rule source. On a check or validate, `continue` now
+  applies only to a channel that cannot be reached (`no_transport`,
+  `egress_denied`, `op_timeout`, `op_unreachable`); an OP that rejects the
+  poll or answers malformed now denies, including on the call that dispatches
+  the approval. A dispatch failure still follows `on_error`.
 - **A resource name with a dot segment is denied.** Route globs match as
   text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
   matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
