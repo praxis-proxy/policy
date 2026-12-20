@@ -111,6 +111,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   session-store `ValkeyConfig`, so a host can size the store or share it
   across instances through `JwtIdentityFactory::with_replay_guard`. See "The
   replay window" in the identity and delegation guide.
+- **An elicitation retry must come from the approver the live request
+  selects.** On a retry with `X-Policy-Elicitation-Id`, nothing compared
+  the approver of the stored approval with the approver the step's `from`
+  selects now. When `from` depends on data the caller chooses, such as
+  `metadata.account.approver` keyed by an argument, an approval from one
+  account's approver cleared a call for another account. The runtime now
+  resolves `from` on every retry and denies with
+  `elicitation.approver_mismatch`, whatever `on_error` says, when the
+  approver the channel reports differs, when it reports none, or when
+  `from` does not resolve. `ElicitationInvoker::check` and `validate` take
+  the resolved approver as a new argument, and the runtime passes it to
+  elicitation plugins in the payload's `from`.
 - **`on_error: continue` on an elicitation step no longer skips approval
   for an id the caller supplies.** The caller sets `X-Policy-Elicitation-Id`,
   so an invented, spent or expired id, or an approval whose `scope` did not

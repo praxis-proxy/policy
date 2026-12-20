@@ -1070,10 +1070,17 @@ pub trait ElicitationInvoker: Send + Sync {
     /// passed (the same step that dispatched) so the invoker can resolve
     /// which handler plugin owns this elicitation — on a retry only the
     /// id is in the bag, but the step is still in scope.
+    ///
+    /// `resolved_from` is the approver the live request selects, resolved
+    /// as for [`dispatch`]. A channel may refuse an id dispatched to a
+    /// different approver before it polls or spends the approval.
+    ///
+    /// [`dispatch`]: ElicitationInvoker::dispatch
     async fn check(
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError>;
 
     /// Resolution. Verify that the resolved response is *genuine* — the
@@ -1081,13 +1088,19 @@ pub trait ElicitationInvoker: Send + Sync {
     /// the responder is the resolved approver. Returns the verdict plus
     /// the facts the evaluator records for audit. The runtime applies the
     /// `scope`-over-args check separately before honoring an approval.
-    /// `step` resolves the owning handler plugin (see [`check`]).
+    /// `step` resolves the owning handler plugin and `resolved_from` is the
+    /// live approver (see [`check`]).
+    ///
+    /// The returned [`ElicitationValidation::approver`] must name the
+    /// approver bound to `id` when it was dispatched, not echo
+    /// `resolved_from`. The runtime denies the call unless the two match.
     ///
     /// [`check`]: ElicitationInvoker::check
     async fn validate(
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError>;
 }
 
@@ -1151,7 +1164,10 @@ pub struct ElicitationValidation {
     /// the resolved approver.
     pub valid: bool,
     /// Who actually consented — cross-checked against the dispatch-time
-    /// approver. Recorded as `elicitation.approver`.
+    /// approver. Recorded as `elicitation.approver`. The runtime denies
+    /// unless it equals the approver the live request selects. `None`
+    /// falls back to the approver a dispatch in the same request
+    /// reported, and denies without one.
     pub approver: Option<String>,
     /// Intent id carried in the signed response, for audit
     /// reconciliation against the registered intent.
@@ -1273,6 +1289,7 @@ impl ElicitationInvoker for NoopElicitationInvoker {
         &self,
         _step: &ElicitStep,
         id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError> {
         Err(ElicitationError::NotFound(id.to_owned()))
     }
@@ -1281,6 +1298,7 @@ impl ElicitationInvoker for NoopElicitationInvoker {
         &self,
         _step: &ElicitStep,
         id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError> {
         Err(ElicitationError::NotFound(id.to_owned()))
     }
@@ -1318,6 +1336,7 @@ impl ElicitationInvoker for AutoApprovingElicitor {
         &self,
         _step: &ElicitStep,
         _id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError> {
         Ok(ElicitationStatus::Resolved {
             outcome: ElicitationOutcome::Approved,
@@ -1328,6 +1347,7 @@ impl ElicitationInvoker for AutoApprovingElicitor {
         &self,
         _step: &ElicitStep,
         _id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError> {
         Ok(ElicitationValidation {
             valid: true,
@@ -1555,6 +1575,9 @@ pub mod elicitation_codes {
     pub const INVALID: &str = "elicitation.invalid";
     /// The approval's `scope` does not cover the live request.
     pub const SCOPE_NOT_SATISFIED: &str = "elicitation.scope_not_satisfied";
+    /// The approval was given by someone other than the approver the live
+    /// request's `from` selects, or `from` does not resolve for it.
+    pub const APPROVER_MISMATCH: &str = "elicitation.approver_mismatch";
 }
 
 #[cfg(test)]
@@ -1628,10 +1651,10 @@ mod tests {
         let d = inv.dispatch(&step, "alice@example.com").await;
         assert!(matches!(d, Err(ElicitationError::NotFound(c)) if c == "manager-approver"));
 
-        let c = inv.check(&step, "elic-123").await;
+        let c = inv.check(&step, "elic-123", "alice@example.com").await;
         assert!(matches!(c, Err(ElicitationError::NotFound(id)) if id == "elic-123"));
 
-        let v = inv.validate(&step, "elic-123").await;
+        let v = inv.validate(&step, "elic-123", "alice@example.com").await;
         assert!(matches!(v, Err(ElicitationError::NotFound(id)) if id == "elic-123"));
     }
 

@@ -43,7 +43,9 @@ routes:
 - `from` is who to ask — an attribute reference resolved against the request
   bag (here `claim.manager`, the requester's manager, who differs from the
   subject). An attribute `from` that doesn't resolve fails closed rather than
-  dispatching to a bogus identity.
+  dispatching to a bogus identity. `from` is resolved again on every retry,
+  and an approval counts only when it came from the approver the retry
+  selects.
 - `scope` is the args binding — an APL boolean expression the runtime checks
   against the live request when the response comes back.
 - `purpose` is the audited, human-readable description of what is being
@@ -97,6 +99,7 @@ these are verdicts on what the caller presented, not channel failures:
 | `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
 | `elicitation.expired` | The approval expired before anyone answered. |
 | `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
+| `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or `from` does not resolve on the retry. |
 | `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
 
 A genuine denial by the approver also always denies, with the step's rule
@@ -105,6 +108,14 @@ with `elicitation.unknown_id` and a binding mismatch with
 `elicitation.binding_mismatch`, and an unreachable channel with one of the
 four channel codes above. On a check or validate, any other plugin
 violation denies.
+
+`elicitation.approver_mismatch` matters when `from` depends on data the
+caller chooses, such as `from: metadata.account.approver` with the account
+taken from `args`. An approval for one account cannot then clear a call for
+another account with a different approver. Check and validate receive the
+live approver in the payload's `from`. On validate, a plugin reports in
+`approver` the approver bound to the id when it was dispatched, never the
+`from` it received; the runtime compares the two.
 
 ## The CIBA channel plugin
 
@@ -142,7 +153,7 @@ same phase — and the audit log — can read:
 | `elicitation.id` | Correlation id the agent echoes on retry. |
 | `elicitation.status` | `pending` / `resolved` / `expired`. |
 | `elicitation.outcome` | `approved` / `denied`, once resolved. |
-| `elicitation.approver` | Resolved approver identity, cross-checked against `from`. |
+| `elicitation.approver` | Resolved approver identity, checked against the `from` this request selects. |
 | `elicitation.channel` | Audit label for how the human was reached (not a routing key). |
 
 ## Genuineness and argument binding

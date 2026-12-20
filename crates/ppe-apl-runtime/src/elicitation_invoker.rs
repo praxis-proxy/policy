@@ -15,10 +15,13 @@
 //     `ElicitationPayload` in `Dispatch` mode and invokes the named
 //     handler, which registers the intent / opens the backchannel and
 //     returns the correlation id + pending metadata.
-//   * `check(step, id)` — every retry. `Check` mode; the handler reports
-//     the current status without blocking.
-//   * `validate(step, id)` — once resolved. `Validate` mode; the handler
-//     verifies the response is genuine.
+//   * `check(step, id, resolved_from)` — every retry. `Check` mode; the
+//     handler reports the current status without blocking.
+//   * `validate(step, id, resolved_from)` — once resolved. `Validate`
+//     mode; the handler verifies the response is genuine.
+//
+// Check and validate carry the approver the live request selects in
+// `from`, so a channel can refuse an id dispatched to someone else.
 //
 // All three resolve the handler the same way delegation does — `name →
 // entry` off the plan (`step.plugin_name`). Elicitation routes by plugin
@@ -249,9 +252,10 @@ impl ElicitationInvoker for ElicitationPluginInvoker {
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError> {
         let payload = apply_step_inputs(
-            ElicitationPayload::new(ElicitationOp::Check, step.kind.as_str(), "")
+            ElicitationPayload::new(ElicitationOp::Check, step.kind.as_str(), resolved_from)
                 .with_elicitation_id(id),
             step,
         )
@@ -277,9 +281,10 @@ impl ElicitationInvoker for ElicitationPluginInvoker {
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError> {
         let payload = apply_step_inputs(
-            ElicitationPayload::new(ElicitationOp::Validate, step.kind.as_str(), "")
+            ElicitationPayload::new(ElicitationOp::Validate, step.kind.as_str(), resolved_from)
                 .with_elicitation_id(id),
             step,
         )
