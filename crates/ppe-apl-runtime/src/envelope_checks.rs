@@ -7,6 +7,7 @@
 use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_PROMPT, ENTITY_RESOURCE};
 use praxis_policy_core::visitor::VisitorError;
 
+use praxis_policy_apl_core::match_entry::{ContentKind, MatchEntry};
 use praxis_policy_apl_core::pipeline::{FieldRule, ScanKind, Stage};
 use praxis_policy_apl_core::rules::{CompiledRoute, Condition, Effect, Expression};
 
@@ -131,6 +132,11 @@ pub(crate) fn reject_unknown_field_paths(
                 }
             }
             let Some(known) = envelope_field(envelope.fields, first, ignore_case) else {
+                // An index without a kind can select text, whose names are not
+                // on this envelope. A known field is still checked below.
+                if !envelope.reject_unknown {
+                    continue;
+                }
                 return Err(format!(
                     "{scope}: {origin} names `{field}`, but a `{entity_type}:` `{block}` has no \
                      field `{first}`. Its fields are: {fields}.",
@@ -218,8 +224,9 @@ fn fixed_envelopes<'a>(entity_type: &str, layer: &'a CompiledRoute) -> Vec<Fixed
         fields,
         read_only,
         uses: field_uses(layer, block, rules),
+        reject_unknown: true,
     };
-    match entity_type {
+    let mut envelopes = match entity_type {
         ENTITY_RESOURCE => vec![
             envelope(
                 "args",
@@ -236,7 +243,127 @@ fn fixed_envelopes<'a>(entity_type: &str, layer: &'a CompiledRoute) -> Vec<Fixed
             PROMPT_RESULT_READ_ONLY,
         )],
         _ => Vec::new(),
+    };
+    push_match_envelopes(entity_type, layer, &mut envelopes);
+    envelopes
+}
+
+/// Add the fixed envelopes a match entry can select.
+///
+/// The view kind chooses the envelope. An entry that names no kind is checked
+/// against every fixed envelope of the route it joins. A tool argument map
+/// stays open, and a text match is not a resource envelope.
+fn push_match_envelopes<'a>(
+    entity_type: &str,
+    layer: &'a CompiledRoute,
+    envelopes: &mut Vec<FixedEnvelope<'a>>,
+) {
+    for entry in &layer.matches {
+        let indexed = entry.kind.is_none() && entry.index.is_some();
+        let broad = entry.kind.is_none() && !indexed;
+        let resource_args = matches!(entry.kind, Some(ContentKind::ResourceRef))
+            || ((broad || indexed) && entity_type == ENTITY_RESOURCE);
+        let resource_result = matches!(entry.kind, Some(ContentKind::Resource))
+            || ((broad || indexed) && entity_type == ENTITY_RESOURCE);
+        let prompt_result = matches!(entry.kind, Some(ContentKind::PromptResult))
+            || ((broad || indexed) && entity_type == ENTITY_PROMPT);
+        // An index without a kind can select text, so unknown names stay legal.
+        // A write to a resource identity field is still refused.
+        let reject_unknown = !indexed;
+        if resource_args {
+            envelopes.push(match_envelope(
+                entry,
+                "args",
+                &entry.args,
+                RESOURCE_REF_FIELDS,
+                RESOURCE_REF_READ_ONLY,
+                reject_unknown,
+            ));
+        }
+        if resource_result {
+            envelopes.push(match_envelope(
+                entry,
+                "result",
+                &entry.result,
+                RESOURCE_FIELDS,
+                RESOURCE_READ_ONLY,
+                reject_unknown,
+            ));
+        }
+        if prompt_result {
+            envelopes.push(match_envelope(
+                entry,
+                "result",
+                &entry.result,
+                PROMPT_RESULT_FIELDS,
+                PROMPT_RESULT_READ_ONLY,
+                reject_unknown,
+            ));
+        }
     }
+}
+
+fn match_envelope<'a>(
+    entry: &'a MatchEntry,
+    block: &'static str,
+    rules: &'a [FieldRule],
+    fields: &'static [&'static str],
+    read_only: &'static [&'static str],
+    reject_unknown: bool,
+) -> FixedEnvelope<'a> {
+    FixedEnvelope {
+        block,
+        fields,
+        read_only,
+        uses: entry_field_uses(entry, block, rules),
+        reject_unknown,
+    }
+}
+
+/// Field paths from one match entry's rules and its authorization effects.
+fn entry_field_uses<'a>(
+    entry: &'a MatchEntry,
+    block: &'static str,
+    rules: &'a [FieldRule],
+) -> Vec<FieldUse<'a>> {
+    let origin = format!("match entry `{}`", entry.source);
+    let mut uses: Vec<FieldUse<'a>> = rules
+        .iter()
+        .map(|rule| FieldUse {
+            condition: false,
+            field: &rule.field,
+            origin: origin.clone(),
+            stages: &rule.pipeline.stages,
+        })
+        .collect();
+    for (phase, effects) in [
+        ("pre_invocation", &entry.pre_invocation),
+        ("post_invocation", &entry.post_invocation),
+    ] {
+        walk_effects(effects, &mut |effect| {
+            if let Effect::When { condition, .. } = effect {
+                condition_fields(condition, block, &mut uses);
+            }
+            if let Effect::FieldOp { path, stages } = effect {
+                stage_condition_fields(stages, block, &mut uses);
+                if let Some(field) = path
+                    .strip_prefix(block)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                {
+                    uses.push(FieldUse {
+                        condition: false,
+                        field,
+                        origin: format!("{origin} `{phase}:`"),
+                        stages,
+                    });
+                }
+            }
+        });
+    }
+    for rule in rules {
+        stage_condition_fields(&rule.pipeline.stages, block, &mut uses);
+    }
+    uses
 }
 
 /// Return field paths from a block and its invocation-rule effects.
@@ -359,6 +486,9 @@ struct FixedEnvelope<'a> {
     fields: &'static [&'static str],
     read_only: &'static [&'static str],
     uses: Vec<FieldUse<'a>>,
+    /// An index without a kind can select text, whose names are not on this
+    /// envelope. Read-only identity fields are still refused.
+    reject_unknown: bool,
 }
 
 /// Whether the path contains a stage that matches keys without case.
@@ -413,5 +543,52 @@ fn stage_writes(stage: &Stage) -> bool {
         | Stage::Scan {
             kind: ScanKind::PiiDetect | ScanKind::InjectionScan,
         } => false,
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests assert on known-good config")]
+mod tests {
+    use super::{reject_unknown_field_paths, reject_writes_to_read_only_fields};
+    use praxis_policy_apl_core::parser::compile_policy_block_value;
+    use praxis_policy_core::cmf::constants::{ENTITY_LLM, ENTITY_RESOURCE};
+
+    fn compiled(yaml: &str) -> praxis_policy_apl_core::rules::CompiledRoute {
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        compile_policy_block_value("route", &value).unwrap()
+    }
+
+    #[test]
+    fn a_resource_match_rejects_an_unknown_field_and_a_read_only_rewrite() {
+        let unknown = compiled("match:\n  - kind: resource\n    result:\n      ssn: redact\n");
+        let err = reject_unknown_field_paths(ENTITY_RESOURCE, "route", &unknown).unwrap_err();
+        assert!(err.to_string().contains("ssn"), "{err}");
+
+        let rewrite = compiled("match:\n  - kind: resource\n    result:\n      uri: redact\n");
+        let err =
+            reject_writes_to_read_only_fields(ENTITY_RESOURCE, "route", &rewrite).unwrap_err();
+        assert!(err.to_string().contains("uri"), "{err}");
+    }
+
+    #[test]
+    fn an_index_match_keeps_text_and_refuses_a_resource_identity_write() {
+        let text = compiled("match:\n  - index: 0\n    result:\n      text: redact\n");
+        reject_unknown_field_paths(ENTITY_RESOURCE, "route", &text).unwrap();
+
+        let uri = compiled("match:\n  - index: 1\n    result:\n      uri: redact\n");
+        let err = reject_writes_to_read_only_fields(ENTITY_RESOURCE, "route", &uri).unwrap_err();
+        assert!(err.to_string().contains("uri"), "{err}");
+    }
+
+    #[test]
+    fn a_text_match_on_a_resource_route_is_not_the_resource_envelope() {
+        let route = compiled("match:\n  - kind: text\n    result:\n      text: redact\n");
+        reject_unknown_field_paths(ENTITY_RESOURCE, "route", &route).unwrap();
+    }
+
+    #[test]
+    fn a_tool_call_match_keeps_an_open_argument_map() {
+        let route = compiled("match:\n  - kind: tool_call\n    args:\n      salary: redact\n");
+        reject_unknown_field_paths(ENTITY_LLM, "route", &route).unwrap();
     }
 }

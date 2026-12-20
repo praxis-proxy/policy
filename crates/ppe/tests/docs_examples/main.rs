@@ -103,7 +103,7 @@ fn wrap_phase_list(body: &str) -> String {
 
 /// The APL keys a policy block carries. The block shape denies anything else,
 /// so a section's structural keys are dropped before it is compiled.
-const APL_KEYS: [&str; 4] = ["authorization", "args", "result", "plugins"];
+const APL_KEYS: [&str; 5] = ["authorization", "args", "result", "plugins", "match"];
 
 /// Load a document, then compile every policy block in it.
 ///
