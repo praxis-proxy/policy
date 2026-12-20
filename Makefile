@@ -417,7 +417,7 @@ test-fips-provider:
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
 		--features $(FIPS_JWT) --test jwt_fips -- --exact $(FIPS_JWT_PROVIDER_TESTS),12)
 	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) \
-		--locked --no-default-features --features fips --lib,8)
+		--locked --no-default-features --features fips --lib,9)
 
 .PHONY: clean
 clean:

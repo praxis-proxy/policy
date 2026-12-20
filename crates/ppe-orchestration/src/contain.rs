@@ -70,6 +70,44 @@ impl std::ops::Add<Duration> for Instant {
     }
 }
 
+/// Measures elapsed time on the clock [`timeout`] reads where it starts:
+/// Tokio's when a runtime drives the calling thread, the system clock when
+/// work runs inline there.
+///
+/// Time that a [`timeout`]'s extension excludes is measured with this, so
+/// both sides of the deadline see the same clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Stopwatch(Started);
+
+#[derive(Clone, Copy, Debug)]
+enum Started {
+    #[cfg(feature = "tokio")]
+    Runtime(tokio::time::Instant),
+    Inline(std::time::Instant),
+}
+
+impl Stopwatch {
+    /// Start measuring now.
+    #[must_use]
+    pub fn start() -> Self {
+        #[cfg(feature = "tokio")]
+        if crate::drive::runtime().is_some() {
+            return Self(Started::Runtime(tokio::time::Instant::now()));
+        }
+        Self(Started::Inline(std::time::Instant::now()))
+    }
+
+    /// Time since [`Self::start`].
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        match self.0 {
+            #[cfg(feature = "tokio")]
+            Started::Runtime(start) => start.elapsed(),
+            Started::Inline(start) => start.elapsed(),
+        }
+    }
+}
+
 /// Work that ended without producing its output.
 #[derive(Debug)]
 pub enum Escaped {
@@ -137,6 +175,8 @@ where
 /// while the future runs pushes the deadline out. Inline, the budget is
 /// checked once the future returns, on the real monotonic clock: the work runs
 /// on this thread, so a paused Tokio clock here could not move while it runs.
+/// Time `extension` reports is measured with a [`Stopwatch`], so it reads the
+/// same clock as the budget in either mode.
 ///
 /// # Errors
 ///
@@ -166,7 +206,7 @@ pub async fn timeout<F: Future>(
             }
         }
     }
-    let start = std::time::Instant::now();
+    let start = Stopwatch::start();
     let output = future.await;
     if start.elapsed() > budget.saturating_add(extension()) {
         Err(Elapsed)

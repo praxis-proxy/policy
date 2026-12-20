@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use praxis_policy_orchestration::{Instant, blocking, timeout};
+use praxis_policy_orchestration::{Stopwatch, blocking, timeout};
 
 use crate::error::PluginError;
 
@@ -1210,8 +1210,8 @@ pub struct SinkWait(Arc<std::sync::Mutex<SinkWaitState>>);
 #[derive(Debug, Default)]
 struct SinkWaitState {
     finished: std::time::Duration,
-    /// The clock the executor's timeout reads.
-    running_since: Option<Instant>,
+    /// On the clock the executor's timeout reads.
+    running_since: Option<Stopwatch>,
 }
 
 /// A sink wait under way, from [`SinkWait::start`]. Dropping it, including by
@@ -1220,7 +1220,7 @@ struct SinkWaiting<'a>(&'a SinkWait);
 
 impl SinkWait {
     fn start(&self) -> SinkWaiting<'_> {
-        lock(&self.0).running_since = Some(Instant::now());
+        lock(&self.0).running_since = Some(Stopwatch::start());
         SinkWaiting(self)
     }
 
@@ -1260,6 +1260,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Inline work is timed on the system clock, so a sink wait on the
+    /// calling thread is too, and a paused runtime cannot freeze its credit.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn an_inline_sink_wait_is_credited_on_a_paused_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let wait = SinkWait::default();
+
+        let out = runtime.block_on(async {
+            praxis_policy_orchestration::block_on(timeout(
+                std::time::Duration::from_millis(1),
+                || wait.total(),
+                async {
+                    let _waiting = wait.start();
+                    praxis_policy_orchestration::sleep(std::time::Duration::from_millis(20)).await;
+                },
+            ))
+        });
+
+        assert!(out.is_ok(), "time spent in the sink is not the plugin's");
+    }
 
     /// A distinct path per test. No temp-dir crate is pulled in for this.
     fn wal_path(tag: &str) -> std::path::PathBuf {

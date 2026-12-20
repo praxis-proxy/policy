@@ -1475,6 +1475,28 @@ struct ShutdownState {
     in_flight: usize,
     /// One of them got as far as shutting plugins down.
     teardown_begun: bool,
+    /// Route override instances being retired on a caller's thread, each of
+    /// which may hold the teardown gate while its future is not polled.
+    inline_retirements: usize,
+}
+
+/// One inline retirement of route override instances, counted in
+/// [`ShutdownState`] until it returns or is dropped.
+struct InlineRetirement<'a>(&'a PolicyEngine);
+
+impl<'a> InlineRetirement<'a> {
+    fn begin(engine: &'a PolicyEngine) -> Self {
+        let mut state = engine.lock_shutdown_state();
+        state.inline_retirements = state.inline_retirements.saturating_add(1);
+        Self(engine)
+    }
+}
+
+impl Drop for InlineRetirement<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock_shutdown_state();
+        state.inline_retirements = state.inline_retirements.saturating_sub(1);
+    }
 }
 
 /// A one-shot step that overlapping callers share, on any executor or none.
@@ -2326,15 +2348,20 @@ impl<'a> ShutdownAdmission<'a> {
         Self(engine)
     }
 
-    /// Close admission only if no other shutdown is in flight and no detached
-    /// work is pending, counted in the same step: a shutdown cancelled
-    /// meanwhile sees this one in flight and leaves admission closed. Another
-    /// shutdown in flight is itself work this thread may not be free to wait
-    /// for, and it has already closed admission, so the gate stays its own.
-    /// On refusal nothing changes.
+    /// Close admission only if no other shutdown is in flight, no inline
+    /// retirement is under way and no detached work is pending, counted in the
+    /// same step: a shutdown cancelled meanwhile sees this one in flight and
+    /// leaves admission closed. Another shutdown in flight is itself work this
+    /// thread may not be free to wait for, and it has already closed
+    /// admission, so the gate stays its own. An inline retirement may hold the
+    /// teardown gate in a future only this thread polls. On refusal nothing
+    /// changes.
     fn close_if_idle(engine: &'a PolicyEngine) -> Option<Self> {
         let mut state = engine.lock_shutdown_state();
-        if state.in_flight != 0 || !engine.task_tracker.close_if_idle() {
+        if state.in_flight != 0
+            || state.inline_retirements != 0
+            || !engine.task_tracker.close_if_idle()
+        {
             return None;
         }
         state.in_flight = state.in_flight.saturating_add(1);
@@ -2362,13 +2389,15 @@ impl Drop for ShutdownAdmission<'_> {
     }
 }
 
-/// [`PolicyEngine::shutdown_blocking`] found another shutdown in flight or
-/// detached work still pending.
+/// [`PolicyEngine::shutdown_blocking`] found another shutdown in flight, a
+/// route override instance still being retired, or detached work still
+/// pending.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "shutdown_blocking cannot wait for another shutdown in flight or drain detached work that \
-     is still pending, because it cannot know a thread is free to run it; await \
-     PolicyEngine::shutdown() on the runtime that started the work instead"
+    "shutdown_blocking cannot wait for another shutdown in flight, a route override instance \
+     still being retired or detached work that is still pending, because it cannot know a \
+     thread is free to run it; finish that work, or await PolicyEngine::shutdown() on the \
+     runtime that started it instead"
 )]
 #[non_exhaustive]
 pub struct BlockingShutdownRefused;
@@ -4248,10 +4277,11 @@ impl PolicyEngine {
     ///
     /// # Errors
     ///
-    /// [`BlockingShutdownRefused`] while another shutdown is in flight, or
-    /// while detached work an async call started is still pending: a
-    /// fire-and-forget callback, or the shutdown of a route override instance
-    /// no route uses any more. Parking this thread to
+    /// [`BlockingShutdownRefused`] while another shutdown is in flight, while
+    /// a route override instance no route uses any more is being shut down on
+    /// a caller's thread, or while detached work an async call started is
+    /// still pending: a fire-and-forget callback, or such a shutdown handed to
+    /// the runtime. Parking this thread to
     /// wait for it could park the only thread able to run it. Nothing has
     /// been shut down and the engine stays initialized; await
     /// [`Self::shutdown`] on the runtime that work was started on to drain it.
@@ -6770,6 +6800,7 @@ impl PolicyEngine {
         if inline.is_empty() {
             return;
         }
+        let _retiring = InlineRetirement::begin(self);
         // Tracked again until each shutdown returns, so a caller that drops
         // this future leaves the rest to the next retirement or to `shutdown`.
         // The reference held here keeps another retirement from taking one.
@@ -9456,6 +9487,83 @@ plugins:
             "`a`, `b` and `current` each finish shutting down once"
         );
         assert!(engine.route_instances.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_blocking_shutdown_is_refused_while_an_inline_retirement_is_pending() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// Pending inside `shutdown` until released, counting the calls that
+        /// return.
+        struct WaitsForRelease(PluginConfig, Arc<AtomicBool>, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Plugin for WaitsForRelease {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                std::future::poll_fn(|cx| {
+                    if self.1.load(Ordering::SeqCst) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                self.2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        engine.initialize_blocking().expect("initialize");
+        let released = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let instance = |name: &str| -> Arc<dyn Plugin> {
+            Arc::new(WaitsForRelease(
+                make_config(name, 10, PluginMode::Sequential),
+                Arc::clone(&released),
+                Arc::clone(&finished),
+            ))
+        };
+        let retired = instance("retired");
+        praxis_policy_orchestration::block_on(engine.track_route_instance(&retired));
+        drop(retired);
+
+        // Retiring `retired` inline, kept while its shutdown is pending, so
+        // this thread holds the teardown gate it cannot poll from inside a
+        // blocking shutdown.
+        let current = instance("current");
+        let mut retiring = Box::pin(engine.track_route_instance(&current));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(retiring.as_mut().poll(&mut cx).is_pending());
+
+        assert!(
+            engine.shutdown_blocking().is_err(),
+            "a blocking shutdown cannot wait for a retirement only this thread can drive"
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
+        assert!(
+            engine.is_initialized(),
+            "a refused shutdown changes nothing"
+        );
+
+        released.store(true, Ordering::SeqCst);
+        assert!(retiring.as_mut().poll(&mut cx).is_ready());
+        drop(retiring);
+        drop(current);
+        engine
+            .shutdown_blocking()
+            .expect("nothing is pending once the retirement returns");
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            2,
+            "`retired` and `current` each finish shutting down once"
+        );
     }
 
     #[cfg(feature = "tokio")]

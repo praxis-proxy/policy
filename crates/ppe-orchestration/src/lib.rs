@@ -30,7 +30,7 @@ use futures::future::BoxFuture;
 use tokio::task::{Id, JoinSet};
 
 pub use background::{Background, Task};
-pub use contain::{Elapsed, Escaped, Instant, blocking, contain, sleep, timeout};
+pub use contain::{Elapsed, Escaped, Instant, Stopwatch, blocking, contain, sleep, timeout};
 pub use drive::{block_on, runs_detached};
 
 /// Configuration knobs for [`run_branches`].
