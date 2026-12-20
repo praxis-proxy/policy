@@ -323,6 +323,16 @@ mod tests {
         false
     }
 
+    #[tokio::test]
+    async fn an_idle_close_lets_wait_finish() {
+        let background = Background::default();
+
+        assert!(background.close_if_idle(), "nothing is tracked");
+        tokio::time::timeout(Duration::from_secs(5), background.wait())
+            .await
+            .expect("wait finishes without a second close");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn all_complete_in_input_order() {
         // Branches finish in REVERSE wall-clock order — sleep more
@@ -736,6 +746,32 @@ mod caller_thread_tests {
         assert!(
             matches!(out, Err(Elapsed)),
             "a late result is never used: {out:?}"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_paused_runtime_does_not_freeze_an_inline_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        let out = runtime.block_on(async {
+            block_on(timeout(
+                Duration::from_millis(1),
+                || Duration::ZERO,
+                async {
+                    sleep(Duration::from_millis(20)).await;
+                    "late"
+                },
+            ))
+        });
+
+        assert!(
+            matches!(out, Err(Elapsed)),
+            "inline work past its budget is late on a paused runtime too: {out:?}"
         );
     }
 

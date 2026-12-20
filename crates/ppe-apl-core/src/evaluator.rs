@@ -637,8 +637,10 @@ enum EffectOutcome {
 pub(crate) const PDP_EVALUATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Evaluate a decision point condition the way a PDP step is called:
-/// contained, under the same 30 second budget, so a panic or hang is an error.
-/// Input too deep for any resolver is an error too.
+/// contained, under the same 30 second budget, so a panic is an error and so
+/// is a call past the budget. Under Tokio a hang is cut off at the budget.
+/// Inline, the budget is checked once the resolver returns, so one that never
+/// returns is not interrupted. Input too deep for any resolver is an error too.
 ///
 /// Authorization's `when:` and authentication's conditions both use it. The
 /// bag moves into the call as an `Arc` clone, so a caller evaluating several
@@ -667,9 +669,11 @@ pub async fn evaluate_condition_contained(
     contained(async move { pdp.evaluate_condition(&call, &bag, &structured).await }).await
 }
 
-/// Contain the resolver call so a panic or hang cannot unwind or stall the
-/// phase. Both map to `PdpError::Dispatch`, which `Effect::Pdp` already
-/// turns into a fail-closed deny.
+/// Contain the resolver call so a panic cannot unwind the phase and, under
+/// Tokio, a hang cannot stall it. Both map to `PdpError::Dispatch`, which
+/// `Effect::Pdp` already turns into a fail-closed deny. Inline, a call past
+/// the budget is discarded once it returns; one that never returns is not
+/// interrupted.
 ///
 /// The timeout wraps the resolver future *inside* the containment, matching
 /// the plugin executor's `invoke_contained`. Under Tokio the call is a task

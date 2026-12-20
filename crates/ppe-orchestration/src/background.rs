@@ -75,6 +75,8 @@ impl Background {
                 return false;
             }
             *closed = true;
+            // `TaskTracker::wait` also needs the tracker's own close.
+            self.tracker.close();
             true
         }
         #[cfg(not(feature = "tokio"))]

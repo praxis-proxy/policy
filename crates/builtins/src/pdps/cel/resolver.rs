@@ -110,10 +110,11 @@ pub type CelFunctionSetup =
 
 /// Evaluates CEL expressions, caching compiled programs under a bounded cap.
 ///
-/// Each evaluation runs on Tokio's blocking pool, so `evaluate` and
-/// `evaluate_structured` must be awaited inside a Tokio runtime and panic
-/// outside one. The caller is free to stop waiting, but an evaluation that has
-/// started runs to completion and its result is discarded.
+/// When a Tokio runtime drives the call, each evaluation runs on its blocking
+/// pool. The caller is free to stop waiting, but an evaluation that has
+/// started runs to completion and its result is discarded. Otherwise, as on
+/// the calling thread under the `*_blocking` methods, it runs inline and the
+/// call blocks until the evaluation returns.
 pub struct CelResolver {
     dialect: PdpDialect,
     on_error: OnError,

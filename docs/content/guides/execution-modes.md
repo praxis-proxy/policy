@@ -30,7 +30,7 @@ build needs `crypto-rustcrypto`, or `fips` for a FIPS host:
 
 ```toml
 [dependencies]
-praxis-policy = { version = "0.8.0", default-features = false, features = ["crypto-rustcrypto"] }
+praxis-policy = { version = "0.10.0", default-features = false, features = ["crypto-rustcrypto"] }
 ```
 
 Then drive the whole lifecycle from ordinary code:
@@ -105,8 +105,9 @@ stop after a deny, so both points hold for them whatever it is set to.
 - **Whether the call returns.** A branch that never returns blocks every
   branch after it, so the call does not return. Under Tokio a later branch
   can still deny and end the call.
-- **Which deny wins.** The first deny by position. Under Tokio it is the first
-  deny to complete.
+- **Which deny is reported.** Both modes pick the first halting outcome in
+  input order among the outcomes they retain. Under Tokio, the first deny the
+  runner observes triggers cancellation when short-circuiting is enabled.
 - **Outcome positions.** Each outcome still belongs to its branch's position,
   in both modes.
 
@@ -221,7 +222,7 @@ timeouts are checked only after each call returns. Those two differences can
 change the outcome of a call, as described above:
 
 ```toml
-praxis-policy = { version = "0.8.0", default-features = false, features = ["crypto-rustcrypto", "tokio"] }
+praxis-policy = { version = "0.10.0", default-features = false, features = ["crypto-rustcrypto", "tokio"] }
 ```
 
 [Documentation index](../index.md)

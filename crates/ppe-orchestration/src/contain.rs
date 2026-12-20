@@ -135,7 +135,8 @@ where
 ///
 /// `extension` is read again whenever the deadline passes, so time it gains
 /// while the future runs pushes the deadline out. Inline, the budget is
-/// checked once the future returns.
+/// checked once the future returns, on the real monotonic clock: the work runs
+/// on this thread, so a paused Tokio clock here could not move while it runs.
 ///
 /// # Errors
 ///
@@ -145,9 +146,9 @@ pub async fn timeout<F: Future>(
     extension: impl Fn() -> Duration,
     future: F,
 ) -> Result<F::Output, Elapsed> {
-    let start = Instant::now();
     #[cfg(feature = "tokio")]
     if crate::drive::runtime().is_some() {
+        let start = Instant::now();
         let mut future = std::pin::pin!(future);
         loop {
             // A budget too large for the clock to represent never expires.
@@ -165,6 +166,7 @@ pub async fn timeout<F: Future>(
             }
         }
     }
+    let start = std::time::Instant::now();
     let output = future.await;
     if start.elapsed() > budget.saturating_add(extension()) {
         Err(Elapsed)

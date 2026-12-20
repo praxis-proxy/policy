@@ -4261,8 +4261,8 @@ impl PolicyEngine {
     /// [`Self::shutdown`].
     pub fn shutdown_blocking(&self) -> Result<(), BlockingShutdownRefused> {
         let admission = ShutdownAdmission::close_if_idle(self).ok_or(BlockingShutdownRefused)?;
-        if self.is_initialized() {
-            praxis_policy_orchestration::block_on(self.shut_down_under(admission));
+        if let Some(teardown) = self.teardown.load_full() {
+            praxis_policy_orchestration::block_on(self.shut_down_under(&teardown, admission));
         }
         Ok(())
     }
@@ -4315,21 +4315,21 @@ impl PolicyEngine {
     /// next caller retries any interrupted hook and skips completed hooks.
     /// A plugin being shut down must not await this method on the same engine.
     pub async fn shutdown(&self) {
-        if !self.is_initialized() {
-            return;
-        }
-
-        self.shut_down_under(ShutdownAdmission::close(self)).await;
-    }
-
-    /// The body of [`Self::shutdown`], once `admission` has closed admission
-    /// and counted this call. Joins the lifecycle's teardown, or runs it.
-    async fn shut_down_under(&self, admission: ShutdownAdmission<'_>) {
+        // Bound to the lifecycle seen here, so a restart that lands while this
+        // call waits is never the one it shuts down.
         let Some(teardown) = self.teardown.load_full() else {
             return;
         };
+
+        self.shut_down_under(&teardown, ShutdownAdmission::close(self))
+            .await;
+    }
+
+    /// The body of [`Self::shutdown`], once `admission` has closed admission
+    /// and counted this call. Joins `teardown`, or runs it.
+    async fn shut_down_under(&self, teardown: &Arc<Teardown>, admission: ShutdownAdmission<'_>) {
         let complete = teardown.complete.get_or_try_init(|| async {
-            self.tear_down(&teardown, &admission).await;
+            self.tear_down(teardown, &admission).await;
             Ok::<(), std::convert::Infallible>(())
         });
         let Ok(()) = complete.await;
@@ -6757,15 +6757,49 @@ impl PolicyEngine {
             instances.push(Arc::clone(plugin));
             retired
         };
+        let mut inline = Vec::new();
         for instance in retired {
-            let Err(unstarted) = self.task_tracker.spawn(shut_down_route_instance(instance)) else {
+            if self
+                .task_tracker
+                .spawn(shut_down_route_instance(Arc::clone(&instance)))
+                .is_err()
+            {
+                inline.push(instance);
+            }
+        }
+        if inline.is_empty() {
+            return;
+        }
+        // Tracked again until each shutdown returns, so a caller that drops
+        // this future leaves the rest to the next retirement or to `shutdown`.
+        // The reference held here keeps another retirement from taking one.
+        self.route_instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(inline.iter().cloned());
+        for instance in inline {
+            // The gate `shutdown` holds while it drains these, so an instance
+            // it has already shut down and released is skipped here.
+            let _teardown = self.route_teardown.lock().await;
+            let still_tracked = self
+                .route_instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|tracked| Arc::ptr_eq(tracked, &instance));
+            if !still_tracked {
                 continue;
-            };
+            }
             // A detached retirement cannot unwind into the request that
             // triggered it, so the inline one must not either.
-            if let Err(escaped) = praxis_policy_orchestration::contain(unstarted).await {
+            let retirement = shut_down_route_instance(Arc::clone(&instance));
+            if let Err(escaped) = praxis_policy_orchestration::contain(retirement).await {
                 error!(error = %escaped, "A retired route override instance did not shut down");
             }
+            self.route_instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|tracked| !Arc::ptr_eq(tracked, &instance));
         }
     }
 
@@ -9353,6 +9387,75 @@ plugins:
             Arc::ptr_eq(&tracked[0], &current),
             "the current instance is still tracked"
         );
+    }
+
+    #[test]
+    fn a_dropped_inline_retirement_leaves_the_rest_to_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures::FutureExt as _;
+
+        /// Yields once inside `shutdown`, counting the calls that return.
+        struct YieldsOnce(PluginConfig, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Plugin for YieldsOnce {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        engine.initialize_blocking().expect("initialize");
+        let finished = Arc::new(AtomicUsize::new(0));
+        let instance = |name: &str| -> Arc<dyn Plugin> {
+            Arc::new(YieldsOnce(
+                make_config(name, 10, PluginMode::Sequential),
+                Arc::clone(&finished),
+            ))
+        };
+        let held = [instance("a"), instance("b")];
+        for plugin in &held {
+            praxis_policy_orchestration::block_on(engine.track_route_instance(plugin));
+        }
+        drop(held);
+
+        // Retiring `a` and `b` inline, dropped while `a` is shutting down.
+        let current = instance("current");
+        assert!(
+            engine
+                .track_route_instance(&current)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
+        drop(current);
+        engine
+            .shutdown_blocking()
+            .expect("nothing is detached in caller-thread mode");
+
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            3,
+            "`a`, `b` and `current` each finish shutting down once"
+        );
+        assert!(engine.route_instances.lock().unwrap().is_empty());
     }
 
     #[cfg(feature = "tokio")]

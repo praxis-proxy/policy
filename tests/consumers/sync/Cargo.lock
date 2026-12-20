@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-cmf"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-runtime"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-builtins"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -671,7 +671,9 @@ dependencies = [
  "hmac",
  "http",
  "openssl",
+ "praxis-policy-apl-core",
  "praxis-policy-orchestration",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -685,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-orchestration"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "futures",
 ]

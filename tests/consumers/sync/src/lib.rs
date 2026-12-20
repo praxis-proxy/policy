@@ -20,7 +20,8 @@ mod tests {
     use policy::praxis_policy_core::extensions::MetaExtension;
     use policy::prelude::{
         CmfHook, Extensions, HookHandler, MessagePayload, Plugin, PluginConfig, PluginContext,
-        PluginError, PluginFactory, PluginInstance, PluginMode, PluginResult, TypedHandlerAdapter,
+        PluginError, PluginFactory, PluginInstance, PluginMode, PluginResult, PluginViolation,
+        TypedHandlerAdapter,
     };
     use policy::{AplOptions, DispatchCache, MemorySessionStore, PolicyEngine, register_apl};
 
@@ -44,6 +45,30 @@ routes:
         - cel:
             expr: "deny"
         - "run(counter)"
+"#;
+
+    /// A `parallel:` block with `short_circuit_on_deny: false`, which governs
+    /// concurrent plugins only: a `parallel:` block still stops at a deny.
+    const PARALLEL: &str = r#"
+engine_settings:
+  dispatch: policy
+  short_circuit_on_deny: false
+plugins:
+  - name: denier
+    kind: denier
+    hooks: [cmf.tool_pre_invoke]
+    mode: concurrent
+  - name: counter
+    kind: counter
+    hooks: [cmf.tool_pre_invoke]
+    mode: concurrent
+routes:
+  - tool: parallel
+    authorization:
+      pre_invocation:
+        - parallel:
+            - "run(denier)"
+            - "run(counter)"
 "#;
 
     const FIRE_AND_FORGET_RELOAD: &str = r#"
@@ -95,6 +120,27 @@ routes:
             host.plugin_calls(),
             0,
             "a deny stops the route before the plugin"
+        );
+        host.engine
+            .shutdown_blocking()
+            .expect("a sync host has no async work to drain");
+    }
+
+    #[test]
+    fn a_parallel_block_reports_its_first_deny_and_starts_no_later_branch() {
+        let host = Host::start(PARALLEL);
+
+        let result = host.call("parallel");
+
+        let violation = result.violation.as_ref().expect("the block denies");
+        assert_eq!(
+            violation.reason, DENIER_REASON,
+            "the first branch's deny is the one reported: {violation:?}"
+        );
+        assert_eq!(
+            host.plugin_calls(),
+            0,
+            "no branch after the deny starts on the calling thread"
         );
         host.engine
             .shutdown_blocking()
@@ -434,6 +480,7 @@ routes:
             let plugin_calls = Arc::clone(&factory.calls);
             let engine = Arc::new(PolicyEngine::default());
             engine.register_factory("counter", Box::new(factory));
+            engine.register_factory("denier", Box::new(DenierFactory));
             register_apl(
                 &engine,
                 AplOptions {
@@ -546,6 +593,47 @@ routes:
         ) -> PluginResult<MessagePayload> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             PluginResult::allow()
+        }
+    }
+
+    const DENIER_REASON: &str = "the first branch denies";
+
+    /// Denies every call.
+    struct Denier {
+        cfg: PluginConfig,
+    }
+
+    impl Plugin for Denier {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+    }
+
+    impl HookHandler<CmfHook> for Denier {
+        async fn handle(
+            &self,
+            _payload: &MessagePayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> PluginResult<MessagePayload> {
+            PluginResult::deny(PluginViolation::new("parallel_deny", DENIER_REASON))
+        }
+    }
+
+    struct DenierFactory;
+
+    impl PluginFactory for DenierFactory {
+        fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+            let plugin = Arc::new(Denier {
+                cfg: config.clone(),
+            });
+            Ok(PluginInstance {
+                plugin: plugin.clone(),
+                handlers: vec![(
+                    "cmf.tool_pre_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+                )],
+            })
         }
     }
 

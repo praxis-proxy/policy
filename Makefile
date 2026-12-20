@@ -270,7 +270,7 @@ check-sync-consumer:
 				--no-default-features --features "$$features" -e "$$edges",$(SYNC_CONSUMER_LOCK)); \
 		done; \
 	done
-	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,8)
+	@$(call run_selected,$(CRYPTO_CONSUMER_CARGO) test --manifest-path $(SYNC_CONSUMER_MANIFEST) --locked --lib,9)
 	@echo "Synchronous consumer lifecycle and Tokio-free graph passed"
 
 .PHONY: check-fips-graph
