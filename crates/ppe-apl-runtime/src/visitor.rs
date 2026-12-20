@@ -1068,6 +1068,7 @@ impl ConfigVisitor for AplConfigVisitor {
         }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         validate_plugin_overrides("global", &compiled, mgr)?;
+        validate_delegate_steps("global", &compiled)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1482,6 +1483,7 @@ impl AplConfigVisitor {
                 warn_unreferenced_plugin_overrides(&effective);
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
                 validate_plugin_overrides(&route_key, &effective, mgr)?;
+                validate_delegate_steps(&route_key, &effective)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -2004,6 +2006,23 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
             );
         }
     }
+}
+
+/// Refuse a `delegate(...)` step whose keys or values would fail on every
+/// request, so a misspelled key fails the load instead of being dropped.
+fn validate_delegate_steps(location: &str, route: &CompiledRoute) -> Result<(), VisitorError> {
+    let mut first_error = None;
+    let mut visit = |effect: &Effect| {
+        if let Effect::Delegate(step) = effect
+            && first_error.is_none()
+            && let Err(e) = crate::delegation_invoker::validate_delegate_step(step)
+        {
+            first_error = Some(format!("{location}: {}: {e}", step.source));
+        }
+    };
+    walk_effects(&route.pre_invocation, &mut visit);
+    walk_effects(&route.post_invocation, &mut visit);
+    first_error.map_or(Ok(()), |e| Err(e.into()))
 }
 
 /// Refuse an override that drops a secret grant where the drop cannot apply.

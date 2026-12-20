@@ -1123,6 +1123,53 @@ route:
     );
 }
 
+/// A misspelled step key fails the step before the delegator is called, even
+/// for a policy that skipped the load-time check.
+#[tokio::test]
+async fn an_unknown_step_key_fails_closed_without_calling_the_delegator() {
+    let ledger: Arc<Mutex<Vec<DelegateCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Arc::new(RecordingDelegate {
+        cfg: delegate_cfg("workday-oauth"),
+        ledger: Arc::clone(&ledger),
+        grant_scopes: Some(vec!["read_compensation".to_owned()]),
+        grant_audience: "workday-api".to_owned(),
+        deny_code: None,
+        observed_extensions: Arc::new(Mutex::new(None)),
+    });
+    let yaml = r#"
+plugins:
+  - name: workday-oauth
+    kind: test
+    hooks: [token.delegate]
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(workday-oauth, target: workday-api, permission: [read_compensation], on_error: continue)"
+"#;
+    let (mgr, cfg, _cache) = build_setup(
+        "any",
+        yaml,
+        vec![(
+            "workday-oauth".to_owned(),
+            Arc::clone(&plugin),
+            delegate_cfg("workday-oauth"),
+        )],
+    )
+    .await;
+    let (_decision, bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert!(
+        ledger.lock().unwrap().is_empty(),
+        "the delegator must not run"
+    );
+    assert_eq!(minted_tokens(&ext), 0);
+    assert!(
+        delegation_unmet(&ext),
+        "the host must learn delegation failed"
+    );
+    assert!(!bag.contains("delegation.granted"));
+}
+
 /// Under step-level `on_error: continue`, an ignored delegator failure lets
 /// the route go on without `delegation.granted`.
 #[tokio::test]

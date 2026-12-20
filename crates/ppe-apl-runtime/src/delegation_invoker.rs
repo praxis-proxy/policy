@@ -18,9 +18,8 @@
 //      the inbound bearer token (from
 //      `Extensions.raw_credentials.inbound_tokens[User]`) plus the
 //      step's `config_override` (target / audience / permissions /
-//      attenuation — schema is plugin-defined; we map a few
-//      well-known keys onto the typed payload builders and stash
-//      everything else as metadata for plugin-specific consumption).
+//      attenuation). Each known key maps onto a typed payload builder;
+//      an unknown key is refused, at load and here.
 //   3. Calls `mgr.invoke_entries::<TokenDelegateHook>(&[entry], ...)`.
 //   4. Pulls the resulting `DelegationPayload` from the
 //      `PipelineResult`, applies it to the shared `Extensions` (via
@@ -113,6 +112,8 @@ impl DelegationInvoker for DelegationPluginInvoker {
 impl DelegationPluginInvoker {
     /// Dispatch `step` to its delegator. Allows only when it minted a token.
     async fn dispatch(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
+        validate_delegate_step(step)?;
+
         // Resolve the plugin's token.delegate entry out of
         // `self.plan.delegation_entries`. Routes that don't reference this
         // plugin in `pre_invocation:` / `post_invocation:` at compile time
@@ -136,9 +137,8 @@ impl DelegationPluginInvoker {
         // each recognized key is lifted onto the typed DelegationPayload.
         // Recognized keys: `target` (required), `subject`, `actor`,
         // `audience`, `permissions`, `target_type`, `auth_enforced_by`, and
-        // `attenuation`. Any other key is intentionally dropped: the payload
-        // has no untyped input channel, so an unrecognized key never reaches
-        // the plugin.
+        // `attenuation`. Any other key was refused above: the payload has no
+        // untyped input channel, so it would never reach the plugin.
         //
         // There is deliberately no `mode` key: the delegation mode is
         // *derived* from `subject` by the handler rather than declared, so a
@@ -300,6 +300,50 @@ impl DelegationPluginInvoker {
             granted_expires_at: Some(tok.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         })
     }
+}
+
+/// Keys a `delegate(...)` step may carry.
+const STEP_KEYS: &[&str] = &[
+    "target",
+    "subject",
+    "actor",
+    "audience",
+    "permissions",
+    "target_type",
+    "auth_enforced_by",
+    "attenuation",
+];
+
+/// Check a `delegate(...)` step's keys and values without dispatching it.
+///
+/// Run at config load and again before each dispatch. An unknown key is
+/// refused rather than dropped, so a misspelled `permissions` cannot leave
+/// the `IdP` to pick the scope.
+pub(crate) fn validate_delegate_step(step: &DelegateStep) -> Result<(), DelegationError> {
+    let cfg = match &step.config_override {
+        None | Some(serde_yaml::Value::Null) => return Ok(()),
+        Some(value) => value.as_mapping().ok_or_else(|| {
+            DelegationError::InvalidConfig("`delegate` config must be a mapping".into())
+        })?,
+    };
+    if let Some(key) = cfg
+        .keys()
+        .find(|key| !key.as_str().is_some_and(|k| STEP_KEYS.contains(&k)))
+    {
+        let key = key
+            .as_str()
+            .map_or_else(|| format!("{key:?}"), str::to_owned);
+        return Err(DelegationError::InvalidConfig(format!(
+            "unknown `delegate` key `{key}` (expected one of: {})",
+            STEP_KEYS.join(", ")
+        )));
+    }
+    let cfg = Some(cfg);
+    let subject = subject_from_cfg(cfg)?;
+    reject_unsupported_actor_combo(&subject, role_from_cfg(cfg, "actor")?.as_ref())?;
+    permissions_from_cfg(cfg)?;
+    attenuation_from_cfg(cfg)?;
+    Ok(())
 }
 
 /// Resolve a `TokenRole` from the `actor` step-config key, whose

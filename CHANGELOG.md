@@ -32,6 +32,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `RawCredentialsExtension::delegation_unmet`, so a host can strip or refuse
   the caller's credential when delegation applied to the request but produced
   none. See "When a delegation fails" in the identity and delegation guide.
+- **The OAuth delegator refuses attenuation it cannot enforce, and a
+  `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
+  `attenuation` with `actions` or `resource_template` and ignored both, so the
+  minted token was not narrowed as the route asked. It now denies the step with
+  `delegation.attenuation_unsupported` before calling the IdP, as
+  `delegator/vault` does; `capabilities` and `ttl_seconds` work as before. A
+  `delegate` step key other than `target`, `audience`, `permissions`,
+  `subject`, `actor`, `target_type`, `auth_enforced_by`, `attenuation` or
+  `on_error` was dropped, so a misspelled `permissions` let the IdP pick the
+  scope. It now fails the config load, and fails the step on each request for a
+  policy that skipped the load check. Invalid `subject`, `actor`,
+  `permissions` and `attenuation` values now also fail at load instead of on
+  the first request.
 - **A `DPoP` proof is consumed once per process, not once per resolver
   instance.** `JwtIdentityFactory` gave every resolver it built its own
   in-memory replay store. A route `authentication:` step with its own

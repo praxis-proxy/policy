@@ -147,11 +147,10 @@ pub struct DelegateStep {
     /// hook.
     pub plugin_name: String,
 
-    /// Per-call config overrides applied for this delegation only.
-    /// Layered on top of the plugin's default config; the framework's
-    /// `build_override_entries` plumbing handles the merge.
-    /// Common keys: `target`, `audience`, `permissions`, `mode`,
-    /// `attenuation`. Schema is plugin-defined.
+    /// Per-call arguments for this delegation only: `target`,
+    /// `audience`, `permissions`, `subject`, `actor`, `target_type`,
+    /// `auth_enforced_by`, `attenuation`. The runtime refuses any
+    /// other key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_override: Option<serde_yaml::Value>,
 

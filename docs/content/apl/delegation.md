@@ -215,6 +215,42 @@ cached per `(subject, workload, delegator, target, audience, scopes,
 attribution)`, so tokens minted for one calling agent or one plugin instance
 are never silently replaced by another's.
 
+## Step keys and attenuation
+
+A `delegate` step accepts `target`, `audience`, `permissions`, `subject`,
+`actor`, `target_type`, `auth_enforced_by`, `attenuation` and `on_error`. Any
+other key fails the config load, so a misspelled `permissions` cannot leave the
+IdP to choose the scope. A step that skipped the load check fails on each
+request instead.
+
+`attenuation` narrows the minted credential further. It is a nested map, so it
+needs the map form:
+
+<!-- validate: phase-list -->
+```yaml
+- delegate:
+    plugin: workday-oauth
+    config:
+      target: workday-api
+      audience: workday-api
+      permissions: [read_compensation]
+      attenuation:
+        capabilities: [audit]
+        ttl_seconds: 120
+```
+
+| Field | `delegator/oauth` | `delegator/vault` |
+|-------|-------------------|-------------------|
+| `capabilities` | Added to the requested `scope`. | Refused. |
+| `ttl_seconds` | Shortens the token lifetime, never extends it. | Refused. |
+| `actions` | Refused. | Refused. |
+| `resource_template` | Refused. | Refused. |
+
+A refused field denies the step with `delegation.attenuation_unsupported`
+before the IdP or Vault is called. Neither delegator can narrow a credential to
+actions or a resource, so each refuses them rather than mint a credential wider
+than the route asked for.
+
 ## Delegation attributes
 
 After a `delegate` effect, policy can read the outcome and the delegation
