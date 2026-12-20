@@ -157,8 +157,8 @@ the flat bag by its dots, one level per dotted name. A bag key that splits
 into more than 128 names, such as a top-level argument or result member name
 holding more than 126 dots, denies the step with the same `pdp.input_too_deep`
 code, whatever `on_error` says. In a `when:` condition it is an evaluation
-error, which denies. CEL keeps a header name as one name, so only OPA counts
-the dots in a header name.
+error, which denies. Both keep a header name as one name, so the dots in a
+header name never count.
 
 ### Evaluation limits
 

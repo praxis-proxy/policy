@@ -2165,32 +2165,45 @@ modules:
         )
     }
 
-    /// One shallow member or header name holding 100k dots passes the
-    /// structured-depth check. Split into a 100k-level tree on the async
-    /// worker, it overflowed the stack and aborted the process. It denies
-    /// instead, even under `on_error: allow`.
+    /// One shallow member name holding 100k dots passes the structured-depth
+    /// check. Split into a 100k-level tree on the async worker, it overflowed
+    /// the stack and aborted the process. It denies instead, even under
+    /// `on_error: allow`.
     #[test]
     fn a_key_with_too_many_dotted_segments_denies_without_overflowing() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        for prefix in ["args", "http.request_headers"] {
-            let mut bag = AttributeBag::new();
-            bag.set(dotted_key(prefix, 100_000), 1_i64);
-            let resolver = resolver(&["package deep\nallow := true\n"], OnError::Allow);
-            let out = runtime
-                .block_on(async move {
-                    tokio::spawn(async move {
-                        resolver
-                            .evaluate(&call("data.deep.allow", None), &bag)
-                            .await
-                    })
-                    .await
-                    .expect("the evaluation task must not die")
+        let mut bag = AttributeBag::new();
+        bag.set(dotted_key("args", 100_000), 1_i64);
+        let resolver = resolver(&["package deep\nallow := true\n"], OnError::Allow);
+        let out = runtime
+            .block_on(async move {
+                tokio::spawn(async move {
+                    resolver
+                        .evaluate(&call("data.deep.allow", None), &bag)
+                        .await
                 })
+                .await
+                .expect("the evaluation task must not die")
+            })
+            .unwrap();
+        assert!(denied_too_deep(&out), "{out:?}");
+    }
+
+    /// A header name is one name, however many dots it holds.
+    #[tokio::test]
+    async fn a_dotted_header_name_is_not_too_deep() {
+        let r = resolver(&["package deep\nallow := true\n"], OnError::Deny);
+        for headers in ["http.request_headers", "http.response_headers"] {
+            let mut bag = AttributeBag::new();
+            bag.set(dotted_key(headers, 100_000), "1");
+            let out = r
+                .evaluate(&call("data.deep.allow", None), &bag)
+                .await
                 .unwrap();
-            assert!(denied_too_deep(&out), "{prefix}: {out:?}");
+            assert_eq!(out.decision, Decision::Allow, "{headers}: {out:?}");
         }
     }
 

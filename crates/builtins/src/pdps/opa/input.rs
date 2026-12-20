@@ -23,11 +23,12 @@
 //
 // Collision rule: if a key is both a leaf and a namespace prefix (`delegation`
 // AND `delegation.depth`), the namespace (object) wins and the scalar leaf is
-// dropped with a `tracing::warn!`, matching the CEL resolver.
+// dropped with a `tracing::warn!`, matching the CEL resolver. A header name is
+// never split, so `input.http.request_headers["x.y"]` reads the `x.y` header.
 //
 // A key that splits into more than `MAX_STRUCTURED_DEPTH` names is refused
 // with `KeyTooDeep` rather than nested, so the recursion below stays shallow
-// whatever member or header names a client sends.
+// whatever member names a client sends.
 //
 // Structured input is overlaid after the bag tree is built. Structured `args`
 // replaces the whole bag-derived `args` subtree, so a field's type never
@@ -188,13 +189,30 @@ fn bag_to_map(
         {
             continue;
         }
-        let segments: Vec<&str> = key.split('.').collect();
+        let segments = segments(key);
         if segments.len() > MAX_STRUCTURED_DEPTH {
             return Err(KeyTooDeep);
         }
         insert(&mut root, key, &segments, attr_to_value(value));
     }
     Ok(node_map_to_map(root))
+}
+
+/// A bag key split into the objects it nests under.
+///
+/// A header name is one segment even when it contains a dot, which RFC 9110
+/// allows. Split, a client's `x-api-key.a` header would replace the value of
+/// `x-api-key` with an object, hiding a header a gateway may have set.
+fn segments(key: &str) -> Vec<&str> {
+    for (prefix, headers) in [
+        ("http.request_headers.", "request_headers"),
+        ("http.response_headers.", "response_headers"),
+    ] {
+        if let Some(name) = key.strip_prefix(prefix) {
+            return vec!["http", headers, name];
+        }
+    }
+    key.split('.').collect()
 }
 
 /// A bag key as it may appear in a log line. Keys below a payload namespace
@@ -371,6 +389,29 @@ mod tests {
         engine.set_input(build_rego_input(bag, structured).unwrap());
         let v = engine.eval_rule("data.t.v".to_owned()).unwrap();
         serde_json::from_str(&v.to_json_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_dotted_header_name_does_not_hide_another_header() {
+        for headers in ["request_headers", "response_headers"] {
+            let mut bag = AttributeBag::new();
+            bag.set(format!("http.{headers}.x-bot-score"), "high");
+            bag.set(format!("http.{headers}.x-bot-score.z"), "1");
+            assert!(
+                rego_eval(
+                    &format!("input.http.{headers}[\"x-bot-score\"] == \"high\""),
+                    &bag
+                ),
+                "{headers}: x-bot-score keeps its value beside x-bot-score.z"
+            );
+            assert!(
+                rego_eval(
+                    &format!("input.http.{headers}[\"x-bot-score.z\"] == \"1\""),
+                    &bag
+                ),
+                "{headers}: x-bot-score.z is a key of its own"
+            );
+        }
     }
 
     #[test]

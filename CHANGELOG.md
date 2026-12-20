@@ -240,6 +240,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `bag_to_context`, `bag_to_input`, `build_input` and `build_rego_input` now
   return `Result<_, KeyTooDeep>`, and `PdpDecision::input_too_deep` builds the
   shared deny.
+- **A dotted header name no longer hides another header from OPA.** The Rego
+  input split header names on their dots, so a client header `x-bot-score.z`
+  turned `input.http.request_headers["x-bot-score"]` into an object and hid the
+  value a gateway set there. OPA now keeps each request and response header
+  name whole, as CEL does: `input.http.request_headers["x-bot-score.z"]` is a
+  key of its own, and a dotted header name no longer counts toward the
+  `pdp.input_too_deep` limit. Rego that read a dotted header through nested
+  fields (`input.http.request_headers["x"]["y"]`) must use the full name.
 
 ## [0.9.0] - 2026-12-17
 
