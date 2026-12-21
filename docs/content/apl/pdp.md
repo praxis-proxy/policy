@@ -198,9 +198,11 @@ step reaches that `global.pdp` entry draws from the same
 `max_concurrent_evaluations`. One authenticated client that keeps that many
 expensive evaluations in flight leaves none for anyone else, whose steps then
 deny with `pdp.evaluation_capacity_exceeded`. The budgets bound how long each
-evaluation holds its slot, at most `max_evaluation_ms` for OPA, so a client
-needs roughly `max_concurrent_evaluations` such requests per budget period to
-hold them all. The guard against one caller holding the cap is a per-subject
+evaluation runs, at most `max_evaluation_ms` for OPA. A slot is taken before
+the evaluation is queued on the shared blocking thread pool, so it is held for
+that queue time as well. With no queueing, a client needs roughly
+`max_concurrent_evaluations` such requests per budget period to hold them all;
+a busy pool lowers that. The guard against one caller holding the cap is a per-subject
 rate limit on the routes that evaluate the policy; see [Rate
 limiting](../guides/rate-limiting.md). Size `max_concurrent_evaluations` for
 the concurrent evaluations legitimate traffic needs, and keep the budgets

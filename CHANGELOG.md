@@ -203,8 +203,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   cache, a failing host function, a Rego time builtin) admitted every later
   identical request without evaluating it. No decision produced by an error
   is cached now, under either `on_error`, including the compile error and
-  CEL function registration denies. The current request still follows
-  `on_error`, and the next one evaluates again.
+  CEL function registration denies. A runtime error on the current request
+  still follows `on_error`, while a CEL compile or function-registration
+  failure and an OPA compile failure deny whatever `on_error` says, as
+  before. The next request evaluates again.
 - **The quota plugin refuses a `mode` or `on_error` that cannot enforce.**
   `quota/limitador` loaded with `mode: audit`, `transform`,
   `fire_and_forget` or `concurrent`, where an over-budget deny was dropped,
