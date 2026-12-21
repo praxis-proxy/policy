@@ -666,6 +666,57 @@ impl ClaimMapConfig {
     }
 }
 
+impl ClaimMapConfig {
+    /// This map with `overlay` laid over it, section by section and field by
+    /// field: how an inline `claim_map` extends a preset.
+    ///
+    /// A field the overlay sets replaces this map's field whole, candidates
+    /// included; a field the overlay sets to `null` removes it. Sections and
+    /// fields the overlay does not mention are kept. The result is compiled
+    /// like any authored map, so the overlay gets the same validation.
+    ///
+    /// ```
+    /// use praxis_policy_core::identity::mapping::ClaimMapConfig;
+    ///
+    /// let preset: ClaimMapConfig = serde_json::from_value(serde_json::json!({
+    ///     "subject": {"id": "sub", "roles": "realm_access.roles", "teams": "groups"},
+    /// }))?;
+    /// let inline: ClaimMapConfig = serde_json::from_value(serde_json::json!({
+    ///     "subject": {"roles": ["realm_access.roles", "resource_access.api.roles"], "teams": null},
+    /// }))?;
+    /// let subject = preset.extended_by(&inline).subject.unwrap_or_default();
+    /// assert_eq!(subject.0.get("id"), Some(&serde_json::json!("sub")));
+    /// assert!(!subject.0.contains_key("teams"));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn extended_by(&self, overlay: &Self) -> Self {
+        Self {
+            subject: extend_section(self.subject.as_ref(), overlay.subject.as_ref()),
+            client: extend_section(self.client.as_ref(), overlay.client.as_ref()),
+            workload: extend_section(self.workload.as_ref(), overlay.workload.as_ref()),
+        }
+    }
+}
+
+fn extend_section(
+    base: Option<&RoleMapConfig>,
+    overlay: Option<&RoleMapConfig>,
+) -> Option<RoleMapConfig> {
+    let Some(RoleMapConfig(overlay)) = overlay else {
+        return base.cloned();
+    };
+    let mut fields = base.map(|section| section.0.clone()).unwrap_or_default();
+    for (name, value) in overlay {
+        if value.is_null() {
+            fields.remove(name);
+        } else {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
+    Some(RoleMapConfig(fields))
+}
+
 fn compile_role(
     role: &str,
     allowed: &[&'static str],
@@ -799,6 +850,12 @@ mod tests {
         config(value)
             .compile()
             .expect_err("the map should be rejected")
+    }
+
+    fn merged_compiles(base: &ClaimMapConfig, overlay: &ClaimMapConfig) {
+        base.extended_by(overlay)
+            .compile()
+            .expect("the merged map should compile");
     }
 
     fn authored_paths(field: &CompiledField) -> Vec<String> {
@@ -1397,6 +1454,80 @@ mod tests {
 
     /// A misspelled section name is caught by the top level, which lists the
     /// sections a map may declare.
+    // ---- extending a preset ----------------------------------------------
+
+    #[test]
+    fn an_overlay_field_replaces_the_base_field_and_keeps_the_rest() {
+        let base = config(json!({
+            "subject": {"id": "sub", "roles": "realm_access.roles", "permissions": "scope"},
+            "client": {"client_id": "azp"},
+        }));
+        let overlay = config(json!({
+            "subject": {"roles": ["realm_access.roles", "resource_access.api.roles"]},
+        }));
+        let merged = base.extended_by(&overlay);
+
+        let subject = merged.subject.as_ref().expect("the base section is kept");
+        assert_eq!(
+            subject.0.get("roles"),
+            Some(&json!(["realm_access.roles", "resource_access.api.roles"])),
+            "the overlay replaces the field whole rather than merging candidates"
+        );
+        assert_eq!(
+            subject.0.get("id"),
+            Some(&json!("sub")),
+            "untouched fields stay"
+        );
+        assert_eq!(subject.0.get("permissions"), Some(&json!("scope")));
+        assert_eq!(
+            merged.client, base.client,
+            "a section the overlay does not mention stays"
+        );
+    }
+
+    #[test]
+    fn a_null_overlay_field_removes_the_base_field() {
+        let base = config(json!({"subject": {"id": "sub", "teams": "groups"}}));
+        let overlay = config(json!({"subject": {"teams": null}}));
+        let merged = base.extended_by(&overlay);
+        let subject = merged.subject.expect("the section is kept");
+        assert!(!subject.0.contains_key("teams"), "null removes the field");
+        assert_eq!(subject.0.get("id"), Some(&json!("sub")));
+        merged_compiles(&base, &overlay);
+    }
+
+    #[test]
+    fn an_overlay_adds_a_section_the_base_lacks() {
+        let base = config(json!({"subject": {"id": "sub"}}));
+        let overlay = config(json!({"workload": {"spiffe_id": "sub", "teams": null}}));
+        let merged = base.extended_by(&overlay);
+        assert_eq!(
+            merged.workload,
+            Some(RoleMapConfig(
+                [("spiffe_id".to_owned(), json!("sub"))].into()
+            )),
+            "a new section is the overlay's, with nothing to remove"
+        );
+        assert_eq!(merged.subject, base.subject);
+    }
+
+    #[test]
+    fn an_empty_overlay_leaves_the_base_unchanged() {
+        let base = config(json!({"subject": {"id": "sub"}, "client": {"client_id": "azp"}}));
+        assert_eq!(base.extended_by(&ClaimMapConfig::default()), base);
+    }
+
+    #[test]
+    fn a_bad_overlay_field_still_fails_to_compile_once_merged() {
+        let base = config(json!({"subject": {"id": "sub"}}));
+        let overlay = config(json!({"subject": {"roles": "realm_access..roles"}}));
+        let err = base
+            .extended_by(&overlay)
+            .compile()
+            .expect_err("the merged map is validated like an inline one");
+        assert!(err.contains("subject.roles"), "{err}");
+    }
+
     #[test]
     fn an_unknown_top_level_section_is_rejected() {
         let err = serde_json::from_value::<ClaimMapConfig>(json!({"subjekt": {"id": "sub"}}))

@@ -17,6 +17,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Extend a claim-map preset inline.** `identity/jwt` accepts `claim_mapper`
+  and `claim_map` together: the inline map extends the preset per section,
+  field by field. A field it sets replaces the preset's whole, `null` removes
+  one, and anything it does not mention keeps the preset's. The merged map is
+  validated like an inline map. Setting both used to fail the load.
+
 ### Security
 
 - **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join

@@ -433,7 +433,8 @@ impl JwtIdentityResolver {
         }
 
         // Resolve the claim map: an inline `claim_map`, a preset named by
-        // `claim_mapper`, or the standard preset. Unknown names and malformed
+        // `claim_mapper`, the preset extended by the inline map field by field
+        // when both are set, or the standard preset. Unknown names and malformed
         // maps are config errors rather than silent fallbacks, so an operator's
         // typo fails at load rather than denying every request.
         let config_error = |message: String| {
@@ -467,12 +468,16 @@ impl JwtIdentityResolver {
         }
 
         let compiled = match (typed.claim_map.as_ref(), typed.claim_mapper.as_deref()) {
-            (Some(_), Some(named)) => {
-                return Err(config_error(format!(
-                    "`claim_map` and `claim_mapper: {named}` are both set; pick one, an inline \
-                     map or a preset by name"
-                )));
-            },
+            (Some(inline), Some(named)) => presets::lookup(named)
+                .map_err(&config_error)?
+                .authored()
+                .extended_by(inline)
+                .compile()
+                .map_err(|e| {
+                    config_error(format!(
+                        "`claim_map` extending `claim_mapper: {named}` is not usable: {e}"
+                    ))
+                })?,
             (Some(inline), None) => inline
                 .compile()
                 .map_err(|e| config_error(format!("`claim_map` is not usable: {e}")))?,
@@ -2081,13 +2086,14 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_both_claim_mapper_and_claim_map() {
+    fn a_bad_claim_map_field_over_a_preset_fails_the_load_naming_both() {
         let err = build_err(json!({
             "claim_mapper": "keycloak",
-            "claim_map": {"subject": {"id": "sub"}},
+            "claim_map": {"subject": {"roles": "realm_access..roles"}},
         }));
-        assert!(err.contains("claim_mapper"), "{err}");
         assert!(err.contains("claim_map"), "{err}");
+        assert!(err.contains("keycloak"), "{err}");
+        assert!(err.contains("subject.roles"), "{err}");
     }
 
     #[test]
@@ -3215,6 +3221,42 @@ mod tests {
         .expect("a valid resolver config")
     }
 
+    /// A `role: user` resolver for the test issuer, with `settings` merged into
+    /// its config.
+    fn user_resolver(settings: Value) -> JwtIdentityResolver {
+        let mut config = json!({
+            "trusted_issuers": [{
+                "issuer": "https://idp.example",
+                "audiences": ["test-aud"],
+                "algorithms": ["HS256"],
+                "decoding_key": { "kind": "secret", "secret": "test-secret" },
+            }],
+        });
+        let target = config.as_object_mut().expect("an object");
+        for (k, v) in settings.as_object().expect("settings must be an object") {
+            target.insert(k.clone(), v.clone());
+        }
+        JwtIdentityResolver::new(cfg_with_config("jwt", config)).expect("a valid resolver config")
+    }
+
+    /// The subject a valid token carrying `extra` resolves to.
+    async fn subject_for(
+        resolver: &JwtIdentityResolver,
+        extra: Value,
+    ) -> praxis_policy_core::extensions::SubjectExtension {
+        let token = sign_with(b"test-secret", &valid_claims(extra));
+        let result = result_for(resolver, &token).await;
+        assert!(
+            result.continue_processing,
+            "the token must be accepted: {:?}",
+            result.violation
+        );
+        result
+            .modified_payload
+            .and_then(|p| p.subject)
+            .expect("the subject slot must be filled")
+    }
+
     async fn result_for(
         resolver: &JwtIdentityResolver,
         token: &str,
@@ -3255,6 +3297,69 @@ mod tests {
             Some(token.as_str()),
             "the stash is keyed by the configured role"
         );
+    }
+
+    #[tokio::test]
+    async fn a_claim_map_extends_the_named_preset_field_by_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"roles": {
+                "paths": [
+                    {"path": "realm_access.roles", "array_only": true},
+                    {"path": "resource_access.my-api.roles", "array_only": true},
+                ],
+                "merge": "union",
+            }}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({
+                "realm_access": {"roles": ["hr"]},
+                "resource_access": {"my-api": {"roles": ["payroll"]}},
+                "scope": "openid email",
+            }),
+        )
+        .await;
+        let mut roles: Vec<&str> = subject.roles.iter().map(String::as_str).collect();
+        roles.sort_unstable();
+        assert_eq!(
+            roles,
+            ["hr", "payroll"],
+            "the inline field replaces the preset's"
+        );
+        assert!(
+            subject.permissions.contains("email"),
+            "a field the inline map does not mention keeps the preset's paths"
+        );
+        assert_eq!(
+            subject.id.as_deref(),
+            Some("alice"),
+            "the preset's anchor stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_null_in_the_claim_map_removes_a_preset_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"permissions": null}},
+        }));
+        let subject = subject_for(&resolver, json!({"scope": "openid email"})).await;
+        assert!(
+            subject.permissions.is_empty(),
+            "the removed field maps nothing: {:?}",
+            subject.permissions
+        );
+    }
+
+    #[test]
+    fn a_claim_map_may_add_a_section_its_preset_lacks() {
+        JwtIdentityResolver::new(cfg_with_mapper(json!({
+            "claim_mapper": "keycloak",
+            "role": "caller_workload",
+            "claim_map": {"workload": {"spiffe_id": "sub"}},
+        })))
+        .expect("the inline map supplies the section the preset omits");
     }
 
     /// Omitting `audiences` used to disable `aud` checking, the same

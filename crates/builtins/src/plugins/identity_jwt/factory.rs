@@ -23,8 +23,8 @@
 //
 //           claim_mapper: keycloak
 //
-// or write a map, for a shape no preset covers. Mutually exclusive with
-// `claim_mapper`:
+// or write a map, for a shape no preset covers. Beside `claim_mapper`, the map
+// extends the preset field by field instead:
 //
 //           claim_map:
 //             subject:
@@ -252,8 +252,8 @@ mod tests {
             }),
             serde_json::json!({
                 "trusted_issuers": issuers,
-                "claim_mapper": "standard",
-                "claim_map": {"subject": {"id": "sub"}},
+                "claim_mapper": "keycloak",
+                "claim_map": {"subject": {"roles": "realm_access..roles"}},
             }),
         ] {
             let err = JwtIdentityFactory
@@ -265,6 +265,25 @@ mod tests {
                 "{faulty}: expected a config error, got {err:?}"
             );
         }
+    }
+
+    /// A route's `authentication:` override reaches the resolver through this
+    /// factory with its `config:` merged over the base, so an override adding a
+    /// `claim_map` to a base naming a preset extends that preset.
+    #[test]
+    fn a_claim_map_beside_a_preset_builds_through_the_factory() {
+        let issuers = valid_config()
+            .get("trusted_issuers")
+            .expect("the base config declares issuers")
+            .clone();
+        let config = serde_json::json!({
+            "trusted_issuers": issuers,
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"teams": "groups"}},
+        });
+        JwtIdentityFactory
+            .create(&cfg(config))
+            .unwrap_or_else(|e| panic!("an extended preset must build: {e:?}"));
     }
 
     /// Every shipped preset is nameable through the factory, which is the path a

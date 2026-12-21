@@ -1927,10 +1927,33 @@ than quietly accepted. A field whose candidates all miss is left empty
 and logged, naming every path tried; `on_missing: deny` makes that a
 refusal instead.
 
+### Extending a preset
+
+Set both, and the inline map extends the preset rather than replacing it. Per
+section (`subject`, `client`, `workload`), a field the inline map sets replaces
+the preset's field whole, candidates included; `null` removes the preset's
+field; fields and sections it does not mention keep the preset's. The merged
+map is validated like any inline map, and a fault fails the load naming the
+preset it extends. This adds Keycloak per-client roles while keeping the
+preset's anchor and permissions:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    roles:                     # replaces the preset's roles field
+      paths:
+        - { path: realm_access.roles, array_only: true }
+        - { path: resource_access.my-api.roles, array_only: true }
+      merge: union
+    teams: groups              # a field the preset omits
+```
+
 Each preset records what it omits. The Keycloak preset maps
-`realm_access.roles`; roles under `resource_access.<client-id>.roles` require a
-custom map because the client ID varies by deployment. Auth0 roles also require
-a custom map because their namespace is deployment-specific. Presets leave
+`realm_access.roles`; roles under `resource_access.<client-id>.roles` need an
+extending map because the client ID varies by deployment. Auth0 roles also need
+one because their namespace is deployment-specific. Presets leave
 fields empty rather than assign the wrong concept: Keycloak's `groups` can
 contain realm roles, and Cognito's `cognito:roles` contains IAM role ARNs.
 The `ibmverify` preset accepts scalar or array values for tenant-provisioned
