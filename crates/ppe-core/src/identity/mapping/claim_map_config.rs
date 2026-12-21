@@ -1463,8 +1463,6 @@ mod tests {
         }
     }
 
-    /// A misspelled section name is caught by the top level, which lists the
-    /// sections a map may declare.
     // ---- the session id ---------------------------------------------------
 
     #[test]
@@ -1494,7 +1492,7 @@ mod tests {
         }
     }
 
-    // ---- extending a preset ----------------------------------------------
+    // ---- extending a preset -----------------------------------------------
 
     #[test]
     fn an_overlay_field_replaces_the_base_field_and_keeps_the_rest() {
@@ -1568,6 +1566,8 @@ mod tests {
         assert!(err.contains("subject.roles"), "{err}");
     }
 
+    /// A misspelled section name is caught by the top level, which lists the
+    /// sections a map may declare.
     #[test]
     fn an_unknown_top_level_section_is_rejected() {
         let err = serde_json::from_value::<ClaimMapConfig>(json!({"subjekt": {"id": "sub"}}))
