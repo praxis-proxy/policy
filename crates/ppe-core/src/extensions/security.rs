@@ -34,11 +34,12 @@ pub enum SubjectType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSource {
-    /// Pre-resolved by an upstream plugin via `AgentExtension.session_id`.
-    /// Highest priority, as an authoritative decision.
+    /// The host-supplied `AgentExtension.session_id`, for a session the host
+    /// or an issuer established. Highest priority.
     Agent,
     /// The subject's issuer-established session id, set by an identity
-    /// resolver from a signed claim. Strongest binding among derived tiers.
+    /// resolver from verified credential data. Strongest binding among
+    /// derived tiers.
     TokenClaim,
     /// Derived from the identity triple. Stable across token refresh.
     Identity,
@@ -145,9 +146,10 @@ pub struct SubjectExtension {
     pub key_binding: Option<KeyBinding>,
 
     /// The issuer-established session this identity authenticated in, set by
-    /// an identity resolver from a signed claim. Session-scoped state, such as
-    /// session taint, is keyed by it when no host-supplied session id is
-    /// present.
+    /// an identity resolver from data it verified or looked up: a signed
+    /// token, an introspection answer, or a key record. Session-scoped state,
+    /// such as session taint, is keyed by it when no host-supplied session id
+    /// is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
