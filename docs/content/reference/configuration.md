@@ -259,7 +259,9 @@ in-process memory store and do not survive a reload or reach a second
 replica. `kind: memory`
 sets that store's `max_sessions` (default 100,000),
 `max_sessions_per_subject` (default 1,000) and an optional sliding
-`ttl_seconds` that expires idle sessions and frees their slots; see
+`ttl_seconds` that expires idle sessions and frees their slots. A
+`ttl_seconds` of 0 fails the load for `kind: memory` and `kind: valkey`
+alike; see
 [Persistence and isolation](../apl/tainting.md#persistence-and-isolation). `attribute_files:` loads the operator-maintained tree policy
 reads under `data.*`, covered in
 [Static Attributes](../apl/attributes.md).

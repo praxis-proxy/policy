@@ -335,6 +335,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   with its labels, and frees its slots, and the expired sessions are swept
   before a cap refuses. Without it, sessions never expire, as before.
   `MemorySessionStore::with_ttl` is new.
+- **`kind: valkey` refuses `ttl_seconds: 0`.** `EXPIRE` with a TTL of 0
+  deletes the key at once, so every append dropped the session's labels and
+  taint never persisted. A zero now fails the load, as it does for
+  `kind: memory`.
 
 ### Documentation
 

@@ -117,6 +117,9 @@ global:
     endpoint: localhost:6379
 ```
 
+Its `ttl_seconds` is a sliding TTL, refreshed by each load and append, and
+must be at least 1: a TTL of 0 would delete a session's labels as soon as they
+are written, so it fails the load. Without it, keys never expire.
 `password` accepts a string, `{ env: NAME }`, or `{ file: PATH }`. File
 contents are trimmed to support mounted secrets. An unset variable or
 unreadable file fails at load.
