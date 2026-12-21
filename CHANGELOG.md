@@ -26,9 +26,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   When a `resource:` route is declared, a hierarchical resource name with a
   literal or `%2e`-encoded `.` or `..` segment is now denied with
   `resource_dot_segment` (400) before any route matches, including
-  `..?x`, `..#f` and slash-less special schemes such as `file:a/../b`.
-  Opaque names such as `urn:` and encoded separators like `%2F` on their
-  own are unaffected.
+  `..?x`, `..#f` and slash-less special schemes such as `file:a/../b` and
+  `file:../b`. The name is read as a URL parser reads it, so a tab or line
+  break (`repo:\n//org/../x`) or a leading or trailing control character or
+  space (`.../.. `) hides no segment. Opaque names such as `urn:` and encoded
+  separators like `%2F` on their own are unaffected.
 - **A `?` glob no longer ranks as an exact name.** `tool: "hr-?"` scored
   like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
   route table and APL dispatch could disagree on the route. It now ranks as

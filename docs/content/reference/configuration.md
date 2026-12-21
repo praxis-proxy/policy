@@ -536,8 +536,11 @@ or as `%2e`, can be bounded by `/`, `\`, `%2f` or `%5c`, and ends at a
 Only hierarchical names are checked: names with no scheme, names whose
 scheme is followed by `/` or `\`, and names with a scheme a URL parser
 always reads as a path (`file`, `ftp`, `http`, `https`, `ws`, `wss`), so
-`file:a/../b` is checked. Opaque names such as `urn:x:..` are not, and an
-encoded separator on its own (`repo://org%2Fname`) is never refused. The
+`file:a/../b` and `file:../b` are checked. Opaque names such as `urn:x:..`
+are not, and an encoded separator on its own (`repo://org%2Fname`) is never
+refused. As a URL parser does, the check first trims leading and trailing
+control characters and spaces and drops tabs and line breaks, so
+`repo:\n//org/../x` and `https://host/a/.. ` are refused too. The
 check runs whether or not the hook has anything to dispatch, so a route
 with only an `assertions:` contract cannot be reached through a dot segment
 either.

@@ -12,9 +12,11 @@
 //
 // Only a hierarchical name is checked: one with no scheme, one whose scheme is
 // followed by a separator (`file:///x`, `repo://org/x`, `C:\x`), or one with a
-// scheme a URL parser always reads as hierarchical (`file:a/../b`). An opaque
-// name such as `urn:a:b` is an identifier with no path to resolve and is left
-// alone.
+// scheme a URL parser always reads as hierarchical (`file:a/../b`,
+// `file:../b`). An opaque name such as `urn:a:b` is an identifier with no path
+// to resolve and is left alone. The name is classified after the trimming and
+// tab and line-break removal a URL parser applies, so `repo:\n//org/../x` is
+// hierarchical, as the parser reads it.
 //
 // An encoded separator (`%2f`, `%5c`) is not refused on its own, because
 // opaque identifiers such as `repo://org%2Fname` carry it legitimately. It
@@ -23,25 +25,30 @@
 
 /// Whether a resource name carries a dot segment in a hierarchical path.
 ///
-/// Segments split on `/`, `\`, `%2f` and `%5c`. A segment is a dot segment
-/// when it reads `.` or `..` once `%2e` is read as `.`, ASCII tab and line
-/// breaks are dropped (a WHATWG URL parser drops them too), and anything from a
-/// `;`, `?` or `#` on is cut, so `..?x` reads as `..`. Escapes match in any
-/// case. The query and fragment are not split off, so a dot segment there
-/// refuses too.
+/// The name is first read the way a WHATWG URL parser reads it: leading and
+/// trailing C0 controls and spaces are trimmed and ASCII tab and line breaks
+/// are dropped, so neither can hide a segment or change how the name
+/// classifies. Only the path after a scheme is split, so `file:../x` has `..`
+/// as its first segment. Segments split on `/`, `\`, `%2f` and `%5c`. A
+/// segment is a dot segment when it reads `.` or `..` once `%2e` is read as
+/// `.`, and anything from a `;`, `?` or `#` on is cut, so `..?x` reads as
+/// `..`. Escapes match in any case. The query and fragment are not split off,
+/// so a dot segment there refuses too.
 pub(crate) fn has_dot_segment(name: &str) -> bool {
-    if !is_hierarchical(name) {
-        return false;
-    }
     let name: String = name
+        .trim_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect::<String>()
+        .collect();
+    let Some(path) = hierarchical_path(&name) else {
+        return false;
+    };
+    let path = path
         .to_ascii_lowercase()
         .replace('\\', "/")
         .replace("%2f", "/")
         .replace("%5c", "/");
-    name.split('/').any(|segment| {
+    path.split('/').any(|segment| {
         let segment = segment.split([';', '?', '#']).next().unwrap_or_default();
         matches!(segment.replace("%2e", ".").as_str(), "." | "..")
     })
@@ -51,20 +58,24 @@ pub(crate) fn has_dot_segment(name: &str) -> bool {
 /// colon, so `http:h/../x` has a path to resolve.
 const SPECIAL_SCHEMES: [&str; 6] = ["file", "ftp", "http", "https", "ws", "wss"];
 
-/// Whether `name` has a path a backend could resolve: no scheme, a special
-/// scheme, or a scheme followed by `/` or `\`.
-fn is_hierarchical(name: &str) -> bool {
+/// The part of `name` a backend could resolve as a path: all of it when it
+/// has no scheme, what follows the colon for a special scheme or a scheme
+/// followed by `/` or `\`, and `None` for an opaque name.
+fn hierarchical_path(name: &str) -> Option<&str> {
     let Some((scheme, rest)) = name.split_once(':') else {
-        return true;
+        return Some(name);
     };
     let mut chars = scheme.chars();
     let is_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    !is_scheme
-        || rest.starts_with(['/', '\\'])
+    if !is_scheme {
+        return Some(name);
+    }
+    (rest.starts_with(['/', '\\'])
         || SPECIAL_SCHEMES
             .iter()
-            .any(|special| scheme.eq_ignore_ascii_case(special))
+            .any(|special| scheme.eq_ignore_ascii_case(special)))
+    .then_some(rest)
 }
 
 #[cfg(test)]
@@ -126,6 +137,41 @@ mod tests {
             "file:notes",
         ] {
             assert!(!has_dot_segment(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tab_or_line_break_after_the_scheme_does_not_hide_a_dot_segment() {
+        for name in [
+            "repo:\n//org/public/../private/key",
+            "repo:\t//org/./key",
+            "repo:\r\n//org/%2e%2e/key",
+        ] {
+            assert!(has_dot_segment(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn leading_and_trailing_controls_and_spaces_do_not_hide_a_dot_segment() {
+        for name in [
+            "https://host/private/public/.. ",
+            "https://host/private/public/%2e%2e\0",
+            "file:///srv/public/x/..\u{1f} ",
+            " \u{1}file:///srv/public/x/./secret",
+        ] {
+            assert!(has_dot_segment(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_segment_after_a_special_scheme_is_checked() {
+        for name in [
+            "file:../secret",
+            "file:%2e%2e/secret",
+            "http:./x",
+            "FILE:..",
+        ] {
+            assert!(has_dot_segment(name), "{name}");
         }
     }
 
