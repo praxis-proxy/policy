@@ -671,7 +671,7 @@ pub async fn evaluate_condition_contained(
 ) -> Result<bool, crate::step::PdpError> {
     if structured.too_deep() {
         return Err(crate::step::PdpError::Dispatch(format!(
-            "structured input nests deeper than {} levels",
+            "input nests deeper than {} levels",
             crate::route::MAX_STRUCTURED_DEPTH
         )));
     }
@@ -4535,6 +4535,14 @@ mod tests {
         };
         assert_eq!(rule_source, crate::route::INPUT_TOO_DEEP_CODE);
         let reason = reason.unwrap();
+        assert_eq!(
+            reason,
+            format!(
+                "PDP step denied: input nests deeper than {} levels",
+                crate::route::MAX_STRUCTURED_DEPTH
+            ),
+            "the reason covers a deep value and a deep dotted key alike"
+        );
         assert!(!reason.contains(DEEP_KEY), "{reason}");
         assert!(!reason.contains(DEEP_LEAF), "{reason}");
     }

@@ -1362,7 +1362,7 @@ impl PdpDecision {
             cacheable: true,
             decision: Decision::Deny {
                 reason: Some(format!(
-                    "PDP step denied: structured input nests deeper than {} levels",
+                    "PDP step denied: input nests deeper than {} levels",
                     crate::route::MAX_STRUCTURED_DEPTH
                 )),
                 rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
