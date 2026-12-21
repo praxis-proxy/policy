@@ -99,7 +99,7 @@ these are verdicts on what the caller presented, not channel failures:
 | `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
 | `elicitation.expired` | The approval expired before anyone answered. |
 | `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
-| `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or `from` does not resolve on the retry. |
+| `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or a `from` attribute does not resolve, on a first call or a retry. |
 | `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
 
 A genuine denial by the approver also always denies, with the step's rule

@@ -120,9 +120,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   resolves `from` on every retry and denies with
   `elicitation.approver_mismatch`, whatever `on_error` says, when the
   approver the channel reports differs, when it reports none, or when
-  `from` does not resolve. `ElicitationInvoker::check` and `validate` take
-  the resolved approver as a new argument, and the runtime passes it to
-  elicitation plugins in the payload's `from`.
+  `from` does not resolve. A `from` attribute that does not resolve now
+  also denies a first call with that code, rather than following
+  `on_error`, so `on_error: continue` no longer skips the approval.
+  `ElicitationInvoker::check` and `validate` take the resolved approver
+  as a new argument, and the runtime passes it to elicitation plugins in
+  the payload's `from`.
 - **`on_error: continue` on an elicitation step no longer skips approval
   for an id the caller supplies.** The caller sets `X-Policy-Elicitation-Id`,
   so an invented, spent or expired id, or an approval whose `scope` did not

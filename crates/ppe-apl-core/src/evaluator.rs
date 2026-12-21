@@ -1251,7 +1251,6 @@ async fn dispatch_elicitation(
             })
         }
     };
-    let fail = |reason: String| fail_with_code(reason, None);
     let reject = |reason: String, code: &str| {
         EffectOutcome::Halt(Decision::Deny {
             reason: Some(reason),
@@ -1298,11 +1297,8 @@ async fn dispatch_elicitation(
                 "elicitation `from` attribute `{}` did not resolve to an identity",
                 step.from
             );
-            return if presented.is_some() {
-                reject(reason, elicitation_codes::APPROVER_MISMATCH)
-            } else {
-                fail(reason)
-            };
+            // Not a channel failure, so `on_error` does not apply.
+            return reject(reason, elicitation_codes::APPROVER_MISMATCH);
         },
         None => step.from.clone(),
     };
@@ -6395,6 +6391,32 @@ mod tests {
             d => panic!("expected fail-closed Deny on unresolved `from`, got {d:?}"),
         }
         // Nothing was dispatched, so no elicitation id was recorded.
+        assert!(bag.get_string("elicitation.id").is_none());
+    }
+
+    #[tokio::test]
+    async fn elicit_unresolved_from_attribute_denies_despite_on_error_continue() {
+        // No `user.manager` in the bag, so `from` does not resolve. That is
+        // not a channel failure, so `on_error: continue` must not skip it.
+        let mut bag = AttributeBag::new();
+        let eval = evaluate_effects(
+            &[elicit_effect(None, Some("continue"))],
+            &mut bag,
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &auto_elicitations(),
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+        )
+        .await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.approver_mismatch"),
+            "{:?}",
+            eval.decision
+        );
         assert!(bag.get_string("elicitation.id").is_none());
     }
 
