@@ -1621,12 +1621,16 @@ fn parallel_branch_label(effect: &Effect) -> String {
 /// Apply a `FieldOp` effect — resolve the path in args/result, run
 /// the pipeline stages, write the outcome back into the payload.
 ///
-/// Out-of-phase ops are silent no-ops: a Pre-phase rule with
-/// `result.X | redact` skips because the result hasn't been produced
-/// yet; a Post-phase rule with `args.X | redact` skips because the
-/// args were already sent on the wire. This is intentional so the
-/// same `when:`/`do:` rule body can be reused across phases without
-/// the author needing to branch on phase.
+/// Out-of-phase ops are silent no-ops when the payload has no field side:
+/// a Pre-phase rule with `result.X | redact` skips because the result
+/// hasn't been produced yet; a Post-phase rule with `args.X | redact`
+/// skips because the args were already sent on the wire. This is
+/// intentional so the same `when:`/`do:` rule body can be reused across
+/// phases without the author needing to branch on phase.
+///
+/// A payload that sets [`crate::route::RoutePayload::field_side`] uses that
+/// side on either hook phase. A tool call inside a model response is post
+/// for the hook and still an argument map for the field.
 ///
 /// Missing fields skip silently too (same as the <args:/result>: phase
 /// pipelines) — a pipeline can't transform what isn't there. If the
@@ -1645,23 +1649,37 @@ async fn dispatch_field_op(
     result_modified: &mut bool,
     payload: &mut crate::route::RoutePayload,
 ) -> EffectOutcome {
-    use crate::route::{apply_omissions, field_parents, get_concrete, omit_field, set_concrete};
+    use crate::route::{
+        FieldSide, apply_omissions, field_parents, get_concrete, omit_field, set_concrete,
+    };
     use crate::step::DispatchPhase;
 
     // Pick the right side of the payload based on the path prefix.
-    // Out-of-phase ops drop silently (see the doc comment).
+    // Out-of-phase ops drop silently unless the payload names a side
+    // (see the doc comment).
     #[derive(Clone, Copy)]
     enum Side {
         Args,
         Result,
     }
+    let forced = payload.field_side;
+    let args_allowed = match forced {
+        Some(FieldSide::Args) => true,
+        Some(FieldSide::Result) => false,
+        None => matches!(phase, DispatchPhase::Pre),
+    };
+    let result_allowed = match forced {
+        Some(FieldSide::Result) => true,
+        Some(FieldSide::Args) => false,
+        None => matches!(phase, DispatchPhase::Post),
+    };
     let (root, subpath, side) = if let Some(rest) = path.strip_prefix("args.") {
-        if !matches!(phase, DispatchPhase::Pre) {
+        if !args_allowed {
             return EffectOutcome::Continue;
         }
         (&mut payload.args, rest, Side::Args)
     } else if let Some(rest) = path.strip_prefix("result.") {
-        if !matches!(phase, DispatchPhase::Post) {
+        if !result_allowed {
             return EffectOutcome::Continue;
         }
         let Some(result) = payload.result.as_mut() else {
