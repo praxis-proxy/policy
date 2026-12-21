@@ -73,9 +73,16 @@ pub const KIND: &str = "identity/jwt";
 /// proofs in an in-memory replay store per configured issuer, shared by every
 /// resolver that trusts that issuer. A route's `config:` override and a policy
 /// reload therefore see the proofs the base instance accepted, and one
-/// issuer's traffic cannot fill the store another issuer's proofs need. The
-/// stores cover one process; use [`Self::with_replay_guard`] to share one
-/// across gateway instances.
+/// issuer's traffic cannot fill the store another issuer's proofs need.
+///
+/// The stores are process-global so that a host building a new engine on
+/// reload still denies a proof the old engine accepted. Every engine in the
+/// process that trusts an issuer therefore shares that issuer's store and its
+/// [`DEFAULT_REPLAY_CAPACITY`] budget, so size for the sum of their proof
+/// rates. Use [`Self::with_replay_guard`] to give an engine its own budget, or
+/// to share one store across gateway instances.
+///
+/// [`DEFAULT_REPLAY_CAPACITY`]: crate::plugins::identity_jwt::dpop::DEFAULT_REPLAY_CAPACITY
 pub struct JwtIdentityFactory;
 
 impl JwtIdentityFactory {

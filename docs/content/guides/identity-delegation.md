@@ -2093,9 +2093,21 @@ their quota can fill it, and each needs a token bound to it. Other issuers
 keep their own stores, so one issuer's traffic cannot deny another's proofs.
 Stores are created from configuration only, one per issuer; a reload that
 names new issuers adds stores, and a store no resolver uses any more is
-dropped once its proofs expire. To size the store differently, register a
-factory with your own guard. That guard is shared by every issuer the
-factory's resolvers trust, so size it for all of them:
+dropped once its proofs expire.
+
+The stores belong to the process, not to one engine. A host that builds a new
+engine on reload, as Praxis does, still sees a proof used before the reload as
+a replay after it, because the store outlives the old engine. The cost is that
+every engine in the process that trusts an issuer shares that issuer's budget,
+and in Praxis each policy filter in the configuration builds its own engine. If
+those engines serve different tenants through one issuer, one tenant's proofs
+can fill the store, and the others' are then denied as
+`auth.dpop_replay_unavailable` until entries expire. Size for the sum: the
+store must hold every engine's peak proof rate for that issuer times the
+retention window. To give an engine its own budget, or a larger one, register a
+factory with your own guard, and keep the guard across reloads so replays stay
+detected. That guard is shared by every issuer the factory's resolvers trust,
+so size it for all of them:
 
 ```rust
 use std::sync::Arc;
