@@ -55,7 +55,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   tool ungoverned. It now runs both, the way a route stacks them, and an
   explicit `<entity>: "*"` route still replaces that. Its `authentication:`
   stacks the same way, so a resolver in `global.defaults.<entity>`
-  authenticates the caller that policy checks. A policy that left a name
+  authenticates the caller that policy checks. `require_revocation` and the
+  `revocation_partial_coverage` alarm cover that fallback too, counting the
+  default's own checkers. A policy that left a name
   unrouted to keep it open now applies `global` to it. When `global` cannot
   apply to an entity type with no routes, such as a rule on a field that type
   does not carry, the load raises `entity_catchall_refused` and such a call is

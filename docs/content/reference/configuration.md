@@ -444,7 +444,11 @@ from `global.revocation` and the default for their entity type. If
 `global.authentication` is set, those requests count as covered only when
 `global.revocation` lists a checker, because an entity default covers only
 its own entity type. Otherwise they are reported like an uncovered route,
-as `global (requests matching no route)`.
+as `global (requests matching no route)`. A tool, prompt, resource or model
+name that matches no route authenticates through its `global.defaults.<entity>`
+as well, so a default that declares `authentication:` or `revocation:` is
+checked on its own, with that default's checkers counting, and reported as
+`global.defaults.<entity> (<entity> names matching no route)`.
 
 [Identity](../guides/identity-delegation.md#revocation) covers where the checks run,
 which identities a checker has to cover, the denial codes, and the

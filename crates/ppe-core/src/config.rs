@@ -5155,7 +5155,9 @@ const NO_ROUTE_FALLBACK: &str = "global (requests matching no route)";
 /// A request matching no route is authenticated by `global.authentication`
 /// and checked by `global.revocation` and its entity's default. An entity
 /// default covers only its own entity type, so only a global checker covers
-/// the fallback.
+/// the fallback. A named entity no route matches also authenticates through
+/// its entity default, so each default that declares `authentication:` or
+/// `revocation:` is checked as its own fallback.
 pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
     let in_use = config.engine_settings.require_revocation
         || step_list_blocks(config, &REVOCATION_BLOCK)
@@ -5164,23 +5166,42 @@ pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
     if !in_use {
         return Vec::new();
     }
-    let uncovered = |route: Option<&RouteEntry>| {
-        if fold_authentication_layers(authentication_layers(config, route, None)).is_empty() {
+    let uncovered = |route: Option<&RouteEntry>, entity_type: Option<&str>| {
+        if fold_authentication_layers(authentication_layers(config, route, entity_type)).is_empty()
+        {
             return false;
         }
-        let layers = step_list_layers(config, &REVOCATION_BLOCK, route, None);
+        let layers = step_list_layers(config, &REVOCATION_BLOCK, route, entity_type);
         let excluded = layers.iter().any(|layer| layer.config.replace_inherited);
         fold_step_layers(layers).is_empty() && !excluded
     };
-    let fallback = uncovered(None).then(|| NO_ROUTE_FALLBACK.to_owned());
+    let fallback = uncovered(None, None).then(|| NO_ROUTE_FALLBACK.to_owned());
+    let mut defaults: Vec<&str> = config
+        .global
+        .defaults
+        .iter()
+        .filter(|(entity_type, default)| {
+            entity_type.as_str() != ENTITY_HTTP
+                && (default.authentication.is_some() || default.revocation.is_some())
+        })
+        .map(|(entity_type, _)| entity_type.as_str())
+        .collect();
+    defaults.sort_unstable();
+    let entity_fallbacks = defaults
+        .into_iter()
+        .filter(|entity_type| uncovered(None, Some(entity_type)))
+        .map(|entity_type| {
+            format!("global.defaults.{entity_type} ({entity_type} names matching no route)")
+        });
     fallback
         .into_iter()
+        .chain(entity_fallbacks)
         .chain(
             config
                 .routes
                 .iter()
                 .enumerate()
-                .filter(|(_, route)| uncovered(Some(route)))
+                .filter(|(_, route)| uncovered(Some(route), None))
                 .map(|(i, route)| route_display_name(route, i)),
         )
         .collect()
@@ -7937,6 +7958,28 @@ routes:
             err.contains("require_revocation") && err.contains(NO_ROUTE_FALLBACK),
             "requests matching no route are authenticated and never checked: {err}"
         );
+    }
+
+    #[test]
+    fn require_revocation_rejects_an_authenticated_entity_default_fallback() {
+        let err = revocation_error(
+            "engine_settings:\n  require_revocation: true\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [jwt]\n",
+        );
+        assert!(
+            err.contains("require_revocation") && err.contains("global.defaults.tool"),
+            "unrouted tool calls authenticate through the default and are never checked: {err}"
+        );
+    }
+
+    #[test]
+    fn an_entity_default_checker_covers_its_own_fallback() {
+        let cfg = revocation_config(
+            "engine_settings:\n  require_revocation: true\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [jwt]\n      revocation: [introspect]\n",
+        )
+        .expect("the default's own checker covers unrouted tool calls");
+        assert!(routes_without_revocation(&cfg).is_empty());
     }
 
     #[test]
