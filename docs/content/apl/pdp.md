@@ -187,6 +187,12 @@ denies. An evaluation keeps its slot until it stops, even after the step's
 30 second timeout gave up on it. A CEL evaluation stops at its next
 iteration once its caller gives up; an OPA one stops at its time budget.
 
+Each refusal logs a warning with alarm `pdp_evaluation_capacity_exceeded`, and
+each budget overrun one with alarm `pdp_evaluation_budget_exceeded`, both
+naming the `dialect`. A decision point logs each alarm at most once a minute,
+counting the repeats it held back in `suppressed`, so a saturated PDP does not
+log once per denied request.
+
 The slots belong to the decision point, not to a caller: every request whose
 step reaches that `global.pdp` entry draws from the same
 `max_concurrent_evaluations`. One authenticated client that keeps that many

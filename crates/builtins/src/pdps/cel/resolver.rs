@@ -51,7 +51,7 @@ use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, P
 
 use crate::pdps::cel::activation::{bag_to_context, condition_to_context};
 use crate::pdps::cel::error::BuildError;
-use crate::pdps::limits::{EvaluationSlots, read_positive, read_positive_usize};
+use crate::pdps::limits::{EvaluationAlarms, EvaluationSlots, read_positive, read_positive_usize};
 use crate::pdps::stack;
 
 /// What to do when an expression errors at runtime (an undeclared
@@ -599,7 +599,7 @@ impl PdpResolver for CelResolver {
         //
         //    The slot and the bounds move into the closure, so an evaluation
         //    whose caller gave up keeps its slot until it stops.
-        let Some(slot) = self.evaluation_slots.try_acquire() else {
+        let Some(slot) = self.evaluation_slots.try_acquire(self.dialect.key()) else {
             return Ok(PdpDecision::evaluation_capacity_exceeded());
         };
         let (bounds, _stop_on_drop) = self.bounds();
@@ -663,9 +663,14 @@ impl PdpResolver for CelResolver {
             .get_or_compile(expr)
             .map_err(|e| PdpError::Dispatch(e.to_string()))?;
         // Off the async worker and bounded, as a step is evaluated.
-        let slot = self.evaluation_slots.try_acquire().ok_or_else(|| {
-            PdpError::Dispatch("CEL condition refused: too many evaluations in progress".to_owned())
-        })?;
+        let slot = self
+            .evaluation_slots
+            .try_acquire(self.dialect.key())
+            .ok_or_else(|| {
+                PdpError::Dispatch(
+                    "CEL condition refused: too many evaluations in progress".to_owned(),
+                )
+            })?;
         let (bounds, _stop_on_drop) = self.bounds();
         let structured = referenced_structured(&program, structured);
         let bag = bag.clone();
@@ -695,8 +700,11 @@ enum Evaluated {
 }
 
 /// What bounds one evaluation: the env carrying the iteration budget, and a
-/// flag set once the caller stops waiting.
+/// flag set once the caller stops waiting. The alarms and dialect report an
+/// evaluation past its budget.
 struct Bounds {
+    alarms: Arc<EvaluationAlarms>,
+    dialect: PdpDialect,
     env: Arc<Env>,
     stopped: Arc<AtomicBool>,
 }
@@ -716,6 +724,8 @@ impl CelResolver {
     fn bounds(&self) -> (Bounds, StopOnDrop) {
         let stopped = Arc::new(AtomicBool::new(false));
         let bounds = Bounds {
+            alarms: self.evaluation_slots.alarms(),
+            dialect: self.dialect.clone(),
             env: Arc::clone(&self.env),
             stopped: Arc::clone(&stopped),
         };
@@ -757,7 +767,7 @@ impl CelResolver {
                 })
             },
             Err(ExecuteError::Budget) => {
-                tracing::warn!("CEL evaluation exceeded its iteration budget; denying the step");
+                bounds.alarms.budget_exceeded(bounds.dialect.key());
                 Evaluated::Decision(PdpDecision::evaluation_budget_exceeded())
             },
             Err(ExecuteError::Registration) => Evaluated::RegistrationFailed,

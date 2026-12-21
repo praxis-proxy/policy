@@ -594,9 +594,11 @@ impl PdpResolver for OpaResolver {
         //    the closure, so one whose caller gave up keeps the slot until it
         //    stops.
         let input = stack::guarded(|| build_rego_input(bag, structured));
-        let Some(slot) = self.evaluation_slots.try_acquire() else {
+        let Some(slot) = self.evaluation_slots.try_acquire(self.dialect.key()) else {
             return Ok(PdpDecision::evaluation_capacity_exceeded());
         };
+        let alarms = self.evaluation_slots.alarms();
+        let dialect = self.dialect.clone();
         let query = query.to_owned();
         let decision_field = self.decision_field.clone();
         let policy_sources = Arc::clone(&self.policy_sources);
@@ -616,7 +618,7 @@ impl PdpResolver for OpaResolver {
                         Mapped::Degenerate(cause) => EvalOutcome::OnError(cause),
                     },
                     Err(e) if e.downcast_ref::<regorus::LimitError>().is_some() => {
-                        tracing::warn!("OPA evaluation exceeded its budget; denying the step");
+                        alarms.budget_exceeded(dialect.key());
                         EvalOutcome::Decision(PdpDecision::evaluation_budget_exceeded())
                     },
                     Err(e) => {

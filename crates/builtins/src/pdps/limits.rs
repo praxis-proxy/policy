@@ -7,6 +7,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+use praxis_policy_core::crypto::IntervalLog;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // -----------------------------------------------------------------------------
@@ -18,6 +19,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// gave up, so a slow policy cannot take over the shared blocking pool.
 pub(crate) const DEFAULT_MAX_CONCURRENT_EVALUATIONS: usize = 64;
 
+/// A refused or over-budget evaluation repeats with every request under load,
+/// so each alarm of one decision point logs at most once per interval.
+pub(crate) const ALARM_INTERVAL_SECS: u64 = 60; // 1 minute
+
 // -----------------------------------------------------------------------------
 // Evaluation Slots
 // -----------------------------------------------------------------------------
@@ -25,29 +30,87 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_EVALUATIONS: usize = 64;
 /// Slots for evaluations in progress. A permit travels into the blocking
 /// closure, so it frees when the evaluation returns, not when its caller does.
 #[derive(Debug)]
-pub(crate) struct EvaluationSlots(Arc<Semaphore>);
+pub(crate) struct EvaluationSlots {
+    alarms: Arc<EvaluationAlarms>,
+    limit: usize,
+    permits: Arc<Semaphore>,
+}
 
 impl EvaluationSlots {
     /// `limit` slots, capped at what a semaphore can hold.
     pub(crate) fn new(limit: NonZeroUsize) -> Self {
-        Self(Arc::new(Semaphore::new(
-            limit.get().min(Semaphore::MAX_PERMITS),
-        )))
+        Self::with_limit(limit.get().min(Semaphore::MAX_PERMITS))
     }
 
-    /// A free slot, or `None` when every slot is in use. Never waits.
-    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.0).try_acquire_owned().ok();
-        if permit.is_none() {
-            tracing::warn!("PDP evaluation capacity exhausted; denying the step");
+    /// The alarms of this decision point, for an evaluation to raise once its
+    /// slot has moved off the async worker.
+    pub(crate) fn alarms(&self) -> Arc<EvaluationAlarms> {
+        Arc::clone(&self.alarms)
+    }
+
+    /// A free slot, or `None` when every slot is in use. Never waits. A
+    /// refusal raises `pdp_evaluation_capacity_exceeded` for `dialect`.
+    pub(crate) fn try_acquire(&self, dialect: &str) -> Option<OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok();
+        if permit.is_none()
+            && let Some(suppressed) = self.alarms.capacity.admit()
+        {
+            tracing::warn!(
+                alarm = "pdp_evaluation_capacity_exceeded",
+                dialect,
+                max_concurrent_evaluations = self.limit,
+                suppressed,
+                interval_seconds = ALARM_INTERVAL_SECS,
+                "every PDP evaluation slot is in use, so the step is denied; repeats are \
+                 counted in `suppressed` and logged once per interval",
+            );
         }
         permit
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            alarms: Arc::new(EvaluationAlarms::new()),
+            limit,
+            permits: Arc::new(Semaphore::new(limit)),
+        }
     }
 }
 
 impl Default for EvaluationSlots {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EVALUATIONS)))
+        Self::with_limit(DEFAULT_MAX_CONCURRENT_EVALUATIONS)
+    }
+}
+
+/// The throttled alarms of one decision point's evaluations.
+#[derive(Debug)]
+pub(crate) struct EvaluationAlarms {
+    budget: IntervalLog,
+    capacity: IntervalLog,
+}
+
+impl EvaluationAlarms {
+    const fn new() -> Self {
+        Self {
+            budget: IntervalLog::new(ALARM_INTERVAL_SECS),
+            capacity: IntervalLog::new(ALARM_INTERVAL_SECS),
+        }
+    }
+
+    /// Raise `pdp_evaluation_budget_exceeded` for `dialect`, at most once per
+    /// interval.
+    pub(crate) fn budget_exceeded(&self, dialect: &str) {
+        if let Some(suppressed) = self.budget.admit() {
+            tracing::warn!(
+                alarm = "pdp_evaluation_budget_exceeded",
+                dialect,
+                suppressed,
+                interval_seconds = ALARM_INTERVAL_SECS,
+                "a PDP evaluation exceeded its budget, so the step is denied; repeats are \
+                 counted in `suppressed` and logged once per interval",
+            );
+        }
     }
 }
 
@@ -89,19 +152,62 @@ pub(crate) fn read_positive_usize(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
     fn a_full_set_of_slots_refuses_until_a_permit_drops() {
         let slots = EvaluationSlots::new(NonZeroUsize::new(1).unwrap());
-        let held = slots.try_acquire();
+        let held = slots.try_acquire("opa");
         assert!(held.is_some(), "the first slot is free");
-        assert!(slots.try_acquire().is_none(), "the only slot is in use");
+        assert!(
+            slots.try_acquire("opa").is_none(),
+            "the only slot is in use"
+        );
         drop(held);
         assert!(
-            slots.try_acquire().is_some(),
+            slots.try_acquire("opa").is_some(),
             "a dropped permit frees its slot"
         );
+    }
+
+    #[test]
+    fn a_refusal_raises_one_tagged_alarm_per_interval() {
+        let slots = EvaluationSlots::new(NonZeroUsize::new(1).unwrap());
+        let _held = slots.try_acquire("opa");
+        let events = capture(|| {
+            for _ in 0..3 {
+                assert!(
+                    slots.try_acquire("opa").is_none(),
+                    "the only slot is in use"
+                );
+            }
+        });
+        assert_eq!(events.len(), 1, "repeats are held back: {events:?}");
+        let event = events.first().unwrap();
+        assert!(
+            event.contains("alarm=pdp_evaluation_capacity_exceeded"),
+            "{event}"
+        );
+        assert!(event.contains("dialect=opa"), "{event}");
+        assert!(event.contains("max_concurrent_evaluations=1"), "{event}");
+    }
+
+    #[test]
+    fn a_budget_overrun_raises_one_tagged_alarm_per_interval() {
+        let alarms = EvaluationSlots::default().alarms();
+        let events = capture(|| {
+            alarms.budget_exceeded("cel");
+            alarms.budget_exceeded("cel");
+        });
+        assert_eq!(events.len(), 1, "repeats are held back: {events:?}");
+        let event = events.first().unwrap();
+        assert!(
+            event.contains("alarm=pdp_evaluation_budget_exceeded"),
+            "{event}"
+        );
+        assert!(event.contains("dialect=cel"), "{event}");
     }
 
     #[test]
@@ -115,5 +221,55 @@ mod tests {
             let error = read_positive(&map, key).unwrap_err();
             assert!(error.contains(key), "{key}: {error}");
         }
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// The fields of every event `run` logs on this thread, one line each.
+    fn capture(run: impl FnOnce()) -> Vec<String> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Capture(Arc::clone(&events));
+        tracing::subscriber::with_default(subscriber, run);
+        events.lock().unwrap().clone()
+    }
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push_str(&format!("{}={value} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 }

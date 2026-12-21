@@ -29,7 +29,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `max_concurrent_evaluations` (default 64) evaluations at once, counting
   those whose caller gave up. The slots are shared by every caller of the
   decision point, so a per-subject rate limit is what keeps one caller from
-  holding them all. Past a budget the step denies with
+  holding them all. A refusal logs alarm `pdp_evaluation_capacity_exceeded`
+  and an overrun `pdp_evaluation_budget_exceeded`, each with its `dialect`,
+  at most once a minute per decision point. Past a budget the step denies with
   `pdp.evaluation_budget_exceeded`, and past the cap at once with
   `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
   `when:` condition errors, which denies. A policy that legitimately needs
