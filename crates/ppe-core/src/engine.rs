@@ -4182,8 +4182,8 @@ impl PolicyEngine {
     /// Invoke a hook by name with a type-erased payload.
     ///
     /// This is the dynamic dispatch path used by hosts that call by hook
-    /// name. The hook name is resolved
-    /// from the registry and dispatched through the 5-phase executor.
+    /// name. The hook name is resolved from the registry and dispatched
+    /// through the 5-phase executor.
     ///
     /// # Arguments
     ///

@@ -636,10 +636,10 @@ impl Extensions {
     /// `write_cap: None` — `subject`, `auth_method`, `client`, `caller_workload`,
     /// `this_workload`, `classification`, `objects`, `data`, `session`. The
     /// executor publishes `session` separately, for the framework handler
-    /// only. A labels token does
-    /// not reach them, so they are preserved from canonical state. Without this,
-    /// `append_labels` alone would let a plugin rewrite the authenticated
-    /// subject and the auth method it was authenticated by.
+    /// only. A labels token does not reach them, so they are preserved from
+    /// canonical state. Without this, `append_labels` alone would let a plugin
+    /// rewrite the authenticated subject and the auth method it was
+    /// authenticated by.
     fn merge_security(&mut self, owned: Option<SecurityExtension>, token: Option<&WriteToken>) {
         let Some(owned) = owned else { return };
         if token.is_none() {

@@ -32,9 +32,9 @@
 
 //! The plugin runtime: engine, executor, hook registry, and config parser.
 //!
-//! Pure Rust plugin runtime. Plugins register against
-//! named hooks and the executor dispatches them in five phases, reading every
-//! scheduling decision from trusted config rather than from the plugin.
+//! Pure Rust plugin runtime. Plugins register against named hooks and the
+//! executor dispatches them in five phases, reading every scheduling decision
+//! from trusted config rather than from the plugin.
 
 #[cfg(all(feature = "crypto-rustcrypto", feature = "fips"))]
 compile_error!("select one Policy crypto backend: crypto-rustcrypto or fips");
