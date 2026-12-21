@@ -767,7 +767,6 @@ impl CelResolver {
                 })
             },
             Err(ExecuteError::Budget) => {
-                bounds.alarms.budget_exceeded(bounds.dialect.key());
                 Evaluated::Decision(PdpDecision::evaluation_budget_exceeded())
             },
             Err(ExecuteError::Registration) => Evaluated::RegistrationFailed,
@@ -778,7 +777,8 @@ impl CelResolver {
     /// Evaluate a compiled program in `ctx` to its boolean result, on the
     /// current thread. `bag` and `structured` are what `ctx` was built from,
     /// and only describe an error. `on_error` is not applied here: a step's
-    /// decision applies it, and a condition never does. Host functions
+    /// decision applies it, and a condition never does. A budget overrun
+    /// raises its alarm here, for a step and a condition alike. Host functions
     /// register in order, so a later one replaces an earlier one of the same
     /// name.
     fn execute(
@@ -802,6 +802,7 @@ impl CelResolver {
         match program.execute(&ctx) {
             Ok(Value::Bool(result)) => Ok(result),
             Err(ExecutionError::IterationBudgetExceeded { .. } | ExecutionError::Interrupted) => {
+                bounds.alarms.budget_exceeded(bounds.dialect.key());
                 Err(ExecuteError::Budget)
             },
             Ok(other) => Err(ExecuteError::Runtime(format!(
@@ -2313,6 +2314,21 @@ mod tests {
             evaluate_condition(&resolver, "[1, 2].all(x, x > 0)", &bag).unwrap(),
             "two iterations fit a budget of two"
         );
+    }
+
+    #[test]
+    fn a_condition_past_the_iteration_budget_raises_the_budget_alarm() {
+        let bag = AttributeBag::new();
+        let resolver = CelResolver::new().with_max_iterations(NonZeroU64::new(2).unwrap());
+        let alarms = resolver.evaluation_slots.alarms();
+        evaluate_condition(&resolver, "[1, 2, 3].all(x, x > 0)", &bag).unwrap_err();
+        assert!(
+            !alarms.admit_budget_alarm(),
+            "the overrun already raised this interval's budget alarm"
+        );
+
+        let idle = CelResolver::new().evaluation_slots.alarms();
+        assert!(idle.admit_budget_alarm(), "no overrun, no alarm raised yet");
     }
 
     #[test]
