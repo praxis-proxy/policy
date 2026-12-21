@@ -203,16 +203,18 @@ credential](provider-credentials.md) returns
    host hook that runs after the router publishes its choice, whichever phase
    evaluated the policy.
 3. **Say what the router chose.** `CredentialSelector::credential` takes the
-   reference, whether the provider expects a bearer token or an API key, and the
-   cluster. Use `NotRequired` for a candidate that needs no credential and
-   `NoDecision` when nothing was published. Never infer one from a header the
-   caller can set.
+   reference, whether the provider expects a bearer token, an API key or a
+   SigV4 signature, and the cluster. Use `NotRequired` for a candidate that
+   needs no credential and `NoDecision` when nothing was published. Never infer
+   one from a header the caller can set.
 4. **Check the cluster.** Refuse with `credential.cluster_mismatch` (503) when
    the router's cluster and the one the request will be sent to differ. PPE
    compares names only.
-5. **Apply the removals, then set the header.** Apply them after every other
-   header change, and treat the value as a secret: redact it from logs, traces
-   and any response that echoes it.
+5. **Apply the removals, then the presentation.** Apply them after every other
+   header change. `BoundPresentation::Header` is set as given; treat its value
+   as a secret and redact it from logs, traces and any response that echoes
+   it. `BoundPresentation::Signer` is kept with the request and signs it later
+   (see below). Refuse a request whose presentation the host does not handle.
 6. **Log the audit record**, on success and on denial. The engine does not log
    it.
 7. **Render a denial** from its code and `details["http.status"]`. The violation
@@ -231,6 +233,33 @@ Both codes are exported beside the engine's, as
 `CREDENTIAL_CLUSTER_MISMATCH_CODE` and `CREDENTIAL_ROUTE_NOT_ENABLED_CODE` in
 `credential_plan`, so every host raises the same strings. The engine never
 raises them.
+
+### Signing with SigV4
+
+A `sigv4` row binds to a `RequestSigner`. The signature covers the final
+method, path, query, signed headers and body, and the time, so the host signs
+on its send path rather than at bind:
+
+1. **Sign last.** Call `RequestSigner::sign` after every filter that can change
+   the method, path, query, body or a signed header, and set each returned
+   header, replacing any value already there. `SignableRequest::from_parts`
+   builds the request from the outbound head, signing `content-type` and every
+   `x-amz-*` header, and takes the rewritten path when the host keeps it apart
+   from the URI.
+2. **Sign every attempt.** A retry signs again: the time moves, and a rotated
+   key is read from the next attempt on.
+3. **Send to the signer's host.** The signer sets `Host` to
+   `RequestSigner::host`. Point the cluster's endpoints and TLS SNI there.
+4. **Buffer the body.** Every service but S3 needs the body's hash. Pass the
+   full body as `SignablePayload::Bytes`; `SignablePayload::Unsigned` is
+   refused for any service other than `s3`.
+5. **Record a signing failure.** `sign` returns a `credential.signing_failed`
+   denial (503) after bind has already recorded `credential.bound`, so the host
+   logs it beside the bind audit and does not forward the request.
+
+`credential.signing_failed` is exported as `CREDENTIAL_SIGNING_FAILED_CODE`.
+For tests, the `test-util` feature adds `RequestSigner::fixed`, which builds a
+signer from literal values without an engine.
 
 ## Related pages
 

@@ -100,8 +100,8 @@ pub struct HeaderEntry {
 
 /// The header a credential is written to and the form it takes there.
 ///
-/// Written as `bearer`, `api_key` for the default `x-api-key` header, or
-/// `{ api_key: <header> }`.
+/// Written as `bearer`, `api_key` for the default `x-api-key` header,
+/// `{ api_key: <header> }`, or `{ sigv4: { ... } }` on a routed credential row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +111,13 @@ pub enum Presentation {
 
     /// The secret alone, in the named header.
     ApiKey(String),
+
+    /// An AWS Signature Version 4 over the final request, with the secret as
+    /// the secret access key. The host signs through a [`RequestSigner`].
+    ///
+    /// [`RequestSigner`]: crate::sigv4::RequestSigner
+    #[serde(rename = "sigv4")]
+    SigV4(SigV4Presentation),
 }
 
 impl Presentation {
@@ -121,7 +128,8 @@ impl Presentation {
         match (self, other) {
             (Self::Bearer, Self::Bearer) => true,
             (Self::ApiKey(a), Self::ApiKey(b)) => a.eq_ignore_ascii_case(b),
-            (Self::Bearer, Self::ApiKey(_)) | (Self::ApiKey(_), Self::Bearer) => false,
+            (Self::SigV4(a), Self::SigV4(b)) => a == b,
+            _ => false,
         }
     }
 
@@ -129,22 +137,33 @@ impl Presentation {
     #[must_use]
     pub fn header(&self) -> &str {
         match self {
-            Self::Bearer => BEARER_HEADER,
+            Self::Bearer | Self::SigV4(_) => BEARER_HEADER,
             Self::ApiKey(header) => header,
         }
+    }
+
+    /// Every header this presentation writes: [`Self::header`], and for
+    /// `sigv4` the `x-amz-*` headers the signer sets. `host` is not among them.
+    pub fn headers(&self) -> impl Iterator<Item = &str> {
+        let signed: &[&str] = match self {
+            Self::SigV4(_) => &crate::sigv4::SIGNER_HEADERS,
+            Self::Bearer | Self::ApiKey(_) => &[],
+        };
+        std::iter::once(self.header()).chain(signed.iter().copied())
     }
 
     /// The text written ahead of the secret.
     pub(crate) fn prefix(&self) -> &'static str {
         match self {
             Self::Bearer => "Bearer ",
-            Self::ApiKey(_) => "",
+            Self::ApiKey(_) | Self::SigV4(_) => "",
         }
     }
 
     /// Read a `present:` value. `where_` locates it for a diagnostic.
     pub(crate) fn parse(raw: &serde_yaml::Value, where_: &str) -> Result<Self, String> {
-        const SHAPES: &str = "accepts `bearer`, `api_key`, or `{ api_key: <header> }`";
+        const SHAPES: &str =
+            "accepts `bearer`, `api_key`, `{ api_key: <header> }`, or `{ sigv4: { ... } }`";
         if let Some(name) = raw.as_str() {
             return match name {
                 "bearer" => Ok(Self::Bearer),
@@ -161,6 +180,12 @@ impl Presentation {
                 "{where_}: `present:` has {}",
                 unknown_keys_message(ConfigScope::CredentialPresentation, &unknown)
             ));
+        }
+        if map.len() != 1 {
+            return Err(format!("{where_}: `present:` {SHAPES}"));
+        }
+        if let Some(sigv4) = map.get("sigv4") {
+            return SigV4Presentation::parse(sigv4, where_).map(Self::SigV4);
         }
         let header = map
             .get("api_key")
@@ -201,8 +226,97 @@ impl std::fmt::Display for Presentation {
         match self {
             Self::Bearer => f.write_str("bearer"),
             Self::ApiKey(header) => write!(f, "api_key in {header}"),
+            Self::SigV4(sigv4) => write!(f, "sigv4 for {} in {}", sigv4.service, sigv4.region),
         }
     }
+}
+
+/// What a `sigv4` row signs with besides its secret access key, and the scope
+/// and host the signature is made for. Secrets are named, never held.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SigV4Presentation {
+    /// The declared secret holding the access key ID.
+    pub access_key_id: String,
+
+    /// The host the request is signed for. The signer sets `Host` to it.
+    pub host: String,
+
+    /// The region in the signing scope, such as `us-east-1`.
+    pub region: String,
+
+    /// The service in the signing scope, such as `bedrock`. For `s3` the path
+    /// is signed as sent, without normalization.
+    pub service: String,
+
+    /// The declared secret holding a session token, for temporary credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+}
+
+impl SigV4Presentation {
+    /// Read a `sigv4:` presentation.
+    fn parse(raw: &serde_yaml::Value, where_: &str) -> Result<Self, String> {
+        let where_ = format!("{where_}: `present.sigv4`");
+        let map = raw
+            .as_mapping()
+            .ok_or_else(|| format!("{where_} must be a mapping"))?;
+        let unknown = unknown_keys_in(ConfigScope::SigV4Presentation, map, &[]);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "{where_} has {}",
+                unknown_keys_message(ConfigScope::SigV4Presentation, &unknown)
+            ));
+        }
+        let field = |key: &str| -> Result<Option<String>, String> {
+            match map.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| Some(text.to_owned()))
+                    .ok_or_else(|| format!("{where_}.{key} must be a non-empty string")),
+            }
+        };
+        let required = |key: &str| field(key)?.ok_or_else(|| format!("{where_} needs `{key}:`"));
+        let scoped = |key: &str| {
+            let value = required(key)?;
+            if value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                Ok(value)
+            } else {
+                Err(format!(
+                    "{where_}.{key} `{value}` may hold only lowercase letters, digits and `-`"
+                ))
+            }
+        };
+        let host = required("host")?;
+        if !is_signing_host(&host) {
+            return Err(format!(
+                "{where_}.host `{host}` must be a lowercase host name, optionally with `:<port>`"
+            ));
+        }
+        Ok(Self {
+            access_key_id: required("access_key_id")?,
+            host,
+            region: scoped("region")?,
+            service: scoped("service")?,
+            session_token: field("session_token")?,
+        })
+    }
+}
+
+/// Whether `host` is a lowercase DNS name or IPv4 address, with an optional
+/// port, as a signed `Host` header carries it.
+fn is_signing_host(host: &str) -> bool {
+    let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        })
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 /// An entry's source, as authored. Parsed at resolution rather than here so a
@@ -540,6 +654,12 @@ fn parse_entry(raw: &serde_yaml::Value, index: usize, label: &str) -> Result<Hea
             &format!("`{label}` header `{name}`"),
         )?),
     };
+    if matches!(present, Some(Presentation::SigV4(_))) {
+        return Err(format!(
+            "`{label}` header `{name}`: `present: sigv4` signs the whole request, so it is \
+             accepted only on a `credential.mapping` row"
+        ));
+    }
 
     Ok(HeaderEntry {
         name: name.to_owned(),

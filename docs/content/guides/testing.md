@@ -337,8 +337,8 @@ are feature-gated and a single pass would hide them.
 
 The FIPS backend is mutually exclusive with RustCrypto, so it has its own
 targets rather than an `--all-features` pass. `test-fips-no-provider` checks
-the capability report, the HMAC and config refusals, and that hashing and
-engine initialization fail closed without a provider. It selects a
+the capability report, the config refusals, and that hashing, HMAC, `sigv4`
+signing and engine initialization fail closed without a provider. It selects a
 default-provider-only OpenSSL configuration and requires
 `PRAXIS_REQUIRE_FIPS_PROVIDER` to be unset. It checks the report for each FIPS
 selection and that an engine-only `fips` build refuses to start. Its
@@ -351,7 +351,9 @@ and skipped downstream work.
 The API-key cases check both the file-index and cache failure alarms.
 `test-fips-provider` runs the core, CMF and runtime suites under `fips`,
 including startup recovery after provider loading in an isolated test process,
-and starts an engine-only `fips` build; it requires
+and starts an engine-only `fips` build. HMAC and the `sigv4` signing vectors
+need the FIPS provider as the default, so those cases re-run in a child
+process under `.github/fips-default.cnf`. The target requires
 `PRAXIS_REQUIRE_FIPS_PROVIDER` and a loaded OpenSSL FIPS provider, as in the
 CI job. Both fail when a named test selects nothing. Groups of
 exact names also require the expected test count, so a partial match cannot

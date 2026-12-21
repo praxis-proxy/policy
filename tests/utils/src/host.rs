@@ -99,7 +99,9 @@ use praxis_policy_core::cmf::constants::{
 use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload};
 use praxis_policy_core::config::{PolicyConfig, parse_config};
 use praxis_policy_core::context::{PluginContext, PluginContextTable};
-use praxis_policy_core::credential_plan::{CredentialAudit, CredentialBinding, CredentialSelector};
+use praxis_policy_core::credential_plan::{
+    BoundPresentation, CredentialAudit, CredentialBinding, CredentialSelector,
+};
 use praxis_policy_core::error::{PluginError, PluginErrorRecord, PluginViolation};
 use praxis_policy_core::executor::{BackgroundTasks, PipelineResult};
 use praxis_policy_core::extensions::{Credential, Extensions, HttpExtension, MetaExtension};
@@ -320,15 +322,22 @@ impl Queued {
         self.set.len() != before
     }
 
-    /// Replace every caller credential with the bound one.
-    fn bind(&mut self, binding: &CredentialBinding) {
+    /// Replace every caller credential with the bound one. `false` for a
+    /// presentation this host cannot apply, such as a request signer, which
+    /// the request must then not be forwarded without.
+    fn bind(&mut self, binding: &CredentialBinding) -> bool {
         for name in binding.removals() {
             self.purge(name);
             self.remove.push(name.clone());
         }
-        if let Some((name, value)) = binding.header() {
-            self.purge(name);
-            self.set.push((name.to_owned(), value.to_owned()));
+        match binding.presentation() {
+            BoundPresentation::None => true,
+            BoundPresentation::Header(name, value) => {
+                self.purge(name);
+                self.set.push((name.clone(), value.as_str().to_owned()));
+                true
+            },
+            _ => false,
         }
     }
 
@@ -1228,7 +1237,11 @@ impl RefHost {
             trace.context = Some(bound.context_table);
             outcome.credential_audit = Some(bound.audit);
             match bound.outcome {
-                Ok(binding) => queued.bind(&binding),
+                Ok(binding) => {
+                    if !queued.bind(&binding) {
+                        return deny(outcome, Stage::Credential, None, trace);
+                    }
+                },
                 Err(violation) => {
                     return deny(outcome, Stage::Credential, Some(violation), trace);
                 },

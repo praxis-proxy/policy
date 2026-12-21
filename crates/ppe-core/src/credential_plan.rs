@@ -26,6 +26,7 @@ use crate::executor::PipelineResult;
 use crate::extensions::Extensions;
 use crate::hooks::trait_def::PluginResult;
 use crate::plugin::PluginMode;
+use crate::sigv4::RequestSigner;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -63,6 +64,11 @@ pub const CREDENTIAL_REFERENCE_UNDECLARED_CODE: &str = "credential.reference_und
 
 /// Violation code for a secret whose current value cannot be sent.
 pub const CREDENTIAL_SECRET_UNAVAILABLE_CODE: &str = "credential.secret_unavailable";
+
+/// Violation code for a request a [`RequestSigner`] could not sign.
+///
+/// [`RequestSigner`]: crate::sigv4::RequestSigner
+pub const CREDENTIAL_SIGNING_FAILED_CODE: &str = "credential.signing_failed";
 
 /// Violation code for a router and a table that disagree on the presentation.
 pub const CREDENTIAL_STRATEGY_MISMATCH_CODE: &str = "credential.strategy_mismatch";
@@ -168,6 +174,8 @@ pub enum CredentialStrategy {
     ///
     /// [RFC 6750 section 2.1]: https://www.rfc-editor.org/rfc/rfc6750#section-2.1
     Bearer,
+    /// An AWS Signature Version 4 over the final request.
+    SigV4,
 }
 
 impl CredentialStrategy {
@@ -175,6 +183,7 @@ impl CredentialStrategy {
         match presentation {
             Presentation::ApiKey(_) => self == Self::ApiKey,
             Presentation::Bearer => self == Self::Bearer,
+            Presentation::SigV4(_) => self == Self::SigV4,
         }
     }
 }
@@ -460,13 +469,33 @@ impl PlanState {
         }
     }
 
-    /// The header changes for a row, or `None` when the secret's current value
-    /// cannot be sent.
+    /// The binding for a row, or `None` when a secret's current value cannot
+    /// be sent.
     pub(crate) fn binding(&self, row: &CredentialMapping) -> Option<CredentialBinding> {
-        let secret = self.snapshot.secret(&row.secret)?.get();
-        let value = render::present_secret(&row.present, &secret)?;
+        let secret = self.snapshot.secret(&row.secret)?;
+        let presentation = match &row.present {
+            Presentation::SigV4(sigv4) => {
+                let session_token = match &sigv4.session_token {
+                    Some(name) => Some(self.snapshot.secret(name)?),
+                    None => None,
+                };
+                let signer = RequestSigner::new(
+                    sigv4.clone(),
+                    self.snapshot.secret(&sigv4.access_key_id)?,
+                    secret,
+                    session_token,
+                );
+                signer
+                    .can_sign()
+                    .then_some(BoundPresentation::Signer(signer))?
+            },
+            Presentation::Bearer | Presentation::ApiKey(_) => BoundPresentation::Header(
+                row.present.header().to_owned(),
+                render::present_secret(&row.present, &secret.get())?,
+            ),
+        };
         Some(CredentialBinding {
-            header: Some((row.present.header().to_owned(), value)),
+            presentation,
             removals: self.credential.removals().clone(),
         })
     }
@@ -474,7 +503,7 @@ impl PlanState {
     /// Remove the caller's credentials and set none.
     pub(crate) fn removals_only(&self) -> CredentialBinding {
         CredentialBinding {
-            header: None,
+            presentation: BoundPresentation::None,
             removals: self.credential.removals().clone(),
         }
     }
@@ -537,23 +566,26 @@ pub struct CredentialBindResult {
     pub outcome: Result<CredentialBinding, PluginViolation>,
 }
 
-/// The header changes that bind a credential.
+/// What binds a credential: the caller headers to remove, and how the chosen
+/// candidate's credential reaches the request.
 ///
-/// Apply every removal, then the header. The value is wiped on drop.
+/// Apply every removal first, then the [`BoundPresentation`].
 #[must_use = "the credential is sent only if the host applies it"]
 pub struct CredentialBinding {
-    header: Option<(String, Zeroizing<String>)>,
+    presentation: BoundPresentation,
     removals: BTreeSet<String>,
 }
 
 impl CredentialBinding {
-    /// The one credential header to set, or `None` when the chosen candidate
-    /// needs none.
+    /// Take the presentation, once the removals are applied.
+    pub fn into_presentation(self) -> BoundPresentation {
+        self.presentation
+    }
+
+    /// How the credential reaches the request.
     #[must_use]
-    pub fn header(&self) -> Option<(&str, &str)> {
-        self.header
-            .as_ref()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
+    pub fn presentation(&self) -> &BoundPresentation {
+        &self.presentation
     }
 
     /// The request headers to remove first, lowercase.
@@ -566,9 +598,35 @@ impl CredentialBinding {
 impl fmt::Debug for CredentialBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CredentialBinding")
-            .field("header", &self.header.as_ref().map(|(name, _)| name))
+            .field("presentation", &self.presentation)
             .field("removals", &self.removals)
             .finish()
+    }
+}
+
+/// How a bound credential reaches the request.
+///
+/// A host that does not handle a variant must refuse the request: forwarding
+/// it would send no credential, or one the provider rejects.
+#[non_exhaustive]
+pub enum BoundPresentation {
+    /// The chosen candidate needs no credential.
+    None,
+
+    /// Set this header, name then value. The value is wiped on drop.
+    Header(String, Zeroizing<String>),
+
+    /// Sign the final request with this, before each send.
+    Signer(RequestSigner),
+}
+
+impl fmt::Debug for BoundPresentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Header(name, _) => f.debug_tuple("Header").field(name).finish_non_exhaustive(),
+            Self::Signer(signer) => f.debug_tuple("Signer").field(signer).finish(),
+        }
     }
 }
 
@@ -718,10 +776,10 @@ mod tests {
     #[test]
     fn a_binding_shows_names_and_not_the_value() {
         let binding = CredentialBinding {
-            header: Some((
+            presentation: BoundPresentation::Header(
                 "authorization".to_owned(),
                 Zeroizing::new("Bearer sk-live".to_owned()),
-            )),
+            ),
             removals: BTreeSet::from(["x-api-key".to_owned()]),
         };
         let shown = format!("{binding:?}");

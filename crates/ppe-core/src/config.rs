@@ -1941,7 +1941,19 @@ const KUBERNETES_SECRET_REFERENCE_KEYS: &[ConfigKey] = &[
 ];
 
 /// The keys the mapping form of a credential `present:` carries.
-const CREDENTIAL_PRESENTATION_KEYS: &[ConfigKey] = &[structural_key("api_key", KeyOwner::Core)];
+const CREDENTIAL_PRESENTATION_KEYS: &[ConfigKey] = &[
+    structural_key("api_key", KeyOwner::Core),
+    structural_key("sigv4", KeyOwner::Core),
+];
+
+/// The keys a `sigv4` credential presentation carries.
+const SIGV4_PRESENTATION_KEYS: &[ConfigKey] = &[
+    structural_key("access_key_id", KeyOwner::Core),
+    structural_key("host", KeyOwner::Core),
+    structural_key("region", KeyOwner::Core),
+    structural_key("service", KeyOwner::Core),
+    structural_key("session_token", KeyOwner::Core),
+];
 
 /// A config scope: one mapping shape the loader reads, with one key table each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2000,6 +2012,9 @@ pub enum ConfigScope {
     /// The mapping form of a credential `present:`, at any scope.
     CredentialPresentation,
 
+    /// A `sigv4` credential presentation.
+    SigV4Presentation,
+
     /// A routed `credential:` block of an `assertions:` request, at any scope.
     AssertionCredential,
 
@@ -2015,7 +2030,7 @@ pub enum ConfigScope {
 
 impl ConfigScope {
     /// Every scope, for a walk over the whole key model.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Document,
         Self::Global,
         Self::EntityDefault,
@@ -2034,6 +2049,7 @@ impl ConfigScope {
         Self::AssertionsDirection,
         Self::AssertionHeader,
         Self::CredentialPresentation,
+        Self::SigV4Presentation,
         Self::AssertionCredential,
         Self::CredentialMapping,
         Self::CredentialReference,
@@ -2062,6 +2078,7 @@ impl ConfigScope {
             Self::AssertionsDirection => "an assertions request or response block",
             Self::AssertionHeader => "an assertions header entry",
             Self::CredentialPresentation => "a credential presentation",
+            Self::SigV4Presentation => "a sigv4 credential presentation",
             Self::AssertionCredential => "a routed credential block",
             Self::CredentialMapping => "a credential mapping row",
             Self::CredentialReference => "a credential reference",
@@ -2109,6 +2126,7 @@ impl ConfigScope {
             Self::AssertionsDirection => (ASSERTIONS_DIRECTION_KEYS, &[], &[], &[]),
             Self::AssertionHeader => (ASSERTION_HEADER_KEYS, &[], &[], &[]),
             Self::CredentialPresentation => (CREDENTIAL_PRESENTATION_KEYS, &[], &[], &[]),
+            Self::SigV4Presentation => (SIGV4_PRESENTATION_KEYS, &[], &[], &[]),
             Self::AssertionCredential => (ASSERTION_CREDENTIAL_KEYS, &[], &[], &[]),
             Self::CredentialMapping => (CREDENTIAL_MAPPING_KEYS, &[], &[], &[]),
             Self::CredentialReference => (CREDENTIAL_REFERENCE_KEYS, &[], &[], &[]),

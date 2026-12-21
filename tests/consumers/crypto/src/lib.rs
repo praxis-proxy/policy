@@ -88,9 +88,9 @@ mod tests {
     #[cfg(feature = "fips")]
     #[test]
     fn callers_can_match_errors_with_a_fallback() {
-        let error = policy::CryptoError::HmacUnavailable;
+        let error = policy::CryptoError::NonFipsDefault;
         let reason = match error {
-            policy::CryptoError::HmacUnavailable => "unsupported",
+            policy::CryptoError::NonFipsDefault => "unsupported",
             policy::CryptoError::OpenSsl(_) => "provider",
             _ => "other",
         };

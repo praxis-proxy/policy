@@ -256,7 +256,7 @@ configuration and the denial codes.
 | `mapping[].ref` | The router's reference: `kubernetes_secret:` with `name`, `namespace` and `key` |
 | `mapping[].secret` | A `secrets.values` name |
 | `mapping[].clusters` | The clusters this secret may be sent to. At least one |
-| `mapping[].present` | `bearer`, or `{ api_key: <header> }` |
+| `mapping[].present` | `bearer`, `{ api_key: <header> }`, or `{ sigv4: { ... } }` to [sign with AWS SigV4](../guides/provider-credentials.md#sign-aws-calls-with-sigv4). `sigv4` is accepted only here, not on a static header |
 | `allow:` | The secrets requests at this level may use |
 | `allow_uncredentialed:` | Whether a candidate that needs no credential may proceed. Default `false` |
 | `strip:` | More caller headers to remove on a route that opted in |

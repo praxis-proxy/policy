@@ -115,6 +115,66 @@ server. Set `allow_uncredentialed: true` beside `allow:` on its route. The
 caller's credentials are still removed and nothing is set. The default refuses,
 and a router that published no decision is refused either way.
 
+## Sign AWS calls with SigV4
+
+AWS providers such as Amazon Bedrock take no key header. Each request carries
+an [AWS Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html)
+over its final method, path, headers and body. A `sigv4` row names the secret
+access key as its `secret:`, and the key ID and an optional session token as
+companion secrets:
+
+```yaml
+secrets:
+  providers:
+    mounts: { kind: file, base_dir: /run/secrets/grid }
+  values:
+    bedrock_secret_key: { provider: mounts, ref: bedrock-provider/secret-access-key }
+    bedrock_key_id: { provider: mounts, ref: bedrock-provider/access-key-id }
+
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: bedrock-provider, namespace: grid, key: secret-access-key } }
+            secret: bedrock_secret_key
+            clusters: [bedrock-us-east-1]
+            present:
+              sigv4:
+                access_key_id: bedrock_key_id
+                region: us-east-1
+                service: bedrock
+                host: bedrock-runtime.us-east-1.amazonaws.com
+```
+
+| Key | Meaning |
+|---|---|
+| `access_key_id` | The `secrets.values` name holding the access key ID |
+| `session_token` | Optional. The `secrets.values` name holding a session token, for temporary credentials |
+| `region` | The region in the signing scope |
+| `service` | The service in the signing scope. `s3` signs the path as sent; every other service normalizes it |
+| `host` | The host the request is signed for. The signer sets `Host` to it, so the cluster must send there |
+
+`allow:`, `allow_credentials` and the audit record name the row by its
+`secret:`, the same as any other row. The router must claim `sigv4` for the
+reference, or bind refuses with `credential.strategy_mismatch`.
+
+Bind does not sign. It checks the row as usual and hands the host a signer.
+The host signs on its send path, after every rewrite, and again on each retry;
+see [Signing with SigV4](host-integration-guide.md#signing-with-sigv4). The
+caller's `authorization`, `x-api-key`, `x-amz-date`, `x-amz-content-sha256` and
+`x-amz-security-token` are removed, so a caller cannot supply a session token
+or body hash of its own.
+
+Each signature reads the secrets' current values, so a rotated key is used from
+the next attempt after a refresh. A refresh reads the key ID and the secret key
+separately, so for one refresh interval a new ID can meet the old key, and AWS
+refuses those requests with 403. Nothing is disclosed.
+
+With the `fips` feature, signing runs on OpenSSL and needs the FIPS provider
+as the process default, as a FIPS-mode host arranges. Without it, a `sigv4`
+row is refused at load. See [FIPS](fips.md#host-setup).
+
 ## Check at bind time
 
 A `credential_bind:` list names plugins to ask once the provider is known, for
@@ -130,12 +190,13 @@ name, the destination and the presentation, never the key. See
 | `credential.reference_undeclared` | 503 | The router named a reference no row declares |
 | `credential.reference_ambiguous` | 503 | More than one row for the reference is still allowed |
 | `credential.destination_not_allowed` | 503 | The row does not list the router's cluster |
-| `credential.strategy_mismatch` | 503 | The router and the row disagree on bearer or API key |
+| `credential.strategy_mismatch` | 503 | The router and the row disagree on bearer, API key or SigV4 |
 | `credential.decision_missing` | 503 | No routing decision, or a keyless one where the route does not allow it |
 | `credential.secret_unavailable` | 503 | The secret's current value is empty or holds a character other than visible ASCII, space or tab |
 | `credential.bind_unavailable` | 503 | A `concurrent` `credential_bind:` step failed or did not run |
 | `credential.cluster_mismatch` | 503 | Raised by the host: the router's cluster is not the one the request goes to |
 | `credential.route_not_enabled` | 503 | Raised by the host: the router requires a credential, but the route did not opt in |
+| `credential.signing_failed` | 503 | Raised when the host signs a `sigv4` request: a secret became unreadable, the request cannot be signed, or the payload is unsigned for a service other than `s3` |
 
 A `credential_bind:` plugin that denies keeps its own code and status. The
 client sees the code, the status and a fixed reason. The reference, the secret's
