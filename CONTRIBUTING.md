@@ -48,17 +48,14 @@ go through the [proposal process].
 
 [proposal process]: https://github.com/praxis-proxy/enhancements/blob/main/docs/process.md
 
-## Pull Request Gates
+## Pull Request Guidelines
 
-CI enforces reviewability on every PR:
+Follow the [PR conventions] when preparing a pull request.
 
 - A maximum added lines count of production code (tests, docs, examples excluded)
-- A real description of what and why - `Signed-off-by`
-  trailer on every commit (`git commit -s`)
+- A `Signed-off-by` trailer on every commit (`git commit -s`)
 - Cryptographically signed commits (GPG or SSH)
 - Human authorship: commits authored or signed-off by tools are rejected
 - Conventional commit subjects (`type(scope): summary`, ≤72 chars)
-
-See the [PR conventions] section for details.
 
 [PR conventions]: docs/dev/conventions.md#pull-request-conventions
