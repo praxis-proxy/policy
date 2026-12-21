@@ -777,8 +777,8 @@ impl CelResolver {
     /// Evaluate a compiled program in `ctx` to its boolean result, on the
     /// current thread. `bag` and `structured` are what `ctx` was built from,
     /// and only describe an error. `on_error` is not applied here: a step's
-    /// decision applies it, and a condition never does. A budget overrun
-    /// raises its alarm here, for a step and a condition alike. Host functions
+    /// decision applies it, and a condition never does. An iteration-budget
+    /// overrun raises its alarm here, for a step and a condition alike. Host functions
     /// register in order, so a later one replaces an earlier one of the same
     /// name.
     fn execute(
@@ -801,10 +801,13 @@ impl CelResolver {
 
         match program.execute(&ctx) {
             Ok(Value::Bool(result)) => Ok(result),
-            Err(ExecutionError::IterationBudgetExceeded { .. } | ExecutionError::Interrupted) => {
+            Err(ExecutionError::IterationBudgetExceeded { .. }) => {
                 bounds.alarms.budget_exceeded(bounds.dialect.key());
                 Err(ExecuteError::Budget)
             },
+            // The caller gave up, which is not an overrun: no alarm, and no
+            // one reads the decision.
+            Err(ExecutionError::Interrupted) => Err(ExecuteError::Budget),
             Ok(other) => Err(ExecuteError::Runtime(format!(
                 "CEL expression must return bool, got {}",
                 value_type(&other)
