@@ -25,9 +25,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   until it finished, so repeated requests could fill the shared blocking
   pool. CEL now stops at `max_iterations` (default 100000) comprehension
   iterations, or at its next iteration once its caller gives up. OPA stops at
-  `max_evaluation_ms` (default 1000). Each decision point runs at most
+  `max_evaluation_ms` (default 250). Each decision point runs at most
   `max_concurrent_evaluations` (default 64) evaluations at once, counting
-  those whose caller gave up. Past a budget the step denies with
+  those whose caller gave up. The slots are shared by every caller of the
+  decision point, so a per-subject rate limit is what keeps one caller from
+  holding them all. Past a budget the step denies with
   `pdp.evaluation_budget_exceeded`, and past the cap at once with
   `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
   `when:` condition errors, which denies. A policy that legitimately needs

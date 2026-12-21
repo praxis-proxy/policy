@@ -158,7 +158,7 @@ blocking pool, which the host shares, so each bounds its work:
 | Key | Engine | Default | Bounds |
 |---|---|---|---|
 | `max_iterations` | CEL | `100000` | Comprehension iterations in one evaluation, nested ones included. |
-| `max_evaluation_ms` | OPA | `1000` | Wall-clock time of one evaluation. |
+| `max_evaluation_ms` | OPA | `250` | Wall-clock time of one evaluation. |
 | `max_concurrent_evaluations` | CEL, OPA | `64` | Evaluations of one decision point in progress at once. |
 
 Set them on the `global.pdp` entry; each must be a positive integer:
@@ -169,7 +169,7 @@ global:
     - kind: cel
       max_iterations: 500000
     - kind: opa
-      max_evaluation_ms: 250
+      max_evaluation_ms: 500
       max_concurrent_evaluations: 128
       modules:
         - |
@@ -186,6 +186,19 @@ cache. In a CEL `when:` condition, either is an evaluation error, which
 denies. An evaluation keeps its slot until it stops, even after the step's
 30 second timeout gave up on it. A CEL evaluation stops at its next
 iteration once its caller gives up; an OPA one stops at its time budget.
+
+The slots belong to the decision point, not to a caller: every request whose
+step reaches that `global.pdp` entry draws from the same
+`max_concurrent_evaluations`. One authenticated client that keeps that many
+expensive evaluations in flight leaves none for anyone else, whose steps then
+deny with `pdp.evaluation_capacity_exceeded`. The budgets bound how long each
+evaluation holds its slot, at most `max_evaluation_ms` for OPA, so a client
+needs roughly `max_concurrent_evaluations` such requests per budget period to
+hold them all. The guard against one caller holding the cap is a per-subject
+rate limit on the routes that evaluate the policy; see [Rate
+limiting](../guides/rate-limiting.md). Size `max_concurrent_evaluations` for
+the concurrent evaluations legitimate traffic needs, and keep the budgets
+close to what the policy really takes.
 
 ### Types across engines
 

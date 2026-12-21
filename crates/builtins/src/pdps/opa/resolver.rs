@@ -97,8 +97,10 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
 
 /// Default wall-clock budget for one evaluation, in milliseconds. Rego that
 /// joins or iterates over client-supplied arrays stops here, well inside the
-/// engine's 30 second PDP timeout.
-pub const DEFAULT_MAX_EVALUATION_MS: u64 = 1_000;
+/// engine's 30 second PDP timeout. An authorization decision normally takes
+/// microseconds, and the budget also bounds how long one caller can hold an
+/// evaluation slot every caller shares.
+pub const DEFAULT_MAX_EVALUATION_MS: u64 = 250;
 
 /// Interpreter work units between clock reads.
 const CLOCK_CHECK_INTERVAL: NonZeroU32 = match NonZeroU32::new(16) {
@@ -167,7 +169,7 @@ impl OpaResolver {
     ///                           # default 1024. 0 disables inline modules (a
     ///                           # step carrying one denies); global-module
     ///                           # steps are unaffected.
-    /// max_evaluation_ms: 1000   # optional; wall-clock budget per evaluation
+    /// max_evaluation_ms: 250    # optional; wall-clock budget per evaluation
     /// max_concurrent_evaluations: 64  # optional; evaluations in progress at once
     /// ```
     ///
@@ -2034,7 +2036,7 @@ modules:
             .unwrap();
         let (timed_out, unrelated) = runtime.block_on(async {
             let timed_out = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(DEFAULT_MAX_EVALUATION_MS / 5),
                 resolver.evaluate_structured(
                     &call("data.join.allow", None),
                     &AttributeBag::new(),
@@ -2079,6 +2081,29 @@ modules:
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the evaluation stops near its budget, not after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_time_budget_stops_an_evaluation_well_under_a_second() {
+        let resolver = resolver(&[PAIRWISE_JOIN], OnError::Allow);
+        let started = Instant::now();
+        let out = resolver
+            .evaluate_structured(
+                &call("data.join.allow", None),
+                &AttributeBag::new(),
+                &items_input(20_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+            "a quadratic join over 20k items must exceed the default budget: {out:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the default budget holds an evaluation slot for a fraction of a second, not {:?}",
             started.elapsed()
         );
     }
