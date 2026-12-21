@@ -631,12 +631,82 @@ async fn a_condition_evaluation_error_denies_as_check_failed() {
     assert_eq!(
         verdict(&manager, Some("alice"), Some("GET")).await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition using limit metadata fails closed"
+        "a condition using limit metadata denies when it fails to evaluate"
+    );
+
+    let string_field = POLICY.replace("subject_id == 'alice'", "subject_id.tier == 'gold'");
+    let manager = engine_with(&string_field).await;
+    assert_eq!(
+        verdict(&manager, Some("alice"), Some("GET")).await,
+        (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
+        "a field selected from a string binding denies instead of skipping the rule"
     );
 }
 
 #[tokio::test]
-async fn an_unresolved_computed_key_denies_before_other_counters_change() {
+async fn a_condition_error_denies_before_other_counters_change() {
+    let policy = r#"
+plugins:
+  - name: app-ratelimit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.post_identity]
+    capabilities: [read_subject, read_headers]
+    config:
+      namespace: condition-error
+      bindings:
+        subject_id: subject.id
+        http_method: http.method
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [subject_id]
+        - max: 5
+          seconds: 60
+          conditions: ["http_method == 'GET'", "int(subject_id) > 1"]
+          variables: [subject_id]
+global:
+  rate_limits: [app-ratelimit]
+"#;
+    let manager = engine_with(policy).await;
+
+    start_capture();
+    let violation = violation_at(
+        &manager,
+        HOOK_RATELIMIT_POST_IDENTITY,
+        request(Some("alice"), Some("GET")),
+    )
+    .await
+    .expect("a matching rule whose condition fails to evaluate denies");
+    let errors = finish_capture(tracing::Level::ERROR);
+    assert_eq!(
+        (violation.code.as_str(), violation.proto_error_code),
+        (CODE_CHECK_FAILED, Some(503)),
+        "a condition evaluation error denies even when another rule has a counter"
+    );
+    assert_eq!(
+        violation.details.len(),
+        1,
+        "the client sees only the status, not the rule or the CEL error"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|event| event.contains("error evaluating limit: Error executing function 'int'")),
+        "the operator log carries the cause: {errors:?}"
+    );
+    assert!(
+        verdict(&manager, Some("alice"), Some("POST")).await.0,
+        "the failed GET must leave the per-subject counter untouched"
+    );
+    assert_eq!(
+        verdict(&manager, Some("alice"), Some("POST")).await.1,
+        Some((CODE_EXCEEDED.to_owned(), Some(429))),
+        "the per-subject rule must still enforce its own counter"
+    );
+}
+
+#[tokio::test]
+async fn an_unresolved_computed_key_skips_the_rule_and_keeps_the_others() {
     let policy = r#"
 plugins:
   - name: app-ratelimit
@@ -649,7 +719,7 @@ plugins:
         subject_id: subject.id
         http_method: http.method
       limits:
-        - max: 1
+        - max: 2
           seconds: 60
           variables: [subject_id]
         - max: 1
@@ -667,33 +737,29 @@ global:
         HOOK_RATELIMIT_POST_IDENTITY,
         request(Some("charlie"), Some("GET")),
     )
-    .await
-    .expect("a matching rule with no computed key denies");
+    .await;
     let errors = finish_capture(tracing::Level::ERROR);
-    assert_eq!(
-        (violation.code.as_str(), violation.proto_error_code),
-        (CODE_CHECK_FAILED, Some(503)),
-        "a missing computed key denies even when another rule has a counter"
-    );
-    assert_eq!(
-        violation.details.len(),
-        1,
-        "the client sees only the status, not the rule or expression"
+    assert!(
+        violation.is_none(),
+        "a matching rule whose computed key does not resolve is skipped, not denied"
     );
     assert!(
-        errors.iter().any(|event| {
-            event.contains("limits[1]") && event.contains("{'alice': 'known'}[subject_id]")
-        }),
-        "the operator log names the unresolved expression: {errors:?}"
+        errors.is_empty(),
+        "a skipped rule is silent in the operator log: {errors:?}"
     );
     assert!(
-        verdict(&manager, Some("charlie"), Some("POST")).await.0,
-        "the failed GET must leave the other rule's counter untouched"
+        verdict(&manager, Some("charlie"), Some("GET")).await.0,
+        "the skipped rule's limit of 1 must not count Charlie's GETs"
+    );
+    assert_eq!(
+        verdict(&manager, Some("charlie"), Some("GET")).await.1,
+        Some((CODE_EXCEEDED.to_owned(), Some(429))),
+        "the other rule must still enforce its own counter"
     );
     assert_eq!(
         verdict(&manager, Some("charlie"), Some("POST")).await.1,
         Some((CODE_EXCEEDED.to_owned(), Some(429))),
-        "the other rule must still enforce its own counter"
+        "the per-subject rule must keep counting after a skipped GET"
     );
     assert!(
         verdict(&manager, Some("alice"), Some("GET")).await.0,
@@ -703,6 +769,10 @@ global:
         verdict(&manager, Some("alice"), Some("GET")).await.1,
         Some((CODE_EXCEEDED.to_owned(), Some(429))),
         "resolved computed keys must enforce their limit"
+    );
+    assert!(
+        verdict(&manager, Some("alice"), Some("POST")).await.0,
+        "the per-subject rule still has room, so the GET-only rule denied Alice's GET"
     );
 }
 
@@ -744,9 +814,70 @@ global:
     assert!(
         errors
             .iter()
-            .any(|event| event.contains("limits[0]") && event.contains("failed")),
-        "the operator log names the failing expression: {errors:?}"
+            .any(|event| event.contains("error evaluating limit: unexpected value of type list")),
+        "the operator log carries the CEL error: {errors:?}"
     );
+}
+
+#[test]
+fn a_non_bool_condition_fails_the_load() {
+    let policy = r#"
+plugins:
+  - name: app-ratelimit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.post_identity]
+    config:
+      namespace: non-bool-condition
+      limits:
+        - max: 1
+          seconds: 60
+          conditions: ["subject_id + '-suffix'"]
+          variables: [subject_id]
+global:
+  rate_limits: [app-ratelimit]
+"#;
+    let error = load_error(policy);
+    assert!(
+        error.contains("limits[0]") && error.contains("must evaluate to a bool"),
+        "the load error names the rule and the problem: {error}"
+    );
+}
+
+#[test]
+fn an_expression_calling_an_unknown_function_fails_the_load() {
+    for (field, source, function) in [
+        ("conditions", "undefined_fn(subject_id)", "undefined_fn"),
+        (
+            "variables",
+            "subject_id.a_random_function3()",
+            "a_random_function3",
+        ),
+    ] {
+        let policy = format!(
+            r#"
+plugins:
+  - name: app-ratelimit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.post_identity]
+    config:
+      namespace: unknown-function
+      limits:
+        - max: 1
+          seconds: 60
+          {field}: ["{source}"]
+global:
+  rate_limits: [app-ratelimit]
+"#
+        );
+        let error = load_error(&policy);
+        assert!(
+            error.contains("limits[0]")
+                && error.contains(&format!(
+                    "no function or macro matches the call to `{function}`"
+                )),
+            "{source}: the load error names the rule and the problem: {error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -779,7 +910,7 @@ global:
         )
         .await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
-        "a condition that fails while checking computed keys denies"
+        "a condition that fails to evaluate on a computed-key rule denies"
     );
     assert!(
         verdict_at(
@@ -1364,8 +1495,8 @@ async fn a_persistent_check_failure_logs_once_per_interval() {
     );
     assert!(
         failures[0].contains("app-ratelimit")
-            && failures[0].contains("condition failed")
-            && !failures[0].contains("panicked"),
+            && failures[0].contains("error evaluating limit:")
+            && failures[0].contains("executing function 'int'"),
         "the one log names the plugin and the cause: {failures:?}"
     );
 }
@@ -1643,6 +1774,11 @@ fn cel_macro_locals_do_not_hide_unbound_free_variables() {
         ),
         ("variables", "[prefix].map(prefix, prefix)[0]", "prefix"),
         ("variables", "['a'].map(item, item + missing)[0]", "missing"),
+        (
+            "variables",
+            "{'value': ['a'].map(item, item), path: missing}.value[0]",
+            "missing",
+        ),
     ] {
         let config = plugin_config(
             &[HOOK_RATELIMIT_POST_IDENTITY],
@@ -1663,6 +1799,57 @@ fn cel_macro_locals_do_not_hide_unbound_free_variables() {
             "{source}: {error}"
         );
     }
+}
+
+#[test]
+fn cel_macro_locals_need_no_binding() {
+    for source in [
+        "['/api/'].exists(prefix, path.startsWith(prefix))",
+        "['/api/'].all(prefix, path.startsWith(prefix))",
+        "['/api/'].exists_one(prefix, path.startsWith(prefix))",
+        "['/api/'].filter(prefix, path.startsWith(prefix)).size() > 0",
+        "['/api/'].map(prefix, path.startsWith(prefix))[0]",
+        "['/api/'].map(prefix, path.startsWith(prefix), prefix).size() > 0",
+        "['/api/'].exists(prefix, [prefix].all(prefix, path.startsWith(prefix)))",
+    ] {
+        for field in ["conditions", "variables"] {
+            let config = plugin_config(
+                &[HOOK_RATELIMIT_POST_IDENTITY],
+                serde_json::json!({
+                    "namespace": "toystore",
+                    "bindings": {"path": "http.path"},
+                    "limits": [{"max": 1, "seconds": 60, (field): [source]}],
+                }),
+            );
+            let result = RateLimitFactory.create(&config);
+            assert!(
+                result.is_ok(),
+                "{field} {source}: a macro's local needs no binding: {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_macro_local_named_limit_in_a_counter_expression_loads() {
+    let config = plugin_config(
+        &[HOOK_RATELIMIT_POST_IDENTITY],
+        serde_json::json!({
+            "namespace": "toystore",
+            "limits": [{
+                "max": 1,
+                "seconds": 60,
+                "variables": ["['alice', 'bob'].exists(limit, limit == subject_id)"],
+            }],
+        }),
+    );
+    let result = RateLimitFactory.create(&config);
+    assert!(
+        result.is_ok(),
+        "a macro's local named `limit` is not limit metadata: {:?}",
+        result.err()
+    );
 }
 
 #[test]
