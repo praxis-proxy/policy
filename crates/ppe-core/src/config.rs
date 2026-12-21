@@ -3265,7 +3265,7 @@ fn validate_lists_with_groups(config: &PolicyConfig) -> Result<(), Box<PluginErr
         }),
     );
     for (label, route) in lists {
-        let entries = fold_authentication_layers(authentication_layers(config, route));
+        let entries = fold_authentication_layers(authentication_layers(config, route, None));
         let has_group = entries.iter().any(|entry| {
             matches!(
                 entry,
@@ -4403,7 +4403,9 @@ fn section_layers<'a, T>(
 
 /// The `authentication:` layers that apply to a route, in the order they
 /// stack: global, the entity type's default, each tag bundle the route joins,
-/// then the route.
+/// then the route. `request_entity_type` lets the entity default reach a
+/// request that matched no route, as the entity catch-all's `authorization:`
+/// does.
 ///
 /// That is the order the policy layers stack in, and the two chains have to
 /// agree: a `global.defaults.<entity>:` block contributing its policy but not
@@ -4423,13 +4425,12 @@ fn section_layers<'a, T>(
 fn authentication_layers<'a>(
     config: &'a PolicyConfig,
     route: Option<&'a RouteEntry>,
+    request_entity_type: Option<&'a str>,
 ) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
-    // `None`: identity layers reach a request through its route, and threading a
-    // request's entity type into that chain is a change to which plugins fire.
     section_layers(
         config,
         route,
-        None,
+        request_entity_type,
         |global| global.authentication.as_ref(),
         |section| section.authentication.as_ref(),
         |route| route.authentication.as_ref(),
@@ -4525,7 +4526,17 @@ pub fn identity_resolvers_named_by_route(
     config: &PolicyConfig,
     matched: Option<&MatchedRoute<'_>>,
 ) -> Vec<ResolvedPlugin> {
-    authentication_entries_for_route(config, matched)
+    identity_resolvers_for_request(config, matched, None)
+}
+
+/// [`identity_resolvers_named_by_route`] for a request of
+/// `request_entity_type`, whose entity default applies when no route matched.
+pub(crate) fn identity_resolvers_for_request(
+    config: &PolicyConfig,
+    matched: Option<&MatchedRoute<'_>>,
+    request_entity_type: Option<&str>,
+) -> Vec<ResolvedPlugin> {
+    authentication_entries_for_route(config, matched, request_entity_type)
         .into_iter()
         .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
         .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
@@ -4538,12 +4549,17 @@ pub fn identity_resolvers_named_by_route(
 ///
 /// No matched route means there is no route to inherit identity for. The
 /// global layer still applies, since the host might be routing hooks on the
-/// entity type alone.
+/// entity type alone, and so does `request_entity_type`'s default when given.
 pub(crate) fn authentication_entries_for_route<'a>(
     config: &'a PolicyConfig,
     matched: Option<&MatchedRoute<'a>>,
+    request_entity_type: Option<&'a str>,
 ) -> Vec<&'a crate::identity::AuthenticationEntry> {
-    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
+    fold_authentication_layers(authentication_layers(
+        config,
+        matched.map(|m| m.route),
+        request_entity_type,
+    ))
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -4857,7 +4873,7 @@ pub(crate) fn dropped_inherited_authentication(
             continue;
         }
         let mut steps: Vec<&str> = Vec::new();
-        for layer in authentication_layers(config, Some(route)) {
+        for layer in authentication_layers(config, Some(route), None) {
             // Global cannot drop anything: it stacks first, so nothing has
             // accumulated by the time its flag is read. Route is the author's
             // own choice, handled above. What is left is the sections between.
@@ -5100,7 +5116,9 @@ pub(crate) fn rate_limits_without_authentication(
         .iter()
         .enumerate()
         .filter_map(|(i, route)| {
-            if !fold_authentication_layers(authentication_layers(config, Some(route))).is_empty() {
+            if !fold_authentication_layers(authentication_layers(config, Some(route), None))
+                .is_empty()
+            {
                 return None;
             }
             let limiters: Vec<String> = fold_step_layers(step_list_layers(
@@ -5147,7 +5165,7 @@ pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
         return Vec::new();
     }
     let uncovered = |route: Option<&RouteEntry>| {
-        if fold_authentication_layers(authentication_layers(config, route)).is_empty() {
+        if fold_authentication_layers(authentication_layers(config, route, None)).is_empty() {
             return false;
         }
         let layers = step_list_layers(config, &REVOCATION_BLOCK, route, None);

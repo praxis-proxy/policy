@@ -2496,8 +2496,15 @@ impl PolicyEngine {
                     policy_config,
                     config::RouteQuery::named(entity_type, entity_name).with_scope(request_scope),
                 );
-                !config::identity_resolvers_named_by_route(policy_config, matched.as_ref())
-                    .is_empty()
+                // A name no route matches authenticates through its entity
+                // default, as `identity.resolve` resolves it.
+                let request_entity_type = (entity_type != ENTITY_HTTP).then_some(entity_type);
+                !config::identity_resolvers_for_request(
+                    policy_config,
+                    matched.as_ref(),
+                    request_entity_type,
+                )
+                .is_empty()
             })
     }
 
@@ -5544,9 +5551,19 @@ impl PolicyEngine {
                 hook_name,
                 &self.rate_limit_unavailable_warned,
             )?),
+            // An unrouted named entity authenticates through its entity
+            // default, as its catch-all authorizes through it. Unmatched HTTP
+            // traffic runs `global` alone, so it authenticates with `global`.
             Some(StructuralList::Authentication) => {
-                self.authentication_entries(snapshot, policy_config, entries, matched)
-                    .await
+                let request_entity_type = (entity_type != ENTITY_HTTP).then_some(entity_type);
+                self.authentication_entries(
+                    snapshot,
+                    policy_config,
+                    entries,
+                    matched,
+                    request_entity_type,
+                )
+                .await
             },
             Some(StructuralList::Revocation) => {
                 let checkers = step_entries(
@@ -5692,14 +5709,17 @@ impl PolicyEngine {
         policy_config: &PolicyConfig,
         entries: &[crate::registry::HookEntry],
         matched: Option<&config::MatchedRoute<'_>>,
+        request_entity_type: Option<&str>,
     ) -> RouteEntries {
         use crate::identity::AuthenticationEntry;
         use crate::identity::conditional::{AuthenticationPlan, PlanBranch};
 
-        let folded = config::authentication_entries_for_route(policy_config, matched);
+        let folded =
+            config::authentication_entries_for_route(policy_config, matched, request_entity_type);
         if folded.iter().all(|entry| entry.is_unconditional()) {
             // Only a list without conditions may run the named list as is.
-            let resolved = config::identity_resolvers_named_by_route(policy_config, matched);
+            let resolved =
+                config::identity_resolvers_for_request(policy_config, matched, request_entity_type);
             return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
         }
 
@@ -11838,6 +11858,54 @@ routes:
              so the group wasn't folded into the load path",
         );
         assert_eq!(result.violation.as_ref().unwrap().code, "denied");
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_name_resolves_identity_through_its_entity_default() {
+        register_fixture_hooks();
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory("test/deny", Box::new(DenyPluginFactory));
+        load_fixture_yaml(
+            &mgr,
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: gate
+    kind: test/deny
+    hooks: [identity.resolve]
+    mode: sequential
+global:
+  defaults:
+    tool:
+      authentication: [gate]
+routes:
+  - prompt: known
+"#,
+        )
+        .expect("config must load");
+
+        for (entity_type, name, runs) in [
+            ("tool", "unrouted", true),
+            ("prompt", "unrouted", false),
+            ("prompt", "known", false),
+        ] {
+            let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+            let (result, _bg) = mgr
+                .invoke_by_name(
+                    crate::identity::HOOK_IDENTITY_RESOLVE,
+                    payload,
+                    make_meta(entity_type, name, None, &[]),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                !result.continue_processing, runs,
+                "`global.defaults.tool.authentication` runs for a tool no route names, as \
+                 it does under `tool: \"*\"`, and for no other entity type \
+                 ({entity_type} {name})",
+            );
+        }
     }
 
     /// Regression (visitor path): the visitor walk read a nested bundle map

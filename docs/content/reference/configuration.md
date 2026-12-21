@@ -489,7 +489,10 @@ A tool, prompt, resource or model that no route names still runs
 `global.authorization` and its own `global.defaults.<entity>`, stacked the
 way a route stacks them. Every route inherits `global`, so not routing a name
 is no way around it. A `tool: "*"` route, or the same for another entity type,
-replaces this for that type.
+replaces this for that type. Its `authentication:` stacks the same way, so
+`global.defaults.<entity>.authentication` resolves the caller before that
+policy runs. An HTTP request no `http:` route matches runs `global` alone and
+authenticates with `global.authentication`.
 
 A layer that cannot apply to an entity type with no routes, such as a field
 stage that type does not carry, is skipped for it with the

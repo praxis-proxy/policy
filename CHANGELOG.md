@@ -50,7 +50,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other
   tool ungoverned. It now runs both, the way a route stacks them, and an
-  explicit `<entity>: "*"` route still replaces that. A policy that left a name
+  explicit `<entity>: "*"` route still replaces that. Its
+  `authentication:` stacks the same way, so a resolver in
+  `global.defaults.<entity>` authenticates the caller that policy checks. A policy that left a name
   unrouted to keep it open now applies `global` to it.
   `PolicyEngine::has_hooks_for` does not count the new catch-all. The new
   `PolicyEngine::has_entity_catchall_for` reports it per hook, so a host that
