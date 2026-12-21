@@ -1100,8 +1100,8 @@ impl Default for PolicyEngineConfig {
 ///   Rust callers.
 ///
 /// - **`invoke_by_name()`** — dynamic dispatch. The hook name is a
-///   string. Payload is `Box<dyn PluginPayload>`. Used by Python/Go/WASM
-///   callers via the FFI or `PyO3` bindings.
+///   string. Payload is `Box<dyn PluginPayload>`. Used by hosts that call
+///   by hook name.
 ///
 /// Both paths use the same registry, executor, and 5-phase pipeline.
 ///
@@ -4181,8 +4181,8 @@ impl PolicyEngine {
 
     /// Invoke a hook by name with a type-erased payload.
     ///
-    /// This is the dynamic dispatch path used by Python/Go/WASM
-    /// callers via FFI or `PyO3` bindings. The hook name is resolved
+    /// This is the dynamic dispatch path used by hosts that call by hook
+    /// name. The hook name is resolved
     /// from the registry and dispatched through the 5-phase executor.
     ///
     /// # Arguments

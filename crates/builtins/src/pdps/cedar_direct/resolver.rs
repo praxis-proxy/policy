@@ -306,9 +306,9 @@ impl PdpResolver for CedarDirectResolver {
         // Everything below recurses through cedar (context/entity JSON parsing
         // and policy evaluation), which self-aborts with "recursion limit
         // reached" when the running thread's remaining stack drops under
-        // cedar's 100 KiB floor. The FFI host decides that thread's stack size,
-        // and musl's 128 KiB default trips the floor on inputs glibc handles
-        // fine. `maybe_grow` runs this block on a fresh, generously-sized stack
+        // cedar's 100 KiB floor. A host that runs evaluation on its own threads
+        // chooses the stack, and musl's 128 KiB default trips the floor on
+        // inputs glibc handles fine. `maybe_grow` runs this block on a fresh, generously-sized stack
         // segment when headroom is low (a no-op when there's already room, so
         // glibc pays nothing), making cedar host-stack-agnostic. The block is
         // fully synchronous — no `.await` — so it is safe to run inside the

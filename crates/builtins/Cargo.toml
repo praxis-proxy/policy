@@ -322,10 +322,10 @@ cedar-policy = { version = "4", optional = true }
 
 # Stack-growth guard for the PDP evaluation paths. cedar-policy-core aborts
 # with "recursion limit reached" when `stacker::remaining_stack()` is below
-# ~100 KiB; hosts that hand the FFI a small thread stack (musl defaults to
-# 128 KiB) trip that on inputs glibc's 8 MiB stack handles fine. CEL and OPA
-# convert and evaluate nested client JSON recursively, so they grow the same
-# way. We use the same crate cedar does (0.1.x dedups with cedar's transitive
+# ~100 KiB; a host that runs evaluation on its own threads chooses the stack,
+# and a small one (musl defaults to 128 KiB) trips that on inputs glibc's
+# 8 MiB stack handles fine. CEL and OPA convert and evaluate nested client
+# JSON recursively, so they grow the same way. We use the same crate cedar does (0.1.x dedups with cedar's transitive
 # pin) to grow onto a fresh segment before calling in.
 stacker = { version = "0.1", optional = true }
 

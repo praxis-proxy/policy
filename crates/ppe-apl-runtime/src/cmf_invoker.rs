@@ -527,7 +527,7 @@ where
         // Persist any plugin-side payload mutation back into the shared
         // request payload. `PluginPayload` only exposes `as_any`, so we
         // downcast-ref and clone. `PayloadFields: Clone` makes this
-        // cheap relative to the FFI/invoke cost.
+        // cheap relative to the invoke cost.
         //
         // Gated on `payload_modified`, not on `modified_payload.is_some()`:
         // the executor returns the final payload on every allowed

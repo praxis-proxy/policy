@@ -5,10 +5,10 @@
 //
 // cedar-policy-core guards evaluation against stack exhaustion by checking
 // `stacker::remaining_stack()` against a 100 KiB floor (REQUIRED_STACK_SPACE).
-// An FFI host chooses the thread stack the evaluation runs on: glibc defaults
-// threads to 8 MiB (clears the floor), but musl defaults to 128 KiB, so once
-// the call chain has descended into evaluation the floor trips and cedar
-// returns "recursion limit reached" on inputs that decide fine on glibc.
+// A host that runs evaluation on its own threads chooses the stack: glibc
+// defaults threads to 8 MiB (clears the floor), but musl defaults to 128 KiB,
+// so once the call chain has descended into evaluation the floor trips and
+// cedar returns "recursion limit reached" on inputs that decide fine on glibc.
 //
 // `CedarDirectResolver::evaluate` wraps the cedar work in `stacker::maybe_grow`,
 // which runs it on a fresh, generously-sized segment when the current stack is

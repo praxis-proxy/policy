@@ -319,7 +319,7 @@ pub use praxis_policy_builtins::session::valkey::{
 /// crate's own `KIND` const.
 ///
 /// Explicit calls (rather than `inventory` / `linkme` link-section registration)
-/// are deliberate: when this engine is linked into an FFI staticlib the linker
+/// are deliberate: when this engine is linked into a static library the linker
 /// garbage-collects
 /// sections nothing references, which would silently drop auto-registered
 /// plugins. Naming each factory here keeps its object code alive.
