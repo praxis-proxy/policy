@@ -1395,3 +1395,88 @@ async fn a_host_supplied_session_does_not_survive_entry() {
     assert_eq!(session.source, SessionSource::Identity);
     assert_ne!(session.audit_id, "forged");
 }
+
+/// The route step's action and the session the pipeline finished with.
+async fn step_and_session(
+    mgr: &PolicyEngine,
+    mut ext: Extensions,
+) -> (
+    praxis_policy_core::decision::PluginAction,
+    Option<ResolvedSession>,
+) {
+    set_tool_meta(&mut ext, "get_weather");
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+        .await;
+    let action = result
+        .decision_log
+        .steps()
+        .iter()
+        .find(|step| step.plugin_name.starts_with("apl::"))
+        .expect("the route handler ran")
+        .action
+        .clone();
+    let session = result
+        .modified_extensions
+        .and_then(|ext| ext.security.as_ref()?.session.clone());
+    (action, session)
+}
+
+#[tokio::test]
+async fn an_unchanged_authenticated_allow_is_recorded_allowed_and_keeps_its_session() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: scope-gate
+    kind: scope-gate
+    hooks: [cmf.tool_pre_invoke]
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "run(scope-gate)"
+"#;
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scope-gate", Box::new(AllowPluginFactory));
+    register_apl(
+        &mgr,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: None,
+        },
+    );
+    mgr.load_config_yaml(YAML).expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    let (action, session) = step_and_session(&mgr, token_claim_ext("alice", "login-1")).await;
+    assert_eq!(
+        action,
+        praxis_policy_core::decision::PluginAction::Allowed,
+        "publishing the session does not mark an unchanged request modified"
+    );
+    assert_eq!(
+        session.map(|s| s.source),
+        Some(SessionSource::TokenClaim),
+        "the session still reaches audit"
+    );
+}
+
+#[tokio::test]
+async fn a_tainting_route_is_still_recorded_modified() {
+    let mgr = memory_tagger().await;
+    let (action, session) = step_and_session(&mgr, token_claim_ext("alice", "login-1")).await;
+    assert_eq!(
+        action,
+        praxis_policy_core::decision::PluginAction::ModifiedExtensions,
+        "a real taint is an extension change"
+    );
+    assert!(
+        session.is_some(),
+        "the session reaches audit beside the taint"
+    );
+}

@@ -427,6 +427,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: None,
                 }));
             },
         };
@@ -456,6 +457,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: invoker.resolved_session().cloned(),
                 }));
             },
         };
@@ -796,17 +798,6 @@ impl AplRouteHandler {
             modified_extensions = Some(owned);
         }
 
-        // Publish the resolved session for audit, on an allow or a deny. The
-        // executor takes `security.session` only from a framework handler
-        // holding `CAP_FRAMEWORK_PUBLISH_SESSION`, which the visitor grants.
-        if let Some(session) = invoker.resolved_session() {
-            let mut owned = modified_extensions
-                .take()
-                .unwrap_or_else(|| final_extensions.cow_copy());
-            owned.security.get_or_insert_with(Default::default).session = Some(session.clone());
-            modified_extensions = Some(owned);
-        }
-
         // A suspended phase reports `Allow` with a pending bundle — it
         // must NOT forward. Fail closed with a distinguished violation that
         // carries the elicitation id (mapped to JSON-RPC `-32120`) so the
@@ -954,11 +945,16 @@ impl AplRouteHandler {
             }
         }
 
+        // The resolved session rides its own field rather than the
+        // extensions, so publishing it does not mark the step modified. The
+        // executor honors it only from a framework handler holding
+        // `CAP_FRAMEWORK_PUBLISH_SESSION`, which the visitor grants.
         Ok(Box::new(ErasedResultFields {
             continue_processing,
             modified_payload,
             modified_extensions,
             violation,
+            published_session: invoker.resolved_session().cloned(),
         }))
     }
 }

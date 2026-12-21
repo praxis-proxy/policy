@@ -209,6 +209,64 @@ async fn each_login_gets_its_own_session_in_the_audit_trail() {
     .await;
 }
 
+#[tokio::test]
+async fn an_unchanged_authenticated_allow_is_audited_allowed_with_its_session() {
+    each_pdp(|fixture| async move {
+        let path = std::env::temp_dir().join(format!(
+            "ppe-ocsf-allowed-{}-{}.ndjson",
+            std::process::id(),
+            fixture.name()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let host = RefHost::builder()
+            .start(&with_ocsf_sink(&with_sid_session(fixture), &path))
+            .await
+            .unwrap_or_else(|e| panic!("{} fixture fails to start: {e}", fixture.name()));
+
+        let call = host
+            .call(bob_login("send_email", "login-1").args(clean_email()))
+            .await;
+        assert!(
+            call.allowed(),
+            "a clean email is allowed: {:?}",
+            call.violation
+        );
+
+        let all = std::fs::read_to_string(&path).unwrap_or_default();
+        let record = all
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| {
+                record
+                    .pointer("/unmapped/aid.decision/steps/0/plugin")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("apl::tool::send_email::pre")
+            })
+            .unwrap_or_else(|| panic!("{}: no record for the route step", fixture.name()));
+        assert_eq!(
+            record.pointer("/unmapped/aid.decision/steps/0/action"),
+            Some(&json!("allowed")),
+            "{}: the route step changed nothing",
+            fixture.name()
+        );
+        assert_eq!(
+            record["action_id"],
+            json!(1),
+            "{}: an unchanged allow is not reported as modified",
+            fixture.name()
+        );
+        assert!(
+            record
+                .pointer("/ai_agent/instance_uid")
+                .is_some_and(serde_json::Value::is_string),
+            "{}: the session still reaches the audit record",
+            fixture.name()
+        );
+        let _ = std::fs::remove_file(&path);
+    })
+    .await;
+}
+
 /// `yaml` with an OCSF audit sink that writes its records to `path`.
 fn with_ocsf_sink(yaml: &str, path: &std::path::Path) -> String {
     let anchor = "\nglobal:\n";

@@ -74,8 +74,10 @@ pub struct ResolvedSession {
 /// Lets a framework route handler publish `security.session`.
 ///
 /// The APL route handler resolves the session and holds this capability, so
-/// the executor takes `security.session` from its returned extensions. Any
-/// other handler's value is dropped. Hosts must not grant it to plugins.
+/// the executor takes the session from its result's dedicated field, apart
+/// from any extension change. The field from any other handler, and
+/// `security.session` in any returned extensions, are dropped. Hosts must not
+/// grant it to plugins.
 #[doc(hidden)]
 pub const CAP_FRAMEWORK_PUBLISH_SESSION: &str = "__framework_publish_session";
 
