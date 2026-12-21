@@ -18,6 +18,12 @@
 // tab and line-break removal a URL parser applies, so `repo:\n//org/../x` is
 // hierarchical, as the parser reads it.
 //
+// The line follows the WHATWG URL reading. A non-special scheme with no
+// separator after the colon is opaque, so `repo:org/public/../private` and a
+// drive-relative `C:..\secret` are not checked. A backend that joins such a
+// name onto a path is not covered: route those names exactly rather than by
+// glob.
+//
 // An encoded separator (`%2f`, `%5c`) is not refused on its own, because
 // opaque identifiers such as `repo://org%2Fname` carry it legitimately. It
 // only counts as a boundary when looking for a dot segment, so
@@ -60,7 +66,9 @@ const SPECIAL_SCHEMES: [&str; 6] = ["file", "ftp", "http", "https", "ws", "wss"]
 
 /// The part of `name` a backend could resolve as a path: all of it when it
 /// has no scheme, what follows the colon for a special scheme or a scheme
-/// followed by `/` or `\`, and `None` for an opaque name.
+/// followed by `/` or `\`, and `None` for an opaque name. A non-special scheme
+/// with no separator after the colon is opaque, so `repo:org/../x` and
+/// `C:..\x` are not checked.
 fn hierarchical_path(name: &str) -> Option<&str> {
     let Some((scheme, rest)) = name.split_once(':') else {
         return Some(name);

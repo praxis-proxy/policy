@@ -30,7 +30,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `file:../b`. The name is read as a URL parser reads it, so a tab or line
   break (`repo:\n//org/../x`) or a leading or trailing control character or
   space (`.../.. `) hides no segment. Opaque names such as `urn:` and encoded
-  separators like `%2F` on their own are unaffected.
+  separators like `%2F` on their own are unaffected. A name whose scheme is
+  not special and has no separator after the colon, such as
+  `repo:org/../x`, is opaque too and is not checked; route such names exactly
+  if a backend joins them onto a path.
 - **A `?` glob no longer ranks as an exact name.** `tool: "hr-?"` scored
   like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
   route table and APL dispatch could disagree on the route. It now ranks as

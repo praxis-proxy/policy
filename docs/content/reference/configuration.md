@@ -558,6 +558,13 @@ check runs whether or not the hook has anything to dispatch, so a route
 with only an `assertions:` contract cannot be reached through a dot segment
 either.
 
+A name whose scheme is not one of those and has no `/` or `\` after the
+colon is opaque, as a URL parser reads it, so `repo:org/public/../private`
+and a drive-relative `C:..\secret` are not checked. A
+`resource: "repo:org/public/*"` route still matches the first as text. If a
+backend joins such a name onto a path, the check does not protect it: route
+those names exactly, not by glob.
+
 ## Secrets and key material
 
 There is no `${ENV}` substitution in configuration fields. A secret has
