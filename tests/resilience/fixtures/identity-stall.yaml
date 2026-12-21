@@ -2,9 +2,10 @@
 # Copyright (c) 2026 Praxis Contributors
 #
 # Two JWT identity plugins against the scripted IdP, with a one-second plugin
-# timeout. A test stalls the JWKS refresh past it. The fail-open row rewrites
-# `jwt-client` to `on_error: ignore`; its zero refresh floor makes both
-# identity passes of one call refetch, so each one stalls.
+# timeout. A test stalls the JWKS refresh past it. Another rewrites
+# `jwt-client` to `on_error: ignore`, which the resolver refuses at load. Its
+# zero refresh floor makes both identity passes of one call refetch, so each
+# one stalls.
 
 engine_settings:
   dispatch: policy

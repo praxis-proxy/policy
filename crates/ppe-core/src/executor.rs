@@ -46,6 +46,7 @@ use crate::decision::{DecisionLog, PluginAction, Verdict};
 use crate::effect::{DurableEffectLog, EffectLogSlot, EffectSink, EffectStream, SinkWait};
 use crate::error::PluginError;
 use crate::extensions::filter_extensions;
+use crate::extensions::raw_credentials::TokenRole;
 use crate::hooks::payload::{Extensions, PluginPayload, WriteToken};
 use crate::plugin::OnError;
 use crate::registry::{AnyHookHandler, HookEntry, group_by_mode};
@@ -998,10 +999,11 @@ impl Executor {
         let mut payload_modified = false;
         // A later resolver may construct a fresh payload rather than clone the
         // previous one. Keep declines sticky independently of that payload.
-        let mut credential_declined = current_payload
+        let mut declined_roles: Vec<TokenRole> = current_payload
             .as_any()
             .downcast_ref::<crate::identity::IdentityPayload>()
-            .is_some_and(crate::identity::IdentityPayload::credential_declined);
+            .map(|identity| identity.declined_roles().to_vec())
+            .unwrap_or_default();
 
         // What each plugin did and how the pipeline ruled. Threaded through
         // the phases, finalized at each return point, and attached to the
@@ -1020,7 +1022,7 @@ impl Executor {
                 &mut errors,
                 &mut decisions,
                 &mut payload_modified,
-                &mut credential_declined,
+                &mut declined_roles,
             )
             .await
         {
@@ -1047,7 +1049,7 @@ impl Executor {
             &mut errors,
             &mut decisions,
             &mut payload_modified,
-            &mut credential_declined,
+            &mut declined_roles,
         )
         .await;
 
@@ -1084,19 +1086,22 @@ impl Executor {
         }
 
         // A credential resolver may decline a value so that another
-        // population's resolver can inspect it. Once all resolvers have run,
-        // an unmatched value cannot be treated as an authenticated request.
+        // population's resolver for the same role can inspect it. Once all
+        // resolvers have run, a declined role whose slot is still empty was
+        // not authenticated, whatever the other slots hold.
         if let Some(identity) = current_payload
             .as_any()
             .downcast_ref::<crate::identity::IdentityPayload>()
-            && credential_declined
-            && identity.subject.is_none()
-            && identity.client.is_none()
-            && identity.caller_workload.is_none()
+            && let Some(role) = declined_roles
+                .iter()
+                .find(|role| !identity.fills_role(role))
         {
             let violation = crate::error::PluginViolation::new(
                 "auth.unrecognized_credential",
-                "no identity resolver recognized the presented credential",
+                format!(
+                    "no identity resolver recognized the credential presented for `{}`",
+                    declined_slot_name(role)
+                ),
             );
             decisions.finalize(Verdict::Deny(violation.clone()));
             return (
@@ -1160,7 +1165,7 @@ impl Executor {
         errors: &mut Vec<crate::error::PluginErrorRecord>,
         decisions: &mut DecisionLog,
         payload_modified: &mut bool,
-        credential_declined: &mut bool,
+        declined_roles: &mut Vec<TokenRole>,
     ) -> Option<crate::error::PluginViolation> {
         for entry in entries {
             // Borrow names/ids on the happy path — allocate only when
@@ -1285,7 +1290,11 @@ impl Executor {
                                     mp.as_any_mut()
                                         .downcast_mut::<crate::identity::IdentityPayload>()
                                 {
-                                    *credential_declined |= identity.credential_declined();
+                                    for role in identity.declined_roles() {
+                                        if !declined_roles.contains(role) {
+                                            declined_roles.push(role.clone());
+                                        }
+                                    }
                                     if let Some(before) = payload
                                         .as_any()
                                         .downcast_ref::<crate::identity::IdentityPayload>(
@@ -2208,6 +2217,16 @@ pub struct ErasedResultFields {
     pub modified_extensions: Option<crate::hooks::payload::OwnedExtensions>,
     /// The violation, when the handler denied.
     pub violation: Option<crate::error::PluginViolation>,
+}
+
+/// The identity slot a declined `role` names in a denial.
+fn declined_slot_name(role: &TokenRole) -> &str {
+    match role {
+        TokenRole::User => "subject",
+        TokenRole::Client => "client",
+        TokenRole::CallerWorkload => "caller_workload",
+        TokenRole::Custom(name) => name,
+    }
 }
 
 /// What an audit-phase plugin that returned normally did.

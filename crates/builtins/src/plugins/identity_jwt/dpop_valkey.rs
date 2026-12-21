@@ -15,6 +15,7 @@ use deadpool_redis::Pool;
 use sha2::{Digest as _, Sha256};
 
 use super::dpop::{ReplayGuard, ReplayUnavailable};
+use crate::session::valkey::{BuildError, ValkeyConfig, connection::build_pool};
 
 /// Default time allowed to acquire a pooled connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -54,6 +55,24 @@ impl ValkeyReplayGuard {
             connect_timeout: CONNECT_TIMEOUT,
             command_timeout: COMMAND_TIMEOUT,
         }
+    }
+
+    /// Connect with a session-store [`ValkeyConfig`], such as the one parsed from
+    /// `global.session_store`, taking its URL and timeouts. Replay keys use
+    /// `key_prefix`, not the config's, so they stay apart from session labels.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError`] when the connection URL cannot be built or the pool
+    /// cannot be created. The pool is lazy: nothing dials Valkey here.
+    pub fn from_config(
+        cfg: &ValkeyConfig,
+        key_prefix: impl Into<String>,
+    ) -> Result<Self, BuildError> {
+        Ok(Self::new(build_pool(cfg)?, key_prefix).with_timeouts(
+            Duration::from_millis(cfg.connect_timeout_ms),
+            Duration::from_millis(cfg.command_timeout_ms),
+        ))
     }
 
     /// Set connection and command deadlines for a host's latency budget.
@@ -128,5 +147,19 @@ mod tests {
         assert_ne!(guard.key("a", "bc"), guard.key("ab", "c"));
         assert!(!guard.key("secret-issuer", "private-jti").contains("secret"));
         assert_eq!(guard.key("same", "proof"), guard.key("same", "proof"));
+    }
+
+    /// A session-store config yields a guard without dialing, with the config's
+    /// timeouts and the caller's prefix rather than the session-label prefix.
+    #[test]
+    fn from_config_takes_the_timeouts_and_keeps_its_own_prefix() {
+        let yaml = "kind: valkey\nendpoint: localhost:6379\n\
+                    connect_timeout_ms: 7\ncommand_timeout_ms: 9\n";
+        let block: serde_yaml::Value = serde_yaml::from_str(yaml).expect("yaml");
+        let cfg = ValkeyConfig::from_value(&block).expect("config");
+        let guard = ValkeyReplayGuard::from_config(&cfg, "dpop:v1").expect("lazy pool");
+        assert_eq!(guard.connect_timeout, Duration::from_millis(7));
+        assert_eq!(guard.command_timeout, Duration::from_millis(9));
+        assert!(guard.key("s", "j").starts_with("dpop:v1:"));
     }
 }

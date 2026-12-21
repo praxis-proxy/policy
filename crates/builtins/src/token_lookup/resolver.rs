@@ -109,7 +109,7 @@ impl LookupResolver {
             // services it; denying here would make two populations impossible.
             Err(ExtractionError::WrongPrefix) => {
                 let mut updated = payload.clone();
-                updated.mark_credential_declined();
+                updated.mark_credential_declined(self.role.clone());
                 return PluginResult::modify_payload(updated);
             },
             Err(ExtractionError::Ambiguous) => {

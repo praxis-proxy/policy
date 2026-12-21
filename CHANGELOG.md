@@ -19,6 +19,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **A `DPoP` proof is consumed once per process, not once per resolver
+  instance.** `JwtIdentityFactory` gave every resolver it built its own
+  in-memory replay store. A route `authentication:` step with its own
+  `config:` builds a second instance, and MCP tools share one URL, so a proof
+  accepted on one tool was accepted again on a route that overrides the
+  resolver; a policy reload also started with an empty store. The default
+  factory now keeps one store per configured issuer for the process, shared by
+  every resolver that trusts the issuer, so the replay is denied as
+  `auth.dpop_replay`, and one issuer's traffic cannot fill the store another
+  issuer's proofs need. A full store still fails closed: it never evicts a live
+  entry and denies new proofs for its issuer as
+  `auth.dpop_replay_unavailable`. The facade now exports `ReplayGuard`,
+  `InMemoryReplayGuard` and its default capacities, and `ValkeyReplayGuard`
+  with the new `ValkeyReplayGuard::from_config`, which connects with a
+  session-store `ValkeyConfig`, so a host can size the store or share it
+  across instances through `JwtIdentityFactory::with_replay_guard`. See "The
+  replay window" in the identity and delegation guide.
 - **A resource name with a dot segment is denied.** Route globs match as
   text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
   matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
@@ -49,6 +66,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   run that phase in its scope. An annotation a host installs with
   `annotate_route` applies only when a route with that name and scope wins,
   or when no route matches.
+- **A declined credential no longer makes a resolver optional.** A resolver
+  that declines a value it does not recognize (a missing `prefix:`, another
+  scheme, a JWT from another issuer) was excused whenever any slot was
+  filled. A valid user token plus `x-partner-key: x` was admitted with no
+  client, though the same request without the header was denied
+  `auth.missing_credential`. The request is now denied with
+  `auth.unrecognized_credential` unless a resolver for the declining
+  resolver's role fills that slot, so several populations for one slot keep
+  working. A flat list whose resolvers for different slots share one header,
+  so that either may authenticate, now denies; use a `first_applicable:`
+  group. `IdentityPayload::mark_credential_declined` now takes the declining
+  resolver's `TokenRole`. A host-defined `TokenRole::Custom` role has no slot,
+  so its decline is excused when another resolver stores that role's inbound
+  token with `supply_inbound_token`.
 - **A name no route matches runs `global`.** A tool, prompt, resource or model
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other
@@ -70,6 +101,34 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   catch-all at each hook, `global` included, so a host that dispatches an
   entity type but buffers a response only where a post hook is wired can also
   judge an unrouted name's response against `global` response rules.
+- **An `authentication:` override that cannot be built denies.** A plain
+  resolver step with its own `config:`, such as a stricter audience on one
+  route, fell back to the plugin's own config when the override could not be
+  built (the factory rejected it, or its initialization failed), so the route
+  lost its narrowing while the broader resolver still authenticated. Such a
+  step is now built when a request first runs it, as a `when:` step or branch
+  override is, and while it cannot be built every request that runs it is
+  denied with `auth.resolver_unavailable` and alarm
+  `authentication_override_unavailable` names the route and resolver. The
+  config still loads, and a failed build is retried with backoff. A build
+  that outlasts `plugin_timeout` now denies too.
+- **The JWT resolver refuses a lenient `on_error`, and overrides are checked
+  at load.** `identity/jwt` was the only bundled identity resolver that loaded
+  with `on_error: ignore` or `disable`. Under `ignore` a resolver error,
+  timeout or panic let the request on without checking its token. Under
+  `disable` the first one turned the resolver off for every later request
+  until reload. It now refuses any `on_error` but `fail` at load, as the
+  others do. An `authentication:` step's `config:` override, in a plain step,
+  a `when:` step or a branch, is now checked by the plugin's factory at load
+  and fails the load if the factory refuses it, if it is not a mapping, or if
+  the instance serves no `identity.resolve`. A request still builds the
+  override and denies with `auth.resolver_unavailable` while its
+  initialization fails. A route's `plugins:` override has its `config:` and
+  `on_error:` checked by the plugin's factory at load too, so an
+  `on_error`-only override, which runs without a factory call, can no longer
+  set a value the factory refuses. An unknown `on_error` now fails the load
+  instead of being dropped. The docs now say that `disable`
+  lasts until reload. Adds `PolicyEngine::validate_route_override`.
 
 ## [0.9.0] - 2026-12-17
 

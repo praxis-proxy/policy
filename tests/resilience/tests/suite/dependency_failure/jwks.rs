@@ -208,45 +208,26 @@ async fn an_identity_plugin_stalled_past_the_plugin_timeout_denies_in_bounded_ti
     );
 }
 
-/// `on_error: ignore` is the documented fail-open: a client identity
-/// plugin that times out is skipped, the call proceeds on the user's
-/// identity, and the timeout is still recorded on the pipeline errors.
+/// An identity resolver cannot fail open. Under `on_error: ignore` a client
+/// plugin that times out would be skipped and the call would proceed on the
+/// user's identity alone, so the resolver refuses the setting at load.
 ///
 /// Builtin: `plugin_ignore_and_disable_do_not_halt_serial_transform_or_audit`
-/// in `crates/ppe-core/tests/safety_invariants.rs`.
+/// in `crates/ppe-core/tests/safety_invariants.rs` covers the setting on a
+/// plugin that may fail open.
 #[tokio::test]
-async fn an_ignored_identity_timeout_proceeds_and_records_the_error() {
+async fn an_identity_resolver_that_could_fail_open_is_refused_at_load() {
     let yaml = STALL.replace("on_error: fail # jwt-client", "on_error: ignore");
     assert_ne!(yaml, STALL, "the fixture marks jwt-client's on_error");
-    let host = RefHost::builder()
+    let Err(error) = RefHost::builder()
         .transport(FakeTransport::new().with_latency(STALL_FOR))
         .start(&yaml)
         .await
-        .expect("the fail-open fixture starts");
-    let call = Call::new(Persona::Bob, "get_directory")
-        .header(
-            "authorization",
-            &format!("Bearer {}", rotated(Persona::HrCopilot)),
-        )
-        .args(json!({ "department": "hr" }));
-    let out = host.call(call).await;
-
-    assert!(out.allowed(), "{:?}", out.violation);
-    assert!(out.upstream.is_some(), "the call reached the upstream");
-    let timeouts: Vec<_> = out
-        .errors
-        .iter()
-        .filter(|e| e.plugin_name == "jwt-client")
-        .collect();
+    else {
+        panic!("an identity resolver under `on_error: ignore` must not start");
+    };
     assert!(
-        !timeouts.is_empty(),
-        "the ignored timeout is recorded: {:?}",
-        out.errors
-    );
-    assert!(
-        timeouts
-            .iter()
-            .all(|e| e.code.as_deref() == Some("timeout")),
-        "{timeouts:?}"
+        error.to_string().contains("needs `on_error: fail`"),
+        "{error}"
     );
 }

@@ -43,6 +43,12 @@ Each resolver reads from one wire location — header, cookie, or query
 parameter — named in the `credential:` block. See
 [Configuration — Credential location](../reference/configuration.md#credential-location).
 
+Every bundled identity resolver, `identity/jwt` included, runs with
+`mode: sequential` and `on_error: fail`, and refuses any other `on_error` at
+load. Under `ignore` a resolver that errors, panics or times out would let
+the request on without checking its credential, and under `disable` it would
+stop resolving for every later request until the next reload.
+
 > **Delegation and non-header credentials.** Delegated tokens are
 > attached to the upstream call as HTTP headers (Bearer tokens). When
 > the inbound credential came from a cookie or query parameter, the
@@ -177,9 +183,16 @@ uses. (Full group / defaults syntax: [Configuration](../reference/configuration.
 
 ## Choosing a method per request
 
-An `authentication:` list runs every resolver it names. When callers on one
-route present different credentials, an entry can choose its resolvers from the
-request instead:
+An `authentication:` list runs every resolver it names. A resolver declines a
+credential it does not recognize, such as a value without its `prefix:`,
+another scheme or a JWT from another issuer, so that another resolver for the
+same `role:` can take it. If no resolver fills that role's slot, the request is
+denied with `auth.unrecognized_credential`, even when other slots are filled.
+To accept one credential or another for different slots, use a
+`first_applicable:` group.
+
+When callers on one route present different credentials, an entry can choose
+its resolvers from the request instead:
 
 <!-- validate: fragment -->
 ```yaml
@@ -275,7 +288,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; a plain step's or a matching `when:` step's `config:` override could not be built; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -289,6 +302,23 @@ request chooses it, within `plugin_timeout`, and kept. A request that chooses
 an unused branch's override does not wait for the others. A failed build
 denies the request and is retried after one second, then after a backoff
 that doubles up to 30 seconds.
+
+Every `config:` override in an `authentication:` list, in a plain step, a
+`when:` step or a branch, is checked at load: it must be a mapping, the
+plugin's factory must accept the merged config, and the instance must serve
+`identity.resolve`. An override that fails any of these fails the load, as
+the plugin's own entry would. The instance built for the check is dropped
+without being initialized.
+
+A plain step's `config:` override is then built the same way as a branch's,
+the first time a request on the route runs it. While it cannot be built,
+because its initialization fails or outlasts `plugin_timeout`, every request
+that runs it is denied with `auth.resolver_unavailable`. The plugin never
+runs with its own `config:` in the override's place, since the override is
+usually the narrower one, such as a stricter audience. Each failed build
+raises alarm `authentication_override_unavailable`, naming the route and the
+resolver. The config still loads, and routes without the override keep
+serving.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
@@ -1429,11 +1459,11 @@ The standard map reads `sub` into `subject.id` and `scope` into
 `role: client`.
 
 The resolver declines a value without the configured prefix, and a JWT whose
-`iss` names a different issuer, so another resolver can take it. Neither is
-sent to the endpoint. Every other value at the location is sent, opaque or
-not. If two IdPs issue opaque tokens to the same header, each one's tokens
-reach the other's endpoint, so give each its own route or credential
-location.
+`iss` names a different issuer, so another resolver for the same `role:` can
+take it. Neither is sent to the endpoint. Every other value at the location
+is sent, opaque or not. If two IdPs issue opaque tokens to the same header,
+each one's tokens reach the other's endpoint, so give each its own route or
+credential location.
 
 The token is kept for later plugins under its role, with `issuer` recorded
 as the issuer that vouched for it. A delegator can exchange it, and the
@@ -1698,9 +1728,9 @@ offline. Do not make it world-readable.
 - **A credential under another scheme gets no challenge.** A `Bearer` token
   sent to a route with only a Basic resolver is declined rather than denied,
   so that a Basic and a Bearer resolver can share one `Authorization`
-  header. When every resolver declines, the engine denies as
-  `auth.unrecognized_credential` itself. That denial carries no
-  `WWW-Authenticate`.
+  header. When no resolver for the Basic resolver's `role:` fills its slot,
+  the engine denies as `auth.unrecognized_credential` itself. That denial
+  carries no `WWW-Authenticate`.
 
 #### Basic denial codes
 
@@ -2036,28 +2066,72 @@ holds the key.
 
 ### The replay window
 
-The default factory remembers each accepted `jti` in this gateway instance's
-memory for twice the `iat` window plus one second after first use (121 seconds
-with the default window). This also covers a proof first seen near the end of
-one gateway's window and later seen by a gateway whose clock is behind. It
-holds at most 10,000 live proofs per key and 100,000 in all. Rebuilding the
-resolver starts a fresh store. Use this default only for a single instance.
+The default factory remembers each accepted `jti` in this process's memory
+for twice the `iat` window plus one second after first use (121 seconds with
+the default window). This also covers a proof first seen near the end of one
+gateway's window and later seen by a gateway whose clock is behind.
 
-For several instances, the embedding host must register a factory with a
-shared replay guard. With the `jwt` and `valkey` features, the host can pass
-its existing `deadpool_redis::Pool` to `ValkeyReplayGuard`. Register this
-factory after `install_builtins`, if the host uses that helper:
+The default factory keeps one store per configured `issuer`, the string in a
+`trusted_issuers` entry, and every resolver it builds that trusts the issuer
+shares that issuer's store: the plugin's base instance, each route
+`authentication:` step with its own `config:`, and the resolvers of a later
+engine built on a policy reload. A resolver that trusts several issuers uses
+the store of the issuer whose entry accepted the token. MCP tools share one
+URL, so a proof for one tool passes every other tool's `htu` check; the shared
+store makes it a replay on all of them, not once per instance. Sharing is safe
+whatever an override changes. Entries are keyed by issuer, signing key and
+`jti`, and a proof for another issuer, method or URL fails before it reaches
+the store. Each `jti` is kept for the window of the resolver that accepted it
+first, so give overrides of one issuer the same `iat_window_seconds`.
+
+Each issuer's store holds at most 10,000 live proofs per key (issuer and
+signing key) and 100,000 in all, across every resolver in the process that
+trusts the issuer. A full store fails closed: it never evicts a live `jti` to
+make room, and denies each new proof for that issuer as
+`auth.dpop_replay_unavailable` until entries expire. Ten keys sending proofs at
+their quota can fill it, and each needs a token bound to it. Other issuers
+keep their own stores, so one issuer's traffic cannot deny another's proofs.
+Stores are created from configuration only, one per issuer; a reload that
+names new issuers adds stores, and a store no resolver uses any more is
+dropped once its proofs expire.
+
+The stores belong to the process, not to one engine. A host that builds a new
+engine on reload, as Praxis does, still sees a proof used before the reload as
+a replay after it, because the store outlives the old engine. The cost is that
+every engine in the process that trusts an issuer shares that issuer's budget,
+and in Praxis each policy filter in the configuration builds its own engine. If
+those engines serve different tenants through one issuer, one tenant's proofs
+can fill the store, and the others' are then denied as
+`auth.dpop_replay_unavailable` until entries expire. Size for the sum: the
+store must hold every engine's peak proof rate for that issuer times the
+retention window. To give an engine its own budget, or a larger one, register a
+factory with your own guard, and keep the guard across reloads so replays stay
+detected. That guard is shared by every issuer the factory's resolvers trust,
+so size it for all of them:
 
 ```rust
 use std::sync::Arc;
-use praxis_policy_builtins::plugins::identity_jwt::{
-    JwtIdentityFactory, KIND,
-    dpop_valkey::ValkeyReplayGuard,
-};
+use praxis_policy::{InMemoryReplayGuard, JWT_KIND, JwtIdentityFactory};
 
-// `pool` is a host-owned deadpool_redis::Pool for the shared Valkey database.
-let guard = Arc::new(ValkeyReplayGuard::new(pool, "dpop:replay:v1"));
-engine.register_factory(KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+let guard = Arc::new(InMemoryReplayGuard::new(400_000, 10_000));
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+```
+
+The default covers one process. For several instances, the embedding host
+must register a factory with a shared replay guard. With the `jwt` and
+`valkey` features, `ValkeyReplayGuard::from_config` connects with the
+`ValkeyConfig` of a `global.session_store` block, or `ValkeyReplayGuard::new`
+takes the host's own `deadpool_redis::Pool`. Register this factory after
+`install_builtins`, if the host uses that helper:
+
+```rust
+use std::sync::Arc;
+use praxis_policy::{JWT_KIND, JwtIdentityFactory, ValkeyConfig, ValkeyReplayGuard};
+
+// `block` is the `global.session_store` mapping, as a serde_yaml::Value.
+let cfg = ValkeyConfig::from_value(&block)?;
+let guard = Arc::new(ValkeyReplayGuard::from_config(&cfg, "dpop:replay:v1")?);
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
 ```
 
 Every instance must use the same Valkey database and prefix. The guard uses an
@@ -2085,10 +2159,9 @@ guard is not consulted a second time. A failed verification records nothing.
 A route `authentication:` step with its own `config:` builds a second
 resolver instance. The record is shared through the table rather than kept
 per instance, so the route's instance reuses the gate's verification when the
-two share a replay guard. That is the case when the host registered the
-factory with `JwtIdentityFactory::with_replay_guard`. With the default
-factory each instance has its own in-memory guard, and the record does not
-cross between them.
+two share a replay guard. Every instance one factory builds shares its
+guard, with the default factory and with
+`JwtIdentityFactory::with_replay_guard`.
 
 This holds only when the host passes the `PipelineResult.context_table` from
 one `identity.resolve` of the request into the next, as

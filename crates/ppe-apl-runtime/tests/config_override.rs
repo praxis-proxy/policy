@@ -80,6 +80,7 @@ routes:
 /// instance has the base config and the gate behaves the same as base.
 struct AllowlistGate {
     cfg: PluginConfig,
+    initialized: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AllowlistGate {
@@ -105,6 +106,8 @@ impl Plugin for AllowlistGate {
     }
 
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
+        self.initialized
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::task::yield_now().await;
         Ok(())
     }
@@ -131,8 +134,10 @@ impl HookHandler<CmfHook> for AllowlistGate {
     }
 }
 
-/// Counter so we can prove the factory was invoked again for the
-/// override route (i.e. a *new* instance, not a shared one). Two
+/// Counts the instances put into service, so we can prove the override
+/// route got a *new* instance, not a shared one. Loading also calls the
+/// factory once per route override to check it, but never initializes that
+/// instance, so it is not counted. Two
 /// `mgr.invoke_named` calls against two different routes should
 /// trigger exactly two factory calls: one at `load_config` for the
 /// base, one at `build_override_entries` for the override route. The
@@ -144,10 +149,31 @@ struct AllowlistGateFactory {
 
 impl PluginFactory for AllowlistGateFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
-        self.instance_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A gate marked `strict` refuses a lenient `on_error`, and any gate
+        // refuses an allowlist naming "rejected", as a real factory refuses
+        // settings it cannot run under.
+        let settings = config.config.as_ref();
+        let strict = settings
+            .and_then(|v| v.get("strict"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if strict && config.on_error != praxis_policy_core::plugin::OnError::Fail {
+            return Err(Box::new(CoreError::Config {
+                message: "a strict gate needs `on_error: fail`".to_owned(),
+            }));
+        }
+        let rejected = settings
+            .and_then(|v| v.get("allowlist"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|list| list.iter().any(|item| item == "rejected"));
+        if rejected {
+            return Err(Box::new(CoreError::Config {
+                message: "the allowlist is rejected".to_owned(),
+            }));
+        }
         let plugin = Arc::new(AllowlistGate {
             cfg: config.clone(),
+            initialized: Arc::clone(&self.instance_count),
         });
         Ok(PluginInstance {
             plugin: plugin.clone(),
@@ -334,8 +360,9 @@ routes:
 
 /// Override only `on_error` (no `config:`). Per the spec, this should
 /// take the fast path inside `build_override_entries`: shared base
-/// plugin Arc, fresh `PluginRef` with merged `TrustedConfig`. The
-/// factory must NOT be re-invoked.
+/// plugin Arc, fresh `PluginRef` with merged `TrustedConfig`. Loading
+/// checks the override through the factory, but no second instance is
+/// put into service.
 #[tokio::test]
 async fn caps_only_override_does_not_reinstantiate() {
     const YAML: &str = r#"
@@ -367,13 +394,13 @@ routes:
         .await;
     assert!(res.continue_processing);
 
-    // Only the base instantiation happened at load_config. The override
-    // only changes on_error, so the shared-base PluginRef path fires
-    // and no factory call is made for the route variant.
+    // Only the base instance is in service. The override only changes
+    // on_error, so the shared-base PluginRef path fires and the route
+    // variant gets no instance of its own.
     assert_eq!(
         instance_count.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "caps/on_error-only override must NOT re-invoke the factory; \
+        "caps/on_error-only override must NOT build its own instance; \
          doing so would burn resources for a trivial config diff"
     );
 }
@@ -601,4 +628,65 @@ plugins:
         OnError::Fail,
         "base route should carry the default on_error=Fail",
     );
+}
+
+/// A route `plugins:` override is checked by the plugin's factory at load, as
+/// the plugin's own entry is. An `on_error`-only override, which runs without
+/// a factory call, cannot set a value the factory refuses, and an unknown
+/// `on_error` is refused rather than dropped.
+#[test]
+fn a_route_override_the_factory_refuses_fails_the_load() {
+    for (route_override, expected) in [
+        ("on_error: ignore", "a strict gate needs `on_error: fail`"),
+        ("on_error: disable", "a strict gate needs `on_error: fail`"),
+        (
+            "config:\n          allowlist: [\"rejected\"]",
+            "the allowlist is rejected",
+        ),
+        ("on_error: lenient", "unknown `on_error: lenient`"),
+    ] {
+        let yaml = format!(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: gate
+    kind: allowlist-gate
+    hooks: [cmf.tool_pre_invoke]
+    config:
+      strict: true
+      allowlist: ["open"]
+routes:
+  - tool: tool_a
+    plugins:
+      gate:
+        {route_override}
+    authorization:
+      pre_invocation:
+        - "run(gate)"
+"#
+        );
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory(
+            "allowlist-gate",
+            Box::new(AllowlistGateFactory {
+                instance_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        );
+        register_apl(
+            &mgr,
+            AplOptions {
+                dispatch_cache: Arc::new(DispatchCache::new()),
+                session_store: Arc::new(MemorySessionStore::new()),
+                pdps: Vec::new(),
+                pdp_factories: Vec::new(),
+                session_store_factories: Vec::new(),
+                base_capabilities: None,
+            },
+        );
+        let Err(e) = mgr.load_config_yaml(&yaml) else {
+            panic!("the override must fail the load:\n{yaml}")
+        };
+        assert!(e.to_string().contains(expected), "{e}");
+    }
 }
