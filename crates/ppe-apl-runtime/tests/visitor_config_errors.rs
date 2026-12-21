@@ -829,6 +829,40 @@ fn subscript_operands_are_validated_against_their_own_envelopes() {
     );
 }
 
+/// A misspelled `delegate(...)` key would otherwise be dropped, and the token
+/// minted with the `IdP`'s default scope.
+#[test]
+fn a_delegate_step_with_an_unknown_key_is_rejected() {
+    let route = |step: &str| {
+        format!(
+            "routes:\n  - tool: get_compensation\n    authorization:\n      pre_invocation:\n        - {step}\n"
+        )
+    };
+    let e = load_err(&route(
+        "\"delegate(workday-oauth, target: workday-api, permission: [read_compensation])\"",
+    ));
+    assert!(
+        e.contains("`permission`"),
+        "the message must name the key: {e}"
+    );
+
+    let e = load_err(&format!(
+        "global:\n  authorization:\n    pre_invocation:\n      - \"delegate(workday-oauth, scopes: [read])\"\n{}",
+        route("\"allow\"")
+    ));
+    assert!(e.contains("scopes"), "a global step is checked too: {e}");
+
+    let e = load_err(&route(
+        "{ delegate: { plugin: workday-oauth, config: { attenuation: { actoins: [read] } } } }",
+    ));
+    assert!(e.contains("actoins"), "attenuation is checked at load: {e}");
+
+    loads(&route(
+        "\"delegate(workday-oauth, target: workday-api, audience: workday-api, \
+         permissions: [read_compensation], subject: user, actor: caller_workload)\"",
+    ));
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------

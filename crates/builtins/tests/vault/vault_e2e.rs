@@ -73,7 +73,6 @@ fn plugin_config_for(auth: serde_json::Value) -> PluginConfig {
             "read_claims".to_owned(),
             "read_client".to_owned(),
             "read_workload".to_owned(),
-            "write_delegated_tokens".to_owned(),
         ]
         .into(),
         config: Some(json!({

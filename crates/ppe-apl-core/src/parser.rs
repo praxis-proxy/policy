@@ -2721,10 +2721,7 @@ fn step_to_effect(step: Step, source: &str) -> Result<Effect, ParseError> {
 ///     on_error: deny                  # optional — deny | continue (default deny)
 /// ```
 ///
-/// `config:` is opaque — the framework hands it to the named plugin
-/// via the existing per-call config-override pathway. The plugin
-/// owns the typed schema (target / audience / permissions / mode /
-/// attenuation are conventions, not parser-enforced).
+/// `config:` is not checked here; the runtime checks its keys at load.
 fn parse_delegate_step(body_val: &serde_yaml::Value, source: &str) -> Result<Step, ParseError> {
     let body = body_val.as_mapping().ok_or_else(|| ParseError::Rule {
         rule: source.to_owned(),

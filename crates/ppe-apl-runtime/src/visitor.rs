@@ -1068,6 +1068,7 @@ impl ConfigVisitor for AplConfigVisitor {
         }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         validate_plugin_overrides("global", &compiled, mgr)?;
+        validate_delegate_steps("global", &compiled)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1482,6 +1483,7 @@ impl AplConfigVisitor {
                 warn_unreferenced_plugin_overrides(&effective);
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
                 validate_plugin_overrides(&route_key, &effective, mgr)?;
+                validate_delegate_steps(&route_key, &effective)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -1889,6 +1891,13 @@ fn install_handler(
         capabilities
             .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
     }
+    // Only a half with `delegate(...)` steps may carry the tokens they mint
+    // out to the host; the executor rejects any other added token.
+    if crate::dispatch_plan::half_has_delegate_step(&route, phase == Phase::Pre) {
+        capabilities.insert(
+            praxis_policy_core::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS.to_owned(),
+        );
+    }
 
     let plugin_config = PluginConfig {
         name: format!(
@@ -2006,6 +2015,23 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
     }
 }
 
+/// Refuse a `delegate(...)` step whose keys or values would fail on every
+/// request, so a misspelled key fails the load instead of being dropped.
+fn validate_delegate_steps(location: &str, route: &CompiledRoute) -> Result<(), VisitorError> {
+    let mut first_error = None;
+    let mut visit = |effect: &Effect| {
+        if let Effect::Delegate(step) = effect
+            && first_error.is_none()
+            && let Err(e) = crate::delegation_invoker::validate_delegate_step(step)
+        {
+            first_error = Some(format!("{location}: {}: {e}", step.source));
+        }
+    };
+    walk_effects(&route.pre_invocation, &mut visit);
+    walk_effects(&route.post_invocation, &mut visit);
+    first_error.map_or(Ok(()), |e| Err(e.into()))
+}
+
 /// Refuse an override that drops a secret grant where the drop cannot apply.
 ///
 /// Identity and rate-limit plugins run outside the route's dispatch plan, as
@@ -2053,8 +2079,9 @@ fn validate_secret_narrowing(
     Ok(())
 }
 
-/// Refuse a route `plugins:` override whose `config` or `on_error` the
-/// plugin's factory would refuse, or one with an unknown `on_error`. An
+/// Refuse a route `plugins:` override that grants a framework-only capability,
+/// whose `config` or `on_error` the plugin's factory would refuse, or with an
+/// unknown `on_error`. An
 /// `on_error`-only override runs the shared instance without a factory call,
 /// so without this it could set a value the plugin's own entry may not.
 fn validate_plugin_overrides(
@@ -2068,6 +2095,16 @@ fn validate_plugin_overrides(
         let Some(plugin_override) = route.plugin_overrides.get(name) else {
             continue;
         };
+        if let Some(cap) = plugin_override.capabilities.iter().flatten().find(|cap| {
+            cap.starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)
+        }) {
+            return Err(format!(
+                "{location}: the `plugins:` override of `{name}` grants `{cap}`; capabilities \
+                 starting with `{}` are granted only by the framework",
+                praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX
+            )
+            .into());
+        }
         let on_error = match plugin_override.on_error.as_deref() {
             None => None,
             Some(value) => Some(crate::dispatch_plan::parse_on_error(value).ok_or_else(|| {

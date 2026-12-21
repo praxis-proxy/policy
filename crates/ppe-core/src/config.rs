@@ -2913,6 +2913,32 @@ fn reject_reserved_route_names(config: &PolicyConfig) -> Result<(), Box<PluginEr
     Ok(())
 }
 
+/// Refuse a plugin that declares a framework-only capability.
+///
+/// The framework grants these to the handlers it registers; a plugin entry that
+/// names one would hand it to the APL handler for every route that runs the plugin.
+fn reject_framework_capabilities(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    for plugin in &config.plugins {
+        let mut reserved: Vec<&String> = plugin
+            .capabilities
+            .iter()
+            .filter(|cap| cap.starts_with(crate::extensions::FRAMEWORK_CAPABILITY_PREFIX))
+            .collect();
+        reserved.sort_unstable();
+        if let Some(cap) = reserved.first() {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' declares capability '{cap}'; capabilities starting with '{}' \
+                     are granted only by the framework",
+                    plugin.name,
+                    crate::extensions::FRAMEWORK_CAPABILITY_PREFIX
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Check `content_provenance_key` names something this document can supply.
 ///
 /// Shape only, like the `secrets:` check: whether the value resolves, and
@@ -2995,6 +3021,7 @@ fn validate_content_provenance_key(config: &PolicyConfig) -> Result<(), Box<Plug
 pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     validate_declared_hooks(config)?;
     reject_reserved_route_names(config)?;
+    reject_framework_capabilities(config)?;
 
     // An empty namespace would compose stream ids like ":decision", which is
     // neither the bare label nor a usable namespace, so refuse it rather than
@@ -6317,6 +6344,30 @@ plugins:
     kind: builtin
 "#;
         parse_config(yaml).expect("an empty hooks list is not a typo");
+    }
+
+    #[test]
+    fn a_plugin_declaring_a_framework_capability_is_rejected() {
+        for cap in [
+            crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
+            crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+        ] {
+            let yaml = format!(
+                r#"
+plugins:
+  - name: scanner
+    kind: builtin
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_subject, {cap}]
+"#
+            );
+            let err = parse_config(&yaml).unwrap_err().to_string();
+            assert!(
+                err.contains("plugin 'scanner' declares capability") && err.contains(cap),
+                "{err}"
+            );
+        }
     }
 
     #[test]

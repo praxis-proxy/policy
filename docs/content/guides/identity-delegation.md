@@ -455,7 +455,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [read_inbound_credentials, write_delegated_tokens]
+    capabilities: [read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"              # this PPE instance's own OAuth client
@@ -890,7 +890,6 @@ plugins:
       - read_inbound_credentials
       - read_subject
       - read_claims
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       kv_mount: secret
@@ -975,7 +974,6 @@ plugins:
       - perform_http
       - read_inbound_credentials
       - read_workload
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: "agents/{{identity}}/github"
@@ -1031,7 +1029,7 @@ plugins:
   - name: legacy-vault
     kind: delegator/vault
     hooks: [token.delegate]
-    capabilities: [perform_http, write_delegated_tokens]
+    capabilities: [perform_http]
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: shared/legacy-api
@@ -1202,7 +1200,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [perform_http, read_inbound_credentials, write_delegated_tokens]
+    capabilities: [perform_http, read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"
@@ -2196,6 +2194,34 @@ verifies the agent's bound token cannot then present it in an RFC 8693
 exchange. [Recipe 11](#recipe-11-an-agent-with-a-dpop-bound-token) shows the
 two ways to get a downstream token instead: exchange a separate user token, or
 delegate on PPE's own credential (`subject: this_workload`).
+
+## When a delegation fails
+
+A `delegate` step grants only when its delegator returns a minted credential.
+A deny, an error, a timeout, a panic, or a failure that the delegator's
+plugin-level `on_error: ignore` or `disable` steps over all mint nothing. The
+step then follows its own `on_error`: the default `deny` refuses the request,
+and `continue` runs the next step.
+
+The grant facts `delegation.granted`, `delegation.granted.permissions`,
+`delegation.granted.audience` and `delegation.granted.expires_at` describe the
+latest `delegate` step only. Each step clears them before it runs and sets them
+again only when it mints, so a failed step never leaves an earlier step's facts
+behind. A route that needs two delegations checks after each one.
+
+A `delegate` step that mints nothing also sets
+`raw_credentials.delegation_unmet` on the request's extensions. It tells the
+host that delegation applied to this request and produced no credential, even
+when `on_error: continue` let the route allow. The host must then not forward
+the caller's own credential in place of the missing one: it strips the
+credential or refuses the request. The flag stays unset on a route with no
+`delegate` step and on one whose step was never reached, and once set it is not
+cleared for the rest of the request.
+
+Since a failure never grants, a lenient plugin-level `on_error` on a delegator
+cannot turn a failed exchange into a forwarded credential. Keep the default
+`on_error: fail` anyway, so the failure is reported as an error rather than
+stepped over.
 
 ## Caching a delegated token
 

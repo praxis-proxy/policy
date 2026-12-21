@@ -481,6 +481,8 @@ fn build_filtered_raw_credentials(
         } else {
             Default::default()
         },
+        // Carries no credential, so every reader of the slot keeps it.
+        delegation_unmet: raw.delegation_unmet,
     }
 }
 
@@ -1332,6 +1334,19 @@ mod tests {
         let raw = filtered.raw_credentials.as_ref().unwrap();
         assert!(raw.inbound_tokens.is_empty());
         assert_eq!(raw.delegated_tokens.len(), 1);
+    }
+
+    #[test]
+    fn filtered_raw_credentials_keep_delegation_unmet() {
+        let mut ext = extensions_with_raw_credentials();
+        let mut raw = (**ext.raw_credentials.as_ref().unwrap()).clone();
+        raw.delegation_unmet = true;
+        ext.raw_credentials = Some(Arc::new(raw));
+        for cap in ["read_inbound_credentials", "read_delegated_tokens"] {
+            let caps: HashSet<String> = [cap.to_owned()].into();
+            let filtered = filter_extensions(&ext, &caps);
+            assert!(filtered.raw_credentials.unwrap().delegation_unmet, "{cap}");
+        }
     }
 
     #[test]

@@ -354,8 +354,8 @@ pub(in crate::plugins::delegator_oauth) enum NotCacheable {
     /// and the second caller would be served a token minted for the
     /// first one's resource.
     ///
-    /// This delegator does not render the template today — it reads only
-    /// `capabilities` and `ttl_seconds`. But RFC 8693 has a `resource`
+    /// The delegator refuses a `resource_template` before it reaches the
+    /// cache today. This stays as a backstop: RFC 8693 has a `resource`
     /// parameter, and wiring the rendered template into it looks like a
     /// one-line feature. Refusing to cache while the field is set means
     /// that change degrades the hit rate instead of leaking a

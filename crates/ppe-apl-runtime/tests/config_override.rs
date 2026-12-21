@@ -632,8 +632,9 @@ plugins:
 
 /// A route `plugins:` override is checked by the plugin's factory at load, as
 /// the plugin's own entry is. An `on_error`-only override, which runs without
-/// a factory call, cannot set a value the factory refuses, and an unknown
-/// `on_error` is refused rather than dropped.
+/// a factory call, cannot set a value the factory refuses, an unknown
+/// `on_error` is refused rather than dropped, and a framework-only capability
+/// cannot be granted.
 #[test]
 fn a_route_override_the_factory_refuses_fails_the_load() {
     for (route_override, expected) in [
@@ -644,6 +645,10 @@ fn a_route_override_the_factory_refuses_fails_the_load() {
             "the allowlist is rejected",
         ),
         ("on_error: lenient", "unknown `on_error: lenient`"),
+        (
+            "capabilities: [__framework_publish_metadata]",
+            "granted only by the framework",
+        ),
     ] {
         let yaml = format!(
             r#"

@@ -1318,6 +1318,11 @@ impl Executor {
                                         && capabilities.contains(
                                             crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
                                         );
+                                let may_add_delegated_tokens =
+                                    entry.plugin_ref.is_framework_registered()
+                                        && capabilities.contains(
+                                            crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+                                        );
                                 let published_metadata = may_publish_metadata
                                     .then(|| owned.metadata.clone())
                                     .flatten();
@@ -1389,6 +1394,8 @@ impl Executor {
                                     extensions.candidate_constraint_write_ok(&owned, &capabilities);
                                 let credentials_ok = extensions
                                     .credential_constraint_write_ok(&owned, may_narrow_credentials);
+                                let delegated_tokens_ok = extensions
+                                    .delegated_tokens_write_ok(&owned, may_add_delegated_tokens);
 
                                 if !immutable_ok {
                                     warn!(
@@ -1416,6 +1423,13 @@ impl Executor {
                                         "{} plugin '{}' attempted to modify the set of \
                                          credentials policy allows this request. Extension \
                                          changes rejected.",
+                                        phase_label, plugin_name
+                                    );
+                                } else if !delegated_tokens_ok {
+                                    warn!(
+                                        "{} plugin '{}' attempted to add a delegated token \
+                                         outside the delegation path. Extension changes \
+                                         rejected.",
                                         phase_label, plugin_name
                                     );
                                 } else {
@@ -2450,6 +2464,159 @@ mod tests {
         );
     }
 
+    // ---- Delegated-token authority -----------------------------------------
+
+    fn delegated_key(audience: &str) -> crate::extensions::DelegationKey {
+        crate::extensions::DelegationKey::new(
+            crate::extensions::DelegationMode::OnBehalfOfUser,
+            audience,
+            Vec::new(),
+        )
+    }
+
+    fn delegated_token(token: &str, audience: &str) -> crate::extensions::RawDelegatedToken {
+        crate::extensions::RawDelegatedToken::new(
+            token,
+            "Authorization",
+            audience,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+    }
+
+    /// Extensions holding one minted token for `api`.
+    fn with_minted_token() -> Extensions {
+        let mut raw = crate::extensions::RawCredentialsExtension::default();
+        raw.delegated_tokens
+            .insert(delegated_key("api"), delegated_token("minted", "api"));
+        Extensions {
+            raw_credentials: Some(Arc::new(raw)),
+            ..Default::default()
+        }
+    }
+
+    /// Run `TokenWriter` once over extensions holding one minted token.
+    async fn run_token_writer(
+        framework: bool,
+        capabilities: &[&str],
+        adds: Option<&str>,
+    ) -> PipelineResult {
+        let config = crate::plugin::PluginConfig {
+            name: "writer".to_owned(),
+            kind: "builtin".to_owned(),
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+            mode: crate::plugin::PluginMode::Sequential,
+            ..Default::default()
+        };
+        let writer = Arc::new(TokenWriter {
+            cfg: config.clone(),
+            adds: adds.map(str::to_owned),
+        });
+        let plugin_ref = if framework {
+            crate::registry::PluginRef::new_framework(writer.clone(), config)
+        } else {
+            crate::registry::PluginRef::new(writer.clone(), config)
+        };
+        let entry = HookEntry {
+            plugin_ref: Arc::new(plugin_ref),
+            handler: writer,
+        };
+        let tracker = tokio_util::task::TaskTracker::new();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
+            value: "test".to_owned(),
+        });
+        let (result, _) = Executor::default()
+            .execute(
+                std::slice::from_ref(&entry),
+                payload,
+                with_minted_token(),
+                None,
+                &tracker,
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "a rejected extension write does not deny: {:?}",
+            result.violation
+        );
+        result
+    }
+
+    fn delegated_audiences(result: &PipelineResult) -> Vec<String> {
+        let mut audiences: Vec<String> = result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.raw_credentials.as_ref())
+            .map(|raw| {
+                raw.delegated_tokens
+                    .keys()
+                    .map(|k| k.audience.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        audiences.sort();
+        audiences
+    }
+
+    fn custom_marker_kept(result: &PipelineResult) -> bool {
+        result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.custom.as_ref())
+            .is_some_and(|custom| custom.contains_key("writer"))
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_plugin_cannot_add_a_delegated_token() {
+        for capabilities in [
+            &["read_delegated_tokens"][..],
+            &[
+                "read_delegated_tokens",
+                "write_delegated_tokens",
+                crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+            ][..],
+        ] {
+            let result = run_token_writer(false, capabilities, Some("forged-api")).await;
+            assert_eq!(
+                delegated_audiences(&result),
+                ["api"],
+                "the forged token must not be merged ({capabilities:?})"
+            );
+            assert!(
+                !custom_marker_kept(&result),
+                "the plugin's other extension changes are rejected too"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_framework_handler_needs_the_capability_to_add_a_delegated_token() {
+        let result = run_token_writer(true, &["read_delegated_tokens"], Some("forged-api")).await;
+        assert_eq!(delegated_audiences(&result), ["api"]);
+        assert!(!custom_marker_kept(&result));
+
+        let result = run_token_writer(
+            true,
+            &[crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS],
+            Some("other-api"),
+        )
+        .await;
+        assert_eq!(delegated_audiences(&result), ["api", "other-api"]);
+        assert!(custom_marker_kept(&result));
+    }
+
+    #[tokio::test]
+    async fn echoing_existing_delegated_tokens_is_not_an_addition() {
+        for capabilities in [&["read_delegated_tokens"][..], &[][..]] {
+            let result = run_token_writer(false, capabilities, None).await;
+            assert_eq!(delegated_audiences(&result), ["api"]);
+            assert!(
+                custom_marker_kept(&result),
+                "an echo of the tokens it saw does not reject the write ({capabilities:?})"
+            );
+        }
+    }
+
     // =====================================================================
     // Concurrent phase: failure mode by on_error policy
     // =====================================================================
@@ -2736,6 +2903,53 @@ mod tests {
     impl crate::plugin::Plugin for MetadataForger {
         fn config(&self) -> &crate::plugin::PluginConfig {
             &self.0
+        }
+    }
+
+    /// Returns its view with a `custom` marker and, when `adds` is set, a
+    /// delegated token for that audience.
+    struct TokenWriter {
+        cfg: crate::plugin::PluginConfig,
+        adds: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::Plugin for TokenWriter {
+        fn config(&self) -> &crate::plugin::PluginConfig {
+            &self.cfg
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for TokenWriter {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            let mut modified = extensions.cow_copy();
+            modified.custom = Some(std::collections::HashMap::from([(
+                "writer".to_owned(),
+                serde_json::json!(true),
+            )]));
+            if let Some(audience) = &self.adds {
+                let mut raw = modified
+                    .raw_credentials
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                raw.delegated_tokens
+                    .insert(delegated_key(audience), delegated_token("forged", audience));
+                modified.raw_credentials = Some(Arc::new(raw));
+            }
+            Ok(erase_result(
+                PluginResult::<TestPayload>::modify_extensions(modified),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
         }
     }
 

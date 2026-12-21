@@ -147,11 +147,10 @@ pub struct DelegateStep {
     /// hook.
     pub plugin_name: String,
 
-    /// Per-call config overrides applied for this delegation only.
-    /// Layered on top of the plugin's default config; the framework's
-    /// `build_override_entries` plumbing handles the merge.
-    /// Common keys: `target`, `audience`, `permissions`, `mode`,
-    /// `attenuation`. Schema is plugin-defined.
+    /// Per-call arguments for this delegation only: `target`,
+    /// `audience`, `permissions`, `subject`, `actor`, `target_type`,
+    /// `auth_enforced_by`, `attenuation`. The runtime refuses any
+    /// other key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_override: Option<serde_yaml::Value>,
 
@@ -959,7 +958,9 @@ pub trait DelegationInvoker: Send + Sync {
 /// `delegation.granted` flag is not set (absent → falsy).
 #[derive(Debug, Clone)]
 pub struct DelegationOutcome {
-    /// Whether the exchange was permitted.
+    /// Whether the exchange was permitted. An `Allow` with no
+    /// `granted_audience` minted nothing, so the evaluator treats it as a
+    /// failed delegation.
     pub decision: Decision,
     /// Permissions the `IdP` actually granted on the minted token. Empty
     /// when the call failed or the plugin returned no token.
@@ -1438,11 +1439,12 @@ pub mod delegation_bag_keys {
     pub const GRANTED_AUDIENCE: &str = "delegation.granted.audience";
     /// `String` — token expiry as RFC 3339.
     pub const GRANTED_EXPIRES_AT: &str = "delegation.granted.expires_at";
-    /// `Bool` — set to `true` after a successful `delegate(...)`
-    /// step. Lets policy branch on success without inspecting the
+    /// `Bool` — set to `true` after a `delegate(...)` step that minted a
+    /// credential. Lets policy branch on success without inspecting the
     /// `granted_permissions` set: `require(delegation.granted)`. Absent
     /// (i.e. evaluates to false) when no delegate step has run OR
-    /// when the most recent one denied.
+    /// when the most recent one minted nothing. Each step clears all
+    /// `delegation.granted*` keys before it runs.
     pub const GRANTED: &str = "delegation.granted";
 }
 

@@ -19,6 +19,57 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **A failed delegation never grants.** A delegator registered with
+  `on_error: ignore` handed back its input unchanged when it failed, and the
+  runtime read that as a successful exchange: it set `delegation.granted` with
+  no minted credential, so `require(delegation.granted)` passed and the host
+  forwarded the caller's own credential. A grant fact from an earlier
+  `delegate` step also outlived a later step that failed under
+  `on_error: continue`. A `delegate` step now succeeds only when its delegator
+  mints a credential; anything else follows the step's `on_error`, which
+  denies by default. Each step clears the `delegation.granted*` attributes
+  before it runs. A step that mints nothing also sets the new
+  `RawCredentialsExtension::delegation_unmet`, so a host can strip or refuse
+  the caller's credential when delegation applied to the request but produced
+  none. See "When a delegation fails" in the identity and delegation guide.
+- **The host gets the caller's credentials back after a `delegate` step.**
+  A plugin's extensions were merged back by replacing the whole
+  `raw_credentials` slot with the plugin's capability-filtered view. When the
+  route's plugins held no `read_inbound_credentials`, a `delegate` step, minted
+  or failed, returned `inbound_tokens` empty, so the host could not strip the
+  caller's credential next to a minted token or when `delegation_unmet` was
+  set. The merge now keeps `inbound_tokens` from the request, only adds new
+  `delegated_tokens` entries, and never clears `delegation_unmet`, so a plugin
+  can no longer clear or replace those fields either.
+- **Only the delegation path can add delegated tokens.** Any plugin, on any
+  hook, could add an entry to `raw_credentials.delegated_tokens` by returning
+  modified extensions, and the host attaches those tokens upstream. A plugin
+  other than the APL route handler for a route half with `delegate(...)` steps
+  now has its extension changes rejected, with a warning, when it adds a
+  delegated token key; returning the tokens it already saw is still accepted.
+  The `write_delegated_tokens` capability was never enforced and is no longer
+  documented. Configurations that list it still load; it has no effect.
+- **Framework-only capabilities cannot be granted from configuration.** A
+  plugin entry or route `plugins:` override could list a `__framework_*`
+  capability, and the APL route handler, which the framework registers, took
+  every capability of the plugins its route runs, so the YAML could grant it
+  framework authority, such as publishing metadata on a route with no fetch
+  step. Such an entry now fails the load, and the handler never takes a
+  `__framework_*` capability from a plugin, including one a host registers in
+  code.
+- **The OAuth delegator refuses attenuation it cannot enforce, and a
+  `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
+  `attenuation` with `actions` or `resource_template` and ignored both, so the
+  minted token was not narrowed as the route asked. It now denies the step with
+  `delegation.attenuation_unsupported` before calling the IdP, as
+  `delegator/vault` does; `capabilities` and `ttl_seconds` work as before. A
+  `delegate` step key other than `target`, `audience`, `permissions`,
+  `subject`, `actor`, `target_type`, `auth_enforced_by`, `attenuation` or
+  `on_error` was dropped, so a misspelled `permissions` let the IdP pick the
+  scope. It now fails the config load, and fails the step on each request for a
+  policy that skipped the load check. Invalid `subject`, `actor`,
+  `permissions` and `attenuation` values now also fail at load instead of on
+  the first request.
 - **A `DPoP` proof is consumed once per process, not once per resolver
   instance.** `JwtIdentityFactory` gave every resolver it built its own
   in-memory replay store. A route `authentication:` step with its own
