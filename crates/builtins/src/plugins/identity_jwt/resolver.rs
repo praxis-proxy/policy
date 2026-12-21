@@ -56,7 +56,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use jsonwebtoken::{Validation, decode};
 use serde_json::Value;
 
@@ -67,7 +66,9 @@ use praxis_policy_core::extensions::raw_credentials::{
 };
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
-use praxis_policy_core::identity::credential::{CredentialLocation, ExtractionError};
+use praxis_policy_core::identity::credential::{
+    CredentialLocation, ExtractionError, unverified_jwt_issuer,
+};
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig, PluginMode};
 
@@ -1039,7 +1040,7 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
         };
 
         // 1. Peek at `iss` to find the matching TrustedIssuer config.
-        let iss = match peek_issuer(&raw_token) {
+        let iss = match unverified_jwt_issuer(&raw_token) {
             Some(iss) => iss,
             None => {
                 return PluginResult::deny(PluginViolation::new(
@@ -1336,32 +1337,6 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
 
         PluginResult::modify_payload(updated)
     }
-}
-
-/// Pull the `iss` claim out of a JWT *without* verifying the
-/// signature. Used purely to look up which trusted issuer config
-/// to validate against next.
-///
-/// **Security note:** the value returned here is untrusted until
-/// the subsequent validation pass succeeds. We use it only to
-/// select the right `DecodingKey`; validation re-enforces `iss`
-/// against the matched config.
-fn peek_issuer(token: &str) -> Option<String> {
-    // Exactly three dot-separated segments, matching the previous length check.
-    let mut segments = token.split('.');
-    let (Some(_header), Some(payload_b64), Some(_signature), None) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    ) else {
-        return None;
-    };
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .ok()?;
-    let value: Value = serde_json::from_slice(&payload_bytes).ok()?;
-    value.get("iss")?.as_str().map(String::from)
 }
 
 /// The resolver's configuration-fault code, shared with the other checks that
@@ -1703,6 +1678,7 @@ fn classify_jwt_error(e: &jsonwebtoken::errors::Error) -> (&'static str, String)
 )]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
 
@@ -2211,28 +2187,6 @@ mod tests {
         assert_eq!(issuers.len(), 1);
         assert_eq!(issuers[0].issuer, "https://idp.example.com");
         assert!(resolver.pending_jwks.is_empty());
-    }
-
-    #[test]
-    fn peek_issuer_extracts_iss() {
-        let token = jwt_with_payload(r#"{"sub":"alice","iss":"https://idp.example.com"}"#);
-        assert_eq!(
-            peek_issuer(&token),
-            Some("https://idp.example.com".to_owned()),
-        );
-    }
-
-    #[test]
-    fn peek_issuer_returns_none_for_malformed_token() {
-        assert!(peek_issuer("not.a-jwt").is_none());
-        assert!(peek_issuer("a.b.c.d").is_none());
-        assert!(peek_issuer("").is_none());
-    }
-
-    #[test]
-    fn peek_issuer_returns_none_when_iss_missing() {
-        let token = jwt_with_payload(r#"{"sub":"alice"}"#);
-        assert!(peek_issuer(&token).is_none());
     }
 
     #[test]

@@ -30,9 +30,10 @@ use crate::step::{PdpCall, Step};
 
 /// The keys of the HTTP bag a condition may read, besides the request headers
 /// under [`REQUEST_HEADERS_PREFIX`].
-const CONDITION_KEYS: [&str; 5] = [
+const CONDITION_KEYS: [&str; 6] = [
     "http.authorization.scheme",
     "http.authorization.credentials",
+    "http.authorization.unverified_jwt_issuer",
     "http.path",
     "http.method",
     "http.host",
@@ -179,7 +180,8 @@ impl AuthenticationCondition {
         Some(format!(
             "`when: {source}` reads `{key}`; authentication conditions run before identity is \
              resolved, so they read only `http.request_headers.*`, `http.authorization.scheme`, \
-             `http.authorization.credentials`, `http.path`, `http.method` and `http.host`"
+             `http.authorization.credentials`, `http.authorization.unverified_jwt_issuer`, \
+             `http.path`, `http.method` and `http.host`"
         ))
     }
 }

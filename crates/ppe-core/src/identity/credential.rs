@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+
 use crate::extensions::raw_credentials::Credential;
 use crate::hooks::payload::Extensions;
 use crate::http_credential;
@@ -105,6 +107,27 @@ pub fn single_header_ci<'h>(
         (Some(value), None) => Ok(value),
         (Some(_), Some(_)) => Err(ExtractionError::Ambiguous),
     }
+}
+
+/// Read the `iss` string from the payload of a JWT in compact JWS form.
+///
+/// Use this value to select a verifier. Only successful verification can
+/// establish the token's issuer.
+pub fn unverified_jwt_issuer(token: &str) -> Option<String> {
+    let mut segments = token.split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return None;
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims.get("iss")?.as_str().map(str::to_owned)
 }
 
 fn map_parse_error(e: http_credential::CredentialParseError) -> ExtractionError {
@@ -399,6 +422,31 @@ mod tests {
             single_header_ci(&HashMap::new(), "authorization"),
             Err(ExtractionError::Missing)
         );
+    }
+
+    #[test]
+    fn unverified_jwt_issuer_requires_three_segments_and_a_string_issuer() {
+        let encode = |payload: &str| {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+            format!("header.{encoded}.signature")
+        };
+        let jwt = encode(r#"{"iss":"https://issuer.example","sub":"alice"}"#);
+        assert_eq!(
+            unverified_jwt_issuer(&jwt).as_deref(),
+            Some("https://issuer.example")
+        );
+
+        for token in [
+            "opaque".to_owned(),
+            "a.b".to_owned(),
+            format!("{jwt}.extra"),
+            "header.%%.signature".to_owned(),
+            encode("non-json"),
+            encode(r#"{"sub":"alice"}"#),
+            encode(r#"{"iss":42}"#),
+        ] {
+            assert_eq!(unverified_jwt_issuer(&token), None, "{token}");
+        }
     }
 
     // -----------------------------------------------------------------------------

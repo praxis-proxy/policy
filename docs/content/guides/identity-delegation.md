@@ -210,9 +210,37 @@ authentication:
 
 A condition is an [APL predicate](../apl/apl-grammar.md#predicates) that reads
 only the request: `http.request_headers.*`, `http.authorization.scheme`,
-`http.authorization.credentials`, `http.path`, `http.method` and `http.host`.
-Any other key is a load error naming it. Conditions are evaluated before any
-resolver runs, so they never see an identity.
+`http.authorization.credentials`, `http.authorization.unverified_jwt_issuer`,
+`http.path`, `http.method` and `http.host`. Any other key is a load error naming
+it. Conditions are evaluated before any resolver runs, so they never see an
+identity.
+
+On a route that accepts bearer credentials from different sources, an
+authentication condition can match `http.authorization.unverified_jwt_issuer`
+against the configured issuer. PPE reads the `iss` string from a compact JWT
+payload on the `Authorization: Bearer` header. The attribute is absent when the
+bearer credential has no readable, nonempty issuer, as with an opaque token.
+Use the claimed issuer to select the resolver that will verify the credential.
+Authorization can use the identity established by that resolver.
+
+For example, configure `external-oidc` as an `identity/jwt` resolver for
+`https://idp.example.com` and `cluster-token` as an
+`identity/kubernetes-token-review` resolver. This route sends bearer tokens
+that claim the configured issuer to `external-oidc` and other bearer tokens
+to `cluster-token`.
+
+<!-- evaluate: bearer-jwt-issuer -->
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - first_applicable:
+      fills: subject
+      steps:
+        - when: "http.authorization.unverified_jwt_issuer == 'https://idp.example.com'"
+          do: [external-oidc]
+        - when: "http.authorization.scheme == 'bearer'"
+          do: [cluster-token]
+```
 
 A condition can also be a CEL expression, written as a map:
 

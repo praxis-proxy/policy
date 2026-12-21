@@ -19,6 +19,11 @@
 )]
 
 mod backend;
+#[cfg(feature = "jwt")]
+mod bearer_issuer;
+#[cfg(feature = "jwt")]
+#[path = "../jwt/common/mod.rs"]
+mod jwt_support;
 mod resolver;
 
 pub mod support;

@@ -917,6 +917,7 @@ version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "base64",
  "bytes",
  "cap-std",
  "chrono",
