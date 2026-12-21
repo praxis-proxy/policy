@@ -90,7 +90,8 @@ OPA package and import paths may contain at most 32 components. A module with
 a longer path fails when the PDP config loads. Query paths must preserve any
 literal package component: for `package graph["1.0.0"]`, use
 `data.graph["1.0.0"].allow`, rather than splitting the version at its dots.
-The bundled resolver does not expose regorus's `rand.intn` builtin.
+The bundled resolver does not expose regorus's `rand.intn` builtin, nor the
+`graph.reachable_paths` builtin, whose traversal the time budget cannot stop.
 
 CEL is the lightest option for inline boolean policy:
 

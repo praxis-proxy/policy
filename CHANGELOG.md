@@ -35,7 +35,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `pdp.evaluation_budget_exceeded`, and past the cap at once with
   `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
   `when:` condition errors, which denies. A policy that legitimately needs
-  more must raise the limit on its `global.pdp` entry.
+  more must raise the limit on its `global.pdp` entry. The regorus `graph`
+  builtins are no longer compiled in, since `graph.reachable_paths` runs to
+  completion without reading the time budget; a policy that calls them no
+  longer compiles and denies.
 - **A failed delegation never grants.** A delegator registered with
   `on_error: ignore` handed back its input unchanged when it failed, and the
   runtime read that as a successful exchange: it set `delegation.granted` with

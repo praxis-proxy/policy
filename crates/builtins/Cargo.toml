@@ -367,6 +367,8 @@ cel = { version = "0.16.1", optional = true, default-features = false, features 
 #   - net         → ipnet/CIDR builtins
 #   - opa-runtime → `opa.runtime()` environment/config introspection
 #   - jsonschema  → large dependency, unused for allow/deny predicates
+#   - graph       → `graph.reachable_paths` traverses to completion without
+#                   reading the evaluation's time budget
 # `arc` is load-bearing: it switches regorus's internal reference counting to
 # atomic `Arc` so `Engine` is `Send`/`Sync` and the resolver can be shared
 # across worker threads behind `Arc<dyn PdpResolver>`.
@@ -383,7 +385,6 @@ regorus = { version = "0.15", optional = true, default-features = false, feature
   "base64url",
   "hex",
   "glob",
-  "graph",
   "semver",
   "urlquery",
   "uuid",

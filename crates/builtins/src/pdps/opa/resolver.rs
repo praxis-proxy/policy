@@ -1921,6 +1921,23 @@ modules:
         );
     }
 
+    /// `graph.reachable_paths` runs to completion without reading the time
+    /// budget, so the `graph` feature stays off.
+    #[tokio::test]
+    async fn disabled_graph_builtin_cannot_allow() {
+        let r = resolver(&[], OnError::Deny);
+        let inline =
+            "package walk\nallow if count(graph.reachable_paths({\"a\": [\"b\"]}, [\"a\"])) > 0\n";
+        let out = r
+            .evaluate(&call("data.walk.allow", Some(inline)), &bag("alice"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(out.decision, Decision::Deny { .. }),
+            "graph.reachable_paths must be unavailable and deny"
+        );
+    }
+
     /// A builtin type error quotes its argument in regorus's message. The deny
     /// reason keeps only the category and the policy location.
     #[tokio::test]
