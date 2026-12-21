@@ -16,7 +16,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use super::AssertionLevel;
-use super::config::{CALLER_CREDENTIAL_HEADERS, Presentation};
+use super::config::{CALLER_CREDENTIAL_HEADERS, Presentation, SigV4Presentation};
 use super::floor;
 use crate::assertions::Direction;
 use crate::config::{ConfigScope, unknown_keys_in, unknown_keys_message};
@@ -327,7 +327,7 @@ impl CredentialBlock {
                 self.mapping
                     .iter()
                     .flatten()
-                    .map(|row| row.present.header()),
+                    .flat_map(|row| row.present.headers()),
             )
             .chain(CALLER_CREDENTIAL_HEADERS)
             .map(str::to_lowercase)
@@ -383,6 +383,9 @@ fn validate_rows(
     for (i, row) in rows.iter().enumerate() {
         let at = format!("{where_}.mapping[{i}]");
         row.present.check_target(&at)?;
+        if let Presentation::SigV4(sigv4) = &row.present {
+            validate_sigv4(sigv4, &at, secrets)?;
+        }
         if !secrets.values.contains_key(&row.secret) {
             return Err(format!(
                 "{at}.secret names `{}`, which `secrets.values` does not declare",
@@ -408,6 +411,37 @@ fn validate_rows(
             None => {
                 by_reference.insert(&row.reference, (i, &row.present));
             },
+        }
+    }
+    Ok(())
+}
+
+/// Check a `sigv4` row's companion secrets, and that this process can sign.
+///
+/// Under `fips`, HMAC needs the FIPS provider as the OpenSSL default. Checking
+/// at load refuses the row before any request instead of failing each one.
+fn validate_sigv4(
+    sigv4: &SigV4Presentation,
+    at: &str,
+    secrets: &SecretsConfig,
+) -> Result<(), String> {
+    #[cfg(feature = "fips")]
+    if let Err(error) = crate::crypto::require_fips_default() {
+        return Err(format!(
+            "{at}: `present: sigv4` signs with HMAC-SHA256, which under the `fips` feature \
+             needs the OpenSSL FIPS provider as the process default: {error}"
+        ));
+    }
+    for (key, name) in [
+        ("access_key_id", Some(&sigv4.access_key_id)),
+        ("session_token", sigv4.session_token.as_ref()),
+    ] {
+        if let Some(name) = name
+            && !secrets.values.contains_key(name)
+        {
+            return Err(format!(
+                "{at}.present.sigv4.{key} names `{name}`, which `secrets.values` does not declare"
+            ));
         }
     }
     Ok(())
@@ -575,7 +609,12 @@ impl CredentialAccumulator {
         let allowed = self.allowed?;
         let (declared_in, table) = self.table?;
         let mut removals = self.strip;
-        removals.extend(table.iter().map(|row| row.present.header().to_lowercase()));
+        removals.extend(
+            table
+                .iter()
+                .flat_map(|row| row.present.headers())
+                .map(str::to_lowercase),
+        );
         removals.extend(CALLER_CREDENTIAL_HEADERS.map(str::to_owned));
         Some(ResolvedCredential {
             allow_uncredentialed: allowed.uncredentialed,

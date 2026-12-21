@@ -41,7 +41,7 @@ pub use apply::apply;
 pub use artifact::effective_policy;
 pub use config::{
     AssertionsConfig, AuthoredSource, CALLER_CREDENTIAL_HEADERS, DirectionBlock, Encoding,
-    HeaderEntry, OnMissing, Presentation, StripPattern,
+    HeaderEntry, OnMissing, Presentation, SigV4Presentation, StripPattern,
 };
 pub use credential::{
     CredentialBlock, CredentialMapping, CredentialReference, CredentialReferenceError,

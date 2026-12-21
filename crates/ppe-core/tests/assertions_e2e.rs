@@ -2532,13 +2532,13 @@ mod routed_credential {
     use praxis_policy_core::config::{MatchedRoute, resolve_assertions_for_route};
     use praxis_policy_core::context::PluginContextTable;
     use praxis_policy_core::credential_plan::{
-        CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_BOUND, CREDENTIAL_DECISION_MISSING_CODE,
-        CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE, CREDENTIAL_NOT_REQUIRED,
-        CREDENTIAL_REFERENCE_AMBIGUOUS_CODE, CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE,
-        CREDENTIAL_REFERENCE_UNDECLARED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
-        CREDENTIAL_STRATEGY_MISMATCH_CODE, CredentialBindHook, CredentialBindRequest,
-        CredentialBindResult, CredentialPlan, CredentialSelector, CredentialStrategy,
-        HOOK_CREDENTIAL_BIND,
+        BoundPresentation, CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_BOUND,
+        CREDENTIAL_DECISION_MISSING_CODE, CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE,
+        CREDENTIAL_NOT_REQUIRED, CREDENTIAL_REFERENCE_AMBIGUOUS_CODE,
+        CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+        CREDENTIAL_SECRET_UNAVAILABLE_CODE, CREDENTIAL_STRATEGY_MISMATCH_CODE, CredentialBindHook,
+        CredentialBindRequest, CredentialBindResult, CredentialPlan, CredentialSelector,
+        CredentialStrategy, HOOK_CREDENTIAL_BIND,
     };
     use praxis_policy_core::extensions::{
         CAP_FRAMEWORK_NARROW_CREDENTIALS, CAP_WRITE_CANDIDATE_CONSTRAINT,
@@ -2553,6 +2553,11 @@ mod routed_credential {
     const OPENAI: &str = "sk-openai-live";
     const OPENAI_PREMIUM: &str = "sk-openai-premium";
     const ANTHROPIC: &str = "sk-ant-live";
+    const BEDROCK_KEY_ID: &str = "AKIDBEDROCKLIVE";
+    const BEDROCK_SECRET: &str = "bedrock-secret-access-key";
+    const BEDROCK_TOKEN: &str = "bedrock-session-token";
+
+    const BEDROCK_ROW: &str = "{ ref: { kubernetes_secret: { name: bedrock-provider, namespace: grid-demo, key: secret-access-key } }, secret: bedrock_secret_key, clusters: [bedrock], present: { sigv4: { access_key_id: bedrock_key_id, session_token: bedrock_session_token, region: us-east-1, service: bedrock, host: bedrock-runtime.us-east-1.amazonaws.com } } }";
 
     const OPENAI_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_provider, clusters: [openai], present: bearer }";
     const PREMIUM_ROW: &str = "{ ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }, secret: openai_premium, clusters: [openai], present: bearer }";
@@ -2571,6 +2576,9 @@ mod routed_credential {
             mounts.write("openai-provider/token", OPENAI);
             mounts.write("premium/openai-provider/token", OPENAI_PREMIUM);
             mounts.write("anthropic-provider/api-key", ANTHROPIC);
+            mounts.write("bedrock-provider/access-key-id", BEDROCK_KEY_ID);
+            mounts.write("bedrock-provider/secret-access-key", BEDROCK_SECRET);
+            mounts.write("bedrock-provider/session-token", BEDROCK_TOKEN);
             mounts
         }
 
@@ -2588,6 +2596,9 @@ mod routed_credential {
     openai_provider: {{ provider: mounts, ref: openai-provider/token }}
     openai_premium: {{ provider: mounts, ref: premium/openai-provider/token }}
     anthropic_provider: {{ provider: mounts, ref: anthropic-provider/api-key }}
+    bedrock_key_id: {{ provider: mounts, ref: bedrock-provider/access-key-id }}
+    bedrock_secret_key: {{ provider: mounts, ref: bedrock-provider/secret-access-key }}
+    bedrock_session_token: {{ provider: mounts, ref: bedrock-provider/session-token }}
 ",
                 self.dir.display()
             )
@@ -3163,6 +3174,37 @@ routes:
         CredentialSelector::credential(anthropic(), CredentialStrategy::ApiKey, "anthropic")
     }
 
+    #[cfg(not(feature = "fips"))]
+    fn to_bedrock(strategy: CredentialStrategy) -> CredentialSelector {
+        let reference = CredentialReference::kubernetes_secret(
+            "bedrock-provider",
+            "grid-demo",
+            "secret-access-key",
+        )
+        .expect("a reference");
+        CredentialSelector::credential(reference, strategy, "bedrock")
+    }
+
+    /// Sign a Converse call and return the headers to set.
+    #[cfg(not(feature = "fips"))]
+    fn signed_headers(
+        signer: &praxis_policy_core::sigv4::RequestSigner,
+    ) -> HashMap<String, String> {
+        use praxis_policy_core::sigv4::{SignablePayload, SignableRequest};
+
+        signer
+            .sign(&SignableRequest {
+                method: "POST",
+                path_and_query: "/model/anthropic.claude-sonnet-4/converse",
+                headers: vec![("content-type", "application/json")],
+                payload: SignablePayload::Bytes(br#"{"messages":[]}"#),
+            })
+            .expect("signs")
+            .iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
     /// Decide a request to `tool` whose policy allowed `narrowed`.
     async fn decide(
         engine: &PolicyEngine,
@@ -3195,7 +3237,14 @@ routes:
     #[track_caller]
     fn assert_bound(bound: &CredentialBindResult, name: &str, value: &str) {
         let binding = bound.outcome.as_ref().expect("the credential binds");
-        assert_eq!(binding.header(), Some((name, value)), "the header to set");
+        let BoundPresentation::Header(set, written) = binding.presentation() else {
+            panic!("a header to set: {binding:?}");
+        };
+        assert_eq!(
+            (set.as_str(), written.as_str()),
+            (name, value),
+            "the header to set"
+        );
         for caller in ["authorization", "x-api-key"] {
             assert!(
                 binding.removals().contains(caller),
@@ -3230,7 +3279,14 @@ routes:
     fn assert_no_bytes(bound: &CredentialBindResult) {
         let audit = serde_json::to_string(&bound.audit).expect("serializes");
         for shown in [audit, format!("{bound:?}")] {
-            for bytes in [OPENAI, OPENAI_PREMIUM, ANTHROPIC] {
+            for bytes in [
+                OPENAI,
+                OPENAI_PREMIUM,
+                ANTHROPIC,
+                BEDROCK_KEY_ID,
+                BEDROCK_SECRET,
+                BEDROCK_TOKEN,
+            ] {
                 assert!(!shown.contains(bytes), "{shown}");
             }
         }
@@ -3381,7 +3437,10 @@ routes:
             .outcome
             .as_ref()
             .expect("a keyless candidate proceeds");
-        assert_eq!(binding.header(), None);
+        assert!(
+            matches!(binding.presentation(), BoundPresentation::None),
+            "{binding:?}"
+        );
         assert!(binding.removals().contains("authorization"));
         assert_eq!(bound.audit.outcome, CREDENTIAL_NOT_REQUIRED);
 
@@ -3497,6 +3556,249 @@ routes:
             let bound = engine.bind_credential(held, to_openai(), None).await;
             assert_refused(&bound, CREDENTIAL_SECRET_UNAVAILABLE_CODE, 503);
             assert_eq!(bound.audit.secret.as_deref(), Some("openai_provider"));
+        }
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[tokio::test]
+    async fn a_sigv4_row_binds_a_signer_that_signs_with_the_current_key() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, BEDROCK_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [openai_provider, bedrock_secret_key] }")
+            ),
+        ))
+        .await;
+
+        let bound = bind(&engine, to_bedrock(CredentialStrategy::SigV4)).await;
+        assert_no_bytes(&bound);
+        assert_eq!(bound.audit.outcome, CREDENTIAL_BOUND);
+        assert_eq!(bound.audit.secret.as_deref(), Some("bedrock_secret_key"));
+        let binding = bound.outcome.expect("the credential binds");
+        for caller in [
+            "authorization",
+            "x-api-key",
+            "x-amz-content-sha256",
+            "x-amz-date",
+            "x-amz-security-token",
+        ] {
+            assert!(
+                binding.removals().contains(caller),
+                "{caller}: {:?}",
+                binding.removals()
+            );
+        }
+        let BoundPresentation::Signer(signer) = binding.into_presentation() else {
+            panic!("a SigV4 row binds a signer");
+        };
+        assert_eq!(
+            (signer.host(), signer.region(), signer.service()),
+            (
+                "bedrock-runtime.us-east-1.amazonaws.com",
+                "us-east-1",
+                "bedrock"
+            )
+        );
+
+        let signed = signed_headers(&signer);
+        assert_eq!(
+            signed.get("host").map(String::as_str),
+            Some("bedrock-runtime.us-east-1.amazonaws.com")
+        );
+        assert_eq!(
+            signed.get("x-amz-security-token").map(String::as_str),
+            Some(BEDROCK_TOKEN)
+        );
+        let authorization = signed.get("authorization").expect("authorization");
+        assert!(
+            authorization.starts_with(&format!("AWS4-HMAC-SHA256 Credential={BEDROCK_KEY_ID}/"))
+                && authorization.contains("/us-east-1/bedrock/aws4_request, "),
+            "{authorization}"
+        );
+
+        mounts.write("bedrock-provider/access-key-id", "AKIDROTATED");
+        assert!(engine.refresh_secrets().await.is_ok());
+        let rotated = signed_headers(&signer);
+        assert!(
+            rotated
+                .get("authorization")
+                .expect("authorization")
+                .contains("Credential=AKIDROTATED/"),
+            "a held signer signs with the refreshed key: {rotated:?}"
+        );
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[tokio::test]
+    async fn a_router_and_a_sigv4_row_must_agree_on_signing() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[OPENAI_ROW, BEDROCK_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [openai_provider, bedrock_secret_key] }")
+            ),
+        ))
+        .await;
+        assert_refused(
+            &bind(&engine, to_bedrock(CredentialStrategy::Bearer)).await,
+            CREDENTIAL_STRATEGY_MISMATCH_CODE,
+            503,
+        );
+        assert_refused(
+            &bind(
+                &engine,
+                CredentialSelector::credential(openai(), CredentialStrategy::SigV4, "openai"),
+            )
+            .await,
+            CREDENTIAL_STRATEGY_MISMATCH_CODE,
+            503,
+        );
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[tokio::test]
+    async fn a_sigv4_companion_secret_that_cannot_be_sent_refuses_the_bind() {
+        let mounts = Mounts::new();
+        let engine = engine_over(&mounts.document(
+            &table(&[BEDROCK_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [bedrock_secret_key] }")
+            ),
+        ))
+        .await;
+        for (file, bad, good) in [
+            ("bedrock-provider/access-key-id", "   ", BEDROCK_KEY_ID),
+            (
+                "bedrock-provider/session-token",
+                "tok\nx-injected: yes",
+                BEDROCK_TOKEN,
+            ),
+        ] {
+            mounts.write(file, bad);
+            assert!(engine.refresh_secrets().await.is_ok(), "{file}");
+            let bound = bind(&engine, to_bedrock(CredentialStrategy::SigV4)).await;
+            assert_refused(&bound, CREDENTIAL_SECRET_UNAVAILABLE_CODE, 503);
+            assert_eq!(bound.audit.secret.as_deref(), Some("bedrock_secret_key"));
+
+            mounts.write(file, good);
+            assert!(engine.refresh_secrets().await.is_ok(), "{file}");
+        }
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[test]
+    fn a_sigv4_presentation_is_checked_at_load() {
+        let mounts = Mounts::new();
+        let valid = "access_key_id: bedrock_key_id, region: us-east-1, service: bedrock, host: h";
+        let with_token = format!("{valid}, session_token: undeclared_token");
+        let with_extra = format!("{valid}, extra: 1");
+        for (sigv4, needle) in [
+            (
+                "access_key_id: undeclared_id, region: us-east-1, service: bedrock, host: h",
+                "`undeclared_id`, which `secrets.values` does not declare",
+            ),
+            (
+                with_token.as_str(),
+                "`undeclared_token`, which `secrets.values` does not declare",
+            ),
+            (
+                "region: us-east-1, service: bedrock, host: h",
+                "needs `access_key_id:`",
+            ),
+            (with_extra.as_str(), "extra"),
+            (
+                "access_key_id: bedrock_key_id, region: US-EAST-1, service: bedrock, host: h",
+                "region `US-EAST-1`",
+            ),
+            (
+                "access_key_id: bedrock_key_id, region: us-east-1, service: bedrock, host: h/x",
+                "host `h/x`",
+            ),
+            (
+                "access_key_id: bedrock_key_id, region: us-east-1, service: bedrock, host: 'h:0'",
+                "host `h:0`",
+            ),
+        ] {
+            let row = format!(
+                "{{ ref: {{ kubernetes_secret: {{ name: bedrock-provider, namespace: grid-demo, key: \
+                 secret-access-key }} }}, secret: bedrock_secret_key, clusters: [bedrock], present: \
+                 {{ sigv4: {{ {sigv4} }} }} }}"
+            );
+            let error = refused(&mounts.document(
+                &table(&[&row]),
+                &format!(
+                    "routes:\n{}",
+                    route("chat", "{ allow: [bedrock_secret_key] }")
+                ),
+            ));
+            assert!(error.contains(needle), "{sigv4}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_sigv4_presentation_is_refused_on_a_static_header() {
+        let mounts = Mounts::new();
+        let error = refused(&format!(
+            "
+engine_settings: {{ dispatch: policy }}
+secrets:
+{}global:
+  assertions:
+    request:
+      headers:
+        - name: authorization
+          from: secret.bedrock_secret_key
+          allow_credential_target: true
+          present: {{ sigv4: {{ access_key_id: bedrock_key_id, region: us-east-1, service: bedrock, host: h }} }}
+",
+            mounts.secrets()
+        ));
+        assert!(
+            error.contains("accepted only on a `credential.mapping` row"),
+            "{error}"
+        );
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[test]
+    fn the_guides_sigv4_example_loads() {
+        const GUIDE: &str = include_str!("../../../docs/content/guides/provider-credentials.md");
+        let (_, section) = GUIDE
+            .split_once("## Sign AWS calls with SigV4")
+            .expect("the guide has a SigV4 section");
+        let (_, rest) = section.split_once("```yaml\n").expect("an example");
+        let (example, _) = rest.split_once("```").expect("a closed example");
+        let config = config::parse_config(example).expect("the guide's example loads");
+        let shown = format!("{config:?}");
+        assert!(
+            shown.contains("SigV4") && shown.contains("bedrock-runtime.us-east-1.amazonaws.com"),
+            "{shown}"
+        );
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_loads_a_sigv4_row_only_with_the_fips_default() {
+        let mounts = Mounts::new();
+        let document = mounts.document(
+            &table(&[BEDROCK_ROW]),
+            &format!(
+                "routes:\n{}",
+                route("chat", "{ allow: [bedrock_secret_key] }")
+            ),
+        );
+        if praxis_policy_core::crypto::require_fips_default().is_ok() {
+            config::parse_config(&document).expect("a FIPS default can sign");
+        } else {
+            let error = refused(&document);
+            assert!(
+                error.contains("FIPS provider as the process default"),
+                "{error}"
+            );
         }
     }
 

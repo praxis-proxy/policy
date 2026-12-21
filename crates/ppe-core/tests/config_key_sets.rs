@@ -997,8 +997,19 @@ fn the_assertions_tables_are_the_accept_sets() {
     );
     assert_eq!(
         names(ConfigScope::CredentialPresentation),
-        vec!["api_key"],
+        vec!["api_key", "sigv4"],
         "a credential presentation's accept set changed"
+    );
+    assert_eq!(
+        names(ConfigScope::SigV4Presentation),
+        vec![
+            "access_key_id",
+            "host",
+            "region",
+            "service",
+            "session_token"
+        ],
+        "a sigv4 presentation's accept set changed"
     );
     assert_eq!(
         names(ConfigScope::AssertionCredential),

@@ -124,6 +124,8 @@ pub mod revocation;
 /// Secret material: providers, the declared values bound to them, and the
 /// handles consumers read through.
 pub mod secrets;
+/// Signing a routed provider call with AWS Signature Version 4.
+pub mod sigv4;
 /// Captures emitted diagnostics for tests that assert on them.
 #[cfg(test)]
 mod trace_capture;

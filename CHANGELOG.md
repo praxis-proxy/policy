@@ -17,6 +17,37 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **SigV4 provider signing.** A routed credential row can present as
+  `{ sigv4: { access_key_id, region, service, host, session_token } }`. Bind
+  checks the row as for any other and returns a `RequestSigner`, which the host
+  calls on the final request before each send, retries included. Signing reads
+  the secrets' current values, so a rotated key is used from the next attempt.
+  The caller's `x-amz-date`, `x-amz-content-sha256` and `x-amz-security-token`
+  are removed with its other credential headers. A request that cannot be
+  signed is refused with `credential.signing_failed` (503), and `sigv4` is
+  refused on a static header. `SignableRequest::from_parts` builds the request
+  to sign from an `http` request head, and `RequestSigner::fixed`
+  (`test-util`) builds a signer without an engine.
+- **HMAC-SHA256 under FIPS.** `crypto::hmac_sha256` runs on OpenSSL's EVP
+  signing API over the `fips=yes` SHA-256 with the `fips` feature, and fails
+  unless the FIPS provider is the process default. `sigv4` signing uses it, and
+  a `sigv4` row is refused at load where the FIPS provider is not the default.
+  Keyed content provenance and HMAC JWTs are still refused under `fips`.
+
+### Changed
+
+- **Breaking:** `CredentialBinding::header()` is replaced by
+  `presentation()` and `into_presentation()`, which return a
+  `BoundPresentation`: `None`, `Header(name, value)` or `Signer`. A host must
+  handle each variant, and refuse a request whose presentation it does not
+  handle.
+- **Breaking:** `ConfigScope` gains `SigV4Presentation`, so an exhaustive match
+  on it needs the new arm.
+- **Breaking:** `CryptoError::HmacUnavailable` is removed under `fips`; an HMAC
+  that cannot run there fails with `OpenSsl` or `NonFipsDefault`.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

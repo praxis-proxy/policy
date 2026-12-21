@@ -146,8 +146,8 @@ and the facade, including builds with no API-key builtin.
 The check covers the shared backend used for session ids, instruction
 digests, decision-cache keys, API-key hashing and plugins that use those
 same hashing functions. Plugins with independent crypto implementations
-need their own checks. HMAC remains unavailable under FIPS even when
-SHA-256 validation succeeds.
+need their own checks. Under FIPS, HMAC-SHA256 also needs the FIPS provider
+as the OpenSSL default, which this check does not test.
 
 FIPS hosts also check `crypto_capability_report().fips_profile_is_safe()`
 to reject unsupported bundled crypto operations. See [FIPS](../guides/fips.md) for
@@ -194,9 +194,9 @@ let reason = match error {
 assert_eq!(reason, "invalid digest length");
 ```
 
-`DigestLength` exists under both backends. `OpenSsl` and
-`HmacUnavailable` exist under `fips`; `HmacInitialization` exists under
-`crypto-rustcrypto`. Keep provider details in operator logs and return a
+`DigestLength` exists under both backends. `OpenSsl`, `NonFipsDefault`
+and `ProviderConflict` exist under `fips`; `HmacInitialization` and `Random`
+exist under `crypto-rustcrypto`. Keep provider details in operator logs and return a
 safe reason to clients.
 
 ## Next

@@ -13,6 +13,10 @@ for Policy's SHA-256 operations. Identity builtins are optional.
 | `fips,jwt-openssl-fips` | `identity/jwt` and DPoP; signatures are verified with OpenSSL |
 | `fips,api-key,jwt-openssl-fips` | Both identity builtins |
 
+Every `fips` selection can sign AWS provider calls: a routed credential that
+presents as `sigv4` computes its HMAC-SHA256 and SHA-256 on OpenSSL. See
+[Sign AWS calls with SigV4](provider-credentials.md#sign-aws-calls-with-sigv4).
+
 ```toml
 # engine only
 praxis-policy = { version = "0.9.0", default-features = false, features = ["fips"] }
@@ -30,7 +34,7 @@ verifies with AWS-LC.
 
 ## Not covered
 
-- **HMAC.** The FIPS backend provides no HMAC. Keyed content provenance is
+- **Keyed content provenance and HMAC JWTs.** Keyed content provenance is
   refused at config load (see [Auditing](auditing.md)), and HMAC JWTs are
   refused under `jwt-openssl-fips`.
 - **Other builtins.** `basic`, OAuth delegation, Vault delegation and Valkey
@@ -47,9 +51,9 @@ verifies with AWS-LC.
 ## Host setup
 
 Load the OpenSSL FIPS provider before calling `PolicyEngine::initialize()`.
-With `jwt-openssl-fips`, also make it the default, since signature
-verification and random generation select their implementation from the
-default properties:
+With `jwt-openssl-fips`, or a routed credential that presents as `sigv4`,
+also make it the default, since signature verification, HMAC and random
+generation select their implementation from the default properties:
 
 ```ini
 [algorithm_sect]

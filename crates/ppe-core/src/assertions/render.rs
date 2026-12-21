@@ -181,15 +181,11 @@ fn render_one(
     }
 }
 
-/// Write a secret in its presentation, or `None` when it is blank or holds a
-/// character other than visible ASCII, space or tab, which is all a header
-/// value may carry.
+/// Write a secret in its presentation, or `None` when it is not
+/// [sendable](is_sendable). A `sigv4` secret signs and is never written, so it
+/// is always `None`.
 pub(crate) fn present_secret(present: &Presentation, secret: &str) -> Option<Zeroizing<String>> {
-    if secret.trim().is_empty()
-        || secret
-            .chars()
-            .any(|c| c != '\t' && !(' '..='~').contains(&c))
-    {
+    if matches!(present, Presentation::SigV4(_)) || !is_sendable(secret) {
         return None;
     }
     // Sized up front, so no reallocation leaves a copy behind.
@@ -198,6 +194,15 @@ pub(crate) fn present_secret(present: &Presentation, secret: &str) -> Option<Zer
     value.push_str(prefix);
     value.push_str(secret);
     Some(value)
+}
+
+/// Whether a secret is non-blank and holds only visible ASCII, space or tab,
+/// which is all a header value may carry.
+pub(crate) fn is_sendable(secret: &str) -> bool {
+    !secret.trim().is_empty()
+        && secret
+            .chars()
+            .all(|c| c == '\t' || (' '..='~').contains(&c))
 }
 
 /// Accept a rendered value, or drop it when it cannot go on the wire.

@@ -277,7 +277,8 @@ fn unkeyed_digest(bytes: &[u8]) -> Option<String> {
     Some(format!("sha256:{}", hex(&digest)))
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Lowercase hexadecimal, two characters per byte.
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

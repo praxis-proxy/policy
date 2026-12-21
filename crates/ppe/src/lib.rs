@@ -190,11 +190,15 @@ pub use praxis_policy_core::factory::{FactoryContext, PluginFactory, PluginInsta
 /// [`CredentialSelector`] naming the chosen candidate's [`CredentialReference`],
 /// and applies the [`CredentialBinding`] it gets back. A plan has no
 /// constructor and cannot be copied, so only the host that received one can
-/// bind it, and only once.
+/// bind it, and only once. A `sigv4` row binds to a [`RequestSigner`], which the
+/// host calls on the final request before each send.
 pub use praxis_policy_core::assertions::{CredentialReference, CredentialReferenceError};
 pub use praxis_policy_core::credential_plan::{
-    CredentialAudit, CredentialBindResult, CredentialBinding, CredentialPlan, CredentialSelector,
-    CredentialStrategy,
+    BoundPresentation, CredentialAudit, CredentialBindResult, CredentialBinding, CredentialPlan,
+    CredentialSelector, CredentialStrategy,
+};
+pub use praxis_policy_core::sigv4::{
+    RequestSigner, SignablePayload, SignableRequest, SignedHeaders,
 };
 
 /// What a host needs to give the engine its secrets.

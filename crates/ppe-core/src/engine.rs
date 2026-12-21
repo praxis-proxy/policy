@@ -4469,11 +4469,13 @@ impl PolicyEngine {
     /// Call once the router has chosen an upstream, with the plan from
     /// [`PipelineResult::credential_plan`], the router's choice, and the
     /// request's context table. Maps the choice to a declared secret, runs the
-    /// route's `credential_bind:` steps, and returns the header changes or a
-    /// coded denial. The whole call runs on the configuration the plan was
-    /// decided on, except that a refreshed secret is read at its current value.
+    /// route's `credential_bind:` steps, and returns the binding or a coded
+    /// denial. The whole call runs on the configuration the plan was decided
+    /// on, except that a refreshed secret is read at its current value.
     ///
-    /// Consumes the plan, so one decision binds at most once.
+    /// Consumes the plan, so one decision binds at most once. A `sigv4` row
+    /// binds to a [`RequestSigner`], which the host keeps with the request and
+    /// calls on the final request before each send.
     ///
     /// ```rust,ignore
     /// let Some(plan) = decision.credential_plan else {
@@ -4483,18 +4485,22 @@ impl PolicyEngine {
     ///     .bind_credential(plan, selector, Some(decision.context_table))
     ///     .await;
     /// log_audit(&bound.audit);
-    /// match bound.outcome {
-    ///     Ok(binding) => {
-    ///         for name in binding.removals() {
-    ///             request.remove_header(name);
-    ///         }
-    ///         if let Some((name, value)) = binding.header() {
-    ///             request.set_header(name, value);
-    ///         }
-    ///     },
+    /// let binding = match bound.outcome {
+    ///     Ok(binding) => binding,
     ///     Err(violation) => return reject(violation),
+    /// };
+    /// for name in binding.removals() {
+    ///     request.remove_header(name);
+    /// }
+    /// match binding.into_presentation() {
+    ///     BoundPresentation::None => {},
+    ///     BoundPresentation::Header(name, value) => request.set_header(&name, &value),
+    ///     BoundPresentation::Signer(signer) => request.keep_signer(signer),
+    ///     _ => return reject(unsupported_presentation()),
     /// }
     /// ```
+    ///
+    /// [`RequestSigner`]: crate::sigv4::RequestSigner
     ///
     /// [`PipelineResult::credential_plan`]: crate::executor::PipelineResult::credential_plan
     pub async fn bind_credential(

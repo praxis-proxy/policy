@@ -310,13 +310,14 @@ test-fips-no-provider:
 		-- --exact $(FIPS_REPORT_TEST),1)
 	@$(call run_selected,$(CARGO) test -p praxis-policy-core --no-default-features \
 		--features fips --lib -- --exact \
-		crypto::tests::hmac_is_unavailable_under_fips \
+		crypto::tests::hmac_refuses_without_the_fips_default \
 		crypto::tests::the_fips_build_reports_its_backend \
 		crypto::tests::a_missing_fips_provider_fails_closed \
 		engine::tests::a_missing_crypto_backend_stops_initialization \
 		hooks::payload::tests::a_keyed_digest_is_omitted_under_fips \
+		sigv4::tests::signing_without_the_fips_default_is_refused \
 		config::assertions_tests::fips_refuses_a_declared_provenance_key \
-		config::assertions_tests::fips_refuses_provenance_without_a_key_and_offers_only_unkeyed,7)
+		config::assertions_tests::fips_refuses_provenance_without_a_key_and_offers_only_unkeyed,8)
 	@$(call run_selected,$(CARGO) test -p praxis-policy-builtins --no-default-features \
 		--features $(FIPS_API_KEY) --test api_key -- --exact $(FIPS_API_KEY_TEST) \
 		fips::a_hashing_failure_skips_the_api_key_directory_and_cache,2)

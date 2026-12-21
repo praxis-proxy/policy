@@ -37,8 +37,8 @@ pub const fn crypto_backend() -> CryptoBackend {
 
 /// Failure of an operation on the selected Policy backend.
 ///
-/// The variant set depends on the backend: `OpenSsl`, `HmacUnavailable`,
-/// `NonFipsDefault` and `ProviderConflict` exist with `fips`;
+/// The variant set depends on the backend: `OpenSsl`, `NonFipsDefault` and
+/// `ProviderConflict` exist with `fips`;
 /// `HmacInitialization` and `Random` with `crypto-rustcrypto`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -50,10 +50,6 @@ pub enum CryptoError {
     #[cfg(feature = "fips")]
     #[error("OpenSSL FIPS cryptographic operation failed: {0}")]
     OpenSsl(#[from] openssl::error::ErrorStack),
-    /// HMAC is unavailable in the FIPS profile.
-    #[cfg(feature = "fips")]
-    #[error("HMAC-SHA256 is unavailable with the FIPS feature")]
-    HmacUnavailable,
     /// OpenSSL's default properties reach non-FIPS implementations, so an
     /// operation without an explicit property query could leave the FIPS
     /// provider.
@@ -217,15 +213,31 @@ pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
     digest.finalize()
 }
 
-/// Compute HMAC-SHA256 with the `RustCrypto` backend.
+/// Compute HMAC-SHA256 with the backend selected for this Policy build.
+///
+/// With `fips` the MAC runs through OpenSSL's EVP signing API over the
+/// `fips=yes` SHA-256. The HMAC key and signature implementations are
+/// selected from the default properties, so the call fails unless
+/// `require_fips_default` passes, as for [`random_bytes`].
 ///
 /// # Errors
-/// Returns an error if the key is invalid or the `fips` feature is enabled.
+/// Returns an error if the backend refuses the key, or under `fips` if the
+/// FIPS provider is not the process default.
 pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
     #[cfg(feature = "fips")]
     {
-        let _ = (key, bytes);
-        Err(CryptoError::HmacUnavailable)
+        require_fips_default()?;
+        let digest = fips_sha256()?;
+        let key = openssl::pkey::PKey::hmac(key)?;
+        let mut context = openssl::md_ctx::MdCtx::new()?;
+        context.digest_sign_init(Some(&digest), &key)?;
+        context.digest_sign_update(bytes)?;
+        let mut output = [0_u8; 32];
+        let length = context.digest_sign_final(Some(&mut output))?;
+        if length != output.len() {
+            return Err(CryptoError::DigestLength);
+        }
+        Ok(output)
     }
     #[cfg(feature = "crypto-rustcrypto")]
     {
@@ -289,7 +301,8 @@ pub fn require_fips_default() -> Result<(), CryptoError> {
 /// for an earlier preflight check or when using core without an engine.
 ///
 /// Covers SHA-256 users of the shared backend. Plugins with independent
-/// crypto require their own checks; HMAC remains unavailable under FIPS.
+/// crypto require their own checks. Under FIPS, HMAC also needs the FIPS
+/// provider as the default, which this does not check.
 ///
 /// # Errors
 /// Returns an error if the selected backend cannot perform SHA-256.
@@ -364,6 +377,21 @@ mod tests {
         ),
     ];
 
+    /// RFC 4231 test cases 1 and 6. Both keys are at least 112 bits, the
+    /// shortest a FIPS provider may accept.
+    const HMAC_VECTORS: [(&[u8], &[u8], &str); 2] = [
+        (
+            &[0x0b; 20],
+            b"Hi There",
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        ),
+        (
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        ),
+    ];
+
     // -----------------------------------------------------------------------------
     // Tests
     // -----------------------------------------------------------------------------
@@ -399,21 +427,38 @@ mod tests {
     #[cfg(feature = "crypto-rustcrypto")]
     #[test]
     fn hmac_sha256_matches_rfc_4231() {
-        let cases: [(&[u8], &[u8], &str); 2] = [
-            (
-                &[0x0b; 20],
-                b"Hi There",
-                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
-            ),
-            (
-                b"Jefe",
-                b"what do ya want for nothing?",
-                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
-            ),
-        ];
-        for (key, data, expected) in cases {
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?").unwrap()),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        for (key, data, expected) in HMAC_VECTORS {
             assert_eq!(hex(&hmac_sha256(key, data).unwrap()), expected);
         }
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_under_the_fips_default() {
+        fips_child::under_fips_default(
+            "crypto::tests::hmac_sha256_matches_rfc_4231_under_the_fips_default",
+            || {
+                for (key, data, expected) in HMAC_VECTORS {
+                    assert_eq!(hex(&hmac_sha256(key, data).unwrap()), expected);
+                }
+            },
+        );
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn hmac_refuses_without_the_fips_default() {
+        assert!(
+            matches!(
+                hmac_sha256(&[0x0b; 20], b"Hi There"),
+                Err(CryptoError::OpenSsl(_) | CryptoError::NonFipsDefault)
+            ),
+            "HMAC must not run where the FIPS provider is absent or not the default"
+        );
     }
 
     #[test]
@@ -458,15 +503,6 @@ mod tests {
     #[test]
     fn the_fips_build_reports_its_backend() {
         assert_eq!(crypto_backend(), CryptoBackend::OpenSslFips);
-    }
-
-    #[cfg(feature = "fips")]
-    #[test]
-    fn hmac_is_unavailable_under_fips() {
-        assert!(matches!(
-            hmac_sha256(b"key", b"data"),
-            Err(CryptoError::HmacUnavailable)
-        ));
     }
 
     #[cfg(feature = "fips")]
@@ -555,5 +591,50 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// Runs FIPS cases that need the FIPS provider as the OpenSSL default.
+///
+/// The provider job loads the FIPS provider without making it the default,
+/// and provider state is per process, so a case re-enters its own test in a
+/// child process under `.github/fips-default.cnf`.
+#[cfg(all(test, feature = "fips"))]
+#[allow(clippy::panic, clippy::unwrap_used, reason = "tests")]
+pub(crate) mod fips_child {
+    const CHILD: &str = "PPE_FIPS_DEFAULT_CHILD";
+
+    /// Run `body` in a child process from the test `name`, its full path.
+    pub(crate) fn under_fips_default(name: &str, body: impl FnOnce()) {
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            return;
+        }
+        assert!(
+            std::env::var_os("PRAXIS_REQUIRE_FIPS_PROVIDER").is_some(),
+            "{name} needs a FIPS provider; select it in the provider job"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--color=never"])
+            .env(CHILD, "1")
+            .env(
+                "OPENSSL_CONF",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../.github/fips-default.cnf"
+                ),
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "isolated case {name} failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "the child must run exactly {name}: {stdout}"
+        );
     }
 }
