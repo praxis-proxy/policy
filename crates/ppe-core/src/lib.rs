@@ -118,6 +118,8 @@ pub mod prelude;
 pub mod ratelimit_hook;
 /// Plugin instance and hook registries.
 pub mod registry;
+/// Refusing a resource name whose path climbs out of a route's subtree.
+mod resource_uri;
 /// The revocation hook: checkers report revoked identities and vouch for
 /// the ones they verified.
 pub mod revocation;

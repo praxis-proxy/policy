@@ -17,6 +17,60 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **A resource name with a dot segment is denied.** Route globs match as
+  text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
+  matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
+  a backend that resolves dot segments serves from outside the subtree.
+  When a `resource:` route is declared, a hierarchical resource name with a
+  literal or `%2e`-encoded `.` or `..` segment is now denied with
+  `resource_dot_segment` (400) before any route matches, including
+  `..?x`, `..#f` and slash-less special schemes such as `file:a/../b` and
+  `file:../b`. The name is read as a URL parser reads it, so a tab or line
+  break (`repo:\n//org/../x`) or a leading or trailing control character or
+  space (`.../.. `) hides no segment. Opaque names such as `urn:` and encoded
+  separators like `%2F` on their own are unaffected. A name whose scheme is
+  not special and has no separator after the colon, such as
+  `repo:org/../x`, is opaque too and is not checked; route such names exactly
+  if a backend joins them onto a path.
+- **A `?` glob no longer ranks as an exact name.** `tool: "hr-?"` scored
+  like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
+  route table and APL dispatch could disagree on the route. It now ranks as
+  a glob, below an exact name or a list.
+- **Authorization runs the route that authentication, assertions and
+  credentials run.** APL dispatch looked a name up under the request's
+  scope first, so with `tool: delete_records` (unscoped) and
+  `tool: [delete_records, list_records]` scoped to `tenant-a`, a call in
+  `tenant-a` ran the scoped list's `authorization:` while every other list
+  followed the exact route that the route table ranks higher. Dispatch now
+  runs the annotations of the route that won. A scoped route that declares
+  nothing for a phase no longer lets an unscoped route for the same name
+  run that phase in its scope. An annotation a host installs with
+  `annotate_route` applies only when a route with that name and scope wins,
+  or when no route matches.
+- **A name no route matches runs `global`.** A tool, prompt, resource or model
+  that no route named was allowed without `global.authorization` or its
+  `global.defaults.<entity>`, so adding a route for one tool left every other
+  tool ungoverned. It now runs both, the way a route stacks them, and an
+  explicit `<entity>: "*"` route still replaces that. Its `authentication:`
+  stacks the same way, so a resolver in `global.defaults.<entity>`
+  authenticates the caller that policy checks. `require_revocation` and the
+  `revocation_partial_coverage` alarm cover that fallback too, counting the
+  default's own checkers. A policy that left a name
+  unrouted to keep it open now applies `global` to it. When `global` cannot
+  apply to an entity type with no routes, such as a rule on a field that type
+  does not carry, the load raises `entity_catchall_refused` and such a call is
+  denied with `entity_policy_unavailable` (503) rather than run with no
+  policy. `PolicyEngine::has_hooks_for` counts the new catch-all for an entity
+  type with a `global.defaults.<entity>` policy, so a host that dispatches
+  from it runs that default even when no route names the type. A catch-all
+  with only `global` is not counted, so a `global`-only policy still reports
+  no entity hook. The new `PolicyEngine::has_entity_catchall_for` reports the
+  catch-all at each hook, `global` included, so a host that dispatches an
+  entity type but buffers a response only where a post hook is wired can also
+  judge an unrouted name's response against `global` response rules.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
