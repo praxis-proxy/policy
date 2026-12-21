@@ -54,10 +54,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `authentication:` stacks the same way, so a resolver in
   `global.defaults.<entity>` authenticates the caller that policy checks. A policy that left a name
   unrouted to keep it open now applies `global` to it.
-  `PolicyEngine::has_hooks_for` does not count the new catch-all. The new
-  `PolicyEngine::has_entity_catchall_for` reports it per hook, so a host that
-  buffers a response only where a post hook is wired can also judge an
-  unrouted name's response against `global` and default response rules.
+  `PolicyEngine::has_hooks_for` counts the new catch-all for an entity type
+  with a `global.defaults.<entity>` policy, so a host that dispatches from it
+  runs that default even when no route names the type. A catch-all with only
+  `global` is not counted, so a `global`-only policy still reports no entity
+  hook. The new `PolicyEngine::has_entity_catchall_for` reports the catch-all
+  at each hook, `global` included, so a host that dispatches an entity type
+  but buffers a response only where a post hook is wired can also judge an
+  unrouted name's response against `global` response rules.
 
 ## [0.9.0] - 2026-12-17
 

@@ -499,13 +499,21 @@ stage that type does not carry, is skipped for it with the
 `entity_catchall_skipped` alarm. A call of that type then runs no
 authorization policy.
 
-`PolicyEngine::has_hooks_for` does not count this. A policy with only
-`global` still reports no entity hook, so a host that judges such traffic at
-`http.request` keeps doing so. `PolicyEngine::has_entity_catchall_for` reports
-it per hook. A host that already dispatches entity hooks and buffers a
-response only where a post hook is wired adds this for each post hook, so a
-`post_invocation:` or `result:` rule in `global` or `global.defaults.<entity>`
-also judges an unrouted name's response.
+`PolicyEngine::has_hooks_for` counts this for an entity type with a
+`global.defaults.<entity>` policy, at each hook it runs at, the same as for a
+`tool: "*"` route. That default runs nowhere else, so a host that decides
+from `has_hooks_for` whether to dispatch an entity type runs it even when no
+route names that type. A catch-all with only `global` is not counted: a
+policy with only `global` still reports no entity hook, so a host that judges
+such traffic at `http.request` keeps doing so.
+
+`PolicyEngine::has_entity_catchall_for` reports the catch-all at each hook,
+`global` included. A host that dispatches an entity type's hooks, for any
+reason, but runs only some of them, such as buffering a response only where a
+post hook is wired, should run each hook this reports too. Otherwise a
+`post_invocation:` or `result:` rule in `global` skips an unrouted name's
+response. A host that runs every hook of a type it dispatches needs only
+`has_hooks_for`.
 
 ## Requests with no entity
 

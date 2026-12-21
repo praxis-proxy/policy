@@ -1254,22 +1254,26 @@ impl AplConfigVisitor {
     /// only a type with no routes gets here.
     fn install_entity_catchalls(&self, mgr: &Arc<PolicyEngine>) {
         for entity_type in [ENTITY_TOOL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_LLM] {
-            let has_layers = {
+            let (has_global, entity_default) = {
                 let state = self
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.global_layer.is_some() || state.default_layers.contains_key(entity_type)
+                (
+                    state.global_layer.is_some(),
+                    state.default_layers.contains_key(entity_type),
+                )
             };
-            if !has_layers {
+            if !has_global && !entity_default {
                 continue;
             }
+            let slot = InstallSlot::CatchAll { entity_default };
             let mut selector = serde_yaml::Mapping::new();
             selector.insert(entity_type.into(), ENTITY_NAME_GLOBAL.into());
             let yaml = serde_yaml::Value::Mapping(selector);
             let installed = serde_yaml::from_value::<RouteEntry>(yaml.clone())
                 .map_err(|error| -> VisitorError { Box::new(error) })
-                .and_then(|parsed| self.visit_route_in(mgr, &yaml, &parsed, InstallSlot::CatchAll));
+                .and_then(|parsed| self.visit_route_in(mgr, &yaml, &parsed, slot));
             if let Err(error) = installed {
                 tracing::warn!(
                     alarm = "entity_catchall_skipped",
@@ -1360,7 +1364,7 @@ impl AplConfigVisitor {
             // cached plan and the second's overrides leak into the first.
             let route_key = match (&scope, slot) {
                 // Apart from an explicit `<entity>: "*"` route's key.
-                (_, InstallSlot::CatchAll) => format!("{entity_type} catch-all"),
+                (_, InstallSlot::CatchAll { .. }) => format!("{entity_type} catch-all"),
                 (Some(s), InstallSlot::Route) => format!("{entity_type}:{entity_name}@{s}"),
                 (None, InstallSlot::Route) => format!("{entity_type}:{entity_name}"),
             };
@@ -1782,17 +1786,18 @@ fn assertions_block(yaml: &serde_yaml::Value) -> Result<Option<AssertionsConfig>
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Install one synthetic APL handler with the route's effective capabilities.
 /// Where [`install_handler`] puts a handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallSlot {
     /// A route annotation, keyed by the route's own name and scope.
     Route,
-    /// The catch-all for a named entity no route matches.
-    CatchAll,
+    /// The catch-all for a named entity no route matches. `entity_default`
+    /// says it stacks `global.defaults.<entity>`.
+    CatchAll { entity_default: bool },
 }
 
+#[allow(clippy::too_many_arguments)]
+/// Install one synthetic APL handler with the route's effective capabilities.
 fn install_handler(
     mgr: &Arc<PolicyEngine>,
     entity_type: &str,
@@ -1923,11 +1928,12 @@ fn install_handler(
             Arc::new(handler),
             plugin_config,
         ),
-        InstallSlot::CatchAll => mgr.annotate_entity_catchall(
+        InstallSlot::CatchAll { entity_default } => mgr.annotate_entity_catchall(
             entity_type.to_owned(),
             hook_name.to_owned(),
             Arc::new(handler),
             plugin_config,
+            entity_default,
         ),
     };
     if replaced {
@@ -4197,8 +4203,7 @@ global:
     }
 
     /// A host that buffers a response only where a hook is wired must learn
-    /// that an unrouted name's catch-all has response steps, without the
-    /// catch-all changing what `has_hooks_for` reports.
+    /// that an unrouted name's catch-all has response steps.
     #[tokio::test]
     async fn an_unrouted_entity_reports_its_catchall_response_steps() {
         let mgr = engine_with(
@@ -4216,7 +4221,10 @@ routes:
 "#,
         )
         .await;
-        assert!(!mgr.has_hooks_for(super::HOOK_CMF_TOOL_POST_INVOKE));
+        assert!(
+            mgr.has_hooks_for(super::HOOK_CMF_TOOL_POST_INVOKE),
+            "the tool default runs nowhere else, so its hook is wired"
+        );
         assert!(mgr.has_entity_catchall_for(super::HOOK_CMF_TOOL_POST_INVOKE));
         assert!(!mgr.has_entity_catchall_for(HOOK_CMF_TOOL_PRE_INVOKE));
         assert!(!mgr.has_entity_catchall_for(super::HOOK_CMF_PROMPT_POST_INVOKE));
@@ -4225,6 +4233,50 @@ routes:
             "the response of an unrouted tool runs its entity default"
         );
         assert!(post_allows(&mgr, super::ENTITY_PROMPT, "known").await);
+    }
+
+    /// An entity default runs only through its entity's hooks, so a host that
+    /// dispatches from `has_hooks_for` alone must see them wired, whatever
+    /// routes the other entity types have. Every hook of that entity counts,
+    /// as for a `<entity>: "*"` route; another entity's `global`-only
+    /// catch-all does not.
+    #[tokio::test]
+    async fn an_entity_default_is_reported_as_a_wired_hook() {
+        let policy = "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+                      pre_invocation:\n      - \"http.method == 'PATCH': deny\"\n  defaults:\n    \
+                      tool:\n      authorization:\n        pre_invocation:\n          - \"deny\"\n    \
+                      llm:\n      authorization:\n        post_invocation:\n          - \"deny\"\n";
+        for routes in [
+            "",
+            "routes:\n  - llm: known\n",
+            "routes:\n  - prompt: known\n",
+        ] {
+            let mgr = engine_with(&format!("{policy}{routes}")).await;
+            for wired in [
+                HOOK_CMF_TOOL_PRE_INVOKE,
+                super::HOOK_CMF_LLM_INPUT,
+                super::HOOK_CMF_LLM_OUTPUT,
+            ] {
+                assert!(mgr.has_hooks_for(wired), "{wired} (routes: {routes:?})");
+            }
+            for unwired in [
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                super::HOOK_CMF_RESOURCE_PRE_FETCH,
+            ] {
+                assert!(
+                    !mgr.has_hooks_for(unwired),
+                    "{unwired} (routes: {routes:?})"
+                );
+            }
+            assert!(
+                !pre_allows(&mgr, ENTITY_TOOL, "unrouted").await,
+                "{routes:?}"
+            );
+            assert!(
+                !post_allows(&mgr, super::ENTITY_LLM, "unrouted").await,
+                "{routes:?}"
+            );
+        }
     }
 
     /// `global` response steps reach every entity family's catch-all, and an

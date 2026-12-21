@@ -1115,8 +1115,9 @@ pub(crate) struct RuntimeSnapshot {
     /// The handler for a named entity no route matches, keyed by
     /// `(entity_type, hook_name)`. It runs `global` plus the entity's
     /// `global.defaults`. Kept apart from `route_annotations` so
-    /// [`PolicyEngine::has_hooks_for`] still reports only what a route wired.
-    entity_catchalls: HashMap<(String, String), crate::registry::HookEntry>,
+    /// [`PolicyEngine::has_hooks_for`] counts only a catch-all that stacks an
+    /// entity default.
+    entity_catchalls: HashMap<(String, String), EntityCatchall>,
 
     /// The `http:` routes that declare `authentication:`, by the name each
     /// resolves under. Derived from `policy_config` when the snapshot is built,
@@ -1222,6 +1223,17 @@ impl RuntimeSnapshot {
             && self.entity_catchalls.is_empty()
             && !self.declares_structural_steps(hook_name)
     }
+}
+
+/// What a named entity no route matches runs at one hook.
+#[derive(Clone)]
+struct EntityCatchall {
+    /// The handler.
+    entry: crate::registry::HookEntry,
+
+    /// Whether the handler stacks a `global.defaults.<entity>` layer, which
+    /// runs nowhere else, so a host has to dispatch the entity's hooks for it.
+    entity_default: bool,
 }
 
 /// Composite key for route annotations. Includes the hook name so a single
@@ -4867,14 +4879,17 @@ impl PolicyEngine {
     /// matches, at `hook_name`. A route annotation for the name, exact or glob,
     /// wins over it. Returns whether a handler was already installed there.
     ///
-    /// Not counted by [`Self::has_hooks_for`]: it re-applies `global`, which a
-    /// host that dispatches no entity hooks already runs at `http.request`.
+    /// Set `entity_default` when the handler stacks `global.defaults.<entity>`.
+    /// [`Self::has_hooks_for`] then counts it, because that layer runs nowhere
+    /// else. A handler built from `global` alone is not counted: a host that
+    /// dispatches no entity hooks already runs `global` at `http.request`.
     pub fn annotate_entity_catchall<H>(
         &self,
         entity_type: impl Into<String>,
         hook_name: impl Into<String>,
         handler: Arc<H>,
         config: crate::plugin::PluginConfig,
+        entity_default: bool,
     ) -> bool
     where
         H: crate::plugin::Plugin + crate::registry::AnyHookHandler + 'static,
@@ -4888,7 +4903,11 @@ impl PolicyEngine {
             plugin_ref,
             handler,
         };
-        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, entry).is_some())
+        let catchall = EntityCatchall {
+            entry,
+            entity_default,
+        };
+        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, catchall).is_some())
     }
 
     /// Remove a route annotation for a specific hook. No-op when no
@@ -5397,6 +5416,7 @@ impl PolicyEngine {
                 snapshot
                     .entity_catchalls
                     .get(&(et.to_owned(), hook_name.to_owned()))
+                    .map(|catchall| &catchall.entry)
             });
             if let Some(entry) = candidate {
                 return Ok((
@@ -6495,6 +6515,14 @@ impl PolicyEngine {
     /// hook counts too, because the engine checks revocation inside their
     /// dispatch. A host that skipped one would release a revoked caller's
     /// request or response unchecked.
+    ///
+    /// The catch-all a named entity no route matches runs counts when it
+    /// stacks a `global.defaults.<entity>` layer, as a `<entity>: "*"` route
+    /// would: that layer runs nowhere else, so a policy whose only rules for an
+    /// entity type are its default still makes the host dispatch that type.
+    /// A catch-all built from `global` alone does not count, so a policy with
+    /// only `global` keeps reporting no entity hook. See
+    /// [`Self::has_entity_catchall_for`].
     pub fn has_hooks_for(&self, hook_name: &str) -> bool {
         let snapshot = self.load_runtime();
         snapshot.registry.has_hooks_for(&HookType::new(hook_name))
@@ -6503,6 +6531,10 @@ impl PolicyEngine {
                 .route_annotations
                 .keys()
                 .any(|k| k.hook_name.as_str() == hook_name)
+            || snapshot
+                .entity_catchalls
+                .iter()
+                .any(|((_, hook), catchall)| hook == hook_name && catchall.entity_default)
             || (snapshot.declares_revocation
                 && crate::revocation::check_points(hook_name) != (None, None))
     }
@@ -6511,11 +6543,17 @@ impl PolicyEngine {
     /// the catch-all that stacks `global` and `global.defaults.<entity>`
     /// declares a step for that phase.
     ///
-    /// [`Self::has_hooks_for`] does not count the catch-all, so a host can keep
-    /// choosing its dispatch shape from it. A host that already dispatches
-    /// entity hooks and decides per hook whether to buffer and judge a
-    /// response should OR this in for each post hook. Otherwise an unrouted
-    /// name's response skips the `global` and default rules its request ran.
+    /// Decide whether to dispatch an entity type's hooks at all from
+    /// [`Self::has_hooks_for`]. It already counts a catch-all that stacks an
+    /// entity default. It leaves out one built from `global` alone, which a
+    /// host that dispatches no entity hooks runs at `http.request` instead.
+    ///
+    /// Once a host dispatches an entity type's hooks, for whatever reason, it
+    /// should also run each hook of that type this reports, if it decides per
+    /// hook which to run, such as buffering a response only where a post hook
+    /// is wired. Otherwise an unrouted name skips the `global` steps at that
+    /// hook. A host that runs every hook of a type it dispatches needs only
+    /// [`Self::has_hooks_for`].
     pub fn has_entity_catchall_for(&self, hook_name: &str) -> bool {
         self.load_runtime()
             .entity_catchalls
