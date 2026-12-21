@@ -2004,8 +2004,8 @@ claim_map:
 The first candidate holding a non-empty string becomes the subject's session
 id. A token with none still resolves: the field stays empty and the session
 falls back to one derived from the identity. `session_id` holds one value, so
-`merge`, `split` and `on_missing: deny` are refused, and only the `subject`
-section accepts it. Mapping it leaves the claims bag alone: `sid` and
+`merge: union`, `split` and `on_missing: deny` are refused, and only the
+`subject` section accepts it. Mapping it leaves the claims bag alone: `sid` and
 `session_id` stay ordinary claims, so `claims: {exclude: [sid]}` hides
 `claim.sid` from policy without changing the session. The session id travels
 with the subject: a plugin that can read the subject sees it without

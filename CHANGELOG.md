@@ -30,7 +30,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   Every `identity/jwt` preset reads the `session_id` claim, and
   `claim_map: {subject: {session_id: sid}}` over a preset reads the OIDC `sid`,
   so session-scoped taint follows the IdP login. `oauth/introspection` and
-  `identity/api_key` map it through `record_map`, from the authorization
+  `identity/api-key` map it through `record_map`, from the authorization
   server's answer or the operator's key directory; it is never taken from the
   request. A credential without one still resolves, the claims bag is
   unchanged, and the field travels with subject access rather than behind
@@ -59,6 +59,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   subject claims bag no longer selects the session, so a host identity resolver
   that put it there must set the field instead. `SubjectExtension` gains a
   public field: struct literals need `session_id` or `..Default::default()`.
+  Without a host session id, the session key changes on upgrade for an inline
+  `claim_map` that does not map `session_id`, for a numeric or boolean
+  `session_id` claim (the field takes strings only), and for a preset whose
+  `claims:` excluded `session_id`. Those sessions start a fresh session-taint
+  history.
 - **Session tier 0 is host- or issuer-established.** The docs now say a host
   that copies a client-chosen value into `agent.session_id` lets that client
   start a clean session and reset its session taint.
