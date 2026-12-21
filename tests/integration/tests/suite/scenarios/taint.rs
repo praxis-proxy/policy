@@ -194,9 +194,14 @@ async fn each_login_gets_its_own_session_in_the_audit_trail() {
 
         host.call(bob_login("get_compensation", "login-1").args(jane(false)))
             .await;
+        let first = sessions("login-1");
         host.call(bob_login("send_email", "login-1").args(clean_email()))
             .await;
-        let first = sessions("login-1");
+        assert_eq!(
+            sessions("login-1 email"),
+            first,
+            "every call of one login carries its session"
+        );
         host.call(bob_login("get_compensation", "login-1").args(jane(false)))
             .await;
         assert_eq!(sessions("login-1 again"), first, "one login, one session");
