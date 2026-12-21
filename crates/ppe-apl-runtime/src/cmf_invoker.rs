@@ -71,7 +71,7 @@ use tokio::sync::Mutex;
 
 use praxis_policy_core::cmf::CmfHook;
 use praxis_policy_core::engine::PolicyEngine;
-use praxis_policy_core::extensions::MetadataOutcome;
+use praxis_policy_core::extensions::{MetadataOutcome, ResolvedSession};
 use praxis_policy_core::hooks::HookPhase;
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
@@ -153,6 +153,8 @@ where
     /// rather than a generic so a single invoker type works for memory /
     /// Redis / future-distributed stores without monomorphization churn.
     session_store: Arc<dyn SessionStore>,
+    /// The session as audit may record it. `None` when no session resolved.
+    resolved_session: Option<ResolvedSession>,
     /// Labels present in `extensions.security.labels` immediately after
     /// `SessionStore` hydration but before any plugins have run. Used
     /// by `persist_session` to diff against final labels and append only
@@ -194,15 +196,26 @@ where
         // (tier 1), identity-derived (tier 2), else none. Snapshotted before
         // hydration so the lookup is independent of the COW write
         // that hydration performs.
-        let hash_failed = |error: praxis_policy_core::crypto::CryptoError| {
+        let crypto_failed = |error: praxis_policy_core::crypto::CryptoError| {
             tracing::error!(alarm = "policy_crypto_failure", op = "session_id", %error);
             SessionStoreError::Backend("session id hashing failed".to_owned())
         };
-        let session_id: Option<String> = crate::session_resolver::resolve_session(&extensions)
-            .map_err(hash_failed)?
-            .map(|(sid, _src)| sid);
+        let resolved =
+            crate::session_resolver::resolve_session(&extensions).map_err(crypto_failed)?;
+        // What audit may record: an opaque digest of the key and its tier.
+        // The key itself stays inside this invoker.
+        let resolved_session = match &resolved {
+            Some((key, source)) => Some(ResolvedSession {
+                audit_id: crate::session_resolver::audit_id(key).map_err(crypto_failed)?,
+                source: *source,
+            }),
+            None => None,
+        };
+        let session_id: Option<String> = resolved.map(|(key, _source)| key);
         let session_owner = match session_id {
-            Some(_) => crate::session_resolver::session_owner(&extensions).map_err(hash_failed)?,
+            Some(_) => {
+                crate::session_resolver::session_owner(&extensions).map_err(crypto_failed)?
+            },
             None => None,
         };
 
@@ -231,6 +244,7 @@ where
             plan,
             session_id,
             session_owner,
+            resolved_session,
             session_store,
             initial_labels,
             project_structured_metadata: true,
@@ -238,6 +252,11 @@ where
             identities,
             written_fields: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The session this request resolved to, as audit may record it.
+    pub(crate) fn resolved_session(&self) -> Option<&ResolvedSession> {
+        self.resolved_session.as_ref()
     }
 
     /// Enable structured metadata projection only for phases containing PDPs.

@@ -52,6 +52,7 @@ praxis-policy = { workspace = true }
 praxis-policy-core = { workspace = true, features = ["crypto-rustcrypto"] }
 praxis-policy-plugin-pii-scanner = { workspace = true }
 praxis-policy-plugin-audit-logger = { workspace = true }
+praxis-policy-plugin-ocsf-audit = { workspace = true }
 
 # Optional so the default pass resolves none of them; `suite` turns them on.
 async-trait = { workspace = true, optional = true }

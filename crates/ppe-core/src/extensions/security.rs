@@ -26,6 +26,58 @@ pub enum SubjectType {
     System,
 }
 
+/// Which session-resolution tier produced the session.
+///
+/// Lets an audit trail or downstream code weigh the binding: a token claim
+/// names one login at the identity provider, an identity-derived session
+/// spans every login of the same identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSource {
+    /// Pre-resolved by an upstream plugin via `AgentExtension.session_id`.
+    /// Highest priority, as an authoritative decision.
+    Agent,
+    /// The subject's issuer-established session id, set by an identity
+    /// resolver from a signed claim. Strongest binding among derived tiers.
+    TokenClaim,
+    /// Derived from the identity triple. Stable across token refresh.
+    Identity,
+}
+
+impl SessionSource {
+    /// The tier's name, for logs and diagnostics. Matches the serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionSource::Agent => "agent",
+            SessionSource::TokenClaim => "token_claim",
+            SessionSource::Identity => "identity",
+        }
+    }
+}
+
+/// The session this engine resolved for the request, as audit may record it.
+///
+/// Carries an opaque id, never the session store key or the raw session
+/// value: `audit_id` is a one-way digest of the store key, stable for one
+/// session and distinct across sessions, so records join on it without
+/// exposing the key that addresses the session's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSession {
+    /// Opaque, stable id for the session. Hex SHA-256 of the store key under
+    /// a fixed domain prefix.
+    pub audit_id: String,
+    /// The tier the session came from.
+    pub source: SessionSource,
+}
+
+/// Lets a framework route handler publish `security.session`.
+///
+/// The APL route handler resolves the session and holds this capability, so
+/// the executor takes `security.session` from its returned extensions. Any
+/// other handler's value is dropped. Hosts must not grant it to plugins.
+#[doc(hidden)]
+pub const CAP_FRAMEWORK_PUBLISH_SESSION: &str = "__framework_publish_session";
+
 /// A credential's binding to a key its presenter proved it holds.
 ///
 /// Set by an identity resolver only after it has verified the proof, so its
@@ -408,6 +460,12 @@ pub struct SecurityExtension {
     /// Data policies keyed by data element name.
     #[serde(default)]
     pub data: HashMap<String, DataPolicy>,
+
+    /// The session this engine resolved for the request. Set only by the
+    /// framework route handler; the engine clears a host-supplied value at
+    /// entry, so the field always means what this engine resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<ResolvedSession>,
 }
 
 impl SecurityExtension {

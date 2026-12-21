@@ -422,6 +422,29 @@ impl Extensions {
         // plugin may not change.
     }
 
+    /// Set `security.session`. The executor calls this only for a framework
+    /// handler that holds `CAP_FRAMEWORK_PUBLISH_SESSION`; `merge_security`
+    /// never takes the field from a returned slot.
+    pub(crate) fn publish_session(&mut self, session: super::ResolvedSession) {
+        let mut security = self.security.as_deref().cloned().unwrap_or_default();
+        security.session = Some(session);
+        self.security = Some(Arc::new(security));
+    }
+
+    /// Drop any `security.session` the caller supplied, so the field only
+    /// ever holds what this engine resolved. Copies the slot only when a
+    /// session is present.
+    pub(crate) fn without_session(mut self) -> Self {
+        if let Some(security) = self.security.as_ref()
+            && security.session.is_some()
+        {
+            let mut security = (**security).clone();
+            security.session = None;
+            self.security = Some(Arc::new(security));
+        }
+        self
+    }
+
     /// Whether `modified` may write the `candidate_constraint` slot, given
     /// the plugin's `capabilities`.
     ///
@@ -611,7 +634,9 @@ impl Extensions {
     ///
     /// Every other field on the slot is Immutable in the tier model with
     /// `write_cap: None` — `subject`, `auth_method`, `client`, `caller_workload`,
-    /// `this_workload`, `classification`, `objects`, `data`. A labels token does
+    /// `this_workload`, `classification`, `objects`, `data`, `session`. The
+    /// executor publishes `session` separately, for the framework handler
+    /// only. A labels token does
     /// not reach them, so they are preserved from canonical state. Without this,
     /// `append_labels` alone would let a plugin rewrite the authenticated
     /// subject and the auth method it was authenticated by.

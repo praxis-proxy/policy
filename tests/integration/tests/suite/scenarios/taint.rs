@@ -155,6 +155,73 @@ async fn login_sessions(host: RefHost, split: bool) {
     }
 }
 
+#[tokio::test]
+async fn each_login_gets_its_own_session_in_the_audit_trail() {
+    each_pdp(|fixture| async move {
+        let path = std::env::temp_dir().join(format!(
+            "ppe-ocsf-{}-{}.ndjson",
+            std::process::id(),
+            fixture.name()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let host = RefHost::builder()
+            .start(&with_ocsf_sink(&with_sid_session(fixture), &path))
+            .await
+            .unwrap_or_else(|e| panic!("{} fixture fails to start: {e}", fixture.name()));
+
+        let mut read = 0;
+        let mut sessions = |label: &str| {
+            let all = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<&str> = all.lines().collect();
+            let fresh = lines.get(read..).unwrap_or_default().to_vec();
+            read = lines.len();
+            let ids: std::collections::BTreeSet<String> = fresh
+                .iter()
+                .filter_map(|line| {
+                    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+                    let id = record.pointer("/ai_agent/instance_uid")?.as_str()?;
+                    assert_eq!(
+                        record["unmapped"].get("cmf.security.session.source"),
+                        Some(&json!("token_claim")),
+                        "{label}: the session came from the sid claim"
+                    );
+                    Some(id.to_owned())
+                })
+                .collect();
+            assert_eq!(ids.len(), 1, "{label}: one session per call: {ids:?}");
+            ids.into_iter().next().unwrap_or_default()
+        };
+
+        host.call(bob_login("get_compensation", "login-1").args(jane(false)))
+            .await;
+        host.call(bob_login("send_email", "login-1").args(clean_email()))
+            .await;
+        let first = sessions("login-1");
+        host.call(bob_login("get_compensation", "login-1").args(jane(false)))
+            .await;
+        assert_eq!(sessions("login-1 again"), first, "one login, one session");
+        host.call(bob_login("get_compensation", "login-2").args(jane(false)))
+            .await;
+        let second = sessions("login-2");
+        assert_ne!(second, first, "a new login is a new session");
+        let _ = std::fs::remove_file(&path);
+    })
+    .await;
+}
+
+/// `yaml` with an OCSF audit sink that writes its records to `path`.
+fn with_ocsf_sink(yaml: &str, path: &std::path::Path) -> String {
+    let anchor = "\nglobal:\n";
+    assert!(yaml.contains(anchor), "no global section");
+    let sink = format!(
+        "\n  - name: ocsf-audit\n    kind: audit/ocsf\n    mode: audit\n    \
+         capabilities: [read_subject, read_agent, read_labels]\n    config:\n      \
+         chain: false\n      exporters:\n        - {{ kind: file, path: {} }}\n",
+        path.display()
+    );
+    yaml.replacen(anchor, &format!("{sink}{anchor}"), 1)
+}
+
 /// `tool` called by Bob with a user token from login `sid`.
 fn bob_login(tool: &str, sid: &str) -> Call {
     let mut claims = Persona::Bob.claims();

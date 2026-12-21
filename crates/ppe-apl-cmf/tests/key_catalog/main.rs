@@ -112,6 +112,8 @@ fn fully_populated() -> Extensions {
         // Host-only by design, asserted in `extensions_bridge`.
         objects: HashMap::new(),
         data: HashMap::new(),
+        // Audit metadata, not a policy attribute.
+        session: None,
     };
     let delegation = DelegationExtension {
         // Per-hop state stays on the typed chain and reaches no key.

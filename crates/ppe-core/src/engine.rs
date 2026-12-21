@@ -4266,6 +4266,9 @@ impl PolicyEngine {
         context_table: Option<PluginContextTable>,
         route_pin: Option<&crate::credential_plan::RoutePin>,
     ) -> (PipelineResult, BackgroundTasks) {
+        // `security.session` is what this engine resolved, never a caller's
+        // claim, so a value passed in does not survive entry.
+        let extensions = extensions.without_session();
         let mut context_table =
             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
         // Gated on the snapshot, not left to the revocation dispatch to find
@@ -4898,6 +4901,8 @@ impl PolicyEngine {
             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
         let executor = snapshot.executor.for_captured_invocation(provenance);
         self.warn_if_dispatch_has_no_boundary(&snapshot);
+        // As in `dispatch_with_route_pin`: only this engine sets the session.
+        let extensions = extensions.without_session();
         if entries.is_empty() {
             let boxed: Box<dyn PluginPayload> = Box::new(payload);
             return (
@@ -19494,5 +19499,69 @@ routes:
             vec!["model-a", "model-a", "model-a", "model-a"],
             "each entry point runs its hook's list"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
+mod host_session_tests {
+    //! `security.session` means what this engine resolved, so a value the
+    //! host passed in never survives entry, even where no plugin runs.
+
+    use super::*;
+    use crate::extensions::{ResolvedSession, SecurityExtension, SessionSource};
+
+    fn with_host_session() -> Extensions {
+        Extensions {
+            security: Some(Arc::new(SecurityExtension {
+                session: Some(ResolvedSession {
+                    audit_id: "host".to_owned(),
+                    source: SessionSource::Agent,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn payload() -> crate::cmf::MessagePayload {
+        crate::cmf::MessagePayload {
+            message: crate::cmf::Message::text(crate::cmf::enums::Role::User, "hi"),
+        }
+    }
+
+    fn session_of(result: &PipelineResult) -> Option<&ResolvedSession> {
+        result
+            .modified_extensions
+            .as_ref()?
+            .security
+            .as_ref()?
+            .session
+            .as_ref()
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_on_a_hook_with_no_plugins() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_by_name(
+                crate::cmf::constants::HOOK_CMF_TOOL_PRE_INVOKE,
+                Box::new(payload()),
+                with_host_session(),
+                None,
+            )
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_when_entries_are_dispatched_directly() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_entries::<crate::cmf::CmfHook>(&[], payload(), with_host_session(), None)
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
     }
 }

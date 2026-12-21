@@ -36,8 +36,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unchanged, and the field travels with subject access rather than behind
   `read_claims`.
   ([#217](https://github.com/praxis-proxy/policy/issues/217))
+- **Audit records the resolved session.** `SecurityExtension` gains `session`,
+  an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
+  or the raw session id) and the tier it came from. The APL route handler
+  publishes it on allows and denials alike; the executor takes it from no other
+  plugin and the engine clears a caller-supplied value at entry. A sink sees it
+  with subject or labels access. The OCSF reference sink fills
+  `ai_agent.instance_uid` from it when the agent sent no session id, and
+  records the tier at `unmapped["cmf.security.session.source"]`. Records from
+  a hook with no plugins, a route-resolution denial, an identity-stage denial,
+  a session-store load failure or a session-hashing failure carry no session.
 
 ### Changed
+
+- **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
+  serializes as `agent`, `token_claim` or `identity`. The old path,
+  `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
+  `SecurityExtension` gains a public field: struct literals need `session` or
+  `..Default::default()`.
 
 - **Session tier 1 reads `SubjectExtension::session_id`.** A `session_id` in the
   subject claims bag no longer selects the session, so a host identity resolver

@@ -1932,6 +1932,61 @@ mod tests {
         assert!(labels.iter().any(|v| v == "secret"));
     }
 
+    /// `full_ext()` with a resolved session, and the agent's session id
+    /// kept or dropped.
+    fn ext_with_session(agent_session: bool) -> Extensions {
+        use praxis_policy_core::extensions::{ResolvedSession, SessionSource};
+        let mut ext = full_ext();
+        let mut sec = (**ext.security.as_ref().unwrap()).clone();
+        sec.session = Some(ResolvedSession {
+            audit_id: "5e55".into(),
+            source: SessionSource::TokenClaim,
+        });
+        ext.security = Some(Arc::new(sec));
+        if !agent_session {
+            let mut agent = (**ext.agent.as_ref().unwrap()).clone();
+            agent.session_id = None;
+            ext.agent = Some(Arc::new(agent));
+        }
+        ext
+    }
+
+    #[test]
+    fn the_instance_uid_falls_back_to_the_resolved_session() {
+        let e = OcsfAuditEmitter::new(cfg(json!({ "chain": false }))).unwrap();
+        let ev = e.build(
+            &tool_payload(),
+            &ext_with_session(false),
+            "2026-06-30T12:00:00.000Z",
+        );
+        assert_eq!(ev["ai_agent"]["instance_uid"], "5e55");
+        assert_eq!(ev["ai_agent"]["uid"], "agent-7");
+        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "token_claim");
+    }
+
+    #[test]
+    fn the_agents_session_id_wins_over_the_resolved_session() {
+        let e = OcsfAuditEmitter::new(cfg(json!({ "chain": false }))).unwrap();
+        let ev = e.build(
+            &tool_payload(),
+            &ext_with_session(true),
+            "2026-06-30T12:00:00.000Z",
+        );
+        assert_eq!(ev["ai_agent"]["instance_uid"], "sess-42");
+        // The tier still says how the engine keyed the session.
+        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "token_claim");
+    }
+
+    #[test]
+    fn a_resolved_session_alone_still_emits_the_ai_agent_block() {
+        let mut ext = ext_with_session(false);
+        ext.agent = None;
+        let e = OcsfAuditEmitter::new(cfg(json!({ "chain": false }))).unwrap();
+        let ev = e.build(&tool_payload(), &ext, "2026-06-30T12:00:00.000Z");
+        assert_eq!(ev["ai_agent"]["instance_uid"], "5e55");
+        assert!(ev["ai_agent"].get("uid").is_none_or(Value::is_null));
+    }
+
     #[test]
     fn mapped_objects_populate_from_extensions() {
         let e = OcsfAuditEmitter::new(cfg(json!({ "chain": false }))).unwrap();

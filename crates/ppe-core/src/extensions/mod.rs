@@ -89,7 +89,8 @@ pub use routing::{
     CandidateConstraintExtension, CredentialConstraintExtension, OnEmpty,
 };
 pub use security::{
-    ClientExtension, ClientTrustLevel, DataPolicy, KeyBinding, ObjectSecurityProfile,
-    RetentionPolicy, SecurityExtension, SubjectExtension, SubjectType, WorkloadIdentity,
+    CAP_FRAMEWORK_PUBLISH_SESSION, ClientExtension, ClientTrustLevel, DataPolicy, KeyBinding,
+    ObjectSecurityProfile, ResolvedSession, RetentionPolicy, SecurityExtension, SessionSource,
+    SubjectExtension, SubjectType, WorkloadIdentity,
 };
 pub use tiers::{AccessPolicy, Capability, MutabilityTier, SlotPolicy};

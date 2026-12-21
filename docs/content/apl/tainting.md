@@ -189,6 +189,30 @@ session-scoped history.
 A `subject` scope for taint that must survive a new session is tracked in
 [#217](https://github.com/praxis-proxy/policy/issues/217).
 
+### What audit records about the session
+
+Audit records name the session without exposing it. Each record the route
+handler decides on, allowed or denied, carries `security.session`:
+
+- `audit_id`: an opaque, stable id, the SHA-256 digest of the session store
+  key under a fixed prefix. Every record of one session carries the same id and
+  a new login gets a new one, so records join on it. It is neither the store
+  key nor the raw session id, and cannot be used to address session state.
+- `source`: the tier the session came from, `agent`, `token_claim` or
+  `identity`, which says how tightly the session is bound to one login.
+
+Only the engine sets the field. A value a host passes in is cleared at entry,
+and a plugin cannot write it. An audit sink sees it with subject or labels
+access. The OCSF reference sink uses it as `ai_agent.instance_uid` when the
+agent sent no session id of its own.
+
+Some records carry no session: those from a hook with no plugins, a request
+denied before a route resolved, a denial in the identity stage, a request
+denied because the session store could not be loaded, and one denied because
+the session id could not be hashed. The session is resolved after identity,
+inside the route handler, and published once the route decides, so these
+records end before it is published.
+
 ## Pipeline integration
 
 `taint` is an effect; reading labels is an attribute check (`security.labels

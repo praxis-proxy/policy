@@ -167,6 +167,10 @@ pub fn engine(session_stores: Vec<Arc<dyn SessionStoreFactory>>) -> Arc<PolicyEn
         praxis_policy_plugin_audit_logger::KIND,
         Box::new(praxis_policy_plugin_audit_logger::AuditLoggerFactory),
     );
+    engine.register_factory(
+        praxis_policy_plugin_ocsf_audit::KIND,
+        Box::new(praxis_policy_plugin_ocsf_audit::OcsfAuditFactory),
+    );
     engine
 }
 

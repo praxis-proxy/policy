@@ -254,18 +254,31 @@ pub fn build_event(
         );
     }
 
-    // --- ai_agent (field map: AgentExtension) -------------------------
+    // --- ai_agent (field map: AgentExtension, SecurityExtension.session)
+    // instance_uid is the agent's own session id when it sent one, else the
+    // session the engine resolved. That is an opaque digest, never the
+    // session store key, so records of one session join on it either way.
+    let resolved = ext.security.as_ref().and_then(|s| s.session.as_ref());
     if let Some(ag) = ext.agent.as_ref() {
+        let instance_uid = ag
+            .session_id
+            .as_deref()
+            .or_else(|| resolved.map(|r| r.audit_id.as_str()));
         ev.insert(
             "ai_agent".into(),
             json!({
                 "uid": ag.agent_id,
-                "instance_uid": ag.session_id,
+                "instance_uid": instance_uid,
                 // multi-agent lineage
                 "parent_uid": ag.parent_agent_id,
                 "conversation_uid": ag.conversation_id,
                 "turn": ag.turn,
             }),
+        );
+    } else if let Some(resolved) = resolved {
+        ev.insert(
+            "ai_agent".into(),
+            json!({ "instance_uid": resolved.audit_id }),
         );
     }
 
@@ -396,6 +409,15 @@ fn build_unmapped_gaps(ext: &Extensions) -> Value {
         && let Some(rid) = &req.request_id
     {
         g.insert("cmf.request.request_id".into(), json!(rid));
+    }
+
+    // gap 7: which tier the engine resolved the session from. OCSF has no
+    // member for it; ai_agent.instance_uid carries the session itself.
+    if let Some(session) = ext.security.as_ref().and_then(|s| s.session.as_ref()) {
+        g.insert(
+            "cmf.security.session.source".into(),
+            json!(session.source.as_str()),
+        );
     }
 
     Value::Object(g)
@@ -620,8 +642,9 @@ fn correlation_uid(ext: &Extensions) -> Option<&str> {
     // correlation_uid must be multi-event-stable, so it mirrors the run
     // id (AgentExtension.conversation_id), not request_id or
     // tool_call_id, which are per-event unique and correlate nothing.
-    // Session-grain grouping stays a join on ai_agent.instance_uid
-    // (session_id); the run is the primary forensic grain a SIEM keys on.
+    // Session-grain grouping stays a join on ai_agent.instance_uid (the
+    // agent's session_id, else the engine's resolved session audit id); the
+    // run is the primary forensic grain a SIEM keys on.
     ext.agent.as_ref()?.conversation_id.as_deref()
 }
 

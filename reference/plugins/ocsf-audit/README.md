@@ -35,10 +35,16 @@ conformance vectors.
   with no ruling: 3 Observed / 17 Logged.
 - **Mapped objects.** `actor` (subject, roles, groups), `ai_agent` and its
   lineage, `ai_model` and `message_context`, `delegation` with its chain,
-  `tool`, `api.request.uid` and `resource`.
+  `tool`, `api.request.uid` and `resource`. `ai_agent.instance_uid` is the
+  agent's session id when it sent one, else the engine's resolved session
+  (`security.session.audit_id`, an opaque digest, never the session store key),
+  so records of one session join on it. A resolved session alone still emits
+  `ai_agent`, with `instance_uid` only.
 - **`unmapped`.** Fields with no native OCSF home, under their source names:
   `cmf.completion.stop_reason`, `cmf.mcp`, `cmf.framework`,
-  `cmf.security.labels`, `cmf.workload_identity`, `cmf.request.request_id`.
+  `cmf.security.labels`, `cmf.workload_identity`, `cmf.request.request_id`,
+  and `cmf.security.session.source`, the tier the session was resolved from
+  (`agent`, `token_claim` or `identity`).
   And the decision facts: `aid.decision` (verdict, the ordered per-plugin
   steps with the full action vocabulary including `deny_ignored` and
   `aborted`, a flat `deny_ignored` flag), `aid.span`,

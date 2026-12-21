@@ -60,32 +60,10 @@
 use praxis_policy_core::crypto::{CryptoError, Sha256};
 use praxis_policy_core::extensions::Extensions;
 
-/// Which tier produced the session id. Useful for diagnostics / audit
-/// and to let downstream code branch on binding strength (e.g., only
-/// trust `token_claim`-derived sessions for the highest-stakes
-/// operations).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionSource {
-    /// Pre-resolved by an upstream plugin via `AgentExtension.session_id`.
-    /// Highest priority — represents an authoritative decision.
-    Agent,
-    /// The subject's issuer-established session id, set by an identity
-    /// resolver from a signed claim. Strongest binding among derived tiers.
-    TokenClaim,
-    /// Derived from the identity triple. Stable across token refresh.
-    Identity,
-}
-
-impl SessionSource {
-    /// The tier's name, for logs and diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionSource::Agent => "agent",
-            SessionSource::TokenClaim => "token_claim",
-            SessionSource::Identity => "identity",
-        }
-    }
-}
+/// Which tier produced the session id. Defined in `praxis_policy_core` so
+/// audit can carry it on `security.session`; re-exported here so this path
+/// still resolves.
+pub use praxis_policy_core::extensions::SessionSource;
 
 /// Domain tag hashed ahead of every session key. Bump it with any change to
 /// the encoding below.
@@ -115,6 +93,26 @@ fn session_key(source: SessionSource, fields: &[Option<&str>]) -> Result<String,
     for field in fields {
         hash_field(&mut hasher, *field)?;
     }
+    let digest = hasher.finalize()?;
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Domain prefix for [`audit_id`], so the digest cannot collide with another
+/// use of SHA-256 over a store key.
+const AUDIT_ID_DOMAIN: &[u8] = b"ppe/session-audit/v1";
+
+/// The opaque id audit records carry for a session: hex
+/// `sha256("ppe/session-audit/v1" || store_key)`.
+///
+/// One-way, so a record never exposes the key that addresses the session's
+/// state, and stable, so every record of one session carries the same id.
+///
+/// # Errors
+/// Returns an error if the selected SHA-256 provider cannot hash.
+pub(crate) fn audit_id(store_key: &str) -> Result<String, CryptoError> {
+    let mut hasher = Sha256::new()?;
+    hasher.update(AUDIT_ID_DOMAIN)?;
+    hasher.update(store_key.as_bytes())?;
     let digest = hasher.finalize()?;
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -265,6 +263,31 @@ mod tests {
         super::subject_scoped(subject, source, raw)
             .expect("selected SHA-256 backend is available")
             .expect("subject is present")
+    }
+
+    fn audit_id(key: &str) -> String {
+        super::audit_id(key).expect("selected SHA-256 backend is available")
+    }
+
+    #[test]
+    fn the_audit_id_is_a_domain_separated_digest_of_the_store_key() {
+        let key = subject_scoped(Some("alice"), "kc-login-1");
+        let id = audit_id(&key);
+        assert_eq!(id, audit_id(&key), "stable for one session");
+        assert_ne!(id, audit_id(&subject_scoped(Some("alice"), "kc-login-2")));
+        assert_ne!(id, key);
+        assert!(!id.contains(&key), "the store key is not a substring");
+        assert_eq!(id.len(), 64);
+        // Not a bare SHA-256 of the key: the domain prefix is in the input.
+        let mut bare = Sha256::new().unwrap();
+        bare.update(key.as_bytes()).unwrap();
+        let bare: String = bare
+            .finalize()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(id, bare);
     }
 
     fn extensions_with_security(sec: SecurityExtension) -> Extensions {

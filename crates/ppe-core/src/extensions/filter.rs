@@ -509,12 +509,23 @@ fn build_filtered_security(
         client: None,
         caller_workload: None,
         this_workload: None,
+        session: None,
     };
 
     // Labels — capability-gated
     let labels_policy = slot_policy(SlotName::SecurityLabels);
-    if has_read_access(&labels_policy, capabilities) {
+    let read_labels = has_read_access(&labels_policy, capabilities);
+    if read_labels {
         filtered.labels = security.labels.clone();
+    }
+
+    // The resolved session is audit metadata: an opaque id and its tier,
+    // never the store key. Like the subject's key binding it needs no read
+    // capability of its own. It travels with subject access, since it names
+    // the subject's session, or with labels access, since it is the session
+    // those labels accumulate in.
+    if read_labels || has_any_subject_capability(capabilities) {
+        filtered.session = security.session.clone();
     }
 
     // Subject — granular capability-gated. The slot appears iff any
@@ -1106,6 +1117,33 @@ mod tests {
         assert!(subject.permissions.is_empty());
         assert!(subject.teams.is_empty());
         assert!(subject.claims.is_empty());
+    }
+
+    #[test]
+    fn the_resolved_session_travels_with_subject_or_labels_access() {
+        let mut ext = make_full_extensions();
+        let mut sec = (**ext.security.as_ref().unwrap()).clone();
+        sec.session = Some(crate::extensions::ResolvedSession {
+            audit_id: "a1".to_owned(),
+            source: crate::extensions::SessionSource::TokenClaim,
+        });
+        ext.security = Some(Arc::new(sec));
+        let session = |caps: &[&str]| {
+            let caps: HashSet<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+            filter_extensions(&ext, &caps)
+                .security
+                .as_ref()
+                .and_then(|sec| sec.session.clone())
+        };
+        assert_eq!(session(&["read_subject"]).unwrap().audit_id, "a1");
+        assert_eq!(session(&["read_roles"]).unwrap().audit_id, "a1");
+        assert_eq!(session(&["read_labels"]).unwrap().audit_id, "a1");
+        assert_eq!(
+            session(&["read_agent"]),
+            None,
+            "no security access, no session"
+        );
+        assert_eq!(session(&[]), None);
     }
 
     #[test]
