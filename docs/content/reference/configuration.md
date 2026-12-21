@@ -494,10 +494,12 @@ replaces this for that type. Its `authentication:` stacks the same way, so
 policy runs. An HTTP request no `http:` route matches runs `global` alone and
 authenticates with `global.authentication`.
 
-A layer that cannot apply to an entity type with no routes, such as a field
-stage that type does not carry, is skipped for it with the
-`entity_catchall_skipped` alarm. A call of that type then runs no
-authorization policy.
+A layer that cannot apply to an entity type with no routes, such as a rule
+on a field that type does not carry, does not fail the load. The load raises
+the `entity_catchall_refused` alarm instead, and a call of that type that no
+route names is denied with `entity_policy_unavailable` (503). A deployment
+that never sends that type is unaffected. Fix the layer, or route every name
+of that type the host can send.
 
 `PolicyEngine::has_hooks_for` counts this for an entity type with a
 `global.defaults.<entity>` policy, at each hook it runs at, the same as for a

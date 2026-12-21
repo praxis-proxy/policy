@@ -57,6 +57,11 @@ pub const VIOLATION_UNREADABLE_REQUEST_PATH: &str = "unreadable_request_path";
 /// Stable, so a host can map it without matching on the reason text.
 pub const VIOLATION_RESOURCE_DOT_SEGMENT: &str = "resource_dot_segment";
 
+/// Violation code for a named entity no route matches, of a type the `global`
+/// and `global.defaults.<entity>` policy cannot apply to. Stable, so a host can
+/// map it without matching on the reason text.
+pub const VIOLATION_ENTITY_POLICY_UNAVAILABLE: &str = "entity_policy_unavailable";
+
 /// Violation code for a request an `assertions:` entry refused to forward
 /// because its source gave no value that can be sent. Stable, so a host can map
 /// it without matching on the reason text, and in the `auth.*` family beside
@@ -126,6 +131,14 @@ pub enum RouteResolutionError {
     /// snapshot.
     #[error("a credential_bind step has no plugin in the running configuration")]
     CredentialBindUnavailable,
+
+    /// No route matches the named entity, and the `global` and
+    /// `global.defaults.<entity>` policy it would run cannot apply to its type.
+    #[error(
+        "no route matches this entity, and the global policy for its entity type could not be \
+         loaded"
+    )]
+    EntityPolicyUnavailable,
 }
 
 impl RouteResolutionError {
@@ -133,7 +146,8 @@ impl RouteResolutionError {
     /// unreadable path, a resource dot segment or an unidentified request,
     /// because the request itself is malformed rather than forbidden and no
     /// rule was ever reached to forbid anything. `503` for a missing limiter or
-    /// checker, because the fault is the engine's state, not the request.
+    /// checker, or a catch-all policy that could not load, because the fault is
+    /// the engine's state, not the request.
     fn violation(self) -> crate::error::PluginViolation {
         match self {
             Self::UnreadablePath(cause) => crate::error::PluginViolation::new(
@@ -160,6 +174,15 @@ impl RouteResolutionError {
             .with_proto_error_code(503),
             Self::RevocationUnavailable => crate::revocation::unavailable(),
             Self::CredentialBindUnavailable => crate::credential_plan::unavailable(),
+            Self::EntityPolicyUnavailable => crate::error::PluginViolation::new(
+                VIOLATION_ENTITY_POLICY_UNAVAILABLE,
+                self.to_string(),
+            )
+            .with_details(std::collections::HashMap::from([(
+                DETAIL_HTTP_STATUS.to_owned(),
+                serde_json::json!(503),
+            )]))
+            .with_proto_error_code(503),
         }
     }
 }
@@ -1228,8 +1251,9 @@ impl RuntimeSnapshot {
 /// What a named entity no route matches runs at one hook.
 #[derive(Clone)]
 struct EntityCatchall {
-    /// The handler.
-    entry: crate::registry::HookEntry,
+    /// The handler, or `None` when the policy cannot apply to the entity type
+    /// and such a call is refused.
+    entry: Option<crate::registry::HookEntry>,
 
     /// Whether the handler stacks a `global.defaults.<entity>` layer, which
     /// runs nowhere else, so a host has to dispatch the entity's hooks for it.
@@ -4904,7 +4928,27 @@ impl PolicyEngine {
             handler,
         };
         let catchall = EntityCatchall {
-            entry,
+            entry: Some(entry),
+            entity_default,
+        };
+        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, catchall).is_some())
+    }
+
+    /// Refuse a named entity of `entity_type` that no route matches, at
+    /// `hook_name`, with [`VIOLATION_ENTITY_POLICY_UNAVAILABLE`]. For an
+    /// orchestrator that cannot build the catch-all
+    /// [`Self::annotate_entity_catchall`] would install, so such a call is
+    /// denied rather than run with no policy. A route for the name still wins.
+    /// `entity_default` and the return value are as for that method.
+    pub fn refuse_entity_catchall(
+        &self,
+        entity_type: impl Into<String>,
+        hook_name: impl Into<String>,
+        entity_default: bool,
+    ) -> bool {
+        let key = (entity_type.into(), hook_name.into());
+        let catchall = EntityCatchall {
+            entry: None,
             entity_default,
         };
         self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, catchall).is_some())
@@ -5412,12 +5456,19 @@ impl PolicyEngine {
             // A named entity no route claims runs `global` and its entity
             // default. Every route stacks both, so a route that matched but
             // annotated nothing for this hook has nothing the catch-all would add.
-            let candidate = candidate.or_else(|| {
-                snapshot
+            let candidate = match candidate {
+                Some(entry) => Some(entry),
+                None => match snapshot
                     .entity_catchalls
                     .get(&(et.to_owned(), hook_name.to_owned()))
-                    .map(|catchall| &catchall.entry)
-            });
+                {
+                    Some(EntityCatchall { entry: None, .. }) => {
+                        return Err(RouteResolutionError::EntityPolicyUnavailable);
+                    },
+                    Some(EntityCatchall { entry, .. }) => entry.as_ref(),
+                    None => None,
+                },
+            };
             if let Some(entry) = candidate {
                 return Ok((
                     RouteEntries::flat(vec![entry.clone()]),
@@ -6541,7 +6592,8 @@ impl PolicyEngine {
 
     /// Whether a named entity no route matches runs steps at `hook_name`:
     /// the catch-all that stacks `global` and `global.defaults.<entity>`
-    /// declares a step for that phase.
+    /// declares a step for that phase, or refuses the call because that policy
+    /// cannot apply to the entity type.
     ///
     /// Decide whether to dispatch an entity type's hooks at all from
     /// [`Self::has_hooks_for`]. It already counts a catch-all that stacks an

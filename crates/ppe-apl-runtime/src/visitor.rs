@@ -86,7 +86,7 @@ use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
 use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
-use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::engine::{PolicyEngine, VIOLATION_ENTITY_POLICY_UNAVAILABLE};
 use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
 use praxis_policy_core::identity::HOOK_IDENTITY_RESOLVE;
@@ -1249,9 +1249,10 @@ impl AplConfigVisitor {
     /// `global.defaults.<entity>`, stacked the way a `<entity>: "*"` route
     /// would stack them. A route, an explicit `*` included, still wins.
     ///
-    /// An entity type these layers cannot apply to is reported and skipped
-    /// rather than failing the load. Any route of that type would fail it, so
-    /// only a type with no routes gets here.
+    /// An entity type these layers cannot apply to is reported, and a call of
+    /// that type is refused, rather than failing the load: a deployment that
+    /// never sends that type still loads. Any route of that type would fail
+    /// the load, so only a type with no routes gets here.
     fn install_entity_catchalls(&self, mgr: &Arc<PolicyEngine>) {
         for entity_type in [ENTITY_TOOL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_LLM] {
             let (has_global, entity_default) = {
@@ -1276,13 +1277,20 @@ impl AplConfigVisitor {
                 .and_then(|parsed| self.visit_route_in(mgr, &yaml, &parsed, slot));
             if let Err(error) = installed {
                 tracing::warn!(
-                    alarm = "entity_catchall_skipped",
+                    alarm = "entity_catchall_refused",
                     entity_type,
                     %error,
                     "`global` and `global.defaults.{entity_type}` cannot apply to a \
-                     {entity_type} no route names, so such a call runs no authorization policy. \
-                     Fix the layer, or route every {entity_type} the host can send",
+                     {entity_type} no route names, so such a call is denied with \
+                     `{VIOLATION_ENTITY_POLICY_UNAVAILABLE}`. Fix the layer, or route every \
+                     {entity_type} the host can send",
                 );
+                for hook in hook_pair_for_entity(entity_type)
+                    .into_iter()
+                    .flat_map(<[_; 2]>::from)
+                {
+                    mgr.refuse_entity_catchall(entity_type, hook, entity_default);
+                }
             }
         }
     }
@@ -4277,6 +4285,58 @@ routes:
                 "{routes:?}"
             );
         }
+    }
+
+    /// A `global` layer that cannot apply to an entity type with no routes
+    /// still loads, and a call of that type is denied rather than run with no
+    /// policy. The types the layer fits keep running it.
+    #[tokio::test]
+    async fn an_entity_type_global_cannot_apply_to_is_refused() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    post_invocation:
+      - "result.ssn == 'x': deny"
+routes:
+  - tool: known
+"#,
+        )
+        .await;
+        assert!(
+            post_allows(&mgr, ENTITY_TOOL, "unrouted").await,
+            "a tool result may hold `ssn`"
+        );
+        for hook in [
+            super::HOOK_CMF_RESOURCE_PRE_FETCH,
+            super::HOOK_CMF_RESOURCE_POST_FETCH,
+        ] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    hook,
+                    payload(),
+                    named_request(super::ENTITY_RESOURCE, "file:///srv/readme"),
+                    None,
+                )
+                .await;
+            assert!(
+                !result.continue_processing,
+                "{hook}: an unrouted resource is refused"
+            );
+            let violation = result.violation.expect("a refusal carries a violation");
+            assert_eq!(
+                violation.code,
+                super::VIOLATION_ENTITY_POLICY_UNAVAILABLE,
+                "{hook}"
+            );
+            assert!(mgr.has_entity_catchall_for(hook), "{hook}");
+        }
+        assert!(
+            !mgr.has_hooks_for(super::HOOK_CMF_RESOURCE_PRE_FETCH),
+            "`global` alone still leaves the dispatch shape to the routes"
+        );
     }
 
     /// `global` response steps reach every entity family's catch-all, and an

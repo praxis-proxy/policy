@@ -50,18 +50,21 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other
   tool ungoverned. It now runs both, the way a route stacks them, and an
-  explicit `<entity>: "*"` route still replaces that. Its
-  `authentication:` stacks the same way, so a resolver in
-  `global.defaults.<entity>` authenticates the caller that policy checks. A policy that left a name
-  unrouted to keep it open now applies `global` to it.
-  `PolicyEngine::has_hooks_for` counts the new catch-all for an entity type
-  with a `global.defaults.<entity>` policy, so a host that dispatches from it
-  runs that default even when no route names the type. A catch-all with only
-  `global` is not counted, so a `global`-only policy still reports no entity
-  hook. The new `PolicyEngine::has_entity_catchall_for` reports the catch-all
-  at each hook, `global` included, so a host that dispatches an entity type
-  but buffers a response only where a post hook is wired can also judge an
-  unrouted name's response against `global` response rules.
+  explicit `<entity>: "*"` route still replaces that. Its `authentication:`
+  stacks the same way, so a resolver in `global.defaults.<entity>`
+  authenticates the caller that policy checks. A policy that left a name
+  unrouted to keep it open now applies `global` to it. When `global` cannot
+  apply to an entity type with no routes, such as a rule on a field that type
+  does not carry, the load raises `entity_catchall_refused` and such a call is
+  denied with `entity_policy_unavailable` (503) rather than run with no
+  policy. `PolicyEngine::has_hooks_for` counts the new catch-all for an entity
+  type with a `global.defaults.<entity>` policy, so a host that dispatches
+  from it runs that default even when no route names the type. A catch-all
+  with only `global` is not counted, so a `global`-only policy still reports
+  no entity hook. The new `PolicyEngine::has_entity_catchall_for` reports the
+  catch-all at each hook, `global` included, so a host that dispatches an
+  entity type but buffers a response only where a post hook is wired can also
+  judge an unrouted name's response against `global` response rules.
 
 ## [0.9.0] - 2026-12-17
 
