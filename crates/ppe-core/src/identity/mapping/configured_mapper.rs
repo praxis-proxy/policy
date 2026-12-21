@@ -68,7 +68,9 @@ impl ConfiguredClaimMap {
     /// nested path leaves its parent whole.
     fn claims_bag(&self, section: &CompiledRoleMap, claims: &ClaimMap) -> HashMap<String, Value> {
         let mut excluded: HashSet<&str> = self.profile.reserved_names.iter().copied().collect();
-        for (_, field) in section.fields() {
+        // The session id is read beside the bag rather than out of it, so a
+        // session claim stays an ordinary claim that `claims:` governs.
+        for (_, field) in section.fields().filter(|(name, _)| *name != "session_id") {
             for candidate in field.candidates() {
                 if let Some(name) = candidate.path().single_segment() {
                     excluded.insert(name);
@@ -409,6 +411,11 @@ impl ClaimMapper for ConfiguredClaimMap {
         let mut diag = Diagnostics::new("subject");
 
         let id = anchor(section, "id", claims, &mut diag, accept_any);
+        // Most tokens carry no session id, and its absence never declines, so a
+        // miss here is not worth a diagnostic.
+        let session_id = section
+            .field("session_id")
+            .and_then(|field| resolve_scalar(field, claims, |s| !s.is_empty()).0);
         let roles = collection(section, "roles", claims, &mut diag);
         let permissions = collection(section, "permissions", claims, &mut diag);
         let teams = collection(section, "teams", claims, &mut diag);
@@ -424,6 +431,7 @@ impl ClaimMapper for ConfiguredClaimMap {
             permissions: permissions.into_iter().collect(),
             teams: teams.into_iter().collect(),
             claims: self.claims_bag(section, claims),
+            session_id,
             ..Default::default()
         })
     }
@@ -550,6 +558,80 @@ mod tests {
     }
 
     use crate::trace_capture::capturing_body as capturing;
+
+    // ---- the session id ---------------------------------------------------
+
+    #[test]
+    fn a_session_id_takes_the_first_non_empty_string_and_never_declines() {
+        let map = mapper(json!({"subject": {"id": "sub", "session_id": ["session_id", "sid"]}}));
+        for (token, expected) in [
+            (json!({"sub": "alice", "sid": "kc-1"}), Some("kc-1")),
+            (
+                json!({"sub": "alice", "session_id": "s-1", "sid": "kc-1"}),
+                Some("s-1"),
+            ),
+            (
+                json!({"sub": "alice", "session_id": "", "sid": "kc-1"}),
+                Some("kc-1"),
+            ),
+            (json!({"sub": "alice", "session_id": 42, "sid": ""}), None),
+            (json!({"sub": "alice", "sid": {"nested": "x"}}), None),
+            (json!({"sub": "alice"}), None),
+        ] {
+            let subject = map
+                .map_subject(&claims(token.clone()))
+                .unwrap_or_else(|| panic!("{token}: a missing session id must not decline"));
+            assert_eq!(subject.session_id.as_deref(), expected, "{token}");
+        }
+    }
+
+    #[test]
+    fn a_token_without_a_session_id_reports_no_miss() {
+        let (subject, events) = capturing(|| {
+            mapper(json!({"subject": {"id": "sub", "session_id": "sid"}}))
+                .map_subject(&claims(json!({"sub": "alice"})))
+        });
+        assert!(subject.is_some(), "the subject still maps");
+        assert!(
+            events.matching("no candidate resolved").is_empty(),
+            "a missing session id is the common case, not a miss"
+        );
+    }
+
+    #[test]
+    fn a_session_id_path_leaves_its_claims_in_the_bag() {
+        let subject =
+            mapper(json!({"subject": {"id": "sub", "session_id": ["session_id", "sid"]}}))
+                .map_subject(&claims(
+                    json!({"sub": "alice", "sid": "kc-1", "session_id": "s-1"}),
+                ))
+                .expect("the subject maps");
+        assert_eq!(
+            subject.claims.get("sid"),
+            Some(&json!("kc-1")),
+            "sid stays a claim"
+        );
+        assert_eq!(
+            subject.claims.get("session_id"),
+            Some(&json!("s-1")),
+            "session_id stays a claim"
+        );
+    }
+
+    #[test]
+    fn excluding_the_session_claim_hides_it_but_still_names_the_session() {
+        let subject = mapper_with_claims(
+            json!({"subject": {"id": "sub", "session_id": "sid"}}),
+            json!({"exclude": ["sid"]}),
+        )
+        .map_subject(&claims(json!({"sub": "alice", "sid": "kc-1"})))
+        .expect("the subject maps");
+        assert!(
+            !subject.claims.contains_key("sid"),
+            "the exclusion hides sid"
+        );
+        assert_eq!(subject.session_id.as_deref(), Some("kc-1"));
+    }
 
     // ---- candidate resolution and merge -----------------------------------
 

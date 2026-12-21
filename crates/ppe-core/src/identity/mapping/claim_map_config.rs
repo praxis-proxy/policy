@@ -19,7 +19,11 @@ use serde_json::Value;
 use super::claim_path::ClaimPath;
 
 /// Fields a `subject` section may map.
-pub const SUBJECT_FIELDS: &[&str] = &["id", "permissions", "roles", "teams"];
+///
+/// `session_id` names the issuer-established session the subject authenticated
+/// in. It is optional by nature: a token without one falls back to a session
+/// derived from the identity, so it cannot take `on_missing: deny`.
+pub const SUBJECT_FIELDS: &[&str] = &["id", "permissions", "roles", "session_id", "teams"];
 
 /// Fields a `client` section may map.
 ///
@@ -46,7 +50,7 @@ pub const WORKLOAD_FIELDS: &[&str] = &["client_id", "selectors", "spiffe_id"];
 
 /// Fields whose destination holds one string, so the first candidate resolving
 /// to a string wins and `merge: union` is meaningless.
-const SCALAR_FIELDS: &[&str] = &["client_id", "client_name", "id", "spiffe_id"];
+const SCALAR_FIELDS: &[&str] = &["client_id", "client_name", "id", "session_id", "spiffe_id"];
 
 /// How a field combines its resolving candidates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +749,12 @@ fn compile_role(
                 "{qualified}: `paths` is empty, so nothing can resolve"
             ));
         }
+        if *interned == "session_id" && authored_field.on_missing == OnMissing::Deny {
+            return Err(format!(
+                "{qualified}: `on_missing: deny` does not apply; a token without a session id \
+                 falls back to a session derived from the identity"
+            ));
+        }
         // A field holding one value takes the first candidate resolving to a
         // string, so the three collection options cannot mean anything on it.
         // Rejecting beats ignoring: an ignored `array_only` would make the field
@@ -1405,7 +1415,8 @@ mod tests {
     fn scalar_fields_is_exactly_what_the_mapper_resolves_as_one_value() {
         // The mapper's scalar call sites, per role. Kept here rather than derived
         // so a change to either side has to be made deliberately in both.
-        const RESOLVED_AS_ONE_VALUE: &[&str] = &["id", "client_id", "client_name", "spiffe_id"];
+        const RESOLVED_AS_ONE_VALUE: &[&str] =
+            &["id", "session_id", "client_id", "client_name", "spiffe_id"];
 
         for name in RESOLVED_AS_ONE_VALUE {
             assert!(
@@ -1454,6 +1465,35 @@ mod tests {
 
     /// A misspelled section name is caught by the top level, which lists the
     /// sections a map may declare.
+    // ---- the session id ---------------------------------------------------
+
+    #[test]
+    fn only_a_subject_section_maps_a_session_id() {
+        compiled(json!({"subject": {"id": "sub", "session_id": ["session_id", "sid"]}}));
+        for section in ["client", "workload"] {
+            let err = compile_err(json!({section: {"session_id": "sid"}}));
+            assert!(
+                err.contains("unknown field `session_id`"),
+                "{section}: the session id belongs to the subject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_id_holds_one_value_and_cannot_deny() {
+        for (field, needle) in [
+            (json!({"paths": ["sid"], "merge": "union"}), "merge: union"),
+            (json!({"paths": ["sid"], "split": "whitespace"}), "split"),
+            (
+                json!({"paths": ["sid"], "on_missing": "deny"}),
+                "on_missing: deny",
+            ),
+        ] {
+            let err = compile_err(json!({"subject": {"id": "sub", "session_id": field}}));
+            assert!(err.contains(needle), "{field}: {err}");
+        }
+    }
+
     // ---- extending a preset ----------------------------------------------
 
     #[test]

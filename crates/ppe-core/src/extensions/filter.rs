@@ -562,19 +562,22 @@ fn build_filtered_security(
 
 /// Build a filtered `SubjectExtension` containing only accessible fields.
 ///
-/// Always includes id and type (base subject access). Individual
-/// sub-fields are only populated if the plugin holds the capability.
+/// Always includes id, type, key binding and session id (base subject
+/// access). Individual sub-fields are only populated if the plugin holds the
+/// capability.
 fn build_filtered_subject(
     subject: &SubjectExtension,
     capabilities: &HashSet<String>,
 ) -> SubjectExtension {
     SubjectExtension {
         // Always included with any subject access. The key binding says how
-        // this identity was authenticated, so it travels with the identity
-        // rather than behind a sub-capability.
+        // this identity was authenticated and the session id which login it
+        // authenticated in, so both travel with the identity rather than
+        // behind a sub-capability.
         id: subject.id.clone(),
         subject_type: subject.subject_type,
         key_binding: subject.key_binding.clone(),
+        session_id: subject.session_id.clone(),
         // Capability-gated sub-fields
         roles: if capabilities.contains(&cap_str(Capability::ReadRoles)) {
             subject.roles.clone()
@@ -796,6 +799,7 @@ mod tests {
             teams: ["engineering".to_owned()].into(),
             claims: [("iss".to_owned(), serde_json::json!("example.com"))].into(),
             key_binding: None,
+            session_id: Some("kc-login-1".into()),
         });
 
         let mut http = super::super::HttpExtension::default();
@@ -1102,6 +1106,37 @@ mod tests {
         assert!(subject.permissions.is_empty());
         assert!(subject.teams.is_empty());
         assert!(subject.claims.is_empty());
+    }
+
+    #[test]
+    fn the_session_id_travels_with_subject_access_not_behind_read_claims() {
+        let ext = make_full_extensions();
+        let caps: HashSet<String> = ["read_subject".to_owned()].into();
+        let filtered = filter_extensions(&ext, &caps);
+        let subject = filtered
+            .security
+            .as_ref()
+            .and_then(|sec| sec.subject.as_ref())
+            .expect("read_subject sees the subject");
+        assert_eq!(
+            subject.session_id.as_deref(),
+            Some("kc-login-1"),
+            "the session id is identity metadata, readable with subject access"
+        );
+        assert!(
+            subject.claims.is_empty(),
+            "the claims bag still needs read_claims"
+        );
+
+        let caps: HashSet<String> = ["read_labels".to_owned()].into();
+        let filtered = filter_extensions(&ext, &caps);
+        assert!(
+            filtered
+                .security
+                .as_ref()
+                .is_none_or(|sec| sec.subject.is_none()),
+            "without subject access the session id is withheld with the subject"
+        );
     }
 
     #[test]

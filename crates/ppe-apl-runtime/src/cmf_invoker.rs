@@ -140,11 +140,11 @@ where
     /// Pre-resolved per-route plugin lineup. Built (or fetched from a
     /// shared `DispatchCache`) at request start by the host.
     plan: Arc<RouteDispatchPlan>,
-    /// Session ID resolved at request start by the 4-tier
-    /// [`session_resolver::resolve_session`] (token claim → header →
-    /// identity-derived → none). `None` for fully-anonymous traffic
-    /// (no claim, no header, no subject id) — hydration + persistence
-    /// become no-ops in that case.
+    /// Session ID resolved at request start by
+    /// [`session_resolver::resolve_session`]: `agent.session_id` (tier 0),
+    /// then the subject's `session_id` (tier 1), then identity-derived
+    /// (tier 2), then none. `None` when no subject is present, so
+    /// hydration and persistence become no-ops.
     session_id: Option<String>,
     /// Owner of `session_id` (a hash of the subject), passed to the store
     /// so it can cap sessions per subject.
@@ -190,8 +190,8 @@ where
         plan: Arc<RouteDispatchPlan>,
         session_store: Arc<dyn SessionStore>,
     ) -> Result<Self, SessionStoreError> {
-        // Resolve session id via the 4-tier resolver (token claim →
-        // header → identity-derived → none). Snapshotted before
+        // Resolve the session id: agent (tier 0), subject `session_id`
+        // (tier 1), identity-derived (tier 2), else none. Snapshotted before
         // hydration so the lookup is independent of the COW write
         // that hydration performs.
         let hash_failed = |error: praxis_policy_core::crypto::CryptoError| {

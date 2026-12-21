@@ -91,6 +91,13 @@ pub struct SubjectExtension {
     /// presenter proved possession of it. See [`KeyBinding`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_binding: Option<KeyBinding>,
+
+    /// The issuer-established session this identity authenticated in, set by
+    /// an identity resolver from a signed claim. Session-scoped state, such as
+    /// session taint, is keyed by it when no host-supplied session id is
+    /// present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl SubjectExtension {
@@ -459,6 +466,7 @@ mod tests {
             teams: ["engineering".to_owned()].into(),
             claims: [("iss".to_owned(), serde_json::json!("auth.example.com"))].into(),
             key_binding: None,
+            session_id: None,
         };
         assert_eq!(subject.id.as_deref(), Some("alice"));
         assert_eq!(subject.subject_type, Some(SubjectType::User));

@@ -133,13 +133,71 @@ share taint: a label set while acting as one subject does not leak into another
 subject's decisions. With the Valkey store, labels survive a gateway restart, so
 a long-running session's information-flow history is not lost.
 
+### Where the session comes from
+
+A host-supplied session id (`agent.session_id`) ranks first. It is for a
+session the host or an issuer established, and it is bound to the subject. A
+host that passes in a client-asserted value, such as a request header, lets the
+client start a clean session and reset its own session taint.
+
+Without a host-supplied session id, the session is the subject's session id,
+or failing that one derived from the caller's identity. The `identity/jwt`
+resolver sets the subject's session id through its claim map, and every preset
+reads it from the `session_id` claim. To scope taint to an IdP login, map the
+claim the IdP signs its login session into. For Keycloak, that is `sid`:
+
+```yaml
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      role: user
+      claim_mapper: keycloak
+      claim_map:
+        subject:
+          session_id: sid
+      trusted_issuers:
+        - issuer: https://idp.example.com/realms/corp
+          audiences: [gateway]
+          algorithms: [RS256]
+          decoding_key:
+            kind: jwks_url
+            url: https://idp.example.com/realms/corp/protocol/openid-connect/certs
+
+global:
+  authentication: [jwt-user]
+```
+
+The `sid` is issuer-signed, so a client cannot pick it. Each new login gets a
+new `sid` and starts a clean session-scoped taint history; tokens refreshed
+within one login keep the same `sid` and share it. Nothing here survives
+re-login: a label set in one login is not visible to the next. The session id
+travels with the subject, so a plugin with subject access sees it. See
+[Identity and delegation](../guides/identity-delegation.md#taking-the-session-from-a-token-claim)
+for the field's rules.
+
+The introspection and API-key resolvers map `session_id` the same way, through
+`record_map`: `sid` from an introspection answer for opaque tokens, or a per-key
+directory field so separate automation jobs under one account keep separate
+taint histories. The session id comes only from data the engine verified or
+looked up itself (a signed token, the authorization server's answer, the
+operator's key directory), never from the request. Whoever controls that source
+decides session boundaries: a new login, or switching keys, starts a different
+session-scoped history.
+A `subject` scope for taint that must survive a new session is tracked in
+[#217](https://github.com/praxis-proxy/policy/issues/217).
+
 ## Pipeline integration
 
 `taint` is an effect; reading labels is an attribute check (`security.labels
 contains ...`) like any other predicate. The session store is a registered
 capability the runtime writes to after a tainting effect and reads from when
 building the attribute bag. Both operations happen inside PPE, so the untrusted
-model cannot forge the Session Taint history used for write-down enforcement.
+model cannot rewrite the Session Taint history used for write-down enforcement.
+Whoever controls the session id can still step around it by starting a new
+session, which is why the id must come from the host or the identity provider.
 
 ## Next
 

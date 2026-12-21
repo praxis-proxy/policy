@@ -204,3 +204,48 @@ async fn a_mapping_failure_names_the_slot_for_each_role() {
         );
     }
 }
+
+/// Two automation jobs under one account map a per-key field to the session
+/// id, so each keeps its own session-scoped taint history.
+#[tokio::test]
+async fn a_record_field_maps_to_the_session_id_and_separates_sessions() {
+    let file = RecordFile::write(&format!(
+        "keys:\n  - hash: \"{}\"\n    user: ci\n    job: nightly\n  - hash: \"{}\"\n    user: ci\n    job: release\n",
+        hash("sk-nightly"),
+        hash("sk-release")
+    ));
+    let mut config = file_config(file.path(), None);
+    config["record_map"]["subject"]["session_id"] = serde_json::json!("job");
+    let resolver = resolver(config).expect("the config builds");
+
+    let mut keys = Vec::new();
+    for (key, job) in [("sk-nightly", "nightly"), ("sk-release", "release")] {
+        let subject = resolve_with_header(&resolver, key)
+            .await
+            .modified_payload
+            .expect("the payload is modified")
+            .subject
+            .expect("the subject slot is filled");
+        assert_eq!(subject.id.as_deref(), Some("ci"));
+        assert_eq!(subject.session_id.as_deref(), Some(job));
+        let ext = praxis_policy_core::extensions::Extensions {
+            security: Some(std::sync::Arc::new(
+                praxis_policy_core::extensions::SecurityExtension {
+                    subject: Some(subject),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let (store_key, source) =
+            praxis_policy_apl_runtime::session_resolver::resolve_session(&ext)
+                .expect("hashing succeeds")
+                .expect("a session resolves");
+        assert_eq!(
+            source,
+            praxis_policy_apl_runtime::session_resolver::SessionSource::TokenClaim
+        );
+        keys.push(store_key);
+    }
+    assert_ne!(keys[0], keys[1], "one account, two jobs, two sessions");
+}

@@ -524,6 +524,46 @@ mod tests {
         assert_eq!(token.issuer.as_deref(), Some(ISSUER), "the issuer recorded");
     }
 
+    /// An opaque token carries no claims of its own, so the session comes
+    /// from the authorization server's answer.
+    #[tokio::test]
+    async fn the_record_map_takes_the_session_id_from_the_answer() {
+        let plugin = resolver(
+            json!({ "record_map": { "subject": { "id": "sub", "session_id": "sid" } } }),
+            json!({}),
+        );
+        let mut keys = Vec::new();
+        for sid in ["login-1", "login-2"] {
+            let transport = answering(&json!({ "active": true, "sub": "alice", "sid": sid }));
+            let result = resolve(
+                &plugin,
+                &presenting(Some(&format!("Bearer {OPAQUE}"))),
+                &transport,
+            )
+            .await;
+            let subject = resolved(&result).subject.clone().expect("a subject");
+            assert_eq!(subject.session_id.as_deref(), Some(sid));
+            let ext = praxis_policy_core::extensions::Extensions {
+                security: Some(Arc::new(
+                    praxis_policy_core::extensions::SecurityExtension {
+                        subject: Some(subject),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let (key, source) = praxis_policy_apl_runtime::session_resolver::resolve_session(&ext)
+                .expect("hashing succeeds")
+                .expect("a session resolves");
+            assert_eq!(
+                source,
+                praxis_policy_apl_runtime::session_resolver::SessionSource::TokenClaim
+            );
+            keys.push(key);
+        }
+        assert_ne!(keys[0], keys[1], "a new login is a new session");
+    }
+
     #[tokio::test]
     async fn the_client_role_fills_the_client_slot() {
         let transport = answering(&json!({ "active": true, "client_id": "agent-7" }));

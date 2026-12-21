@@ -1985,6 +1985,54 @@ at load rather than matching nothing, and a claim whose own name holds
 a dot is written with `\.`. A `role: caller_workload` resolver carries
 no claims bag and says so at load rather than ignoring the setting.
 
+### Taking the session from a token claim
+
+Session-scoped state, such as [Session Taint](../apl/tainting.md), is keyed by
+the subject's session id when the host supplies none. The claim map's
+`subject.session_id` field says which claim holds it, and every preset reads
+`session_id`. Keycloak, Okta and Auth0 sign the login session into the OIDC
+`sid` instead, so extend the preset:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    session_id: sid            # or [session_id, sid], first non-empty wins
+```
+
+The first candidate holding a non-empty string becomes the subject's session
+id. A token with none still resolves: the field stays empty and the session
+falls back to one derived from the identity. `session_id` holds one value, so
+`merge`, `split` and `on_missing: deny` are refused, and only the `subject`
+section accepts it. Mapping it leaves the claims bag alone: `sid` and
+`session_id` stay ordinary claims, so `claims: {exclude: [sid]}` hides
+`claim.sid` from policy without changing the session. The session id travels
+with the subject: a plugin that can read the subject sees it without
+`read_claims`.
+
+The field is not JWT-only. `oauth/introspection` and `identity/api_key` map it
+through `record_map`, which uses the same compiler. An introspection answer
+for an opaque token can carry the login's `sid`; an API-key record can carry a
+per-key field, so separate automation jobs under one account keep separate
+taint histories:
+
+<!-- validate: fragment -->
+```yaml
+record_map:
+  subject:
+    id: user
+    session_id: job            # one value per key in the directory
+```
+
+`session_id` is mapped only from data the engine verified or looked up itself:
+a signed token, the authorization server's answer, or the operator's key
+directory. Never from the request. Whoever controls that source decides where
+sessions begin and end: a new login, or switching to another key, starts a
+different session-scoped history.
+[#217](https://github.com/praxis-proxy/policy/issues/217) tracks a scope
+that follows the subject across sessions.
+
 ## Binding tokens to the caller's key (DPoP)
 
 The reference for `DPoP` (RFC 9449) in `identity/jwt`: settings, checks, the

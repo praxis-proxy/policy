@@ -3,6 +3,7 @@
   "claim_map": {
     "subject": {
       "id": "sub",
+      "session_id": "session_id",
       "permissions": {
         "paths": [
           {

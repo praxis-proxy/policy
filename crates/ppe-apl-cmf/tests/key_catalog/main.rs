@@ -92,6 +92,7 @@ fn fully_populated() -> Extensions {
             teams: HashSet::from(["eng".to_owned()]),
             claims: HashMap::from([("tenant".to_owned(), serde_json::json!("acme"))]),
             key_binding: Some(binding()),
+            session_id: None,
         }),
         client: Some(ClientExtension {
             client_id: "app".to_owned(),

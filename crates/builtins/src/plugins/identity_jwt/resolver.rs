@@ -3362,6 +3362,89 @@ mod tests {
         .expect("the inline map supplies the section the preset omits");
     }
 
+    #[tokio::test]
+    async fn every_preset_reads_the_session_id_claim() {
+        for name in presets::names() {
+            let resolver = user_resolver(json!({"claim_mapper": name}));
+            let subject = subject_for(
+                &resolver,
+                json!({"session_id": "from-token", "sid": "kc-login-1"}),
+            )
+            .await;
+            assert_eq!(
+                subject.session_id.as_deref(),
+                Some("from-token"),
+                "{name}: the default session claim is `session_id`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extended_preset_takes_the_session_from_sid() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({"sid": "kc-login-1", "session_id": "chosen-elsewhere"}),
+        )
+        .await;
+        assert_eq!(
+            subject.session_id.as_deref(),
+            Some("kc-login-1"),
+            "the mapped claim names the session, not a token `session_id`"
+        );
+        assert_eq!(
+            subject.claim_str("sid").as_deref(),
+            Some("kc-login-1"),
+            "`sid` stays an ordinary claim"
+        );
+        assert_eq!(
+            subject.claim_str("session_id").as_deref(),
+            Some("chosen-elsewhere"),
+            "`session_id` stays an ordinary claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn excluding_sid_hides_the_claim_but_keeps_the_session() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+            "claims": {"exclude": ["sid"]},
+        }));
+        let subject = subject_for(&resolver, json!({"sid": "kc-login-1"})).await;
+        assert_eq!(subject.session_id.as_deref(), Some("kc-login-1"));
+        assert!(
+            !subject.claims.contains_key("sid"),
+            "policy no longer sees sid"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_without_a_usable_session_claim_still_resolves() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        for extra in [json!({}), json!({"sid": ""}), json!({"sid": 42})] {
+            let subject = subject_for(&resolver, extra.clone()).await;
+            assert_eq!(subject.session_id, None, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_client_or_workload_section_refuses_a_session_id() {
+        for (role, section) in [("client", "client"), ("caller_workload", "workload")] {
+            let err = build_err(json!({
+                "role": role,
+                "claim_map": {section: {"session_id": "sid"}},
+            }));
+            assert!(err.contains("session_id"), "{role}: {err}");
+        }
+    }
+
     /// Omitting `audiences` used to disable `aud` checking, the same
     /// class as an empty algorithm list. `skip_audience_validation` is
     /// the explicit hatch: a token minted for another app is accepted.

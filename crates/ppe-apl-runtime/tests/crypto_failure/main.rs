@@ -341,8 +341,7 @@ mod tests {
             .subject
             .as_mut()
             .expect("subject fixture")
-            .claims
-            .insert("session_id".to_owned(), serde_json::json!(PRIVATE_SESSION));
+            .session_id = Some(PRIVATE_SESSION.to_owned());
         [
             ("agent", agent),
             ("token claim", claim),
