@@ -31,7 +31,8 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    ClientExtension, HttpExtension, MetaExtension, SubjectExtension, TokenRole,
+    ClientExtension, Credential, HttpExtension, MetaExtension, RawInboundToken, SubjectExtension,
+    TokenKind, TokenRole,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
@@ -115,6 +116,17 @@ impl HookHandler<IdentityHook> for ScriptedResolver {
         match outcome {
             "decline" => updated.mark_credential_declined(TokenRole::User),
             "decline-client" => updated.mark_credential_declined(TokenRole::Client),
+            "decline-custom" => updated.mark_credential_declined(custom_role()),
+            "custom-token" => updated.supply_inbound_token(
+                custom_role(),
+                RawInboundToken::new(
+                    "partner-token",
+                    Credential::Header {
+                        name: "x-partner-token".to_owned(),
+                    },
+                    TokenKind::Opaque,
+                ),
+            ),
             "client" => {
                 updated.client = Some(ClientExtension {
                     client_id: self.cfg.name.clone(),
@@ -232,6 +244,8 @@ fn config(entries: &str) -> String {
         ("token-review", "subject", ""),
         ("decliner", "decline", ""),
         ("partner-key", "decline-client", ""),
+        ("custom-refuser", "decline-custom", ""),
+        ("custom-supplier", "custom-token", ""),
         ("fallback", "subject", ""),
         ("client-key", "client", ""),
         ("erring-key", "error", "    on_error: ignore\n"),
@@ -608,6 +622,32 @@ async fn a_client_decline_in_a_when_do_step_is_not_excused_by_a_subject() {
         subject(&result).as_deref(),
         Some("fallback"),
         "without the header the step does not run"
+    );
+}
+
+#[tokio::test]
+async fn a_custom_role_decline_is_excused_by_a_resolver_that_supplies_its_token() {
+    let (mgr, ledger) = engine(
+        "      - custom-refuser
+      - custom-supplier
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[]).await;
+
+    assert_eq!(
+        denial(&result),
+        None,
+        "a supplied token for the custom role authenticates it after another resolver declined"
+    );
+    assert_eq!(ran(&ledger), ["custom-refuser", "custom-supplier"]);
+
+    let (mgr, _) = engine("      - custom-refuser\n      - fallback\n").await;
+    assert_eq!(
+        denial(&resolve(&mgr, &[]).await),
+        Some("auth.unrecognized_credential"),
+        "a subject does not excuse a custom role no resolver supplied"
     );
 }
 
@@ -1381,4 +1421,9 @@ async fn a_failed_override_is_retried_after_a_backoff() {
 
     resolve(&mgr, &keyed).await;
     assert_eq!(ran(&ledger), ["header-key"], "the built instance is kept");
+}
+
+/// The host-defined role the `decline-custom` and `custom-token` outcomes use.
+fn custom_role() -> TokenRole {
+    TokenRole::Custom("partner".to_owned())
 }

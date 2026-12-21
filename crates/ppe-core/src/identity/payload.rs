@@ -237,7 +237,9 @@ impl IdentityPayload {
     /// Record that the resolver for `role` did not recognize this credential's
     /// population. Another resolver for the same role may still resolve it;
     /// the executor denies when the chain finishes with that role's slot
-    /// empty, whatever other slots hold.
+    /// empty, whatever other slots hold. A custom role has no slot, so it
+    /// counts as resolved when another resolver stores its inbound token with
+    /// [`supply_inbound_token`](Self::supply_inbound_token).
     pub fn mark_credential_declined(&mut self, role: TokenRole) {
         if !self.declined_roles.contains(&role) {
             self.declined_roles.push(role);
@@ -259,14 +261,15 @@ impl IdentityPayload {
         std::mem::take(&mut self.declined_roles)
     }
 
-    /// Whether the slot `role` resolves into holds an identity. A role with
-    /// no slot never does.
+    /// Whether a resolver authenticated `role`: its slot holds an identity,
+    /// or, for a custom role, which has no slot, an inbound token is stored
+    /// for it.
     pub(crate) fn fills_role(&self, role: &TokenRole) -> bool {
         match role {
             TokenRole::User => self.subject.is_some(),
             TokenRole::Client => self.client.is_some(),
             TokenRole::CallerWorkload => self.caller_workload.is_some(),
-            TokenRole::Custom(_) => false,
+            TokenRole::Custom(_) => token(self.raw_credentials.as_ref(), role).is_some(),
         }
     }
 

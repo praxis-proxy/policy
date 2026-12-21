@@ -77,7 +77,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   working. A flat list whose resolvers for different slots share one header,
   so that either may authenticate, now denies; use a `first_applicable:`
   group. `IdentityPayload::mark_credential_declined` now takes the declining
-  resolver's `TokenRole`.
+  resolver's `TokenRole`. A host-defined `TokenRole::Custom` role has no slot,
+  so its decline is excused when another resolver stores that role's inbound
+  token with `supply_inbound_token`.
 - **A name no route matches runs `global`.** A tool, prompt, resource or model
   that no route named was allowed without `global.authorization` or its
   `global.defaults.<entity>`, so adding a route for one tool left every other
