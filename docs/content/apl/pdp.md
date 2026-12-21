@@ -92,6 +92,9 @@ literal package component: for `package graph["1.0.0"]`, use
 `data.graph["1.0.0"].allow`, rather than splitting the version at its dots.
 The bundled resolver does not expose regorus's `rand.intn` builtin, nor the
 `graph.reachable_paths` builtin, whose traversal the time budget cannot stop.
+A policy that calls a function the build does not provide denies, whatever
+`on_error` says. `numbers.range` and `numbers.range_step` return at most
+100000 elements; a longer range denies with `pdp.evaluation_budget_exceeded`.
 
 CEL is the lightest option for inline boolean policy:
 

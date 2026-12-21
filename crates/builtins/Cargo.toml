@@ -143,7 +143,7 @@ cel = ["_engine-apl-core", "_engine-apl-runtime", "_pdps", "dep:cel"]
 # Builds its review from CEL expressions over the bag, through the `cel`
 # module's activation, so it implies `cel`.
 kubernetes-sar = ["_engine-core", "_kubernetes", "cel"]
-opa = ["_engine-apl-core", "_engine-apl-runtime", "_pdps", "dep:regorus"]
+opa = ["_engine-apl-core", "_engine-apl-runtime", "_pdps", "dep:anyhow", "dep:regorus"]
 valkey = [
   "_engine-apl-runtime",
   "_session",
@@ -376,6 +376,8 @@ cel = { version = "0.16.1", optional = true, default-features = false, features 
 # it, which requires a newer Rust version than this workspace's 1.92 MSRV.
 # The resolver reads files itself and uses regorus's core engine API. This also
 # leaves the std-only `rand.intn` builtin unavailable to policies.
+# regorus extensions return `anyhow::Result`.
+anyhow = { version = "1.0.102", optional = true, default-features = false }
 regorus = { version = "0.15", optional = true, default-features = false, features = [
   "arc",
   "rvm",

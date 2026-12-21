@@ -227,6 +227,10 @@ impl OpaResolver {
         let decision_field = read_string(map, "decision_field")?.unwrap_or_else(|| "allow".into());
 
         let mut engine = Engine::new();
+        register_bounded_ranges(&mut engine).map_err(|e| BuildError::ModuleParse {
+            name: "numbers.range".to_owned(),
+            cause: e.to_string(),
+        })?;
         let mut policy_sources = HashSet::from([INLINE_MODULE_NAME.to_owned()]);
 
         // 1. Global modules — inline texts first, then files. Each gets a
@@ -500,6 +504,9 @@ enum EvalOutcome {
     /// A degenerate runtime outcome (eval error, non-decision value) whose
     /// disposition depends on `on_error`.
     OnError(String),
+    /// The policy called a function this build does not provide. Denies
+    /// whatever `on_error` says, as a compile error does.
+    FailClosed(String),
 }
 
 #[async_trait]
@@ -622,7 +629,15 @@ impl PdpResolver for OpaResolver {
                         EvalOutcome::Decision(PdpDecision::evaluation_budget_exceeded())
                     },
                     Err(e) => {
-                        EvalOutcome::OnError(eval_error_cause(&e.to_string(), &policy_sources))
+                        let message = e.to_string();
+                        if message.contains(UNKNOWN_FUNCTION) {
+                            EvalOutcome::FailClosed(unknown_function_cause(
+                                &message,
+                                &policy_sources,
+                            ))
+                        } else {
+                            EvalOutcome::OnError(eval_error_cause(&message, &policy_sources))
+                        }
                     },
                 }
             })
@@ -636,6 +651,7 @@ impl PdpResolver for OpaResolver {
         match outcome {
             Ok(EvalOutcome::Decision(decision)) => Ok(decision),
             Ok(EvalOutcome::OnError(cause)) => Ok(self.on_error_decision(cause)),
+            Ok(EvalOutcome::FailClosed(cause)) => Ok(self.compile_error_decision(cause)),
             Err(_) => Ok(self.compile_error_decision("OPA evaluation task panicked".to_owned())),
         }
     }
@@ -675,6 +691,94 @@ fn execution_timer(limit_ms: u64) -> ExecutionTimerConfig {
 /// A value-free cause for a regorus eval error: a fixed category plus the
 /// policy location when the error names one. The message itself is dropped
 /// because builtins quote their arguments, which can be payload values.
+/// regorus's error for a call to a function that is neither a policy rule, an
+/// extension nor a builtin compiled into this build.
+const UNKNOWN_FUNCTION: &str = "could not find function";
+
+/// The deny reason for a call to an unavailable function. Like
+/// [`eval_error_cause`], it keeps only a fixed category and the location.
+fn unknown_function_cause(message: &str, policy_sources: &HashSet<String>) -> String {
+    match policy_location(message, policy_sources) {
+        Some(at) => format!("OPA policy calls a function this build does not provide at {at}"),
+        None => "OPA policy calls a function this build does not provide".to_owned(),
+    }
+}
+
+/// The most elements `numbers.range` or `numbers.range_step` may produce.
+/// regorus builds a range in a native loop that the time budget does not
+/// interrupt, so a client-supplied bound could hold an evaluation slot for
+/// seconds. Matches CEL's default iteration budget.
+const MAX_RANGE_ELEMENTS: u64 = 100_000;
+
+/// Replace `numbers.range` and `numbers.range_step` with versions capped at
+/// [`MAX_RANGE_ELEMENTS`]. regorus looks up extensions before builtins, and
+/// every inline-module engine is cloned from the base engine, so this covers
+/// all of them.
+fn register_bounded_ranges(engine: &mut Engine) -> anyhow::Result<()> {
+    engine.add_extension(
+        "numbers.range".to_owned(),
+        2,
+        Box::new(|args: Vec<regorus::Value>| bounded_range("numbers.range", &args, 1)),
+    )?;
+    engine.add_extension(
+        "numbers.range_step".to_owned(),
+        3,
+        Box::new(|args: Vec<regorus::Value>| {
+            let step = range_operand("numbers.range_step", args.get(2))?;
+            if step <= 0 {
+                anyhow::bail!("numbers.range_step: step must be a positive integer");
+            }
+            bounded_range("numbers.range_step", &args, step)
+        }),
+    )
+}
+
+/// The integers from the first argument to the second, inclusive, `step`
+/// apart, counting down when the second is smaller. Past
+/// [`MAX_RANGE_ELEMENTS`] it fails with a [`regorus::LimitError`], which the
+/// resolver reports as an exceeded budget.
+fn bounded_range(name: &str, args: &[regorus::Value], step: i64) -> anyhow::Result<regorus::Value> {
+    let from = range_operand(name, args.first())?;
+    let to = range_operand(name, args.get(1))?;
+    let span = (i128::from(to) - i128::from(from)).unsigned_abs();
+    let count = span / u128::from(step.unsigned_abs()) + 1;
+    if count > u128::from(MAX_RANGE_ELEMENTS) {
+        return Err(range_limit());
+    }
+    let step = if to < from { -step } else { step };
+    let values = (0..count)
+        .map(|i| {
+            // `i < count <= MAX_RANGE_ELEMENTS` and every element lies between
+            // `from` and `to`, so neither conversion can fail.
+            let offset = i64::try_from(i).unwrap_or(i64::MAX);
+            regorus::Value::from(from + offset * step)
+        })
+        .collect::<Vec<_>>();
+    Ok(regorus::Value::from(values))
+}
+
+/// An integer range operand. One outside `i64` could only describe a range
+/// past the cap, or one too far from zero to build, so it fails as the cap
+/// does.
+fn range_operand(name: &str, value: Option<&regorus::Value>) -> anyhow::Result<i64> {
+    let number = value
+        .ok_or_else(|| anyhow::anyhow!("{name}: missing operand"))?
+        .as_number()?;
+    if !number.is_integer() {
+        anyhow::bail!("{name}: operand must be integer");
+    }
+    number.as_i64().ok_or_else(range_limit)
+}
+
+/// The error for a range past [`MAX_RANGE_ELEMENTS`].
+fn range_limit() -> anyhow::Error {
+    let element = std::mem::size_of::<regorus::Value>() as u64;
+    anyhow::Error::new(regorus::LimitError::MemoryLimitExceeded {
+        usage: MAX_RANGE_ELEMENTS.saturating_add(1).saturating_mul(element),
+        limit: MAX_RANGE_ELEMENTS.saturating_mul(element),
+    })
+}
+
 fn eval_error_cause(message: &str, policy_sources: &HashSet<String>) -> String {
     match policy_location(message, policy_sources) {
         Some(at) => format!("OPA eval error: policy runtime error at {at}"),
@@ -2102,6 +2206,87 @@ modules:
             "the evaluation stops near its budget, not after {:?}",
             started.elapsed()
         );
+    }
+
+    /// A builtin this build leaves out denies even under `on_error: allow`,
+    /// so a policy written for a build that had it cannot start allowing.
+    #[tokio::test]
+    async fn an_unavailable_builtin_denies_under_on_error_allow() {
+        let resolver = resolver(&[], OnError::Allow);
+        for call_expr in [
+            r#"count(graph.reachable_paths({"a": ["b"]}, ["a"])) > 0"#,
+            r#"http.send({"method": "get", "url": "http://example.com"})"#,
+            r#"rand.intn("seed", 1) == 0"#,
+        ] {
+            let inline = format!("package missing\nallow if {call_expr}\n");
+            let out = resolver
+                .evaluate(&call("data.missing.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            let Decision::Deny { reason, .. } = &out.decision else {
+                panic!("{call_expr} must deny under on_error: allow: {out:?}");
+            };
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("does not provide")),
+                "{call_expr}: {reason:?}"
+            );
+            assert!(!out.cacheable, "{call_expr}: an error deny is not cached");
+        }
+    }
+
+    /// `numbers.range` and `numbers.range_step` keep regorus's results, up
+    /// to the element cap.
+    #[tokio::test]
+    async fn bounded_ranges_match_the_builtins() {
+        let resolver = resolver(&[], OnError::Deny);
+        for expr in [
+            "numbers.range(1, 3) == [1, 2, 3]",
+            "numbers.range(3, 1) == [3, 2, 1]",
+            "numbers.range(-1, -1) == [-1]",
+            "numbers.range_step(0, 10, 5) == [0, 5, 10]",
+            "numbers.range_step(10, 0, 5) == [10, 5, 0]",
+            "numbers.range_step(0, 9, 4) == [0, 4, 8]",
+            "count(numbers.range(1, 100000)) == 100000",
+        ] {
+            let inline = format!("package ranges\nallow if {expr}\n");
+            let out = resolver
+                .evaluate(&call("data.ranges.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            assert_eq!(out.decision, Decision::Allow, "{expr}: {out:?}");
+        }
+    }
+
+    /// A range past the cap denies as an exceeded budget, whatever
+    /// `on_error` says, instead of building it in a loop the time budget
+    /// cannot stop.
+    #[tokio::test]
+    async fn a_range_past_the_cap_denies_under_on_error_allow() {
+        let resolver = resolver(&[], OnError::Allow);
+        for expr in [
+            "count(numbers.range(0, 100000)) > 0",
+            "count(numbers.range(0, 30000000)) > 0",
+            "count(numbers.range(0, 100000000000000000000)) > 0",
+            "count(numbers.range_step(0, 30000000, 2)) > 0",
+        ] {
+            let inline = format!("package ranges\nallow if {expr}\n");
+            let started = Instant::now();
+            let out = resolver
+                .evaluate(&call("data.ranges.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(
+                denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+                "{expr}: {out:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{expr} took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[tokio::test]

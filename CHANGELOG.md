@@ -37,8 +37,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `when:` condition errors, which denies. A policy that legitimately needs
   more must raise the limit on its `global.pdp` entry. The regorus `graph`
   builtins are no longer compiled in, since `graph.reachable_paths` runs to
-  completion without reading the time budget; a policy that calls them no
-  longer compiles and denies.
+  completion without reading the time budget. A call to a function the build
+  does not provide, such as `graph.reachable_paths`, `http.send` or
+  `rand.intn`, now denies whatever `on_error` says; under `on_error: allow` it
+  used to allow. `numbers.range` and `numbers.range_step` return at most
+  100000 elements, and a longer range denies as an exceeded budget instead of
+  being built in a loop the time budget does not stop.
 - **A failed delegation never grants.** A delegator registered with
   `on_error: ignore` handed back its input unchanged when it failed, and the
   runtime read that as a successful exchange: it set `delegation.granted` with
