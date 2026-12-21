@@ -17,6 +17,9 @@
 //   - a panic while evaluating (a custom function, say) → `PdpError`,
 //     regardless of `on_error`.
 //   - a `cel:` step with no `expr` string is a config bug → `PdpError`.
+//   - more comprehension iterations than the budget allows →
+//     `pdp.evaluation_budget_exceeded`, and every evaluation slot in use →
+//     `pdp.evaluation_capacity_exceeded`, both Deny regardless of `on_error`.
 //
 // A `when: { cel: "..." }` condition chooses whether steps run, so `false`
 // means "skip", not "deny". An error is returned as a `PdpError`, which denies
@@ -32,11 +35,13 @@
 // payload namespaces as type labels.
 
 use std::collections::HashMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use cel::parser::ExpressionReferences;
-use cel::{Context, DeclarationError, ExecutionError, Program, Value};
+use cel::{Context, DeclarationError, Env, ExecutionError, Program, RuntimeOptions, Value};
 
 use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
@@ -46,6 +51,7 @@ use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, P
 
 use crate::pdps::cel::activation::{bag_to_context, condition_to_context};
 use crate::pdps::cel::error::BuildError;
+use crate::pdps::limits::{EvaluationAlarms, EvaluationSlots, read_positive, read_positive_usize};
 use crate::pdps::stack;
 
 /// What to do when an expression errors at runtime (an undeclared
@@ -93,6 +99,12 @@ pub enum OnError {
 /// cap before it can balloon memory.
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
 
+/// Default cap on comprehension iterations (`all`, `exists`, `map`,
+/// `filter`, ...) in one evaluation, nested ones included. A policy that
+/// loops over client-supplied lists, such as tool arguments, spends at most
+/// this many.
+pub const DEFAULT_MAX_ITERATIONS: u64 = 100_000;
+
 /// A function-registration callback. The host calls
 /// [`CelResolver::with_functions`] with one of these and the resolver
 /// runs it against the `cel::Context` it builds for every evaluation
@@ -112,10 +124,18 @@ pub type CelFunctionSetup =
 ///
 /// Each evaluation runs on Tokio's blocking pool, so `evaluate` and
 /// `evaluate_structured` must be awaited inside a Tokio runtime and panic
-/// outside one. The caller is free to stop waiting, but an evaluation that has
-/// started runs to completion and its result is discarded.
+/// outside one. A caller that stops waiting stops the evaluation at its next
+/// comprehension iteration. Each evaluation spends at most
+/// [`DEFAULT_MAX_ITERATIONS`] iterations, and at most 64 run at once; both are
+/// configurable.
 pub struct CelResolver {
     dialect: PdpDialect,
+    /// The standard library, carrying the iteration budget every evaluation
+    /// runs under.
+    env: Arc<Env>,
+    /// Evaluations in progress, bounded so slow policy cannot fill the shared
+    /// blocking pool.
+    evaluation_slots: EvaluationSlots,
     on_error: OnError,
     /// Upper bound on cached compiled programs. `cache_full` rejects
     /// new entries past this; existing entries are never evicted (per
@@ -143,11 +163,31 @@ impl CelResolver {
     pub fn new() -> Self {
         Self {
             dialect: PdpDialect::Cel,
+            env: budget_env(DEFAULT_MAX_ITERATIONS),
+            evaluation_slots: EvaluationSlots::default(),
             on_error: OnError::Deny,
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             function_setups: Vec::new(),
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Cap the evaluations in progress at once (default 64). Past it, a step
+    /// denies with `pdp.evaluation_capacity_exceeded` and a condition errors,
+    /// whatever `on_error` says. An evaluation counts until it returns, even
+    /// after its caller gave up.
+    pub fn with_max_concurrent_evaluations(mut self, limit: NonZeroUsize) -> Self {
+        self.evaluation_slots = EvaluationSlots::new(limit);
+        self
+    }
+
+    /// Cap the comprehension iterations in one evaluation (default
+    /// [`DEFAULT_MAX_ITERATIONS`]). Past it, a step denies with
+    /// `pdp.evaluation_budget_exceeded` and a condition errors, whatever
+    /// `on_error` says.
+    pub fn with_max_iterations(mut self, limit: NonZeroU64) -> Self {
+        self.env = budget_env(limit.get());
+        self
     }
 
     /// Set the error-handling mode (default `Deny`).
@@ -244,8 +284,10 @@ impl CelResolver {
     /// Build a resolver from a unified-config block. Shape:
     ///
     /// ```yaml
-    /// kind: cel              # matched by the factory, not read here
-    /// on_error: deny         # optional; deny | allow, default deny
+    /// kind: cel                       # matched by the factory, not read here
+    /// on_error: deny                  # optional; deny | allow, default deny
+    /// max_iterations: 100000          # optional; comprehension iterations per evaluation
+    /// max_concurrent_evaluations: 64  # optional; evaluations in progress at once
     /// ```
     ///
     /// The actual policy predicate isn't on this block — it's inlined
@@ -266,9 +308,13 @@ impl CelResolver {
 
         // Reject unknown keys so a typo (`on_errr: deny`) fails loud at
         // load rather than being silently dropped and defaulting. `kind`
-        // is consumed by the visitor/factory but is present on the block;
-        // `on_error` is the only knob this resolver reads.
-        const KNOWN_KEYS: &[&str] = &["kind", "on_error"];
+        // is consumed by the visitor/factory but is present on the block.
+        const KNOWN_KEYS: &[&str] = &[
+            "kind",
+            "on_error",
+            "max_iterations",
+            "max_concurrent_evaluations",
+        ];
         for (key, _) in map {
             let Some(name) = key.as_str() else {
                 return Err(BuildError::ConfigShape(
@@ -292,7 +338,18 @@ impl CelResolver {
             },
         };
 
-        Ok(Self::new().with_on_error(on_error))
+        let mut resolver = Self::new().with_on_error(on_error);
+        if let Some(limit) =
+            read_positive(map, "max_iterations").map_err(BuildError::ConfigShape)?
+        {
+            resolver = resolver.with_max_iterations(limit);
+        }
+        if let Some(limit) = read_positive_usize(map, "max_concurrent_evaluations")
+            .map_err(BuildError::ConfigShape)?
+        {
+            resolver = resolver.with_max_concurrent_evaluations(limit);
+        }
+        Ok(resolver)
     }
 
     /// Get a compiled program for `expr` from the cache, compiling and
@@ -361,6 +418,9 @@ impl CelResolver {
     ///
     /// Compile errors do NOT come through here — see
     /// [`Self::compile_error_decision`].
+    ///
+    /// No error decision is cacheable: a cause may be transient, so the next
+    /// request evaluates again.
     fn on_error_decision(&self, cause: String) -> PdpDecision {
         match self.on_error {
             OnError::Allow => {
@@ -370,13 +430,13 @@ impl CelResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
-                    cacheable: true,
+                    cacheable: false,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
-                cacheable: true,
+                cacheable: false,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "cel".to_owned(),
@@ -397,7 +457,7 @@ impl CelResolver {
              Denying request regardless of on_error mode."
         );
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -412,7 +472,7 @@ impl CelResolver {
         tracing::error!("CEL function registration failed during evaluation; denying request");
         let cause = "CEL function registration failed".to_owned();
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "cel".to_owned(),
@@ -452,6 +512,9 @@ impl std::fmt::Display for GetOrCompileError {
 
 /// Why a compiled program gave no boolean result.
 enum ExecuteError {
+    /// The iteration budget ran out, or the caller gave up. `on_error` never
+    /// applies to it.
+    Budget,
     /// A host function failed to register. `on_error` never applies to it.
     Registration,
     /// An evaluation error or a non-boolean result, described without values.
@@ -461,6 +524,7 @@ enum ExecuteError {
 impl std::fmt::Display for ExecuteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Budget => f.write_str("CEL evaluation exceeded its budget"),
             Self::Registration => f.write_str("CEL function registration failed"),
             Self::Runtime(cause) => f.write_str(cause),
         }
@@ -532,14 +596,30 @@ impl PdpResolver for CelResolver {
         //    so the closure owns its inputs and they are dropped, like the
         //    activation built from them, with stack headroom. Cloning nested
         //    step args recurses as well.
+        //
+        //    The slot and the bounds move into the closure, so an evaluation
+        //    whose caller gave up keeps its slot until it stops.
+        let Some(slot) = self.evaluation_slots.try_acquire(self.dialect.key()) else {
+            return Ok(PdpDecision::evaluation_capacity_exceeded());
+        };
+        let (bounds, _stop_on_drop) = self.bounds();
         let structured = referenced_structured(&program, structured);
         let expr = expr.to_owned();
         let args = stack::guarded(|| call.args.clone());
         let bag = bag.clone();
         let function_setups = self.function_setups.clone();
         let evaluated = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             stack::guarded(move || {
-                Self::decide(&expr, &program, &bag, &args, &structured, &function_setups)
+                Self::decide(
+                    &expr,
+                    &program,
+                    &bag,
+                    &args,
+                    &structured,
+                    &function_setups,
+                    &bounds,
+                )
             })
         })
         .await;
@@ -582,14 +662,24 @@ impl PdpResolver for CelResolver {
         let program = self
             .get_or_compile(expr)
             .map_err(|e| PdpError::Dispatch(e.to_string()))?;
-        // Off the async worker, as a step is evaluated.
+        // Off the async worker and bounded, as a step is evaluated.
+        let slot = self
+            .evaluation_slots
+            .try_acquire(self.dialect.key())
+            .ok_or_else(|| {
+                PdpError::Dispatch(
+                    "CEL condition refused: too many evaluations in progress".to_owned(),
+                )
+            })?;
+        let (bounds, _stop_on_drop) = self.bounds();
         let structured = referenced_structured(&program, structured);
         let bag = bag.clone();
         let function_setups = self.function_setups.clone();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             stack::guarded(move || {
                 let ctx = condition_to_context(&bag, &structured);
-                Self::execute(&program, ctx, &bag, &structured, &function_setups)
+                Self::execute(&program, ctx, &bag, &structured, &function_setups, &bounds)
             })
         })
         .await
@@ -609,7 +699,39 @@ enum Evaluated {
     RegistrationFailed,
 }
 
+/// What bounds one evaluation: the env carrying the iteration budget, and a
+/// flag set once the caller stops waiting. The alarms and dialect report an
+/// evaluation past its budget.
+struct Bounds {
+    alarms: Arc<EvaluationAlarms>,
+    dialect: PdpDialect,
+    env: Arc<Env>,
+    stopped: Arc<AtomicBool>,
+}
+
+/// Sets the evaluation's stop flag when the awaiting future drops, whether it
+/// finished or its caller gave up.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 impl CelResolver {
+    /// Bounds for one evaluation, and the guard that stops it when dropped.
+    fn bounds(&self) -> (Bounds, StopOnDrop) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let bounds = Bounds {
+            alarms: self.evaluation_slots.alarms(),
+            dialect: self.dialect.clone(),
+            env: Arc::clone(&self.env),
+            stopped: Arc::clone(&stopped),
+        };
+        (bounds, StopOnDrop(stopped))
+    }
+
     /// Evaluate a compiled program on the current thread and map the result.
     fn decide(
         expr: &str,
@@ -618,9 +740,10 @@ impl CelResolver {
         args: &serde_yaml::Value,
         structured: &StructuredInput,
         function_setups: &[Arc<CelFunctionSetup>],
+        bounds: &Bounds,
     ) -> Evaluated {
         let ctx = bag_to_context(bag, args, structured);
-        match Self::execute(program, ctx, bag, structured, function_setups) {
+        match Self::execute(program, ctx, bag, structured, function_setups, bounds) {
             Ok(true) => Evaluated::Decision(PdpDecision {
                 cacheable: true,
                 decision: Decision::Allow,
@@ -643,6 +766,9 @@ impl CelResolver {
                     diagnostics,
                 })
             },
+            Err(ExecuteError::Budget) => {
+                Evaluated::Decision(PdpDecision::evaluation_budget_exceeded())
+            },
             Err(ExecuteError::Registration) => Evaluated::RegistrationFailed,
             Err(ExecuteError::Runtime(cause)) => Evaluated::RuntimeError(cause),
         }
@@ -651,7 +777,8 @@ impl CelResolver {
     /// Evaluate a compiled program in `ctx` to its boolean result, on the
     /// current thread. `bag` and `structured` are what `ctx` was built from,
     /// and only describe an error. `on_error` is not applied here: a step's
-    /// decision applies it, and a condition never does. Host functions
+    /// decision applies it, and a condition never does. An iteration-budget
+    /// overrun raises its alarm here, for a step and a condition alike. Host functions
     /// register in order, so a later one replaces an earlier one of the same
     /// name.
     fn execute(
@@ -660,13 +787,27 @@ impl CelResolver {
         bag: &AttributeBag,
         structured: &StructuredInput,
         function_setups: &[Arc<CelFunctionSetup>],
+        bounds: &Bounds,
     ) -> Result<bool, ExecuteError> {
         for setup in function_setups {
             setup(&mut ctx).map_err(|_error| ExecuteError::Registration)?;
         }
+        // The activation builds on the default env, which has no budget.
+        if let Context::Root { env, .. } = &mut ctx {
+            *env = Arc::clone(&bounds.env);
+        }
+        let mut ctx: Context<'_, '_> = ctx;
+        ctx.set_interrupt(&*bounds.stopped);
 
         match program.execute(&ctx) {
             Ok(Value::Bool(result)) => Ok(result),
+            Err(ExecutionError::IterationBudgetExceeded { .. }) => {
+                bounds.alarms.budget_exceeded(bounds.dialect.key());
+                Err(ExecuteError::Budget)
+            },
+            // The caller gave up, which is not an overrun: no alarm, and no
+            // one reads the decision.
+            Err(ExecutionError::Interrupted) => Err(ExecuteError::Budget),
             Ok(other) => Err(ExecuteError::Runtime(format!(
                 "CEL expression must return bool, got {}",
                 value_type(&other)
@@ -693,6 +834,13 @@ impl CelResolver {
             },
         }
     }
+}
+
+/// The standard library with an iteration budget of `max_iterations`.
+fn budget_env(max_iterations: u64) -> Arc<Env> {
+    let mut env = Env::stdlib();
+    env.set_options(RuntimeOptions::default().with_max_iterations(max_iterations));
+    Arc::new(env)
 }
 
 /// The expression text of a `when:` condition, whose args are the bare string.
@@ -886,7 +1034,11 @@ fn read_yaml_string(map: &serde_yaml::Mapping, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+
+    use praxis_policy_apl_core::route::{
+        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE,
+    };
 
     fn cel_call(expr: &str) -> PdpCall {
         let mut m = serde_yaml::Mapping::new();
@@ -1126,6 +1278,7 @@ mod tests {
             .unwrap();
         assert!(matches!(out.decision, Decision::Deny { .. }));
         assert_eq!(out.diagnostics, ["CEL function registration failed"]);
+        assert!(!out.cacheable, "a registration failure is not cached");
     }
 
     /// For non-stdlib names, a later `with_functions` callback can overwrite
@@ -1279,6 +1432,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.decision, Decision::Allow);
+    }
+
+    /// An error may be transient, so a decision cache must not keep serving its
+    /// fallback. An evaluated result stays cacheable.
+    #[tokio::test]
+    async fn error_decisions_are_not_cacheable() {
+        let bag = bag_with(&[("subject.id", "alice")]);
+        for on_error in [OnError::Allow, OnError::Deny] {
+            let r = CelResolver::new().with_on_error(on_error);
+            let runtime = r
+                .evaluate(&cel_call("nonexistent.field == 1"), &bag)
+                .await
+                .unwrap();
+            assert!(!runtime.cacheable, "{on_error:?}: runtime error fallback");
+            let compile = r.evaluate(&cel_call("1 +"), &bag).await.unwrap();
+            assert!(!compile.cacheable, "{on_error:?}: compile error deny");
+            let evaluated = r
+                .evaluate(&cel_call("subject.id == 'alice'"), &bag)
+                .await
+                .unwrap();
+            assert!(evaluated.cacheable, "{on_error:?}: evaluated allow");
+        }
+        let full = CelResolver::new()
+            .with_on_error(OnError::Allow)
+            .with_max_cache_entries(1);
+        let _ = full.evaluate(&cel_call("true"), &bag).await.unwrap();
+        let rejected = full.evaluate(&cel_call("false"), &bag).await.unwrap();
+        assert_eq!(rejected.decision, Decision::Allow, "cache-full fallback");
+        assert!(!rejected.cacheable, "cache-full fallback");
     }
 
     #[tokio::test]
@@ -2089,5 +2271,204 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(eval_error_category(&error, &refs), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_comprehension_past_the_iteration_budget_denies_under_on_error_allow() {
+        let out = CelResolver::new()
+            .with_on_error(OnError::Allow)
+            .evaluate_structured(
+                &cel_call("args.items.all(x, args.items.all(y, y == 1))"),
+                &AttributeBag::new(),
+                &items_input(1_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+            "a million iterations must exceed the default budget: {out:?}"
+        );
+        assert!(!out.cacheable, "a budget deny is not cached");
+    }
+
+    #[tokio::test]
+    async fn a_comprehension_within_a_configured_budget_evaluates() {
+        let yaml = serde_yaml::from_str("kind: cel\nmax_iterations: 2000000\n").unwrap();
+        let out = CelResolver::from_config(&yaml)
+            .unwrap()
+            .evaluate_structured(
+                &cel_call("args.items.all(x, args.items.all(y, y == 1))"),
+                &AttributeBag::new(),
+                &items_input(1_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    #[test]
+    fn a_condition_past_the_iteration_budget_errors() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        let resolver = CelResolver::new().with_max_iterations(NonZeroU64::new(2).unwrap());
+        let error = evaluate_condition(&resolver, "[1, 2, 3].all(x, x > 0)", &bag).unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+        assert!(
+            evaluate_condition(&resolver, "[1, 2].all(x, x > 0)", &bag).unwrap(),
+            "two iterations fit a budget of two"
+        );
+    }
+
+    #[test]
+    fn a_condition_past_the_iteration_budget_raises_the_budget_alarm() {
+        let bag = AttributeBag::new();
+        let resolver = CelResolver::new().with_max_iterations(NonZeroU64::new(2).unwrap());
+        let alarms = resolver.evaluation_slots.alarms();
+        evaluate_condition(&resolver, "[1, 2, 3].all(x, x > 0)", &bag).unwrap_err();
+        assert!(
+            !alarms.admit_budget_alarm(),
+            "the overrun already raised this interval's budget alarm"
+        );
+
+        let idle = CelResolver::new().evaluation_slots.alarms();
+        assert!(idle.admit_budget_alarm(), "no overrun, no alarm raised yet");
+    }
+
+    #[test]
+    fn from_config_rejects_a_zero_or_non_integer_limit() {
+        for yaml in [
+            "kind: cel\nmax_iterations: 0\n",
+            "kind: cel\nmax_iterations: lots\n",
+            "kind: cel\nmax_concurrent_evaluations: 0\n",
+            "kind: cel\nmax_concurrent_evaluations: -1\n",
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            assert!(
+                matches!(
+                    CelResolver::from_config(&value),
+                    Err(BuildError::ConfigShape(m)) if m.contains("positive integer")
+                ),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_evaluation_whose_caller_gave_up_holds_its_slot_until_it_stops() {
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate = Arc::clone(&release);
+        let resolver = CelResolver::new()
+            .with_on_error(OnError::Allow)
+            .with_max_concurrent_evaluations(NonZeroUsize::new(1).unwrap())
+            .with_functions(move |ctx| {
+                let gate = Arc::clone(&gate);
+                ctx.add_function("hold", move || -> bool {
+                    let (released, wake) = &*gate;
+                    let released = wake
+                        .wait_while(released.lock().unwrap(), |released| !*released)
+                        .unwrap();
+                    *released
+                })
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (timed_out, refused, condition, after_release) = runtime.block_on(async {
+            let bag = bag_with(&[("subject.id", "alice")]);
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                resolver.evaluate(&cel_call("hold()"), &bag),
+            )
+            .await
+            .is_err();
+            let refused = resolver.evaluate(&cel_call("true"), &bag).await.unwrap();
+            let condition = resolver
+                .evaluate_condition(&condition("true"), &bag, &StructuredInput::default())
+                .await;
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            let mut after_release = resolver.evaluate(&cel_call("true"), &bag).await.unwrap();
+            for _ in 0..200 {
+                if after_release.decision == Decision::Allow {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                after_release = resolver.evaluate(&cel_call("true"), &bag).await.unwrap();
+            }
+            (timed_out, refused, condition, after_release)
+        });
+        assert!(timed_out, "the held evaluation outlives its caller");
+        assert!(
+            denied_with(&refused, EVALUATION_CAPACITY_EXCEEDED_CODE),
+            "the abandoned evaluation still holds the only slot: {refused:?}"
+        );
+        assert!(!refused.cacheable, "a capacity deny is not cached");
+        assert!(
+            matches!(&condition, Err(PdpError::Dispatch(m)) if m.contains("too many")),
+            "a condition errors while the slot is held: {condition:?}"
+        );
+        assert_eq!(
+            after_release.decision,
+            Decision::Allow,
+            "the slot frees once the evaluation returns: {after_release:?}"
+        );
+    }
+
+    #[test]
+    fn an_evaluation_stops_when_its_caller_gives_up() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let resolver = CelResolver::new()
+            .with_max_iterations(NonZeroU64::MAX)
+            .with_functions(move |ctx| {
+                let counter = Arc::clone(&counter);
+                ctx.add_function("tick", move |_y: i64| -> bool {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+            })
+            .unwrap();
+        let structured = items_input(20_000);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (timed_out, after_timeout, later) = runtime.block_on(async {
+            let call = cel_call("args.items.all(x, args.items.all(y, tick(y)))");
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                resolver.evaluate_structured(&call, &AttributeBag::new(), &structured),
+            )
+            .await
+            .is_err();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let after_timeout = ticks.load(Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            (timed_out, after_timeout, ticks.load(Ordering::Relaxed))
+        });
+        runtime.shutdown_background();
+        assert!(timed_out, "the caller must give up first");
+        assert_eq!(
+            later,
+            after_timeout,
+            "the evaluation ran {} more iterations after its caller gave up",
+            later - after_timeout
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// Structured `args` holding `{"items": [1, 1, ...]}` with `len` items.
+    fn items_input(len: usize) -> StructuredInput {
+        let items = vec![serde_json::json!(1); len];
+        StructuredInput::new(None, Some(Arc::new(serde_json::json!({ "items": items }))))
+    }
+
+    fn denied_with(out: &PdpDecision, code: &str) -> bool {
+        matches!(&out.decision, Decision::Deny { rule_source, .. } if rule_source == code)
     }
 }

@@ -19,6 +19,30 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join
+  over a client-supplied array had no iteration or time budget, and when the
+  step's 30 second timeout fired, the evaluation kept its blocking thread
+  until it finished, so repeated requests could fill the shared blocking
+  pool. CEL now stops at `max_iterations` (default 100000) comprehension
+  iterations, or at its next iteration once its caller gives up. OPA stops at
+  `max_evaluation_ms` (default 250). Each decision point runs at most
+  `max_concurrent_evaluations` (default 64) evaluations at once, counting
+  those whose caller gave up. The slots are shared by every caller of the
+  decision point, so a per-subject rate limit is what keeps one caller from
+  holding them all. A refusal logs alarm `pdp_evaluation_capacity_exceeded`
+  and an overrun `pdp_evaluation_budget_exceeded`, each with its `dialect`,
+  at most once a minute per decision point. Past a budget the step denies with
+  `pdp.evaluation_budget_exceeded`, and past the cap at once with
+  `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
+  `when:` condition errors, which denies. A policy that legitimately needs
+  more must raise the limit on its `global.pdp` entry. The regorus `graph`
+  builtins are no longer compiled in, since `graph.reachable_paths` runs to
+  completion without reading the time budget. A call to a function the build
+  does not provide, such as `graph.reachable_paths`, `http.send` or
+  `rand.intn`, now denies whatever `on_error` says; under `on_error: allow` it
+  used to allow. `numbers.range` and `numbers.range_step` return at most
+  100000 elements, and a longer range denies as an exceeded budget instead of
+  being built in a loop the time budget does not stop.
 - **A failed delegation never grants.** A delegator registered with
   `on_error: ignore` handed back its input unchanged when it failed, and the
   runtime read that as a successful exchange: it set `delegation.granted` with
@@ -180,6 +204,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   set a value the factory refuses. An unknown `on_error` now fails the load
   instead of being dropped. The docs now say that `disable`
   lasts until reload. Adds `PolicyEngine::validate_route_override`.
+- **CEL and OPA no longer cache an error decision.** With a `cache:` block,
+  the allow that `on_error: allow` gives on an evaluation error was stored
+  and served for `ttl_seconds`, so one transient error (a full CEL compile
+  cache, a failing host function, a Rego time builtin) admitted every later
+  identical request without evaluating it. No decision produced by an error
+  is cached now, under either `on_error`, including the compile error and
+  CEL function registration denies. A runtime error on the current request
+  still follows `on_error`, while a CEL compile or function-registration
+  failure and an OPA compile failure deny whatever `on_error` says, as
+  before. The next request evaluates again.
+- **The quota plugin refuses a `mode` or `on_error` that cannot enforce.**
+  `quota/limitador` loaded with `mode: audit`, `transform`,
+  `fire_and_forget` or `concurrent`, where an over-budget deny was dropped,
+  and with a plugin `on_error: ignore` or `disable`, where a failed check let
+  the request on. It now requires `mode: sequential` and `on_error: fail`,
+  the defaults, as `ratelimit/limitador` does, including in a route
+  `plugins:` override. The quota's own `config.on_error` (`deny` or `allow`)
+  is unchanged.
 
 ## [0.9.0] - 2026-12-17
 

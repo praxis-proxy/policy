@@ -39,7 +39,7 @@ use praxis_policy_core::cmf::constants::{HOOK_CMF_LLM_INPUT, HOOK_CMF_LLM_OUTPUT
 use praxis_policy_core::error::PluginError;
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::TypedHandlerAdapter;
-use praxis_policy_core::plugin::PluginConfig;
+use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use praxis_policy_core::registry::AnyHookHandler;
 
 use super::handlers::{Quota, QuotaCheck, QuotaReport};
@@ -54,6 +54,7 @@ pub struct QuotaFactory;
 
 impl PluginFactory for QuotaFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        check_dispatch(config)?;
         let core = Arc::new(Quota::new(config.clone())?);
 
         let check: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(
@@ -68,6 +69,29 @@ impl PluginFactory for QuotaFactory {
             handlers: vec![(HOOK_CMF_LLM_INPUT, check), (HOOK_CMF_LLM_OUTPUT, report)],
         })
     }
+}
+
+/// Refuse a `mode` or `on_error` that would admit a request the quota refused
+/// or could not check, as the rate limiter does.
+fn check_dispatch(config: &PluginConfig) -> Result<(), Box<PluginError>> {
+    let refusal = if config.on_error != OnError::Fail {
+        format!(
+            "`on_error: {}` would admit a request the quota could not check; remove it or set \
+             `on_error: fail`",
+            config.on_error
+        )
+    } else if config.mode != PluginMode::Sequential {
+        format!(
+            "`mode: {}` cannot enforce a quota; remove it or set `mode: sequential`",
+            config.mode
+        )
+    } else {
+        return Ok(());
+    };
+    Err(PluginError::Config {
+        message: format!("plugin '{}' (quota): {refusal}", config.name),
+    }
+    .boxed())
 }
 
 #[cfg(test)]
@@ -142,5 +166,42 @@ mod tests {
             .err()
             .expect("no config block must not build");
         assert!(matches!(*err, PluginError::Config { .. }));
+    }
+
+    /// Only `mode: sequential` acts on an over-budget deny, and only
+    /// `on_error: fail` denies when the check itself fails, so any other value
+    /// would admit a request the quota refused or could not check.
+    #[test]
+    fn a_mode_or_on_error_that_cannot_enforce_fails_the_factory() {
+        for mode in [
+            PluginMode::Audit,
+            PluginMode::Transform,
+            PluginMode::FireAndForget,
+            PluginMode::Concurrent,
+            PluginMode::Disabled,
+        ] {
+            let mut c = cfg(valid_config());
+            c.mode = mode;
+            let err = QuotaFactory
+                .create(&c)
+                .err()
+                .expect("a non-sequential mode must not build");
+            assert!(
+                err.to_string().contains(&format!("`mode: {mode}`")),
+                "{mode}: {err}"
+            );
+        }
+        for on_error in [OnError::Ignore, OnError::Disable] {
+            let mut c = cfg(valid_config());
+            c.on_error = on_error;
+            let err = QuotaFactory
+                .create(&c)
+                .err()
+                .expect("a lenient on_error must not build");
+            assert!(
+                err.to_string().contains(&format!("`on_error: {on_error}`")),
+                "{on_error}: {err}"
+            );
+        }
     }
 }

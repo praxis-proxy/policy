@@ -45,19 +45,25 @@
 // error routes through `on_error` (default `Deny`); a Rego parse error, an
 // inline/global package collision, and a cache-full rejection always deny
 // regardless of `on_error` (a compile-time or resource condition must never
-// fail open).
+// fail open). So do an evaluation past its time budget
+// (`pdp.evaluation_budget_exceeded`) and a step refused because every
+// evaluation slot is in use (`pdp.evaluation_capacity_exceeded`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, Once, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use regorus::Engine;
+use regorus::utils::limits::{ExecutionTimerConfig, TimeSource, set_time_source};
 
 use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
 
+use crate::pdps::limits::{EvaluationSlots, read_positive, read_positive_usize};
 use crate::pdps::opa::decision::{Mapped, map_query_result};
 use crate::pdps::opa::error::BuildError;
 use crate::pdps::opa::input::build_rego_input;
@@ -88,6 +94,19 @@ pub enum OnError {
 /// and small enough that a templating bug trips the cap before it balloons
 /// memory. Mirrors the `cel` module's cache cap.
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
+
+/// Default wall-clock budget for one evaluation, in milliseconds. Rego that
+/// joins or iterates over client-supplied arrays stops here, well inside the
+/// engine's 30 second PDP timeout. An authorization decision normally takes
+/// microseconds, and the budget also bounds how long one caller can hold an
+/// evaluation slot every caller shares.
+pub const DEFAULT_MAX_EVALUATION_MS: u64 = 250;
+
+/// Interpreter work units between clock reads.
+const CLOCK_CHECK_INTERVAL: NonZeroU32 = match NonZeroU32::new(16) {
+    Some(interval) => interval,
+    None => NonZeroU32::MIN,
+};
 
 /// Virtual filename regorus uses for the query's inline module. Distinct from
 /// the `global-<n>.rego` names global modules load under, so an inline module
@@ -120,6 +139,11 @@ pub struct OpaResolver {
     max_cache_entries: usize,
     /// Per-rule metadata dependencies across configured global modules.
     metadata_dependencies: MetadataDependencies,
+    /// Evaluations in progress, bounded so slow policy cannot fill the shared
+    /// blocking pool.
+    evaluation_slots: EvaluationSlots,
+    /// Wall-clock budget applied to every evaluation.
+    execution_timer: ExecutionTimerConfig,
 }
 
 impl OpaResolver {
@@ -145,6 +169,8 @@ impl OpaResolver {
     ///                           # default 1024. 0 disables inline modules (a
     ///                           # step carrying one denies); global-module
     ///                           # steps are unaffected.
+    /// max_evaluation_ms: 250    # optional; wall-clock budget per evaluation
+    /// max_concurrent_evaluations: 64  # optional; evaluations in progress at once
     /// ```
     ///
     /// Global modules and data are parsed/loaded here, once. A Rego parse error
@@ -172,6 +198,8 @@ impl OpaResolver {
             "data",
             "data_files",
             "max_cache_entries",
+            "max_evaluation_ms",
+            "max_concurrent_evaluations",
         ];
         for (key, _) in map {
             let Some(name) = key.as_str() else {
@@ -199,6 +227,10 @@ impl OpaResolver {
         let decision_field = read_string(map, "decision_field")?.unwrap_or_else(|| "allow".into());
 
         let mut engine = Engine::new();
+        register_bounded_ranges(&mut engine).map_err(|e| BuildError::ModuleParse {
+            name: "numbers.range".to_owned(),
+            cause: e.to_string(),
+        })?;
         let mut policy_sources = HashSet::from([INLINE_MODULE_NAME.to_owned()]);
 
         // 1. Global modules — inline texts first, then files. Each gets a
@@ -261,6 +293,13 @@ impl OpaResolver {
         }
 
         let metadata_dependencies = MetadataDependencies::from_engine(&mut engine);
+        let max_evaluation_ms = read_positive(map, "max_evaluation_ms")
+            .map_err(BuildError::ConfigShape)?
+            .map_or(DEFAULT_MAX_EVALUATION_MS, NonZeroU64::get);
+        let evaluation_slots = read_positive_usize(map, "max_concurrent_evaluations")
+            .map_err(BuildError::ConfigShape)?
+            .map_or_else(EvaluationSlots::default, EvaluationSlots::new);
+        install_clock();
 
         Ok(Self {
             dialect: PdpDialect::Opa,
@@ -273,7 +312,27 @@ impl OpaResolver {
             max_cache_entries: read_usize(map, "max_cache_entries")?
                 .unwrap_or(DEFAULT_MAX_CACHE_ENTRIES),
             metadata_dependencies,
+            evaluation_slots,
+            execution_timer: execution_timer(max_evaluation_ms),
         })
+    }
+
+    /// Cap the evaluations in progress at once (default 64). Equivalent to the
+    /// `max_concurrent_evaluations` config key. Past it, a step denies with
+    /// `pdp.evaluation_capacity_exceeded`, whatever `on_error` says. An
+    /// evaluation counts until it returns, even after its caller gave up.
+    pub fn with_max_concurrent_evaluations(mut self, limit: NonZeroUsize) -> Self {
+        self.evaluation_slots = EvaluationSlots::new(limit);
+        self
+    }
+
+    /// Set the wall-clock budget of one evaluation in milliseconds (default
+    /// [`DEFAULT_MAX_EVALUATION_MS`]). Equivalent to the `max_evaluation_ms`
+    /// config key. Past it, a step denies with `pdp.evaluation_budget_exceeded`,
+    /// whatever `on_error` says.
+    pub fn with_max_evaluation_ms(mut self, limit: NonZeroU64) -> Self {
+        self.execution_timer = execution_timer(limit.get());
+        self
     }
 
     /// Override the resolver's dialect. Lets an operator register an OPA engine
@@ -369,6 +428,9 @@ impl OpaResolver {
     /// fail-open flag is never silent in production. (Compile errors, package
     /// collisions, and cache-full rejections do NOT come through here — they
     /// always deny via `compile_error_decision`.)
+    ///
+    /// No error decision is cacheable: a cause may be transient, so the next
+    /// request evaluates again.
     fn on_error_decision(&self, cause: String) -> PdpDecision {
         match self.on_error {
             OnError::Allow => {
@@ -378,13 +440,13 @@ impl OpaResolver {
                      This is fail-open behavior; verify it is intentional."
                 );
                 PdpDecision {
-                    cacheable: true,
+                    cacheable: false,
                     decision: Decision::Allow,
                     diagnostics: vec![cause],
                 }
             },
             OnError::Deny => PdpDecision {
-                cacheable: true,
+                cacheable: false,
                 decision: Decision::Deny {
                     reason: Some(cause.clone()),
                     rule_source: "opa".to_owned(),
@@ -404,7 +466,7 @@ impl OpaResolver {
             "OPA fail-closed condition — denying the request regardless of on_error mode."
         );
         PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(cause.clone()),
                 rule_source: "opa".to_owned(),
@@ -442,6 +504,9 @@ enum EvalOutcome {
     /// A degenerate runtime outcome (eval error, non-decision value) whose
     /// disposition depends on `on_error`.
     OnError(String),
+    /// The policy called a function this build does not provide. Denies
+    /// whatever `on_error` says, as a compile error does.
+    FailClosed(String),
 }
 
 #[async_trait]
@@ -531,24 +596,48 @@ impl PdpResolver for OpaResolver {
         //
         //    Building, converting, evaluating and dropping nested client JSON
         //    recurses, so each synchronous part runs with stack headroom.
+        //
+        //    The evaluation runs under the time budget, and its slot moves into
+        //    the closure, so one whose caller gave up keeps the slot until it
+        //    stops.
         let input = stack::guarded(|| build_rego_input(bag, structured));
+        let Some(slot) = self.evaluation_slots.try_acquire(self.dialect.key()) else {
+            return Ok(PdpDecision::evaluation_capacity_exceeded());
+        };
+        let alarms = self.evaluation_slots.alarms();
+        let dialect = self.dialect.clone();
         let query = query.to_owned();
         let decision_field = self.decision_field.clone();
         let policy_sources = Arc::clone(&self.policy_sources);
+        let execution_timer = self.execution_timer;
         let outcome = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             stack::guarded(move || {
                 let mut engine = engine;
                 if input == regorus::Value::Undefined {
                     return EvalOutcome::OnError("OPA failed to set input".to_owned());
                 }
                 engine.set_input(input);
+                engine.set_execution_timer_config(execution_timer);
                 match engine.eval_rule(query) {
                     Ok(value) => match map_query_result(&value, &decision_field) {
                         Mapped::Decision(decision) => EvalOutcome::Decision(decision),
                         Mapped::Degenerate(cause) => EvalOutcome::OnError(cause),
                     },
+                    Err(e) if e.downcast_ref::<regorus::LimitError>().is_some() => {
+                        alarms.budget_exceeded(dialect.key());
+                        EvalOutcome::Decision(PdpDecision::evaluation_budget_exceeded())
+                    },
                     Err(e) => {
-                        EvalOutcome::OnError(eval_error_cause(&e.to_string(), &policy_sources))
+                        let message = e.to_string();
+                        if message.contains(UNKNOWN_FUNCTION) {
+                            EvalOutcome::FailClosed(unknown_function_cause(
+                                &message,
+                                &policy_sources,
+                            ))
+                        } else {
+                            EvalOutcome::OnError(eval_error_cause(&message, &policy_sources))
+                        }
                     },
                 }
             })
@@ -562,14 +651,134 @@ impl PdpResolver for OpaResolver {
         match outcome {
             Ok(EvalOutcome::Decision(decision)) => Ok(decision),
             Ok(EvalOutcome::OnError(cause)) => Ok(self.on_error_decision(cause)),
+            Ok(EvalOutcome::FailClosed(cause)) => Ok(self.compile_error_decision(cause)),
             Err(_) => Ok(self.compile_error_decision("OPA evaluation task panicked".to_owned())),
         }
+    }
+}
+
+/// Monotonic clock for regorus's execution timer. regorus is built without
+/// `std`, so it reads time only from a source the host installs.
+struct MonotonicClock;
+
+impl TimeSource for MonotonicClock {
+    fn now(&self) -> Option<Duration> {
+        static ANCHOR: OnceLock<Instant> = OnceLock::new();
+        Some(ANCHOR.get_or_init(Instant::now).elapsed())
+    }
+}
+
+/// Install [`MonotonicClock`] as regorus's process-wide time source, once.
+/// Without a source the execution timer never fires.
+fn install_clock() {
+    static CLOCK: MonotonicClock = MonotonicClock;
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        if set_time_source(&CLOCK).is_err() {
+            tracing::debug!("regorus already has a time source; keeping it");
+        }
+    });
+}
+
+/// A timer config enforcing `limit_ms` milliseconds.
+fn execution_timer(limit_ms: u64) -> ExecutionTimerConfig {
+    ExecutionTimerConfig {
+        limit: Duration::from_millis(limit_ms),
+        check_interval: CLOCK_CHECK_INTERVAL,
     }
 }
 
 /// A value-free cause for a regorus eval error: a fixed category plus the
 /// policy location when the error names one. The message itself is dropped
 /// because builtins quote their arguments, which can be payload values.
+/// regorus's error for a call to a function that is neither a policy rule, an
+/// extension nor a builtin compiled into this build.
+const UNKNOWN_FUNCTION: &str = "could not find function";
+
+/// The deny reason for a call to an unavailable function. Like
+/// [`eval_error_cause`], it keeps only a fixed category and the location.
+fn unknown_function_cause(message: &str, policy_sources: &HashSet<String>) -> String {
+    match policy_location(message, policy_sources) {
+        Some(at) => format!("OPA policy calls a function this build does not provide at {at}"),
+        None => "OPA policy calls a function this build does not provide".to_owned(),
+    }
+}
+
+/// The most elements `numbers.range` or `numbers.range_step` may produce.
+/// regorus builds a range in a native loop that the time budget does not
+/// interrupt, so a client-supplied bound could hold an evaluation slot for
+/// seconds. Matches CEL's default iteration budget.
+const MAX_RANGE_ELEMENTS: u64 = 100_000;
+
+/// Replace `numbers.range` and `numbers.range_step` with versions capped at
+/// [`MAX_RANGE_ELEMENTS`]. regorus looks up extensions before builtins, and
+/// every inline-module engine is cloned from the base engine, so this covers
+/// all of them.
+fn register_bounded_ranges(engine: &mut Engine) -> anyhow::Result<()> {
+    engine.add_extension(
+        "numbers.range".to_owned(),
+        2,
+        Box::new(|args: Vec<regorus::Value>| bounded_range("numbers.range", &args, 1)),
+    )?;
+    engine.add_extension(
+        "numbers.range_step".to_owned(),
+        3,
+        Box::new(|args: Vec<regorus::Value>| {
+            let step = range_operand("numbers.range_step", args.get(2))?;
+            if step <= 0 {
+                anyhow::bail!("numbers.range_step: step must be a positive integer");
+            }
+            bounded_range("numbers.range_step", &args, step)
+        }),
+    )
+}
+
+/// The integers from the first argument to the second, inclusive, `step`
+/// apart, counting down when the second is smaller. Past
+/// [`MAX_RANGE_ELEMENTS`] it fails with a [`regorus::LimitError`], which the
+/// resolver reports as an exceeded budget.
+fn bounded_range(name: &str, args: &[regorus::Value], step: i64) -> anyhow::Result<regorus::Value> {
+    let from = range_operand(name, args.first())?;
+    let to = range_operand(name, args.get(1))?;
+    let span = (i128::from(to) - i128::from(from)).unsigned_abs();
+    let count = span / u128::from(step.unsigned_abs()) + 1;
+    if count > u128::from(MAX_RANGE_ELEMENTS) {
+        return Err(range_limit());
+    }
+    let step = if to < from { -step } else { step };
+    let values = (0..count)
+        .map(|i| {
+            // `i < count <= MAX_RANGE_ELEMENTS` and every element lies between
+            // `from` and `to`, so neither conversion can fail.
+            let offset = i64::try_from(i).unwrap_or(i64::MAX);
+            regorus::Value::from(from + offset * step)
+        })
+        .collect::<Vec<_>>();
+    Ok(regorus::Value::from(values))
+}
+
+/// An integer range operand. One outside `i64` could only describe a range
+/// past the cap, or one too far from zero to build, so it fails as the cap
+/// does.
+fn range_operand(name: &str, value: Option<&regorus::Value>) -> anyhow::Result<i64> {
+    let number = value
+        .ok_or_else(|| anyhow::anyhow!("{name}: missing operand"))?
+        .as_number()?;
+    if !number.is_integer() {
+        anyhow::bail!("{name}: operand must be integer");
+    }
+    number.as_i64().ok_or_else(range_limit)
+}
+
+/// The error for a range past [`MAX_RANGE_ELEMENTS`].
+fn range_limit() -> anyhow::Error {
+    let element = std::mem::size_of::<regorus::Value>() as u64;
+    anyhow::Error::new(regorus::LimitError::MemoryLimitExceeded {
+        usage: MAX_RANGE_ELEMENTS.saturating_add(1).saturating_mul(element),
+        limit: MAX_RANGE_ELEMENTS.saturating_mul(element),
+    })
+}
+
 fn eval_error_cause(message: &str, policy_sources: &HashSet<String>) -> String {
     match policy_location(message, policy_sources) {
         Some(at) => format!("OPA eval error: policy runtime error at {at}"),
@@ -903,6 +1112,10 @@ data:
 )]
 mod eval_tests {
     use super::*;
+
+    use praxis_policy_apl_core::route::{
+        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE,
+    };
 
     /// Build a resolver from a set of inline global modules.
     fn resolver(modules: &[&str], on_error: OnError) -> OpaResolver {
@@ -1418,6 +1631,46 @@ msg := "not a decision"
         assert_eq!(allow.decision, Decision::Allow);
     }
 
+    /// An error may be transient, so a decision cache must not keep serving its
+    /// fallback. An evaluated result stays cacheable.
+    #[tokio::test]
+    async fn error_decisions_are_not_cacheable() {
+        for on_error in [OnError::Allow, OnError::Deny] {
+            let r =
+                resolver(&[STRING_RESULT, ALLOW_WITH_DEFAULT], on_error).with_max_cache_entries(0);
+            let fallback = r
+                .evaluate(&call("data.authz.msg", None), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(!fallback.cacheable, "{on_error:?}: on_error fallback");
+            let compile = r
+                .evaluate(
+                    &call("data.x.allow", Some("package x\nallow if {")),
+                    &bag("alice"),
+                )
+                .await
+                .unwrap();
+            assert!(!compile.cacheable, "{on_error:?}: compile error deny");
+            let full = r
+                .evaluate(
+                    &call("data.x.allow", Some("package x\nallow := true")),
+                    &bag("alice"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(full.decision, Decision::Deny { .. }),
+                "{on_error:?}"
+            );
+            assert!(!full.cacheable, "{on_error:?}: cache-full deny");
+            let evaluated = r
+                .evaluate(&call("data.authz.allow", None), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(evaluated.cacheable, "{on_error:?}: evaluated decision");
+        }
+    }
+
     /// An inline module with a Rego syntax error always denies, even under
     /// `on_error`: allow — malformed policy never flips to allow.
     #[tokio::test]
@@ -1772,6 +2025,23 @@ modules:
         );
     }
 
+    /// `graph.reachable_paths` runs to completion without reading the time
+    /// budget, so the `graph` feature stays off.
+    #[tokio::test]
+    async fn disabled_graph_builtin_cannot_allow() {
+        let r = resolver(&[], OnError::Deny);
+        let inline =
+            "package walk\nallow if count(graph.reachable_paths({\"a\": [\"b\"]}, [\"a\"])) > 0\n";
+        let out = r
+            .evaluate(&call("data.walk.allow", Some(inline)), &bag("alice"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(out.decision, Decision::Deny { .. }),
+            "graph.reachable_paths must be unavailable and deny"
+        );
+    }
+
     /// A builtin type error quotes its argument in regorus's message. The deny
     /// reason keeps only the category and the policy location.
     #[tokio::test]
@@ -1876,5 +2146,266 @@ modules:
     fn deeply_nested_args_evaluate_on_a_small_stack() {
         let out = deep_args_on_a_small_stack("package authz\nallow if input.args.a\n");
         assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    #[test]
+    fn an_evaluation_frees_its_blocking_thread_within_its_time_budget() {
+        let resolver = resolver(&[PAIRWISE_JOIN], OnError::Deny);
+        let structured = items_input(20_000);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (timed_out, unrelated) = runtime.block_on(async {
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(DEFAULT_MAX_EVALUATION_MS / 5),
+                resolver.evaluate_structured(
+                    &call("data.join.allow", None),
+                    &AttributeBag::new(),
+                    &structured,
+                ),
+            )
+            .await
+            .is_err();
+            let unrelated = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await;
+            (timed_out, unrelated.is_ok())
+        });
+        runtime.shutdown_background();
+        assert!(timed_out, "the caller must give up first");
+        assert!(
+            unrelated,
+            "unrelated blocking work must not wait behind an evaluation past its budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_past_its_time_budget_denies_under_on_error_allow() {
+        let resolver = resolver(&[PAIRWISE_JOIN], OnError::Allow)
+            .with_max_evaluation_ms(NonZeroU64::new(50).unwrap());
+        let started = Instant::now();
+        let out = resolver
+            .evaluate_structured(
+                &call("data.join.allow", None),
+                &AttributeBag::new(),
+                &items_input(20_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+            "a quadratic join over 20k items must exceed 50 ms: {out:?}"
+        );
+        assert!(!out.cacheable, "a budget deny is not cached");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the evaluation stops near its budget, not after {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A builtin this build leaves out denies even under `on_error: allow`,
+    /// so a policy written for a build that had it cannot start allowing.
+    #[tokio::test]
+    async fn an_unavailable_builtin_denies_under_on_error_allow() {
+        let resolver = resolver(&[], OnError::Allow);
+        for call_expr in [
+            r#"count(graph.reachable_paths({"a": ["b"]}, ["a"])) > 0"#,
+            r#"http.send({"method": "get", "url": "http://example.com"})"#,
+            r#"rand.intn("seed", 1) == 0"#,
+        ] {
+            let inline = format!("package missing\nallow if {call_expr}\n");
+            let out = resolver
+                .evaluate(&call("data.missing.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            let Decision::Deny { reason, .. } = &out.decision else {
+                panic!("{call_expr} must deny under on_error: allow: {out:?}");
+            };
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("does not provide")),
+                "{call_expr}: {reason:?}"
+            );
+            assert!(!out.cacheable, "{call_expr}: an error deny is not cached");
+        }
+    }
+
+    /// `numbers.range` and `numbers.range_step` keep regorus's results, up
+    /// to the element cap.
+    #[tokio::test]
+    async fn bounded_ranges_match_the_builtins() {
+        let resolver = resolver(&[], OnError::Deny);
+        for expr in [
+            "numbers.range(1, 3) == [1, 2, 3]",
+            "numbers.range(3, 1) == [3, 2, 1]",
+            "numbers.range(-1, -1) == [-1]",
+            "numbers.range_step(0, 10, 5) == [0, 5, 10]",
+            "numbers.range_step(10, 0, 5) == [10, 5, 0]",
+            "numbers.range_step(0, 9, 4) == [0, 4, 8]",
+            "count(numbers.range(1, 100000)) == 100000",
+        ] {
+            let inline = format!("package ranges\nallow if {expr}\n");
+            let out = resolver
+                .evaluate(&call("data.ranges.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            assert_eq!(out.decision, Decision::Allow, "{expr}: {out:?}");
+        }
+    }
+
+    /// A range past the cap denies as an exceeded budget, whatever
+    /// `on_error` says, instead of building it in a loop the time budget
+    /// cannot stop.
+    #[tokio::test]
+    async fn a_range_past_the_cap_denies_under_on_error_allow() {
+        let resolver = resolver(&[], OnError::Allow);
+        for expr in [
+            "count(numbers.range(0, 100000)) > 0",
+            "count(numbers.range(0, 30000000)) > 0",
+            "count(numbers.range(0, 100000000000000000000)) > 0",
+            "count(numbers.range_step(0, 30000000, 2)) > 0",
+        ] {
+            let inline = format!("package ranges\nallow if {expr}\n");
+            let started = Instant::now();
+            let out = resolver
+                .evaluate(&call("data.ranges.allow", Some(&inline)), &bag("alice"))
+                .await
+                .unwrap();
+            assert!(
+                denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+                "{expr}: {out:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{expr} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_time_budget_stops_an_evaluation_well_under_a_second() {
+        let resolver = resolver(&[PAIRWISE_JOIN], OnError::Allow);
+        let started = Instant::now();
+        let out = resolver
+            .evaluate_structured(
+                &call("data.join.allow", None),
+                &AttributeBag::new(),
+                &items_input(20_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            denied_with(&out, EVALUATION_BUDGET_EXCEEDED_CODE),
+            "a quadratic join over 20k items must exceed the default budget: {out:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the default budget holds an evaluation slot for a fraction of a second, not {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_within_its_time_budget_evaluates() {
+        let out = resolver_from_yaml(&format!(
+            "kind: opa\nmax_evaluation_ms: 5000\nmax_concurrent_evaluations: 1\nmodules:\n  - |\n{}",
+            PAIRWISE_JOIN
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect::<String>()
+        ))
+        .evaluate_structured(
+            &call("data.join.allow", None),
+            &AttributeBag::new(),
+            &items_input(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    #[test]
+    fn from_config_rejects_a_zero_or_non_integer_limit() {
+        for yaml in [
+            "kind: opa\nmax_evaluation_ms: 0\n",
+            "kind: opa\nmax_evaluation_ms: soon\n",
+            "kind: opa\nmax_concurrent_evaluations: 0\n",
+            "kind: opa\nmax_concurrent_evaluations: 1.5\n",
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            assert!(
+                matches!(
+                    OpaResolver::from_config(&value),
+                    Err(BuildError::ConfigShape(m)) if m.contains("positive integer")
+                ),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_evaluation_whose_caller_gave_up_holds_its_slot_until_it_stops() {
+        let resolver = resolver(&[PAIRWISE_JOIN], OnError::Allow)
+            .with_max_concurrent_evaluations(NonZeroUsize::new(1).unwrap());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (timed_out, refused, after_budget) = runtime.block_on(async {
+            let query = call("data.join.allow", None);
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(50),
+                resolver.evaluate_structured(&query, &AttributeBag::new(), &items_input(20_000)),
+            )
+            .await
+            .is_err();
+            let small = items_input(10);
+            let refused = resolver
+                .evaluate_structured(&query, &AttributeBag::new(), &small)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(DEFAULT_MAX_EVALUATION_MS + 500)).await;
+            let after_budget = resolver
+                .evaluate_structured(&query, &AttributeBag::new(), &small)
+                .await
+                .unwrap();
+            (timed_out, refused, after_budget)
+        });
+        assert!(timed_out, "the slow evaluation outlives its caller");
+        assert!(
+            denied_with(&refused, EVALUATION_CAPACITY_EXCEEDED_CODE),
+            "the abandoned evaluation still holds the only slot: {refused:?}"
+        );
+        assert!(!refused.cacheable, "a capacity deny is not cached");
+        assert_eq!(
+            after_budget.decision,
+            Decision::Allow,
+            "the slot frees once the time budget stops the evaluation: {after_budget:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// Rego whose cost is quadratic in `input.args.items`.
+    const PAIRWISE_JOIN: &str = "package join\nallow if {\n  count([1 | some i, j; \
+                                 input.args.items[i] == input.args.items[j]]) >= 0\n}\n";
+
+    /// Structured `args` holding `{"items": [1, 1, ...]}` with `len` items.
+    fn items_input(len: usize) -> StructuredInput {
+        let items = vec![serde_json::json!(1); len];
+        StructuredInput::new(None, Some(Arc::new(serde_json::json!({ "items": items }))))
+    }
+
+    fn denied_with(out: &PdpDecision, code: &str) -> bool {
+        matches!(&out.decision, Decision::Deny { rule_source, .. } if rule_source == code)
     }
 }
