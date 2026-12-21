@@ -1978,6 +1978,20 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_agent_session_id_falls_back_to_the_resolved_session() {
+        let mut ext = ext_with_session(false);
+        let mut agent = (**ext.agent.as_ref().unwrap()).clone();
+        agent.session_id = Some(String::new());
+        ext.agent = Some(Arc::new(agent));
+        let e = OcsfAuditEmitter::new(cfg(json!({ "chain": false }))).unwrap();
+        let ev = e.build(&tool_payload(), &ext, "2026-06-30T12:00:00.000Z");
+        assert_eq!(
+            ev["ai_agent"]["instance_uid"], "5e55",
+            "an empty agent id is no session, as the resolver treats it"
+        );
+    }
+
+    #[test]
     fn a_resolved_session_alone_still_emits_the_ai_agent_block() {
         let mut ext = ext_with_session(false);
         ext.agent = None;

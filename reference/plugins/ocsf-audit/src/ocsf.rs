@@ -258,11 +258,13 @@ pub fn build_event(
     // instance_uid is the agent's own session id when it sent one, else the
     // session the engine resolved. That is an opaque digest, never the
     // session store key, so records of one session join on it either way.
+    // An empty agent id is skipped, as the session resolver skips it.
     let resolved = ext.security.as_ref().and_then(|s| s.session.as_ref());
     if let Some(ag) = ext.agent.as_ref() {
         let instance_uid = ag
             .session_id
             .as_deref()
+            .filter(|sid| !sid.is_empty())
             .or_else(|| resolved.map(|r| r.audit_id.as_str()));
         ev.insert(
             "ai_agent".into(),
