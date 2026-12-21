@@ -61,8 +61,54 @@ around it by rewording the email.
 
 ## Persistence and isolation
 
-Session Taint labels live in a session store. The default is in-process memory;
-the bundled `valkey` store persists them across processes and restarts:
+Session Taint labels live in a session store. The default is in-process
+memory, capped at 100,000 sessions in all and 1,000 per subject. Session ids
+are client-chosen, so the per-subject cap keeps one subject minting fresh ids
+from taking every slot. Set both with `kind: memory`:
+
+```yaml
+global:
+  session_store:
+    kind: memory
+    max_sessions: 100000
+    max_sessions_per_subject: 1000
+    ttl_seconds: 86400
+```
+
+Each limit must be at least 1, the per-subject limit must not exceed
+`max_sessions`, and an unknown key fails the load. Without
+`max_sessions_per_subject`, it is 1,000 or `max_sessions`, whichever is
+smaller. Reloading config into the same engine keeps the stored labels while
+the block stays `kind: memory`; adding or removing the block switches to
+another store, which starts empty, as does a host that builds a new engine per
+reload.
+
+The memory store fails closed. It never evicts a live session to make room,
+since that would drop its taint: when either cap is reached, a request that
+would start a new session is denied with `session.capacity_exceeded`, and
+existing sessions keep working. A refusal logs a warning with alarm
+`session_store_capacity_exceeded`, naming the cap (`global` or `per_subject`)
+and its limit but not the session or subject, at most once a minute per cap.
+A session takes a slot when its first label is stored. The
+per-subject cap counts by `security.subject.id`. Unauthenticated requests have
+no session, so they take no slot, but a subject id shared by many callers (a
+shared service account, say) shares one quota.
+
+Without `ttl_seconds`, sessions never expire, so the caps count every session
+since the process started: a subject whose agent opens a new session per
+conversation is refused its 1,001st tainted session until the process
+restarts. `ttl_seconds` (at least 1, no expiry by default) expires a session
+once that many seconds pass with no load or append of its labels, the same
+sliding TTL the `valkey` store applies, and frees its slots, so the caps count
+live sessions. Its labels expire with it, so set `ttl_seconds` no shorter than
+the longest idle gap within a session whose taint must hold. An expired
+session is dropped when it is next used, and the expired sessions are swept
+before a cap refuses, so a refusal means the live sessions really are at the
+cap.
+
+A multi-replica deployment, or one whose taint must survive a restart, should
+use the bundled `valkey` store with `ttl_seconds` set to the real session
+lifetime. It persists labels across processes and restarts:
 
 ```yaml
 global:
@@ -71,6 +117,9 @@ global:
     endpoint: localhost:6379
 ```
 
+Its `ttl_seconds` is a sliding TTL, refreshed by each load and append, and
+must be at least 1: a TTL of 0 would delete a session's labels as soon as they
+are written, so it fails the load. Without it, keys never expire.
 `password` accepts a string, `{ env: NAME }`, or `{ file: PATH }`. File
 contents are trimmed to support mounted secrets. An unset variable or
 unreadable file fails at load.

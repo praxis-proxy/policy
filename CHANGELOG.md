@@ -111,6 +111,34 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   session-store `ValkeyConfig`, so a host can size the store or share it
   across instances through `JwtIdentityFactory::with_replay_guard`. See "The
   replay window" in the identity and delegation guide.
+- **An elicitation retry must come from the approver the live request
+  selects.** On a retry with `X-Policy-Elicitation-Id`, nothing compared
+  the approver of the stored approval with the approver the step's `from`
+  selects now. When `from` depends on data the caller chooses, such as
+  `metadata.account.approver` keyed by an argument, an approval from one
+  account's approver cleared a call for another account. The runtime now
+  resolves `from` on every retry and denies with
+  `elicitation.approver_mismatch`, whatever `on_error` says, when the
+  approver the channel reports differs, when it reports none, or when
+  `from` does not resolve. A `from` attribute that does not resolve now
+  also denies a first call with that code, rather than following
+  `on_error`, so `on_error: continue` no longer skips the approval.
+  `ElicitationInvoker::check` and `validate` take the resolved approver
+  as a new argument, and the runtime passes it to elicitation plugins in
+  the payload's `from`.
+- **`on_error: continue` on an elicitation step no longer skips approval
+  for an id the caller supplies.** The caller sets `X-Policy-Elicitation-Id`,
+  so an invented, spent or expired id, or an approval whose `scope` did not
+  cover the call, failed validation and `continue` forwarded the call with no
+  approval. These now always deny, with `elicitation.unknown_id`,
+  `elicitation.binding_mismatch`, `elicitation.expired`, `elicitation.invalid`
+  or `elicitation.scope_not_satisfied`. Under the default `on_error: deny`,
+  an expired, invalid or out-of-scope approval now reports one of these codes
+  instead of the step's rule source. On a check or validate, `continue` now
+  applies only to a channel that cannot be reached (`no_transport`,
+  `egress_denied`, `op_timeout`, `op_unreachable`); an OP that rejects the
+  poll or answers malformed now denies, including on the call that dispatches
+  the approval. A dispatch failure still follows `on_error`.
 - **A resource name with a dot segment is denied.** Route globs match as
   text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
   matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
@@ -263,6 +291,54 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   false. An integer now equals a float only when the float is a whole number
   that converts back to that exact integer. `1 == 1.0` and `0 == -0.0` still
   hold, and `NaN` equals no integer.
+- **Session keys are unambiguous, and the memory store is bounded.** A
+  session key hashed `{sub}:{session_id}` or `{sub}:{actor}:{aud}`, cut to 64
+  bits, so an `agent.session_id` (the client `X-Session-Id`) of
+  `agent-007:gateway` named the identity-tier bucket of another agent acting
+  for the same user, and subject `alice:ops` with session `x` shared a bucket
+  with `alice` and `ops:x`. Keys are now the full SHA-256 of a domain tag, the
+  tier and length-prefixed fields. The in-process `MemorySessionStore` grew
+  without bound; it now holds at most `DEFAULT_MAX_SESSIONS` (100,000)
+  sessions, or the cap given to `MemorySessionStore::with_capacity`. A full
+  store never evicts or expires a session, which would drop its taint: a
+  request that needs a new session is denied with `session.capacity_exceeded`,
+  and existing sessions keep working. `SessionStoreError` gains
+  `CapacityExceeded`. **Upgrade note:** every session key changes, so labels
+  a Valkey store wrote before the upgrade are no longer read: a session
+  tainted before the upgrade starts clean after it. Keys are one-way hashes,
+  so no migration can carry them over. Upgrade when no tainted session needs
+  to survive. The store hashes keys again under `key_prefix`, so old and new
+  keys cannot be told apart by name; set `ttl_seconds` to let the old ones
+  expire.
+- **One subject can no longer fill the memory session store.** Session ids
+  are client-chosen, so one subject minting fresh ids could take all 100,000
+  `MemorySessionStore` slots and lock every other subject out of new
+  sessions. The store now also caps sessions per subject, 1,000 by default,
+  so about 100 subjects are needed to fill the global cap. A subject at its
+  quota is denied a new session with `session.capacity_exceeded`; other
+  subjects and existing sessions are unaffected. Each refusal is counted and
+  logged with alarm `session_store_capacity_exceeded`, naming the cap and its
+  limit, at most once a minute per cap. Both limits are now settable in YAML with
+  `global.session_store: { kind: memory, max_sessions, max_sessions_per_subject }`,
+  validated at load (each at least 1, the per-subject limit no larger than
+  `max_sessions`, unknown keys refused). Reloading config into the same
+  engine with `kind: memory` keeps the stored labels. `SessionStore` gains `append_owned_labels`, whose
+  default calls `append_labels`, so existing implementations still build;
+  `MemorySessionStore::with_limits` and `DEFAULT_MAX_SESSIONS_PER_SUBJECT`
+  are new.
+- **The memory session store can expire idle sessions.** Nothing freed a
+  slot, so both caps counted every session since the process started, and a
+  subject whose agent opened a session per conversation was refused new
+  sessions after 1,000 tainted ones until a restart. `kind: memory` now takes
+  an optional `ttl_seconds` (at least 1), the sliding TTL the Valkey store
+  applies: a session untouched by a load or append for that long expires,
+  with its labels, and frees its slots, and the expired sessions are swept
+  before a cap refuses. Without it, sessions never expire, as before.
+  `MemorySessionStore::with_ttl` is new.
+- **`kind: valkey` refuses `ttl_seconds: 0`.** `EXPIRE` with a TTL of 0
+  deletes the key at once, so every append dropped the session's labels and
+  taint never persisted. A zero now fails the load, as it does for
+  `kind: memory`.
 
 ### Documentation
 

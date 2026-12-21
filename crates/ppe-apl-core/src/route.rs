@@ -1418,6 +1418,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
             Ok(crate::step::ElicitationStatus::Pending)
         }
@@ -1425,6 +1426,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
             unreachable!("validate must not run while pending")
         }

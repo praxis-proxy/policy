@@ -105,6 +105,46 @@ fn a_session_store_kind_with_no_registered_factory_is_rejected() {
 }
 
 #[test]
+fn a_memory_session_store_loads_with_and_without_limits() {
+    loads("global:\n  session_store:\n    kind: memory\n");
+    loads("global:\n  session_store:\n    kind: memory\n    max_sessions: 10\n");
+    loads(
+        "global:\n  session_store:\n    kind: memory\n    max_sessions: 10\n    \
+         max_sessions_per_subject: 10\n",
+    );
+}
+
+#[test]
+fn memory_session_limits_out_of_range_are_rejected() {
+    for (yaml, field) in [
+        ("max_sessions: 0\n", "max_sessions"),
+        ("max_sessions_per_subject: 0\n", "max_sessions_per_subject"),
+        (
+            "max_sessions: 10\n    max_sessions_per_subject: 11\n",
+            "max_sessions_per_subject",
+        ),
+        ("max_sessions: -1\n", "max_sessions"),
+    ] {
+        let e = load_err(&format!(
+            "global:\n  session_store:\n    kind: memory\n    {yaml}"
+        ));
+        assert!(
+            e.contains("kind='memory'") && e.contains(field),
+            "an invalid {field} must fail the load and name the field: {e}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_memory_session_store_field_is_rejected() {
+    let e = load_err("global:\n  session_store:\n    kind: memory\n    max_session: 10\n");
+    assert!(
+        e.contains("max_session"),
+        "a misspelled limit must fail the load, not fall back to a default: {e}"
+    );
+}
+
+#[test]
 fn the_removed_identity_key_is_rejected_at_every_scope_that_reads_it() {
     for yaml in [
         "global:\n  identity:\n    - kind: jwt\n",

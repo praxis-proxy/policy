@@ -23,3 +23,21 @@ pub use payload::{
 
 /// Stable violation code for approval state that could not be read or written.
 pub const STORE_UNAVAILABLE_CODE: &str = "elicitation.store_unavailable";
+
+/// Stable violation code for an elicitation id the channel does not hold.
+/// The runtime denies it whatever the step's `on_error` says.
+pub const UNKNOWN_ID_CODE: &str = "elicitation.unknown_id";
+
+/// Stable violation code for an elicitation id opened by another route, tool,
+/// or requester. The runtime denies it whatever the step's `on_error` says.
+pub const BINDING_MISMATCH_CODE: &str = "elicitation.binding_mismatch";
+
+/// Violation codes for a channel that could not be reached. On a check or
+/// validate these are the only failures that follow the step's `on_error`;
+/// any other violation denies, because the approval was not shown to hold.
+pub const CHANNEL_FAILURE_CODES: [&str; 4] = [
+    "elicitation.no_transport",
+    "elicitation.egress_denied",
+    "elicitation.op_timeout",
+    "elicitation.op_unreachable",
+];

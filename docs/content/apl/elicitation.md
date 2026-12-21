@@ -43,7 +43,9 @@ routes:
 - `from` is who to ask — an attribute reference resolved against the request
   bag (here `claim.manager`, the requester's manager, who differs from the
   subject). An attribute `from` that doesn't resolve fails closed rather than
-  dispatching to a bogus identity.
+  dispatching to a bogus identity. `from` is resolved again on every retry,
+  and an approval counts only when it came from the approver the retry
+  selects.
 - `scope` is the args binding — an APL boolean expression the runtime checks
   against the live request when the response comes back.
 - `purpose` is the audited, human-readable description of what is being
@@ -71,9 +73,49 @@ While pending, the phase suspends rather than denies. The decision stays
 JSON-RPC `-32120` ("not complete — retry echoing this id"). The forward rule
 is one clause: *forward only when the decision is `Allow` and nothing is
 pending.* Expiry, channel error, a genuine denial, or a failed validation all
-fail closed (default `on_error: deny`).
+fail closed.
 
 ![The elicitation suspend-and-resume flow: an agent request hits require_approval, which opens a Keycloak CIBA backchannel and returns -32120 with an elicitation id; agent retries hit a non-blocking status check that keeps returning pending until the channel resolves; validate then verifies genuineness and scope over the live args, forwarding to the tool when approved and sufficient, and failing closed on denial, expiry, or invalid responses](../../images/apl_elicitation_flow.svg)
+
+### Failures and `on_error`
+
+`on_error` (default `deny`) covers channel failures. A dispatch that fails
+follows it. When the plugin checks or validates an approval, only a channel
+that cannot be reached follows it: `elicitation.no_transport`,
+`elicitation.egress_denied`, `elicitation.op_timeout` and
+`elicitation.op_unreachable`. Any other failure there, such as the OP
+rejecting the poll (`elicitation.op_rejected`) or a malformed OP answer
+(`elicitation.bad_response`), leaves the approval unproven and denies.
+With `on_error: continue`, a channel failure lets the call through without
+an approval.
+
+An approval that does not hold for this call always denies, whatever
+`on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
+these are verdicts on what the caller presented, not channel failures:
+
+| Code | Cause |
+|------|-------|
+| `elicitation.unknown_id` | The channel does not hold the id: invented, spent, or already expired from the store. |
+| `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
+| `elicitation.expired` | The approval expired before anyone answered. |
+| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
+| `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or a `from` attribute does not resolve, on a first call or a retry. |
+| `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
+
+A genuine denial by the approver also always denies, with the step's rule
+source as the code. An elicitation plugin reports an id it does not hold
+with `elicitation.unknown_id` and a binding mismatch with
+`elicitation.binding_mismatch`, and an unreachable channel with one of the
+four channel codes above. On a check or validate, any other plugin
+violation denies.
+
+`elicitation.approver_mismatch` matters when `from` depends on data the
+caller chooses, such as `from: metadata.account.approver` with the account
+taken from `args`. An approval for one account cannot then clear a call for
+another account with a different approver. Check and validate receive the
+live approver in the payload's `from`. On validate, a plugin reports in
+`approver` the approver bound to the id when it was dispatched, never the
+`from` it received; the runtime compares the two.
 
 ## The CIBA channel plugin
 
@@ -111,7 +153,7 @@ same phase — and the audit log — can read:
 | `elicitation.id` | Correlation id the agent echoes on retry. |
 | `elicitation.status` | `pending` / `resolved` / `expired`. |
 | `elicitation.outcome` | `approved` / `denied`, once resolved. |
-| `elicitation.approver` | Resolved approver identity, cross-checked against `from`. |
+| `elicitation.approver` | Resolved approver identity, checked against the `from` this request selects. |
 | `elicitation.channel` | Audit label for how the human was reached (not a routing key). |
 
 ## Genuineness and argument binding
