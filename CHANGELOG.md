@@ -55,6 +55,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `SecurityExtension` gains a public field: struct literals need `session` or
   `..Default::default()`.
 
+- **`ErasedResultFields` gains a hidden public field.** Code outside the
+  workspace that builds it with a struct literal must set `published_session`,
+  normally to `None`.
+
 - **Session tier 1 reads `SubjectExtension::session_id`.** A `session_id` in the
   subject claims bag no longer selects the session, so a host identity resolver
   that put it there must set the field instead. `SubjectExtension` gains a

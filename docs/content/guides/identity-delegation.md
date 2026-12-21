@@ -1990,8 +1990,9 @@ no claims bag and says so at load rather than ignoring the setting.
 Session-scoped state, such as [Session Taint](../apl/tainting.md), is keyed by
 the subject's session id when the host supplies none. The claim map's
 `subject.session_id` field says which claim holds it, and every preset reads
-`session_id`. Keycloak, Okta and Auth0 sign the login session into the OIDC
-`sid` instead, so extend the preset:
+`session_id`. Keycloak signs the login session into the OIDC `sid` claim of its
+access tokens instead, so extend the preset. Check which claim your IdP puts
+the session in, and whether it reaches access tokens or only ID tokens:
 
 <!-- validate: fragment -->
 ```yaml
