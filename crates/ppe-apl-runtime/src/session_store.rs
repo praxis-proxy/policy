@@ -151,13 +151,20 @@ const MEMORY_KIND: &str = "memory";
 ///
 /// Holds at most `max_sessions` sessions, and at most
 /// `max_sessions_per_subject` for one owner passed to
-/// [`SessionStore::append_owned_labels`]. It never evicts or expires a
-/// session, since either would drop a live session's taint. Past a cap, a
-/// new session's first append returns [`SessionStoreError::CapacityExceeded`];
-/// existing sessions keep working. A refusal logs a warning with alarm
+/// [`SessionStore::append_owned_labels`]. It never evicts a live session to
+/// make room, since that would drop its taint. Past a cap, a new session's
+/// first append returns [`SessionStoreError::CapacityExceeded`]; existing
+/// sessions keep working. A refusal logs a warning with alarm
 /// `session_store_capacity_exceeded`, naming the cap and its limit, at most
 /// once a minute per cap. [`SessionStore::append_labels`] names no
 /// owner, so only the global cap applies to it.
+///
+/// Without a TTL, a session is never expired, so the caps count every session
+/// since the process started. With [`Self::with_ttl`], a session expires once
+/// that long passes with no load or append, the sliding TTL the Valkey store
+/// applies, and frees its slots; the caps then count live sessions. An expired
+/// session is dropped when it is next read or written, and the expired ones
+/// are swept before a cap refuses.
 pub struct MemorySessionStore {
     /// `RwLock` because reads (`load_labels` at request start) outnumber
     /// writes (append at request end) in steady state — and lock
@@ -167,6 +174,7 @@ pub struct MemorySessionStore {
     inner: Arc<RwLock<MemoryState>>,
     max_sessions: usize,
     max_sessions_per_subject: usize,
+    ttl: Option<Duration>,
 }
 
 impl Default for MemorySessionStore {
@@ -195,7 +203,17 @@ impl MemorySessionStore {
             inner: Arc::default(),
             max_sessions,
             max_sessions_per_subject,
+            ttl: None,
         }
+    }
+
+    /// Expire a session once `ttl` passes with no load or append, freeing its
+    /// slots. Its labels go with it, so set `ttl` no shorter than the longest
+    /// session whose taint must hold.
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
     }
 
     /// Snapshot the entire store. Test/diagnostic helper — production
@@ -206,16 +224,48 @@ impl MemorySessionStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
-            .clone()
+            .iter()
+            .map(|(id, session)| (id.clone(), session.labels.clone()))
+            .collect()
     }
 
-    /// Union `labels` into the session, first checking the caps when the
-    /// session is new.
+    /// The session's labels at `now`, refreshing its TTL. An expired session
+    /// is dropped and reads as unknown.
+    fn load(&self, session_id: &str, now: Instant) -> Vec<String> {
+        let Some(ttl) = self.ttl else {
+            let r = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return r
+                .sessions
+                .get(session_id)
+                .map(|s| s.labels.iter().cloned().collect())
+                .unwrap_or_default();
+        };
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let w = &mut *guard;
+        w.expire(session_id, ttl, now);
+        w.sessions
+            .get_mut(session_id)
+            .map(|session| {
+                session.touched = now;
+                session.labels.iter().cloned().collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Union `labels` into the session at `now`, first checking the caps when
+    /// the session is new or expired.
     fn append(
         &self,
         owner: Option<&str>,
         session_id: &str,
         labels: &[String],
+        now: Instant,
     ) -> Result<(), SessionStoreError> {
         if labels.is_empty() {
             return Ok(());
@@ -225,15 +275,23 @@ impl MemorySessionStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let w = &mut *guard;
+        if let Some(ttl) = self.ttl {
+            w.expire(session_id, ttl, now);
+        }
         if !w.sessions.contains_key(session_id) {
-            if w.sessions.len() >= self.max_sessions {
+            if w.sessions.len() >= self.max_sessions
+                && !self.sweep(w, now, |w| w.sessions.len() < self.max_sessions)
+            {
                 w.global_refusals
                     .refused(Instant::now(), "global", self.max_sessions);
                 return Err(SessionStoreError::CapacityExceeded);
             }
             if let Some(owner) = owner {
-                let held = w.sessions_per_owner.entry(owner.to_owned()).or_default();
-                if *held >= self.max_sessions_per_subject {
+                let full = |w: &MemoryState| {
+                    w.sessions_per_owner.get(owner).copied().unwrap_or(0)
+                        >= self.max_sessions_per_subject
+                };
+                if full(w) && !self.sweep(w, now, |w| !full(w)) {
                     w.subject_refusals.refused(
                         Instant::now(),
                         "per_subject",
@@ -241,28 +299,48 @@ impl MemorySessionStore {
                     );
                     return Err(SessionStoreError::CapacityExceeded);
                 }
+                let held = w.sessions_per_owner.entry(owner.to_owned()).or_default();
                 *held = held.saturating_add(1);
             }
+            w.oldest_touch = Some(w.oldest_touch.map_or(now, |oldest| oldest.min(now)));
+            w.sessions.insert(
+                session_id.to_owned(),
+                Session {
+                    labels: HashSet::new(),
+                    owner: owner.map(str::to_owned),
+                    touched: now,
+                },
+            );
         }
-        let entry = w.sessions.entry(session_id.to_owned()).or_default();
-        for l in labels {
-            entry.insert(l.clone());
+        if let Some(session) = w.sessions.get_mut(session_id) {
+            session.touched = now;
+            session.labels.extend(labels.iter().cloned());
         }
         Ok(())
+    }
+
+    /// Drop every expired session when one may have expired, and report
+    /// whether `room` then holds. Without a TTL nothing expires.
+    fn sweep(
+        &self,
+        w: &mut MemoryState,
+        now: Instant,
+        room: impl Fn(&MemoryState) -> bool,
+    ) -> bool {
+        if let Some(ttl) = self.ttl
+            && w.oldest_touch
+                .is_some_and(|oldest| now.saturating_duration_since(oldest) >= ttl)
+        {
+            w.sweep(ttl, now);
+        }
+        room(w)
     }
 }
 
 #[async_trait]
 impl SessionStore for MemorySessionStore {
     async fn load_labels(&self, session_id: &str) -> Result<Vec<String>, SessionStoreError> {
-        let r = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(r.sessions
-            .get(session_id)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default())
+        Ok(self.load(session_id, Instant::now()))
     }
 
     async fn append_labels(
@@ -270,7 +348,7 @@ impl SessionStore for MemorySessionStore {
         session_id: &str,
         labels: &[String],
     ) -> Result<(), SessionStoreError> {
-        self.append(None, session_id, labels)
+        self.append(None, session_id, labels, Instant::now())
     }
 
     async fn append_owned_labels(
@@ -279,7 +357,7 @@ impl SessionStore for MemorySessionStore {
         session_id: &str,
         labels: &[String],
     ) -> Result<(), SessionStoreError> {
-        self.append(Some(owner), session_id, labels)
+        self.append(Some(owner), session_id, labels, Instant::now())
     }
 }
 
@@ -288,10 +366,78 @@ impl SessionStore for MemorySessionStore {
 /// sessions map.
 #[derive(Default)]
 struct MemoryState {
-    sessions: HashMap<String, HashSet<String>>,
+    sessions: HashMap<String, Session>,
     sessions_per_owner: HashMap<String, usize>,
+    /// No later than the oldest `touched` of any session, so a refusal sweeps
+    /// only once a session may have expired. `None` until a session is stored.
+    oldest_touch: Option<Instant>,
     global_refusals: CapacityRefusals,
     subject_refusals: CapacityRefusals,
+}
+
+impl MemoryState {
+    /// Drop `session_id` when it has gone `ttl` untouched at `now`.
+    fn expire(&mut self, session_id: &str, ttl: Duration, now: Instant) {
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|session| session.expired(ttl, now))
+        {
+            self.remove(session_id);
+        }
+    }
+
+    /// Drop every session that has gone `ttl` untouched at `now`, and record
+    /// the oldest touch left.
+    fn sweep(&mut self, ttl: Duration, now: Instant) {
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.expired(ttl, now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.remove(id);
+        }
+        self.oldest_touch = self.sessions.values().map(|session| session.touched).min();
+        tracing::debug!(
+            expired = expired.len(),
+            live = self.sessions.len(),
+            "memory session store swept expired sessions"
+        );
+    }
+
+    /// Drop `session_id` and free its owner's slot.
+    fn remove(&mut self, session_id: &str) {
+        let Some(owner) = self
+            .sessions
+            .remove(session_id)
+            .and_then(|session| session.owner)
+        else {
+            return;
+        };
+        if let Some(held) = self.sessions_per_owner.get_mut(&owner) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                self.sessions_per_owner.remove(&owner);
+            }
+        }
+    }
+}
+
+/// One session of a [`MemoryState`].
+struct Session {
+    labels: HashSet<String>,
+    /// The owner whose slot the session takes, if it was started with one.
+    owner: Option<String>,
+    /// The last load or append, from which its TTL runs.
+    touched: Instant,
+}
+
+impl Session {
+    fn expired(&self, ttl: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.touched) >= ttl
+    }
 }
 
 /// Refusals by one cap of a [`MemorySessionStore`], warned about at most once
@@ -353,21 +499,24 @@ impl SessionStoreFactory for MemorySessionStoreFactory {
         let MemoryStoreConfig {
             max_sessions,
             max_sessions_per_subject,
+            ttl,
         } = MemoryStoreConfig::from_value(config)?;
         Ok(Arc::new(MemorySessionStore {
             inner: Arc::clone(&self.state),
             max_sessions,
             max_sessions_per_subject,
+            ttl,
         }))
     }
 }
 
 /// Limits of a `kind: memory` block. `max_sessions_per_subject` defaults
 /// to the smaller of [`DEFAULT_MAX_SESSIONS_PER_SUBJECT`] and
-/// `max_sessions`.
+/// `max_sessions`; `ttl_seconds` defaults to no expiry.
 struct MemoryStoreConfig {
     max_sessions: usize,
     max_sessions_per_subject: usize,
+    ttl: Option<Duration>,
 }
 
 impl MemoryStoreConfig {
@@ -376,6 +525,7 @@ impl MemoryStoreConfig {
     fn from_value(config: &serde_yaml::Value) -> Result<Self, String> {
         let mut max_sessions = DEFAULT_MAX_SESSIONS;
         let mut max_sessions_per_subject = None;
+        let mut ttl = None;
         for (key, value) in config.as_mapping().into_iter().flatten() {
             match key.as_str() {
                 Some("kind") => {},
@@ -383,11 +533,14 @@ impl MemoryStoreConfig {
                 Some(field @ "max_sessions_per_subject") => {
                     max_sessions_per_subject = Some(positive(field, value)?);
                 },
+                Some(field @ "ttl_seconds") => {
+                    ttl = Some(Duration::from_secs(positive_u64(field, value)?));
+                },
                 other => {
                     let name = other.map_or_else(|| format!("{key:?}"), str::to_owned);
                     return Err(format!(
-                        "unknown field `{name}`, expected `max_sessions` or \
-                         `max_sessions_per_subject`"
+                        "unknown field `{name}`, expected `max_sessions`, \
+                         `max_sessions_per_subject` or `ttl_seconds`"
                     ));
                 },
             }
@@ -405,15 +558,21 @@ impl MemoryStoreConfig {
         Ok(Self {
             max_sessions,
             max_sessions_per_subject,
+            ttl,
         })
     }
 }
 
 /// Read `value` as an integer of at least 1.
 fn positive(field: &str, value: &serde_yaml::Value) -> Result<usize, String> {
+    usize::try_from(positive_u64(field, value)?)
+        .map_err(|_too_large| format!("{field} must be an integer of at least 1"))
+}
+
+/// [`positive`] as a `u64`.
+fn positive_u64(field: &str, value: &serde_yaml::Value) -> Result<u64, String> {
     value
         .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n >= 1)
         .ok_or_else(|| format!("{field} must be an integer of at least 1"))
 }
@@ -551,11 +710,18 @@ mod tests {
             "the per-subject default never exceeds max_sessions"
         );
 
+        assert_eq!(cfg.ttl, None, "no TTL unless set");
+        let cfg = parse("kind: memory\nttl_seconds: 3600").unwrap();
+        assert_eq!(cfg.ttl, Some(Duration::from_secs(3600)));
+
         for bad in [
             "max_sessions: 0",
             "max_sessions_per_subject: 0",
             "max_sessions: 3\nmax_sessions_per_subject: 4",
             "max_session: 3",
+            "ttl_seconds: 0",
+            "ttl_seconds: -1",
+            "ttl_seconds: soon",
         ] {
             assert!(
                 parse(&format!("kind: memory\n{bad}")).is_err(),
@@ -583,6 +749,91 @@ mod tests {
             .append_owned_labels("bob", "b0", &label)
             .await
             .expect("another subject keeps its own quota");
+    }
+
+    #[test]
+    fn with_a_ttl_an_expired_session_frees_its_subjects_slot() {
+        let ttl = Duration::from_secs(60);
+        let store = MemorySessionStore::with_limits(10, 1).with_ttl(ttl);
+        let label = ["X".to_owned()];
+        let t0 = Instant::now();
+        store.append(Some("alice"), "a1", &label, t0).unwrap();
+
+        let err = store
+            .append(Some("alice"), "a2", &label, t0 + ttl / 2)
+            .expect_err("a1 is live, so alice is at her quota");
+        assert!(matches!(err, SessionStoreError::CapacityExceeded));
+
+        store
+            .append(Some("alice"), "a2", &label, t0 + ttl)
+            .expect("a1 expired, so its slot is free");
+        assert_eq!(
+            store.snapshot().keys().collect::<Vec<_>>(),
+            ["a2"],
+            "the expired session is swept"
+        );
+    }
+
+    #[test]
+    fn with_a_ttl_an_expired_session_frees_a_global_slot() {
+        let ttl = Duration::from_secs(60);
+        let store = MemorySessionStore::with_capacity(1).with_ttl(ttl);
+        let label = ["X".to_owned()];
+        let t0 = Instant::now();
+        store.append(None, "a", &label, t0).unwrap();
+        assert!(store.append(None, "b", &label, t0 + ttl / 2).is_err());
+        store
+            .append(None, "b", &label, t0 + ttl)
+            .expect("the expired session frees the only slot");
+        assert!(store.load("a", t0 + ttl).is_empty(), "a is gone");
+    }
+
+    #[test]
+    fn without_a_ttl_sessions_never_expire() {
+        let store = MemorySessionStore::with_limits(10, 1);
+        let label = ["X".to_owned()];
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(365 * 24 * 3600);
+        store.append(Some("alice"), "a1", &label, t0).unwrap();
+        assert!(
+            store.append(Some("alice"), "a2", &label, later).is_err(),
+            "the slot is held for the life of the process"
+        );
+        assert_eq!(store.load("a1", later), vec!["X".to_owned()]);
+    }
+
+    #[test]
+    fn with_a_ttl_taint_holds_while_the_session_is_used() {
+        let ttl = Duration::from_secs(60);
+        let store = MemorySessionStore::with_limits(10, 1).with_ttl(ttl);
+        let t0 = Instant::now();
+        let step = ttl - Duration::from_secs(1);
+        store
+            .append(Some("alice"), "a1", &["PII".to_owned()], t0)
+            .unwrap();
+        assert_eq!(store.load("a1", t0 + step), vec!["PII".to_owned()]);
+        assert_eq!(
+            store.load("a1", t0 + step * 2),
+            vec!["PII".to_owned()],
+            "a load slides the TTL, as Valkey's EXPIRE on load does"
+        );
+        store
+            .append(Some("alice"), "a1", &["SECRET".to_owned()], t0 + step * 3)
+            .unwrap();
+        let mut labels = store.load("a1", t0 + step * 4);
+        labels.sort();
+        assert_eq!(labels, vec!["PII".to_owned(), "SECRET".to_owned()]);
+        assert!(
+            store.load("a1", t0 + step * 4 + ttl).is_empty(),
+            "a session untouched for the TTL expires"
+        );
+        assert!(
+            store.snapshot().is_empty(),
+            "the expired session is dropped when read"
+        );
+        store
+            .append(Some("alice"), "a2", &["X".to_owned()], t0 + step * 4 + ttl)
+            .expect("the expired session's slot is free");
     }
 
     #[test]

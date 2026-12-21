@@ -326,6 +326,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   default calls `append_labels`, so existing implementations still build;
   `MemorySessionStore::with_limits` and `DEFAULT_MAX_SESSIONS_PER_SUBJECT`
   are new.
+- **The memory session store can expire idle sessions.** Nothing freed a
+  slot, so both caps counted every session since the process started, and a
+  subject whose agent opened a session per conversation was refused new
+  sessions after 1,000 tainted ones until a restart. `kind: memory` now takes
+  an optional `ttl_seconds` (at least 1), the sliding TTL the Valkey store
+  applies: a session untouched by a load or append for that long expires,
+  with its labels, and frees its slots, and the expired sessions are swept
+  before a cap refuses. Without it, sessions never expire, as before.
+  `MemorySessionStore::with_ttl` is new.
 
 ### Documentation
 
