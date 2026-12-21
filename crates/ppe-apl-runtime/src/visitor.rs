@@ -1101,6 +1101,10 @@ impl ConfigVisitor for AplConfigVisitor {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            // The handler runs `global` at the HTTP hooks, so the narrowing
+            // report must count them; the entity catch-alls record CMF hooks
+            // only, which would otherwise read as narrowed `http.*` coverage.
+            self.record_reached_plugins(&compiled, hook_request, hook_response);
             let route_arc = Arc::new(compiled.clone());
             // `read_headers` and `read_query` are granted to every synthetic policy
             // handler in `install_handler`, so the baseline is passed as-is here.

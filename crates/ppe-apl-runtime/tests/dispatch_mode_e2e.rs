@@ -949,6 +949,27 @@ routes:
     );
 }
 
+#[test]
+fn a_global_response_step_with_no_routes_is_not_reported_as_narrowed() {
+    let alarms = alarms_raised_by_loading(
+        "
+plugins:
+  - name: response-gate
+    kind: builtin
+    hooks: [http.response]
+global:
+  authorization:
+    post_invocation:
+      - \"run(response-gate)\"
+",
+    );
+    assert!(
+        !alarms.contains(&NARROWED.to_owned()),
+        "the entity-less HTTP handler runs `global` at `http.response`, so the \
+         plugin is reached on the one hook it declares: {alarms:?}"
+    );
+}
+
 /// A `delegate(...)` step reaches its plugin on `token.delegate`.
 #[test]
 fn a_delegator_reached_by_a_delegate_step_is_not_reported_as_narrowed() {
