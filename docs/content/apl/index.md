@@ -77,7 +77,9 @@ context (see [Identity](identity.md) for where attributes come from). The forms:
 - Truthiness: a bare attribute is true when present and truthy.
   `authenticated`, `role.hr`, `perm.view_ssn`.
 - Comparison: `delegation.depth > 2`, `client.trust_level == 'trusted'`.
-  Operators: `==`, `!=`, `>`, `>=`, `<`, `<=`.
+  Operators: `==`, `!=`, `>`, `>=`, `<`, `<=`. Equality is typed, so the
+  string `"100"` does not equal `100`, while ordering coerces numeric strings.
+  See [Comparison types](apl-grammar.md#comparison-types).
 - Set membership: `subject.id in authorized_users`, `subject.id not in
   banned_list`.
 - Existence: `exists(delegation.origin_subject_id)` is true when the

@@ -84,6 +84,12 @@ use crate::session_store::SessionStore;
 /// The agent SDK keys its pause/resume loop on this code.
 pub const ELICITATION_PENDING_CODE: i64 = -32120;
 
+/// Violation code when two argument fields flatten to one attribute key.
+pub(crate) const ARGS_AMBIGUOUS_KEY_CODE: &str = "args.ambiguous_key";
+
+/// Violation code when two result fields flatten to one attribute key.
+pub(crate) const RESULT_AMBIGUOUS_KEY_CODE: &str = "result.ambiguous_key";
+
 /// Header an agent echoes on retry to continue a suspended elicitation —
 /// its value is the `elicitation_id` from a prior `-32120`. The handler
 /// seeds it into the bag (`elicitation.id`) before evaluation so the
@@ -543,16 +549,37 @@ impl AplRouteHandler {
         // the cedar substitution snapshots the pre-args view, which is
         // what an author writing `cedar:(resource.id: ${args.X})` would
         // expect.)
-        extract_args(&route_payload.args, &mut bag);
+        //
         // Post phase: also project the upstream result into the bag
         // under `result.<path>`. This is what enables predicates like
         // `redact(result.ssn) when !perm.view_ssn` and `require(...)`
         // gates that branch on the result. Pre phases skip this — the
         // result is `None` by construction.
-        if matches!(self.phase, Phase::Post)
-            && let Some(result_value) = route_payload.result.as_ref()
-        {
-            extract_result(result_value, &mut bag);
+        //
+        // Two fields that flatten to one key would leave the bag holding
+        // only one of them, so the phase fails closed instead.
+        // The colliding key is caller-chosen, so it is not logged.
+        let flattened = extract_args(&route_payload.args, &mut bag)
+            .map_err(|_collision| ARGS_AMBIGUOUS_KEY_CODE)
+            .and_then(|()| match (self.phase, route_payload.result.as_ref()) {
+                (Phase::Post, Some(result_value)) => extract_result(result_value, &mut bag)
+                    .map_err(|_collision| RESULT_AMBIGUOUS_KEY_CODE),
+                _ => Ok(()),
+            });
+        if let Err(code) = flattened {
+            tracing::warn!(
+                route = %self.route.route_key,
+                code,
+                "payload fields collide in the attribute bag; failing closed"
+            );
+            let mut v = PluginViolation::new(code, "payload fields collide on one attribute key");
+            decorate_denial_response(&mut v, self.route.response.as_ref());
+            return Ok(Box::new(ErasedResultFields {
+                continue_processing: false,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: Some(v),
+            }));
         }
 
         // Real delegation invoker, sharing the CMF invoker's

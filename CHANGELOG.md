@@ -222,6 +222,55 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   the defaults, as `ratelimit/limitador` does, including in a route
   `plugins:` override. The quota's own `config.on_error` (`deny` or `allow`)
   is unchanged.
+- **Payload fields that flatten to one attribute key are refused.**
+  `{"payment": {"amount": 1000000}, "payment.amount": 5}` wrote both values to
+  `args.payment.amount`, and the decoy could win, so a predicate on the nested
+  value judged the one the tool ignores. Such a call now denies with
+  `args.ambiguous_key`, and such a response with `result.ambiguous_key`. A
+  dotted member name that collides with nothing is still accepted.
+  `extract_args`, `extract_result`, `BagBuilder::with_args` and
+  `BagBuilder::with_result` now return `Result<_, AmbiguousKey>`.
+- **A field rule no longer skips a dotted spelling of its field.** A lone
+  dotted member name, `{"user.ssn": "123"}`, is read as `result.user.ssn` by
+  predicates, but a field rule resolves its path through nested objects, found
+  nothing, and skipped it, so `result: {user.ssn: redact}` sent the value
+  unredacted and an `args:` validator on `payment.amount` passed
+  `{"payment.amount": "0"}`. A field rule or `do:` field op whose field the
+  payload holds under a dotted member name now denies with
+  `args.dotted_field_unreachable` or `result.dotted_field_unreachable`. Dotted
+  names the rule does not spell, such as `report.pdf`, are still accepted.
+- **A dotted name too deep to nest denies instead of aborting the host.** CEL
+  and OPA nest the flat bag by its dots, one level per name, and recursed once
+  per level. One argument, result or (for OPA) header name holding about 100k
+  dots overflowed the stack and aborted the whole process. A bag key that
+  splits into more than `MAX_STRUCTURED_DEPTH` (128) names now denies the CEL,
+  OPA or `kubernetes-sar` step with `pdp.input_too_deep`, whatever `on_error`
+  says, and a CEL `when:` condition errors, which denies.
+  `bag_to_context`, `bag_to_input`, `build_input` and `build_rego_input` now
+  return `Result<_, KeyTooDeep>`, and `PdpDecision::input_too_deep` builds the
+  shared deny.
+- **A dotted header name no longer hides another header from OPA.** The Rego
+  input split header names on their dots, so a client header `x-bot-score.z`
+  turned `input.http.request_headers["x-bot-score"]` into an object and hid the
+  value a gateway set there. OPA now keeps each request and response header
+  name whole, as CEL does: `input.http.request_headers["x-bot-score.z"]` is a
+  key of its own, and a dotted header name no longer counts toward the
+  `pdp.input_too_deep` limit. Rego that read a dotted header through nested
+  fields (`input.http.request_headers["x"]["y"]`) must use the full name.
+- **APL `==` between an integer and a float is exact.** The integer was
+  converted to a float first, so above 2^53 distinct values compared equal:
+  `args.n == 9007199254740992.0` held for `9007199254740993`, and `!=` was
+  false. An integer now equals a float only when the float is a whole number
+  that converts back to that exact integer. `1 == 1.0` and `0 == -0.0` still
+  hold, and `NaN` equals no integer.
+
+### Documentation
+
+- **APL comparison types are documented.** `==` and `!=` are typed: the
+  string `"0"` does not equal the number `0`, so `!=` holds between them,
+  while `<`, `<=`, `>` and `>=` coerce numeric strings. The APL grammar now
+  says so, shows how an equality-shaped deny rule misses a differently typed
+  argument, and recommends an `args:` type validator or an allow-list rule.
 
 ## [0.9.0] - 2026-12-17
 

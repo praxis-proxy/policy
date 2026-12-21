@@ -3243,6 +3243,7 @@ dependencies = [
  "praxis-policy-apl-core",
  "praxis-policy-core",
  "serde_json",
+ "thiserror",
  "tokio",
 ]
 

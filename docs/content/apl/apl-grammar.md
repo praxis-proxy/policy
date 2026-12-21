@@ -180,6 +180,23 @@ A bare path is true when its value is truthy. `exists(path)` is true when the
 key is present, regardless of its value. A JSON `null` or object under
 `args` or `result` counts as present.
 
+A member name of `args` or `result` may contain `.`: `{"payment.amount": 5}`
+is read as `args.payment.amount`. When two fields flatten to the same key, as
+in `{"payment": {"amount": 1}, "payment.amount": 5}`, the route denies the call
+with `args.ambiguous_key`, or the response with `result.ambiguous_key`.
+
+A field rule under `args:` or `result:`, and a field op in a `do:` body,
+resolve their path through nested objects, so `user.ssn` does not find
+`{"user.ssn": "123"}`. Rather than skip a value a predicate reads at that path,
+the route denies the call with `args.dotted_field_unreachable`, or the response
+with `result.dotted_field_unreachable`, whenever the payload holds the rule's
+field under a dotted member name: one key for the whole path, as in
+`{"user.ssn": "123"}`, or for part of it, as in `{"user": {"ssn.last4": ...}}`
+under `user.ssn.last4`. Arrays along the path and `**` are read as the rule
+reads them, so `rows.user.ssn` denies a response with
+`{"rows": [{"user.ssn": "123"}]}`. A dotted name the field does not spell,
+such as `{"report.pdf": 1}` or `{"api.example.com": "up"}`, is left alone.
+
 The attribute must be on the left of a comparison. The right operand is a
 literal, number, or Boolean. Use `in` or `not in` to test a value against an
 attribute containing a set:
@@ -198,6 +215,50 @@ string. It is an operator only after a path, so an attribute named
 ```apl
 http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-oai-'
 ```
+
+### Comparison types
+
+`==` and `!=` are typed. An argument keeps its JSON type, and `==` is false
+between values of different types: a string equals only a string, a Boolean
+only a Boolean, and a number only a number. An integer and a float compare by
+exact value, so `args.n == 1` holds for `1.0`, but an integer past 2^53 does
+not equal the float it would round to. Nothing else is coerced, so
+`args.amount == 0` is false for the string `"0"`, `args.amount == "0"` is false
+for the number `0`, and `args.flag == true` is false for the string `"true"`.
+
+`!=` is exactly `!(... == ...)`, so it is true across types:
+`args.amount != 0` holds for `"0"`. It is also true when the attribute is
+absent, where `==` is false.
+
+`<`, `<=`, `>` and `>=` are numeric and coerce. A numeric-looking string on
+either side is parsed as a number, because tool arguments often arrive as
+strings, so `args.amount > 10000` holds for `"25000"`. A value that is not a
+finite number, such as a Boolean, a non-numeric string or `"NaN"`, cannot be
+ordered, and the phase denies. An absent attribute makes the comparison false.
+
+The asymmetry matters in an equality-shaped deny rule. An upstream that parses
+`"0"` as 0 still receives the call:
+
+<!-- validate: apl-rule -->
+```apl
+args.account_id == 0: deny
+```
+
+Validate the argument's type with an `args:` [field
+pipeline](index.md#field-pipelines). `int` accepts only a JSON integer, so the
+string `"0"` denies the call:
+
+<!-- validate: route-body -->
+```yaml
+args:
+  account_id: "int"
+authorization:
+  pre_invocation:
+    - "args.account_id == 0: deny"
+```
+
+Or write the rule as an allow-list, `require(args.account_id == 7)` or
+`args.account_id != 7: deny`, which fails closed on a value of another type.
 
 ### Authentication conditions
 

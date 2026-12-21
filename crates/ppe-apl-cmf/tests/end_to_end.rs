@@ -284,6 +284,7 @@ route:
     let mut bag = BagBuilder::new()
         .with_security(&alice_hr())
         .with_args(&args)
+        .expect("args without colliding keys")
         .build();
     assert_eq!(bag.get_bool("args.include_ssn"), Some(true));
 

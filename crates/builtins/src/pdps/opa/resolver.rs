@@ -596,11 +596,14 @@ impl PdpResolver for OpaResolver {
         //
         //    Building, converting, evaluating and dropping nested client JSON
         //    recurses, so each synchronous part runs with stack headroom.
+        //    A key too deep to nest denies whatever `on_error` says.
         //
         //    The evaluation runs under the time budget, and its slot moves into
         //    the closure, so one whose caller gave up keeps the slot until it
         //    stops.
-        let input = stack::guarded(|| build_rego_input(bag, structured));
+        let Ok(input) = stack::guarded(|| build_rego_input(bag, structured)) else {
+            return Ok(PdpDecision::input_too_deep());
+        };
         let Some(slot) = self.evaluation_slots.try_acquire(self.dialect.key()) else {
             return Ok(PdpDecision::evaluation_capacity_exceeded());
         };
@@ -1114,7 +1117,8 @@ mod eval_tests {
     use super::*;
 
     use praxis_policy_apl_core::route::{
-        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE,
+        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
+        MAX_STRUCTURED_DEPTH,
     };
 
     /// Build a resolver from a set of inline global modules.
@@ -2146,6 +2150,78 @@ modules:
     fn deeply_nested_args_evaluate_on_a_small_stack() {
         let out = deep_args_on_a_small_stack("package authz\nallow if input.args.a\n");
         assert_eq!(out.decision, Decision::Allow, "{out:?}");
+    }
+
+    /// A bag key under `prefix` that splits into `segments` dotted names.
+    fn dotted_key(prefix: &str, segments: usize) -> String {
+        let prefix_segments = prefix.split('.').count();
+        format!("{prefix}.{}z", "a.".repeat(segments - prefix_segments - 1))
+    }
+
+    fn denied_too_deep(out: &PdpDecision) -> bool {
+        matches!(
+            &out.decision,
+            Decision::Deny { rule_source, .. } if rule_source == INPUT_TOO_DEEP_CODE
+        )
+    }
+
+    /// One shallow member name holding 100k dots passes the structured-depth
+    /// check. Split into a 100k-level tree on the async worker, it overflowed
+    /// the stack and aborted the process. It denies instead, even under
+    /// `on_error: allow`.
+    #[test]
+    fn a_key_with_too_many_dotted_segments_denies_without_overflowing() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut bag = AttributeBag::new();
+        bag.set(dotted_key("args", 100_000), 1_i64);
+        let resolver = resolver(&["package deep\nallow := true\n"], OnError::Allow);
+        let out = runtime
+            .block_on(async move {
+                tokio::spawn(async move {
+                    resolver
+                        .evaluate(&call("data.deep.allow", None), &bag)
+                        .await
+                })
+                .await
+                .expect("the evaluation task must not die")
+            })
+            .unwrap();
+        assert!(denied_too_deep(&out), "{out:?}");
+    }
+
+    /// A header name is one name, however many dots it holds.
+    #[tokio::test]
+    async fn a_dotted_header_name_is_not_too_deep() {
+        let r = resolver(&["package deep\nallow := true\n"], OnError::Deny);
+        for headers in ["http.request_headers", "http.response_headers"] {
+            let mut bag = AttributeBag::new();
+            bag.set(dotted_key(headers, 100_000), "1");
+            let out = r
+                .evaluate(&call("data.deep.allow", None), &bag)
+                .await
+                .unwrap();
+            assert_eq!(out.decision, Decision::Allow, "{headers}: {out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_may_split_into_as_many_segments_as_structured_input_nests() {
+        let r = resolver(&["package deep\nallow := true\n"], OnError::Deny);
+        for (segments, too_deep) in [
+            (MAX_STRUCTURED_DEPTH, false),
+            (MAX_STRUCTURED_DEPTH + 1, true),
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set(dotted_key("args", segments), 1_i64);
+            let out = r
+                .evaluate(&call("data.deep.allow", None), &bag)
+                .await
+                .unwrap();
+            assert_eq!(denied_too_deep(&out), too_deep, "{segments}: {out:?}");
+        }
     }
 
     #[test]

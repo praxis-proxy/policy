@@ -18,7 +18,7 @@
 //                         `args.user.roles`  : StringSet({"hr"})
 //
 // In args/result, null values receive a non-scalar marker, distinct from a
-// missing key. Claim, data, framework, and custom paths retain their existing
+// missing key, and two fields that flatten to one key are refused. Claim, data, framework, and custom paths retain their existing
 // flattening semantics.
 
 use praxis_policy_apl_core::{AttributeBag, AttributeValue};
@@ -27,19 +27,53 @@ use std::collections::HashSet;
 
 use crate::constants::{BAG_ARGS_PREFIX, BAG_RESULT_PREFIX};
 
+/// Two fields of an args or result payload that flatten to the same bag key,
+/// such as `{"a": {"b": 1}, "a.b": 2}` at `args.a.b`.
+///
+/// A route refuses such a payload: the bag can hold only one of the values,
+/// and a policy reading the key could judge the one the tool ignores.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("two payload fields flatten to the attribute key `{key}`")]
+pub struct AmbiguousKey {
+    /// The bag key both fields flatten to.
+    pub key: String,
+}
+
 /// Flatten an args JSON value into bag keys. An object writes
 /// `args.<dotted>` children; a top-level scalar or scalar array writes
 /// the bare key `args`.
-pub fn extract_args(args: &Value, bag: &mut AttributeBag) {
+///
+/// # Errors
+/// Returns [`AmbiguousKey`] when two fields flatten to the same key. A
+/// dotted member name that collides with nothing is accepted.
+///
+/// ```
+/// use praxis_policy_apl_cmf::extract_args;
+/// use praxis_policy_apl_core::AttributeBag;
+/// use serde_json::json;
+///
+/// let mut bag = AttributeBag::new();
+/// extract_args(&json!({"payment.amount": 5}), &mut bag)?;
+/// assert_eq!(bag.get_int("args.payment.amount"), Some(5));
+///
+/// let ambiguous = json!({"payment": {"amount": 1_000_000}, "payment.amount": 5});
+/// let error = extract_args(&ambiguous, &mut AttributeBag::new()).unwrap_err();
+/// assert_eq!(error.key, "args.payment.amount");
+/// # Ok::<(), praxis_policy_apl_cmf::AmbiguousKey>(())
+/// ```
+pub fn extract_args(args: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
     // `walk` builds dotted paths itself; strip the trailing `.` from
     // the canonical prefix to match its signature.
-    walk_inner(args, BAG_ARGS_PREFIX.trim_end_matches('.'), bag, true);
+    walk_inner(args, BAG_ARGS_PREFIX.trim_end_matches('.'), bag, true)
 }
 
 /// Flatten a result JSON value into bag keys. Same shapes as
 /// [`extract_args`], under `result` / `result.<dotted>`.
-pub fn extract_result(result: &Value, bag: &mut AttributeBag) {
-    walk_inner(result, BAG_RESULT_PREFIX.trim_end_matches('.'), bag, true);
+///
+/// # Errors
+/// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+pub fn extract_result(result: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
+    walk_inner(result, BAG_RESULT_PREFIX.trim_end_matches('.'), bag, true)
 }
 
 /// Flatten a static attribute tree into `data.*` keys. Same walk as
@@ -51,13 +85,26 @@ pub fn extract_data(tree: &praxis_policy_apl_core::AttributeTree, bag: &mut Attr
 }
 
 pub(crate) fn walk(value: &Value, prefix: &str, bag: &mut AttributeBag) {
-    walk_inner(value, prefix, bag, false);
+    // Only the args and result walk refuses collisions, so this one cannot fail.
+    let _ = walk_inner(value, prefix, bag, false);
 }
 
-fn walk_inner(value: &Value, prefix: &str, bag: &mut AttributeBag, mark_non_scalar: bool) {
+/// Flatten `value` under `prefix`. `payload` selects the args and result
+/// semantics: non-scalars are marked, and a key written twice is refused.
+fn walk_inner(
+    value: &Value,
+    prefix: &str,
+    bag: &mut AttributeBag,
+    payload: bool,
+) -> Result<(), AmbiguousKey> {
+    if payload && bag.get(prefix).is_some() {
+        return Err(AmbiguousKey {
+            key: prefix.to_owned(),
+        });
+    }
     match value {
         Value::Object(map) => {
-            if mark_non_scalar && !prefix.is_empty() {
+            if payload && !prefix.is_empty() {
                 bag.set(prefix, AttributeValue::NonScalar);
             }
             for (key, sub) in map {
@@ -66,7 +113,7 @@ fn walk_inner(value: &Value, prefix: &str, bag: &mut AttributeBag, mark_non_scal
                 } else {
                     format!("{prefix}.{key}")
                 };
-                walk_inner(sub, &dotted, bag, mark_non_scalar);
+                walk_inner(sub, &dotted, bag, payload)?;
             }
         },
         Value::Array(items) => {
@@ -101,7 +148,7 @@ fn walk_inner(value: &Value, prefix: &str, bag: &mut AttributeBag, mark_non_scal
             // but evaluates an empty set fine. See `security.rs`.
             if ok {
                 bag.set(prefix, set);
-            } else if mark_non_scalar {
+            } else if payload {
                 bag.set(prefix, AttributeValue::NonScalar);
             }
         },
@@ -114,9 +161,10 @@ fn walk_inner(value: &Value, prefix: &str, bag: &mut AttributeBag, mark_non_scal
                 bag.set(prefix, f);
             }
         },
-        Value::Null if mark_non_scalar => bag.set(prefix, AttributeValue::NonScalar),
+        Value::Null if payload => bag.set(prefix, AttributeValue::NonScalar),
         Value::Null => {},
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,7 +191,8 @@ mod tests {
                 "nested_array": [[1]],
             }),
             &mut bag,
-        );
+        )
+        .unwrap();
         for key in ["args.object", "args.null", "args.nested_array"] {
             assert_eq!(bag.get(key), Some(&AttributeValue::NonScalar), "{key}");
         }
@@ -152,10 +201,63 @@ mod tests {
     }
 
     #[test]
+    fn a_dotted_key_colliding_with_a_nested_path_is_refused() {
+        for (args, key) in [
+            (
+                r#"{"order":{"payment":{"amount":1000000},"payment.amount":5}}"#,
+                "args.order.payment.amount",
+            ),
+            (
+                r#"{"order":{"payment.amount":5,"payment":{"amount":1000000}}}"#,
+                "args.order.payment.amount",
+            ),
+            (r#"{"a.b":{"c":1},"a":{"b":{"d":2}}}"#, "args.a.b"),
+            (r#"{"a":{"b":{"c":1}},"a.b":5}"#, "args.a.b"),
+        ] {
+            let result = extract_args(
+                &serde_json::from_str(args).unwrap(),
+                &mut AttributeBag::new(),
+            );
+            assert_eq!(
+                result,
+                Err(AmbiguousKey {
+                    key: key.to_owned()
+                }),
+                "{args} must be refused"
+            );
+        }
+        let result = extract_result(
+            &serde_json::from_str(r#"{"a":{"b":"real"},"a.b":"decoy"}"#).unwrap(),
+            &mut AttributeBag::new(),
+        );
+        assert_eq!(
+            result,
+            Err(AmbiguousKey {
+                key: "result.a.b".to_owned()
+            }),
+            "a result collision must be refused"
+        );
+    }
+
+    #[test]
+    fn a_dotted_key_that_collides_with_nothing_is_kept() {
+        let mut bag = AttributeBag::new();
+        extract_args(
+            &json!({"payment.amount": 5, "a": 1, "a.b": 2, "tags": ["x"], "tags.n": 3}),
+            &mut bag,
+        )
+        .unwrap();
+        assert_eq!(bag.get_int("args.payment.amount"), Some(5));
+        assert_eq!(bag.get_int("args.a"), Some(1));
+        assert_eq!(bag.get_int("args.a.b"), Some(2));
+        assert_eq!(bag.get_int("args.tags.n"), Some(3));
+    }
+
+    #[test]
     fn args_scalars_at_top_level() {
         let args = json!({ "include_ssn": true, "amount": 100, "name": "alice" });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get_bool("args.include_ssn"), Some(true));
         assert_eq!(bag.get_int("args.amount"), Some(100));
         assert_eq!(bag.get_string("args.name"), Some("alice"));
@@ -164,17 +266,17 @@ mod tests {
     #[test]
     fn top_level_scalar_payload_uses_the_bare_prefix() {
         let mut bag = AttributeBag::new();
-        extract_args(&json!("hello"), &mut bag);
+        extract_args(&json!("hello"), &mut bag).unwrap();
         assert_eq!(bag.get_string("args"), Some("hello"));
         assert_eq!(bag.len(), 1);
 
         let mut bag = AttributeBag::new();
-        extract_args(&json!(true), &mut bag);
+        extract_args(&json!(true), &mut bag).unwrap();
         assert_eq!(bag.get_bool("args"), Some(true));
         assert_eq!(bag.len(), 1);
 
         let mut bag = AttributeBag::new();
-        extract_result(&json!(42), &mut bag);
+        extract_result(&json!(42), &mut bag).unwrap();
         assert_eq!(bag.get_int("result"), Some(42));
         assert_eq!(bag.len(), 1);
     }
@@ -182,12 +284,12 @@ mod tests {
     #[test]
     fn top_level_scalar_array_payload_uses_the_bare_prefix() {
         let mut bag = AttributeBag::new();
-        extract_args(&json!(["a", "b"]), &mut bag);
+        extract_args(&json!(["a", "b"]), &mut bag).unwrap();
         assert!(bag.set_contains("args", "a"));
         assert!(bag.set_contains("args", "b"));
 
         let mut bag = AttributeBag::new();
-        extract_result(&json!([]), &mut bag);
+        extract_result(&json!([]), &mut bag).unwrap();
         assert!(bag.contains("result"));
         assert!(!bag.set_contains("result", "anything"));
     }
@@ -196,7 +298,7 @@ mod tests {
     fn args_nested_objects_dotted() {
         let args = json!({ "user": { "id": "alice", "profile": { "tier": "gold" } } });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get_string("args.user.id"), Some("alice"));
         assert_eq!(bag.get_string("args.user.profile.tier"), Some("gold"));
     }
@@ -205,7 +307,7 @@ mod tests {
     fn args_string_array_becomes_string_set() {
         let args = json!({ "tags": ["urgent", "audit"] });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert!(bag.set_contains("args.tags", "urgent"));
         assert!(bag.set_contains("args.tags", "audit"));
         assert!(!bag.set_contains("args.tags", "missing"));
@@ -218,7 +320,7 @@ mod tests {
     fn empty_array_becomes_an_empty_string_set_not_a_missing_key() {
         let args = json!({ "tags": [], "nested": { "roles": [] } });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert!(
             bag.contains("args.tags"),
             "an empty array must set the key, or membership errors",
@@ -236,7 +338,7 @@ mod tests {
     fn scalar_array_elements_are_coerced_to_strings() {
         let args = json!({ "mixed": ["a", 1, true], "ids": [1, 2], "n": ["a", null] });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert!(bag.set_contains("args.mixed", "a"));
         assert!(bag.set_contains("args.mixed", "1"));
         assert!(bag.set_contains("args.mixed", "true"));
@@ -254,7 +356,7 @@ mod tests {
     fn array_holding_a_nested_container_is_marked_non_scalar() {
         let args = json!({ "deep": ["a", [1]], "objs": [{ "k": "v" }] });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get("args.deep"), Some(&AttributeValue::NonScalar));
         assert_eq!(bag.get("args.objs"), Some(&AttributeValue::NonScalar));
     }
@@ -263,7 +365,7 @@ mod tests {
     fn args_null_is_distinct_from_missing() {
         let args = json!({ "maybe": null, "yes": true });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get("args.maybe"), Some(&AttributeValue::NonScalar));
         assert_eq!(bag.get_bool("args.yes"), Some(true));
     }
@@ -272,7 +374,7 @@ mod tests {
     fn result_uses_result_prefix() {
         let result = json!({ "ssn": "123-45-6789", "salary": 50000 });
         let mut bag = AttributeBag::new();
-        extract_result(&result, &mut bag);
+        extract_result(&result, &mut bag).unwrap();
         assert_eq!(bag.get_string("result.ssn"), Some("123-45-6789"));
         assert_eq!(bag.get_int("result.salary"), Some(50000));
         // No args.* keys collected.
@@ -283,7 +385,7 @@ mod tests {
     fn float_numbers_land_as_float() {
         let args = json!({ "score": 0.92 });
         let mut bag = AttributeBag::new();
-        extract_args(&args, &mut bag);
+        extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get_float("args.score"), Some(0.92));
     }
 

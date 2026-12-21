@@ -412,6 +412,42 @@ async fn the_superuser_group_is_never_sent_even_under_on_error_allow() {
 }
 
 #[tokio::test]
+async fn an_argument_name_too_deep_to_nest_denies_without_asking_even_under_on_error_allow() {
+    let token = TokenFile::write(REVIEWER);
+    let api = Arc::new(FakeTransport::new().json(REVIEW_PATH, 201, ALLOWED));
+    let engine = engine(
+        &policy(
+            &token,
+            "      on_error: allow\n",
+            "search",
+            NON_RESOURCE_STEP,
+        ),
+        Some(&api),
+    )
+    .await
+    .expect("the policy loads");
+    let name = format!(
+        "{}z",
+        "a.".repeat(praxis_policy_apl_core::MAX_STRUCTURED_DEPTH)
+    );
+
+    let result = call(
+        &engine,
+        "search",
+        serde_json::json!({ name: 1 }),
+        Some(agent()),
+    )
+    .await;
+
+    assert!(!result.continue_processing, "a key too deep to nest denies");
+    assert_eq!(
+        result.violation.expect("a deny carries a violation").code,
+        praxis_policy_apl_core::INPUT_TOO_DEEP_CODE
+    );
+    assert_eq!(api.call_count(), 0, "no review is sent");
+}
+
+#[tokio::test]
 async fn a_policy_the_resolver_cannot_run_fails_the_load() {
     let token = TokenFile::write(REVIEWER);
     let api = Arc::new(FakeTransport::new());

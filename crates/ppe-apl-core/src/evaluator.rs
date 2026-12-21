@@ -322,24 +322,29 @@ enum OrderOp {
     LtEq,
 }
 
-#[allow(
-    clippy::useless_vec,
-    unused_mut,
-    clippy::cast_precision_loss,
-    reason = "mixed int/float comparison has no exact common type; the same-type \
-              arms above are exact and handle the cases where one exists"
-)]
 fn values_eq(attr: &AttributeValue, lit: &Literal) -> bool {
     match (attr, lit) {
         (AttributeValue::Bool(a), Literal::Bool(b)) => a == b,
         (AttributeValue::Int(a), Literal::Int(b)) => a == b,
         (AttributeValue::Float(a), Literal::Float(b)) => a == b,
         (AttributeValue::String(a), Literal::String(b)) => a == b,
-        // Int↔Float promotion for equality (matches AttributeBag::get_float).
-        (AttributeValue::Int(a), Literal::Float(b)) => (*a as f64) == *b,
-        (AttributeValue::Float(a), Literal::Int(b)) => *a == (*b as f64),
+        (AttributeValue::Int(a), Literal::Float(b)) => int_eq_float(*a, *b),
+        (AttributeValue::Float(a), Literal::Int(b)) => int_eq_float(*b, *a),
         _ => false,
     }
+}
+
+/// Exact mixed equality: `f` must be a whole number in the `i64` range that
+/// converts back to `i`. Promoting `i` to `f64` instead would make 2^53 + 1
+/// equal 2^53. `NaN` and infinities equal no integer; `-0.0` equals `0`.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`f` is whole and inside the i64 range, so the cast is exact"
+)]
+fn int_eq_float(i: i64, f: f64) -> bool {
+    // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
+    const I64_END: f64 = 9.223_372_036_854_776e18;
+    f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) && f as i64 == i
 }
 
 fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<bool, ()> {
@@ -666,7 +671,7 @@ pub async fn evaluate_condition_contained(
 ) -> Result<bool, crate::step::PdpError> {
     if structured.too_deep() {
         return Err(crate::step::PdpError::Dispatch(format!(
-            "structured input nests deeper than {} levels",
+            "input nests deeper than {} levels",
             crate::route::MAX_STRUCTURED_DEPTH
         )));
     }
@@ -700,7 +705,7 @@ async fn evaluate_pdp_contained(
         return Ok(llm_request_missing());
     }
     if structured.too_deep() {
-        return Ok(input_too_deep());
+        return Ok(crate::step::PdpDecision::input_too_deep());
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -738,22 +743,6 @@ fn llm_request_missing() -> crate::step::PdpDecision {
         decision: Decision::Deny {
             reason: Some("PDP step denied: LLM request document is missing".to_owned()),
             rule_source: crate::route::LLM_REQUEST_MISSING_CODE.to_owned(),
-        },
-        diagnostics: Vec::new(),
-    }
-}
-
-/// Deny for a PDP step whose structured input is too deep. The reason names
-/// no value from the input.
-fn input_too_deep() -> crate::step::PdpDecision {
-    crate::step::PdpDecision {
-        cacheable: true,
-        decision: Decision::Deny {
-            reason: Some(format!(
-                "PDP step denied: structured input nests deeper than {} levels",
-                crate::route::MAX_STRUCTURED_DEPTH
-            )),
-            rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
         },
         diagnostics: Vec::new(),
     }
@@ -1682,14 +1671,28 @@ async fn dispatch_field_op(
         });
     };
 
-    // Expand intermediate arrays; excessive fan-out fails closed.
-    let Some(paths) = crate::route::expand_for_pipeline(root, subpath, stages) else {
-        return EffectOutcome::Halt(Decision::Deny {
-            reason: Some(format!(
-                "FieldOp path `{path}` expands to too many elements to redact safely"
-            )),
-            rule_source: fallback_source.to_owned(),
-        });
+    // Expand intermediate arrays; excessive fan-out and a dotted member the
+    // op cannot reach fail closed.
+    let paths = match crate::route::field_rule_paths(root, subpath, stages) {
+        Ok(paths) => paths,
+        Err(crate::route::FieldPathRefusal::TooMany) => {
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(format!(
+                    "FieldOp path `{path}` expands to too many elements to redact safely"
+                )),
+                rule_source: fallback_source.to_owned(),
+            });
+        },
+        Err(refusal) => {
+            let side = match side {
+                Side::Args => "args",
+                Side::Result => "result",
+            };
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(refusal.reason(side, subpath)),
+                rule_source: refusal.code(side, fallback_source),
+            });
+        },
     };
 
     let pipeline = crate::pipeline::Pipeline {
@@ -2366,6 +2369,49 @@ mod tests {
         );
     }
 
+    /// Mixed int/float `==` is exact: an integer past 2^53 must not equal
+    /// the float it rounds onto, in either operand order.
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the lossy conversion is the premise under test"
+    )]
+    fn mixed_int_float_equality_is_exact() {
+        let big = 9_007_199_254_740_993_i64; // 2^53 + 1
+        let boundary = 9_007_199_254_740_992_i64; // 2^53
+        let eq_both_ways = |i: i64, f: f64| {
+            let mut bag = AttributeBag::default();
+            bag.set("args.n", AttributeValue::Int(i));
+            let int_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Float(f), &bag);
+            let int_ne = eval_comparison("args.n", CompareOp::NotEq, &Literal::Float(f), &bag);
+            bag.set("args.n", AttributeValue::Float(f));
+            let float_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Int(i), &bag);
+            assert_eq!(
+                int_attr, float_attr,
+                "`==` must be symmetric for {i} and {f}"
+            );
+            assert_eq!(int_ne, !int_attr, "`!=` must negate `==` for {i} and {f}");
+            int_attr
+        };
+
+        assert!(!eq_both_ways(big, boundary as f64), "2^53 + 1 is not 2^53");
+        assert!(eq_both_ways(boundary, boundary as f64), "2^53 is exact");
+        assert!(eq_both_ways(1, 1.0), "1 == 1.0");
+        assert!(!eq_both_ways(1, 1.5), "1 != 1.5");
+        assert!(eq_both_ways(0, -0.0), "0 == -0.0");
+        assert!(!eq_both_ways(0, f64::NAN), "NaN equals nothing");
+        assert!(
+            !eq_both_ways(i64::MAX, f64::INFINITY),
+            "infinity equals no integer"
+        );
+        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range.
+        assert!(
+            !eq_both_ways(i64::MAX, i64::MAX as f64),
+            "i64::MAX is not 2^63"
+        );
+        assert!(eq_both_ways(i64::MIN, i64::MIN as f64), "i64::MIN is -2^63");
+    }
+
     fn deny(reason: &str) -> Effect {
         Effect::Deny {
             reason: Some(reason.into()),
@@ -2832,6 +2878,53 @@ mod tests {
         assert!(
             !eval_condition(&cmp(CompareOp::Gt, 25000), &bag),
             "\"25000\" > 25000 is false"
+        );
+    }
+
+    #[test]
+    fn equality_is_typed_while_ordering_coerces_numeric_strings() {
+        let decide = |source: &str, value: AttributeValue| {
+            let rule = crate::parser::parse_rule(source, "test").expect("the rule parses");
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", value);
+            evaluate_rules(&[rule], &bag)
+        };
+        let denied = |source: &str, value: AttributeValue| {
+            matches!(decide(source, value), Decision::Deny { .. })
+        };
+        let string = |s: &str| AttributeValue::String(s.to_owned());
+
+        assert!(
+            !denied("args.amount == 0: deny", string("0")),
+            "`==` does not coerce: the string \"0\" is not the number 0"
+        );
+        assert!(
+            !denied(r#"args.amount == "0": deny"#, AttributeValue::Int(0)),
+            "`==` does not coerce: the number 0 is not the string \"0\""
+        );
+        assert!(
+            !denied("args.amount == true: deny", string("true")),
+            "`==` does not coerce: the string \"true\" is not the Boolean true"
+        );
+        assert!(
+            denied("args.amount == 0: deny", AttributeValue::Float(0.0)),
+            "`==` compares an integer and a float by value"
+        );
+        assert!(
+            denied("args.amount != 0: deny", string("0")),
+            "`!=` is the negation of `==`, so it holds across types"
+        );
+        assert!(
+            denied("args.amount <= 0: deny", string("0")),
+            "ordering coerces the numeric string \"0\""
+        );
+        assert!(
+            !denied("args.amount < 0: deny", string("0")),
+            "a coerced numeric string orders by value, not fail-closed"
+        );
+        assert!(
+            denied("args.amount < 0: deny", AttributeValue::Bool(true)),
+            "ordering a Boolean is unorderable and fails closed"
         );
     }
 
@@ -4456,6 +4549,14 @@ mod tests {
         };
         assert_eq!(rule_source, crate::route::INPUT_TOO_DEEP_CODE);
         let reason = reason.unwrap();
+        assert_eq!(
+            reason,
+            format!(
+                "PDP step denied: input nests deeper than {} levels",
+                crate::route::MAX_STRUCTURED_DEPTH
+            ),
+            "the reason covers a deep value and a deep dotted key alike"
+        );
         assert!(!reason.contains(DEEP_KEY), "{reason}");
         assert!(!reason.contains(DEEP_LEAF), "{reason}");
     }
@@ -5270,6 +5371,46 @@ mod tests {
             payload.args.get("name").and_then(|v| v.as_str()),
             Some("Jane")
         );
+    }
+
+    #[tokio::test]
+    async fn field_op_over_a_dotted_member_name_denies() {
+        let rule = Rule {
+            condition: Expression::Always,
+            effects: vec![Effect::FieldOp {
+                path: "result.user.ssn".into(),
+                stages: vec![Stage::Redact { condition: None }],
+            }],
+            source: "demo.policy[0]".into(),
+        };
+        let steps = vec![Effect::from(rule)];
+        let mut payload =
+            crate::route::RoutePayload::with_result(json!({}), json!({ "user.ssn": "x" }));
+
+        let eval = evaluate_effects(
+            &steps,
+            &mut AttributeBag::new(),
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Post,
+            &mut payload,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &eval.decision,
+                Decision::Deny { rule_source, .. }
+                    if rule_source == crate::route::RESULT_DOTTED_FIELD_CODE
+            ),
+            "a FieldOp must not skip a dotted spelling of its field: {:?}",
+            eval.decision
+        );
+        assert_eq!(payload.result, Some(json!({ "user.ssn": "x" })));
     }
 
     /// A plugin stage learns which field it's operating on from the
