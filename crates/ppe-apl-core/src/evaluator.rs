@@ -1671,14 +1671,28 @@ async fn dispatch_field_op(
         });
     };
 
-    // Expand intermediate arrays; excessive fan-out fails closed.
-    let Some(paths) = crate::route::expand_for_pipeline(root, subpath, stages) else {
-        return EffectOutcome::Halt(Decision::Deny {
-            reason: Some(format!(
-                "FieldOp path `{path}` expands to too many elements to redact safely"
-            )),
-            rule_source: fallback_source.to_owned(),
-        });
+    // Expand intermediate arrays; excessive fan-out and a dotted member the
+    // op cannot reach fail closed.
+    let paths = match crate::route::field_rule_paths(root, subpath, stages) {
+        Ok(paths) => paths,
+        Err(crate::route::FieldPathRefusal::TooMany) => {
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(format!(
+                    "FieldOp path `{path}` expands to too many elements to redact safely"
+                )),
+                rule_source: fallback_source.to_owned(),
+            });
+        },
+        Err(refusal) => {
+            let side = match side {
+                Side::Args => "args",
+                Side::Result => "result",
+            };
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(refusal.reason(side, subpath)),
+                rule_source: refusal.code(side, fallback_source),
+            });
+        },
     };
 
     let pipeline = crate::pipeline::Pipeline {
@@ -5357,6 +5371,46 @@ mod tests {
             payload.args.get("name").and_then(|v| v.as_str()),
             Some("Jane")
         );
+    }
+
+    #[tokio::test]
+    async fn field_op_over_a_dotted_member_name_denies() {
+        let rule = Rule {
+            condition: Expression::Always,
+            effects: vec![Effect::FieldOp {
+                path: "result.user.ssn".into(),
+                stages: vec![Stage::Redact { condition: None }],
+            }],
+            source: "demo.policy[0]".into(),
+        };
+        let steps = vec![Effect::from(rule)];
+        let mut payload =
+            crate::route::RoutePayload::with_result(json!({}), json!({ "user.ssn": "x" }));
+
+        let eval = evaluate_effects(
+            &steps,
+            &mut AttributeBag::new(),
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Post,
+            &mut payload,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &eval.decision,
+                Decision::Deny { rule_source, .. }
+                    if rule_source == crate::route::RESULT_DOTTED_FIELD_CODE
+            ),
+            "a FieldOp must not skip a dotted spelling of its field: {:?}",
+            eval.decision
+        );
+        assert_eq!(payload.result, Some(json!({ "user.ssn": "x" })));
     }
 
     /// A plugin stage learns which field it's operating on from the

@@ -185,6 +185,18 @@ is read as `args.payment.amount`. When two fields flatten to the same key, as
 in `{"payment": {"amount": 1}, "payment.amount": 5}`, the route denies the call
 with `args.ambiguous_key`, or the response with `result.ambiguous_key`.
 
+A field rule under `args:` or `result:`, and a field op in a `do:` body,
+resolve their path through nested objects, so `user.ssn` does not find
+`{"user.ssn": "123"}`. Rather than skip a value a predicate reads at that path,
+the route denies the call with `args.dotted_field_unreachable`, or the response
+with `result.dotted_field_unreachable`, whenever the payload holds the rule's
+field under a dotted member name: one key for the whole path, as in
+`{"user.ssn": "123"}`, or for part of it, as in `{"user": {"ssn.last4": ...}}`
+under `user.ssn.last4`. Arrays along the path and `**` are read as the rule
+reads them, so `rows.user.ssn` denies a response with
+`{"rows": [{"user.ssn": "123"}]}`. A dotted name the field does not spell,
+such as `{"report.pdf": 1}` or `{"api.example.com": "up"}`, is left alone.
+
 The attribute must be on the left of a comparison. The right operand is a
 literal, number, or Boolean. Use `in` or `not in` to test a value against an
 attribute containing a set:

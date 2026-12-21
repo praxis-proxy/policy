@@ -230,6 +230,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   dotted member name that collides with nothing is still accepted.
   `extract_args`, `extract_result`, `BagBuilder::with_args` and
   `BagBuilder::with_result` now return `Result<_, AmbiguousKey>`.
+- **A field rule no longer skips a dotted spelling of its field.** A lone
+  dotted member name, `{"user.ssn": "123"}`, is read as `result.user.ssn` by
+  predicates, but a field rule resolves its path through nested objects, found
+  nothing, and skipped it, so `result: {user.ssn: redact}` sent the value
+  unredacted and an `args:` validator on `payment.amount` passed
+  `{"payment.amount": "0"}`. A field rule or `do:` field op whose field the
+  payload holds under a dotted member name now denies with
+  `args.dotted_field_unreachable` or `result.dotted_field_unreachable`. Dotted
+  names the rule does not spell, such as `report.pdf`, are still accepted.
 - **A dotted name too deep to nest denies instead of aborting the host.** CEL
   and OPA nest the flat bag by its dots, one level per name, and recursed once
   per level. One argument, result or (for OPA) header name holding about 100k

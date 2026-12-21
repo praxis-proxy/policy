@@ -4651,4 +4651,63 @@ routes:
             "a colliding dotted result key must deny the response"
         );
     }
+
+    #[tokio::test]
+    async fn a_redacted_result_field_cannot_hide_under_a_dotted_name() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: lookup
+    result:
+      user.ssn: "redact"
+"#,
+        )
+        .await;
+        let respond = |content: &str| {
+            let content: serde_json::Value = serde_json::from_str(content).expect("result JSON");
+            MessagePayload {
+                message: Message::with_content(
+                    Role::Assistant,
+                    vec![praxis_policy_core::cmf::ContentPart::ToolResult {
+                        content: praxis_policy_core::cmf::ToolResult {
+                            tool_call_id: "tc".to_owned(),
+                            tool_name: "lookup".to_owned(),
+                            content,
+                            is_error: false,
+                        },
+                    }],
+                ),
+            }
+        };
+        let (dotted, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                respond(r#"{"user.ssn":"123-45-6789"}"#),
+                tool_request("lookup"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            dotted.violation.map(|v| v.code),
+            Some(praxis_policy_apl_core::RESULT_DOTTED_FIELD_CODE.to_owned()),
+            "a dotted spelling of a redacted field must deny the response"
+        );
+        for content in [r#"{"user":{"ssn":"123-45-6789"}}"#, r#"{"report.pdf":1}"#] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    super::HOOK_CMF_TOOL_POST_INVOKE,
+                    respond(content),
+                    tool_request("lookup"),
+                    None,
+                )
+                .await;
+            assert!(
+                result.continue_processing,
+                "{content} passes: {:?}",
+                result.violation
+            );
+        }
+    }
 }
