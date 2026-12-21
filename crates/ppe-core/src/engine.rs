@@ -5390,12 +5390,59 @@ impl PolicyEngine {
             return Err(RouteResolutionError::ResourceDotSegment);
         }
 
+        // Rate-limit, revocation and credential-bind lists skip the cache. A
+        // fill from a request still on an older snapshot could outlive the
+        // clear a reload runs, and would then keep serving that generation's
+        // plugins. A bind runs on an older snapshot by design.
+        let cacheable = matches!(
+            StructuralList::for_hook(hook_name),
+            None | Some(StructuralList::Authentication)
+        );
+
+        // What a named entity runs, its route's annotation included, depends on
+        // its coordinates and the snapshot alone, so a cached answer skips
+        // matching the route table. A pinned route and an HTTP request resolve
+        // from more than the coordinates, so they read the cache further down.
+        let named_cache_key = if cacheable
+            && pinned.is_none()
+            && routing_config.is_some()
+            && entity_type != Some(ENTITY_HTTP)
+        {
+            entity_type.zip(resolved_name)
+        } else {
+            None
+        };
+        if let Some((entity_type, resolved_name)) = named_cache_key
+            && let Some(entries) = self.cached_route_entries(
+                snapshot,
+                entity_type,
+                resolved_name,
+                hook_name,
+                request_scope,
+            )
+        {
+            let named_matched = routing_config
+                .filter(|_| snapshot.declares_assertions)
+                .and_then(|policy_config| {
+                    config::resolve_route(
+                        policy_config,
+                        config::RouteQuery::named(entity_type, resolved_name)
+                            .with_scope(request_scope),
+                    )
+                });
+            return Ok((
+                entries,
+                contract_route(snapshot, None, named_matched.as_ref()),
+            ));
+        }
+
         // The route a named entity resolves to, matched once and shared by the
         // annotation lookup, the `assertions:` contract and the structural lists
-        // below, so all of them run the same route. Matched here because both
-        // the annotation lookup and a cache hit skip the slow path. Guarded on
-        // something reading it, because that walk is what the route cache
-        // exists to avoid. `Some(None)` records that no route matched.
+        // below, so all of them run the same route. Matched here because the
+        // annotation lookup returns before the slow path. Reached only on a
+        // cache miss for an unpinned named entity, and guarded on something
+        // reading it, because that walk is what the route cache exists to
+        // avoid. `Some(None)` records that no route matched.
         let early_named = if entity_type != Some(ENTITY_HTTP)
             && (snapshot.declares_assertions
                 || !snapshot.route_annotations.is_empty()
@@ -5470,8 +5517,21 @@ impl PolicyEngine {
                 },
             };
             if let Some(entry) = candidate {
+                let entries = RouteEntries::flat(vec![entry.clone()]);
+                if let Some((entity_type, resolved_name)) = named_cache_key {
+                    self.cache_route_entries(
+                        snapshot,
+                        RouteCacheKey {
+                            entity_type: entity_type.to_owned(),
+                            resolved_name: resolved_name.to_owned(),
+                            hook_name: hook_name.to_owned(),
+                            scope: request_scope.map(str::to_owned),
+                        },
+                        &entries,
+                    );
+                }
                 return Ok((
-                    RouteEntries::flat(vec![entry.clone()]),
+                    entries,
                     contract_route(snapshot, http_matched.as_ref(), named_matched),
                 ));
             }
@@ -5515,48 +5575,21 @@ impl PolicyEngine {
             ));
         };
 
-        // Rate-limit, revocation and credential-bind lists skip the cache. A
-        // fill from a request still on an older snapshot could outlive the
-        // clear a reload runs, and would then keep serving that generation's
-        // plugins. A bind runs on an older snapshot by design.
-        let cacheable = matches!(
-            StructuralList::for_hook(hook_name),
-            None | Some(StructuralList::Authentication)
-        );
-
-        // Fast path: zero-allocation cache lookup with raw_entry
-        let hash = {
-            use std::hash::BuildHasher as _;
-            let mut hasher = self.cache_hasher.build_hasher();
-            entity_type.hash(&mut hasher);
-            resolved_name.hash(&mut hasher);
-            hook_name.hash(&mut hasher);
-            request_scope.hash(&mut hasher);
-            hasher.finish()
-        };
-        if cacheable {
-            // Recover from poisoning: a panic in another thread while holding
-            // this lock leaves the cache flagged poisoned. The cache's contents
-            // are still valid (HashMap operations are panic-safe and stale
-            // entries are healed by `clear_routing_cache()`), so we don't want
-            // a one-time panic to permanently disable dispatch. Same idiom
-            // applies to all four lock sites in this file.
-            let cache = self
-                .route_cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((_, cached)) = cache.raw_entry().from_hash(hash, |key| {
-                key.entity_type == entity_type
-                    && key.resolved_name == resolved_name
-                    && key.hook_name == hook_name
-                    && key.scope.as_deref() == request_scope
-            }) && cached.generation == snapshot.generation
-            {
-                return Ok((
-                    cached.entries.clone(),
-                    contract_route(snapshot, http_matched.as_ref(), named_matched),
-                ));
-            }
+        // A named entity's lookup above already missed.
+        if cacheable
+            && named_cache_key.is_none()
+            && let Some(entries) = self.cached_route_entries(
+                snapshot,
+                entity_type,
+                resolved_name,
+                hook_name,
+                request_scope,
+            )
+        {
+            return Ok((
+                entries,
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
+            ));
         }
 
         // Slow path: resolve, filter, and cache (allocations only here).
@@ -5709,16 +5742,75 @@ impl PolicyEngine {
             ));
         }
 
-        // Store in cache — owned key allocated only on cache miss.
-        // Reject-on-full: when the cache is at capacity we still return
-        // the freshly resolved Vec but skip memoization, bounding memory
-        // growth from attacker-controlled entity names.
-        let cache_key = RouteCacheKey {
-            entity_type: entity_type.to_owned(),
-            resolved_name: resolved_name.to_owned(),
-            hook_name: hook_name.to_owned(),
-            scope: request_scope.map(str::to_owned),
+        self.cache_route_entries(
+            snapshot,
+            RouteCacheKey {
+                entity_type: entity_type.to_owned(),
+                resolved_name: resolved_name.to_owned(),
+                hook_name: hook_name.to_owned(),
+                scope: request_scope.map(str::to_owned),
+            },
+            &cached,
+        );
+
+        Ok((
+            cached,
+            contract_route(snapshot, http_matched.as_ref(), name_matched.as_ref()),
+        ))
+    }
+
+    /// The entries cached for a lookup, when the cache holds them for this
+    /// snapshot's generation.
+    fn cached_route_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        entity_type: &str,
+        resolved_name: &str,
+        hook_name: &str,
+        scope: Option<&str>,
+    ) -> Option<RouteEntries> {
+        // Fast path: zero-allocation cache lookup with raw_entry
+        let hash = {
+            use std::hash::BuildHasher as _;
+            let mut hasher = self.cache_hasher.build_hasher();
+            entity_type.hash(&mut hasher);
+            resolved_name.hash(&mut hasher);
+            hook_name.hash(&mut hasher);
+            scope.hash(&mut hasher);
+            hasher.finish()
         };
+        // Recover from poisoning: a panic in another thread while holding
+        // this lock leaves the cache flagged poisoned. The cache's contents
+        // are still valid (HashMap operations are panic-safe and stale
+        // entries are healed by `clear_routing_cache()`), so we don't want
+        // a one-time panic to permanently disable dispatch. Same idiom
+        // applies to all four lock sites in this file.
+        let cache = self
+            .route_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .raw_entry()
+            .from_hash(hash, |key| {
+                key.entity_type == entity_type
+                    && key.resolved_name == resolved_name
+                    && key.hook_name == hook_name
+                    && key.scope.as_deref() == scope
+            })
+            .filter(|(_, cached)| cached.generation == snapshot.generation)
+            .map(|(_, cached)| cached.entries.clone())
+    }
+
+    /// Cache the entries a lookup resolved to.
+    fn cache_route_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        cache_key: RouteCacheKey,
+        entries: &RouteEntries,
+    ) {
+        // Reject-on-full: when the cache is at capacity the caller still
+        // returns the freshly resolved entries but they are not memoized,
+        // bounding memory growth from attacker-controlled entity names.
         // Decide under the lock; log outside it so I/O doesn't block readers.
         // One warn per fill cycle — prevents log spam under DoS.
         let should_warn = {
@@ -5746,7 +5838,7 @@ impl PolicyEngine {
                     cache_key,
                     CachedRoute {
                         generation: snapshot.generation,
-                        entries: cached.clone(),
+                        entries: entries.clone(),
                     },
                 );
                 false
@@ -5760,11 +5852,6 @@ impl PolicyEngine {
                  investigate entity name growth.",
             );
         }
-
-        Ok((
-            cached,
-            contract_route(snapshot, http_matched.as_ref(), name_matched.as_ref()),
-        ))
     }
 
     /// The `identity.resolve` entries for a route's `authentication:` list.
@@ -14918,6 +15005,58 @@ routes:
             ],
             "the scoped annotation wins for its own scope; every other scope \
              falls back to the unscoped default"
+        );
+    }
+
+    /// A named entity's annotation is served from the route cache once it has
+    /// been resolved, so a repeat call matches no route glob. Emptying the
+    /// cached entry proves the second call read it.
+    #[tokio::test]
+    async fn an_annotated_named_entity_is_served_from_the_route_cache() {
+        let (mgr, _ledger) = recording_engine(
+            "engine_settings:\n  dispatch: policy\nroutes:\n  - tool: \"read_*\"\n",
+        )
+        .await;
+        let annotated: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = make_config("route", 0, PluginMode::Sequential);
+        mgr.annotate_route(
+            "tool",
+            "read_*",
+            None,
+            "test_hook",
+            Arc::new(RecordingHandler::new(cfg.clone(), &annotated)),
+            cfg,
+        );
+        let tool_call = || Extensions {
+            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("read_file".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        dispatch(&mgr, "test_hook", tool_call()).await;
+        assert_eq!(plugins_that_fired(&annotated), vec!["route".to_owned()]);
+        assert_eq!(
+            mgr.routing_cache_size(),
+            1,
+            "the annotation lookup is cached"
+        );
+
+        for cached in mgr
+            .route_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            cached.entries = RouteEntries::flat(Vec::new());
+        }
+        dispatch(&mgr, "test_hook", tool_call()).await;
+        assert_eq!(
+            plugins_that_fired(&annotated),
+            vec!["route".to_owned()],
+            "the repeat call ran the cached entries, not the annotation"
         );
     }
 
