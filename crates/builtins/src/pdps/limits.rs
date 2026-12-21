@@ -115,7 +115,7 @@ impl EvaluationAlarms {
 
     /// Whether the budget alarm would be raised now, consuming the interval
     /// if so. Lets a test see an alarm raised on another thread.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cel"))]
     pub(crate) fn admit_budget_alarm(&self) -> bool {
         self.budget.admit().is_some()
     }
