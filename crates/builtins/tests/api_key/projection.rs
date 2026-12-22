@@ -249,3 +249,31 @@ async fn a_record_field_maps_to_the_session_id_and_separates_sessions() {
     }
     assert_ne!(keys[0], keys[1], "one account, two jobs, two sessions");
 }
+
+/// The factory reports where the session id comes from without reading the
+/// directory, so the engine can compare an override with its base at load.
+#[test]
+fn the_factory_reports_the_session_id_mapping_without_reading_the_directory() {
+    use praxis_policy_builtins::plugins::identity_api_key::{ApiKeyIdentityFactory, KIND};
+    use praxis_policy_core::factory::PluginFactory as _;
+    use praxis_policy_core::plugin::PluginConfig;
+
+    let mapping = |session_id: Option<&str>| {
+        let mut block = file_config("/nonexistent/keys.yaml", None);
+        if let Some(field) = session_id {
+            block["record_map"]["subject"]["session_id"] = serde_json::json!(field);
+        }
+        ApiKeyIdentityFactory
+            .session_id_mapping(&PluginConfig {
+                name: "api-keys".into(),
+                kind: KIND.into(),
+                hooks: vec!["identity.resolve".to_owned()],
+                config: Some(block),
+                ..Default::default()
+            })
+            .expect("the settings are valid")
+    };
+    assert_eq!(mapping(None), None);
+    assert!(mapping(Some("job")).is_some());
+    assert_ne!(mapping(Some("job")), mapping(Some("team")));
+}

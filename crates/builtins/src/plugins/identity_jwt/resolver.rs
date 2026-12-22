@@ -147,6 +147,11 @@ pub struct JwtIdentityResolver {
     /// only inline sources.
     pending_jwks: Vec<TrustedIssuerConfig>,
     claim_mapper: Arc<dyn ClaimMapper>,
+    /// Where the claim map takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    session_id_mapping: Option<String>,
     /// Which identity slot this resolver fills. Drives
     /// `IdentityPayload` slot selection and the `TokenRole` key under
     /// which the raw token gets stashed in
@@ -511,8 +516,9 @@ impl JwtIdentityResolver {
             );
         }
 
-        let claim_mapper: Arc<dyn ClaimMapper> =
-            Arc::new(ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE));
+        let mapper = ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE);
+        let session_id_mapping = mapper.session_id_mapping(&typed.role);
+        let claim_mapper: Arc<dyn ClaimMapper> = Arc::new(mapper);
 
         let uses_legacy_header = typed.header.is_some();
         let credential = typed
@@ -562,10 +568,19 @@ impl JwtIdentityResolver {
             trusted_issuers: std::sync::RwLock::new(trusted_issuers),
             pending_jwks,
             claim_mapper,
+            session_id_mapping,
             role: typed.role,
             location,
             replay,
         })
+    }
+
+    /// Where this resolver takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(&self) -> Option<String> {
+        self.session_id_mapping.clone()
     }
 
     /// The replay guard recording proofs for `issuer`.

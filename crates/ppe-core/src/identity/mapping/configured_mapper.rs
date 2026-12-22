@@ -58,6 +58,17 @@ impl ConfiguredClaimMap {
         &self.map
     }
 
+    /// Where a resolver of `role` takes the subject's session id from, in a
+    /// form only compared for equality. `None` when `role` maps no subject or
+    /// the subject section maps no session id.
+    pub fn session_id_mapping(&self, role: &TokenRole) -> Option<String> {
+        if !matches!(role, TokenRole::User) {
+            return None;
+        }
+        let field = self.map.role(role).ok()?.field("session_id")?;
+        Some(format!("{:?}", field.candidates()))
+    }
+
     /// The policy-visible claims for a role, after the inferred exclusions and
     /// the map's overrides.
     ///

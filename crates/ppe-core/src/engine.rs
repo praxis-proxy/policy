@@ -908,6 +908,14 @@ fn validate_authentication_overrides(
                 "{where_declared}: the plugin's factory rejects the step's `config:` override: {e}"
             ))
         })?;
+        if factory.session_id_mapping(base)? != factory.session_id_mapping(&merged)? {
+            return Err(config_error(format!(
+                "{where_declared}: the step's `config:` override takes the subject's session id \
+                 from somewhere other than the plugin's own config does, so one login would hold \
+                 separate session state, such as taint, where each applies; map \
+                 `subject.session_id` the same way in both"
+            )));
+        }
         if !instance
             .handlers
             .iter()
@@ -17587,6 +17595,67 @@ global:
         }
     }
 
+    /// An `authentication:` override that takes the session id from elsewhere
+    /// than its base would split one login's session state across routes, so
+    /// the load refuses it. One that changes other keys, or repeats the base's
+    /// mapping, loads.
+    #[test]
+    fn an_authentication_override_that_remaps_the_session_id_fails_the_load() {
+        let yaml = |base: &str, step: &str| {
+            format!(
+                r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+    config: {base}
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config: {step}
+  - tool: read_records
+    authentication: [corp-jwt]
+"#
+            )
+        };
+        let load = |yaml: &str| {
+            register_fixture_hooks();
+            let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut factories = PluginFactoryRegistry::new();
+            factories.register("test/reject", Box::new(RejectingFactory(ledger)));
+            let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+            PolicyEngine::from_config(parsed, &factories).map(drop)
+        };
+
+        for (base, step) in [
+            ("{ session: sid }", "{ session: other }"),
+            ("{ session: sid }", "{ session: null }"),
+            ("{ other: 1 }", "{ session: sid }"),
+        ] {
+            let Err(e) = load(&yaml(base, step)) else {
+                panic!("base {base}, override {step}: a remapped session id must fail the load")
+            };
+            assert!(
+                e.to_string()
+                    .contains("takes the subject's session id from somewhere other"),
+                "{e}"
+            );
+        }
+        for (base, step) in [
+            ("{ session: sid }", "{ other: 1 }"),
+            ("{ session: sid }", "{ session: sid, other: 1 }"),
+        ] {
+            load(&yaml(base, step)).unwrap_or_else(|e| {
+                panic!("base {base}, override {step}: the same session id mapping loads: {e}")
+            });
+        }
+    }
+
     /// A [`RecordingFactory`] that refuses any config carrying `reject: true`,
     /// as a factory refuses an override it cannot build, and builds a plugin
     /// whose initialization fails for one carrying `fail_init: true`.
@@ -17617,6 +17686,19 @@ global:
                 });
             }
             Ok(instance)
+        }
+
+        /// The config's `session` string stands in for its session id mapping.
+        fn session_id_mapping(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<Option<String>, Box<PluginError>> {
+            Ok(config
+                .config
+                .as_ref()
+                .and_then(|c| c.get("session"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
         }
     }
 

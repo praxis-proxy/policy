@@ -2034,6 +2034,17 @@ different session-scoped history.
 [#217](https://github.com/praxis-proxy/policy/issues/217) tracks a scope
 that follows the subject across sessions.
 
+Every route must take the session id from the same place, or one login holds
+a separate session on each route and a label tainted on one is not seen on
+another. An `authentication:` step's `config:` replaces each top-level key it
+sets, so an override that sets `claim_map` (or `record_map`) without repeating
+`subject.session_id` drops it. The load refuses an override whose session id
+mapping differs from the plugin's own; repeat the mapping in the override.
+Conditional authentication that picks different resolvers for one user, say
+a JWT on one branch and an API key on another, splits sessions the same way
+when the resolvers map the session id differently, and the load does not catch
+it: map it alike in each, or accept that each credential keeps its own history.
+
 ## Binding tokens to the caller's key (DPoP)
 
 The reference for `DPoP` (RFC 9449) in `identity/jwt`: settings, checks, the

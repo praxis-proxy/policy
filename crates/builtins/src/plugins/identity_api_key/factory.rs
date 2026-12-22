@@ -58,4 +58,10 @@ impl PluginFactory for ApiKeyIdentityFactory {
             handlers: vec![(HOOK_IDENTITY_RESOLVE, handler)],
         })
     }
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        ApiKeyIdentityResolver::session_id_mapping(config)
+    }
 }

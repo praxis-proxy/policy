@@ -61,6 +61,23 @@ pub struct ApiKeyIdentityResolver {
 }
 
 impl ApiKeyIdentityResolver {
+    /// Where `config` takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it. Reads no directory.
+    ///
+    /// # Errors
+    ///
+    /// `PluginError::Config` for settings or a record map [`Self::new`] would
+    /// refuse.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        let settings: ApiKeyResolverConfig = parse_settings(config)?;
+        let mapper = settings.validate().map_err(|e| config_error(config, e))?;
+        Ok(mapper.session_id_mapping(&settings.role))
+    }
+
     /// Build a resolver from its `config:` block.
     ///
     /// # Errors

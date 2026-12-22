@@ -34,7 +34,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   server's answer or the operator's key directory; it is never taken from the
   request. A credential without one still resolves, the claims bag is
   unchanged, and the field travels with subject access rather than behind
-  `read_claims`.
+  `read_claims`. An `authentication:` step's `config:` override that maps the
+  session id differently from the plugin's own config fails the load, since
+  one login would otherwise hold a separate session on each route; a factory
+  reports its mapping through `PluginFactory::session_id_mapping`.
   ([#217](https://github.com/praxis-proxy/policy/issues/217))
 - **Audit records the resolved session.** `SecurityExtension` gains `session`,
   an opaque `audit_id` (a SHA-256 digest of the session store key, never the key

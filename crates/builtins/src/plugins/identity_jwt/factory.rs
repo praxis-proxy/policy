@@ -113,6 +113,16 @@ impl PluginFactory for JwtIdentityFactoryWithReplay {
             handlers: vec![(HOOK_IDENTITY_RESOLVE, handler)],
         })
     }
+
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        Ok(
+            JwtIdentityResolver::with_replay_guard(config.clone(), Arc::clone(&self.replay))?
+                .session_id_mapping(),
+        )
+    }
 }
 
 /// The replay stores of the resolvers [`JwtIdentityFactory`] builds, one per
@@ -177,6 +187,13 @@ impl PluginFactory for JwtIdentityFactory {
             plugin: resolver,
             handlers: vec![(HOOK_IDENTITY_RESOLVE, handler)],
         })
+    }
+
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        Ok(default_resolver(config)?.session_id_mapping())
     }
 }
 
@@ -284,6 +301,49 @@ mod tests {
         JwtIdentityFactory
             .create(&cfg(config))
             .unwrap_or_else(|e| panic!("an extended preset must build: {e:?}"));
+    }
+
+    /// The engine refuses an `authentication:` override whose answer differs
+    /// from its base's, so the answer must tell the session id mappings apart
+    /// and nothing else.
+    #[test]
+    fn the_session_id_mapping_names_where_the_session_id_comes_from() {
+        let mapping = |extra: serde_json::Value| {
+            let mut config = valid_config();
+            let fields = config.as_object_mut().expect("an object");
+            fields.insert("claim_mapper".into(), "keycloak".into());
+            for (key, value) in extra.as_object().expect("an object") {
+                fields.insert(key.clone(), value.clone());
+            }
+            JwtIdentityFactory
+                .session_id_mapping(&cfg(config))
+                .unwrap_or_else(|e| panic!("the config must build: {e:?}"))
+        };
+        let sid = mapping(serde_json::json!({"claim_map": {"subject": {"session_id": "sid"}}}));
+        let preset = mapping(serde_json::json!({}));
+
+        assert!(sid.is_some() && preset.is_some(), "both map a session id");
+        assert_ne!(sid, preset, "`sid` is not the preset's `session_id`");
+        assert_eq!(
+            mapping(serde_json::json!({
+                "claim_map": {"subject": {"session_id": "sid", "teams": "groups"}},
+            })),
+            sid,
+            "another field leaves the session id where it was"
+        );
+        assert_eq!(
+            mapping(serde_json::json!({"claim_map": {"subject": {"teams": "groups"}}})),
+            preset,
+            "a map without `session_id` falls back to the preset's"
+        );
+        assert_eq!(
+            mapping(serde_json::json!({
+                "claim_map": {"client": {"client_id": "azp"}},
+                "role": "client",
+            })),
+            None,
+            "a client resolver fills no subject"
+        );
     }
 
     /// Every shipped preset is nameable through the factory, which is the path a

@@ -90,6 +90,14 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
+    /// Where this block takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(&self) -> Option<String> {
+        self.mapper.session_id_mapping(&self.role)
+    }
+
     /// Compile the block for the plugin `cfg` describes.
     ///
     /// # Errors
