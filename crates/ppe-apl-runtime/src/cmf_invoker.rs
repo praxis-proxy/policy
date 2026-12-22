@@ -212,13 +212,12 @@ where
             }),
             None => None,
         };
-        let session_id: Option<String> = resolved.map(|(key, _source)| key);
-        let session_owner = match session_id {
-            Some(_) => {
-                crate::session_resolver::session_owner(&extensions).map_err(crypto_failed)?
-            },
+        let session_owner = match &resolved {
+            Some((_key, source)) => crate::session_resolver::session_owner(&extensions, *source)
+                .map_err(crypto_failed)?,
             None => None,
         };
+        let session_id: Option<String> = resolved.map(|(key, _source)| key);
 
         // Hydration: union the session's accumulated labels into the
         // request's security labels. Skipped when there's no session_id

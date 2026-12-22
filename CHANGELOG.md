@@ -44,8 +44,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   a host maps when an operator opts in. The session resolver uses it after
   `agent.session_id` and the subject's `session_id` and before the
   identity-derived session, so it can split an identity session but never a
-  verified login. It is bound to the subject and tier-tagged like the other
-  tiers, `SessionSource::Asserted` (`asserted`) records it in audit, and APL
+  verified login. It is keyed by the subject, the calling workload and this
+  gateway, as the identity-derived session is, so another agent acting for
+  the same user cannot name it, and it is tier-tagged like the other tiers.
+  Asserted sessions count against a per-subject budget of their own, so fresh
+  values cannot refuse a subject its verified or identity-derived sessions;
+  set `ttl_seconds` when a host fills it. `SessionSource::Asserted`
+  (`asserted`) records it in audit, and APL
   reads it as `agent.asserted_session_id` under `read_agent`. A caller that
   chooses the value can still leave a session it tainted by naming a new one,
   so fill it only from a value a trusted layer set or checked.

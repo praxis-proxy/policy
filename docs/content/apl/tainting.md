@@ -193,10 +193,22 @@ A `subject` scope for taint that must survive a new session is tracked in
 An asserted session id (`agent.asserted_session_id`) is one the request named
 and nothing verified, such as a header a host maps when an operator opts in. It
 is used only when there is no host or subject session id, so it can split an
-identity-derived session but never a verified login. It is bound to the subject
-like every session id, and audit records its source as `asserted`. A caller
-that chooses it can still leave a session it tainted by naming a new one, so a
-host should fill it only from a value a trusted layer set or checked.
+identity-derived session but never a verified login. Like the identity-derived
+session, it is keyed by the subject, the calling workload and this gateway, so
+another agent acting for the same user cannot name it, and audit records its
+source as `asserted`. A caller that chooses it can still leave a session it
+tainted by naming a new one, so a host should fill it only from a value a
+trusted layer set or checked. Falling back from an asserted session to the
+identity-derived one is a session switch too, so a client must not be able to
+drop the value either.
+
+Asserted sessions count against a per-subject budget of their own, the same
+size as `max_sessions_per_subject`. A client naming fresh values fills only
+that budget and never refuses its subject a verified or identity-derived
+session, though it still counts toward `max_sessions`. Set `ttl_seconds` when a
+host fills asserted ids, or that budget stays full until the process restarts;
+the `valkey` store has no session cap, so without `ttl_seconds` its keys grow
+without bound.
 
 ### What audit records about the session
 

@@ -35,9 +35,14 @@
 //
 //   2. `asserted`: `AgentExtension.asserted_session_id`, a session the
 //      request named and nothing verified, such as a header the host maps
-//      on an operator's opt-in. **Subject-bound** the same way. Used only
-//      when tiers 0 and 1 are empty, so it can split an identity-derived
-//      session but never a host or credential one.
+//      on an operator's opt-in. Keyed by the identity triple and the value,
+//      so it only splits the identity session of one user, calling workload
+//      and gateway, and another agent acting for the same user cannot name
+//      it. Used only when tiers 0 and 1 are empty, so it can split an
+//      identity-derived session but never a host or credential one. Its
+//      sessions count against their own per-owner budget (see
+//      [`session_owner`]), so fresh asserted values cannot fill the slots
+//      verified sessions need.
 //
 //   3. `identity`   — derived: hash of (sub, caller_workload, this_workload).
 //      No special infrastructure needed; the triple is already populated
@@ -198,9 +203,11 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     if let Some(agent) = ext.agent.as_deref()
         && let Some(sid) = agent.asserted_session_id.as_deref()
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, SessionSource::Asserted, sid)?
+        && let Some(sub) = subject_id
     {
-        return Ok(Some((bound, SessionSource::Asserted)));
+        let (actor, aud) = workload_ids(ext);
+        let key = session_key(SessionSource::Asserted, &[Some(sub), actor, aud, Some(sid)])?;
+        return Ok(Some((key, SessionSource::Asserted)));
     }
 
     // Tier 3: identity-derived. Hash the triple
@@ -213,14 +220,7 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
             // session to (sub, *, *) rather than the resolver silently
             // returning None. Important for demos where the gateway
             // hasn't yet attested its own `this_workload` identity.
-            let actor = sec
-                .caller_workload
-                .as_ref()
-                .and_then(|w| w.client_id.as_deref());
-            let aud = sec
-                .this_workload
-                .as_ref()
-                .and_then(|w| w.client_id.as_deref());
+            let (actor, aud) = workload_ids(ext);
             let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
             return Ok(Some((key, SessionSource::Identity)));
         }
@@ -230,14 +230,37 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     Ok(None)
 }
 
+/// The calling workload's and this gateway's client ids, the identity
+/// triple's other two members. Either is `None` when not attested.
+fn workload_ids(ext: &Extensions) -> (Option<&str>, Option<&str>) {
+    let Some(sec) = ext.security.as_deref() else {
+        return (None, None);
+    };
+    let actor = sec
+        .caller_workload
+        .as_ref()
+        .and_then(|w| w.client_id.as_deref());
+    let aud = sec
+        .this_workload
+        .as_ref()
+        .and_then(|w| w.client_id.as_deref());
+    (actor, aud)
+}
+
 /// The owner of the request's session: the hex `sha256` of a domain tag and
 /// the subject id, which a store may count sessions under. `None` without a
 /// subject; every tier of [`resolve_session`] needs one, so a resolved
-/// session always has an owner. All tiers of one subject share it.
+/// session always has an owner. The agent, credential and identity tiers of
+/// one subject share it. An asserted session has an owner of its own, so a
+/// client naming fresh values fills only the asserted budget and never
+/// refuses the subject a verified or identity session.
 ///
 /// # Errors
 /// Returns an error if the selected SHA-256 provider cannot derive the id.
-pub(crate) fn session_owner(ext: &Extensions) -> Result<Option<String>, CryptoError> {
+pub(crate) fn session_owner(
+    ext: &Extensions,
+    source: SessionSource,
+) -> Result<Option<String>, CryptoError> {
     let Some(sub) = ext
         .security
         .as_deref()
@@ -249,6 +272,9 @@ pub(crate) fn session_owner(ext: &Extensions) -> Result<Option<String>, CryptoEr
     let mut hasher = Sha256::new()?;
     hash_field(&mut hasher, Some(SESSION_OWNER_DOMAIN))?;
     hash_field(&mut hasher, Some(sub))?;
+    if source == SessionSource::Asserted {
+        hash_field(&mut hasher, Some(source.as_str()))?;
+    }
     let digest = hasher.finalize()?;
     Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
 }
@@ -652,19 +678,25 @@ mod tests {
         let (sid, src) = resolve_session(&asserted_ext(Some("alice"), "conv-1", None, None))
             .expect("should resolve");
         assert_eq!(src, SessionSource::Asserted);
-        assert_eq!(
-            sid,
-            subject_scoped(Some("alice"), SessionSource::Asserted, "conv-1")
-        );
+        assert_eq!(sid, asserted_key("alice", None, "conv-1"));
         assert_ne!(sid, "conv-1", "raw asserted value must not be the key");
 
         let (bob, _) = resolve_session(&asserted_ext(Some("bob"), "conv-1", None, None)).unwrap();
         assert_ne!(sid, bob, "the same asserted value under another subject");
     }
 
+    /// The asserted key for `sub`, an optional calling workload and `raw`.
+    fn asserted_key(sub: &str, actor: Option<&str>, raw: &str) -> String {
+        session_key(
+            SessionSource::Asserted,
+            &[Some(sub), actor, None, Some(raw)],
+        )
+        .expect("selected SHA-256 backend is available")
+    }
+
     #[test]
     fn tier2_asserted_keys_never_name_another_tiers_bucket() {
-        let asserted = subject_scoped(Some("alice"), SessionSource::Asserted, "s-1");
+        let asserted = asserted_key("alice", None, "s-1");
         assert_ne!(
             asserted,
             subject_scoped(Some("alice"), SessionSource::Agent, "s-1")
@@ -673,6 +705,80 @@ mod tests {
             asserted,
             subject_scoped(Some("alice"), SessionSource::Credential, "s-1")
         );
+    }
+
+    #[test]
+    fn tier2_asserted_sessions_are_separate_per_calling_workload() {
+        // Two agents acting for one user cannot join each other's asserted
+        // session by naming the same value, as the identity tier keeps them
+        // apart.
+        let with_agent = |agent: &str| {
+            let mut ext = asserted_ext(Some("alice"), "conv-1", None, None);
+            ext.security = Some(Arc::new(SecurityExtension {
+                subject: Some(subject_with_session(Some("alice"), None)),
+                caller_workload: Some(WorkloadIdentity {
+                    client_id: Some(agent.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            resolve_session(&ext).expect("should resolve")
+        };
+        let (a, src) = with_agent("agent-a");
+        assert_eq!(src, SessionSource::Asserted);
+        assert_eq!(a, asserted_key("alice", Some("agent-a"), "conv-1"));
+        let (b, _) = with_agent("agent-b");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_asserted_session_has_an_owner_of_its_own() {
+        let ext = asserted_ext(Some("alice"), "conv-1", None, None);
+        let owner = |source| {
+            session_owner(&ext, source)
+                .expect("selected SHA-256 backend is available")
+                .expect("subject is present")
+        };
+        let verified = owner(SessionSource::Credential);
+        assert_eq!(verified, owner(SessionSource::Agent));
+        assert_eq!(verified, owner(SessionSource::Identity));
+        assert_ne!(verified, owner(SessionSource::Asserted));
+    }
+
+    #[tokio::test]
+    async fn filling_the_asserted_budget_leaves_verified_sessions_room() {
+        use crate::session_store::{MemorySessionStore, SessionStore as _, SessionStoreError};
+
+        let store = MemorySessionStore::with_limits(100, 3);
+        let asserted = |value: &str| {
+            let ext = asserted_ext(Some("alice"), value, None, None);
+            let (key, source) = resolve_session(&ext).expect("should resolve");
+            let owner = session_owner(&ext, source).unwrap().unwrap();
+            (owner, key)
+        };
+        for value in ["c-1", "c-2", "c-3"] {
+            let (owner, key) = asserted(value);
+            store
+                .append_owned_labels(&owner, &key, &["l".to_owned()])
+                .await
+                .expect("within the asserted budget");
+        }
+        let (owner, key) = asserted("c-4");
+        assert!(matches!(
+            store
+                .append_owned_labels(&owner, &key, &["l".to_owned()])
+                .await,
+            Err(SessionStoreError::CapacityExceeded)
+        ));
+
+        let login = asserted_ext(Some("alice"), "c-5", None, Some("kc-login"));
+        let (key, source) = resolve_session(&login).expect("should resolve");
+        assert_eq!(source, SessionSource::Credential);
+        let owner = session_owner(&login, source).unwrap().unwrap();
+        store
+            .append_owned_labels(&owner, &key, &["l".to_owned()])
+            .await
+            .expect("a verified session keeps its own budget");
     }
 
     #[test]
@@ -882,11 +988,14 @@ mod tests {
     }
 
     #[test]
-    fn every_session_of_one_subject_has_one_owner() {
+    fn every_verified_session_of_one_subject_has_one_owner() {
         let owner = |sid: &str, sub: &str| {
-            super::session_owner(&extensions_with_agent_and_subject(sid, sub))
-                .unwrap()
-                .expect("a subject owns its sessions")
+            super::session_owner(
+                &extensions_with_agent_and_subject(sid, sub),
+                SessionSource::Agent,
+            )
+            .unwrap()
+            .expect("a subject owns its sessions")
         };
         assert_eq!(
             owner("s1", "alice"),
@@ -900,7 +1009,7 @@ mod tests {
             "the owner is a hash, not the subject"
         );
         assert!(
-            super::session_owner(&Extensions::default())
+            super::session_owner(&Extensions::default(), SessionSource::Identity)
                 .unwrap()
                 .is_none(),
             "no subject, no owner"
