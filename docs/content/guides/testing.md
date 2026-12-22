@@ -212,8 +212,11 @@ make test-security
 
 `tests/utils/src/host.rs` mirrors the per-request sequence of the praxis
 `policy` filter: the identity gate, `cmf.tool_pre_invoke`, delegated
-tokens and request assertions, the upstream, response assertions, then
-`cmf.tool_post_invoke`. It returns engine-level outcomes (allow or deny,
+tokens and request assertions, routed credential binding when requested,
+the upstream, response assertions, then
+`cmf.tool_post_invoke`. For structured tool results, scanners also see
+each text block in order. The host rewrites either body only when the
+pipeline reports a payload change. It returns engine-level outcomes (allow or deny,
 violation code, protocol error details, what the upstream saw), not the
 wire format. It does not reproduce host-owned behavior, which praxis tests
 itself: the SSRF-checking transport, Content-Length fitting of a rewritten
