@@ -11,6 +11,7 @@ use praxis_policy_core::crypto::IntervalLog;
 use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::factory::PluginInstance;
 use praxis_policy_core::hooks::{Extensions, HookHandler, PluginResult, TypedHandlerAdapter};
+use praxis_policy_core::host::HostServices as _;
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT};
 use serde::{Deserialize, Serialize};
@@ -169,7 +170,7 @@ impl Admission {
             tenant: self.tenant.clone(),
         };
 
-        let state = match self.backend.check(&identity, &resource).await {
+        let state = match self.read(&identity, &resource, extensions).await {
             Ok(read) => Some(self.decide(read, complete)?),
             Err(error) => self.on_read_error(&error)?,
         };
@@ -180,6 +181,28 @@ impl Admission {
             subjects: identity.subjects,
             tenant: identity.tenant,
         })
+    }
+
+    /// Bounds the read by the invocation's remaining time, so the executor's
+    /// deadline never fires first: an expiry here is a transient failure that
+    /// `on_error` decides, where the executor's would deny regardless.
+    async fn read(
+        &self,
+        identity: &AdmissionIdentity,
+        resource: &ResourceDimensions,
+        extensions: &Extensions,
+    ) -> Result<AdmissionRead, AdmissionBackendError> {
+        let check = self.backend.check(identity, resource);
+        let Some(remaining) = extensions.remaining_invocation_time() else {
+            return check.await;
+        };
+        tokio::time::timeout(remaining, check)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(AdmissionBackendError::Transient(
+                    "the invocation deadline expired before the read completed".to_owned(),
+                ))
+            })
     }
 
     fn resource(
@@ -379,6 +402,7 @@ fn with_report(report: serde_json::Value) -> PluginResult<MessagePayload> {
 #[expect(clippy::expect_used, reason = "tests assert admission outcomes")]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use praxis_policy_core::cmf::{Message, MessagePayload, Role};
     use praxis_policy_core::context::PluginContext;
@@ -560,6 +584,26 @@ mod tests {
             ),
             "the read is tenant-scoped: {reads:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_invocation_deadline_follows_on_error() {
+        let deadline = |ext: Extensions| ext.with_invocation_deadline(Duration::from_millis(50));
+
+        let (allowed, _, _) = check(StubBackend::stalled(), json!({}), &deadline(ext())).await;
+        let (denied, _, _) = check(
+            StubBackend::stalled(),
+            json!({ "on_error": "deny" }),
+            &deadline(ext()),
+        )
+        .await;
+
+        assert!(
+            !allowed.is_denied(),
+            "on_error: allow admits a read cut off by the deadline"
+        );
+        assert_eq!(reported(&allowed).state, None, "no state was read");
+        assert_denied(&denied, CODE_BACKEND_UNAVAILABLE, 503);
     }
 
     #[tokio::test]

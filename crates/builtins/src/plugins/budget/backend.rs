@@ -159,12 +159,21 @@ pub(crate) mod stub {
         failure: Option<AdmissionBackendError>,
         flags: BTreeMap<Level, AdmissionState>,
         reads: Arc<Mutex<Vec<Read>>>,
+        stall: bool,
     }
 
     impl StubBackend {
         pub(crate) fn failing(error: AdmissionBackendError) -> Self {
             Self {
                 failure: Some(error),
+                ..Self::default()
+            }
+        }
+
+        /// A store that never answers.
+        pub(crate) fn stalled() -> Self {
+            Self {
+                stall: true,
                 ..Self::default()
             }
         }
@@ -194,6 +203,9 @@ pub(crate) mod stub {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((identity.clone(), resource.clone()));
 
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
             if let Some(error) = &self.failure {
                 return Err(error.clone());
             }
