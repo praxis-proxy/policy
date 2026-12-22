@@ -145,7 +145,8 @@ impl<'a> ConditionInput<'a> {
         let mut bag = AttributeBag::new();
         if let Some(http) = http {
             extract_request_attributes(http, &mut bag);
-            // Keep the unverified claim out of the authorization attribute bag.
+            // The shared extractor keeps this claim out of the authorization
+            // bag; add it here, where only conditions see it.
             if bag.get_string("http.authorization.scheme") == Some("bearer")
                 && let Some(issuer) = bag
                     .get_string("http.authorization.credentials")

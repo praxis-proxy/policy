@@ -293,6 +293,28 @@ global:
   operand.
 - **A header sent under two spellings is an error** for any CEL condition,
   since which headers an expression reads is not known at load.
+- **An absent attribute is an error**, not `false` as in APL. CEL denies
+  with `auth.condition_error` when an expression reads a key the request does
+  not carry, such as `http.authorization` on a request without an
+  `Authorization` header, or `http.authorization.unverified_jwt_issuer` for an
+  opaque token. Guard each optional key with `has()`, or the request never
+  reaches a later step.
+
+The issuer example above, written as CEL conditions, guards both keys so an
+opaque bearer token still reaches `cluster-token`:
+
+<!-- evaluate: bearer-jwt-issuer-cel -->
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - first_applicable:
+      fills: subject
+      steps:
+        - when: { cel: "has(http.authorization) && has(http.authorization.unverified_jwt_issuer) && http.authorization.unverified_jwt_issuer == 'https://idp.example.com'" }
+          do: [external-oidc]
+        - when: { cel: "has(http.authorization) && http.authorization.scheme == 'bearer'" }
+          do: [cluster-token]
+```
 
 What denies:
 

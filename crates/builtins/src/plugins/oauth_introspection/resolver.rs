@@ -32,8 +32,8 @@ use serde_json::Value;
 use crate::actor_chain;
 use crate::plugins::oauth_introspection::IntrospectionPlugin;
 use crate::plugins::oauth_introspection::cache::Answer;
-use crate::plugins::oauth_introspection::client::issuer_of;
 use crate::plugins::oauth_introspection::config::IdentitySettings;
+use praxis_policy_core::identity::credential::unverified_jwt_issuer;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -237,7 +237,7 @@ impl HookHandler<IdentityHook> for IntrospectionPlugin {
         };
         // A JWT another issuer minted is never sent here. Declining leaves it
         // for the resolver that trusts that issuer.
-        let named = issuer_of(&token);
+        let named = unverified_jwt_issuer(&token);
         if named
             .as_deref()
             .is_some_and(|named| named != self.settings.issuer)
