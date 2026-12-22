@@ -45,10 +45,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `agent.session_id` and the subject's `session_id` and before the
   identity-derived session, so it can split an identity session but never a
   verified login. It is keyed by the subject, the calling workload and this
-  gateway, as the identity-derived session is, so another agent acting for
-  the same user cannot name it, and it is tier-tagged like the other tiers.
-  Asserted sessions count against a per-subject budget of their own, so fresh
-  values cannot refuse a subject its verified or identity-derived sessions;
+  gateway, as the identity-derived session is, so an agent with a different
+  attested `client_id` cannot name another's (callers with no attested
+  workload share one), and it is tier-tagged like the other tiers. Asserted
+  sessions count against a per-subject budget of their own, so fresh values
+  cannot use up the per-subject slots of a subject's verified or
+  identity-derived sessions, though they still count toward `max_sessions`;
   set `ttl_seconds` when a host fills it. `SessionSource::Asserted`
   (`asserted`) records it in audit, and APL
   reads it as `agent.asserted_session_id` under `read_agent`. A caller that

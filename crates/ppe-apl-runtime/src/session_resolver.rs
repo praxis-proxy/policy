@@ -37,12 +37,13 @@
 //      request named and nothing verified, such as a header the host maps
 //      on an operator's opt-in. Keyed by the identity triple and the value,
 //      so it only splits the identity session of one user, calling workload
-//      and gateway, and another agent acting for the same user cannot name
-//      it. Used only when tiers 0 and 1 are empty, so it can split an
+//      and gateway: an agent whose attested `client_id` differs cannot name
+//      another's, though callers with no attested workload share one. Used
+//      only when tiers 0 and 1 are empty, so it can split an
 //      identity-derived session but never a host or credential one. Its
 //      sessions count against their own per-owner budget (see
-//      [`session_owner`]), so fresh asserted values cannot fill the slots
-//      verified sessions need.
+//      [`session_owner`]), so fresh asserted values cannot fill the
+//      subject's per-owner slots; they still count toward the global cap.
 //
 //   3. `identity`   — derived: hash of (sub, caller_workload, this_workload).
 //      No special infrastructure needed; the triple is already populated
@@ -255,8 +256,9 @@ fn workload_ids(ext: &Extensions) -> (Option<&str>, Option<&str>) {
 /// subject; every tier of [`resolve_session`] needs one, so a resolved
 /// session always has an owner. The agent, credential and identity tiers of
 /// one subject share it. An asserted session has an owner of its own, so a
-/// client naming fresh values fills only the asserted budget and never
-/// refuses the subject a verified or identity session.
+/// client naming fresh values fills only the asserted per-owner budget, not
+/// the one verified and identity sessions use. Every owner shares a store's
+/// global cap.
 ///
 /// # Errors
 /// Returns an error if the selected SHA-256 provider cannot derive the id.

@@ -195,8 +195,8 @@ and nothing verified, such as a header a host maps when an operator opts in. It
 is used only when there is no host or subject session id, so it can split an
 identity-derived session but never a verified login. Like the identity-derived
 session, it is keyed by the subject, the calling workload and this gateway, so
-another agent acting for the same user cannot name it, and audit records its
-source as `asserted`. A caller that chooses it can still leave a session it
+an agent whose attested `client_id` differs cannot name another's (callers with
+no attested workload share one), and audit records its source as `asserted`. A caller that chooses it can still leave a session it
 tainted by naming a new one, so a host should fill it only from a value a
 trusted layer set or checked. Falling back from an asserted session to the
 identity-derived one is a session switch too, so a client must not be able to
@@ -204,8 +204,9 @@ drop the value either.
 
 Asserted sessions count against a per-subject budget of their own, the same
 size as `max_sessions_per_subject`. A client naming fresh values fills only
-that budget and never refuses its subject a verified or identity-derived
-session, though it still counts toward `max_sessions`. Set `ttl_seconds` when a
+that budget, not the per-subject slots of its subject's verified or
+identity-derived sessions. Every session still counts toward `max_sessions`,
+so a full global cap refuses new sessions of every tier. Set `ttl_seconds` when a
 host fills asserted ids, or that budget stays full until the process restarts;
 the `valkey` store has no session cap, so without `ttl_seconds` its keys grow
 without bound.
@@ -219,8 +220,9 @@ handler decides on, allowed or denied, carries `security.session`:
   key under a fixed prefix. Every record of one session carries the same id and
   a new login gets a new one, so records join on it. It is neither the store
   key nor the raw session id, and cannot be used to address session state.
-- `source`: the tier the session came from, `agent`, `credential` or
-  `identity`, which says how tightly the session is bound to one login.
+- `source`: the tier the session came from, `agent`, `credential`,
+  `asserted` or `identity`, which says how tightly the session is bound to one
+  login.
 
 Only the engine sets the field. A value a host passes in is cleared at entry,
 and a plugin cannot write it. An audit sink sees it with subject or labels

@@ -1235,6 +1235,7 @@ async fn resolved_session(mgr: &PolicyEngine, mut ext: Extensions) -> Option<Res
     let (result, _bg) = mgr
         .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
         .await;
+    assert!(result.continue_processing, "the tagger route allows");
     result
         .modified_extensions
         .and_then(|ext| ext.security.as_ref()?.session.clone())
@@ -1363,17 +1364,24 @@ routes:
     mgr.load_config_yaml(YAML).expect("load_config_yaml");
     mgr.initialize().await.expect("initialize");
 
-    let mut ext = credential_ext("alice", "login-1");
-    set_tool_meta(&mut ext, "get_weather");
-    let (result, _bg) = mgr
-        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
-        .await;
-    assert!(!result.continue_processing, "the route denies");
-    let session = result
-        .modified_extensions
-        .and_then(|ext| ext.security.as_ref()?.session.clone())
-        .expect("a denial still carries the resolved session");
-    assert_eq!(session.source, SessionSource::Credential);
+    for (mut ext, want) in [
+        (
+            credential_ext("alice", "login-1"),
+            SessionSource::Credential,
+        ),
+        (asserted_ext("alice", "conv-1"), SessionSource::Asserted),
+    ] {
+        set_tool_meta(&mut ext, "get_weather");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+        assert!(!result.continue_processing, "the route denies");
+        let session = result
+            .modified_extensions
+            .and_then(|ext| ext.security.as_ref()?.session.clone())
+            .expect("a denial still carries the resolved session");
+        assert_eq!(session.source, want);
+    }
 }
 
 #[tokio::test]
