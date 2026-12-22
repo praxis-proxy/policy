@@ -90,8 +90,8 @@ existing sessions keep working. A refusal logs a warning with alarm
 `session_store_capacity_exceeded`, naming the cap (`global` or `per_subject`)
 and its limit but not the session or subject, at most once a minute per cap.
 A session takes a slot when its first label is stored. The
-per-subject cap counts by `security.subject.id`. Unauthenticated requests have
-no session, so they take no slot, but a subject id shared by many callers (a
+per-subject cap counts by `security.subject.id`. Unauthenticated requests, and
+subjects with an empty id, have no session, so they take no slot, but a subject id shared by many callers (a
 shared service account, say) shares one quota.
 
 Without `ttl_seconds`, sessions never expire, so the caps count every session

@@ -165,11 +165,7 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     // (the JWT identity plugin) before this runs. Every client/upstream-supplied
     // session value below is bound to it so one principal can't address
     // another's session bucket.
-    let subject_id = ext
-        .security
-        .as_deref()
-        .and_then(|s| s.subject.as_ref())
-        .and_then(|s| s.id.as_deref());
+    let subject_id = subject_id(ext);
 
     // Tier 0: a session the host or an issuer established. It ranks first
     // and is subject-bound, so it only scopes state WITHIN the authenticated
@@ -213,21 +209,28 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     // Tier 3: identity-derived. Hash the triple
     // (end-user : calling agent : our gateway) — stable across token
     // refresh because all three components survive token rotation.
-    if let Some(sec) = ext.security.as_deref() {
-        let sub = sec.subject.as_ref().and_then(|s| s.id.as_deref());
-        if let Some(sub) = sub {
-            // A missing component is hashed as absent, which degrades the
-            // session to (sub, *, *) rather than the resolver silently
-            // returning None. Important for demos where the gateway
-            // hasn't yet attested its own `this_workload` identity.
-            let (actor, aud) = workload_ids(ext);
-            let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
-            return Ok(Some((key, SessionSource::Identity)));
-        }
+    if let Some(sub) = subject_id {
+        // A missing component is hashed as absent, which degrades the
+        // session to (sub, *, *) rather than the resolver silently
+        // returning None. Important for demos where the gateway
+        // hasn't yet attested its own `this_workload` identity.
+        let (actor, aud) = workload_ids(ext);
+        let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
+        return Ok(Some((key, SessionSource::Identity)));
     }
 
     // Tier 4: no session.
     Ok(None)
+}
+
+/// The authenticated subject's id. An empty id is no subject: every token
+/// with an empty `sub` would otherwise share one session and one budget.
+fn subject_id(ext: &Extensions) -> Option<&str> {
+    ext.security
+        .as_deref()
+        .and_then(|s| s.subject.as_ref())
+        .and_then(|s| s.id.as_deref())
+        .filter(|id| !id.is_empty())
 }
 
 /// The calling workload's and this gateway's client ids, the identity
@@ -261,12 +264,7 @@ pub(crate) fn session_owner(
     ext: &Extensions,
     source: SessionSource,
 ) -> Result<Option<String>, CryptoError> {
-    let Some(sub) = ext
-        .security
-        .as_deref()
-        .and_then(|s| s.subject.as_ref())
-        .and_then(|s| s.id.as_deref())
-    else {
+    let Some(sub) = subject_id(ext) else {
         return Ok(None);
     };
     let mut hasher = Sha256::new()?;
@@ -915,6 +913,24 @@ mod tests {
         };
         let ext = extensions_with_security(sec);
         assert!(resolve_session(&ext).is_none());
+    }
+
+    #[test]
+    fn an_empty_subject_id_has_no_session_and_no_owner() {
+        // Tokens with an empty `sub` must not share one session or budget.
+        let mut agent = extensions_with_agent_and_subject("s-1", "");
+        let mut with_asserted = AgentExtension::clone(agent.agent.as_deref().unwrap());
+        with_asserted.asserted_session_id = Some("conv-1".into());
+        agent.agent = Some(Arc::new(with_asserted));
+        assert!(resolve_session(&agent).is_none());
+        let identity = extensions_with_security(SecurityExtension {
+            subject: Some(subject_with_session(Some(""), Some("kc-login"))),
+            ..Default::default()
+        });
+        assert!(resolve_session(&identity).is_none());
+        for source in [SessionSource::Agent, SessionSource::Asserted] {
+            assert!(session_owner(&agent, source).unwrap().is_none());
+        }
     }
 
     #[test]

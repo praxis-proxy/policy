@@ -95,6 +95,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- **An empty subject id has no session.** A subject whose id is empty, such
+  as a JWT with `"sub": ""`, counted as one subject for every caller, so all
+  such tokens shared one session, one asserted session and one per-subject
+  budget. The session resolver now treats an empty id as no subject: no
+  session and no store slot, as for an unauthenticated request.
+
 - **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join
   over a client-supplied array had no iteration or time budget, and when the
   step's 30 second timeout fired, the evaluation kept its blocking thread
