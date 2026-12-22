@@ -46,7 +46,9 @@ use crate::executor::{ErasedResultFields, PipelineResult};
 use crate::extensions::HttpExtension;
 use crate::hooks::payload::{Extensions, PluginPayload};
 use crate::identity::IdentityPayload;
-use crate::identity::credential::{ExtractionError, single_header_ci, split_auth_scheme};
+use crate::identity::credential::{
+    ExtractionError, single_header_ci, split_auth_scheme, unverified_jwt_issuer,
+};
 use crate::registry::{AnyHookHandler, HookEntry};
 
 /// The denial when no resolver recognized the credential, or when no entry
@@ -130,8 +132,8 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
 /// What a request's conditions are evaluated against.
 struct ConditionInput<'a> {
     http: Option<&'a HttpExtension>,
-    /// [`extract_request_attributes`] of `http`, and nothing else: conditions
-    /// run before identity is resolved. Built once and shared by every
+    /// Request attributes, including the claimed issuer of a `Bearer` or
+    /// `DPoP` JWT. Built before identity resolves and shared by every
     /// condition the request reaches, decision point tasks included.
     bag: Arc<AttributeBag>,
     /// Evaluates decision point conditions.
@@ -144,6 +146,18 @@ impl<'a> ConditionInput<'a> {
         let mut bag = AttributeBag::new();
         if let Some(http) = http {
             extract_request_attributes(http, &mut bag);
+            // The shared extractor keeps this claim out of the authorization
+            // bag; add it here, where only conditions see it.
+            if matches!(
+                bag.get_string("http.authorization.scheme"),
+                Some("bearer" | "dpop")
+            ) && let Some(issuer) = bag
+                .get_string("http.authorization.credentials")
+                .and_then(unverified_jwt_issuer)
+                && !issuer.is_empty()
+            {
+                bag.set("http.authorization.unverified_jwt_issuer", issuer);
+            }
         }
         Self {
             http,
@@ -1147,6 +1161,7 @@ fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Se
 mod tests {
     use std::collections::HashMap;
 
+    use base64::Engine as _;
     use praxis_policy_apl_core::authentication::{AuthenticationEntry, parse_authentication_entry};
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError};
 
@@ -1288,6 +1303,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_claimed_jwt_issuer_is_shared_by_authentication_conditions() {
+        let encode = |payload: &str| {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+            format!("header.{encoded}.signature")
+        };
+        let jwt = encode(r#"{"iss":"https://issuer.example"}"#);
+        let empty_issuer = encode(r#"{"iss":""}"#);
+        for (authorization, matches) in [
+            (format!("bEaReR   {jwt}"), true),
+            (format!("DPoP {jwt}"), true),
+            (format!("dpop {empty_issuer}"), false),
+            (format!("Basic {jwt}"), false),
+            (jwt.clone(), false),
+            (format!("Bearer {empty_issuer}"), false),
+            ("Bearer opaque".to_owned(), false),
+        ] {
+            let ext = request_with("GET", "/", &[("Authorization", &authorization)]);
+            assert_eq!(
+                holds(
+                    "http.authorization.unverified_jwt_issuer == 'https://issuer.example'",
+                    &ext
+                ),
+                Ok(matches)
+            );
+            assert_eq!(
+                holds(cel("http.authorization.unverified_jwt_issuer"), &ext),
+                Ok(matches),
+                "the decision point receives the same attribute"
+            );
+
+            let mut bag = AttributeBag::new();
+            extract_request_attributes(ext.http.as_deref().unwrap(), &mut bag);
+            assert!(
+                !bag.contains("http.authorization.unverified_jwt_issuer"),
+                "the shared HTTP extractor leaves this claim out of authorization input"
+            );
+        }
+    }
+
     /// A bare key as the scheme would put a credential under a key the
     /// credential gates do not cover.
     #[test]
@@ -1317,6 +1372,7 @@ mod tests {
         );
         for predicate in [
             "http.authorization.scheme == 'bearer'",
+            "exists(http.authorization.unverified_jwt_issuer)",
             "exists(http.request_headers['authorization'])",
         ] {
             let err = holds(predicate, &ext).expect_err(predicate);

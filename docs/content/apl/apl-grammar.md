@@ -264,12 +264,12 @@ Or write the rule as an allow-list, `require(args.account_id == 7)` or
 
 A `when:` in an `authentication:` entry is a predicate with two restrictions.
 It reads only `http.request_headers.*`, `http.authorization.scheme`,
-`http.authorization.credentials`, `http.path`, `http.method` and `http.host`,
-and any other key is a load error naming it. It is also evaluated strictly. In
-a rule, a definite operand settles `&` or `|` even when the other operand
-cannot be evaluated, so `http.path == '/health' | http.method > 1` is true for
-a request to `/health`, although `http.method > 1` compares a string with a
-number. In a condition,
+`http.authorization.credentials`, `http.authorization.unverified_jwt_issuer`,
+`http.path`, `http.method` and `http.host`, and any other key is a load error
+naming it. It is also evaluated strictly. In a rule, a definite operand settles
+`&` or `|` even when the other operand cannot be evaluated, so
+`http.path == '/health' | http.method > 1` is true for a request to `/health`,
+although `http.method > 1` compares a string with a number. In a condition,
 every operand is evaluated, any error is the result whatever the order of the
 operands, and `!` passes an error through. The error denies the request with
 `auth.condition_error`, because a condition chooses which credential to trust.

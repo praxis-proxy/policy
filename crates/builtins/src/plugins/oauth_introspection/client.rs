@@ -13,7 +13,6 @@ use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::host::HostServices as _;
 use praxis_policy_core::http::{HttpRequest, form_urlencode, form_urlencode_component};
 use praxis_policy_core::http_retry::RetryPolicy;
-use serde::Deserialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -31,12 +30,6 @@ const RESPONSE_MAX_BYTES: usize = 16 * 1024;
 // -----------------------------------------------------------------------------
 // Client
 // -----------------------------------------------------------------------------
-
-/// The claims read from a token before it is sent anywhere.
-#[derive(Deserialize)]
-struct Issuer {
-    iss: String,
-}
 
 /// One issuer's introspection endpoint, with the credentials to call it and
 /// the cache in front of it.
@@ -141,21 +134,6 @@ fn time(claims: &HashMap<String, Value>, name: &str) -> Result<Option<f64>, Stri
                 .ok_or_else(|| format!("malformed response: `{name}` is not a number"))
         })
         .transpose()
-}
-
-/// The `iss` claim of a JWT, read without verifying it.
-///
-/// This only decides whether a token belongs to the configured issuer, so a
-/// token is never sent to an issuer that did not mint it. An opaque token has
-/// no readable issuer.
-pub(crate) fn issuer_of(token: &str) -> Option<String> {
-    let claims = token.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(claims)
-        .ok()?;
-    serde_json::from_slice::<Issuer>(&decoded)
-        .ok()
-        .map(|issuer| issuer.iss)
 }
 
 /// `client_secret_basic` (RFC 6749 section 2.3.1): each part form-encoded,

@@ -223,9 +223,46 @@ authentication:
 
 A condition is an [APL predicate](../apl/apl-grammar.md#predicates) that reads
 only the request: `http.request_headers.*`, `http.authorization.scheme`,
-`http.authorization.credentials`, `http.path`, `http.method` and `http.host`.
-Any other key is a load error naming it. Conditions are evaluated before any
-resolver runs, so they never see an identity.
+`http.authorization.credentials`, `http.authorization.unverified_jwt_issuer`,
+`http.path`, `http.method` and `http.host`. Any other key is a load error naming
+it. Conditions are evaluated before any resolver runs, so they never see an
+identity.
+
+On a route that accepts bearer credentials from different sources, an
+authentication condition can match `http.authorization.unverified_jwt_issuer`
+against the configured issuer. PPE reads the `iss` string from a compact JWT
+payload on an `Authorization: Bearer` or `Authorization: DPoP` header. The
+attribute is absent when the credential has no readable, nonempty issuer, as
+with an opaque token. Use the claimed issuer to select the resolver that will
+verify the credential. Authorization can use the identity established by that
+resolver.
+
+The claim is unverified, so a branch is only as safe as the resolver it
+selects. That resolver must accept only the issuer its `when:` names. For
+`identity/jwt`, list that issuer in `trusted_issuers`; the resolver then checks
+the signed `iss` itself, and a token that claims an issuer it does not hold is
+denied. Do not route on the claim to a resolver that ignores `iss`, such as an
+API key or opaque token resolver: any caller can write the claim, so such a
+branch admits whatever that resolver accepts.
+
+For example, configure `external-oidc` as an `identity/jwt` resolver for
+`https://idp.example.com` and `cluster-token` as an
+`identity/kubernetes-token-review` resolver. This route sends bearer tokens
+that claim the configured issuer to `external-oidc` and other bearer tokens
+to `cluster-token`.
+
+<!-- evaluate: bearer-jwt-issuer -->
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - first_applicable:
+      fills: subject
+      steps:
+        - when: "http.authorization.unverified_jwt_issuer == 'https://idp.example.com'"
+          do: [external-oidc]
+        - when: "http.authorization.scheme == 'bearer'"
+          do: [cluster-token]
+```
 
 A condition can also be a CEL expression, written as a map:
 
@@ -278,6 +315,28 @@ global:
   operand.
 - **A header sent under two spellings is an error** for any CEL condition,
   since which headers an expression reads is not known at load.
+- **An absent attribute is an error**, not `false` as in APL. CEL denies
+  with `auth.condition_error` when an expression reads a key the request does
+  not carry, such as `http.authorization` on a request without an
+  `Authorization` header, or `http.authorization.unverified_jwt_issuer` for an
+  opaque token. Guard each optional key with `has()`, or the request never
+  reaches a later step.
+
+The issuer example above, written as CEL conditions, guards both keys so an
+opaque bearer token still reaches `cluster-token`:
+
+<!-- evaluate: bearer-jwt-issuer-cel -->
+<!-- validate: fragment -->
+```yaml
+authentication:
+  - first_applicable:
+      fills: subject
+      steps:
+        - when: { cel: "has(http.authorization) && has(http.authorization.unverified_jwt_issuer) && http.authorization.unverified_jwt_issuer == 'https://idp.example.com'" }
+          do: [external-oidc]
+        - when: { cel: "has(http.authorization) && http.authorization.scheme == 'bearer'" }
+          do: [cluster-token]
+```
 
 What denies:
 
