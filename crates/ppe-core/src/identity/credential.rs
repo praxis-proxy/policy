@@ -112,8 +112,14 @@ pub fn single_header_ci<'h>(
 /// Read the `iss` string from the payload of a JWT in compact JWS form.
 ///
 /// Use this value to select a verifier. Only successful verification can
-/// establish the token's issuer.
+/// establish the token's issuer. Other claims are skipped, not parsed into
+/// values, and a payload that names `iss` twice has no issuer.
 pub fn unverified_jwt_issuer(token: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        iss: Option<String>,
+    }
+
     let mut segments = token.split('.');
     let (Some(_header), Some(payload), Some(_signature), None) = (
         segments.next(),
@@ -126,8 +132,11 @@ pub fn unverified_jwt_issuer(token: &str) -> Option<String> {
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    claims.get("iss")?.as_str().map(str::to_owned)
+    // A derived struct also reads a JSON array by position; claims are an object.
+    if decoded.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice::<Claims>(&decoded).ok()?.iss
 }
 
 fn map_parse_error(e: http_credential::CredentialParseError) -> ExtractionError {
@@ -425,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn unverified_jwt_issuer_requires_three_segments_and_a_string_issuer() {
+    fn unverified_jwt_issuer_requires_three_segments_and_one_string_issuer() {
         let encode = |payload: &str| {
             let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
             format!("header.{encoded}.signature")
@@ -444,6 +453,9 @@ mod tests {
             encode("non-json"),
             encode(r#"{"sub":"alice"}"#),
             encode(r#"{"iss":42}"#),
+            encode(r#"{"iss":null}"#),
+            encode(r#"["https://issuer.example"]"#),
+            encode(r#"{"iss":"https://issuer.example","iss":"https://other.example"}"#),
         ] {
             assert_eq!(unverified_jwt_issuer(&token), None, "{token}");
         }
