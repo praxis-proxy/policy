@@ -1961,6 +1961,7 @@ mod tests {
         );
         assert_eq!(ev["ai_agent"]["instance_uid"], "5e55");
         assert_eq!(ev["ai_agent"]["uid"], "agent-7");
+        assert_eq!(ev["unmapped"]["cmf.security.session.audit_id"], "5e55");
         assert_eq!(ev["unmapped"]["cmf.security.session.source"], "credential");
     }
 
@@ -1973,7 +1974,9 @@ mod tests {
             "2026-06-30T12:00:00.000Z",
         );
         assert_eq!(ev["ai_agent"]["instance_uid"], "sess-42");
-        // The tier still says how the engine keyed the session.
+        // The agent's id is not subject-bound, so the engine's session is
+        // still recorded, with the tier it was keyed from.
+        assert_eq!(ev["unmapped"]["cmf.security.session.audit_id"], "5e55");
         assert_eq!(ev["unmapped"]["cmf.security.session.source"], "credential");
     }
 

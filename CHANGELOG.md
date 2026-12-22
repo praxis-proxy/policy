@@ -46,7 +46,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   plugin and the engine clears a caller-supplied value at entry. A sink sees it
   with subject or labels access. The OCSF reference sink fills
   `ai_agent.instance_uid` from it when the agent sent no session id, and
-  records the tier at `unmapped["cmf.security.session.source"]`. Records from
+  always records it at `unmapped["cmf.security.session.audit_id"]`, with the
+  tier at `unmapped["cmf.security.session.source"]`. Records from
   a hook with no plugins, a route-resolution denial, an identity-stage denial,
   a session-store load failure or a session-hashing failure carry no session.
 

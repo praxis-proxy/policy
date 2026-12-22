@@ -37,14 +37,17 @@ conformance vectors.
   lineage, `ai_model` and `message_context`, `delegation` with its chain,
   `tool`, `api.request.uid` and `resource`. `ai_agent.instance_uid` is the
   agent's session id when it sent one, else the engine's resolved session
-  (`security.session.audit_id`, an opaque digest, never the session store key),
-  so records of one session join on it. A resolved session alone still emits
-  `ai_agent`, with `instance_uid` only.
+  (`security.session.audit_id`, an opaque digest, never the session store key).
+  A resolved session alone still emits `ai_agent`, with `instance_uid` only.
+  The agent's id is not bound to the subject, so two subjects sending the same
+  one share an `instance_uid` while the engine keeps their sessions apart: join
+  a session's records on `cmf.security.session.audit_id` instead.
 - **`unmapped`.** Fields with no native OCSF home, under their source names:
   `cmf.completion.stop_reason`, `cmf.mcp`, `cmf.framework`,
   `cmf.security.labels`, `cmf.workload_identity`, `cmf.request.request_id`,
-  and `cmf.security.session.source`, the tier the session was resolved from
-  (`agent`, `credential` or `identity`).
+  `cmf.security.session.audit_id`, the engine's resolved session, and
+  `cmf.security.session.source`, the tier it was resolved from (`agent`,
+  `credential` or `identity`).
   And the decision facts: `aid.decision` (verdict, the ordered per-plugin
   steps with the full action vocabulary including `deny_ignored` and
   `aborted`, a flat `deny_ignored` flag), `aid.span`,
