@@ -78,6 +78,8 @@ pub const CAP_WRITE_HEADERS: &str = "write_headers";
 // (e.g. `BAG_AUTHENTICATED` matches only `authenticated`).
 /// Bag key `subject.id`.
 pub const BAG_SUBJECT_ID: &str = "subject.id";
+/// Bag key `session.source`: the resolved session's tier, or `none`.
+pub const BAG_SESSION_SOURCE: &str = "session.source";
 /// Bag key `subject.type`.
 pub const BAG_SUBJECT_TYPE: &str = "subject.type";
 /// Bag key `subject.key_binding`: how possession of the bound key was proved.

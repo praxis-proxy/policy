@@ -669,6 +669,7 @@ These use the same walker and the same absent-value rules, but they are not
 | Upstream result | Same shapes under `result` / `result.<dotted>`. |
 | Static `data:` tree | Same walker under `data` / `data.<dotted>`. |
 | Route identifier | `route.key` |
+| Resolved session tier | `session.source`: `agent`, `credential`, `asserted`, `identity`, or `none` without a session. Always set. |
 
 On `tool:` routes, OPA and CEL do not read the request argument rows
 above. They receive the arguments as native JSON instead, so arrays of

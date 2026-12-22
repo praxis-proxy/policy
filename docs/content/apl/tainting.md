@@ -202,6 +202,24 @@ trusted layer set or checked. Falling back from an asserted session to the
 identity-derived one is a session switch too, so a client must not be able to
 drop the value either.
 
+Policy can see which tier a session came from: `session.source` is `agent`,
+`credential`, `asserted` or `identity`, or `none` without a session, and is
+always set. A host that fills asserted ids for some callers can keep a route
+where taint matters, such as a tool that can send data out, on verified or
+identity-derived sessions:
+
+```yaml
+routes:
+  - tool: send_email
+    authorization:
+      pre_invocation:
+        - 'require(session.source != "asserted")'
+```
+
+Check `session.source`, not `agent.asserted_session_id`: a credential session
+outranks an asserted id sent with it, so the id's presence does not mean the
+session is asserted.
+
 Asserted sessions count against a per-subject budget of their own, the same
 size as `max_sessions_per_subject`. A client naming fresh values fills only
 that budget, not the per-subject slots of its subject's verified or

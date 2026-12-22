@@ -58,6 +58,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   so fill it only from a value a trusted layer set or checked.
   `AgentExtension` struct literals need the field or `..Default::default()`,
   and an exhaustive `match` on `SessionSource` needs the new arm.
+- **APL reads the resolved session tier.** The route handler sets
+  `session.source` to `agent`, `credential`, `asserted` or `identity`, or
+  `none` without a session, on every request, so a route can refuse a session
+  nothing verified with `require(session.source != "asserted")` while other
+  routes accept it. `BagBuilder::with_session_source` sets it for other
+  hosts.
 - **Audit records the resolved session.** `SecurityExtension` gains `session`,
   an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
   or the raw session id) and the tier it came from. The APL route handler

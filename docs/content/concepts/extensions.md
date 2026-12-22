@@ -70,7 +70,8 @@ existing policies.
 The request arguments and response body are also flattened. An object
 writes `args.<dotted>` / `result.<dotted>`; a top-level scalar or scalar
 array writes the bare key `args` / `result`. The route name is
-`route.key`. APL field pipelines (`args:` / `result:`) operate on those.
+`route.key`, and the tier the session resolved from is `session.source`
+(`none` without a session). APL field pipelines (`args:` / `result:`) operate on those.
 Operator-maintained static attributes are flattened under `data.*` — these
 come from config files, not the request,
 and need no capability (see [Static Attributes](../apl/attributes.md)).

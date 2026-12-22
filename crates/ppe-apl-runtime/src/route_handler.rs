@@ -461,9 +461,11 @@ impl AplRouteHandler {
                 }));
             },
         };
+        // `session.source` last, so no other source can name it.
         let mut bag = builder
             .with_route_key(&self.route.route_key)
             .with_data(&self.attribute_tree)
+            .with_session_source(invoker.resolved_session().map(|s| s.source))
             .build();
 
         // Retry seeding: if the agent echoed an elicitation id (from
