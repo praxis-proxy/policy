@@ -132,9 +132,9 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
 /// What a request's conditions are evaluated against.
 struct ConditionInput<'a> {
     http: Option<&'a HttpExtension>,
-    /// Request attributes, including the bearer JWT's claimed issuer. Built
-    /// before identity resolves and shared by every condition the request
-    /// reaches, decision point tasks included.
+    /// Request attributes, including the claimed issuer of a `Bearer` or
+    /// `DPoP` JWT. Built before identity resolves and shared by every
+    /// condition the request reaches, decision point tasks included.
     bag: Arc<AttributeBag>,
     /// Evaluates decision point conditions.
     pdps: &'a Arc<dyn PdpResolver>,
@@ -148,10 +148,12 @@ impl<'a> ConditionInput<'a> {
             extract_request_attributes(http, &mut bag);
             // The shared extractor keeps this claim out of the authorization
             // bag; add it here, where only conditions see it.
-            if bag.get_string("http.authorization.scheme") == Some("bearer")
-                && let Some(issuer) = bag
-                    .get_string("http.authorization.credentials")
-                    .and_then(unverified_jwt_issuer)
+            if matches!(
+                bag.get_string("http.authorization.scheme"),
+                Some("bearer" | "dpop")
+            ) && let Some(issuer) = bag
+                .get_string("http.authorization.credentials")
+                .and_then(unverified_jwt_issuer)
                 && !issuer.is_empty()
             {
                 bag.set("http.authorization.unverified_jwt_issuer", issuer);
@@ -1302,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn the_claimed_bearer_issuer_is_shared_by_authentication_conditions() {
+    fn the_claimed_jwt_issuer_is_shared_by_authentication_conditions() {
         let encode = |payload: &str| {
             let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
             format!("header.{encoded}.signature")
@@ -1311,6 +1313,8 @@ mod tests {
         let empty_issuer = encode(r#"{"iss":""}"#);
         for (authorization, matches) in [
             (format!("bEaReR   {jwt}"), true),
+            (format!("DPoP {jwt}"), true),
+            (format!("dpop {empty_issuer}"), false),
             (format!("Basic {jwt}"), false),
             (jwt.clone(), false),
             (format!("Bearer {empty_issuer}"), false),

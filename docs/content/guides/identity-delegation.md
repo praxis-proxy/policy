@@ -231,10 +231,19 @@ identity.
 On a route that accepts bearer credentials from different sources, an
 authentication condition can match `http.authorization.unverified_jwt_issuer`
 against the configured issuer. PPE reads the `iss` string from a compact JWT
-payload on the `Authorization: Bearer` header. The attribute is absent when the
-bearer credential has no readable, nonempty issuer, as with an opaque token.
-Use the claimed issuer to select the resolver that will verify the credential.
-Authorization can use the identity established by that resolver.
+payload on an `Authorization: Bearer` or `Authorization: DPoP` header. The
+attribute is absent when the credential has no readable, nonempty issuer, as
+with an opaque token. Use the claimed issuer to select the resolver that will
+verify the credential. Authorization can use the identity established by that
+resolver.
+
+The claim is unverified, so a branch is only as safe as the resolver it
+selects. That resolver must accept only the issuer its `when:` names. For
+`identity/jwt`, list that issuer in `trusted_issuers`; the resolver then checks
+the signed `iss` itself, and a token that claims an issuer it does not hold is
+denied. Do not route on the claim to a resolver that ignores `iss`, such as an
+API key or opaque token resolver: any caller can write the claim, so such a
+branch admits whatever that resolver accepts.
 
 For example, configure `external-oidc` as an `identity/jwt` resolver for
 `https://idp.example.com` and `cluster-token` as an
