@@ -23,9 +23,9 @@ pub const KIND: &str = "budget/admission";
 
 /// Constructs `budget/admission` from configuration.
 ///
-/// Every admission read is keyed on the document's tenant, which this engine
-/// does not provide yet, so a valid configuration is still refused, after its
-/// dispatch settings and bindings are checked.
+/// The connection to the Metering Service's flag store is not implemented
+/// yet, so a valid configuration is still refused, after its dispatch
+/// settings, tenant and bindings are checked.
 pub struct BudgetFactory;
 
 impl PluginFactory for BudgetFactory {
@@ -33,8 +33,8 @@ impl PluginFactory for BudgetFactory {
         parse(config)?;
         Err(config_error(
             &config.name,
-            "budget admission keys every read on the document's tenant.id, which this engine \
-             does not provide yet",
+            "budget admission has no flag store yet: the connection to the Metering Service's \
+             store is not implemented",
         ))
     }
 }
@@ -62,11 +62,12 @@ pub(super) fn parse(config: &PluginConfig) -> Result<BudgetConfig, Box<PluginErr
         ));
     }
 
-    let settings = match &config.config {
-        Some(raw) => BudgetConfig::deserialize(raw)
-            .map_err(|error| config_error(name, format!("invalid budget config: {error}")))?,
-        None => BudgetConfig::default(),
-    };
+    let raw = config
+        .config
+        .as_ref()
+        .ok_or_else(|| config_error(name, "budget config with an identity.tenant is required"))?;
+    let settings = BudgetConfig::deserialize(raw)
+        .map_err(|error| config_error(name, format!("invalid budget config: {error}")))?;
     settings
         .validate(&config.capabilities)
         .map_err(|message| config_error(name, message))?;
@@ -93,13 +94,29 @@ mod tests {
     use super::{BudgetFactory, KIND, parse};
 
     #[test]
-    fn a_valid_config_is_refused_for_want_of_a_tenant() {
+    fn a_valid_config_is_refused_for_want_of_a_flag_store() {
         let err = BudgetFactory.create(&config()).err().map(|e| e.to_string());
 
         assert!(
-            err.as_ref().is_some_and(|e| e.contains("tenant.id")),
-            "the refusal names the missing tenant: {err:?}"
+            err.as_ref().is_some_and(|e| e.contains("no flag store")),
+            "the refusal names the missing store: {err:?}"
         );
+    }
+
+    #[test]
+    fn a_missing_config_or_tenant_is_refused() {
+        let mut absent = config();
+        absent.config = None;
+        let mut no_tenant = config();
+        no_tenant.config = Some(json!({ "identity": { "subjects": [] } }));
+
+        for config in [absent, no_tenant] {
+            let err = parse(&config).err().map(|e| e.to_string());
+            assert!(
+                err.as_ref().is_some_and(|e| e.contains("tenant")),
+                "the tenant is required: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -119,16 +136,19 @@ mod tests {
     }
 
     #[test]
-    fn config_errors_surface_before_the_tenant_refusal() {
+    fn config_errors_surface_before_the_store_refusal() {
         let mut typo = config();
-        typo.config = Some(json!({ "onError": "deny" }));
+        typo.config = Some(json!({
+            "identity": { "tenant": { "value": "team-alpha" } },
+            "onError": "deny"
+        }));
         let mut uncovered = config();
         uncovered.capabilities.remove("read_teams");
 
         for config in [typo, uncovered] {
             let err = BudgetFactory.create(&config).err().map(|e| e.to_string());
             assert!(
-                err.as_ref().is_some_and(|e| !e.contains("tenant.id")),
+                err.as_ref().is_some_and(|e| !e.contains("no flag store")),
                 "a config problem is reported first: {err:?}"
             );
         }
@@ -143,6 +163,7 @@ mod tests {
             capabilities: ["read_subject", "read_teams", "read_claims"]
                 .map(str::to_owned)
                 .into(),
+            config: Some(json!({ "identity": { "tenant": { "value": "team-alpha" } } })),
             hooks: vec![
                 "ratelimit.llm_input".to_owned(),
                 "ratelimit.llm_output".to_owned(),

@@ -214,6 +214,7 @@ fn normalized(raw: Option<&str>) -> Option<String> {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests assert binding outcomes")]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -481,13 +482,18 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn defaults() -> Vec<SubjectBinding> {
-        BudgetConfig::default().identity.subjects
+        parse(json!({ "tenant": { "value": "team-alpha" } }))
     }
 
     fn bindings(subjects: Value) -> Vec<SubjectBinding> {
-        serde_json::from_value::<BudgetConfig>(json!({ "identity": { "subjects": subjects } }))
-            .map(|cfg| cfg.identity.subjects)
-            .unwrap_or_default()
+        parse(json!({ "subjects": subjects, "tenant": { "value": "team-alpha" } }))
+    }
+
+    fn parse(identity: Value) -> Vec<SubjectBinding> {
+        serde_json::from_value::<BudgetConfig>(json!({ "identity": identity }))
+            .expect("test bindings parse")
+            .identity
+            .subjects
     }
 
     fn extensions(id: Option<&str>, teams: &[&str], claims: Value) -> Extensions {

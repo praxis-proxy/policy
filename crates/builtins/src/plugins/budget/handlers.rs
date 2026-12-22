@@ -5,7 +5,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "built only by tests until the tenancy model (00317) supplies tenant.id"
+        reason = "built only by tests until the Metering Service flag store is connected"
     )
 )]
 
@@ -69,10 +69,6 @@ const REPORT_KEY: &str = "budget.report";
 /// logs at most once per interval with a count of the ones held back.
 const ALARM_INTERVAL_SECS: u64 = 60; // 1 minute
 
-const MAX_TENANT_BYTES: usize = 253;
-
-const MAX_TENANT_LABEL_BYTES: usize = 63;
-
 // -----------------------------------------------------------------------------
 // Report
 // -----------------------------------------------------------------------------
@@ -100,10 +96,13 @@ pub struct AdmissionReport {
 pub(super) fn instance(
     config: PluginConfig,
     settings: BudgetConfig,
-    tenant: String,
     backend: Arc<dyn AdmissionBackend>,
 ) -> Result<PluginInstance, Box<PluginError>> {
-    validate_tenant(&tenant).map_err(|message| config_error(&config.name, message))?;
+    let tenant = settings
+        .identity
+        .tenant_value()
+        .ok_or_else(|| config_error(&config.name, "budget: identity.tenant must be a `value:`"))?
+        .to_owned();
     let core = Arc::new(Admission {
         alarms: Alarms::default(),
         backend,
@@ -380,26 +379,6 @@ fn with_report(report: serde_json::Value) -> PluginResult<MessagePayload> {
     result
 }
 
-/// The RFC 1123 subdomain shape the tenancy model requires of `tenant.id`,
-/// so a tenant can never reach `normalize()` rejectably.
-fn validate_tenant(tenant: &str) -> Result<(), String> {
-    let valid_label = |label: &str| {
-        !label.is_empty()
-            && label.len() <= MAX_TENANT_LABEL_BYTES
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    if tenant.len() <= MAX_TENANT_BYTES && tenant.split('.').all(valid_label) {
-        return Ok(());
-    }
-    Err(format!(
-        "budget: tenant '{tenant}' is not an RFC 1123 subdomain"
-    ))
-}
-
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -421,7 +400,7 @@ mod tests {
     use super::{
         Admission, AdmissionReport, Alarms, CODE_BACKEND_UNAVAILABLE, CODE_EXHAUSTED,
         CODE_GROUP_REJECTED, CODE_RESOURCE_MISSING, CODE_TOO_MANY_GROUPS, CheckHandler,
-        METADATA_KEY, REPORT_KEY, ReportHandler, validate_tenant,
+        METADATA_KEY, REPORT_KEY, ReportHandler,
     };
     use crate::plugins::budget::backend::stub::{Level, StubBackend};
     use crate::plugins::budget::backend::{
@@ -642,8 +621,7 @@ mod tests {
 
         let instance = super::instance(
             config,
-            BudgetConfig::default(),
-            "team-alpha".to_owned(),
+            settings(json!({})),
             Arc::new(StubBackend::default()),
         )
         .map_err(|e| e.to_string())?;
@@ -655,19 +633,6 @@ mod tests {
             "both hooks register"
         );
         Ok(())
-    }
-
-    #[test]
-    fn tenant_must_be_an_rfc_1123_subdomain() {
-        for valid in ["team-alpha", "a", "acme.prod-1"] {
-            assert_eq!(validate_tenant(valid), Ok(()), "{valid} is valid");
-        }
-        for invalid in ["", "Team", "-a", "a-", "a..b", "a_b", " a", &"a".repeat(64)] {
-            assert!(
-                validate_tenant(invalid).is_err(),
-                "{invalid:?} must be refused"
-            );
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -682,9 +647,20 @@ mod tests {
                 name: "budget".to_owned(),
                 ..Default::default()
             },
-            settings: serde_json::from_value(settings).expect("settings parse"),
+            settings: self::settings(settings),
             tenant: "team-alpha".to_owned(),
         })
+    }
+
+    /// Parses `config` with the test tenant.
+    fn settings(mut config: Value) -> BudgetConfig {
+        if let Some(root) = config.as_object_mut() {
+            root.insert(
+                "identity".to_owned(),
+                json!({ "tenant": { "value": "team-alpha" } }),
+            );
+        }
+        serde_json::from_value(config).expect("settings parse")
     }
 
     async fn check(

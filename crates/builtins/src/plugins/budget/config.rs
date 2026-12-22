@@ -14,6 +14,15 @@ use super::backend::SubjectKind;
 /// The most groups one request may carry when `max` is not set.
 pub const DEFAULT_MAX_GROUPS: usize = 50;
 
+/// The longest tenant accepted, per the RFC 1123 subdomain shape.
+const MAX_TENANT_BYTES: usize = 253;
+
+/// The longest label of a tenant, per the RFC 1123 subdomain shape.
+const MAX_TENANT_LABEL_BYTES: usize = 63;
+
+/// The only `from:` source a tenant will accept, once the engine writes it.
+const TENANT_ID_SOURCE: &str = "tenant.id";
+
 // -----------------------------------------------------------------------------
 // Configuration
 // -----------------------------------------------------------------------------
@@ -26,17 +35,18 @@ pub const DEFAULT_MAX_GROUPS: usize = 50;
 /// ```
 /// use praxis_policy_builtins::plugins::budget::config::{BudgetConfig, OnErrorMode};
 ///
-/// let cfg: BudgetConfig = serde_json::from_str("{}")?;
+/// let cfg: BudgetConfig =
+///     serde_json::from_str(r#"{ "identity": { "tenant": { "value": "team-alpha" } } }"#)?;
 ///
+/// assert_eq!(cfg.identity.tenant_value(), Some("team-alpha"));
 /// assert_eq!(cfg.on_error, OnErrorMode::Allow);
 /// assert_eq!(cfg.identity.subjects.len(), 3);
 /// # Ok::<(), serde_json::Error>(())
 /// ```
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
-    /// Where each identity subject comes from.
-    #[serde(default)]
+    /// The tenant and where each identity subject comes from.
     pub identity: IdentityConfig,
     /// What a missing model or provider does.
     #[serde(default)]
@@ -46,21 +56,40 @@ pub struct BudgetConfig {
     pub on_error: OnErrorMode,
 }
 
-/// The subject bindings, one per subject kind.
+/// The tenant every read is scoped to, and the subject bindings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
-    /// The bindings; an explicit list replaces the defaults entirely.
+    /// The bindings, one per subject kind; an explicit list replaces the
+    /// defaults entirely.
     #[serde(default = "default_subjects")]
     pub subjects: Vec<SubjectBinding>,
+    /// The tenant. Required: without one there is no key to read, and an
+    /// unattributable request must never become an unbudgeted one.
+    pub tenant: TenantSource,
 }
 
-impl Default for IdentityConfig {
-    fn default() -> Self {
-        Self {
-            subjects: default_subjects(),
+impl IdentityConfig {
+    /// The configured tenant, when it is given as a literal value.
+    #[must_use]
+    pub fn tenant_value(&self) -> Option<&str> {
+        match &self.tenant {
+            TenantSource::From(_) => None,
+            TenantSource::Value(tenant) => Some(tenant),
         }
     }
+}
+
+/// Where the tenant comes from. It is never read from the request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TenantSource {
+    /// `from: tenant.id`, the document's tenant. Refused until the engine
+    /// provides it.
+    From(String),
+    /// `value: <tenant>`: a literal RFC 1123 subdomain, the gateway's own
+    /// tenant.
+    Value(String),
 }
 
 /// Where one subject kind's value comes from.
@@ -235,11 +264,14 @@ impl BudgetConfig {
     ///
     /// # Errors
     ///
-    /// A message naming the offending binding when a kind repeats, a binding
-    /// has no source, `max` is set on a kind other than `group` or is zero, a
+    /// A message when the tenant is not a literal RFC 1123 subdomain, or
+    /// naming the offending binding when a kind repeats, a binding has no
+    /// source, `max` is set on a kind other than `group` or is zero, a
     /// set-valued source feeds a single-valued kind, or a source's capability
     /// is not declared.
     pub fn validate(&self, capabilities: &HashSet<String>) -> Result<(), String> {
+        validate_tenant(&self.identity.tenant)?;
+
         let mut seen = BTreeSet::new();
         for binding in &self.identity.subjects {
             let kind = binding.kind.as_str();
@@ -276,6 +308,40 @@ fn default_subjects() -> Vec<SubjectBinding> {
             max: None,
         },
     ]
+}
+
+fn validate_tenant(source: &TenantSource) -> Result<(), String> {
+    let tenant = match source {
+        TenantSource::From(raw) if raw == TENANT_ID_SOURCE => {
+            return Err(format!(
+                "budget: identity.tenant `from: {TENANT_ID_SOURCE}` needs the document's \
+                 tenant section, which this engine does not provide yet; use `value:`"
+            ));
+        },
+        TenantSource::From(raw) => {
+            return Err(format!(
+                "budget: identity.tenant `from: {raw}` is refused; the tenant never comes from \
+                 the request, and `from:` will accept only {TENANT_ID_SOURCE}"
+            ));
+        },
+        TenantSource::Value(tenant) => tenant,
+    };
+
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= MAX_TENANT_LABEL_BYTES
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if tenant.len() <= MAX_TENANT_BYTES && tenant.split('.').all(valid_label) {
+        return Ok(());
+    }
+    Err(format!(
+        "budget: identity.tenant '{tenant}' is not an RFC 1123 subdomain"
+    ))
 }
 
 fn named(name: &str, raw: &str) -> Result<String, String> {
@@ -333,14 +399,14 @@ fn validate_binding(
 mod tests {
     use std::collections::HashSet;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{BudgetConfig, MissingDimensionMode, OnErrorMode, SourceRef};
+    use super::{BudgetConfig, MissingDimensionMode, OnErrorMode, SourceRef, TenantSource};
     use crate::plugins::budget::backend::SubjectKind;
 
     #[test]
     fn defaults_match_the_proposal() -> Result<(), serde_json::Error> {
-        let cfg: BudgetConfig = serde_json::from_value(json!({}))?;
+        let cfg: BudgetConfig = parse(json!({}))?;
 
         assert_eq!(
             cfg.on_error,
@@ -389,14 +455,16 @@ mod tests {
 
     #[test]
     fn defaults_validate_with_the_documented_capabilities() -> Result<(), String> {
-        let cfg = BudgetConfig::default();
+        let cfg = defaults().map_err(|e| e.to_string())?;
 
         cfg.validate(&caps(&["read_subject", "read_teams", "read_claims"]))
     }
 
     #[test]
     fn default_group_without_read_teams_is_refused() {
-        let err = BudgetConfig::default().validate(&caps(&["read_subject", "read_claims"]));
+        let err = defaults()
+            .map_err(|e| e.to_string())
+            .and_then(|cfg| cfg.validate(&caps(&["read_subject", "read_claims"])));
 
         assert_eq!(
             err,
@@ -416,10 +484,7 @@ mod tests {
             json!({ "identity": { "subject": [] } }),
             json!({ "identity": { "subjects": [{ "kind": "user", "from": "subject.id", "cap": 1 }] } }),
         ] {
-            assert!(
-                serde_json::from_value::<BudgetConfig>(config.clone()).is_err(),
-                "{config} must be refused"
-            );
+            assert!(parse(config.clone()).is_err(), "{config} must be refused");
         }
     }
 
@@ -430,10 +495,7 @@ mod tests {
             json!({ "on_error": "ignore" }),
             json!({ "on_missing_dimension": "skip" }),
         ] {
-            assert!(
-                serde_json::from_value::<BudgetConfig>(config.clone()).is_err(),
-                "{config} must be refused"
-            );
+            assert!(parse(config.clone()).is_err(), "{config} must be refused");
         }
     }
 
@@ -470,7 +532,7 @@ mod tests {
 
     #[test]
     fn an_unknown_source_in_config_is_named_in_the_error() {
-        let err = serde_json::from_value::<BudgetConfig>(json!({
+        let err = parse(json!({
             "identity": { "subjects": [{ "kind": "user", "from": ["subject.id", "subject.nmae"] }] }
         }));
 
@@ -495,7 +557,7 @@ mod tests {
 
     #[test]
     fn candidate_lists_parse_in_order() -> Result<(), serde_json::Error> {
-        let cfg: BudgetConfig = serde_json::from_value(json!({
+        let cfg: BudgetConfig = parse(json!({
             "identity": { "subjects": [
                 { "kind": "organization", "from": ["claim.org_id", "client.claim.org_id"] }
             ] }
@@ -545,8 +607,7 @@ mod tests {
         ];
 
         for (subjects, expected) in cases {
-            let cfg: BudgetConfig =
-                serde_json::from_value(json!({ "identity": { "subjects": subjects } }))?;
+            let cfg: BudgetConfig = parse(json!({ "identity": { "subjects": subjects } }))?;
             let err = cfg.validate(&all);
             assert!(
                 err.as_ref().is_err_and(|e| e.contains(expected)),
@@ -558,7 +619,7 @@ mod tests {
 
     #[test]
     fn client_sources_need_read_client() -> Result<(), serde_json::Error> {
-        let cfg: BudgetConfig = serde_json::from_value(json!({
+        let cfg: BudgetConfig = parse(json!({
             "identity": { "subjects": [{ "kind": "user", "from": "client.client_id" }] }
         }))?;
 
@@ -573,8 +634,8 @@ mod tests {
 
     #[test]
     fn an_empty_subject_list_is_valid() -> Result<(), String> {
-        let cfg: BudgetConfig = serde_json::from_value(json!({ "identity": { "subjects": [] } }))
-            .map_err(|e| e.to_string())?;
+        let cfg: BudgetConfig =
+            parse(json!({ "identity": { "subjects": [] } })).map_err(|e| e.to_string())?;
 
         assert!(
             cfg.identity.subjects.is_empty(),
@@ -583,9 +644,107 @@ mod tests {
         cfg.validate(&HashSet::new())
     }
 
+    #[test]
+    fn a_missing_tenant_is_refused() {
+        let err = serde_json::from_value::<BudgetConfig>(json!({ "identity": { "subjects": [] } }));
+
+        assert!(
+            err.as_ref()
+                .is_err_and(|e| e.to_string().contains("tenant")),
+            "without a tenant there is nothing to key the read on: {:?}",
+            err.err()
+        );
+    }
+
+    #[test]
+    fn a_tenant_must_be_an_rfc_1123_subdomain() -> Result<(), serde_json::Error> {
+        for valid in ["team-alpha", "a", "acme.prod-1"] {
+            let cfg = parse(json!({ "identity": { "tenant": { "value": valid } } }))?;
+            assert_eq!(cfg.validate(&all_caps()), Ok(()), "{valid} is valid");
+        }
+        let long_label = "a".repeat(64);
+        for invalid in [
+            "",
+            "Team",
+            "-a",
+            "a-",
+            "a..b",
+            "a_b",
+            " a",
+            long_label.as_str(),
+        ] {
+            let cfg = parse(json!({ "identity": { "tenant": { "value": invalid } } }))?;
+            assert!(
+                cfg.validate(&all_caps())
+                    .is_err_and(|e| e.contains("RFC 1123")),
+                "{invalid:?} must be refused"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_from_is_refused_until_the_engine_provides_tenant_id() -> Result<(), serde_json::Error>
+    {
+        let cases = [
+            ("tenant.id", "does not provide yet"),
+            ("claim.tenant", "never comes from the request"),
+        ];
+
+        for (source, expected) in cases {
+            let cfg = parse(json!({ "identity": { "tenant": { "from": source } } }))?;
+            assert_eq!(
+                cfg.identity.tenant,
+                TenantSource::From(source.to_owned()),
+                "from parses"
+            );
+            assert_eq!(
+                cfg.identity.tenant_value(),
+                None,
+                "from is not a literal tenant"
+            );
+            let err = cfg.validate(&all_caps());
+            assert!(
+                err.as_ref().is_err_and(|e| e.contains(expected)),
+                "{source}: expected {expected:?} in {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tenant_with_both_forms_is_refused() {
+        let err = parse(json!({
+            "identity": { "tenant": { "value": "team-alpha", "from": "tenant.id" } }
+        }));
+
+        assert!(err.is_err(), "value and from are mutually exclusive");
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Parses `config`, adding the test tenant when it names none.
+    fn parse(mut config: Value) -> Result<BudgetConfig, serde_json::Error> {
+        if let Some(root) = config.as_object_mut() {
+            let identity = root.entry("identity").or_insert_with(|| json!({}));
+            if let Some(identity) = identity.as_object_mut() {
+                identity
+                    .entry("tenant")
+                    .or_insert_with(|| json!({ "value": "team-alpha" }));
+            }
+        }
+        serde_json::from_value(config)
+    }
+
+    fn defaults() -> Result<BudgetConfig, serde_json::Error> {
+        parse(json!({}))
+    }
+
+    fn all_caps() -> HashSet<String> {
+        caps(&["read_subject", "read_teams", "read_claims", "read_client"])
+    }
 
     fn caps(names: &[&str]) -> HashSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
