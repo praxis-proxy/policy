@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "built only by tests until the Metering Service flag store is connected"
-    )
-)]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -658,6 +650,10 @@ mod tests {
             root.insert(
                 "identity".to_owned(),
                 json!({ "tenant": { "value": "team-alpha" } }),
+            );
+            root.insert(
+                "connection".to_owned(),
+                json!({ "endpoint": "localhost:6379" }),
             );
         }
         serde_json::from_value(config).expect("settings parse")

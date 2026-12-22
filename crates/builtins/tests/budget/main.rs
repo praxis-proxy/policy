@@ -7,4 +7,5 @@
 //! both sides must agree on it, or flags are written under one value and read
 //! under another.
 
+mod live;
 mod normalize;

@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::backend::SubjectKind;
+use crate::session::valkey::ValkeyConfig;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -35,17 +36,23 @@ const TENANT_ID_SOURCE: &str = "tenant.id";
 /// ```
 /// use praxis_policy_builtins::plugins::budget::config::{BudgetConfig, OnErrorMode};
 ///
-/// let cfg: BudgetConfig =
-///     serde_json::from_str(r#"{ "identity": { "tenant": { "value": "team-alpha" } } }"#)?;
+/// let cfg: BudgetConfig = serde_json::from_str(
+///     r#"{
+///         "connection": { "endpoint": "localhost:6379" },
+///         "identity": { "tenant": { "value": "team-alpha" } }
+///     }"#,
+/// )?;
 ///
 /// assert_eq!(cfg.identity.tenant_value(), Some("team-alpha"));
 /// assert_eq!(cfg.on_error, OnErrorMode::Allow);
 /// assert_eq!(cfg.identity.subjects.len(), 3);
 /// # Ok::<(), serde_json::Error>(())
 /// ```
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
+    /// The Metering Service's flag store, read with its read-only credential.
+    pub connection: Connection,
     /// The tenant and where each identity subject comes from.
     pub identity: IdentityConfig,
     /// What a missing model or provider does.
@@ -54,6 +61,67 @@ pub struct BudgetConfig {
     /// What a transient read failure does. Permanent failures always deny.
     #[serde(default)]
     pub on_error: OnErrorMode,
+}
+
+/// The connection to the Metering Service's flag store.
+///
+/// Not the session store: the flag store belongs to the Metering Service and
+/// is read with its shared read-only credential. Keys go to the store
+/// verbatim, so there is no key prefix. TLS is required off localhost, and a
+/// password may be inline, `{ env: NAME }` or `{ file: PATH }`, read at load.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "RawConnection")]
+pub struct Connection(ValkeyConfig);
+
+impl Connection {
+    /// The validated connection settings.
+    #[must_use]
+    pub fn settings(&self) -> &ValkeyConfig {
+        &self.0
+    }
+}
+
+// Strict on its own keys, then validated by the shared Valkey config, which
+// ignores unknown keys and carries session-only fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnection {
+    command_timeout_ms: Option<u64>,
+    connect_timeout_ms: Option<u64>,
+    endpoint: String,
+    password: Option<serde_yaml::Value>,
+    tls: Option<bool>,
+    username: Option<String>,
+}
+
+impl TryFrom<RawConnection> for Connection {
+    type Error = String;
+
+    fn try_from(raw: RawConnection) -> Result<Self, Self::Error> {
+        let mut block = serde_yaml::Mapping::new();
+        let mut set = |key: &str, value: serde_yaml::Value| {
+            block.insert(serde_yaml::Value::from(key), value);
+        };
+        set("endpoint", raw.endpoint.into());
+        if let Some(ms) = raw.command_timeout_ms {
+            set("command_timeout_ms", ms.into());
+        }
+        if let Some(ms) = raw.connect_timeout_ms {
+            set("connect_timeout_ms", ms.into());
+        }
+        if let Some(password) = raw.password {
+            set("password", password);
+        }
+        if let Some(tls) = raw.tls {
+            set("tls", tls.into());
+        }
+        if let Some(username) = raw.username {
+            set("username", username.into());
+        }
+        ValkeyConfig::from_value(&serde_yaml::Value::Mapping(block))
+            .map(Self)
+            .map_err(|error| format!("connection: {error}"))
+    }
 }
 
 /// The tenant every read is scoped to, and the subject bindings.
@@ -396,6 +464,7 @@ fn validate_binding(
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests assert parsed configuration")]
 mod tests {
     use std::collections::HashSet;
 
@@ -721,11 +790,73 @@ mod tests {
         assert!(err.is_err(), "value and from are mutually exclusive");
     }
 
+    #[test]
+    fn connection_is_required_and_strict() {
+        let missing = serde_json::from_value::<BudgetConfig>(json!({
+            "identity": { "tenant": { "value": "team-alpha" } }
+        }));
+        let prefixed = parse(json!({
+            "connection": { "endpoint": "localhost:6379", "key_prefix": "budget:" }
+        }));
+        let ttl =
+            parse(json!({ "connection": { "endpoint": "localhost:6379", "ttl_seconds": 5 } }));
+
+        assert!(missing.is_err(), "the flag store connection is required");
+        assert!(prefixed.is_err(), "a key prefix would make every read miss");
+        assert!(ttl.is_err(), "session-store fields are refused");
+    }
+
+    #[test]
+    fn connection_enforces_the_shared_valkey_rules() {
+        let plaintext = parse(json!({ "connection": { "endpoint": "valkey.metering.svc:6379" } }));
+        let tls = parse(json!({
+            "connection": {
+                "endpoint": "valkey.metering.svc:6379",
+                "tls": true,
+                "username": "praxis-ro",
+                "password": "secret",
+                "command_timeout_ms": 100
+            }
+        }));
+
+        assert!(
+            plaintext
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("TLS")),
+            "TLS is required off localhost: {:?}",
+            plaintext.err()
+        );
+        let cfg = tls.expect("a TLS endpoint with credentials parses");
+        assert!(cfg.connection.settings().tls_enabled(), "TLS is on");
+        assert_eq!(
+            cfg.connection.settings().command_timeout_ms,
+            100,
+            "timeouts pass through"
+        );
+    }
+
+    #[test]
+    fn connection_errors_never_show_the_password() {
+        let err = parse(json!({
+            "connection": {
+                "endpoint": "redis://praxis-ro:hunter2@valkey.metering.svc:6379",
+                "password": "hunter2"
+            }
+        }));
+
+        assert!(
+            err.as_ref()
+                .is_err_and(|e| !e.to_string().contains("hunter2")),
+            "credentials are redacted: {:?}",
+            err.err()
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
 
-    /// Parses `config`, adding the test tenant when it names none.
+    /// Parses `config`, adding the test tenant and connection when absent.
     fn parse(mut config: Value) -> Result<BudgetConfig, serde_json::Error> {
         if let Some(root) = config.as_object_mut() {
             let identity = root.entry("identity").or_insert_with(|| json!({}));
@@ -734,6 +865,8 @@ mod tests {
                     .entry("tenant")
                     .or_insert_with(|| json!({ "value": "team-alpha" }));
             }
+            root.entry("connection")
+                .or_insert_with(|| json!({ "endpoint": "localhost:6379" }));
         }
         serde_json::from_value(config)
     }

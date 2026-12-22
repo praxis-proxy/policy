@@ -490,10 +490,13 @@ mod tests {
     }
 
     fn parse(identity: Value) -> Vec<SubjectBinding> {
-        serde_json::from_value::<BudgetConfig>(json!({ "identity": identity }))
-            .expect("test bindings parse")
-            .identity
-            .subjects
+        serde_json::from_value::<BudgetConfig>(json!({
+            "connection": { "endpoint": "localhost:6379" },
+            "identity": identity
+        }))
+        .expect("test bindings parse")
+        .identity
+        .subjects
     }
 
     fn extensions(id: Option<&str>, teams: &[&str], claims: Value) -> Extensions {

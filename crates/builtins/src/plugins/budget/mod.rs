@@ -25,6 +25,8 @@ pub mod handlers;
 pub mod metering;
 /// The single normalization applied to identity and resource values.
 pub mod normalize;
+/// The Metering Service's flag store, over the shared Valkey pool.
+pub mod store;
 mod subjects;
 
 pub use factory::{BudgetFactory, KIND};

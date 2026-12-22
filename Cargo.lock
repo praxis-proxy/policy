@@ -2554,7 +2554,7 @@ source = "git+https://github.com/redhat-et/pricetag-metering?rev=28ffbb32b49e14c
 dependencies = [
  "async-trait",
  "redis",
- "sha2",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
 ]
