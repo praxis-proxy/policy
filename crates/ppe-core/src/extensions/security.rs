@@ -28,9 +28,9 @@ pub enum SubjectType {
 
 /// Which session-resolution tier produced the session.
 ///
-/// Lets an audit trail or downstream code weigh the binding: a token claim
-/// names one login at the identity provider, an identity-derived session
-/// spans every login of the same identity.
+/// Lets an audit trail or downstream code weigh the binding: a credential
+/// session names one login at the identity provider, an identity-derived
+/// session spans every login of the same identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSource {
@@ -40,7 +40,7 @@ pub enum SessionSource {
     /// The subject's issuer-established session id, set by an identity
     /// resolver from verified credential data. Strongest binding among
     /// derived tiers.
-    TokenClaim,
+    Credential,
     /// Derived from the identity triple. Stable across token refresh.
     Identity,
 }
@@ -50,7 +50,7 @@ impl SessionSource {
     pub fn as_str(self) -> &'static str {
         match self {
             SessionSource::Agent => "agent",
-            SessionSource::TokenClaim => "token_claim",
+            SessionSource::Credential => "credential",
             SessionSource::Identity => "identity",
         }
     }

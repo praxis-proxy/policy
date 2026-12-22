@@ -1125,7 +1125,7 @@ mod tests {
         let mut sec = (**ext.security.as_ref().unwrap()).clone();
         sec.session = Some(crate::extensions::ResolvedSession {
             audit_id: "a1".to_owned(),
-            source: crate::extensions::SessionSource::TokenClaim,
+            source: crate::extensions::SessionSource::Credential,
         });
         ext.security = Some(Arc::new(sec));
         let session = |caps: &[&str]| {

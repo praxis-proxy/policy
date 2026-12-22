@@ -198,7 +198,7 @@ handler decides on, allowed or denied, carries `security.session`:
   key under a fixed prefix. Every record of one session carries the same id and
   a new login gets a new one, so records join on it. It is neither the store
   key nor the raw session id, and cannot be used to address session state.
-- `source`: the tier the session came from, `agent`, `token_claim` or
+- `source`: the tier the session came from, `agent`, `credential` or
   `identity`, which says how tightly the session is bound to one login.
 
 Only the engine sets the field. A value a host passes in is cleared at entry,

@@ -1940,7 +1940,7 @@ mod tests {
         let mut sec = (**ext.security.as_ref().unwrap()).clone();
         sec.session = Some(ResolvedSession {
             audit_id: "5e55".into(),
-            source: SessionSource::TokenClaim,
+            source: SessionSource::Credential,
         });
         ext.security = Some(Arc::new(sec));
         if !agent_session {
@@ -1961,7 +1961,7 @@ mod tests {
         );
         assert_eq!(ev["ai_agent"]["instance_uid"], "5e55");
         assert_eq!(ev["ai_agent"]["uid"], "agent-7");
-        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "token_claim");
+        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "credential");
     }
 
     #[test]
@@ -1974,7 +1974,7 @@ mod tests {
         );
         assert_eq!(ev["ai_agent"]["instance_uid"], "sess-42");
         // The tier still says how the engine keyed the session.
-        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "token_claim");
+        assert_eq!(ev["unmapped"]["cmf.security.session.source"], "credential");
     }
 
     #[test]

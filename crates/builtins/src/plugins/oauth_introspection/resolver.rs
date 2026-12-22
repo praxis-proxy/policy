@@ -557,7 +557,7 @@ mod tests {
                 .expect("a session resolves");
             assert_eq!(
                 source,
-                praxis_policy_apl_runtime::session_resolver::SessionSource::TokenClaim
+                praxis_policy_apl_runtime::session_resolver::SessionSource::Credential
             );
             keys.push(key);
         }

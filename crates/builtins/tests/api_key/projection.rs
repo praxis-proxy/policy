@@ -243,7 +243,7 @@ async fn a_record_field_maps_to_the_session_id_and_separates_sessions() {
                 .expect("a session resolves");
         assert_eq!(
             source,
-            praxis_policy_apl_runtime::session_resolver::SessionSource::TokenClaim
+            praxis_policy_apl_runtime::session_resolver::SessionSource::Credential
         );
         keys.push(store_key);
     }

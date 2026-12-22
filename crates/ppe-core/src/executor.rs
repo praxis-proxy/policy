@@ -2663,7 +2663,7 @@ mod tests {
     fn published() -> crate::extensions::ResolvedSession {
         crate::extensions::ResolvedSession {
             audit_id: "resolved".to_owned(),
-            source: crate::extensions::SessionSource::TokenClaim,
+            source: crate::extensions::SessionSource::Credential,
         }
     }
 

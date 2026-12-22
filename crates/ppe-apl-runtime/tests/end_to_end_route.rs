@@ -1241,7 +1241,7 @@ async fn resolved_session(mgr: &PolicyEngine, mut ext: Extensions) -> Option<Res
 }
 
 /// A subject with an issuer-established session id (tier 1).
-fn token_claim_ext(subject_id: &str, session_id: &str) -> Extensions {
+fn credential_ext(subject_id: &str, session_id: &str) -> Extensions {
     let mut subject = praxis_policy_core::extensions::SubjectExtension::default();
     subject.id = Some(subject_id.into());
     subject.session_id = Some(session_id.into());
@@ -1282,8 +1282,8 @@ async fn each_tier_publishes_its_source() {
     let cases = [
         (agent, SessionSource::Agent),
         (
-            token_claim_ext("alice", "kc-login-1"),
-            SessionSource::TokenClaim,
+            credential_ext("alice", "kc-login-1"),
+            SessionSource::Credential,
         ),
         (identity_ext("alice"), SessionSource::Identity),
     ];
@@ -1298,9 +1298,9 @@ async fn each_tier_publishes_its_source() {
 #[tokio::test]
 async fn one_session_keeps_one_audit_id_and_another_gets_its_own() {
     let mgr = memory_tagger().await;
-    let first = resolved_session(&mgr, token_claim_ext("alice", "login-1")).await;
-    let again = resolved_session(&mgr, token_claim_ext("alice", "login-1")).await;
-    let other = resolved_session(&mgr, token_claim_ext("alice", "login-2")).await;
+    let first = resolved_session(&mgr, credential_ext("alice", "login-1")).await;
+    let again = resolved_session(&mgr, credential_ext("alice", "login-1")).await;
+    let other = resolved_session(&mgr, credential_ext("alice", "login-2")).await;
     let (first, again, other) = (first.unwrap(), again.unwrap(), other.unwrap());
     assert_eq!(first.audit_id, again.audit_id, "one session, one id");
     assert_ne!(first.audit_id, other.audit_id, "a new login, a new id");
@@ -1353,7 +1353,7 @@ routes:
     mgr.load_config_yaml(YAML).expect("load_config_yaml");
     mgr.initialize().await.expect("initialize");
 
-    let mut ext = token_claim_ext("alice", "login-1");
+    let mut ext = credential_ext("alice", "login-1");
     set_tool_meta(&mut ext, "get_weather");
     let (result, _bg) = mgr
         .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
@@ -1363,7 +1363,7 @@ routes:
         .modified_extensions
         .and_then(|ext| ext.security.as_ref()?.session.clone())
         .expect("a denial still carries the resolved session");
-    assert_eq!(session.source, SessionSource::TokenClaim);
+    assert_eq!(session.source, SessionSource::Credential);
 }
 
 #[tokio::test]
@@ -1371,7 +1371,7 @@ async fn a_host_supplied_session_does_not_survive_entry() {
     let mgr = memory_tagger().await;
     let forged = ResolvedSession {
         audit_id: "forged".to_owned(),
-        source: SessionSource::TokenClaim,
+        source: SessionSource::Credential,
     };
 
     // Sessionless: nothing resolves, so nothing may be left standing.
@@ -1453,7 +1453,7 @@ routes:
     mgr.load_config_yaml(YAML).expect("load_config_yaml");
     mgr.initialize().await.expect("initialize");
 
-    let (action, session) = step_and_session(&mgr, token_claim_ext("alice", "login-1")).await;
+    let (action, session) = step_and_session(&mgr, credential_ext("alice", "login-1")).await;
     assert_eq!(
         action,
         praxis_policy_core::decision::PluginAction::Allowed,
@@ -1461,7 +1461,7 @@ routes:
     );
     assert_eq!(
         session.map(|s| s.source),
-        Some(SessionSource::TokenClaim),
+        Some(SessionSource::Credential),
         "the session still reaches audit"
     );
 }
@@ -1469,7 +1469,7 @@ routes:
 #[tokio::test]
 async fn a_tainting_route_is_still_recorded_modified() {
     let mgr = memory_tagger().await;
-    let (action, session) = step_and_session(&mgr, token_claim_ext("alice", "login-1")).await;
+    let (action, session) = step_and_session(&mgr, credential_ext("alice", "login-1")).await;
     assert_eq!(
         action,
         praxis_policy_core::decision::PluginAction::ModifiedExtensions,

@@ -182,7 +182,7 @@ async fn each_login_gets_its_own_session_in_the_audit_trail() {
                     let id = record.pointer("/ai_agent/instance_uid")?.as_str()?;
                     assert_eq!(
                         record["unmapped"].get("cmf.security.session.source"),
-                        Some(&json!("token_claim")),
+                        Some(&json!("credential")),
                         "{label}: the session came from the sid claim"
                     );
                     Some(id.to_owned())

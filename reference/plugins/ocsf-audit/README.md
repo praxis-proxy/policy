@@ -44,7 +44,7 @@ conformance vectors.
   `cmf.completion.stop_reason`, `cmf.mcp`, `cmf.framework`,
   `cmf.security.labels`, `cmf.workload_identity`, `cmf.request.request_id`,
   and `cmf.security.session.source`, the tier the session was resolved from
-  (`agent`, `token_claim` or `identity`).
+  (`agent`, `credential` or `identity`).
   And the decision facts: `aid.decision` (verdict, the ordered per-plugin
   steps with the full action vocabulary including `deny_ignored` and
   `aborted`, a flat `deny_ignored` flag), `aid.span`,

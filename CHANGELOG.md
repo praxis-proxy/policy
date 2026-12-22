@@ -50,7 +50,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
-  serializes as `agent`, `token_claim` or `identity`. The old path,
+  serializes as `agent`, `credential` or `identity`. The old path,
   `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
   `SecurityExtension` gains a public field: struct literals need `session` or
   `..Default::default()`.

@@ -22,7 +22,7 @@
 //      it (a request header, an A2A `contextId`) lets that client pick a
 //      clean session and step around its own session-scoped taint.
 //
-//   1. `token_claim`: the issuer-established session, read from the typed
+//   1. `credential`: the issuer-established session, read from the typed
 //      `SecurityExtension.subject.session_id`. An identity resolver sets it
 //      through the shared claim map's `subject.session_id`, from data it
 //      verified or looked up: a signed token (every JWT preset reads
@@ -181,9 +181,9 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
         && let Some(subj) = sec.subject.as_ref()
         && let Some(sid) = subj.session_id.as_deref()
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, SessionSource::TokenClaim, sid)?
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::Credential, sid)?
     {
-        return Ok(Some((bound, SessionSource::TokenClaim)));
+        return Ok(Some((bound, SessionSource::Credential)));
     }
 
     // Tier 2: identity-derived. Hash the triple
@@ -271,14 +271,14 @@ mod tests {
 
     #[test]
     fn the_audit_id_is_a_domain_separated_digest_of_the_store_key() {
-        let key = subject_scoped(Some("alice"), SessionSource::TokenClaim, "kc-login-1");
+        let key = subject_scoped(Some("alice"), SessionSource::Credential, "kc-login-1");
         let id = audit_id(&key);
         assert_eq!(id, audit_id(&key), "stable for one session");
         assert_ne!(
             id,
             audit_id(&subject_scoped(
                 Some("alice"),
-                SessionSource::TokenClaim,
+                SessionSource::Credential,
                 "kc-login-2"
             ))
         );
@@ -401,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn tier0_wins_over_token_claim() {
+    fn tier0_wins_over_credential() {
         // Pre-resolved value beats a JWT claim — upstream authority — and is
         // subject-bound rather than returned raw.
         let mut agent = AgentExtension::default();
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn tier1_token_claim_hits_when_session_id_claim_present() {
+    fn tier1_credential_hits_when_session_id_claim_present() {
         let sec = SecurityExtension {
             subject: Some(subject_with_session(
                 Some("alice@corp.com"),
@@ -473,13 +473,13 @@ mod tests {
         let ext = extensions_with_security(sec);
 
         let (sid, src) = resolve_session(&ext).expect("should resolve");
-        assert_eq!(src, SessionSource::TokenClaim);
+        assert_eq!(src, SessionSource::Credential);
         // Subject-bound, not the raw claim value.
         assert_eq!(
             sid,
             subject_scoped(
                 Some("alice@corp.com"),
-                SessionSource::TokenClaim,
+                SessionSource::Credential,
                 "sess-from-token-789"
             )
         );
@@ -598,12 +598,12 @@ mod tests {
         let (sid, src) = resolve_session(&ext).unwrap();
         assert_eq!(
             src,
-            SessionSource::TokenClaim,
+            SessionSource::Credential,
             "token-claim tier must win over identity tier when both are available",
         );
         assert_eq!(
             sid,
-            subject_scoped(Some("alice"), SessionSource::TokenClaim, "from-claim")
+            subject_scoped(Some("alice"), SessionSource::Credential, "from-claim")
         );
     }
 
@@ -770,7 +770,7 @@ mod tests {
         let (header_sid, src) = resolve_session(&header).unwrap();
         assert_eq!(src, SessionSource::Agent);
         let (claim_sid, src) = resolve_session(&claim).unwrap();
-        assert_eq!(src, SessionSource::TokenClaim);
+        assert_eq!(src, SessionSource::Credential);
         assert_ne!(header_sid, claim_sid);
     }
 
@@ -820,12 +820,12 @@ mod tests {
     #[test]
     fn header_x_policy_session_id_is_ignored() {
         // A client-supplied `X-PPE-Session-Id`
-        // header tier between token_claim and identity. We deliberately
+        // header tier between credential and identity. We deliberately
         // dropped it: an authenticated client could set the header to
         // another subject's session id and inherit their accumulated
         // taints, or to a random unused value and escape their own
         // tainted session. This test pins that behaviour: the header is
-        // present, no token claim exists, and the resolver still falls
+        // present, no credential session exists, and the resolver still falls
         // through to identity-derived (or none) rather than honoring
         // the header. If a future PR adds a header tier without
         // subject binding, this test fails.
