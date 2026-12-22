@@ -124,11 +124,16 @@ The violation carries its HTTP status in `details.http.status`. It never sets
 Only exhaustion carries 429, so a client never backs off from a budget for a
 gateway fault.
 
-An admitted request reports `{ tenant, subjects, resource, state }` under the
-`budget` key of the result's metadata at both hooks. `state` is `over` when a
+An admitted request reports `{ tenant, subjects, resource, state }` as its
+result metadata at both hooks; the host reads it from the pipeline result's
+`metadata`, under the plugin's name. `state` is `over` when a
 soft budget is exceeded; the host signals that upstream and to the client.
 `state` is absent when a transient failure was admitted under
 `on_error: allow`.
+
+The engine does not yet pass plugin metadata to the pipeline result, so the
+report and the `over` state do not reach the host until it does; denials
+are unaffected.
 
 ### Missing values
 

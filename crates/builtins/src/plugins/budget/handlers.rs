@@ -44,9 +44,6 @@ pub const CODE_TOO_MANY_GROUPS: &str = "budget.too_many_groups";
 /// A group value `normalize()` refuses. HTTP 403.
 pub const CODE_GROUP_REJECTED: &str = "budget.group_rejected";
 
-/// `PluginResult::metadata` key carrying the [`AdmissionReport`].
-pub const METADATA_KEY: &str = "budget";
-
 const STATUS_BAD_REQUEST: i64 = 400;
 
 const STATUS_FORBIDDEN: i64 = 403;
@@ -390,7 +387,7 @@ fn violation(code: &str, reason: impl Into<String>, status: i64) -> Box<PluginVi
 
 fn with_report(report: serde_json::Value) -> PluginResult<MessagePayload> {
     let mut result = PluginResult::allow();
-    result.metadata = Some(serde_json::json!({ METADATA_KEY: report }));
+    result.metadata = Some(report);
     result
 }
 
@@ -415,8 +412,8 @@ mod tests {
 
     use super::{
         Admission, AdmissionReport, Alarms, CODE_BACKEND_UNAVAILABLE, CODE_EXHAUSTED,
-        CODE_GROUP_REJECTED, CODE_RESOURCE_MISSING, CODE_TOO_MANY_GROUPS, CheckHandler,
-        METADATA_KEY, REPORT_KEY, ReportHandler,
+        CODE_GROUP_REJECTED, CODE_RESOURCE_MISSING, CODE_TOO_MANY_GROUPS, CheckHandler, REPORT_KEY,
+        ReportHandler,
     };
     use crate::plugins::budget::backend::stub::{Level, StubBackend};
     use crate::plugins::budget::backend::{
@@ -740,7 +737,7 @@ mod tests {
 
     fn reported(result: &PluginResult<MessagePayload>) -> AdmissionReport {
         let metadata = result.metadata.as_ref().expect("a report is attached");
-        serde_json::from_value(metadata[METADATA_KEY].clone()).expect("the report parses")
+        serde_json::from_value(metadata.clone()).expect("the report parses")
     }
 
     fn payload() -> MessagePayload {
