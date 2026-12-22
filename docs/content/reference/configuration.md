@@ -94,7 +94,13 @@ covering every entity route.
 
 `plugins:` changes shape by mode. Under `dispatch: policy` it is a map
 of per-plugin overrides. The list form, which activated a chain, is a
-load error; invoke a plugin with `run(name)` instead.
+load error; invoke a plugin with `run(name)` instead. An override's
+`config:` and `on_error:` are checked by the plugin's factory at load, as the
+plugin's own entry is, so a value the factory refuses fails the load. An
+`on_error` other than `fail`, `ignore` or `disable` fails it too. A
+`capabilities:` override is not part of that check; see
+[Reading a secret from a plugin](#reading-a-secret-from-a-plugin) for
+when narrowing one fails.
 
 ## Plugins
 
@@ -107,7 +113,7 @@ it may see.
 | `kind` | which implementation, for example `identity/jwt` |
 | `hooks` | the hook points it registers on |
 | `mode` | `sequential` (default), `transform`, `audit`, `concurrent`, `fire_and_forget`, or `disabled`; see [Execution modes](../concepts/pipeline.md#execution-modes) |
-| `on_error` | `fail` (default), `ignore`, or `disable` |
+| `on_error` | `fail` (default), `ignore`, or `disable`; `disable` turns the plugin off after its first failure until the config is reloaded, see [Execution modes](../concepts/pipeline.md#execution-modes) |
 | `capabilities` | declared context access, see [Extensions](../concepts/extensions.md) |
 | `config` | plugin-specific settings |
 
@@ -250,7 +256,13 @@ loading, or `kind: cel` fails the load.
 Condition calls are never cached. `session_store:`
 selects where Session Taint labels live; without it, labels stay in an
 in-process memory store and do not survive a reload or reach a second
-replica. `attribute_files:` loads the operator-maintained tree policy
+replica. `kind: memory`
+sets that store's `max_sessions` (default 100,000),
+`max_sessions_per_subject` (default 1,000) and an optional sliding
+`ttl_seconds` that expires idle sessions and frees their slots. A
+`ttl_seconds` of 0 fails the load for `kind: memory` and `kind: valkey`
+alike; see
+[Persistence and isolation](../apl/tainting.md#persistence-and-isolation). `attribute_files:` loads the operator-maintained tree policy
 reads under `data.*`, covered in
 [Static Attributes](../apl/attributes.md).
 
@@ -444,7 +456,11 @@ from `global.revocation` and the default for their entity type. If
 `global.authentication` is set, those requests count as covered only when
 `global.revocation` lists a checker, because an entity default covers only
 its own entity type. Otherwise they are reported like an uncovered route,
-as `global (requests matching no route)`.
+as `global (requests matching no route)`. A tool, prompt, resource or model
+name that matches no route authenticates through its `global.defaults.<entity>`
+as well, so a default that declares `authentication:` or `revocation:` is
+checked on its own, with that default's checkers counting, and reported as
+`global.defaults.<entity> (<entity> names matching no route)`.
 
 [Identity](../guides/identity-delegation.md#revocation) covers where the checks run,
 which identities a checker has to cover, the denial codes, and the
@@ -483,6 +499,40 @@ load refuses the request with `credential.bind_unavailable` (503). Steps take no
 `when:`. To depend on the caller, narrow the credentials in
 [`authorization:`](../guides/provider-credentials.md#narrow-by-caller) instead.
 
+## Requests that match no route
+
+A tool, prompt, resource or model that no route names still runs
+`global.authorization` and its own `global.defaults.<entity>`, stacked the
+way a route stacks them. Every route inherits `global`, so not routing a name
+is no way around it. A `tool: "*"` route, or the same for another entity type,
+replaces this for that type. Its `authentication:` stacks the same way, so
+`global.defaults.<entity>.authentication` resolves the caller before that
+policy runs. An HTTP request no `http:` route matches runs `global` alone and
+authenticates with `global.authentication`.
+
+A layer that cannot apply to an entity type with no routes, such as a rule
+on a field that type does not carry, does not fail the load. The load raises
+the `entity_catchall_refused` alarm instead, and a call of that type that no
+route names is denied with `entity_policy_unavailable` (503). A deployment
+that never sends that type is unaffected. Fix the layer, or route every name
+of that type the host can send.
+
+`PolicyEngine::has_hooks_for` counts this for an entity type with a
+`global.defaults.<entity>` policy, at each hook it runs at, the same as for a
+`tool: "*"` route. That default runs nowhere else, so a host that decides
+from `has_hooks_for` whether to dispatch an entity type runs it even when no
+route names that type. A catch-all with only `global` is not counted: a
+policy with only `global` still reports no entity hook, so a host that judges
+such traffic at `http.request` keeps doing so.
+
+`PolicyEngine::has_entity_catchall_for` reports the catch-all at each hook,
+`global` included. A host that dispatches an entity type's hooks, for any
+reason, but runs only some of them, such as buffering a response only where a
+post hook is wired, should run each hook this reports too. Otherwise a
+`post_invocation:` or `result:` rule in `global` skips an unrouted name's
+response. A host that runs every hook of a type it dispatches needs only
+`has_hooks_for`.
+
 ## Requests with no entity
 
 A request carrying no entity metadata resolves no route. It is denied
@@ -491,6 +541,45 @@ kept distinct from a policy's own deny because no rule was reached.
 
 For authorizing plain HTTP requests rather than named entities, see
 [HTTP Routing](../guides/http-routing.md).
+
+## Resource names with dot segments
+
+A `tool:`, `resource:`, `prompt:` or `llm:` selector is a string glob: `*`
+matches any run of characters, `/` included, and `?` any one character.
+An exact name outranks a list, a list outranks a glob, and a glob outranks
+`"*"`; the first declared route wins a tie. The selector kind decides before
+scope: a route whose `meta.scope` matches the request's scope outranks an
+unscoped route of the same kind only, so an unscoped `tool: a` outranks
+`tool: [a, b]` scoped to the request's scope. Authentication, authorization,
+assertions and credentials all run the one route that wins.
+
+Since `*` crosses `/`, `file:///srv/public/*` also matches
+`file:///srv/public/x/../secret/key`, which a backend that resolves dot
+segments serves from outside `/srv/public`. When at least one `resource:`
+route is declared, a resource name with a `.` or `..` path segment is
+denied with the violation code `resource_dot_segment` and a 400-class
+status before any route is matched. The segment can be written literally
+or as `%2e`, can be bounded by `/`, `\`, `%2f` or `%5c`, and ends at a
+`;`, `?` or `#`, so `file:///srv/public/..?x` is refused too.
+
+Only hierarchical names are checked: names with no scheme, names whose
+scheme is followed by `/` or `\`, and names with a scheme a URL parser
+always reads as a path (`file`, `ftp`, `http`, `https`, `ws`, `wss`), so
+`file:a/../b` and `file:../b` are checked. Opaque names such as `urn:x:..`
+are not, and an encoded separator on its own (`repo://org%2Fname`) is never
+refused. As a URL parser does, the check first trims leading and trailing
+control characters and spaces and drops tabs and line breaks, so
+`repo:\n//org/../x` and `https://host/a/.. ` are refused too. The
+check runs whether or not the hook has anything to dispatch, so a route
+with only an `assertions:` contract cannot be reached through a dot segment
+either.
+
+A name whose scheme is not one of those and has no `/` or `\` after the
+colon is opaque, as a URL parser reads it, so `repo:org/public/../private`
+and a drive-relative `C:..\secret` are not checked. A
+`resource: "repo:org/public/*"` route still matches the first as text. If a
+backend joins such a name onto a path, the check does not protect it: route
+those names exactly, not by glob.
 
 ## Secrets and key material
 

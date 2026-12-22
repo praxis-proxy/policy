@@ -75,7 +75,7 @@ use crate::message_projection::{
 };
 use crate::payload_fields::PayloadFields;
 use crate::pdp_router::PdpRouter;
-use crate::session_store::SessionStore;
+use crate::session_store::{SessionStore, SessionStoreError};
 
 /// JSON-RPC error code the host emits when a phase suspends on a pending
 /// elicitation: "request not complete — retry echoing the elicitation id."
@@ -83,6 +83,12 @@ use crate::session_store::SessionStore;
 /// `PluginViolation::proto_error_code` for the host to put on the wire.
 /// The agent SDK keys its pause/resume loop on this code.
 pub const ELICITATION_PENDING_CODE: i64 = -32120;
+
+/// Violation code when two argument fields flatten to one attribute key.
+pub(crate) const ARGS_AMBIGUOUS_KEY_CODE: &str = "args.ambiguous_key";
+
+/// Violation code when two result fields flatten to one attribute key.
+pub(crate) const RESULT_AMBIGUOUS_KEY_CODE: &str = "result.ambiguous_key";
 
 /// Header an agent echoes on retry to continue a suspended elicitation —
 /// its value is the `elicitation_id` from a prior `-32120`. The handler
@@ -421,6 +427,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: None,
                 }));
             },
         };
@@ -450,12 +457,15 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: invoker.resolved_session().cloned(),
                 }));
             },
         };
+        // `session.source` last, so no other source can name it.
         let mut bag = builder
             .with_route_key(&self.route.route_key)
             .with_data(&self.attribute_tree)
+            .with_session_source(invoker.resolved_session().map(|s| s.source))
             .build();
 
         // Retry seeding: if the agent echoed an elicitation id (from
@@ -543,16 +553,38 @@ impl AplRouteHandler {
         // the cedar substitution snapshots the pre-args view, which is
         // what an author writing `cedar:(resource.id: ${args.X})` would
         // expect.)
-        extract_args(&route_payload.args, &mut bag);
+        //
         // Post phase: also project the upstream result into the bag
         // under `result.<path>`. This is what enables predicates like
         // `redact(result.ssn) when !perm.view_ssn` and `require(...)`
         // gates that branch on the result. Pre phases skip this — the
         // result is `None` by construction.
-        if matches!(self.phase, Phase::Post)
-            && let Some(result_value) = route_payload.result.as_ref()
-        {
-            extract_result(result_value, &mut bag);
+        //
+        // Two fields that flatten to one key would leave the bag holding
+        // only one of them, so the phase fails closed instead.
+        // The colliding key is caller-chosen, so it is not logged.
+        let flattened = extract_args(&route_payload.args, &mut bag)
+            .map_err(|_collision| ARGS_AMBIGUOUS_KEY_CODE)
+            .and_then(|()| match (self.phase, route_payload.result.as_ref()) {
+                (Phase::Post, Some(result_value)) => extract_result(result_value, &mut bag)
+                    .map_err(|_collision| RESULT_AMBIGUOUS_KEY_CODE),
+                _ => Ok(()),
+            });
+        if let Err(code) = flattened {
+            tracing::warn!(
+                route = %self.route.route_key,
+                code,
+                "payload fields collide in the attribute bag; failing closed"
+            );
+            let mut v = PluginViolation::new(code, "payload fields collide on one attribute key");
+            decorate_denial_response(&mut v, self.route.response.as_ref());
+            return Ok(Box::new(ErasedResultFields {
+                continue_processing: false,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: Some(v),
+                published_session: invoker.resolved_session().cloned(),
+            }));
         }
 
         // Real delegation invoker, sharing the CMF invoker's
@@ -839,7 +871,9 @@ impl AplRouteHandler {
 
         // Append fail-closed with merge precedence:
         //   - decision Allow + append Err → flip to Deny with a
-        //     distinguished `session.persist_failed` violation.
+        //     distinguished `session.persist_failed` violation, or
+        //     `session.capacity_exceeded` when a full store refused a new
+        //     session.
         //   - decision Deny + append Err → keep the original policy
         //     violation (preserve attribution); the request is already
         //     denied. The append failure surfaces only as the alarm.
@@ -857,10 +891,16 @@ impl AplRouteHandler {
             );
             if continue_processing {
                 continue_processing = false;
-                let mut v = PluginViolation::new(
-                    "session.persist_failed",
-                    "session state could not be persisted",
-                );
+                let mut v = match e {
+                    SessionStoreError::CapacityExceeded => PluginViolation::new(
+                        "session.capacity_exceeded",
+                        "session store is full; no new session can be started",
+                    ),
+                    SessionStoreError::Backend(_) => PluginViolation::new(
+                        "session.persist_failed",
+                        "session state could not be persisted",
+                    ),
+                };
                 decorate_denial_response(&mut v, self.route.response.as_ref());
                 violation = Some(v);
             }
@@ -908,11 +948,16 @@ impl AplRouteHandler {
             }
         }
 
+        // The resolved session rides its own field rather than the
+        // extensions, so publishing it does not mark the step modified. The
+        // executor honors it only from a framework handler holding
+        // `CAP_FRAMEWORK_PUBLISH_SESSION`, which the visitor grants.
         Ok(Box::new(ErasedResultFields {
             continue_processing,
             modified_payload,
             modified_extensions,
             violation,
+            published_session: invoker.resolved_session().cloned(),
         }))
     }
 }

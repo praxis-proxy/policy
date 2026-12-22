@@ -31,7 +31,7 @@
 //! 2. Body phase: identity again at the tool's coordinates, then
 //!    `ratelimit.post_identity` there with the resolved identity, then
 //!    `cmf.tool_pre_invoke` with identity, meta, HTTP attributes and the
-//!    `X-Session-Id` session. On allow: delegated tokens, then request
+//!    `X-Session-Id` value as the asserted session. On allow: delegated tokens, then request
 //!    assertions, then the rewritten arguments into the body.
 //!    When the decision carries a credential plan, the routing decision the
 //!    test gave the [`Call`] is bound before the request is forwarded.
@@ -166,6 +166,10 @@ pub fn engine(session_stores: Vec<Arc<dyn SessionStoreFactory>>) -> Arc<PolicyEn
     engine.register_factory(
         praxis_policy_plugin_audit_logger::KIND,
         Box::new(praxis_policy_plugin_audit_logger::AuditLoggerFactory),
+    );
+    engine.register_factory(
+        praxis_policy_plugin_ocsf_audit::KIND,
+        Box::new(praxis_policy_plugin_ocsf_audit::OcsfAuditFactory),
     );
     engine
 }
@@ -637,7 +641,8 @@ impl Call {
         self
     }
 
-    /// Thread `X-Session-Id`.
+    /// Thread `X-Session-Id`, which the host maps into
+    /// `agent.asserted_session_id`.
     #[must_use]
     pub fn session(self, id: &str) -> Self {
         self.header("x-session-id", id)

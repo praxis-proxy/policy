@@ -43,6 +43,12 @@ Each resolver reads from one wire location — header, cookie, or query
 parameter — named in the `credential:` block. See
 [Configuration — Credential location](../reference/configuration.md#credential-location).
 
+Every bundled identity resolver, `identity/jwt` included, runs with
+`mode: sequential` and `on_error: fail`, and refuses any other `on_error` at
+load. Under `ignore` a resolver that errors, panics or times out would let
+the request on without checking its credential, and under `disable` it would
+stop resolving for every later request until the next reload.
+
 > **Delegation and non-header credentials.** Delegated tokens are
 > attached to the upstream call as HTTP headers (Bearer tokens). When
 > the inbound credential came from a cookie or query parameter, the
@@ -99,7 +105,7 @@ narrow:
 | Global | every request | `global.authentication` | always-on global policy |
 | Default (per entity type) | every tool / prompt / resource | — | `global.defaults.<tool\|prompt\|resource>` |
 | Group | routes that join `<name>` (via `groups:` or a matching tag) | `groups.<name>.authentication` | `groups.<name>.authorization` / `plugins` |
-| Route (entity) | one route (a `tool: "*"` route is the catch-all) | route `authentication:` | route `authorization:` steps / `plugins:` |
+| Route (entity) | one route (a `tool: "*"` route replaces the implicit catch-all) | route `authentication:` | route `authorization:` steps / `plugins:` |
 
 `delegate(...)` is not route-only. Place it (or a
 `token.delegate` plugin) at the matching layer:
@@ -177,9 +183,16 @@ uses. (Full group / defaults syntax: [Configuration](../reference/configuration.
 
 ## Choosing a method per request
 
-An `authentication:` list runs every resolver it names. When callers on one
-route present different credentials, an entry can choose its resolvers from the
-request instead:
+An `authentication:` list runs every resolver it names. A resolver declines a
+credential it does not recognize, such as a value without its `prefix:`,
+another scheme or a JWT from another issuer, so that another resolver for the
+same `role:` can take it. If no resolver fills that role's slot, the request is
+denied with `auth.unrecognized_credential`, even when other slots are filled.
+To accept one credential or another for different slots, use a
+`first_applicable:` group.
+
+When callers on one route present different credentials, an entry can choose
+its resolvers from the request instead:
 
 <!-- validate: fragment -->
 ```yaml
@@ -325,7 +338,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; a plain step's or a matching `when:` step's `config:` override could not be built; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -339,6 +352,23 @@ request chooses it, within `plugin_timeout`, and kept. A request that chooses
 an unused branch's override does not wait for the others. A failed build
 denies the request and is retried after one second, then after a backoff
 that doubles up to 30 seconds.
+
+Every `config:` override in an `authentication:` list, in a plain step, a
+`when:` step or a branch, is checked at load: it must be a mapping, the
+plugin's factory must accept the merged config, and the instance must serve
+`identity.resolve`. An override that fails any of these fails the load, as
+the plugin's own entry would. The instance built for the check is dropped
+without being initialized.
+
+A plain step's `config:` override is then built the same way as a branch's,
+the first time a request on the route runs it. While it cannot be built,
+because its initialization fails or outlasts `plugin_timeout`, every request
+that runs it is denied with `auth.resolver_unavailable`. The plugin never
+runs with its own `config:` in the override's place, since the override is
+usually the narrower one, such as a stricter audience. Each failed build
+raises alarm `authentication_override_unavailable`, naming the route and the
+resolver. The config still loads, and routes without the override keep
+serving.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
@@ -475,7 +505,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [read_inbound_credentials, write_delegated_tokens]
+    capabilities: [read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"              # this PPE instance's own OAuth client
@@ -910,7 +940,6 @@ plugins:
       - read_inbound_credentials
       - read_subject
       - read_claims
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       kv_mount: secret
@@ -995,7 +1024,6 @@ plugins:
       - perform_http
       - read_inbound_credentials
       - read_workload
-      - write_delegated_tokens
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: "agents/{{identity}}/github"
@@ -1051,7 +1079,7 @@ plugins:
   - name: legacy-vault
     kind: delegator/vault
     hooks: [token.delegate]
-    capabilities: [perform_http, write_delegated_tokens]
+    capabilities: [perform_http]
     config:
       vault_addr: "https://vault.example.com:8200"
       secret_path_template: shared/legacy-api
@@ -1222,7 +1250,7 @@ plugins:
   - name: workday-oauth
     kind: delegator/oauth
     hooks: [token.delegate]
-    capabilities: [perform_http, read_inbound_credentials, write_delegated_tokens]
+    capabilities: [perform_http, read_inbound_credentials]
     config:
       token_endpoint: "https://idp.example.com/realms/corp/protocol/openid-connect/token"
       client_id: "ppe"
@@ -1479,11 +1507,11 @@ The standard map reads `sub` into `subject.id` and `scope` into
 `role: client`.
 
 The resolver declines a value without the configured prefix, and a JWT whose
-`iss` names a different issuer, so another resolver can take it. Neither is
-sent to the endpoint. Every other value at the location is sent, opaque or
-not. If two IdPs issue opaque tokens to the same header, each one's tokens
-reach the other's endpoint, so give each its own route or credential
-location.
+`iss` names a different issuer, so another resolver for the same `role:` can
+take it. Neither is sent to the endpoint. Every other value at the location
+is sent, opaque or not. If two IdPs issue opaque tokens to the same header,
+each one's tokens reach the other's endpoint, so give each its own route or
+credential location.
 
 The token is kept for later plugins under its role, with `issuer` recorded
 as the issuer that vouched for it. A delegator can exchange it, and the
@@ -1748,9 +1776,9 @@ offline. Do not make it world-readable.
 - **A credential under another scheme gets no challenge.** A `Bearer` token
   sent to a route with only a Basic resolver is declined rather than denied,
   so that a Basic and a Bearer resolver can share one `Authorization`
-  header. When every resolver declines, the engine denies as
-  `auth.unrecognized_credential` itself. That denial carries no
-  `WWW-Authenticate`.
+  header. When no resolver for the Basic resolver's `role:` fills its slot,
+  the engine denies as `auth.unrecognized_credential` itself. That denial
+  carries no `WWW-Authenticate`.
 
 #### Basic denial codes
 
@@ -1949,10 +1977,33 @@ than quietly accepted. A field whose candidates all miss is left empty
 and logged, naming every path tried; `on_missing: deny` makes that a
 refusal instead.
 
+### Extending a preset
+
+Set both, and the inline map extends the preset rather than replacing it. Per
+section (`subject`, `client`, `workload`), a field the inline map sets replaces
+the preset's field whole, candidates included; `null` removes the preset's
+field; fields and sections it does not mention keep the preset's. The merged
+map is validated like any inline map, and a fault fails the load naming the
+preset it extends. This adds Keycloak per-client roles while keeping the
+preset's anchor and permissions:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    roles:                     # replaces the preset's roles field
+      paths:
+        - { path: realm_access.roles, array_only: true }
+        - { path: resource_access.my-api.roles, array_only: true }
+      merge: union
+    teams: groups              # a field the preset omits
+```
+
 Each preset records what it omits. The Keycloak preset maps
-`realm_access.roles`; roles under `resource_access.<client-id>.roles` require a
-custom map because the client ID varies by deployment. Auth0 roles also require
-a custom map because their namespace is deployment-specific. Presets leave
+`realm_access.roles`; roles under `resource_access.<client-id>.roles` need an
+extending map because the client ID varies by deployment. Auth0 roles also need
+one because their namespace is deployment-specific. Presets leave
 fields empty rather than assign the wrong concept: Keycloak's `groups` can
 contain realm roles, and Cognito's `cognito:roles` contains IAM role ARNs.
 The `ibmverify` preset accepts scalar or array values for tenant-provisioned
@@ -1983,6 +2034,66 @@ claim names, since the bag is keyed by name: a dotted entry is refused
 at load rather than matching nothing, and a claim whose own name holds
 a dot is written with `\.`. A `role: caller_workload` resolver carries
 no claims bag and says so at load rather than ignoring the setting.
+
+### Taking the session from a token claim
+
+Session-scoped state, such as [Session Taint](../apl/tainting.md), is keyed by
+the subject's session id when the host supplies none. The claim map's
+`subject.session_id` field says which claim holds it, and every preset reads
+`session_id`. Keycloak signs the login session into the OIDC `sid` claim of its
+access tokens instead, so extend the preset. Check which claim your IdP puts
+the session in, and whether it reaches access tokens or only ID tokens:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    session_id: sid            # or [session_id, sid], first non-empty wins
+```
+
+The first candidate holding a non-empty string becomes the subject's session
+id. A token with none still resolves: the field stays empty and the session
+falls back to one derived from the identity. `session_id` holds one value, so
+`merge: union`, `split` and `on_missing: deny` are refused, and only the
+`subject` section accepts it. Mapping it leaves the claims bag alone: `sid` and
+`session_id` stay ordinary claims, so `claims: {exclude: [sid]}` hides
+`claim.sid` from policy without changing the session. The session id travels
+with the subject: a plugin that can read the subject sees it without
+`read_claims`.
+
+The field is not JWT-only. `oauth/introspection` and `identity/api-key` map it
+through `record_map`, which uses the same compiler. An introspection answer
+for an opaque token can carry the login's `sid`; an API-key record can carry a
+per-key field, so separate automation jobs under one account keep separate
+taint histories:
+
+<!-- validate: fragment -->
+```yaml
+record_map:
+  subject:
+    id: user
+    session_id: job            # one value per key in the directory
+```
+
+`session_id` is mapped only from data the engine verified or looked up itself:
+a signed token, the authorization server's answer, or the operator's key
+directory. Never from the request. Whoever controls that source decides where
+sessions begin and end: a new login, or switching to another key, starts a
+different session-scoped history.
+[#217](https://github.com/praxis-proxy/policy/issues/217) tracks a scope
+that follows the subject across sessions.
+
+Every route must take the session id from the same place, or one login holds
+a separate session on each route and a label tainted on one is not seen on
+another. An `authentication:` step's `config:` replaces each top-level key it
+sets, so an override that sets `claim_map` (or `record_map`) without repeating
+`subject.session_id` drops it. The load refuses an override whose session id
+mapping differs from the plugin's own; repeat the mapping in the override.
+Conditional authentication that picks different resolvers for one user, say
+a JWT on one branch and an API key on another, splits sessions the same way
+when the resolvers map the session id differently, and the load does not catch
+it: map it alike in each, or accept that each credential keeps its own history.
 
 ## Binding tokens to the caller's key (DPoP)
 
@@ -2086,28 +2197,72 @@ holds the key.
 
 ### The replay window
 
-The default factory remembers each accepted `jti` in this gateway instance's
-memory for twice the `iat` window plus one second after first use (121 seconds
-with the default window). This also covers a proof first seen near the end of
-one gateway's window and later seen by a gateway whose clock is behind. It
-holds at most 10,000 live proofs per key and 100,000 in all. Rebuilding the
-resolver starts a fresh store. Use this default only for a single instance.
+The default factory remembers each accepted `jti` in this process's memory
+for twice the `iat` window plus one second after first use (121 seconds with
+the default window). This also covers a proof first seen near the end of one
+gateway's window and later seen by a gateway whose clock is behind.
 
-For several instances, the embedding host must register a factory with a
-shared replay guard. With the `jwt` and `valkey` features, the host can pass
-its existing `deadpool_redis::Pool` to `ValkeyReplayGuard`. Register this
-factory after `install_builtins`, if the host uses that helper:
+The default factory keeps one store per configured `issuer`, the string in a
+`trusted_issuers` entry, and every resolver it builds that trusts the issuer
+shares that issuer's store: the plugin's base instance, each route
+`authentication:` step with its own `config:`, and the resolvers of a later
+engine built on a policy reload. A resolver that trusts several issuers uses
+the store of the issuer whose entry accepted the token. MCP tools share one
+URL, so a proof for one tool passes every other tool's `htu` check; the shared
+store makes it a replay on all of them, not once per instance. Sharing is safe
+whatever an override changes. Entries are keyed by issuer, signing key and
+`jti`, and a proof for another issuer, method or URL fails before it reaches
+the store. Each `jti` is kept for the window of the resolver that accepted it
+first, so give overrides of one issuer the same `iat_window_seconds`.
+
+Each issuer's store holds at most 10,000 live proofs per key (issuer and
+signing key) and 100,000 in all, across every resolver in the process that
+trusts the issuer. A full store fails closed: it never evicts a live `jti` to
+make room, and denies each new proof for that issuer as
+`auth.dpop_replay_unavailable` until entries expire. Ten keys sending proofs at
+their quota can fill it, and each needs a token bound to it. Other issuers
+keep their own stores, so one issuer's traffic cannot deny another's proofs.
+Stores are created from configuration only, one per issuer; a reload that
+names new issuers adds stores, and a store no resolver uses any more is
+dropped once its proofs expire.
+
+The stores belong to the process, not to one engine. A host that builds a new
+engine on reload, as Praxis does, still sees a proof used before the reload as
+a replay after it, because the store outlives the old engine. The cost is that
+every engine in the process that trusts an issuer shares that issuer's budget,
+and in Praxis each policy filter in the configuration builds its own engine. If
+those engines serve different tenants through one issuer, one tenant's proofs
+can fill the store, and the others' are then denied as
+`auth.dpop_replay_unavailable` until entries expire. Size for the sum: the
+store must hold every engine's peak proof rate for that issuer times the
+retention window. To give an engine its own budget, or a larger one, register a
+factory with your own guard, and keep the guard across reloads so replays stay
+detected. That guard is shared by every issuer the factory's resolvers trust,
+so size it for all of them:
 
 ```rust
 use std::sync::Arc;
-use praxis_policy_builtins::plugins::identity_jwt::{
-    JwtIdentityFactory, KIND,
-    dpop_valkey::ValkeyReplayGuard,
-};
+use praxis_policy::{InMemoryReplayGuard, JWT_KIND, JwtIdentityFactory};
 
-// `pool` is a host-owned deadpool_redis::Pool for the shared Valkey database.
-let guard = Arc::new(ValkeyReplayGuard::new(pool, "dpop:replay:v1"));
-engine.register_factory(KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+let guard = Arc::new(InMemoryReplayGuard::new(400_000, 10_000));
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
+```
+
+The default covers one process. For several instances, the embedding host
+must register a factory with a shared replay guard. With the `jwt` and
+`valkey` features, `ValkeyReplayGuard::from_config` connects with the
+`ValkeyConfig` of a `global.session_store` block, or `ValkeyReplayGuard::new`
+takes the host's own `deadpool_redis::Pool`. Register this factory after
+`install_builtins`, if the host uses that helper:
+
+```rust
+use std::sync::Arc;
+use praxis_policy::{JWT_KIND, JwtIdentityFactory, ValkeyConfig, ValkeyReplayGuard};
+
+// `block` is the `global.session_store` mapping, as a serde_yaml::Value.
+let cfg = ValkeyConfig::from_value(&block)?;
+let guard = Arc::new(ValkeyReplayGuard::from_config(&cfg, "dpop:replay:v1")?);
+engine.register_factory(JWT_KIND, Box::new(JwtIdentityFactory::with_replay_guard(guard)));
 ```
 
 Every instance must use the same Valkey database and prefix. The guard uses an
@@ -2135,10 +2290,9 @@ guard is not consulted a second time. A failed verification records nothing.
 A route `authentication:` step with its own `config:` builds a second
 resolver instance. The record is shared through the table rather than kept
 per instance, so the route's instance reuses the gate's verification when the
-two share a replay guard. That is the case when the host registered the
-factory with `JwtIdentityFactory::with_replay_guard`. With the default
-factory each instance has its own in-memory guard, and the record does not
-cross between them.
+two share a replay guard. Every instance one factory builds shares its
+guard, with the default factory and with
+`JwtIdentityFactory::with_replay_guard`.
 
 This holds only when the host passes the `PipelineResult.context_table` from
 one `identity.resolve` of the request into the next, as
@@ -2173,6 +2327,34 @@ verifies the agent's bound token cannot then present it in an RFC 8693
 exchange. [Recipe 11](#recipe-11-an-agent-with-a-dpop-bound-token) shows the
 two ways to get a downstream token instead: exchange a separate user token, or
 delegate on PPE's own credential (`subject: this_workload`).
+
+## When a delegation fails
+
+A `delegate` step grants only when its delegator returns a minted credential.
+A deny, an error, a timeout, a panic, or a failure that the delegator's
+plugin-level `on_error: ignore` or `disable` steps over all mint nothing. The
+step then follows its own `on_error`: the default `deny` refuses the request,
+and `continue` runs the next step.
+
+The grant facts `delegation.granted`, `delegation.granted.permissions`,
+`delegation.granted.audience` and `delegation.granted.expires_at` describe the
+latest `delegate` step only. Each step clears them before it runs and sets them
+again only when it mints, so a failed step never leaves an earlier step's facts
+behind. A route that needs two delegations checks after each one.
+
+A `delegate` step that mints nothing also sets
+`raw_credentials.delegation_unmet` on the request's extensions. It tells the
+host that delegation applied to this request and produced no credential, even
+when `on_error: continue` let the route allow. The host must then not forward
+the caller's own credential in place of the missing one: it strips the
+credential or refuses the request. The flag stays unset on a route with no
+`delegate` step and on one whose step was never reached, and once set it is not
+cleared for the rest of the request.
+
+Since a failure never grants, a lenient plugin-level `on_error` on a delegator
+cannot turn a failed exchange into a forwarded credential. Keep the default
+`on_error: fail` anyway, so the failure is reported as an error rather than
+stepped over.
 
 ## Caching a delegated token
 

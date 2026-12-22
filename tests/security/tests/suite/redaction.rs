@@ -140,7 +140,8 @@ async fn an_explicit_text_path_redacts_joined_text_blocks() {
     out.assert_no_leaks(&ssn);
 }
 
-/// Accepted behavior. Taint is keyed by subject and `X-Session-Id`, and
+/// Accepted behavior. Taint is keyed by subject and the asserted
+/// `X-Session-Id` the host maps, and
 /// `session` scope lasts for that session only
 /// (`docs/content/apl/tainting.md`, "Setting Session Taint" and
 /// "Persistence and isolation"). The session id is the caller's, so a

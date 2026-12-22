@@ -508,7 +508,7 @@ async fn check_maps_pending_and_resolved() {
     let (mgr, plan) = setup(Arc::clone(&plugin), approver_cfg("manager-approver")).await;
     let inv = invoker(mgr, plan);
     let s = inv
-        .check(&elicit_step(), "elic-abc")
+        .check(&elicit_step(), "elic-abc", "alice@example.com")
         .await
         .expect("check ok");
     assert_eq!(s, ElicitationStatus::Pending);
@@ -525,7 +525,7 @@ async fn check_maps_pending_and_resolved() {
     let (mgr, plan) = setup(Arc::clone(&plugin), approver_cfg("manager-approver")).await;
     let inv = invoker(mgr, plan);
     let s = inv
-        .check(&elicit_step(), "elic-abc")
+        .check(&elicit_step(), "elic-abc", "alice@example.com")
         .await
         .expect("check ok");
     assert_eq!(
@@ -550,7 +550,7 @@ async fn check_resolved_without_outcome_defaults_denied() {
     let (mgr, plan) = setup(Arc::clone(&plugin), approver_cfg("manager-approver")).await;
     let inv = invoker(mgr, plan);
     let s = inv
-        .check(&elicit_step(), "elic-abc")
+        .check(&elicit_step(), "elic-abc", "alice@example.com")
         .await
         .expect("check ok");
     assert_eq!(
@@ -571,15 +571,18 @@ async fn validate_maps_verdict_and_facts() {
         validate_valid: true,
         deny_code: None,
     });
+    let ledger = Arc::clone(&plugin.ledger);
     let (mgr, plan) = setup(Arc::clone(&plugin), approver_cfg("manager-approver")).await;
     let inv = invoker(mgr, plan);
     let v = inv
-        .validate(&elicit_step(), "elic-abc")
+        .validate(&elicit_step(), "elic-abc", "alice@example.com")
         .await
         .expect("validate ok");
     assert!(v.valid);
     assert_eq!(v.approver.as_deref(), Some("alice@example.com"));
     assert_eq!(v.intent_id.as_deref(), Some("intent-77"));
+    // The live approver reaches the channel, so it can refuse a mismatch.
+    assert_eq!(ledger.lock().unwrap()[0].from, "alice@example.com");
 }
 
 #[tokio::test]

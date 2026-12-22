@@ -29,5 +29,8 @@ pub mod kubernetes_sar;
 #[cfg(feature = "opa")]
 pub mod opa;
 
+#[cfg(any(feature = "cel", feature = "opa"))]
+mod limits;
+
 #[cfg(any(feature = "cedar", feature = "cel", feature = "opa"))]
 mod stack;

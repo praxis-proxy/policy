@@ -87,8 +87,10 @@ pub(crate) fn http_extension(headers: &HashMap<String, String>) -> HttpExtension
     }
 }
 
-/// Stamp tool meta, HTTP attributes and, when given, the session id onto
-/// `ext`, keeping whatever identity it already carries.
+/// Stamp tool meta, HTTP attributes and, when given, the asserted session id
+/// onto `ext`, keeping whatever identity it already carries. A request header
+/// is client-chosen, so it fills `agent.asserted_session_id`, as a host that
+/// maps one on an operator's opt-in does.
 #[must_use]
 pub fn tool_extensions(
     mut ext: Extensions,
@@ -108,7 +110,7 @@ pub fn tool_extensions(
             .as_deref()
             .cloned()
             .unwrap_or_else(AgentExtension::default);
-        agent.session_id = Some(id.to_owned());
+        agent.asserted_session_id = Some(id.to_owned());
         ext.agent = Some(Arc::new(agent));
     }
     ext

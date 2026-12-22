@@ -78,8 +78,9 @@ pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 /// configured: a resolver has no `identity.resolve` handler, its `config:`
 /// override could not be built, or it was disabled, failed or was skipped. A
 /// matching `when:` step whose resolver has no handler or whose override could
-/// not be built is denied the same way, as is every request on a list with a
-/// group when one of its resolvers is registered in mode `transform`.
+/// not be built is denied the same way, as is a plain step whose override could
+/// not be built, and every request on a list with a group when one of its
+/// resolvers is registered in mode `transform`.
 pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
@@ -248,7 +249,7 @@ pub(crate) struct AuthenticationPlan {
 }
 
 enum Unit {
-    Always(Vec<HookEntry>),
+    Always(Vec<Step>),
     When {
         id: Option<String>,
         condition: AuthenticationCondition,
@@ -273,11 +274,11 @@ struct GroupBranch {
     label: String,
 }
 
-/// A resolver a `when:` step or a group branch runs, as the engine resolves it.
+/// A resolver an `authentication:` entry runs, as the engine resolves it.
 pub(crate) enum PlanStep {
     /// The resolver's registered handler.
     Ready(HookEntry),
-    /// A `config:` override of `base`, built when a request first chooses it.
+    /// A `config:` override of `base`, built when a request first runs it.
     Override {
         base: HookEntry,
         overrides: serde_json::Value,
@@ -510,10 +511,12 @@ impl AuthenticationPlan {
         self.refused = Some(reason);
     }
 
-    /// Append resolvers that run on every request.
-    pub(crate) fn push_always(&mut self, entries: Vec<HookEntry>) {
-        let entries = self.guarded(entries);
-        self.units.push(Unit::Always(entries));
+    /// Append resolvers that run on every request. A request is denied with
+    /// `auth.resolver_unavailable` while one of their overrides cannot be
+    /// built, rather than running the plugin with its base config.
+    pub(crate) fn push_always(&mut self, run: Vec<PlanStep>) {
+        let steps = prepare(run, self.plain_wrap());
+        self.units.push(Unit::Always(steps));
     }
 
     /// Append a `when:`/`do:` step running `run`, or one that cannot run for
@@ -524,16 +527,7 @@ impl AuthenticationPlan {
         condition: AuthenticationCondition,
         run: Result<Vec<PlanStep>, String>,
     ) {
-        let guards = self.guards_slots;
-        let entries = run.map(|steps| {
-            prepare(steps, |_| {
-                if guards {
-                    Box::new(|entry| slot_guard(entry, None))
-                } else {
-                    Box::new(|entry| entry)
-                }
-            })
-        });
+        let entries = run.map(|steps| prepare(steps, self.plain_wrap()));
         self.units.push(Unit::When {
             id,
             condition,
@@ -586,15 +580,17 @@ impl AuthenticationPlan {
         });
     }
 
-    /// `entries` behind a [`SlotGuard`] when the plan guards slots.
-    fn guarded(&self, entries: Vec<HookEntry>) -> Vec<HookEntry> {
-        if !self.guards_slots {
-            return entries;
+    /// The wrap for a resolver outside a group: behind a [`SlotGuard`] when
+    /// the plan guards slots.
+    fn plain_wrap(&self) -> impl Fn(usize) -> Wrap + use<> {
+        let guards = self.guards_slots;
+        move |_| {
+            if guards {
+                Box::new(|entry| slot_guard(entry, None))
+            } else {
+                Box::new(|entry| entry)
+            }
         }
-        entries
-            .into_iter()
-            .map(|entry| slot_guard(entry, None))
-            .collect()
     }
 
     /// The resolvers this request runs, in order.
@@ -612,7 +608,8 @@ impl AuthenticationPlan {
     /// # Errors
     ///
     /// Returns a [`Refusal`] when a condition cannot be evaluated, when a group
-    /// has no branch that holds, or when no entry applies.
+    /// has no branch that holds, when no entry applies, or when an entry that
+    /// runs has a `config:` override that cannot be built.
     pub(crate) async fn select(
         &self,
         extensions: &Extensions,
@@ -627,9 +624,15 @@ impl AuthenticationPlan {
         let mut applied = false;
         for (index, unit) in self.units.iter().enumerate() {
             match unit {
-                Unit::Always(entries) => {
+                Unit::Always(steps) => {
+                    let entries = resolve_steps(steps, builder).await.map_err(|reason| {
+                        unavailable(
+                            format!("authentication entry {index} cannot run: {reason}"),
+                            std::mem::take(&mut selection.notes),
+                        )
+                    })?;
                     applied = true;
-                    selection.entries.extend(entries.iter().cloned());
+                    selection.entries.extend(entries);
                 },
                 Unit::When {
                     id,
@@ -964,14 +967,15 @@ impl AnyHookHandler for FinalDecline {
         extensions: &Extensions,
         ctx: &mut PluginContext,
     ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
-        let declined_before = payload
+        let mut declined_before = Vec::new();
+        let result = match payload
             .as_any()
             .downcast_ref::<IdentityPayload>()
-            .filter(|identity| identity.credential_declined());
-        let result = match declined_before {
+            .filter(|identity| identity.credential_declined())
+        {
             Some(identity) => {
                 let mut cleared = identity.clone();
-                cleared.clear_credential_declined();
+                declined_before = cleared.take_credential_declines();
                 self.inner.invoke(&cleared, extensions, ctx).await?
             },
             None => self.inner.invoke(payload, extensions, ctx).await?,
@@ -996,8 +1000,12 @@ impl AnyHookHandler for FinalDecline {
                      credential",
                 ));
             },
-            // The earlier decline still counts for the rest of the pipeline.
-            Some(identity) if declined_before.is_some() => identity.mark_credential_declined(),
+            // The earlier declines still count for the rest of the pipeline.
+            Some(identity) => {
+                for role in declined_before {
+                    identity.mark_credential_declined(role);
+                }
+            },
             _ => {},
         }
         Ok(erased)
@@ -1134,6 +1142,7 @@ fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Se
         modified_payload: None,
         modified_extensions: None,
         violation: Some(PluginViolation::new(code, reason)),
+        published_session: None,
     })
 }
 

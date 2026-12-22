@@ -103,7 +103,6 @@ plugins:
       # IdP declares this or the engine refuses to start.
       - perform_http
       - read_inbound_credentials
-      - write_delegated_tokens
     config:
       token_endpoint: "https://sts.idp.test/realms/policy-demo/protocol/openid-connect/token"
       client_id: "praxis-gateway"
@@ -182,7 +181,6 @@ plugins:
       # IdP declares this or the engine refuses to start.
       - perform_http
       - read_inbound_credentials
-      - write_delegated_tokens
     config:
       token_endpoint: "https://sts.idp.test/realms/policy-demo/protocol/openid-connect/token"
       client_id: "praxis-gateway"
@@ -335,7 +333,7 @@ global:
   # ----------------------------------------------------------------
   # Session store: none declared, so the in-process memory store holds the
   # taint labels `taint(secret, session)` writes, keyed by
-  # H(subject : X-Session-Id). The demo selects Valkey here; live mode
+  # H(subject : asserted X-Session-Id). The demo selects Valkey here; live mode
   # puts that block back.
   # ----------------------------------------------------------------
 

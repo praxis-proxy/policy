@@ -349,7 +349,7 @@ fn capabilities_override(route: &CompiledRoute, name: &str) -> Option<HashSet<St
     Some(declared.iter().cloned().collect())
 }
 
-fn parse_on_error(s: &str) -> Option<OnError> {
+pub(crate) fn parse_on_error(s: &str) -> Option<OnError> {
     match s.to_ascii_lowercase().as_str() {
         "fail" => Some(OnError::Fail),
         "ignore" => Some(OnError::Ignore),
@@ -419,6 +419,50 @@ mod identity_check_tests {
         let mut route = CompiledRoute::new("tool:get_compensation");
         route.pre_invocation = steps;
         route
+    }
+
+    #[test]
+    fn delegate_steps_are_found_only_in_their_own_half() {
+        let nested = Effect::Sequential(vec![delegate_step("oauth", None)]);
+        let route = route_with(vec![nested.clone()]);
+        assert!(half_has_delegate_step(&route, true));
+        assert!(!half_has_delegate_step(&route, false));
+
+        let mut route = route_with(Vec::new());
+        route.post_invocation = vec![nested];
+        assert!(!half_has_delegate_step(&route, true));
+        assert!(half_has_delegate_step(&route, false));
+    }
+
+    #[test]
+    fn plugin_framework_capabilities_never_reach_the_handler() {
+        let mut registry = PluginRegistry::new();
+        registry.insert(
+            "oauth".to_owned(),
+            praxis_policy_apl_core::plugin_decl::PluginDeclaration {
+                name: "oauth".to_owned(),
+                kind: "delegator/oauth".to_owned(),
+                hooks: vec!["token.delegate".to_owned()],
+                capabilities: vec![
+                    "read_inbound_credentials".to_owned(),
+                    praxis_policy_core::extensions::CAP_FRAMEWORK_PUBLISH_METADATA.to_owned(),
+                    praxis_policy_core::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS.to_owned(),
+                ],
+                config: None,
+                on_error: None,
+                extra: std::collections::HashMap::new(),
+            },
+        );
+        let route = route_with(vec![delegate_step("oauth", None)]);
+        let caps = route_capability_union(&route, &registry, true);
+        assert!(caps.contains("read_inbound_credentials"));
+        assert!(
+            !caps
+                .iter()
+                .any(|cap| cap
+                    .starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)),
+            "{caps:?}"
+        );
     }
 
     #[test]
@@ -572,6 +616,20 @@ pub(crate) fn collect_delegate_plugin_names(route: &CompiledRoute) -> Vec<String
     walk_effects(&route.pre_invocation, &mut visit);
     walk_effects(&route.post_invocation, &mut visit);
     out
+}
+
+/// Whether a route half runs a `delegate(...)` step, nested ones included.
+pub(crate) fn half_has_delegate_step(route: &CompiledRoute, request_half: bool) -> bool {
+    let effects = if request_half {
+        &route.pre_invocation
+    } else {
+        &route.post_invocation
+    };
+    let mut found = false;
+    walk_effects(effects, &mut |effect| {
+        found |= matches!(effect, Effect::Delegate(_));
+    });
+    found
 }
 
 /// Walk a `CompiledRoute` and return the unique elicitation-plugin names
@@ -1053,8 +1111,8 @@ pub(crate) fn route_capability_union(
     }
     // Delegate steps (`delegate(name, ...)`). Without this, a
     // delegator plugin that declares `capabilities:
-    // [read_inbound_credentials, write_delegated_tokens]` in YAML
-    // gets those stripped at the AplRouteHandler boundary — the
+    // [read_inbound_credentials]` in YAML gets it stripped at the
+    // AplRouteHandler boundary — the
     // synthetic handler doesn't union its caps in, so the executor
     // filters out the inbound bearer before DelegationPluginInvoker
     // dispatches, and the delegator handler sees an empty token.
@@ -1095,6 +1153,12 @@ pub(crate) fn route_capability_union(
     if !elicit_plugins.is_empty() {
         caps.insert("read_headers".to_owned());
     }
+    // Framework capabilities come only from the handler's own install, never
+    // from the plugins it runs. Load refuses them in YAML; this also covers
+    // plugins a host registers in code.
+    caps.retain(|cap| {
+        !cap.starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)
+    });
     caps
 }
 

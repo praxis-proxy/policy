@@ -123,6 +123,12 @@ Error handling is set separately with `on_error` (`fail`, `ignore`, or
 `disable`), independent of mode. A `sequential` policy plugin with `on_error:
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
+`disable` is a circuit breaker: the first error, timeout or panic turns the
+plugin off for every later request, on every route that shares its entry,
+until the config is reloaded. A step whose only plugin is off then runs
+nothing, so keep enforcing plugins on `fail`. Identity resolvers,
+`ratelimit/*` limiters and revocation checkers refuse anything but `fail` at
+load.
 
 ## When to write a plugin
 

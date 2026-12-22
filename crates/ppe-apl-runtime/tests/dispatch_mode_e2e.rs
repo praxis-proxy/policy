@@ -605,16 +605,16 @@ routes:
     }
 }
 
-/// An entity default is the same shape as a bundle: it stacks, so a default for
-/// an entity type no route declares reaches nothing.
+/// An entity default also stacks onto its entity's catch-all, so a default for
+/// an entity type no route declares still reaches its plugin.
 #[test]
-fn an_entity_default_with_no_route_of_that_type_reaches_nothing() {
-    let e = load_err(
+fn an_entity_default_with_no_route_of_that_type_reaches_the_catchall() {
+    loads(
         "
 plugins:
   - name: audit-log
     kind: builtin
-    hooks: [cmf.tool_pre_invoke]
+    hooks: [cmf.prompt_pre_invoke]
 global:
   defaults:
     prompt:
@@ -628,7 +628,6 @@ routes:
         - \"require(authenticated)\"
 ",
     );
-    assert!(e.contains("audit-log"), "the message must name it: {e}");
 }
 
 /// With a route of that entity type, the default is reachable.
@@ -947,6 +946,27 @@ routes:
         !alarms.contains(&NARROWED.to_owned()),
         "both declared hooks are covered, so there is nothing to report: \
          {alarms:?}"
+    );
+}
+
+#[test]
+fn a_global_response_step_with_no_routes_is_not_reported_as_narrowed() {
+    let alarms = alarms_raised_by_loading(
+        "
+plugins:
+  - name: response-gate
+    kind: builtin
+    hooks: [http.response]
+global:
+  authorization:
+    post_invocation:
+      - \"run(response-gate)\"
+",
+    );
+    assert!(
+        !alarms.contains(&NARROWED.to_owned()),
+        "the entity-less HTTP handler runs `global` at `http.response`, so the \
+         plugin is reached on the one hook it declares: {alarms:?}"
     );
 }
 

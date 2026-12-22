@@ -629,8 +629,12 @@ fn mcp_builders_match_the_filter_shapes() {
         http.request_headers.get("x-session-id").map(String::as_str),
         Some("s-9")
     );
-    let session = ext.agent.as_deref().and_then(|a| a.session_id.as_deref());
-    assert_eq!(session, Some("s-9"));
+    let agent = ext.agent.as_deref().expect("agent");
+    assert_eq!(agent.asserted_session_id.as_deref(), Some("s-9"));
+    assert_eq!(
+        agent.session_id, None,
+        "a request header is never a host session"
+    );
 
     let call = mcp::tool_call("c-1", "get_compensation", &json!({ "employee_id": "E" }));
     let ContentPart::ToolCall { content } = &call.message.content[0] else {

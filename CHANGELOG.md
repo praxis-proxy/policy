@@ -17,6 +17,427 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Extend a claim-map preset inline.** `identity/jwt` accepts `claim_mapper`
+  and `claim_map` together: the inline map extends the preset per section,
+  field by field. A field it sets replaces the preset's whole, `null` removes
+  one, and anything it does not mention keeps the preset's. The merged map is
+  validated like an inline map. Setting both used to fail the load.
+- **Session id from verified credential data.** `SubjectExtension` gains
+  `session_id`, the issuer-established session the identity authenticated in,
+  and the shared claim map's `subject` section maps it, so it is not JWT-only.
+  Every `identity/jwt` preset reads the `session_id` claim, and
+  `claim_map: {subject: {session_id: sid}}` over a preset reads the OIDC `sid`,
+  so session-scoped taint follows the IdP login. `oauth/introspection` and
+  `identity/api-key` map it through `record_map`, from the authorization
+  server's answer or the operator's key directory; it is never taken from the
+  request. A credential without one still resolves, the claims bag is
+  unchanged, and the field travels with subject access rather than behind
+  `read_claims`. An `authentication:` step's `config:` override that maps the
+  session id differently from the plugin's own config fails the load, since
+  one login would otherwise hold a separate session on each route; a factory
+  reports its mapping through `PluginFactory::session_id_mapping`.
+  ([#217](https://github.com/praxis-proxy/policy/issues/217))
+- **Asserted session tier.** `AgentExtension` gains `asserted_session_id`, a
+  session id the request named and nothing verified, such as a request header
+  a host maps when an operator opts in. The session resolver uses it after
+  `agent.session_id` and the subject's `session_id` and before the
+  identity-derived session, so it can split an identity session but never a
+  verified login. It is keyed by the subject, the calling workload and this
+  gateway, as the identity-derived session is, so an agent with a different
+  attested `client_id` cannot name another's (callers with no attested
+  workload share one), and it is tier-tagged like the other tiers. Asserted
+  sessions count against a per-subject budget of their own, so fresh values
+  cannot use up the per-subject slots of a subject's verified or
+  identity-derived sessions, though they still count toward `max_sessions`;
+  set `ttl_seconds` when a host fills it. `SessionSource::Asserted`
+  (`asserted`) records it in audit, and APL
+  reads it as `agent.asserted_session_id` under `read_agent`. A caller that
+  chooses the value can still leave a session it tainted by naming a new one,
+  so fill it only from a value a trusted layer set or checked.
+  `AgentExtension` struct literals need the field or `..Default::default()`,
+  and an exhaustive `match` on `SessionSource` needs the new arm.
+- **APL reads the resolved session tier.** The route handler sets
+  `session.source` to `agent`, `credential`, `asserted` or `identity`, or
+  `none` without a session, on every request, so a route can refuse a session
+  nothing verified with `require(session.source != "asserted")` while other
+  routes accept it. `BagBuilder::with_session_source` sets it for other
+  hosts.
+- **Audit records the resolved session.** `SecurityExtension` gains `session`,
+  an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
+  or the raw session id) and the tier it came from. The APL route handler
+  publishes it on allows and denials alike; the executor takes it from no other
+  plugin and the engine clears a caller-supplied value at entry. A sink sees it
+  with subject or labels access. The OCSF reference sink fills
+  `ai_agent.instance_uid` from it when the agent sent no session id, and
+  always records it at `unmapped["cmf.security.session.audit_id"]`, with the
+  tier at `unmapped["cmf.security.session.source"]`. Records from
+  a hook with no plugins, a route-resolution denial, an identity-stage denial,
+  a session-store load failure or a session-hashing failure carry no session.
+
+### Changed
+
+- **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
+  serializes as `agent`, `credential`, `asserted` or `identity`. The old path,
+  `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
+  `SecurityExtension` gains a public field: struct literals need `session` or
+  `..Default::default()`.
+
+- **`ErasedResultFields` gains a hidden public field.** Code outside the
+  workspace that builds it with a struct literal must set `published_session`,
+  normally to `None`.
+
+- **Session tier 1 reads `SubjectExtension::session_id`.** A `session_id` in the
+  subject claims bag no longer selects the session, so a host identity resolver
+  that put it there must set the field instead. `SubjectExtension` gains a
+  public field: struct literals need `session_id` or `..Default::default()`.
+  Without a host session id, the session key changes on upgrade for an inline
+  `claim_map` that does not map `session_id`, for a numeric or boolean
+  `session_id` claim (the field takes strings only), and for a preset whose
+  `claims:` excluded `session_id`. Those sessions start a fresh session-taint
+  history.
+- **Session tier 0 is host- or issuer-established.** The docs now say a host
+  that copies a client-chosen value into `agent.session_id` lets that client
+  start a clean session and reset its session taint.
+
+### Security
+
+- **An empty subject id has no session.** A subject whose id is empty, such
+  as a JWT with `"sub": ""`, counted as one subject for every caller, so all
+  such tokens shared one session, one asserted session and one per-subject
+  budget. The session resolver now treats an empty id as no subject: no
+  session and no store slot, as for an unauthenticated request.
+
+- **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join
+  over a client-supplied array had no iteration or time budget, and when the
+  step's 30 second timeout fired, the evaluation kept its blocking thread
+  until it finished, so repeated requests could fill the shared blocking
+  pool. CEL now stops at `max_iterations` (default 100000) comprehension
+  iterations, or at its next iteration once its caller gives up. OPA stops at
+  `max_evaluation_ms` (default 250). Each decision point runs at most
+  `max_concurrent_evaluations` (default 64) evaluations at once, counting
+  those whose caller gave up. The slots are shared by every caller of the
+  decision point, so a per-subject rate limit is what keeps one caller from
+  holding them all. A refusal logs alarm `pdp_evaluation_capacity_exceeded`
+  and an overrun `pdp_evaluation_budget_exceeded`, each with its `dialect`,
+  at most once a minute per decision point. Past a budget the step denies with
+  `pdp.evaluation_budget_exceeded`, and past the cap at once with
+  `pdp.evaluation_capacity_exceeded`, whatever `on_error` says; a CEL
+  `when:` condition errors, which denies. A policy that legitimately needs
+  more must raise the limit on its `global.pdp` entry. The regorus `graph`
+  builtins are no longer compiled in, since `graph.reachable_paths` runs to
+  completion without reading the time budget. A call to a function the build
+  does not provide, such as `graph.reachable_paths`, `http.send` or
+  `rand.intn`, now denies whatever `on_error` says; under `on_error: allow` it
+  used to allow. `numbers.range` and `numbers.range_step` return at most
+  100000 elements, and a longer range denies as an exceeded budget instead of
+  being built in a loop the time budget does not stop.
+- **A failed delegation never grants.** A delegator registered with
+  `on_error: ignore` handed back its input unchanged when it failed, and the
+  runtime read that as a successful exchange: it set `delegation.granted` with
+  no minted credential, so `require(delegation.granted)` passed and the host
+  forwarded the caller's own credential. A grant fact from an earlier
+  `delegate` step also outlived a later step that failed under
+  `on_error: continue`. A `delegate` step now succeeds only when its delegator
+  mints a credential; anything else follows the step's `on_error`, which
+  denies by default. Each step clears the `delegation.granted*` attributes
+  before it runs. A step that mints nothing also sets the new
+  `RawCredentialsExtension::delegation_unmet`, so a host can strip or refuse
+  the caller's credential when delegation applied to the request but produced
+  none. See "When a delegation fails" in the identity and delegation guide.
+- **The host gets the caller's credentials back after a `delegate` step.**
+  A plugin's extensions were merged back by replacing the whole
+  `raw_credentials` slot with the plugin's capability-filtered view. When the
+  route's plugins held no `read_inbound_credentials`, a `delegate` step, minted
+  or failed, returned `inbound_tokens` empty, so the host could not strip the
+  caller's credential next to a minted token or when `delegation_unmet` was
+  set. The merge now keeps `inbound_tokens` from the request, only adds new
+  `delegated_tokens` entries, and never clears `delegation_unmet`, so a plugin
+  can no longer clear or replace those fields either.
+- **Only the delegation path can add delegated tokens.** Any plugin, on any
+  hook, could add an entry to `raw_credentials.delegated_tokens` by returning
+  modified extensions, and the host attaches those tokens upstream. A plugin
+  other than the APL route handler for a route half with `delegate(...)` steps
+  now has its extension changes rejected, with a warning, when it adds a
+  delegated token key; returning the tokens it already saw is still accepted.
+  The `write_delegated_tokens` capability was never enforced and is no longer
+  documented. Configurations that list it still load; it has no effect.
+- **Framework-only capabilities cannot be granted from configuration.** A
+  plugin entry or route `plugins:` override could list a `__framework_*`
+  capability, and the APL route handler, which the framework registers, took
+  every capability of the plugins its route runs, so the YAML could grant it
+  framework authority, such as publishing metadata on a route with no fetch
+  step. Such an entry now fails the load, and the handler never takes a
+  `__framework_*` capability from a plugin, including one a host registers in
+  code.
+- **The OAuth delegator refuses attenuation it cannot enforce, and a
+  `delegate` step refuses unknown keys.** `delegator/oauth` accepted a route
+  `attenuation` with `actions` or `resource_template` and ignored both, so the
+  minted token was not narrowed as the route asked. It now denies the step with
+  `delegation.attenuation_unsupported` before calling the IdP, as
+  `delegator/vault` does; `capabilities` and `ttl_seconds` work as before. A
+  `delegate` step key other than `target`, `audience`, `permissions`,
+  `subject`, `actor`, `target_type`, `auth_enforced_by`, `attenuation` or
+  `on_error` was dropped, so a misspelled `permissions` let the IdP pick the
+  scope. It now fails the config load, and fails the step on each request for a
+  policy that skipped the load check. Invalid `subject`, `actor`,
+  `permissions` and `attenuation` values now also fail at load instead of on
+  the first request.
+- **A `DPoP` proof is consumed once per process, not once per resolver
+  instance.** `JwtIdentityFactory` gave every resolver it built its own
+  in-memory replay store. A route `authentication:` step with its own
+  `config:` builds a second instance, and MCP tools share one URL, so a proof
+  accepted on one tool was accepted again on a route that overrides the
+  resolver; a policy reload also started with an empty store. The default
+  factory now keeps one store per configured issuer for the process, shared by
+  every resolver that trusts the issuer, so the replay is denied as
+  `auth.dpop_replay`, and one issuer's traffic cannot fill the store another
+  issuer's proofs need. A full store still fails closed: it never evicts a live
+  entry and denies new proofs for its issuer as
+  `auth.dpop_replay_unavailable`. The facade now exports `ReplayGuard`,
+  `InMemoryReplayGuard` and its default capacities, and `ValkeyReplayGuard`
+  with the new `ValkeyReplayGuard::from_config`, which connects with a
+  session-store `ValkeyConfig`, so a host can size the store or share it
+  across instances through `JwtIdentityFactory::with_replay_guard`. See "The
+  replay window" in the identity and delegation guide.
+- **An elicitation retry must come from the approver the live request
+  selects.** On a retry with `X-Policy-Elicitation-Id`, nothing compared
+  the approver of the stored approval with the approver the step's `from`
+  selects now. When `from` depends on data the caller chooses, such as
+  `metadata.account.approver` keyed by an argument, an approval from one
+  account's approver cleared a call for another account. The runtime now
+  resolves `from` on every retry and denies with
+  `elicitation.approver_mismatch`, whatever `on_error` says, when the
+  approver the channel reports differs, when it reports none, or when
+  `from` does not resolve. A `from` attribute that does not resolve now
+  also denies a first call with that code, rather than following
+  `on_error`, so `on_error: continue` no longer skips the approval.
+  `ElicitationInvoker::check` and `validate` take the resolved approver
+  as a new argument, and the runtime passes it to elicitation plugins in
+  the payload's `from`.
+- **`on_error: continue` on an elicitation step no longer skips approval
+  for an id the caller supplies.** The caller sets `X-Policy-Elicitation-Id`,
+  so an invented, spent or expired id, or an approval whose `scope` did not
+  cover the call, failed validation and `continue` forwarded the call with no
+  approval. These now always deny, with `elicitation.unknown_id`,
+  `elicitation.binding_mismatch`, `elicitation.expired`, `elicitation.invalid`
+  or `elicitation.scope_not_satisfied`. Under the default `on_error: deny`,
+  an expired, invalid or out-of-scope approval now reports one of these codes
+  instead of the step's rule source. On a check or validate, `continue` now
+  applies only to a channel that cannot be reached (`no_transport`,
+  `egress_denied`, `op_timeout`, `op_unreachable`); an OP that rejects the
+  poll or answers malformed now denies, including on the call that dispatches
+  the approval. A dispatch failure still follows `on_error`.
+- **A resource name with a dot segment is denied.** Route globs match as
+  text and `*` crosses `/`, so `resource: "file:///srv/public/*"` also
+  matched `file:///srv/public/x/../secret/key` and `.../x/%2e%2e/...`, which
+  a backend that resolves dot segments serves from outside the subtree.
+  When a `resource:` route is declared, a hierarchical resource name with a
+  literal or `%2e`-encoded `.` or `..` segment is now denied with
+  `resource_dot_segment` (400) before any route matches, including
+  `..?x`, `..#f` and slash-less special schemes such as `file:a/../b` and
+  `file:../b`. The name is read as a URL parser reads it, so a tab or line
+  break (`repo:\n//org/../x`) or a leading or trailing control character or
+  space (`.../.. `) hides no segment. Opaque names such as `urn:` and encoded
+  separators like `%2F` on their own are unaffected. A name whose scheme is
+  not special and has no separator after the colon, such as
+  `repo:org/../x`, is opaque too and is not checked; route such names exactly
+  if a backend joins them onto a path.
+- **A `?` glob no longer ranks as an exact name.** `tool: "hr-?"` scored
+  like `tool: hr-a`, so whichever was declared first won `hr-a`, and the
+  route table and APL dispatch could disagree on the route. It now ranks as
+  a glob, below an exact name or a list.
+- **Authorization runs the route that authentication, assertions and
+  credentials run.** APL dispatch looked a name up under the request's
+  scope first, so with `tool: delete_records` (unscoped) and
+  `tool: [delete_records, list_records]` scoped to `tenant-a`, a call in
+  `tenant-a` ran the scoped list's `authorization:` while every other list
+  followed the exact route that the route table ranks higher. Dispatch now
+  runs the annotations of the route that won. A scoped route that declares
+  nothing for a phase no longer lets an unscoped route for the same name
+  run that phase in its scope. An annotation a host installs with
+  `annotate_route` applies only when a route with that name and scope wins,
+  or when no route matches.
+- **A declined credential no longer makes a resolver optional.** A resolver
+  that declines a value it does not recognize (a missing `prefix:`, another
+  scheme, a JWT from another issuer) was excused whenever any slot was
+  filled. A valid user token plus `x-partner-key: x` was admitted with no
+  client, though the same request without the header was denied
+  `auth.missing_credential`. The request is now denied with
+  `auth.unrecognized_credential` unless a resolver for the declining
+  resolver's role fills that slot, so several populations for one slot keep
+  working. A flat list whose resolvers for different slots share one header,
+  so that either may authenticate, now denies; use a `first_applicable:`
+  group. `IdentityPayload::mark_credential_declined` now takes the declining
+  resolver's `TokenRole`. A host-defined `TokenRole::Custom` role has no slot,
+  so its decline is excused when another resolver stores that role's inbound
+  token with `supply_inbound_token`.
+- **A name no route matches runs `global`.** A tool, prompt, resource or model
+  that no route named was allowed without `global.authorization` or its
+  `global.defaults.<entity>`, so adding a route for one tool left every other
+  tool ungoverned. It now runs both, the way a route stacks them, and an
+  explicit `<entity>: "*"` route still replaces that. Its `authentication:`
+  stacks the same way, so a resolver in `global.defaults.<entity>`
+  authenticates the caller that policy checks. `require_revocation` and the
+  `revocation_partial_coverage` alarm cover that fallback too, counting the
+  default's own checkers. A policy that left a name
+  unrouted to keep it open now applies `global` to it. When `global` cannot
+  apply to an entity type with no routes, such as a rule on a field that type
+  does not carry, the load raises `entity_catchall_refused` and such a call is
+  denied with `entity_policy_unavailable` (503) rather than run with no
+  policy. `PolicyEngine::has_hooks_for` counts the new catch-all for an entity
+  type with a `global.defaults.<entity>` policy, so a host that dispatches
+  from it runs that default even when no route names the type. A catch-all
+  with only `global` is not counted, so a `global`-only policy still reports
+  no entity hook. The new `PolicyEngine::has_entity_catchall_for` reports the
+  catch-all at each hook, `global` included, so a host that dispatches an
+  entity type but buffers a response only where a post hook is wired can also
+  judge an unrouted name's response against `global` response rules.
+- **An `authentication:` override that cannot be built denies.** A plain
+  resolver step with its own `config:`, such as a stricter audience on one
+  route, fell back to the plugin's own config when the override could not be
+  built (the factory rejected it, or its initialization failed), so the route
+  lost its narrowing while the broader resolver still authenticated. Such a
+  step is now built when a request first runs it, as a `when:` step or branch
+  override is, and while it cannot be built every request that runs it is
+  denied with `auth.resolver_unavailable` and alarm
+  `authentication_override_unavailable` names the route and resolver. The
+  config still loads, and a failed build is retried with backoff. A build
+  that outlasts `plugin_timeout` now denies too.
+- **The JWT resolver refuses a lenient `on_error`, and overrides are checked
+  at load.** `identity/jwt` was the only bundled identity resolver that loaded
+  with `on_error: ignore` or `disable`. Under `ignore` a resolver error,
+  timeout or panic let the request on without checking its token. Under
+  `disable` the first one turned the resolver off for every later request
+  until reload. It now refuses any `on_error` but `fail` at load, as the
+  others do. An `authentication:` step's `config:` override, in a plain step,
+  a `when:` step or a branch, is now checked by the plugin's factory at load
+  and fails the load if the factory refuses it, if it is not a mapping, or if
+  the instance serves no `identity.resolve`. A request still builds the
+  override and denies with `auth.resolver_unavailable` while its
+  initialization fails. A route's `plugins:` override has its `config:` and
+  `on_error:` checked by the plugin's factory at load too, so an
+  `on_error`-only override, which runs without a factory call, can no longer
+  set a value the factory refuses. An unknown `on_error` now fails the load
+  instead of being dropped. The docs now say that `disable`
+  lasts until reload. Adds `PolicyEngine::validate_route_override`.
+- **CEL and OPA no longer cache an error decision.** With a `cache:` block,
+  the allow that `on_error: allow` gives on an evaluation error was stored
+  and served for `ttl_seconds`, so one transient error (a full CEL compile
+  cache, a failing host function, a Rego time builtin) admitted every later
+  identical request without evaluating it. No decision produced by an error
+  is cached now, under either `on_error`, including the compile error and
+  CEL function registration denies. A runtime error on the current request
+  still follows `on_error`, while a CEL compile or function-registration
+  failure and an OPA compile failure deny whatever `on_error` says, as
+  before. The next request evaluates again.
+- **The quota plugin refuses a `mode` or `on_error` that cannot enforce.**
+  `quota/limitador` loaded with `mode: audit`, `transform`,
+  `fire_and_forget` or `concurrent`, where an over-budget deny was dropped,
+  and with a plugin `on_error: ignore` or `disable`, where a failed check let
+  the request on. It now requires `mode: sequential` and `on_error: fail`,
+  the defaults, as `ratelimit/limitador` does, including in a route
+  `plugins:` override. The quota's own `config.on_error` (`deny` or `allow`)
+  is unchanged.
+- **Payload fields that flatten to one attribute key are refused.**
+  `{"payment": {"amount": 1000000}, "payment.amount": 5}` wrote both values to
+  `args.payment.amount`, and the decoy could win, so a predicate on the nested
+  value judged the one the tool ignores. Such a call now denies with
+  `args.ambiguous_key`, and such a response with `result.ambiguous_key`. A
+  dotted member name that collides with nothing is still accepted.
+  `extract_args`, `extract_result`, `BagBuilder::with_args` and
+  `BagBuilder::with_result` now return `Result<_, AmbiguousKey>`.
+- **A field rule no longer skips a dotted spelling of its field.** A lone
+  dotted member name, `{"user.ssn": "123"}`, is read as `result.user.ssn` by
+  predicates, but a field rule resolves its path through nested objects, found
+  nothing, and skipped it, so `result: {user.ssn: redact}` sent the value
+  unredacted and an `args:` validator on `payment.amount` passed
+  `{"payment.amount": "0"}`. A field rule or `do:` field op whose field the
+  payload holds under a dotted member name now denies with
+  `args.dotted_field_unreachable` or `result.dotted_field_unreachable`. Dotted
+  names the rule does not spell, such as `report.pdf`, are still accepted.
+- **A dotted name too deep to nest denies instead of aborting the host.** CEL
+  and OPA nest the flat bag by its dots, one level per name, and recursed once
+  per level. One argument, result or (for OPA) header name holding about 100k
+  dots overflowed the stack and aborted the whole process. A bag key that
+  splits into more than `MAX_STRUCTURED_DEPTH` (128) names now denies the CEL,
+  OPA or `kubernetes-sar` step with `pdp.input_too_deep`, whatever `on_error`
+  says, and a CEL `when:` condition errors, which denies.
+  `bag_to_context`, `bag_to_input`, `build_input` and `build_rego_input` now
+  return `Result<_, KeyTooDeep>`, and `PdpDecision::input_too_deep` builds the
+  shared deny.
+- **A dotted header name no longer hides another header from OPA.** The Rego
+  input split header names on their dots, so a client header `x-bot-score.z`
+  turned `input.http.request_headers["x-bot-score"]` into an object and hid the
+  value a gateway set there. OPA now keeps each request and response header
+  name whole, as CEL does: `input.http.request_headers["x-bot-score.z"]` is a
+  key of its own, and a dotted header name no longer counts toward the
+  `pdp.input_too_deep` limit. Rego that read a dotted header through nested
+  fields (`input.http.request_headers["x"]["y"]`) must use the full name.
+- **APL `==` between an integer and a float is exact.** The integer was
+  converted to a float first, so above 2^53 distinct values compared equal:
+  `args.n == 9007199254740992.0` held for `9007199254740993`, and `!=` was
+  false. An integer now equals a float only when the float is a whole number
+  that converts back to that exact integer. `1 == 1.0` and `0 == -0.0` still
+  hold, and `NaN` equals no integer.
+- **Session keys are unambiguous, and the memory store is bounded.** A
+  session key hashed `{sub}:{session_id}` or `{sub}:{actor}:{aud}`, cut to 64
+  bits, so an `agent.session_id` (the client `X-Session-Id`) of
+  `agent-007:gateway` named the identity-tier bucket of another agent acting
+  for the same user, and subject `alice:ops` with session `x` shared a bucket
+  with `alice` and `ops:x`. Keys are now the full SHA-256 of a domain tag, the
+  tier and length-prefixed fields. The in-process `MemorySessionStore` grew
+  without bound; it now holds at most `DEFAULT_MAX_SESSIONS` (100,000)
+  sessions, or the cap given to `MemorySessionStore::with_capacity`. A full
+  store never evicts or expires a session, which would drop its taint: a
+  request that needs a new session is denied with `session.capacity_exceeded`,
+  and existing sessions keep working. `SessionStoreError` gains
+  `CapacityExceeded`. **Upgrade note:** every session key changes, so labels
+  a Valkey store wrote before the upgrade are no longer read: a session
+  tainted before the upgrade starts clean after it. Keys are one-way hashes,
+  so no migration can carry them over. Upgrade when no tainted session needs
+  to survive. The store hashes keys again under `key_prefix`, so old and new
+  keys cannot be told apart by name; set `ttl_seconds` to let the old ones
+  expire.
+- **One subject can no longer fill the memory session store.** Session ids
+  are client-chosen, so one subject minting fresh ids could take all 100,000
+  `MemorySessionStore` slots and lock every other subject out of new
+  sessions. The store now also caps sessions per subject, 1,000 by default,
+  so about 100 subjects are needed to fill the global cap. A subject at its
+  quota is denied a new session with `session.capacity_exceeded`; other
+  subjects and existing sessions are unaffected. Each refusal is counted and
+  logged with alarm `session_store_capacity_exceeded`, naming the cap and its
+  limit, at most once a minute per cap. Both limits are now settable in YAML with
+  `global.session_store: { kind: memory, max_sessions, max_sessions_per_subject }`,
+  validated at load (each at least 1, the per-subject limit no larger than
+  `max_sessions`, unknown keys refused). Reloading config into the same
+  engine with `kind: memory` keeps the stored labels. `SessionStore` gains `append_owned_labels`, whose
+  default calls `append_labels`, so existing implementations still build;
+  `MemorySessionStore::with_limits` and `DEFAULT_MAX_SESSIONS_PER_SUBJECT`
+  are new.
+- **The memory session store can expire idle sessions.** Nothing freed a
+  slot, so both caps counted every session since the process started, and a
+  subject whose agent opened a session per conversation was refused new
+  sessions after 1,000 tainted ones until a restart. `kind: memory` now takes
+  an optional `ttl_seconds` (at least 1), the sliding TTL the Valkey store
+  applies: a session untouched by a load or append for that long expires,
+  with its labels, and frees its slots, and the expired sessions are swept
+  before a cap refuses. Without it, sessions never expire, as before.
+  `MemorySessionStore::with_ttl` is new.
+- **`kind: valkey` refuses `ttl_seconds: 0`.** `EXPIRE` with a TTL of 0
+  deletes the key at once, so every append dropped the session's labels and
+  taint never persisted. A zero now fails the load, as it does for
+  `kind: memory`.
+
+### Documentation
+
+- **APL comparison types are documented.** `==` and `!=` are typed: the
+  string `"0"` does not equal the number `0`, so `!=` holds between them,
+  while `<`, `<=`, `>` and `>=` coerce numeric strings. The APL grammar now
+  says so, shows how an equality-shaped deny rule misses a differently typed
+  argument, and recommends an `args:` type validator or an allow-list rule.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

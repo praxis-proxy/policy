@@ -101,13 +101,15 @@ pub use llm::{extract_llm, extract_llm_request};
 pub use mcp::extract_mcp;
 pub use meta::extract_meta;
 pub use metadata::{extract_metadata, project_structured_metadata};
-pub use payload::{extract_args, extract_data, extract_result};
+pub use payload::{AmbiguousKey, extract_args, extract_data, extract_result};
 pub use provenance::extract_provenance;
 pub use request::extract_request;
 pub use security::{extract_client, extract_security, extract_workload};
 
 use praxis_policy_apl_core::AttributeBag;
-use praxis_policy_core::extensions::{DelegationExtension, Extensions, SecurityExtension};
+use praxis_policy_core::extensions::{
+    DelegationExtension, Extensions, SecurityExtension, SessionSource,
+};
 
 /// Fluent builder that composes the typed sources into a single bag.
 ///
@@ -116,7 +118,7 @@ use praxis_policy_core::extensions::{DelegationExtension, Extensions, SecurityEx
 /// let bag = BagBuilder::new()
 ///     .with_security(&sec)
 ///     .with_delegation(&del)
-///     .with_args(&payload.args)
+///     .with_args(&payload.args)?
 ///     .build();
 /// ```
 ///
@@ -173,15 +175,21 @@ impl BagBuilder {
     }
 
     /// Bridge the call arguments into `args.*` keys.
-    pub fn with_args(mut self, args: &serde_json::Value) -> Self {
-        extract_args(args, &mut self.bag);
-        self
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+    pub fn with_args(mut self, args: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+        extract_args(args, &mut self.bag)?;
+        Ok(self)
     }
 
     /// Bridge the response into `result.*` keys.
-    pub fn with_result(mut self, result: &serde_json::Value) -> Self {
-        extract_result(result, &mut self.bag);
-        self
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+    pub fn with_result(mut self, result: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+        extract_result(result, &mut self.bag)?;
+        Ok(self)
     }
 
     /// Flatten a static attribute tree into the `data.*` namespace.
@@ -201,6 +209,20 @@ impl BagBuilder {
     /// bundles applied across routes).
     pub fn with_route_key(mut self, route_key: impl Into<String>) -> Self {
         self.bag.set("route.key", route_key.into());
+        self
+    }
+
+    /// Set `session.source` to the tier the request's session resolved from
+    /// (`agent`, `credential`, `asserted` or `identity`), or `none` without a
+    /// session, so a route can refuse a session nothing verified with
+    /// `require(session.source != "asserted")`. Always set, since a
+    /// comparison on an absent key is false.
+    #[must_use]
+    pub fn with_session_source(mut self, source: Option<SessionSource>) -> Self {
+        self.bag.set(
+            constants::BAG_SESSION_SOURCE,
+            source.map_or("none", SessionSource::as_str),
+        );
         self
     }
 

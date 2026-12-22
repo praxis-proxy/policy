@@ -70,7 +70,7 @@ use praxis_policy_core::identity::credential::{
     CredentialLocation, ExtractionError, unverified_jwt_issuer,
 };
 use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
-use praxis_policy_core::plugin::{Plugin, PluginConfig, PluginMode};
+use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
 
 use crate::actor_chain;
 use crate::plugins::identity_jwt::claim_map::JWT_MAPPING_PROFILE;
@@ -148,15 +148,22 @@ pub struct JwtIdentityResolver {
     /// only inline sources.
     pending_jwks: Vec<TrustedIssuerConfig>,
     claim_mapper: Arc<dyn ClaimMapper>,
+    /// Where the claim map takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    session_id_mapping: Option<String>,
     /// Which identity slot this resolver fills. Drives
     /// `IdentityPayload` slot selection and the `TokenRole` key under
     /// which the raw token gets stashed in
     /// `RawCredentialsExtension.inbound_tokens`.
     role: TokenRole,
     location: CredentialLocation,
-    /// Remembers accepted `DPoP` proof ids. Uses an in-memory guard by default;
-    /// hosts can inject a shared guard for replay detection across instances.
-    replay: Arc<dyn ReplayGuard>,
+    /// Remembers accepted `DPoP` proof ids, by configured issuer. [`Self::new`]
+    /// gives each resolver its own in-memory guard for all its issuers; the
+    /// factory shares one per issuer across the process, and hosts can inject a
+    /// shared guard for replay detection across instances.
+    replay: std::collections::HashMap<String, Arc<dyn ReplayGuard>>,
 }
 
 // Implement `Debug` manually because `cfg` and `pending_jwks` may contain HMAC
@@ -182,6 +189,10 @@ impl JwtIdentityResolver {
     /// the runtime `TrustedIssuer` list, and resolves the claim
     /// mapper by name.
     ///
+    /// The resolver gets its own in-memory replay guard, which no other
+    /// resolver sees. `JwtIdentityFactory` shares one per issuer across the
+    /// process.
+    ///
     /// Returns `PluginError::Config` for any config-time failure:
     /// missing config block, malformed JSON, no trusted issuers,
     /// unparsable decoding key, unknown claim mapper, etc.
@@ -205,6 +216,19 @@ impl JwtIdentityResolver {
         cfg: PluginConfig,
         replay: Arc<dyn ReplayGuard>,
     ) -> Result<Self, Box<PluginError>> {
+        Self::with_issuer_replay_guards(cfg, |_| Arc::clone(&replay))
+    }
+
+    /// Build a resolver that records the proofs for each configured issuer in
+    /// the guard `guard_for` returns for that issuer's `issuer` string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PluginError::Config` for invalid resolver or issuer settings.
+    pub(crate) fn with_issuer_replay_guards(
+        cfg: PluginConfig,
+        guard_for: impl Fn(&str) -> Arc<dyn ReplayGuard>,
+    ) -> Result<Self, Box<PluginError>> {
         #[cfg(feature = "jwt-openssl-fips")]
         crate::plugins::identity_jwt::openssl_fips::ensure_provider()?;
 
@@ -219,6 +243,18 @@ impl JwtIdentityResolver {
                     "plugin '{}' ({KIND}): an identity resolver needs `mode: sequential`, \
                      which can refuse a token; mode {} cannot",
                     cfg.name, cfg.mode
+                ),
+            }));
+        }
+        // Under `ignore` or `disable` an error, timeout or panic would let the
+        // request on without its token checked. The other resolvers refuse
+        // both too.
+        if cfg.on_error != OnError::Fail {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' ({KIND}): an identity resolver needs `on_error: fail`; \
+                     `on_error: {}` would admit a request whose token was never checked",
+                    cfg.name, cfg.on_error
                 ),
             }));
         }
@@ -338,6 +374,11 @@ impl JwtIdentityResolver {
         //   * JwksUrl decoding keys → deferred to initialize() so
         //     the host's PolicyEngine can drive the HTTP fetches
         //     concurrently across all resolvers.
+        let issuer_names: Vec<String> = typed
+            .trusted_issuers
+            .iter()
+            .map(|i| i.issuer.clone())
+            .collect();
         let mut trusted_issuers: Vec<Arc<TrustedIssuer>> = Vec::new();
         let mut pending_jwks: Vec<TrustedIssuerConfig> = Vec::new();
         for raw in typed.trusted_issuers {
@@ -398,7 +439,8 @@ impl JwtIdentityResolver {
         }
 
         // Resolve the claim map: an inline `claim_map`, a preset named by
-        // `claim_mapper`, or the standard preset. Unknown names and malformed
+        // `claim_mapper`, the preset extended by the inline map field by field
+        // when both are set, or the standard preset. Unknown names and malformed
         // maps are config errors rather than silent fallbacks, so an operator's
         // typo fails at load rather than denying every request.
         let config_error = |message: String| {
@@ -432,12 +474,16 @@ impl JwtIdentityResolver {
         }
 
         let compiled = match (typed.claim_map.as_ref(), typed.claim_mapper.as_deref()) {
-            (Some(_), Some(named)) => {
-                return Err(config_error(format!(
-                    "`claim_map` and `claim_mapper: {named}` are both set; pick one, an inline \
-                     map or a preset by name"
-                )));
-            },
+            (Some(inline), Some(named)) => presets::lookup(named)
+                .map_err(&config_error)?
+                .authored()
+                .extended_by(inline)
+                .compile()
+                .map_err(|e| {
+                    config_error(format!(
+                        "`claim_map` extending `claim_mapper: {named}` is not usable: {e}"
+                    ))
+                })?,
             (Some(inline), None) => inline
                 .compile()
                 .map_err(|e| config_error(format!("`claim_map` is not usable: {e}")))?,
@@ -471,8 +517,9 @@ impl JwtIdentityResolver {
             );
         }
 
-        let claim_mapper: Arc<dyn ClaimMapper> =
-            Arc::new(ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE));
+        let mapper = ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE);
+        let session_id_mapping = mapper.session_id_mapping(&typed.role);
+        let claim_mapper: Arc<dyn ClaimMapper> = Arc::new(mapper);
 
         let uses_legacy_header = typed.header.is_some();
         let credential = typed
@@ -509,15 +556,38 @@ impl JwtIdentityResolver {
             );
         }
 
+        // Last, so a config that fails to load asks for no guard.
+        let replay = issuer_names
+            .into_iter()
+            .map(|issuer| {
+                let guard = guard_for(&issuer);
+                (issuer, guard)
+            })
+            .collect();
         Ok(Self {
             cfg,
             trusted_issuers: std::sync::RwLock::new(trusted_issuers),
             pending_jwks,
             claim_mapper,
+            session_id_mapping,
             role: typed.role,
             location,
             replay,
         })
+    }
+
+    /// Where this resolver takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(&self) -> Option<String> {
+        self.session_id_mapping.clone()
+    }
+
+    /// The replay guard recording proofs for `issuer`.
+    #[cfg(test)]
+    pub(crate) fn replay_guard(&self, issuer: &str) -> Option<&Arc<dyn ReplayGuard>> {
+        self.replay.get(issuer)
     }
 }
 
@@ -1489,7 +1559,14 @@ impl JwtIdentityResolver {
         let url = request_url(http, issuer.dpop.external_base_url.as_deref())
             .map_err(|reason| denial(CONFIG_ERROR, reason))?;
 
-        let verifier = DpopVerifier::new(&issuer.dpop, self.replay.as_ref());
+        // Every configured issuer has a guard, so a miss is a fault: deny.
+        let Some(replay) = self.replay.get(&issuer.issuer) else {
+            return Err(denial(
+                dpop_codes::DPOP_REPLAY_UNAVAILABLE,
+                format!("no replay guard for issuer '{}'", issuer.issuer),
+            ));
+        };
+        let verifier = DpopVerifier::new(&issuer.dpop, replay.as_ref());
         let request = PopRequest {
             issuer: &issuer.issuer,
             access_token: token,
@@ -2000,13 +2077,14 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_both_claim_mapper_and_claim_map() {
+    fn a_bad_claim_map_field_over_a_preset_fails_the_load_naming_both() {
         let err = build_err(json!({
             "claim_mapper": "keycloak",
-            "claim_map": {"subject": {"id": "sub"}},
+            "claim_map": {"subject": {"roles": "realm_access..roles"}},
         }));
-        assert!(err.contains("claim_mapper"), "{err}");
         assert!(err.contains("claim_map"), "{err}");
+        assert!(err.contains("keycloak"), "{err}");
+        assert!(err.contains("subject.roles"), "{err}");
     }
 
     #[test]
@@ -3112,6 +3190,42 @@ mod tests {
         .expect("a valid resolver config")
     }
 
+    /// A `role: user` resolver for the test issuer, with `settings` merged into
+    /// its config.
+    fn user_resolver(settings: Value) -> JwtIdentityResolver {
+        let mut config = json!({
+            "trusted_issuers": [{
+                "issuer": "https://idp.example",
+                "audiences": ["test-aud"],
+                "algorithms": ["HS256"],
+                "decoding_key": { "kind": "secret", "secret": "test-secret" },
+            }],
+        });
+        let target = config.as_object_mut().expect("an object");
+        for (k, v) in settings.as_object().expect("settings must be an object") {
+            target.insert(k.clone(), v.clone());
+        }
+        JwtIdentityResolver::new(cfg_with_config("jwt", config)).expect("a valid resolver config")
+    }
+
+    /// The subject a valid token carrying `extra` resolves to.
+    async fn subject_for(
+        resolver: &JwtIdentityResolver,
+        extra: Value,
+    ) -> praxis_policy_core::extensions::SubjectExtension {
+        let token = sign_with(b"test-secret", &valid_claims(extra));
+        let result = result_for(resolver, &token).await;
+        assert!(
+            result.continue_processing,
+            "the token must be accepted: {:?}",
+            result.violation
+        );
+        result
+            .modified_payload
+            .and_then(|p| p.subject)
+            .expect("the subject slot must be filled")
+    }
+
     async fn result_for(
         resolver: &JwtIdentityResolver,
         token: &str,
@@ -3152,6 +3266,152 @@ mod tests {
             Some(token.as_str()),
             "the stash is keyed by the configured role"
         );
+    }
+
+    #[tokio::test]
+    async fn a_claim_map_extends_the_named_preset_field_by_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"roles": {
+                "paths": [
+                    {"path": "realm_access.roles", "array_only": true},
+                    {"path": "resource_access.my-api.roles", "array_only": true},
+                ],
+                "merge": "union",
+            }}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({
+                "realm_access": {"roles": ["hr"]},
+                "resource_access": {"my-api": {"roles": ["payroll"]}},
+                "scope": "openid email",
+            }),
+        )
+        .await;
+        let mut roles: Vec<&str> = subject.roles.iter().map(String::as_str).collect();
+        roles.sort_unstable();
+        assert_eq!(
+            roles,
+            ["hr", "payroll"],
+            "the inline field replaces the preset's"
+        );
+        assert!(
+            subject.permissions.contains("email"),
+            "a field the inline map does not mention keeps the preset's paths"
+        );
+        assert_eq!(
+            subject.id.as_deref(),
+            Some("alice"),
+            "the preset's anchor stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_null_in_the_claim_map_removes_a_preset_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"permissions": null}},
+        }));
+        let subject = subject_for(&resolver, json!({"scope": "openid email"})).await;
+        assert!(
+            subject.permissions.is_empty(),
+            "the removed field maps nothing: {:?}",
+            subject.permissions
+        );
+    }
+
+    #[test]
+    fn a_claim_map_may_add_a_section_its_preset_lacks() {
+        JwtIdentityResolver::new(cfg_with_mapper(json!({
+            "claim_mapper": "keycloak",
+            "role": "caller_workload",
+            "claim_map": {"workload": {"spiffe_id": "sub"}},
+        })))
+        .expect("the inline map supplies the section the preset omits");
+    }
+
+    #[tokio::test]
+    async fn every_preset_reads_the_session_id_claim() {
+        for name in presets::names() {
+            let resolver = user_resolver(json!({"claim_mapper": name}));
+            let subject = subject_for(
+                &resolver,
+                json!({"session_id": "from-token", "sid": "kc-login-1"}),
+            )
+            .await;
+            assert_eq!(
+                subject.session_id.as_deref(),
+                Some("from-token"),
+                "{name}: the default session claim is `session_id`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extended_preset_takes_the_session_from_sid() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({"sid": "kc-login-1", "session_id": "chosen-elsewhere"}),
+        )
+        .await;
+        assert_eq!(
+            subject.session_id.as_deref(),
+            Some("kc-login-1"),
+            "the mapped claim names the session, not a token `session_id`"
+        );
+        assert_eq!(
+            subject.claim_str("sid").as_deref(),
+            Some("kc-login-1"),
+            "`sid` stays an ordinary claim"
+        );
+        assert_eq!(
+            subject.claim_str("session_id").as_deref(),
+            Some("chosen-elsewhere"),
+            "`session_id` stays an ordinary claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn excluding_sid_hides_the_claim_but_keeps_the_session() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+            "claims": {"exclude": ["sid"]},
+        }));
+        let subject = subject_for(&resolver, json!({"sid": "kc-login-1"})).await;
+        assert_eq!(subject.session_id.as_deref(), Some("kc-login-1"));
+        assert!(
+            !subject.claims.contains_key("sid"),
+            "policy no longer sees sid"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_without_a_usable_session_claim_still_resolves() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        for extra in [json!({}), json!({"sid": ""}), json!({"sid": 42})] {
+            let subject = subject_for(&resolver, extra.clone()).await;
+            assert_eq!(subject.session_id, None, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_client_or_workload_section_refuses_a_session_id() {
+        for (role, section) in [("client", "client"), ("caller_workload", "workload")] {
+            let err = build_err(json!({
+                "role": role,
+                "claim_map": {section: {"session_id": "sid"}},
+            }));
+            assert!(err.contains("session_id"), "{role}: {err}");
+        }
     }
 
     /// Omitting `audiences` used to disable `aud` checking, the same

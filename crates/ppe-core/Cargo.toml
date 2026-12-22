@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
 
-# PPE Core — pure Rust plugin runtime with no FFI dependencies.
+# PPE Core: pure Rust plugin runtime.
 # Contains the PolicyEngine, 5-phase executor, hook registry,
 # config parser, and all core types.
 

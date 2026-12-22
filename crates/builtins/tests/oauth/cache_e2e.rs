@@ -321,35 +321,34 @@ async fn a_rejected_exchange_is_not_cached() {
     assert_eq!(idp.calls(), 2, "the retry reached the IdP");
 }
 
-/// A delegation whose route carries an unrendered `resource_template` is
-/// never cached, because the handler may one day render request
-/// arguments into it. Degrades to a miss rather than to a token scoped
-/// for somebody else's resource.
+/// A route `resource_template` is refused before the cache is consulted, so a
+/// token minted for one resource is never stored or served for another.
 #[tokio::test]
-async fn a_resource_template_forces_a_miss() {
+async fn a_resource_template_is_refused_before_the_cache() {
     use praxis_policy_core::delegation::AttenuationConfig;
 
     let idp = Arc::new(ScriptedIdp::new());
     let mgr = build_manager(&idp, Some(cache_on(&["user"]))).await;
 
-    let templated = || {
-        payload_for("alice-token").with_route_attenuation(AttenuationConfig {
-            capabilities: Vec::new(),
-            resource_template: Some("https://hr.example.com/{{ args.employee_id }}".to_owned()),
-            actions: Vec::new(),
-            ttl_seconds: None,
-        })
-    };
+    let templated = payload_for("alice-token").with_route_attenuation(AttenuationConfig {
+        resource_template: Some("https://hr.example.com/{{ args.employee_id }}".to_owned()),
+        ..AttenuationConfig::default()
+    });
+    let (result, _bg) = mgr
+        .invoke_named::<TokenDelegateHook>(
+            HOOK_TOKEN_DELEGATE,
+            templated,
+            Extensions::default(),
+            None,
+        )
+        .await;
 
-    let (_, first) = delegate(&mgr, templated()).await;
-    let (_, second) = delegate(&mgr, templated()).await;
-
-    assert_eq!(first, "mint");
+    assert!(!result.continue_processing);
     assert_eq!(
-        second, "mint",
-        "a route that can render request arguments must not be cached"
+        result.violation.expect("a violation").code,
+        "delegation.attenuation_unsupported"
     );
-    assert_eq!(idp.calls(), 2);
+    assert_eq!(idp.calls(), 0);
 }
 
 /// `this_workload` has no inbound credential, so its anchor is empty by

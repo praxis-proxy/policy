@@ -566,6 +566,12 @@ pub(crate) const CATALOG: &[KeyEntry] = &[
         Slot::Agent,
     ),
     exact(
+        "agent.asserted_session_id",
+        KeyType::String,
+        Gating::Capability(CAP_READ_AGENT),
+        Slot::Agent,
+    ),
+    exact(
         "agent.conversation_id",
         KeyType::String,
         Gating::Capability(CAP_READ_AGENT),

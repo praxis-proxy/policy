@@ -86,7 +86,7 @@ use praxis_policy_core::config::{
     PluginRouteRef, RouteEntry, route_bundle_names, route_entity_identity,
 };
 use praxis_policy_core::credential_plan::HOOK_CREDENTIAL_BIND;
-use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::engine::{PolicyEngine, VIOLATION_ENTITY_POLICY_UNAVAILABLE};
 use praxis_policy_core::host::SECRET_CAPABILITY_PREFIX;
 use praxis_policy_core::http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE};
 use praxis_policy_core::identity::HOOK_IDENTITY_RESOLVE;
@@ -110,7 +110,7 @@ use crate::message_projection::Projection;
 use crate::pdp_factory::PdpFactory;
 use crate::pdp_router::PdpRouter;
 use crate::route_handler::{AplRouteHandler, HookFamily, Phase};
-use crate::session_store::{SessionStore, SessionStoreFactory};
+use crate::session_store::{MemorySessionStoreFactory, SessionStore, SessionStoreFactory};
 
 /// Legacy alias for the tool-family pre hook. Kept exported for
 /// callers that wired against the v0 visitor constants — the
@@ -203,9 +203,10 @@ pub struct AplConfigVisitor {
     /// can set this to an empty set.
     base_capabilities: std::collections::HashSet<String>,
     /// Factories the visitor consults for a `global.session_store`
-    /// block. Keyed by the factory's `kind()`. Empty by default, in
-    /// which case the constructor-supplied store (typically
-    /// `MemorySessionStore`) stays active.
+    /// block. Keyed by the factory's `kind()`. Holds the built-in
+    /// `memory` factory by default; with no block, the
+    /// constructor-supplied store (typically `MemorySessionStore`) stays
+    /// active.
     session_store_factories: HashMap<String, Arc<dyn SessionStoreFactory>>,
 }
 
@@ -216,7 +217,7 @@ impl AplConfigVisitor {
         session_store: Arc<dyn SessionStore>,
         engine: Weak<PolicyEngine>,
     ) -> Self {
-        Self {
+        let mut visitor = Self {
             state: RwLock::new(VisitorState::default()),
             dispatch_cache,
             session_store: RwLock::new(session_store),
@@ -224,7 +225,9 @@ impl AplConfigVisitor {
             engine,
             base_capabilities: default_base_capabilities(),
             session_store_factories: HashMap::new(),
-        }
+        };
+        visitor.register_session_store_factory(Arc::new(MemorySessionStoreFactory::default()));
+        visitor
     }
 
     /// Register a code-supplied PDP resolver on the engine. The first
@@ -671,12 +674,12 @@ impl AplConfigVisitor {
     /// with no `routes:` at all still reaches those plugins, which is why this
     /// cannot wait for a route.
     ///
-    /// `global.defaults.<entity>:` and a bundle install nothing and match nothing:
-    /// they only stack onto routes, and `visit_route` records what the *effective*
-    /// route reaches, layers included. They used to record here too, which made
-    /// an orphan group or an unused entity default report its plugins as
-    /// reachable when no dispatch path existed. The hook pair is unknown here
-    /// either way, since it is fixed by the route's entity family.
+    /// `global.defaults.<entity>:` and a bundle install nothing of their own:
+    /// they stack onto routes, and an entity default also onto its entity's
+    /// catch-all, and `visit_route` records what each reaches, layers included.
+    /// They used to record here too, which made an orphan group report its
+    /// plugins as reachable when no dispatch path existed. The hook pair is
+    /// unknown here either way, since it is fixed by the entity family.
     ///
     /// The reference set is [`crate::dispatch_plan::collect_plugin_names_by_half`]'s,
     /// merged: a layer has no hook to split the halves by, but it has to name
@@ -964,6 +967,7 @@ impl ConfigVisitor for AplConfigVisitor {
     }
 
     fn visit_complete(&self, mgr: &Arc<PolicyEngine>) -> Result<(), VisitorError> {
+        self.install_entity_catchalls(mgr);
         self.report_unreachable_plugins(mgr)
     }
 
@@ -1066,6 +1070,8 @@ impl ConfigVisitor for AplConfigVisitor {
             )?;
         }
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
+        validate_plugin_overrides("global", &compiled, mgr)?;
+        validate_delegate_steps("global", &compiled)?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1100,6 +1106,10 @@ impl ConfigVisitor for AplConfigVisitor {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            // The handler runs `global` at the HTTP hooks, so the narrowing
+            // report must count them; the entity catch-alls record CMF hooks
+            // only, which would otherwise read as narrowed `http.*` coverage.
+            self.record_reached_plugins(&compiled, hook_request, hook_response);
             let route_arc = Arc::new(compiled.clone());
             // `read_headers` and `read_query` are granted to every synthetic policy
             // handler in `install_handler`, so the baseline is passed as-is here.
@@ -1111,6 +1121,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     None,
                     hook_request,
                     Phase::Pre,
+                    InstallSlot::Route,
                     Arc::clone(&route_arc),
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1129,6 +1140,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     None,
                     hook_response,
                     Phase::Post,
+                    InstallSlot::Route,
                     route_arc,
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1180,10 +1192,9 @@ impl ConfigVisitor for AplConfigVisitor {
         reject_field_stages_without_fields(entity_type, &source, &compiled)?;
         reject_unknown_field_paths(entity_type, &source, &compiled)?;
         reject_writes_to_read_only_fields(entity_type, &source, &compiled)?;
-        // No reachability tally here. This installs no handler and matches no
-        // request: it stacks onto routes, and `visit_route` records what the
-        // effective route reaches. Recording at compile time meant a default for
-        // an entity type no route declares reported its plugins as reachable.
+        // No reachability tally here. This installs no handler of its own: it
+        // stacks onto routes and onto its entity's catch-all, and `visit_route`
+        // records what each reaches, under the hook pair of its entity.
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1233,6 +1244,69 @@ impl ConfigVisitor for AplConfigVisitor {
         mgr: &Arc<PolicyEngine>,
         yaml: &serde_yaml::Value,
         parsed: &RouteEntry,
+    ) -> Result<(), VisitorError> {
+        self.visit_route_in(mgr, yaml, parsed, InstallSlot::Route)
+    }
+}
+
+impl AplConfigVisitor {
+    /// Install what a named entity no route matches runs: `global` plus its
+    /// `global.defaults.<entity>`, stacked the way a `<entity>: "*"` route
+    /// would stack them. A route, an explicit `*` included, still wins.
+    ///
+    /// An entity type these layers cannot apply to is reported, and a call of
+    /// that type is refused, rather than failing the load: a deployment that
+    /// never sends that type still loads. Any route of that type would fail
+    /// the load, so only a type with no routes gets here.
+    fn install_entity_catchalls(&self, mgr: &Arc<PolicyEngine>) {
+        for entity_type in [ENTITY_TOOL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_LLM] {
+            let (has_global, entity_default) = {
+                let state = self
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.global_layer.is_some(),
+                    state.default_layers.contains_key(entity_type),
+                )
+            };
+            if !has_global && !entity_default {
+                continue;
+            }
+            let slot = InstallSlot::CatchAll { entity_default };
+            let mut selector = serde_yaml::Mapping::new();
+            selector.insert(entity_type.into(), ENTITY_NAME_GLOBAL.into());
+            let yaml = serde_yaml::Value::Mapping(selector);
+            let installed = serde_yaml::from_value::<RouteEntry>(yaml.clone())
+                .map_err(|error| -> VisitorError { Box::new(error) })
+                .and_then(|parsed| self.visit_route_in(mgr, &yaml, &parsed, slot));
+            if let Err(error) = installed {
+                tracing::warn!(
+                    alarm = "entity_catchall_refused",
+                    entity_type,
+                    %error,
+                    "`global` and `global.defaults.{entity_type}` cannot apply to a \
+                     {entity_type} no route names, so such a call is denied with \
+                     `{VIOLATION_ENTITY_POLICY_UNAVAILABLE}`. Fix the layer, or route every \
+                     {entity_type} the host can send",
+                );
+                for hook in hook_pair_for_entity(entity_type)
+                    .into_iter()
+                    .flat_map(<[_; 2]>::from)
+                {
+                    mgr.refuse_entity_catchall(entity_type, hook, entity_default);
+                }
+            }
+        }
+    }
+
+    /// The body of `visit_route`, which also installs each entity catch-all.
+    fn visit_route_in(
+        &self,
+        mgr: &Arc<PolicyEngine>,
+        yaml: &serde_yaml::Value,
+        parsed: &RouteEntry,
+        slot: InstallSlot,
     ) -> Result<(), VisitorError> {
         // Before any early return: an `authentication:` list reaches its
         // plugins whether or not the route carries a policy body, so a route
@@ -1301,9 +1375,11 @@ impl ConfigVisitor for AplConfigVisitor {
             // disambiguate scoped vs unscoped routes for the same
             // entity — otherwise two same-named annotations share one
             // cached plan and the second's overrides leak into the first.
-            let route_key = match &scope {
-                Some(s) => format!("{entity_type}:{entity_name}@{s}"),
-                None => format!("{entity_type}:{entity_name}"),
+            let route_key = match (&scope, slot) {
+                // Apart from an explicit `<entity>: "*"` route's key.
+                (_, InstallSlot::CatchAll { .. }) => format!("{entity_type} catch-all"),
+                (Some(s), InstallSlot::Route) => format!("{entity_type}:{entity_name}@{s}"),
+                (None, InstallSlot::Route) => format!("{entity_type}:{entity_name}"),
             };
             let state = self
                 .state
@@ -1409,6 +1485,8 @@ impl ConfigVisitor for AplConfigVisitor {
             if idx == 0 {
                 warn_unreferenced_plugin_overrides(&effective);
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
+                validate_plugin_overrides(&route_key, &effective, mgr)?;
+                validate_delegate_steps(&route_key, &effective)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -1562,6 +1640,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     scope.clone(),
                     hook_pre,
                     Phase::Pre,
+                    slot,
                     Arc::clone(&route_arc),
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1580,6 +1659,7 @@ impl ConfigVisitor for AplConfigVisitor {
                     scope.clone(),
                     hook_post,
                     Phase::Post,
+                    slot,
                     route_arc,
                     &plugin_registry,
                     &self.dispatch_cache,
@@ -1721,6 +1801,16 @@ fn assertions_block(yaml: &serde_yaml::Value) -> Result<Option<AssertionsConfig>
         })
 }
 
+/// Where [`install_handler`] puts a handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallSlot {
+    /// A route annotation, keyed by the route's own name and scope.
+    Route,
+    /// The catch-all for a named entity no route matches. `entity_default`
+    /// says it stacks `global.defaults.<entity>`.
+    CatchAll { entity_default: bool },
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Install one synthetic APL handler with the route's effective capabilities.
 fn install_handler(
@@ -1730,6 +1820,7 @@ fn install_handler(
     scope: Option<String>,
     hook_name: &str,
     phase: Phase,
+    slot: InstallSlot,
     route: Arc<CompiledRoute>,
     plugin_registry: &Arc<PluginRegistry>,
     dispatch_cache: &Arc<DispatchCache>,
@@ -1799,9 +1890,19 @@ fn install_handler(
     // way it emits taints. No other plugin can overwrite or drop it without
     // this capability. See `praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT`.
     capabilities.insert(praxis_policy_core::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT.to_owned());
+    // The handler resolves the request's session in both phases and
+    // publishes it for audit as `security.session`.
+    capabilities.insert(praxis_policy_core::extensions::CAP_FRAMEWORK_PUBLISH_SESSION.to_owned());
     if phase == Phase::Pre {
         capabilities
             .insert(praxis_policy_core::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS.to_owned());
+    }
+    // Only a half with `delegate(...)` steps may carry the tokens they mint
+    // out to the host; the executor rejects any other added token.
+    if crate::dispatch_plan::half_has_delegate_step(&route, phase == Phase::Pre) {
+        capabilities.insert(
+            praxis_policy_core::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS.to_owned(),
+        );
     }
 
     let plugin_config = PluginConfig {
@@ -1843,14 +1944,23 @@ fn install_handler(
     if let Some(pdp) = pdp {
         handler = handler.with_pdp(pdp);
     }
-    let replaced = mgr.annotate_route(
-        entity_type.to_owned(),
-        entity_name.to_owned(),
-        scope.clone(),
-        hook_name.to_owned(),
-        Arc::new(handler),
-        plugin_config,
-    );
+    let replaced = match slot {
+        InstallSlot::Route => mgr.annotate_route(
+            entity_type.to_owned(),
+            entity_name.to_owned(),
+            scope.clone(),
+            hook_name.to_owned(),
+            Arc::new(handler),
+            plugin_config,
+        ),
+        InstallSlot::CatchAll { entity_default } => mgr.annotate_entity_catchall(
+            entity_type.to_owned(),
+            hook_name.to_owned(),
+            Arc::new(handler),
+            plugin_config,
+            entity_default,
+        ),
+    };
     if replaced {
         // A handler already stood at these coordinates and has just been
         // dropped. Nothing in the table records where it came from, so saying
@@ -1911,6 +2021,23 @@ fn warn_unreferenced_plugin_overrides(route: &CompiledRoute) {
     }
 }
 
+/// Refuse a `delegate(...)` step whose keys or values would fail on every
+/// request, so a misspelled key fails the load instead of being dropped.
+fn validate_delegate_steps(location: &str, route: &CompiledRoute) -> Result<(), VisitorError> {
+    let mut first_error = None;
+    let mut visit = |effect: &Effect| {
+        if let Effect::Delegate(step) = effect
+            && first_error.is_none()
+            && let Err(e) = crate::delegation_invoker::validate_delegate_step(step)
+        {
+            first_error = Some(format!("{location}: {}: {e}", step.source));
+        }
+    };
+    walk_effects(&route.pre_invocation, &mut visit);
+    walk_effects(&route.post_invocation, &mut visit);
+    first_error.map_or(Ok(()), |e| Err(e.into()))
+}
+
 /// Refuse an override that drops a secret grant where the drop cannot apply.
 ///
 /// Identity and rate-limit plugins run outside the route's dispatch plan, as
@@ -1954,6 +2081,48 @@ fn validate_secret_narrowing(
                  on this route will fail",
             );
         }
+    }
+    Ok(())
+}
+
+/// Refuse a route `plugins:` override that grants a framework-only capability,
+/// whose `config` or `on_error` the plugin's factory would refuse, or with an
+/// unknown `on_error`. An
+/// `on_error`-only override runs the shared instance without a factory call,
+/// so without this it could set a value the plugin's own entry may not.
+fn validate_plugin_overrides(
+    location: &str,
+    route: &CompiledRoute,
+    engine: &PolicyEngine,
+) -> Result<(), VisitorError> {
+    let mut names: Vec<&String> = route.plugin_overrides.keys().collect();
+    names.sort_unstable();
+    for name in names {
+        let Some(plugin_override) = route.plugin_overrides.get(name) else {
+            continue;
+        };
+        if let Some(cap) = plugin_override.capabilities.iter().flatten().find(|cap| {
+            cap.starts_with(praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX)
+        }) {
+            return Err(format!(
+                "{location}: the `plugins:` override of `{name}` grants `{cap}`; capabilities \
+                 starting with `{}` are granted only by the framework",
+                praxis_policy_core::extensions::FRAMEWORK_CAPABILITY_PREFIX
+            )
+            .into());
+        }
+        let on_error = match plugin_override.on_error.as_deref() {
+            None => None,
+            Some(value) => Some(crate::dispatch_plan::parse_on_error(value).ok_or_else(|| {
+                format!(
+                    "{location}: the `plugins:` override of `{name}` sets unknown `on_error: \
+                     {value}`; use `fail`, `ignore` or `disable`"
+                )
+            })?),
+        };
+        engine
+            .validate_route_override(name, plugin_override.config.as_ref(), on_error)
+            .map_err(|e| format!("{location}: the `plugins:` override of `{name}`: {e}"))?;
     }
     Ok(())
 }
@@ -2266,6 +2435,7 @@ mod tests {
     use praxis_policy_core::cmf::enums::Role;
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
     use praxis_policy_core::config::{HttpSelector, Pattern, StringOrList};
+    use praxis_policy_core::engine::VIOLATION_RESOURCE_DOT_SEGMENT;
     use praxis_policy_core::error::PluginViolation;
     use praxis_policy_core::extensions::{Extensions, HttpExtension, MetaExtension};
     use praxis_policy_core::factory::{PluginFactory, PluginInstance};
@@ -3280,6 +3450,89 @@ routes:
         );
     }
 
+    /// Whether a tool pre hook allows `name` in `scope`.
+    async fn scoped_tool_allows(mgr: &Arc<PolicyEngine>, name: &str, scope: &str) -> bool {
+        let ext = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(ENTITY_TOOL.to_owned()),
+                entity_name: Some(name.to_owned()),
+                scope: Some(scope.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(HOOK_CMF_TOOL_PRE_INVOKE, payload(), ext, None)
+            .await;
+        result.continue_processing
+    }
+
+    /// An unscoped exact name outranks a scoped list in `resolve_route`, so
+    /// authorization runs the exact route's body too, in either order.
+    #[tokio::test]
+    async fn a_scoped_list_route_does_not_outrank_an_unscoped_exact_route() {
+        let exact = "  - tool: delete_records\n    authorization:\n      \
+                     pre_invocation: [\"deny\"]\n";
+        let list = "  - tool: [delete_records, list_records]\n    meta:\n      \
+                    scope: tenant-a\n    authorization:\n      pre_invocation: [\"allow\"]\n";
+        for routes in [[exact, list], [list, exact]] {
+            let yaml = format!(
+                "engine_settings:\n  dispatch: policy\nroutes:\n{}{}",
+                routes[0], routes[1]
+            );
+            let parsed = praxis_policy_core::config::parse_config(&yaml).expect("parse");
+            let matched = praxis_policy_core::config::resolve_route(
+                &parsed,
+                praxis_policy_core::config::RouteQuery::named(ENTITY_TOOL, "delete_records")
+                    .with_scope(Some("tenant-a")),
+            )
+            .expect("a route matches");
+            assert!(
+                matched
+                    .route
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.scope.as_deref())
+                    .is_none(),
+                "the route matcher picks the unscoped exact route"
+            );
+
+            let mgr = engine_with(&yaml).await;
+            assert!(
+                !scoped_tool_allows(&mgr, "delete_records", "tenant-a").await,
+                "the exact route won, so its deny runs"
+            );
+            assert!(
+                scoped_tool_allows(&mgr, "list_records", "tenant-a").await,
+                "only the scoped list names list_records"
+            );
+        }
+    }
+
+    /// A scoped exact route wins its scope even when it declares nothing for
+    /// the hook: the unscoped route for the same name does not run in its place.
+    #[tokio::test]
+    async fn a_scoped_exact_route_replaces_the_unscoped_one_in_its_scope() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: export
+    authorization:
+      pre_invocation: ["deny"]
+  - tool: export
+    meta:
+      scope: tenant-a
+    authorization:
+      post_invocation: ["allow"]
+"#,
+        )
+        .await;
+        assert!(scoped_tool_allows(&mgr, "export", "tenant-a").await);
+        assert!(!scoped_tool_allows(&mgr, "export", "tenant-b").await);
+    }
+
     /// One `http:` route declaring both halves.
     const HTTP_ROUTE_BOTH_HALVES: &str = r#"
 engine_settings:
@@ -3903,5 +4156,564 @@ routes:
         );
         let err = load_with_strict_pdp(&group).expect_err("group");
         assert!(err.contains("groups.g: post_invocation"), "{err}");
+    }
+
+    fn named_request(entity_type: &str, name: &str) -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some(entity_type.to_owned()),
+                entity_name: Some(name.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// Whether the pre hook of `entity_type` allows a call to `name`.
+    async fn pre_allows(mgr: &Arc<PolicyEngine>, entity_type: &str, name: &str) -> bool {
+        let (hook, _) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(hook, payload(), named_request(entity_type, name), None)
+            .await;
+        result.continue_processing
+    }
+
+    const NAMED_ENTITIES: [&str; 4] = [
+        ENTITY_TOOL,
+        super::ENTITY_PROMPT,
+        super::ENTITY_RESOURCE,
+        super::ENTITY_LLM,
+    ];
+
+    /// `global` governs every request, so a name no route matches gets it too,
+    /// whether or not its entity type has routes.
+    #[tokio::test]
+    async fn an_unrouted_entity_call_runs_the_global_policy() {
+        for routes in ["", "routes:\n  - tool: known\n  - prompt: known\n"] {
+            let mgr = engine_with(&format!(
+                "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+                 pre_invocation:\n      - \"deny\"\n{routes}"
+            ))
+            .await;
+            for entity_type in NAMED_ENTITIES {
+                assert!(
+                    !pre_allows(&mgr, entity_type, "delete_records").await,
+                    "an unrouted {entity_type} must run global (routes: {routes:?})"
+                );
+            }
+        }
+    }
+
+    /// An unrouted name stacks its own entity default and no other.
+    #[tokio::test]
+    async fn an_unrouted_entity_call_runs_its_own_entity_default() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    tool:
+      authorization:
+        pre_invocation:
+          - "deny"
+routes:
+  - prompt: known
+"#,
+        )
+        .await;
+        assert!(!pre_allows(&mgr, ENTITY_TOOL, "delete_records").await);
+        assert!(pre_allows(&mgr, super::ENTITY_PROMPT, "other").await);
+    }
+
+    /// An explicit `<entity>: "*"` route outranks the implicit catch-all,
+    /// which still covers the entity types the route does not name.
+    #[tokio::test]
+    async fn an_explicit_wildcard_route_outranks_the_entity_catchall() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation:
+      - "http.method == 'PATCH': deny"
+routes:
+  - tool: "*"
+    authorization:
+      pre_invocation:
+        - "deny"
+"#,
+        )
+        .await;
+        assert!(
+            !pre_allows(&mgr, ENTITY_TOOL, "anything").await,
+            "the explicit route governs every tool"
+        );
+        assert!(
+            pre_allows(&mgr, super::ENTITY_PROMPT, "anything").await,
+            "global alone governs an unrouted prompt"
+        );
+    }
+
+    /// The catch-all re-applies `global`, so it must not change how a host
+    /// reads the dispatch shape: a global-only policy still wires no entity hook.
+    #[tokio::test]
+    async fn the_entity_catchall_is_not_reported_as_a_wired_hook() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation:
+      - "deny"
+"#,
+        )
+        .await;
+        assert!(mgr.has_hooks_for(HOOK_HTTP_REQUEST));
+        assert!(!mgr.has_hooks_for(HOOK_CMF_TOOL_PRE_INVOKE));
+        assert!(!mgr.has_hooks_for(super::HOOK_CMF_LLM_INPUT));
+        assert!(!pre_allows(&mgr, ENTITY_TOOL, "anything").await);
+    }
+
+    /// Whether the post hook of `entity_type` lets the response to `name` through.
+    async fn post_allows(mgr: &Arc<PolicyEngine>, entity_type: &str, name: &str) -> bool {
+        let (_, hook) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(hook, payload(), named_request(entity_type, name), None)
+            .await;
+        result.continue_processing
+    }
+
+    /// A host that buffers a response only where a hook is wired must learn
+    /// that an unrouted name's catch-all has response steps.
+    #[tokio::test]
+    async fn an_unrouted_entity_reports_its_catchall_response_steps() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    tool:
+      authorization:
+        post_invocation:
+          - "deny"
+routes:
+  - prompt: known
+"#,
+        )
+        .await;
+        assert!(
+            mgr.has_hooks_for(super::HOOK_CMF_TOOL_POST_INVOKE),
+            "the tool default runs nowhere else, so its hook is wired"
+        );
+        assert!(mgr.has_entity_catchall_for(super::HOOK_CMF_TOOL_POST_INVOKE));
+        assert!(!mgr.has_entity_catchall_for(HOOK_CMF_TOOL_PRE_INVOKE));
+        assert!(!mgr.has_entity_catchall_for(super::HOOK_CMF_PROMPT_POST_INVOKE));
+        assert!(
+            !post_allows(&mgr, ENTITY_TOOL, "delete_records").await,
+            "the response of an unrouted tool runs its entity default"
+        );
+        assert!(post_allows(&mgr, super::ENTITY_PROMPT, "known").await);
+    }
+
+    /// An entity default runs only through its entity's hooks, so a host that
+    /// dispatches from `has_hooks_for` alone must see them wired, whatever
+    /// routes the other entity types have. Every hook of that entity counts,
+    /// as for a `<entity>: "*"` route; another entity's `global`-only
+    /// catch-all does not.
+    #[tokio::test]
+    async fn an_entity_default_is_reported_as_a_wired_hook() {
+        let policy = "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+                      pre_invocation:\n      - \"http.method == 'PATCH': deny\"\n  defaults:\n    \
+                      tool:\n      authorization:\n        pre_invocation:\n          - \"deny\"\n    \
+                      llm:\n      authorization:\n        post_invocation:\n          - \"deny\"\n";
+        for routes in [
+            "",
+            "routes:\n  - llm: known\n",
+            "routes:\n  - prompt: known\n",
+        ] {
+            let mgr = engine_with(&format!("{policy}{routes}")).await;
+            for wired in [
+                HOOK_CMF_TOOL_PRE_INVOKE,
+                super::HOOK_CMF_LLM_INPUT,
+                super::HOOK_CMF_LLM_OUTPUT,
+            ] {
+                assert!(mgr.has_hooks_for(wired), "{wired} (routes: {routes:?})");
+            }
+            for unwired in [
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                super::HOOK_CMF_RESOURCE_PRE_FETCH,
+            ] {
+                assert!(
+                    !mgr.has_hooks_for(unwired),
+                    "{unwired} (routes: {routes:?})"
+                );
+            }
+            assert!(
+                !pre_allows(&mgr, ENTITY_TOOL, "unrouted").await,
+                "{routes:?}"
+            );
+            assert!(
+                !post_allows(&mgr, super::ENTITY_LLM, "unrouted").await,
+                "{routes:?}"
+            );
+        }
+    }
+
+    /// A `global` layer that cannot apply to an entity type with no routes
+    /// still loads, and a call of that type is denied rather than run with no
+    /// policy. The types the layer fits keep running it.
+    #[tokio::test]
+    async fn an_entity_type_global_cannot_apply_to_is_refused() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    post_invocation:
+      - "result.ssn == 'x': deny"
+routes:
+  - tool: known
+"#,
+        )
+        .await;
+        assert!(
+            post_allows(&mgr, ENTITY_TOOL, "unrouted").await,
+            "a tool result may hold `ssn`"
+        );
+        for hook in [
+            super::HOOK_CMF_RESOURCE_PRE_FETCH,
+            super::HOOK_CMF_RESOURCE_POST_FETCH,
+        ] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    hook,
+                    payload(),
+                    named_request(super::ENTITY_RESOURCE, "file:///srv/readme"),
+                    None,
+                )
+                .await;
+            assert!(
+                !result.continue_processing,
+                "{hook}: an unrouted resource is refused"
+            );
+            let violation = result.violation.expect("a refusal carries a violation");
+            assert_eq!(
+                violation.code,
+                super::VIOLATION_ENTITY_POLICY_UNAVAILABLE,
+                "{hook}"
+            );
+            assert!(mgr.has_entity_catchall_for(hook), "{hook}");
+        }
+        assert!(
+            !mgr.has_hooks_for(super::HOOK_CMF_RESOURCE_PRE_FETCH),
+            "`global` alone still leaves the dispatch shape to the routes"
+        );
+    }
+
+    /// `global` response steps reach every entity family's catch-all, and an
+    /// authorization-only `global` gives a host no response to judge.
+    #[tokio::test]
+    async fn global_response_steps_reach_every_entity_catchall() {
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+             post_invocation:\n      - \"deny\"\n",
+        )
+        .await;
+        assert!(mgr.has_hooks_for(HOOK_HTTP_RESPONSE));
+        for entity_type in NAMED_ENTITIES {
+            let (pre, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+            assert!(!mgr.has_hooks_for(post), "{post} stays unwired");
+            assert!(mgr.has_entity_catchall_for(post), "{post}");
+            assert!(!mgr.has_entity_catchall_for(pre), "{pre}");
+            assert!(!post_allows(&mgr, entity_type, "anything").await, "{post}");
+        }
+
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nglobal:\n  authorization:\n    \
+             pre_invocation:\n      - \"deny\"\n",
+        )
+        .await;
+        for entity_type in NAMED_ENTITIES {
+            let (pre, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+            assert!(mgr.has_entity_catchall_for(pre), "{pre}");
+            assert!(!mgr.has_entity_catchall_for(post), "{post}");
+        }
+    }
+
+    /// `*` crosses `/`, so a broad resource glob also matches a URI that
+    /// climbs out of its subtree. A backend that resolves dot segments would
+    /// serve the deeper file under the broader route's policy.
+    #[tokio::test]
+    async fn a_resource_uri_with_dot_segments_is_denied_before_a_glob_matches() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - resource: "file:///srv/public/secret/*"
+    authorization:
+      pre_invocation:
+        - "deny"
+  - resource: "file:///srv/public/*"
+  - resource: "*"
+    authorization:
+      pre_invocation:
+        - "deny"
+"#,
+        )
+        .await;
+        let resource = super::ENTITY_RESOURCE;
+        assert!(!pre_allows(&mgr, resource, "file:///srv/public/secret/key").await);
+        assert!(!pre_allows(&mgr, resource, "file:///etc/passwd").await);
+        for allowed in [
+            "file:///srv/public/readme",
+            "file:///srv/public/v1.2/..notes",
+            "file:///srv/public/a%2Fb",
+        ] {
+            assert!(pre_allows(&mgr, resource, allowed).await, "{allowed}");
+        }
+        for uri in [
+            "file:///srv/public/x/../secret/key",
+            "file:///srv/public/x/%2e%2e/secret/key",
+            "file:///srv/public/x/.%2E/secret/key",
+            "file:///srv/public/./secret/key",
+            "file:///srv/public/../../etc/passwd",
+            "file:///srv/public/x/..",
+            "file:///srv/public/x\\..\\secret\\key",
+        ] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    super::HOOK_CMF_RESOURCE_PRE_FETCH,
+                    payload(),
+                    named_request(resource, uri),
+                    None,
+                )
+                .await;
+            assert!(!result.continue_processing, "{uri} must deny");
+            let violation = result.violation.expect("a denial carries a violation");
+            assert_eq!(violation.code, VIOLATION_RESOURCE_DOT_SEGMENT, "{uri}");
+        }
+    }
+
+    /// A route with only an `assertions:` contract leaves the hook nothing to
+    /// run, so the engine returns before route filtering. The name is refused
+    /// there too, or the contract would resolve from the route it climbs out of.
+    #[tokio::test]
+    async fn a_resource_dot_segment_is_denied_when_only_a_contract_applies() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - resource: "file:///srv/public/*"
+    assertions:
+      request:
+        headers:
+          - name: x-public-reader
+            from: subject.id
+"#,
+        )
+        .await;
+        let resource = super::ENTITY_RESOURCE;
+        assert!(pre_allows(&mgr, resource, "file:///srv/public/readme").await);
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_RESOURCE_PRE_FETCH,
+                payload(),
+                named_request(resource, "file:///srv/public/..?x"),
+                None,
+            )
+            .await;
+        assert!(!result.continue_processing, "a dot segment must deny");
+        let violation = result.violation.expect("a denial carries a violation");
+        assert_eq!(violation.code, VIOLATION_RESOURCE_DOT_SEGMENT);
+    }
+
+    /// Without a `resource:` route every resource name runs `global`, so a dot
+    /// segment selects nothing and is not refused.
+    #[tokio::test]
+    async fn a_resource_dot_segment_is_not_refused_without_a_resource_route() {
+        let mgr =
+            engine_with("engine_settings:\n  dispatch: policy\nroutes:\n  - tool: known\n").await;
+        assert!(pre_allows(&mgr, super::ENTITY_RESOURCE, "file:///srv/x/../y").await);
+    }
+
+    async fn pay_allows(mgr: &Arc<PolicyEngine>, order: &str) -> bool {
+        let order: serde_json::Value = serde_json::from_str(order).expect("order JSON");
+        let call = MessagePayload {
+            message: Message::with_content(
+                Role::User,
+                vec![praxis_policy_core::cmf::ContentPart::ToolCall {
+                    content: praxis_policy_core::cmf::ToolCall {
+                        tool_call_id: "tc".to_owned(),
+                        name: "pay".to_owned(),
+                        arguments: [("order".to_owned(), order)].into_iter().collect(),
+                        namespace: None,
+                    },
+                }],
+            ),
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>(HOOK_CMF_TOOL_PRE_INVOKE, call, tool_request("pay"), None)
+            .await;
+        result.continue_processing
+    }
+
+    #[tokio::test]
+    async fn a_dotted_argument_key_cannot_shadow_a_nested_argument() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: pay
+    authorization:
+      pre_invocation:
+        - "args.order.payment.amount > 10000: deny"
+"#,
+        )
+        .await;
+        assert!(
+            !pay_allows(&mgr, r#"{"payment":{"amount":1000000}}"#).await,
+            "the nested amount alone must be denied"
+        );
+        for order in [
+            r#"{"payment":{"amount":1000000},"payment.amount":5}"#,
+            r#"{"payment.amount":5,"payment":{"amount":1000000}}"#,
+        ] {
+            assert!(
+                !pay_allows(&mgr, order).await,
+                "a colliding dotted key must not skip the deny: {order}"
+            );
+        }
+        assert!(
+            pay_allows(&mgr, r#"{"payment.amount":5}"#).await,
+            "a dotted key that collides with nothing stays allowed"
+        );
+        assert!(
+            !pay_allows(&mgr, r#"{"payment.amount":1000000}"#).await,
+            "a lone dotted key is still read at its dotted path"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dotted_result_key_cannot_shadow_a_nested_result() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: lookup
+    authorization:
+      post_invocation:
+        - "result.a.b == 'secret': deny"
+"#,
+        )
+        .await;
+        let respond = |content: &str| {
+            let content: serde_json::Value = serde_json::from_str(content).expect("result JSON");
+            MessagePayload {
+                message: Message::with_content(
+                    Role::Assistant,
+                    vec![praxis_policy_core::cmf::ContentPart::ToolResult {
+                        content: praxis_policy_core::cmf::ToolResult {
+                            tool_call_id: "tc".to_owned(),
+                            tool_name: "lookup".to_owned(),
+                            content,
+                            is_error: false,
+                        },
+                    }],
+                ),
+            }
+        };
+        let (plain, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                respond(r#"{"a":{"b":"secret"}}"#),
+                tool_request("lookup"),
+                None,
+            )
+            .await;
+        assert!(
+            !plain.continue_processing,
+            "the nested value alone must be denied"
+        );
+        let (shadowed, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                respond(r#"{"a":{"b":"secret"},"a.b":"decoy"}"#),
+                tool_request("lookup"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            shadowed.violation.map(|v| v.code),
+            Some("result.ambiguous_key".to_owned()),
+            "a colliding dotted result key must deny the response"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redacted_result_field_cannot_hide_under_a_dotted_name() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: lookup
+    result:
+      user.ssn: "redact"
+"#,
+        )
+        .await;
+        let respond = |content: &str| {
+            let content: serde_json::Value = serde_json::from_str(content).expect("result JSON");
+            MessagePayload {
+                message: Message::with_content(
+                    Role::Assistant,
+                    vec![praxis_policy_core::cmf::ContentPart::ToolResult {
+                        content: praxis_policy_core::cmf::ToolResult {
+                            tool_call_id: "tc".to_owned(),
+                            tool_name: "lookup".to_owned(),
+                            content,
+                            is_error: false,
+                        },
+                    }],
+                ),
+            }
+        };
+        let (dotted, _bg) = mgr
+            .invoke_named::<CmfHook>(
+                super::HOOK_CMF_TOOL_POST_INVOKE,
+                respond(r#"{"user.ssn":"123-45-6789"}"#),
+                tool_request("lookup"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            dotted.violation.map(|v| v.code),
+            Some(praxis_policy_apl_core::RESULT_DOTTED_FIELD_CODE.to_owned()),
+            "a dotted spelling of a redacted field must deny the response"
+        );
+        for content in [r#"{"user":{"ssn":"123-45-6789"}}"#, r#"{"report.pdf":1}"#] {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(
+                    super::HOOK_CMF_TOOL_POST_INVOKE,
+                    respond(content),
+                    tool_request("lookup"),
+                    None,
+                )
+                .await;
+            assert!(
+                result.continue_processing,
+                "{content} passes: {:?}",
+                result.violation
+            );
+        }
     }
 }

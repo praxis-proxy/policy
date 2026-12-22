@@ -23,8 +23,8 @@ rust-version.workspace = true
 ignored = ["serde"]
 
 [lib]
-# Plain rlib; APL is consumed by other workspace crates (praxis-policy-apl-cmf, praxis-policy-apl-runtime)
-# and does not need cdylib for FFI.
+# Plain rlib; APL is consumed by other workspace crates (praxis-policy-apl-cmf,
+# praxis-policy-apl-runtime).
 
 [dependencies]
 serde = { workspace = true }

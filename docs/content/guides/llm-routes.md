@@ -64,7 +64,7 @@ on `cmf.llm_output`.
 | `llm.input.temperature`, `llm.input.top_p` | Float | sampling parameters |
 | `llm.input.stream` | Bool | whether the response is streamed |
 | `llm.input.instructions_digest` | String | `sha256-v1:` digest of ordered system and developer instruction records |
-| `agent.input`, `agent.session_id`, `agent.conversation_id`, `agent.agent_id`, `agent.parent_agent_id` | String | `AgentExtension` |
+| `agent.input`, `agent.session_id`, `agent.asserted_session_id`, `agent.conversation_id`, `agent.agent_id`, `agent.parent_agent_id` | String | `AgentExtension` |
 | `agent.turn` | Int | position in the conversation, from 0 |
 | `agent.conversation.summary` | String | `AgentExtension.conversation` |
 | `agent.conversation.topics` | StringSet | always present when a conversation is |
@@ -241,6 +241,7 @@ are written only when the host reports that count, so the last rule does not
 fire for a provider that reports no reasoning tokens.
 
 A model outside `gpt-4*` matches no route here, so none of this applies to it.
+It still runs `global` and `global.defaults.llm`, as every route does.
 `visitor_e2e` runs this block against the engine, so it is kept working.
 
 ## Next

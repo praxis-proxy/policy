@@ -498,6 +498,9 @@ impl<'a> MessageView<'a> {
                 if let Some(ref sid) = agent.session_id {
                     agent_map.insert(FIELD_SESSION_ID.into(), serde_json::json!(sid));
                 }
+                if let Some(ref sid) = agent.asserted_session_id {
+                    agent_map.insert(FIELD_ASSERTED_SESSION_ID.into(), serde_json::json!(sid));
+                }
                 if let Some(ref cid) = agent.conversation_id {
                     agent_map.insert(FIELD_CONVERSATION_ID.into(), serde_json::json!(cid));
                 }
@@ -901,6 +904,7 @@ mod tests {
             })),
             agent: Some(Arc::new(AgentExtension {
                 session_id: Some("sess-001".into()),
+                asserted_session_id: Some("asserted-001".into()),
                 agent_id: Some("agent-x".into()),
                 ..Default::default()
             })),
@@ -945,6 +949,7 @@ mod tests {
 
         // Agent context visible
         assert_eq!(extensions["agent"]["session_id"], "sess-001");
+        assert_eq!(extensions["agent"]["asserted_session_id"], "asserted-001");
         assert_eq!(extensions["agent"]["agent_id"], "agent-x");
 
         // Meta visible
@@ -1534,8 +1539,10 @@ mod tests {
             // Listed rather than filled by `..Default::default()` so that adding
             // a subject field breaks this test, which is the prompt to decide
             // whether a policy should be able to see it. `claims` deliberately
-            // is not projected: it holds raw token claims.
+            // is not projected: it holds raw token claims. Nor is `session_id`:
+            // it keys session state, which a policy reads through labels.
             claims: std::collections::HashMap::new(),
+            session_id: Some("kc-login-1".into()),
             key_binding: Some(crate::extensions::KeyBinding {
                 method: "dpop".into(),
                 thumbprint: "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I".into(),
@@ -1611,6 +1618,10 @@ mod tests {
                 "thumbprint": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
             }),
             "a verified key binding is projected with the subject"
+        );
+        assert!(
+            sub.get("session_id").is_none(),
+            "the session id keys session state and is not projected"
         );
 
         // The three subject collections are sorted on the way out, so a policy

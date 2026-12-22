@@ -418,11 +418,31 @@ impl Extensions {
         // DelegationPluginInvoker) legitimately write
         // `delegated_tokens.*` via the shared Mutex during route
         // evaluation, producing a new Arc by the time the synthetic
-        // handler returns. Per-plugin write authority is enforced at
-        // the capability layer (`write_delegated_tokens` /
-        // `write_inbound_credentials`), not at this pointer-equality
-        // gate. Until cap-tier-aware merge lands, treat raw_credentials
-        // as merge-able like `security` and `delegation`.
+        // handler returns. `merge_raw_credentials` keeps the fields a
+        // plugin may not change.
+    }
+
+    /// Set `security.session`. The executor calls this only for a framework
+    /// handler that holds `CAP_FRAMEWORK_PUBLISH_SESSION`; `merge_security`
+    /// never takes the field from a returned slot.
+    pub(crate) fn publish_session(&mut self, session: super::ResolvedSession) {
+        let mut security = self.security.as_deref().cloned().unwrap_or_default();
+        security.session = Some(session);
+        self.security = Some(Arc::new(security));
+    }
+
+    /// Drop any `security.session` the caller supplied, so the field only
+    /// ever holds what this engine resolved. Copies the slot only when a
+    /// session is present.
+    pub(crate) fn without_session(mut self) -> Self {
+        if let Some(security) = self.security.as_ref()
+            && security.session.is_some()
+        {
+            let mut security = (**security).clone();
+            security.session = None;
+            self.security = Some(Arc::new(security));
+        }
+        self
     }
 
     /// Whether `modified` may write the `candidate_constraint` slot, given
@@ -453,6 +473,27 @@ impl Extensions {
     ) -> bool {
         may_narrow
             || modified.credential_constraint.as_ref() == self.credential_constraint.as_deref()
+    }
+
+    /// Whether `modified` adds no delegated token key, or comes from the
+    /// framework's delegation path that may add one. Returning keys already
+    /// present is an echo, not an addition.
+    pub(crate) fn delegated_tokens_write_ok(
+        &self,
+        modified: &OwnedExtensions,
+        may_add: bool,
+    ) -> bool {
+        if may_add {
+            return true;
+        }
+        let Some(returned) = modified.raw_credentials.as_deref() else {
+            return true;
+        };
+        let canonical = self.raw_credentials.as_deref();
+        returned
+            .delegated_tokens
+            .keys()
+            .all(|key| canonical.is_some_and(|raw| raw.delegated_tokens.contains_key(key)))
     }
 
     /// Narrow the credential set by what the policy handler returned. The
@@ -501,18 +542,38 @@ impl Extensions {
         // only slot in that position, which is why it must not be able to drag
         // a gated slot along with it.
         self.custom = owned.custom.map(Arc::new);
-        // `raw_credentials` is shared by Arc in `OwnedExtensions` —
-        // plugins don't mutate it directly. But framework orchestrators
-        // (praxis-policy-apl-runtime's DelegationPluginInvoker) DO write delegated_tokens
-        // / inbound_tokens through the shared `Arc<Mutex<Extensions>>`
-        // before the synthetic handler returns. We must propagate
-        // those writes back so callers of `invoke_named` see the
-        // minted tokens in `PipelineResult.modified_extensions`.
-        // Without this, `delegate(...)` steps silently lose their
-        // results at the executor merge boundary.
-        if owned.raw_credentials.is_some() {
-            self.raw_credentials = owned.raw_credentials;
+        self.merge_raw_credentials(owned.raw_credentials);
+    }
+
+    /// Merge the `raw_credentials` slot: add minted tokens, keep the rest.
+    ///
+    /// A `delegate(...)` step writes minted tokens and `delegation_unmet`
+    /// into the APL route handler's view, and they must reach the caller of
+    /// `invoke_named`. That view is capability-filtered, so a field the
+    /// plugin could not read is empty in it. A whole-slot swap would drop the
+    /// caller's inbound credentials the host needs to strip, so:
+    ///
+    /// - `inbound_tokens` always keep their canonical value;
+    /// - `delegated_tokens` only gain entries; an existing key keeps its token;
+    /// - `delegation_unmet` can be set but never cleared.
+    fn merge_raw_credentials(&mut self, owned: Option<Arc<RawCredentialsExtension>>) {
+        let Some(owned) = owned else { return };
+        if self
+            .raw_credentials
+            .as_ref()
+            .is_some_and(|canonical| Arc::ptr_eq(canonical, &owned))
+        {
+            return;
         }
+        let mut merged = self.raw_credentials.as_deref().cloned().unwrap_or_default();
+        for (key, token) in &owned.delegated_tokens {
+            merged
+                .delegated_tokens
+                .entry(key.clone())
+                .or_insert_with(|| token.clone());
+        }
+        merged.delegation_unmet |= owned.delegation_unmet;
+        self.raw_credentials = Some(Arc::new(merged));
     }
 
     /// Merge the guarded `http` slot — header maps and the request line.
@@ -573,10 +634,12 @@ impl Extensions {
     ///
     /// Every other field on the slot is Immutable in the tier model with
     /// `write_cap: None` — `subject`, `auth_method`, `client`, `caller_workload`,
-    /// `this_workload`, `classification`, `objects`, `data`. A labels token does
-    /// not reach them, so they are preserved from canonical state. Without this,
-    /// `append_labels` alone would let a plugin rewrite the authenticated
-    /// subject and the auth method it was authenticated by.
+    /// `this_workload`, `classification`, `objects`, `data`, `session`. The
+    /// executor publishes `session` separately, for the framework handler
+    /// only. A labels token does not reach them, so they are preserved from
+    /// canonical state. Without this, `append_labels` alone would let a plugin
+    /// rewrite the authenticated subject and the auth method it was
+    /// authenticated by.
     fn merge_security(&mut self, owned: Option<SecurityExtension>, token: Option<&WriteToken>) {
         let Some(owned) = owned else { return };
         if token.is_none() {
@@ -711,10 +774,8 @@ pub struct OwnedExtensions {
     pub meta: Option<Arc<MetaExtension>>,
     /// Externally acquired policy facts.
     pub metadata: Option<Arc<MetadataExtension>>,
-    /// Raw credentials are shared by Arc here too — write tokens for
-    /// `inbound_tokens` and `delegated_tokens` mutation paths land with
-    /// the `IdentityResolve` and `TokenDelegate` hooks. Until
-    /// then, no plugin writes through `OwnedExtensions.raw_credentials`.
+    /// Raw credentials, shared by Arc. A merge takes only new
+    /// `delegated_tokens` entries and a set `delegation_unmet` from here.
     pub raw_credentials: Option<Arc<RawCredentialsExtension>>,
 
     // Mutable/monotonic/guarded — owned, modifiable
@@ -1453,6 +1514,135 @@ mod tests {
             "a label the plugin could not see must survive the merge"
         );
         assert!(merged_sec.has_label("HR"));
+    }
+
+    fn raw_credentials_fixture() -> RawCredentialsExtension {
+        use crate::extensions::raw_credentials::{
+            Credential, DelegationKey, DelegationMode, RawDelegatedToken, RawInboundToken,
+            TokenKind, TokenRole,
+        };
+        let mut raw = RawCredentialsExtension::default();
+        raw.inbound_tokens.insert(
+            TokenRole::User,
+            RawInboundToken::new(
+                "caller-jwt",
+                Credential::Header {
+                    name: "Authorization".into(),
+                },
+                TokenKind::Jwt,
+            ),
+        );
+        raw.delegated_tokens.insert(
+            DelegationKey::new(DelegationMode::OnBehalfOfUser, "api", Vec::new()),
+            RawDelegatedToken::new(
+                "minted",
+                "Authorization",
+                "api",
+                Vec::new(),
+                chrono::Utc::now(),
+            ),
+        );
+        raw
+    }
+
+    fn caller_jwt(ext: &Extensions) -> Option<&str> {
+        ext.raw_credentials
+            .as_ref()
+            .and_then(|raw| {
+                raw.inbound_tokens
+                    .get(&crate::extensions::raw_credentials::TokenRole::User)
+            })
+            .map(|token| token.token.as_str())
+    }
+
+    #[test]
+    fn raw_credentials_merge_keeps_what_a_filtered_view_hid() {
+        // A filtered view without read_inbound_credentials carries no
+        // inbound tokens; a delegate step then adds a token and the
+        // unmet flag. The merge takes both and keeps the caller's JWT.
+        use crate::extensions::raw_credentials::{
+            DelegationKey, DelegationMode, RawDelegatedToken,
+        };
+        let mut ext = Extensions {
+            raw_credentials: Some(Arc::new(raw_credentials_fixture())),
+            ..Default::default()
+        };
+        let mut view = RawCredentialsExtension::default();
+        view.delegated_tokens.insert(
+            DelegationKey::new(DelegationMode::OnBehalfOfUser, "other-api", Vec::new()),
+            RawDelegatedToken::new(
+                "fresh",
+                "Authorization",
+                "other-api",
+                Vec::new(),
+                chrono::Utc::now(),
+            ),
+        );
+        view.delegation_unmet = true;
+        let mut owned = ext.cow_copy();
+        owned.raw_credentials = Some(Arc::new(view));
+
+        ext.merge_owned(owned);
+
+        assert_eq!(caller_jwt(&ext), Some("caller-jwt"));
+        let raw = ext.raw_credentials.as_ref().unwrap();
+        assert_eq!(raw.delegated_tokens.len(), 2, "the new token is added");
+        assert!(raw.delegation_unmet);
+    }
+
+    #[test]
+    fn raw_credentials_merge_cannot_clear_or_replace_host_credentials() {
+        use crate::extensions::raw_credentials::{
+            Credential, RawInboundToken, TokenKind, TokenRole,
+        };
+        let mut canonical = raw_credentials_fixture();
+        canonical.delegation_unmet = true;
+        let mut ext = Extensions {
+            raw_credentials: Some(Arc::new(canonical)),
+            ..Default::default()
+        };
+        // A returned slot that swaps the inbound token, rewrites the minted
+        // one under its key, and clears the unmet flag.
+        let mut forged = raw_credentials_fixture();
+        forged.inbound_tokens.insert(
+            TokenRole::User,
+            RawInboundToken::new(
+                "forged-jwt",
+                Credential::Header {
+                    name: "Authorization".into(),
+                },
+                TokenKind::Jwt,
+            ),
+        );
+        for token in forged.delegated_tokens.values_mut() {
+            *token = crate::extensions::raw_credentials::RawDelegatedToken::new(
+                "forged",
+                "Authorization",
+                "api",
+                Vec::new(),
+                chrono::Utc::now(),
+            );
+        }
+        forged.delegation_unmet = false;
+        let mut owned = ext.cow_copy();
+        owned.raw_credentials = Some(Arc::new(forged));
+        ext.merge_owned(owned);
+
+        // An empty slot must not clear anything either.
+        let mut owned = ext.cow_copy();
+        owned.raw_credentials = Some(Arc::new(RawCredentialsExtension::default()));
+        ext.merge_owned(owned);
+
+        assert_eq!(caller_jwt(&ext), Some("caller-jwt"));
+        let raw = ext.raw_credentials.as_ref().unwrap();
+        assert_eq!(raw.delegated_tokens.len(), 1);
+        assert!(
+            raw.delegated_tokens
+                .values()
+                .all(|token| token.token.as_str() == "minted"),
+            "an existing minted token keeps its value"
+        );
+        assert!(raw.delegation_unmet, "the unmet flag is never cleared");
     }
 
     #[test]

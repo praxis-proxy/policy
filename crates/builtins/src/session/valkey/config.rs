@@ -255,6 +255,14 @@ impl ValkeyConfig {
         // once. This store carries session taint, so the visible effect of an
         // absurd TTL would be taint quietly failing to persist between
         // requests, which is a downgrade rather than an outage.
+        // `EXPIRE` with a TTL of 0 deletes the key at once, so no label would
+        // outlive the request that set it.
+        if self.ttl_seconds == Some(0) {
+            return Err(BuildError::Config(
+                "ttl_seconds must be an integer of at least 1".to_owned(),
+            ));
+        }
+
         if let Some(ttl) = self.ttl_seconds
             && i64::try_from(ttl).is_err()
         {
@@ -424,6 +432,18 @@ mod tests {
             msg.contains("ttl_seconds"),
             "error should name the offending field: {msg}"
         );
+    }
+
+    #[test]
+    fn a_zero_ttl_seconds_is_rejected() {
+        let err = parse("kind: valkey\nendpoint: localhost:6379\nttl_seconds: 0\n").unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("ttl_seconds must be an integer of at least 1"),
+            "a zero TTL would delete the session key on every append: {msg}"
+        );
+        let cfg = parse("kind: valkey\nendpoint: localhost:6379\nttl_seconds: 1\n").unwrap();
+        assert_eq!(cfg.ttl_seconds, Some(1));
     }
 
     #[test]

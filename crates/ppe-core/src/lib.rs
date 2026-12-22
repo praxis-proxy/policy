@@ -3,7 +3,7 @@
 
 // PPE Core library root.
 //
-// Pure Rust plugin runtime with no FFI, WASM, or PyO3 dependencies.
+// Pure Rust plugin runtime.
 // Provides the PolicyEngine, 5-phase executor, hook registry,
 // unified config parser, and all core types.
 //
@@ -32,9 +32,9 @@
 
 //! The plugin runtime: engine, executor, hook registry, and config parser.
 //!
-//! Pure Rust with no FFI, WASM, or Python bindings. Plugins register against
-//! named hooks and the executor dispatches them in five phases, reading every
-//! scheduling decision from trusted config rather than from the plugin.
+//! Pure Rust plugin runtime. Plugins register against named hooks and the
+//! executor dispatches them in five phases, reading every scheduling decision
+//! from trusted config rather than from the plugin.
 
 #[cfg(all(feature = "crypto-rustcrypto", feature = "fips"))]
 compile_error!("select one Policy crypto backend: crypto-rustcrypto or fips");
@@ -118,6 +118,8 @@ pub mod prelude;
 pub mod ratelimit_hook;
 /// Plugin instance and hook registries.
 pub mod registry;
+/// Refusing a resource name whose path climbs out of a route's subtree.
+mod resource_uri;
 /// The revocation hook: checkers report revoked identities and vouch for
 /// the ones they verified.
 pub mod revocation;

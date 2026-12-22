@@ -354,6 +354,7 @@ mod tests {
                 teams: HashSet::from(["compliance".to_owned()]),
                 claims: HashMap::from([("iss".to_owned(), serde_json::json!("auth.corp"))]),
                 key_binding: None,
+                session_id: None,
             }),
             this_workload: Some(WorkloadIdentity {
                 spiffe_id: Some("spiffe://corp.com/hr-tool".into()),

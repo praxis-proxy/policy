@@ -92,6 +92,7 @@ fn fully_populated() -> Extensions {
             teams: HashSet::from(["eng".to_owned()]),
             claims: HashMap::from([("tenant".to_owned(), serde_json::json!("acme"))]),
             key_binding: Some(binding()),
+            session_id: None,
         }),
         client: Some(ClientExtension {
             client_id: "app".to_owned(),
@@ -111,6 +112,8 @@ fn fully_populated() -> Extensions {
         // Host-only by design, asserted in `extensions_bridge`.
         objects: HashMap::new(),
         data: HashMap::new(),
+        // Audit metadata, not a policy attribute.
+        session: None,
     };
     let delegation = DelegationExtension {
         // Per-hop state stays on the typed chain and reaches no key.
@@ -134,6 +137,7 @@ fn fully_populated() -> Extensions {
     let agent = AgentExtension {
         input: Some("hi".to_owned()),
         session_id: Some("sess".to_owned()),
+        asserted_session_id: Some("asserted".to_owned()),
         conversation_id: Some("conv".to_owned()),
         turn: Some(3),
         agent_id: Some("ag".to_owned()),
