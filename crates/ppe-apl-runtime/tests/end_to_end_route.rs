@@ -1235,6 +1235,7 @@ async fn resolved_session(mgr: &PolicyEngine, mut ext: Extensions) -> Option<Res
     let (result, _bg) = mgr
         .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
         .await;
+    assert!(result.continue_processing, "the tagger route allows");
     result
         .modified_extensions
         .and_then(|ext| ext.security.as_ref()?.session.clone())
@@ -1256,7 +1257,16 @@ fn credential_ext(subject_id: &str, session_id: &str) -> Extensions {
     }
 }
 
-/// A subject and nothing else, so the session is identity-derived (tier 2).
+/// A subject and an asserted session id, so the session is asserted (tier 2).
+fn asserted_ext(subject_id: &str, asserted: &str) -> Extensions {
+    let mut ext = identity_ext(subject_id);
+    let mut agent = praxis_policy_core::extensions::AgentExtension::default();
+    agent.asserted_session_id = Some(asserted.into());
+    ext.agent = Some(Arc::new(agent));
+    ext
+}
+
+/// A subject and nothing else, so the session is identity-derived (tier 3).
 fn identity_ext(subject_id: &str) -> Extensions {
     let mut subject = praxis_policy_core::extensions::SubjectExtension::default();
     subject.id = Some(subject_id.into());
@@ -1285,6 +1295,7 @@ async fn each_tier_publishes_its_source() {
             credential_ext("alice", "kc-login-1"),
             SessionSource::Credential,
         ),
+        (asserted_ext("alice", "conv-2"), SessionSource::Asserted),
         (identity_ext("alice"), SessionSource::Identity),
     ];
     for (ext, want) in cases {
@@ -1353,17 +1364,66 @@ routes:
     mgr.load_config_yaml(YAML).expect("load_config_yaml");
     mgr.initialize().await.expect("initialize");
 
-    let mut ext = credential_ext("alice", "login-1");
-    set_tool_meta(&mut ext, "get_weather");
-    let (result, _bg) = mgr
-        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
-        .await;
-    assert!(!result.continue_processing, "the route denies");
-    let session = result
-        .modified_extensions
-        .and_then(|ext| ext.security.as_ref()?.session.clone())
-        .expect("a denial still carries the resolved session");
-    assert_eq!(session.source, SessionSource::Credential);
+    for (mut ext, want) in [
+        (
+            credential_ext("alice", "login-1"),
+            SessionSource::Credential,
+        ),
+        (asserted_ext("alice", "conv-1"), SessionSource::Asserted),
+    ] {
+        set_tool_meta(&mut ext, "get_weather");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+        assert!(!result.continue_processing, "the route denies");
+        let session = result
+            .modified_extensions
+            .and_then(|ext| ext.security.as_ref()?.session.clone())
+            .expect("a denial still carries the resolved session");
+        assert_eq!(session.source, want);
+    }
+}
+
+/// A route that refuses a session nothing verified.
+const NO_ASSERTED_SESSION_YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - 'require(session.source != "asserted")'
+"#;
+
+/// `session.source` names the resolved tier, so a route can refuse an
+/// asserted session while every other tier, and no session at all, passes.
+/// A credential session outranks an asserted id sent with it, so that request
+/// is not refused.
+#[tokio::test]
+async fn a_route_can_refuse_an_asserted_session() {
+    let mgr = tagger_manager_with_store_and_yaml(
+        Arc::new(MemorySessionStore::new()),
+        NO_ASSERTED_SESSION_YAML,
+    )
+    .await;
+    let mut credential_and_asserted = asserted_ext("alice", "conv-1");
+    credential_and_asserted.security = credential_ext("alice", "kc-login").security;
+    let (agent, _) = session_ext_and_key("conv-1", "alice");
+    let cases = [
+        (agent, true),
+        (credential_ext("alice", "kc-login"), true),
+        (credential_and_asserted, true),
+        (identity_ext("alice"), true),
+        (Extensions::default(), true),
+        (asserted_ext("alice", "conv-1"), false),
+    ];
+    for (i, (mut ext, allowed)) in cases.into_iter().enumerate() {
+        set_tool_meta(&mut ext, "get_weather");
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+        assert_eq!(result.continue_processing, allowed, "case {i}");
+    }
 }
 
 #[tokio::test]

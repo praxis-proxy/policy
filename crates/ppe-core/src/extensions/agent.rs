@@ -45,9 +45,20 @@ pub struct AgentExtension {
     /// issuer established. The APL session resolver ranks it first (tier 0)
     /// and binds it to the subject. A host that copies a client-chosen value
     /// here, such as a request header or an A2A `contextId`, lets that client
-    /// pick a clean session and step around its own session-scoped taint.
+    /// pick a clean session and step around its own session-scoped taint. Put
+    /// such a value in `asserted_session_id` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+
+    /// A session identifier the request named and nothing verified, such as
+    /// a request header or an A2A `contextId` the host passes through. The
+    /// APL session resolver uses it only when neither `session_id` nor the
+    /// subject's verified session is set, binds it to the subject, and
+    /// records the session's source as `asserted`. A caller that can choose
+    /// it can still leave a session it tainted by naming a new one, so a host
+    /// should fill it only from a value a trusted layer set or checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asserted_session_id: Option<String>,
 
     /// Specific dialogue/task identifier within a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]

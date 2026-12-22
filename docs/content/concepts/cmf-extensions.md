@@ -410,6 +410,7 @@ not stable across requests.
 |---|---|---|
 | `agent.input` | String | `Some` |
 | `agent.session_id` | String | `Some` |
+| `agent.asserted_session_id` | String | `Some` |
 | `agent.conversation_id` | String | `Some` |
 | `agent.turn` | Int | `Some` |
 | `agent.agent_id` | String | `Some` |
@@ -668,6 +669,7 @@ These use the same walker and the same absent-value rules, but they are not
 | Upstream result | Same shapes under `result` / `result.<dotted>`. |
 | Static `data:` tree | Same walker under `data` / `data.<dotted>`. |
 | Route identifier | `route.key` |
+| Resolved session tier | `session.source`: `agent`, `credential`, `asserted`, `identity`, or `none` without a session. Always set. |
 
 On `tool:` routes, OPA and CEL do not read the request argument rows
 above. They receive the arguments as native JSON instead, so arrays of

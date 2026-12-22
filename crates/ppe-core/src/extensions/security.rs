@@ -29,7 +29,8 @@ pub enum SubjectType {
 /// Which session-resolution tier produced the session.
 ///
 /// Lets an audit trail or downstream code weigh the binding: a credential
-/// session names one login at the identity provider, an identity-derived
+/// session names one login at the identity provider, an asserted session is
+/// one the request named without verification, and an identity-derived
 /// session spans every login of the same identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +42,10 @@ pub enum SessionSource {
     /// resolver from verified credential data. Strongest binding among
     /// derived tiers.
     Credential,
+    /// The host-supplied `AgentExtension.asserted_session_id`, a session the
+    /// request named and nothing verified. Used only without an agent or
+    /// credential session.
+    Asserted,
     /// Derived from the identity triple. Stable across token refresh.
     Identity,
 }
@@ -51,6 +56,7 @@ impl SessionSource {
         match self {
             SessionSource::Agent => "agent",
             SessionSource::Credential => "credential",
+            SessionSource::Asserted => "asserted",
             SessionSource::Identity => "identity",
         }
     }

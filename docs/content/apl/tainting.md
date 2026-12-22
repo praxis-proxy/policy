@@ -90,8 +90,8 @@ existing sessions keep working. A refusal logs a warning with alarm
 `session_store_capacity_exceeded`, naming the cap (`global` or `per_subject`)
 and its limit but not the session or subject, at most once a minute per cap.
 A session takes a slot when its first label is stored. The
-per-subject cap counts by `security.subject.id`. Unauthenticated requests have
-no session, so they take no slot, but a subject id shared by many callers (a
+per-subject cap counts by `security.subject.id`. Unauthenticated requests, and
+subjects with an empty id, have no session, so they take no slot, but a subject id shared by many callers (a
 shared service account, say) shares one quota.
 
 Without `ttl_seconds`, sessions never expire, so the caps count every session
@@ -137,11 +137,12 @@ a long-running session's information-flow history is not lost.
 
 A host-supplied session id (`agent.session_id`) ranks first. It is for a
 session the host or an issuer established, and it is bound to the subject. A
-host that passes in a client-asserted value, such as a request header, lets the
-client start a clean session and reset its own session taint.
+host that passes in a client-asserted value there, such as a request header,
+lets the client start a clean session and reset its own session taint.
 
 Without a host-supplied session id, the session is the subject's session id,
-or failing that one derived from the caller's identity. The `identity/jwt`
+then an asserted session id, or failing both one derived from the caller's
+identity. The `identity/jwt`
 resolver sets the subject's session id through its claim map, and every preset
 reads it from the `session_id` claim. To scope taint to an IdP login, map the
 claim the IdP signs its login session into. For Keycloak, that is `sid`:
@@ -189,6 +190,45 @@ session-scoped history.
 A `subject` scope for taint that must survive a new session is tracked in
 [#217](https://github.com/praxis-proxy/policy/issues/217).
 
+An asserted session id (`agent.asserted_session_id`) is one the request named
+and nothing verified, such as a header a host maps when an operator opts in. It
+is used only when there is no host or subject session id, so it can split an
+identity-derived session but never a verified login. Like the identity-derived
+session, it is keyed by the subject, the calling workload and this gateway, so
+an agent whose attested `client_id` differs cannot name another's (callers with
+no attested workload share one), and audit records its source as `asserted`. A caller that chooses it can still leave a session it
+tainted by naming a new one, so a host should fill it only from a value a
+trusted layer set or checked. Falling back from an asserted session to the
+identity-derived one is a session switch too, so a client must not be able to
+drop the value either.
+
+Policy can see which tier a session came from: `session.source` is `agent`,
+`credential`, `asserted` or `identity`, or `none` without a session, and is
+always set. A host that fills asserted ids for some callers can keep a route
+where taint matters, such as a tool that can send data out, on verified or
+identity-derived sessions:
+
+```yaml
+routes:
+  - tool: send_email
+    authorization:
+      pre_invocation:
+        - 'require(session.source != "asserted")'
+```
+
+Check `session.source`, not `agent.asserted_session_id`: a credential session
+outranks an asserted id sent with it, so the id's presence does not mean the
+session is asserted.
+
+Asserted sessions count against a per-subject budget of their own, the same
+size as `max_sessions_per_subject`. A client naming fresh values fills only
+that budget, not the per-subject slots of its subject's verified or
+identity-derived sessions. Every session still counts toward `max_sessions`,
+so a full global cap refuses new sessions of every tier. Set `ttl_seconds` when a
+host fills asserted ids, or that budget stays full until the process restarts;
+the `valkey` store has no session cap, so without `ttl_seconds` its keys grow
+without bound.
+
 ### What audit records about the session
 
 Audit records name the session without exposing it. Each record the route
@@ -198,8 +238,9 @@ handler decides on, allowed or denied, carries `security.session`:
   key under a fixed prefix. Every record of one session carries the same id and
   a new login gets a new one, so records join on it. It is neither the store
   key nor the raw session id, and cannot be used to address session state.
-- `source`: the tier the session came from, `agent`, `credential` or
-  `identity`, which says how tightly the session is bound to one login.
+- `source`: the tier the session came from, `agent`, `credential`,
+  `asserted` or `identity`, which says how tightly the session is bound to one
+  login.
 
 Only the engine sets the field. A value a host passes in is cleared at entry,
 and a plugin cannot write it. An audit sink sees it with subject or labels

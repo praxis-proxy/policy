@@ -39,6 +39,31 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   one login would otherwise hold a separate session on each route; a factory
   reports its mapping through `PluginFactory::session_id_mapping`.
   ([#217](https://github.com/praxis-proxy/policy/issues/217))
+- **Asserted session tier.** `AgentExtension` gains `asserted_session_id`, a
+  session id the request named and nothing verified, such as a request header
+  a host maps when an operator opts in. The session resolver uses it after
+  `agent.session_id` and the subject's `session_id` and before the
+  identity-derived session, so it can split an identity session but never a
+  verified login. It is keyed by the subject, the calling workload and this
+  gateway, as the identity-derived session is, so an agent with a different
+  attested `client_id` cannot name another's (callers with no attested
+  workload share one), and it is tier-tagged like the other tiers. Asserted
+  sessions count against a per-subject budget of their own, so fresh values
+  cannot use up the per-subject slots of a subject's verified or
+  identity-derived sessions, though they still count toward `max_sessions`;
+  set `ttl_seconds` when a host fills it. `SessionSource::Asserted`
+  (`asserted`) records it in audit, and APL
+  reads it as `agent.asserted_session_id` under `read_agent`. A caller that
+  chooses the value can still leave a session it tainted by naming a new one,
+  so fill it only from a value a trusted layer set or checked.
+  `AgentExtension` struct literals need the field or `..Default::default()`,
+  and an exhaustive `match` on `SessionSource` needs the new arm.
+- **APL reads the resolved session tier.** The route handler sets
+  `session.source` to `agent`, `credential`, `asserted` or `identity`, or
+  `none` without a session, on every request, so a route can refuse a session
+  nothing verified with `require(session.source != "asserted")` while other
+  routes accept it. `BagBuilder::with_session_source` sets it for other
+  hosts.
 - **Audit records the resolved session.** `SecurityExtension` gains `session`,
   an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
   or the raw session id) and the tier it came from. The APL route handler
@@ -54,7 +79,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
-  serializes as `agent`, `credential` or `identity`. The old path,
+  serializes as `agent`, `credential`, `asserted` or `identity`. The old path,
   `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
   `SecurityExtension` gains a public field: struct literals need `session` or
   `..Default::default()`.
@@ -77,6 +102,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   start a clean session and reset its session taint.
 
 ### Security
+
+- **An empty subject id has no session.** A subject whose id is empty, such
+  as a JWT with `"sub": ""`, counted as one subject for every caller, so all
+  such tokens shared one session, one asserted session and one per-subject
+  budget. The session resolver now treats an empty id as no subject: no
+  session and no store slot, as for an unauthenticated request.
 
 - **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join
   over a client-supplied array had no iteration or time budget, and when the
