@@ -2012,7 +2012,7 @@ falls back to one derived from the identity. `session_id` holds one value, so
 with the subject: a plugin that can read the subject sees it without
 `read_claims`.
 
-The field is not JWT-only. `oauth/introspection` and `identity/api_key` map it
+The field is not JWT-only. `oauth/introspection` and `identity/api-key` map it
 through `record_map`, which uses the same compiler. An introspection answer
 for an opaque token can carry the login's `sid`; an API-key record can carry a
 per-key field, so separate automation jobs under one account keep separate
