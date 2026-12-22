@@ -2529,6 +2529,7 @@ impl AnyHookHandler for PayloadAssertion {
                     "the route's plugin was handed another family's payload",
                 )
             }),
+            metadata: None,
             published_session: None,
         }))
     }
