@@ -17,6 +17,65 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Extend a claim-map preset inline.** `identity/jwt` accepts `claim_mapper`
+  and `claim_map` together: the inline map extends the preset per section,
+  field by field. A field it sets replaces the preset's whole, `null` removes
+  one, and anything it does not mention keeps the preset's. The merged map is
+  validated like an inline map. Setting both used to fail the load.
+- **Session id from verified credential data.** `SubjectExtension` gains
+  `session_id`, the issuer-established session the identity authenticated in,
+  and the shared claim map's `subject` section maps it, so it is not JWT-only.
+  Every `identity/jwt` preset reads the `session_id` claim, and
+  `claim_map: {subject: {session_id: sid}}` over a preset reads the OIDC `sid`,
+  so session-scoped taint follows the IdP login. `oauth/introspection` and
+  `identity/api-key` map it through `record_map`, from the authorization
+  server's answer or the operator's key directory; it is never taken from the
+  request. A credential without one still resolves, the claims bag is
+  unchanged, and the field travels with subject access rather than behind
+  `read_claims`. An `authentication:` step's `config:` override that maps the
+  session id differently from the plugin's own config fails the load, since
+  one login would otherwise hold a separate session on each route; a factory
+  reports its mapping through `PluginFactory::session_id_mapping`.
+  ([#217](https://github.com/praxis-proxy/policy/issues/217))
+- **Audit records the resolved session.** `SecurityExtension` gains `session`,
+  an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
+  or the raw session id) and the tier it came from. The APL route handler
+  publishes it on allows and denials alike; the executor takes it from no other
+  plugin and the engine clears a caller-supplied value at entry. A sink sees it
+  with subject or labels access. The OCSF reference sink fills
+  `ai_agent.instance_uid` from it when the agent sent no session id, and
+  always records it at `unmapped["cmf.security.session.audit_id"]`, with the
+  tier at `unmapped["cmf.security.session.source"]`. Records from
+  a hook with no plugins, a route-resolution denial, an identity-stage denial,
+  a session-store load failure or a session-hashing failure carry no session.
+
+### Changed
+
+- **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
+  serializes as `agent`, `credential` or `identity`. The old path,
+  `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
+  `SecurityExtension` gains a public field: struct literals need `session` or
+  `..Default::default()`.
+
+- **`ErasedResultFields` gains a hidden public field.** Code outside the
+  workspace that builds it with a struct literal must set `published_session`,
+  normally to `None`.
+
+- **Session tier 1 reads `SubjectExtension::session_id`.** A `session_id` in the
+  subject claims bag no longer selects the session, so a host identity resolver
+  that put it there must set the field instead. `SubjectExtension` gains a
+  public field: struct literals need `session_id` or `..Default::default()`.
+  Without a host session id, the session key changes on upgrade for an inline
+  `claim_map` that does not map `session_id`, for a numeric or boolean
+  `session_id` claim (the field takes strings only), and for a preset whose
+  `claims:` excluded `session_id`. Those sessions start a fresh session-taint
+  history.
+- **Session tier 0 is host- or issuer-established.** The docs now say a host
+  that copies a client-chosen value into `agent.session_id` lets that client
+  start a clean session and reset its session taint.
+
 ### Security
 
 - **CEL and OPA bound their evaluations.** A CEL comprehension or a Rego join

@@ -908,6 +908,14 @@ fn validate_authentication_overrides(
                 "{where_declared}: the plugin's factory rejects the step's `config:` override: {e}"
             ))
         })?;
+        if factory.session_id_mapping(base)? != factory.session_id_mapping(&merged)? {
+            return Err(config_error(format!(
+                "{where_declared}: the step's `config:` override takes the subject's session id \
+                 from somewhere other than the plugin's own config does, so one login would hold \
+                 separate session state, such as taint, where each applies; map \
+                 `subject.session_id` the same way in both"
+            )));
+        }
         if !instance
             .handlers
             .iter()
@@ -1100,8 +1108,8 @@ impl Default for PolicyEngineConfig {
 ///   Rust callers.
 ///
 /// - **`invoke_by_name()`** — dynamic dispatch. The hook name is a
-///   string. Payload is `Box<dyn PluginPayload>`. Used by Python/Go/WASM
-///   callers via the FFI or `PyO3` bindings.
+///   string. Payload is `Box<dyn PluginPayload>`. Used by hosts that call
+///   by hook name.
 ///
 /// Both paths use the same registry, executor, and 5-phase pipeline.
 ///
@@ -4181,9 +4189,9 @@ impl PolicyEngine {
 
     /// Invoke a hook by name with a type-erased payload.
     ///
-    /// This is the dynamic dispatch path used by Python/Go/WASM
-    /// callers via FFI or `PyO3` bindings. The hook name is resolved
-    /// from the registry and dispatched through the 5-phase executor.
+    /// This is the dynamic dispatch path used by hosts that call by hook
+    /// name. The hook name is resolved from the registry and dispatched
+    /// through the 5-phase executor.
     ///
     /// # Arguments
     ///
@@ -4266,6 +4274,9 @@ impl PolicyEngine {
         context_table: Option<PluginContextTable>,
         route_pin: Option<&crate::credential_plan::RoutePin>,
     ) -> (PipelineResult, BackgroundTasks) {
+        // `security.session` is what this engine resolved, never a caller's
+        // claim, so a value passed in does not survive entry.
+        let extensions = extensions.without_session();
         let mut context_table =
             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
         // Gated on the snapshot, not left to the revocation dispatch to find
@@ -4898,6 +4909,8 @@ impl PolicyEngine {
             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
         let executor = snapshot.executor.for_captured_invocation(provenance);
         self.warn_if_dispatch_has_no_boundary(&snapshot);
+        // As in `dispatch_with_route_pin`: only this engine sets the session.
+        let extensions = extensions.without_session();
         if entries.is_empty() {
             let boxed: Box<dyn PluginPayload> = Box::new(payload);
             return (
@@ -17582,6 +17595,67 @@ global:
         }
     }
 
+    /// An `authentication:` override that takes the session id from elsewhere
+    /// than its base would split one login's session state across routes, so
+    /// the load refuses it. One that changes other keys, or repeats the base's
+    /// mapping, loads.
+    #[test]
+    fn an_authentication_override_that_remaps_the_session_id_fails_the_load() {
+        let yaml = |base: &str, step: &str| {
+            format!(
+                r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+    config: {base}
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config: {step}
+  - tool: read_records
+    authentication: [corp-jwt]
+"#
+            )
+        };
+        let load = |yaml: &str| {
+            register_fixture_hooks();
+            let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut factories = PluginFactoryRegistry::new();
+            factories.register("test/reject", Box::new(RejectingFactory(ledger)));
+            let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+            PolicyEngine::from_config(parsed, &factories).map(drop)
+        };
+
+        for (base, step) in [
+            ("{ session: sid }", "{ session: other }"),
+            ("{ session: sid }", "{ session: null }"),
+            ("{ other: 1 }", "{ session: sid }"),
+        ] {
+            let Err(e) = load(&yaml(base, step)) else {
+                panic!("base {base}, override {step}: a remapped session id must fail the load")
+            };
+            assert!(
+                e.to_string()
+                    .contains("takes the subject's session id from somewhere other"),
+                "{e}"
+            );
+        }
+        for (base, step) in [
+            ("{ session: sid }", "{ other: 1 }"),
+            ("{ session: sid }", "{ session: sid, other: 1 }"),
+        ] {
+            load(&yaml(base, step)).unwrap_or_else(|e| {
+                panic!("base {base}, override {step}: the same session id mapping loads: {e}")
+            });
+        }
+    }
+
     /// A [`RecordingFactory`] that refuses any config carrying `reject: true`,
     /// as a factory refuses an override it cannot build, and builds a plugin
     /// whose initialization fails for one carrying `fail_init: true`.
@@ -17612,6 +17686,19 @@ global:
                 });
             }
             Ok(instance)
+        }
+
+        /// The config's `session` string stands in for its session id mapping.
+        fn session_id_mapping(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<Option<String>, Box<PluginError>> {
+            Ok(config
+                .config
+                .as_ref()
+                .and_then(|c| c.get("session"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
         }
     }
 
@@ -19494,5 +19581,69 @@ routes:
             vec!["model-a", "model-a", "model-a", "model-a"],
             "each entry point runs its hook's list"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
+mod host_session_tests {
+    //! `security.session` means what this engine resolved, so a value the
+    //! host passed in never survives entry, even where no plugin runs.
+
+    use super::*;
+    use crate::extensions::{ResolvedSession, SecurityExtension, SessionSource};
+
+    fn with_host_session() -> Extensions {
+        Extensions {
+            security: Some(Arc::new(SecurityExtension {
+                session: Some(ResolvedSession {
+                    audit_id: "host".to_owned(),
+                    source: SessionSource::Agent,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn payload() -> crate::cmf::MessagePayload {
+        crate::cmf::MessagePayload {
+            message: crate::cmf::Message::text(crate::cmf::enums::Role::User, "hi"),
+        }
+    }
+
+    fn session_of(result: &PipelineResult) -> Option<&ResolvedSession> {
+        result
+            .modified_extensions
+            .as_ref()?
+            .security
+            .as_ref()?
+            .session
+            .as_ref()
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_on_a_hook_with_no_plugins() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_by_name(
+                crate::cmf::constants::HOOK_CMF_TOOL_PRE_INVOKE,
+                Box::new(payload()),
+                with_host_session(),
+                None,
+            )
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_when_entries_are_dispatched_directly() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_entries::<crate::cmf::CmfHook>(&[], payload(), with_host_session(), None)
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
     }
 }

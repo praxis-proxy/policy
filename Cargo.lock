@@ -3471,6 +3471,7 @@ dependencies = [
  "praxis-policy",
  "praxis-policy-core",
  "praxis-policy-plugin-audit-logger",
+ "praxis-policy-plugin-ocsf-audit",
  "praxis-policy-plugin-pii-scanner",
  "rand 0.10.5",
  "rsa",

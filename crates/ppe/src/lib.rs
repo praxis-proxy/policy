@@ -319,10 +319,10 @@ pub use praxis_policy_builtins::session::valkey::{
 /// crate's own `KIND` const.
 ///
 /// Explicit calls (rather than `inventory` / `linkme` link-section registration)
-/// are deliberate: when this engine is linked into an FFI staticlib the linker
-/// garbage-collects
-/// sections nothing references, which would silently drop auto-registered
-/// plugins. Naming each factory here keeps its object code alive.
+/// are deliberate: when this engine is linked into a static library the linker
+/// garbage-collects sections nothing references, which would silently drop
+/// auto-registered plugins. Naming each factory here keeps its object code
+/// alive.
 #[cfg(feature = "_builtin")]
 macro_rules! register_builtins {
     ( $( feature $feat:literal => $krate:ident :: $factory:ident ),* $(,)? ) => {

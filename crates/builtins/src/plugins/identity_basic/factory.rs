@@ -67,4 +67,10 @@ impl PluginFactory for BasicIdentityFactory {
             handlers: vec![(HOOK_IDENTITY_RESOLVE, handler)],
         })
     }
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        BasicIdentityResolver::session_id_mapping(config)
+    }
 }

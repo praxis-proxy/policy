@@ -43,6 +43,7 @@ struct PresetFile {
 pub struct Preset {
     name: &'static str,
     description: String,
+    authored: ClaimMapConfig,
     claim_map: CompiledClaimMap,
 }
 
@@ -56,6 +57,12 @@ impl Preset {
     /// claims are opt-in at the provider.
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// The map as shipped, before compilation: the base an inline
+    /// `claim_map` extends.
+    pub fn authored(&self) -> &ClaimMapConfig {
+        &self.authored
     }
 
     /// The compiled map.
@@ -102,6 +109,7 @@ pub fn lookup(name: &str) -> Result<Preset, String> {
     Ok(Preset {
         name: interned,
         description: file.description,
+        authored: file.claim_map,
         claim_map,
     })
 }

@@ -1263,6 +1263,15 @@ impl Executor {
                                 phase,
                                 PluginAction::Denied(Box::new(v.clone())),
                             );
+                            // A denying handler's other changes are dropped,
+                            // but the session it resolved still reaches audit.
+                            if let Some(session) = published_session(
+                                entry,
+                                &capabilities,
+                                erased.published_session.take(),
+                            ) {
+                                extensions.publish_session(session);
+                            }
                             return Some(v);
                         }
 
@@ -1281,6 +1290,13 @@ impl Executor {
                             });
                             v.plugin_name = Some(plugin_name.to_owned());
                             action = PluginAction::DenyIgnored(Box::new(v));
+                        }
+
+                        // Not an extension change, so the step's action stays.
+                        if let Some(session) =
+                            published_session(entry, &capabilities, erased.published_session.take())
+                        {
+                            extensions.publish_session(session);
                         }
 
                         // Accept modifications
@@ -2231,6 +2247,11 @@ pub struct ErasedResultFields {
     pub modified_extensions: Option<crate::hooks::payload::OwnedExtensions>,
     /// The violation, when the handler denied.
     pub violation: Option<crate::error::PluginViolation>,
+    /// The session the APL route handler resolved, for `security.session`.
+    /// Honored only from a framework handler holding
+    /// `CAP_FRAMEWORK_PUBLISH_SESSION`, and it does not mark the step modified.
+    #[doc(hidden)]
+    pub published_session: Option<crate::extensions::ResolvedSession>,
 }
 
 /// The identity slot a declined `role` names in a denial.
@@ -2241,6 +2262,23 @@ fn declined_slot_name(role: &TokenRole) -> &str {
         TokenRole::CallerWorkload => "caller_workload",
         TokenRole::Custom(name) => name,
     }
+}
+
+/// The session a handler published, when it may publish one: a
+/// framework-registered handler holding [`CAP_FRAMEWORK_PUBLISH_SESSION`]. A
+/// configured plugin cannot hold the registration, so a capability string in
+/// its config grants nothing.
+///
+/// [`CAP_FRAMEWORK_PUBLISH_SESSION`]: crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION
+fn published_session(
+    entry: &HookEntry,
+    capabilities: &std::collections::HashSet<String>,
+    session: Option<crate::extensions::ResolvedSession>,
+) -> Option<crate::extensions::ResolvedSession> {
+    (entry.plugin_ref.is_framework_registered()
+        && capabilities.contains(crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION))
+    .then_some(session)
+    .flatten()
 }
 
 /// What an audit-phase plugin that returned normally did.
@@ -2293,6 +2331,7 @@ pub fn erase_result<P: crate::hooks::PluginPayload>(
             .map(|p| -> Box<dyn PluginPayload> { Box::new(p) }),
         modified_extensions: result.modified_extensions,
         violation: result.violation,
+        published_session: None,
     })
 }
 
@@ -2618,6 +2657,120 @@ mod tests {
     }
 
     // =====================================================================
+    // security.session: only the framework route handler publishes it
+    // =====================================================================
+
+    fn published() -> crate::extensions::ResolvedSession {
+        crate::extensions::ResolvedSession {
+            audit_id: "resolved".to_owned(),
+            source: crate::extensions::SessionSource::Credential,
+        }
+    }
+
+    /// Run one `SessionPublisher` and return the session the pipeline
+    /// finished with and the action recorded for the step.
+    async fn session_after(
+        framework: bool,
+        capabilities: &[&str],
+        publisher: Publish,
+    ) -> (Option<crate::extensions::ResolvedSession>, PluginAction) {
+        let config = crate::plugin::PluginConfig {
+            name: "apl::publisher".to_owned(),
+            kind: "builtin".to_owned(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            mode: crate::plugin::PluginMode::Sequential,
+            ..Default::default()
+        };
+        let handler = Arc::new(SessionPublisher(config.clone(), publisher));
+        let plugin_ref = if framework {
+            crate::registry::PluginRef::new_framework(handler.clone(), config)
+        } else {
+            crate::registry::PluginRef::new(handler.clone(), config)
+        };
+        let entry = HookEntry {
+            plugin_ref: Arc::new(plugin_ref),
+            handler,
+        };
+        let tracker = tokio_util::task::TaskTracker::new();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
+            value: "test".to_owned(),
+        });
+        let extensions = Extensions {
+            security: Some(Arc::new(crate::extensions::SecurityExtension::default())),
+            ..Default::default()
+        };
+        let (result, _) = Executor::default()
+            .execute(
+                std::slice::from_ref(&entry),
+                payload,
+                extensions,
+                None,
+                &tracker,
+            )
+            .await;
+        let deny = matches!(publisher, Publish::FieldAndDeny);
+        assert_eq!(result.continue_processing, !deny, "{:?}", result.violation);
+        let action = result
+            .decision_log
+            .steps()
+            .first()
+            .expect("the publisher ran")
+            .action
+            .clone();
+        let session = result
+            .modified_extensions
+            .and_then(|ext| ext.security.as_ref()?.session.clone());
+        (session, action)
+    }
+
+    #[tokio::test]
+    async fn the_framework_handler_with_the_capability_publishes_the_session() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, action) = session_after(true, &[cap], Publish::Field).await;
+        assert_eq!(session, Some(published()));
+        assert_eq!(
+            action,
+            PluginAction::Allowed,
+            "publishing the session is not an extension change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_framework_handler_publishes_the_session_on_a_denial_too() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, action) = session_after(true, &[cap], Publish::FieldAndDeny).await;
+        assert_eq!(session, Some(published()));
+        assert!(matches!(action, PluginAction::Denied(_)), "{action:?}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_plugin_cannot_publish_a_session() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        for publisher in [Publish::Field, Publish::FieldAndDeny, Publish::Extensions] {
+            let (session, _) = session_after(false, &[cap, "append_labels"], publisher).await;
+            assert_eq!(session, None, "{publisher:?}: config grants nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_framework_handler_without_the_capability_cannot_publish_a_session() {
+        for publisher in [Publish::Field, Publish::FieldAndDeny] {
+            let (session, _) = session_after(true, &["append_labels"], publisher).await;
+            assert_eq!(session, None, "{publisher:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_never_taken_from_returned_extensions() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, _) = session_after(true, &[cap, "append_labels"], Publish::Extensions).await;
+        assert_eq!(
+            session, None,
+            "only the dedicated field publishes, even for the framework handler"
+        );
+    }
+
+    // =====================================================================
     // Concurrent phase: failure mode by on_error policy
     // =====================================================================
     //
@@ -2896,6 +3049,60 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    /// How a `SessionPublisher` offers [`published`].
+    #[derive(Clone, Copy, Debug)]
+    enum Publish {
+        /// The dedicated result field, allowing.
+        Field,
+        /// The dedicated result field, denying.
+        FieldAndDeny,
+        /// `security.session` in returned extensions, allowing.
+        Extensions,
+    }
+
+    /// Offers [`published`] the way its [`Publish`] says.
+    struct SessionPublisher(crate::plugin::PluginConfig, Publish);
+
+    #[async_trait::async_trait]
+    impl crate::plugin::Plugin for SessionPublisher {
+        fn config(&self) -> &crate::plugin::PluginConfig {
+            &self.0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for SessionPublisher {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            if let Publish::Extensions = self.1 {
+                let mut modified = extensions.cow_copy();
+                modified
+                    .security
+                    .get_or_insert_with(Default::default)
+                    .session = Some(published());
+                return Ok(erase_result(
+                    PluginResult::<TestPayload>::modify_extensions(modified),
+                ));
+            }
+            let deny = matches!(self.1, Publish::FieldAndDeny);
+            Ok(Box::new(ErasedResultFields {
+                continue_processing: !deny,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: deny.then(|| crate::error::PluginViolation::new("test", "denied")),
+                published_session: Some(published()),
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
+        }
+    }
 
     struct MetadataForger(crate::plugin::PluginConfig);
 

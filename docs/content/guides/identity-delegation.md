@@ -1927,10 +1927,33 @@ than quietly accepted. A field whose candidates all miss is left empty
 and logged, naming every path tried; `on_missing: deny` makes that a
 refusal instead.
 
+### Extending a preset
+
+Set both, and the inline map extends the preset rather than replacing it. Per
+section (`subject`, `client`, `workload`), a field the inline map sets replaces
+the preset's field whole, candidates included; `null` removes the preset's
+field; fields and sections it does not mention keep the preset's. The merged
+map is validated like any inline map, and a fault fails the load naming the
+preset it extends. This adds Keycloak per-client roles while keeping the
+preset's anchor and permissions:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    roles:                     # replaces the preset's roles field
+      paths:
+        - { path: realm_access.roles, array_only: true }
+        - { path: resource_access.my-api.roles, array_only: true }
+      merge: union
+    teams: groups              # a field the preset omits
+```
+
 Each preset records what it omits. The Keycloak preset maps
-`realm_access.roles`; roles under `resource_access.<client-id>.roles` require a
-custom map because the client ID varies by deployment. Auth0 roles also require
-a custom map because their namespace is deployment-specific. Presets leave
+`realm_access.roles`; roles under `resource_access.<client-id>.roles` need an
+extending map because the client ID varies by deployment. Auth0 roles also need
+one because their namespace is deployment-specific. Presets leave
 fields empty rather than assign the wrong concept: Keycloak's `groups` can
 contain realm roles, and Cognito's `cognito:roles` contains IAM role ARNs.
 The `ibmverify` preset accepts scalar or array values for tenant-provisioned
@@ -1961,6 +1984,66 @@ claim names, since the bag is keyed by name: a dotted entry is refused
 at load rather than matching nothing, and a claim whose own name holds
 a dot is written with `\.`. A `role: caller_workload` resolver carries
 no claims bag and says so at load rather than ignoring the setting.
+
+### Taking the session from a token claim
+
+Session-scoped state, such as [Session Taint](../apl/tainting.md), is keyed by
+the subject's session id when the host supplies none. The claim map's
+`subject.session_id` field says which claim holds it, and every preset reads
+`session_id`. Keycloak signs the login session into the OIDC `sid` claim of its
+access tokens instead, so extend the preset. Check which claim your IdP puts
+the session in, and whether it reaches access tokens or only ID tokens:
+
+<!-- validate: fragment -->
+```yaml
+claim_mapper: keycloak
+claim_map:
+  subject:
+    session_id: sid            # or [session_id, sid], first non-empty wins
+```
+
+The first candidate holding a non-empty string becomes the subject's session
+id. A token with none still resolves: the field stays empty and the session
+falls back to one derived from the identity. `session_id` holds one value, so
+`merge: union`, `split` and `on_missing: deny` are refused, and only the
+`subject` section accepts it. Mapping it leaves the claims bag alone: `sid` and
+`session_id` stay ordinary claims, so `claims: {exclude: [sid]}` hides
+`claim.sid` from policy without changing the session. The session id travels
+with the subject: a plugin that can read the subject sees it without
+`read_claims`.
+
+The field is not JWT-only. `oauth/introspection` and `identity/api-key` map it
+through `record_map`, which uses the same compiler. An introspection answer
+for an opaque token can carry the login's `sid`; an API-key record can carry a
+per-key field, so separate automation jobs under one account keep separate
+taint histories:
+
+<!-- validate: fragment -->
+```yaml
+record_map:
+  subject:
+    id: user
+    session_id: job            # one value per key in the directory
+```
+
+`session_id` is mapped only from data the engine verified or looked up itself:
+a signed token, the authorization server's answer, or the operator's key
+directory. Never from the request. Whoever controls that source decides where
+sessions begin and end: a new login, or switching to another key, starts a
+different session-scoped history.
+[#217](https://github.com/praxis-proxy/policy/issues/217) tracks a scope
+that follows the subject across sessions.
+
+Every route must take the session id from the same place, or one login holds
+a separate session on each route and a label tainted on one is not seen on
+another. An `authentication:` step's `config:` replaces each top-level key it
+sets, so an override that sets `claim_map` (or `record_map`) without repeating
+`subject.session_id` drops it. The load refuses an override whose session id
+mapping differs from the plugin's own; repeat the mapping in the override.
+Conditional authentication that picks different resolvers for one user, say
+a JWT on one branch and an API key on another, splits sessions the same way
+when the resolvers map the session id differently, and the load does not catch
+it: map it alike in each, or accept that each credential keeps its own history.
 
 ## Binding tokens to the caller's key (DPoP)
 

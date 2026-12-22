@@ -65,6 +65,27 @@ pub trait PluginFactory: Send + Sync {
         false
     }
 
+    /// Where the identity resolver `config` describes takes the subject's
+    /// session id from, in a form only compared for equality.
+    ///
+    /// The engine compares the answer for an `authentication:` step's
+    /// `config:` override with the one for the plugin's own config, and
+    /// refuses an override that differs: one login would otherwise hold
+    /// separate session-scoped state, such as taint, on different routes. The
+    /// default, `None`, suits a plugin that maps no session id.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], for a config it would refuse.
+    ///
+    /// [`Self::create`]: PluginFactory::create
+    fn session_id_mapping(
+        &self,
+        _config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        Ok(None)
+    }
+
     /// Create a plugin with document-level settings it may reference.
     ///
     /// Defaults to [`Self::create`]. Override only when the plugin's config can

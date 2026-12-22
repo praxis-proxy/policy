@@ -134,6 +134,33 @@ pub struct BasicIdentityResolver {
 }
 
 impl BasicIdentityResolver {
+    /// Where `config` takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it. Reads no directory.
+    ///
+    /// # Errors
+    ///
+    /// `PluginError::Config` for a missing `config:` block, or settings or a
+    /// record map [`Self::new`] would refuse.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        let fail = |message: String| {
+            Box::new(PluginError::Config {
+                message: format!("{}: {message}", config.name),
+            })
+        };
+        let block = config
+            .config
+            .clone()
+            .ok_or_else(|| fail("`config:` block is required".to_owned()))?;
+        let settings: BasicResolverConfig =
+            serde_json::from_value(block).map_err(|e| fail(e.to_string()))?;
+        let mapper = settings.validate().map_err(fail)?;
+        Ok(mapper.session_id_mapping(&settings.role))
+    }
+
     /// Build a resolver from its `config:` block.
     ///
     /// # Errors

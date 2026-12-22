@@ -147,6 +147,11 @@ pub struct JwtIdentityResolver {
     /// only inline sources.
     pending_jwks: Vec<TrustedIssuerConfig>,
     claim_mapper: Arc<dyn ClaimMapper>,
+    /// Where the claim map takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    session_id_mapping: Option<String>,
     /// Which identity slot this resolver fills. Drives
     /// `IdentityPayload` slot selection and the `TokenRole` key under
     /// which the raw token gets stashed in
@@ -433,7 +438,8 @@ impl JwtIdentityResolver {
         }
 
         // Resolve the claim map: an inline `claim_map`, a preset named by
-        // `claim_mapper`, or the standard preset. Unknown names and malformed
+        // `claim_mapper`, the preset extended by the inline map field by field
+        // when both are set, or the standard preset. Unknown names and malformed
         // maps are config errors rather than silent fallbacks, so an operator's
         // typo fails at load rather than denying every request.
         let config_error = |message: String| {
@@ -467,12 +473,16 @@ impl JwtIdentityResolver {
         }
 
         let compiled = match (typed.claim_map.as_ref(), typed.claim_mapper.as_deref()) {
-            (Some(_), Some(named)) => {
-                return Err(config_error(format!(
-                    "`claim_map` and `claim_mapper: {named}` are both set; pick one, an inline \
-                     map or a preset by name"
-                )));
-            },
+            (Some(inline), Some(named)) => presets::lookup(named)
+                .map_err(&config_error)?
+                .authored()
+                .extended_by(inline)
+                .compile()
+                .map_err(|e| {
+                    config_error(format!(
+                        "`claim_map` extending `claim_mapper: {named}` is not usable: {e}"
+                    ))
+                })?,
             (Some(inline), None) => inline
                 .compile()
                 .map_err(|e| config_error(format!("`claim_map` is not usable: {e}")))?,
@@ -506,8 +516,9 @@ impl JwtIdentityResolver {
             );
         }
 
-        let claim_mapper: Arc<dyn ClaimMapper> =
-            Arc::new(ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE));
+        let mapper = ConfiguredClaimMap::new(compiled, JWT_MAPPING_PROFILE);
+        let session_id_mapping = mapper.session_id_mapping(&typed.role);
+        let claim_mapper: Arc<dyn ClaimMapper> = Arc::new(mapper);
 
         let uses_legacy_header = typed.header.is_some();
         let credential = typed
@@ -557,10 +568,19 @@ impl JwtIdentityResolver {
             trusted_issuers: std::sync::RwLock::new(trusted_issuers),
             pending_jwks,
             claim_mapper,
+            session_id_mapping,
             role: typed.role,
             location,
             replay,
         })
+    }
+
+    /// Where this resolver takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(&self) -> Option<String> {
+        self.session_id_mapping.clone()
     }
 
     /// The replay guard recording proofs for `issuer`.
@@ -2081,13 +2101,14 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_both_claim_mapper_and_claim_map() {
+    fn a_bad_claim_map_field_over_a_preset_fails_the_load_naming_both() {
         let err = build_err(json!({
             "claim_mapper": "keycloak",
-            "claim_map": {"subject": {"id": "sub"}},
+            "claim_map": {"subject": {"roles": "realm_access..roles"}},
         }));
-        assert!(err.contains("claim_mapper"), "{err}");
         assert!(err.contains("claim_map"), "{err}");
+        assert!(err.contains("keycloak"), "{err}");
+        assert!(err.contains("subject.roles"), "{err}");
     }
 
     #[test]
@@ -3215,6 +3236,42 @@ mod tests {
         .expect("a valid resolver config")
     }
 
+    /// A `role: user` resolver for the test issuer, with `settings` merged into
+    /// its config.
+    fn user_resolver(settings: Value) -> JwtIdentityResolver {
+        let mut config = json!({
+            "trusted_issuers": [{
+                "issuer": "https://idp.example",
+                "audiences": ["test-aud"],
+                "algorithms": ["HS256"],
+                "decoding_key": { "kind": "secret", "secret": "test-secret" },
+            }],
+        });
+        let target = config.as_object_mut().expect("an object");
+        for (k, v) in settings.as_object().expect("settings must be an object") {
+            target.insert(k.clone(), v.clone());
+        }
+        JwtIdentityResolver::new(cfg_with_config("jwt", config)).expect("a valid resolver config")
+    }
+
+    /// The subject a valid token carrying `extra` resolves to.
+    async fn subject_for(
+        resolver: &JwtIdentityResolver,
+        extra: Value,
+    ) -> praxis_policy_core::extensions::SubjectExtension {
+        let token = sign_with(b"test-secret", &valid_claims(extra));
+        let result = result_for(resolver, &token).await;
+        assert!(
+            result.continue_processing,
+            "the token must be accepted: {:?}",
+            result.violation
+        );
+        result
+            .modified_payload
+            .and_then(|p| p.subject)
+            .expect("the subject slot must be filled")
+    }
+
     async fn result_for(
         resolver: &JwtIdentityResolver,
         token: &str,
@@ -3255,6 +3312,152 @@ mod tests {
             Some(token.as_str()),
             "the stash is keyed by the configured role"
         );
+    }
+
+    #[tokio::test]
+    async fn a_claim_map_extends_the_named_preset_field_by_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"roles": {
+                "paths": [
+                    {"path": "realm_access.roles", "array_only": true},
+                    {"path": "resource_access.my-api.roles", "array_only": true},
+                ],
+                "merge": "union",
+            }}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({
+                "realm_access": {"roles": ["hr"]},
+                "resource_access": {"my-api": {"roles": ["payroll"]}},
+                "scope": "openid email",
+            }),
+        )
+        .await;
+        let mut roles: Vec<&str> = subject.roles.iter().map(String::as_str).collect();
+        roles.sort_unstable();
+        assert_eq!(
+            roles,
+            ["hr", "payroll"],
+            "the inline field replaces the preset's"
+        );
+        assert!(
+            subject.permissions.contains("email"),
+            "a field the inline map does not mention keeps the preset's paths"
+        );
+        assert_eq!(
+            subject.id.as_deref(),
+            Some("alice"),
+            "the preset's anchor stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_null_in_the_claim_map_removes_a_preset_field() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"permissions": null}},
+        }));
+        let subject = subject_for(&resolver, json!({"scope": "openid email"})).await;
+        assert!(
+            subject.permissions.is_empty(),
+            "the removed field maps nothing: {:?}",
+            subject.permissions
+        );
+    }
+
+    #[test]
+    fn a_claim_map_may_add_a_section_its_preset_lacks() {
+        JwtIdentityResolver::new(cfg_with_mapper(json!({
+            "claim_mapper": "keycloak",
+            "role": "caller_workload",
+            "claim_map": {"workload": {"spiffe_id": "sub"}},
+        })))
+        .expect("the inline map supplies the section the preset omits");
+    }
+
+    #[tokio::test]
+    async fn every_preset_reads_the_session_id_claim() {
+        for name in presets::names() {
+            let resolver = user_resolver(json!({"claim_mapper": name}));
+            let subject = subject_for(
+                &resolver,
+                json!({"session_id": "from-token", "sid": "kc-login-1"}),
+            )
+            .await;
+            assert_eq!(
+                subject.session_id.as_deref(),
+                Some("from-token"),
+                "{name}: the default session claim is `session_id`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extended_preset_takes_the_session_from_sid() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        let subject = subject_for(
+            &resolver,
+            json!({"sid": "kc-login-1", "session_id": "chosen-elsewhere"}),
+        )
+        .await;
+        assert_eq!(
+            subject.session_id.as_deref(),
+            Some("kc-login-1"),
+            "the mapped claim names the session, not a token `session_id`"
+        );
+        assert_eq!(
+            subject.claim_str("sid").as_deref(),
+            Some("kc-login-1"),
+            "`sid` stays an ordinary claim"
+        );
+        assert_eq!(
+            subject.claim_str("session_id").as_deref(),
+            Some("chosen-elsewhere"),
+            "`session_id` stays an ordinary claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn excluding_sid_hides_the_claim_but_keeps_the_session() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+            "claims": {"exclude": ["sid"]},
+        }));
+        let subject = subject_for(&resolver, json!({"sid": "kc-login-1"})).await;
+        assert_eq!(subject.session_id.as_deref(), Some("kc-login-1"));
+        assert!(
+            !subject.claims.contains_key("sid"),
+            "policy no longer sees sid"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_without_a_usable_session_claim_still_resolves() {
+        let resolver = user_resolver(json!({
+            "claim_mapper": "keycloak",
+            "claim_map": {"subject": {"session_id": "sid"}},
+        }));
+        for extra in [json!({}), json!({"sid": ""}), json!({"sid": 42})] {
+            let subject = subject_for(&resolver, extra.clone()).await;
+            assert_eq!(subject.session_id, None, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_client_or_workload_section_refuses_a_session_id() {
+        for (role, section) in [("client", "client"), ("caller_workload", "workload")] {
+            let err = build_err(json!({
+                "role": role,
+                "claim_map": {section: {"session_id": "sid"}},
+            }));
+            assert!(err.contains("session_id"), "{role}: {err}");
+        }
     }
 
     /// Omitting `audiences` used to disable `aud` checking, the same

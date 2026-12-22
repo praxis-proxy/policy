@@ -1534,8 +1534,10 @@ mod tests {
             // Listed rather than filled by `..Default::default()` so that adding
             // a subject field breaks this test, which is the prompt to decide
             // whether a policy should be able to see it. `claims` deliberately
-            // is not projected: it holds raw token claims.
+            // is not projected: it holds raw token claims. Nor is `session_id`:
+            // it keys session state, which a policy reads through labels.
             claims: std::collections::HashMap::new(),
+            session_id: Some("kc-login-1".into()),
             key_binding: Some(crate::extensions::KeyBinding {
                 method: "dpop".into(),
                 thumbprint: "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I".into(),
@@ -1611,6 +1613,10 @@ mod tests {
                 "thumbprint": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
             }),
             "a verified key binding is projected with the subject"
+        );
+        assert!(
+            sub.get("session_id").is_none(),
+            "the session id keys session state and is not projected"
         );
 
         // The three subject collections are sorted on the way out, so a policy

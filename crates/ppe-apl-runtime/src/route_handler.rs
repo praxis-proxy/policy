@@ -427,6 +427,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: None,
                 }));
             },
         };
@@ -456,6 +457,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    published_session: invoker.resolved_session().cloned(),
                 }));
             },
         };
@@ -579,6 +581,7 @@ impl AplRouteHandler {
                 modified_payload: None,
                 modified_extensions: None,
                 violation: Some(v),
+                published_session: invoker.resolved_session().cloned(),
             }));
         }
 
@@ -943,11 +946,16 @@ impl AplRouteHandler {
             }
         }
 
+        // The resolved session rides its own field rather than the
+        // extensions, so publishing it does not mark the step modified. The
+        // executor honors it only from a framework handler holding
+        // `CAP_FRAMEWORK_PUBLISH_SESSION`, which the visitor grants.
         Ok(Box::new(ErasedResultFields {
             continue_processing,
             modified_payload,
             modified_extensions,
             violation,
+            published_session: invoker.resolved_session().cloned(),
         }))
     }
 }

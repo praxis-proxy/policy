@@ -110,6 +110,7 @@ fn alice_hr() -> SecurityExtension {
             teams: HashSet::from(["compliance".to_owned()]),
             claims: HashMap::from([("iss".to_owned(), serde_json::json!("auth.corp"))]),
             key_binding: None,
+            session_id: None,
         }),
         this_workload: Some(WorkloadIdentity {
             client_id: Some("hr-tool".into()),

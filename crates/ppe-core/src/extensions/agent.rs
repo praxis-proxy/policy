@@ -41,7 +41,11 @@ pub struct AgentExtension {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
 
-    /// Broad user/agent session identifier.
+    /// Broad user/agent session identifier, for a session the host or an
+    /// issuer established. The APL session resolver ranks it first (tier 0)
+    /// and binds it to the subject. A host that copies a client-chosen value
+    /// here, such as a request header or an A2A `contextId`, lets that client
+    /// pick a clean session and step around its own session-scoped taint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 

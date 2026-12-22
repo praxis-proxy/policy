@@ -26,6 +26,61 @@ pub enum SubjectType {
     System,
 }
 
+/// Which session-resolution tier produced the session.
+///
+/// Lets an audit trail or downstream code weigh the binding: a credential
+/// session names one login at the identity provider, an identity-derived
+/// session spans every login of the same identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSource {
+    /// The host-supplied `AgentExtension.session_id`, for a session the host
+    /// or an issuer established. Highest priority.
+    Agent,
+    /// The subject's issuer-established session id, set by an identity
+    /// resolver from verified credential data. Strongest binding among
+    /// derived tiers.
+    Credential,
+    /// Derived from the identity triple. Stable across token refresh.
+    Identity,
+}
+
+impl SessionSource {
+    /// The tier's name, for logs and diagnostics. Matches the serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionSource::Agent => "agent",
+            SessionSource::Credential => "credential",
+            SessionSource::Identity => "identity",
+        }
+    }
+}
+
+/// The session this engine resolved for the request, as audit may record it.
+///
+/// Carries an opaque id, never the session store key or the raw session
+/// value: `audit_id` is a one-way digest of the store key, stable for one
+/// session and distinct across sessions, so records join on it without
+/// exposing the key that addresses the session's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSession {
+    /// Opaque, stable id for the session. Hex SHA-256 of the store key under
+    /// a fixed domain prefix.
+    pub audit_id: String,
+    /// The tier the session came from.
+    pub source: SessionSource,
+}
+
+/// Lets a framework route handler publish `security.session`.
+///
+/// The APL route handler resolves the session and holds this capability, so
+/// the executor takes the session from its result's dedicated field, apart
+/// from any extension change. The field from any other handler, and
+/// `security.session` in any returned extensions, are dropped. Hosts must not
+/// grant it to plugins.
+#[doc(hidden)]
+pub const CAP_FRAMEWORK_PUBLISH_SESSION: &str = "__framework_publish_session";
+
 /// A credential's binding to a key its presenter proved it holds.
 ///
 /// Set by an identity resolver only after it has verified the proof, so its
@@ -91,6 +146,14 @@ pub struct SubjectExtension {
     /// presenter proved possession of it. See [`KeyBinding`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_binding: Option<KeyBinding>,
+
+    /// The issuer-established session this identity authenticated in, set by
+    /// an identity resolver from data it verified or looked up: a signed
+    /// token, an introspection answer, or a key record. Session-scoped state,
+    /// such as session taint, is keyed by it when no host-supplied session id
+    /// is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl SubjectExtension {
@@ -401,6 +464,12 @@ pub struct SecurityExtension {
     /// Data policies keyed by data element name.
     #[serde(default)]
     pub data: HashMap<String, DataPolicy>,
+
+    /// The session this engine resolved for the request. Set only by the
+    /// framework route handler; the engine clears a host-supplied value at
+    /// entry, so the field always means what this engine resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<ResolvedSession>,
 }
 
 impl SecurityExtension {
@@ -459,6 +528,7 @@ mod tests {
             teams: ["engineering".to_owned()].into(),
             claims: [("iss".to_owned(), serde_json::json!("auth.example.com"))].into(),
             key_binding: None,
+            session_id: None,
         };
         assert_eq!(subject.id.as_deref(), Some("alice"));
         assert_eq!(subject.subject_type, Some(SubjectType::User));

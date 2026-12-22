@@ -90,6 +90,14 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
+    /// Where this block takes the subject's session id from, as
+    /// [`PluginFactory::session_id_mapping`] reports it.
+    ///
+    /// [`PluginFactory::session_id_mapping`]: praxis_policy_core::factory::PluginFactory::session_id_mapping
+    pub(crate) fn session_id_mapping(&self) -> Option<String> {
+        self.mapper.session_id_mapping(&self.role)
+    }
+
     /// Compile the block for the plugin `cfg` describes.
     ///
     /// # Errors
@@ -522,6 +530,46 @@ mod tests {
         assert_eq!(token.token.as_str(), OPAQUE, "without the scheme");
         assert!(matches!(token.kind, TokenKind::Opaque), "opaque");
         assert_eq!(token.issuer.as_deref(), Some(ISSUER), "the issuer recorded");
+    }
+
+    /// An opaque token carries no claims of its own, so the session comes
+    /// from the authorization server's answer.
+    #[tokio::test]
+    async fn the_record_map_takes_the_session_id_from_the_answer() {
+        let plugin = resolver(
+            json!({ "record_map": { "subject": { "id": "sub", "session_id": "sid" } } }),
+            json!({}),
+        );
+        let mut keys = Vec::new();
+        for sid in ["login-1", "login-2"] {
+            let transport = answering(&json!({ "active": true, "sub": "alice", "sid": sid }));
+            let result = resolve(
+                &plugin,
+                &presenting(Some(&format!("Bearer {OPAQUE}"))),
+                &transport,
+            )
+            .await;
+            let subject = resolved(&result).subject.clone().expect("a subject");
+            assert_eq!(subject.session_id.as_deref(), Some(sid));
+            let ext = praxis_policy_core::extensions::Extensions {
+                security: Some(Arc::new(
+                    praxis_policy_core::extensions::SecurityExtension {
+                        subject: Some(subject),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let (key, source) = praxis_policy_apl_runtime::session_resolver::resolve_session(&ext)
+                .expect("hashing succeeds")
+                .expect("a session resolves");
+            assert_eq!(
+                source,
+                praxis_policy_apl_runtime::session_resolver::SessionSource::Credential
+            );
+            keys.push(key);
+        }
+        assert_ne!(keys[0], keys[1], "a new login is a new session");
     }
 
     #[tokio::test]

@@ -84,6 +84,18 @@ impl PluginFactory for IntrospectionFactory {
         }
         Ok(PluginInstance { plugin, handlers })
     }
+
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        Ok(IntrospectionPlugin::new(config.clone())?
+            .identity
+            .as_ref()
+            .and_then(
+                crate::plugins::oauth_introspection::resolver::Resolution::session_id_mapping,
+            ))
+    }
 }
 
 #[cfg(test)]
@@ -116,6 +128,31 @@ mod tests {
         })
     }
 
+    /// The session id mapping of a resolving plugin whose `record_map` takes
+    /// the session id from `session_id`, or keeps the default map.
+    fn session_id_mapping(session_id: Option<&str>) -> Option<String> {
+        let mut identity = serde_json::json!({ "audiences": ["api"] });
+        if let Some(field) = session_id {
+            identity["record_map"] =
+                serde_json::json!({ "subject": { "id": "sub", "session_id": field } });
+        }
+        IntrospectionFactory
+            .session_id_mapping(&PluginConfig {
+                name: "introspect".into(),
+                kind: KIND.into(),
+                hooks: vec![HOOK_IDENTITY_RESOLVE.to_owned()],
+                config: Some(serde_json::json!({
+                    "issuer": "https://idp.example/realms/demo",
+                    "introspection_endpoint": "https://idp.example/introspect",
+                    "client_id": "ppe",
+                    "client_secret_source": { "kind": "literal", "secret": "s" },
+                    "identity": identity,
+                })),
+                ..Default::default()
+            })
+            .expect("the settings are valid")
+    }
+
     fn registered(instance: &PluginInstance) -> Vec<&'static str> {
         instance.handlers.iter().map(|(hook, _)| *hook).collect()
     }
@@ -123,6 +160,19 @@ mod tests {
     // -------------------------------------------------------------------------
     // Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn the_session_id_mapping_follows_the_record_map() {
+        assert!(
+            session_id_mapping(None).is_some(),
+            "the default map reads `session_id`"
+        );
+        assert_ne!(session_id_mapping(Some("sid")), session_id_mapping(None));
+        assert_eq!(
+            session_id_mapping(Some("sid")),
+            session_id_mapping(Some("sid"))
+        );
+    }
 
     #[test]
     fn registers_a_handler_for_each_declared_hook_and_no_other() {
