@@ -67,6 +67,7 @@ Runnable end-to-end [demos](https://github.com/praxis-proxy/demos) with Praxis:
 | Demo | Shows |
 |------|-------|
 | [MCP access control](https://github.com/praxis-proxy/demos/tree/main/demos/policy-engine) | Identity-aware enforcement on MCP tools, prompts and resources with Cedar, CEL or OPA: delegation, human approval, redaction, PII blocking and Session Taint |
+| [Model serving](https://github.com/praxis-proxy/demos/tree/main/demos/maas-e2e) | One policy for a model-as-a-service gateway on Kubernetes: four-way credential precedence (API keys, external OIDC, TokenReview) with no fallback, token rate limits from subscription tiers, and the entitled provider key bound after routing and rotated without a restart |
 | [LLM provider credential injection](https://github.com/praxis-proxy/demos/tree/main/demos/policy-credential-injection) | Each caller's entitled LLM provider key bound to the request after routing, with every unclear case refused and no default-key fallback |
 | [Signed audit trail](https://github.com/praxis-proxy/demos/tree/main/demos/policy-engine-audit) | Every decision as a signed, hash-chained OCSF record, receipted by an append-only ledger |
 | [Decisions on external metadata](https://github.com/praxis-proxy/demos/tree/main/demos/policy-metadata) | Decisions on live facts fetched with `metadata/http`, with caching and fail-closed behavior |
@@ -78,14 +79,14 @@ Runnable end-to-end [demos](https://github.com/praxis-proxy/demos) with Praxis:
 Add one dependency to get the engine and all stable bundled extensions:
 
 ```toml
-praxis-policy = { version = "0.9.0", features = ["builtins"] }
+praxis-policy = { version = "0.10.0", features = ["builtins"] }
 ```
 
 Without `builtins`, you get the engine alone and no extensions compiled in. Name a subset instead, such as `features = ["jwt", "cedar"]`; add `http-hyper` for the bundled outbound HTTP transport. Rate limiting and token quotas are opt-in through the `experimental-*` features. See [Builtins](docs/content/reference/builtins.md) for the full list and the [Quick Start](docs/content/getting-started/quickstart.md) to wire up an engine.
 
 For the FIPS profile, disable defaults and select `fips`, optionally with `api-key` and `jwt-openssl-fips`; the host should require `crypto_capability_report().fips_profile_is_safe()` before serving. `PolicyEngine::initialize()` checks that the shared SHA-256 backend works. This profile rejects keyed content provenance, which requires HMAC; unkeyed content provenance remains available through SHA-256. See [FIPS](docs/content/guides/fips.md).
 
-The crates are versioned together and released together, so a single `0.9.0` requirement covers the set. Requires Rust 1.92 or newer.
+The crates are versioned together and released together, so a single `0.10.0` requirement covers the set. Requires Rust 1.92 or newer.
 
 ## Documentation
 

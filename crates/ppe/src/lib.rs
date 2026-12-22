@@ -80,7 +80,7 @@
 //! same process.
 //!
 //! ```toml
-//! praxis-policy = { version = "0.9.0", default-features = false, features = [
+//! praxis-policy = { version = "0.10.0", default-features = false, features = [
 //!   "fips", "jwt-openssl-fips",
 //! ] }
 //! ```
