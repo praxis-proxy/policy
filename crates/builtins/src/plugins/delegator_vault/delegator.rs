@@ -261,13 +261,13 @@ impl VaultDelegator {
         payload: &DelegationPayload,
         ext: &Extensions,
         resolved_path: &str,
-    ) -> Result<Mint, PluginViolation> {
-        let auth_method = self.auth_for(subject).map_err(|e| *e)?;
+    ) -> Result<Mint, Box<PluginViolation>> {
+        let auth_method = self.auth_for(subject)?;
 
         // Login to Vault with the principal's token
         let vault_token = match auth_method {
             VaultAuthMethod::Jwt { mount, role, .. } => {
-                let jwt = identity::resolve_auth_token(subject, payload).map_err(|e| *e)?;
+                let jwt = identity::resolve_auth_token(subject, payload)?;
                 vault::jwt_login(ext, &self.typed.vault_addr, mount, role, jwt, self.timeout)
                     .await?
             },
@@ -439,7 +439,7 @@ impl HookHandler<TokenDelegateHook> for VaultDelegator {
                 .await
             {
                 Ok(served) => served,
-                Err(violation) => return PluginResult::deny((*violation).clone()),
+                Err(violation) => return PluginResult::deny((**violation).clone()),
             }
         } else {
             match self
@@ -451,7 +451,7 @@ impl HookHandler<TokenDelegateHook> for VaultDelegator {
                     source: Source::Mint,
                     minted_at: Utc::now(),
                 },
-                Err(violation) => return PluginResult::deny(violation),
+                Err(violation) => return PluginResult::deny(*violation),
             }
         };
 

@@ -27,22 +27,18 @@ pub(crate) struct VaultToken {
 /// revocation continues independently.
 pub(crate) struct RevokeGuard {
     trigger: Option<tokio::sync::oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<Result<(), PluginViolation>>>,
+    task: Option<tokio::task::JoinHandle<Result<(), Box<PluginViolation>>>>,
     client_token: Zeroizing<String>,
 }
 
 impl RevokeGuard {
     /// Arm revocation immediately after login, before starting the KV read.
-    #[expect(
-        clippy::result_large_err,
-        reason = "PluginViolation is the hook boundary error type and preserves structured denial details"
-    )]
     pub(crate) fn arm(
         svc: &Extensions,
         vault_addr: &str,
         token: VaultToken,
         timeout: Duration,
-    ) -> Result<Self, PluginViolation> {
+    ) -> Result<Self, Box<PluginViolation>> {
         let request = revoke_request(vault_addr, &token.client_token, timeout)?;
         let request = svc
             .start_http_request(
@@ -75,15 +71,15 @@ impl RevokeGuard {
 
     /// Trigger revocation and wait for its result. Cancellation while waiting
     /// only detaches the join handle; the cleanup task keeps running.
-    pub(crate) async fn revoke(mut self) -> Result<(), PluginViolation> {
+    pub(crate) async fn revoke(mut self) -> Result<(), Box<PluginViolation>> {
         if let Some(trigger) = self.trigger.take() {
             let _ = trigger.send(());
         }
         let Some(task) = self.task.take() else {
-            return Err(PluginViolation::new(
+            return Err(Box::new(PluginViolation::new(
                 "delegation.vault_revoke_failed",
                 "Vault token revocation task was not armed",
-            ));
+            )));
         };
         task.await.map_err(|_join_error| {
             PluginViolation::new(
@@ -104,7 +100,7 @@ pub(crate) async fn jwt_login(
     role: &str,
     jwt: &str,
     timeout: Duration,
-) -> Result<VaultToken, PluginViolation> {
+) -> Result<VaultToken, Box<PluginViolation>> {
     let body = serde_json::json!({ "jwt": jwt, "role": role }).to_string();
     vault_login(svc, vault_addr, mount, body, "JWT", timeout).await
 }
@@ -119,7 +115,7 @@ pub(crate) async fn approle_login(
     role_id: &str,
     secret_id: &str,
     timeout: Duration,
-) -> Result<VaultToken, PluginViolation> {
+) -> Result<VaultToken, Box<PluginViolation>> {
     let body = serde_json::json!({
         "role_id": role_id,
         "secret_id": secret_id
@@ -135,7 +131,7 @@ async fn vault_login(
     body: String,
     method_label: &str,
     timeout: Duration,
-) -> Result<VaultToken, PluginViolation> {
+) -> Result<VaultToken, Box<PluginViolation>> {
     let url = format!("{vault_addr}/v1/auth/{mount}/login");
 
     let request = HttpRequest::post(&url, Bytes::from(body))
@@ -157,17 +153,18 @@ async fn vault_login(
         .map_err(|e| violation_for_transport(&format!("{method_label} login"), &e))?;
 
     if !response.is_success() {
-        return if response.status >= 500 {
-            Err(PluginViolation::new(
+        let violation = if response.status >= 500 {
+            PluginViolation::new(
                 "delegation.vault_error",
                 format!(
                     "Vault {method_label} login failed — server error (HTTP {})",
                     response.status
                 ),
-            ))
+            )
         } else {
-            Err(auth_failure_violation(response.status, method_label))
+            auth_failure_violation(response.status, method_label)
         };
+        return Err(Box::new(violation));
     }
 
     let parsed: VaultAuthResponse = serde_json::from_slice(&response.body).map_err(|_e| {
@@ -192,7 +189,7 @@ pub(crate) async fn kv_read(
     path: &str,
     vault_token: &str,
     timeout: Duration,
-) -> Result<KvReadResult, PluginViolation> {
+) -> Result<KvReadResult, Box<PluginViolation>> {
     let url = format!("{vault_addr}/v1/{mount}/data/{path}");
 
     let request = HttpRequest::get(&url)
@@ -215,23 +212,23 @@ pub(crate) async fn kv_read(
 
     match response.status {
         404 => {
-            return Err(PluginViolation::new(
+            return Err(Box::new(PluginViolation::new(
                 "delegation.vault_secret_not_found",
                 "no secret at the resolved path — the principal has not \
                  enrolled a credential for this target",
-            ));
+            )));
         },
         403 => {
-            return Err(PluginViolation::new(
+            return Err(Box::new(PluginViolation::new(
                 "delegation.vault_forbidden",
                 "Vault policy denied access to the secret path",
-            ));
+            )));
         },
         s if !((200..300).contains(&s)) => {
-            return Err(PluginViolation::new(
+            return Err(Box::new(PluginViolation::new(
                 "delegation.vault_error",
                 format!("Vault KV read failed (HTTP {s})"),
-            ));
+            )));
         },
         _ => {},
     }
@@ -252,15 +249,11 @@ pub(crate) async fn kv_read(
 /// Revoke the current Vault token after its single KV read.
 ///
 /// `POST /v1/auth/token/revoke-self` with the token in `X-Vault-Token`.
-#[expect(
-    clippy::result_large_err,
-    reason = "PluginViolation is the hook boundary error type and preserves invalid-request details"
-)]
 fn revoke_request(
     vault_addr: &str,
     vault_token: &str,
     timeout: Duration,
-) -> Result<HttpRequest, PluginViolation> {
+) -> Result<HttpRequest, Box<PluginViolation>> {
     let url = format!("{vault_addr}/v1/auth/token/revoke-self");
     let request = HttpRequest::post(&url, Bytes::new())
         .timeout(timeout)
@@ -275,23 +268,19 @@ fn revoke_request(
     Ok(request)
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "PluginViolation is the hook boundary error type and preserves revocation failure details"
-)]
 fn finish_revoke(
     response: Result<praxis_policy_core::http::HttpResponse, HttpRequestError>,
-) -> Result<(), PluginViolation> {
+) -> Result<(), Box<PluginViolation>> {
     let response = response.map_err(|e| violation_for_transport("token revocation", &e))?;
 
     if !response.is_success() {
-        return Err(PluginViolation::new(
+        return Err(Box::new(PluginViolation::new(
             "delegation.vault_revoke_failed",
             format!(
                 "Vault token revocation failed (HTTP {}) — no delegated credential was returned",
                 response.status
             ),
-        ));
+        )));
     }
 
     Ok(())

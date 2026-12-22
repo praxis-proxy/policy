@@ -556,19 +556,23 @@ impl RateLimit {
         }
     }
 
-    async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
-        let context = self
+    /// Charge a request and return its denial when it cannot proceed.
+    async fn request_limit_violation(&self, extensions: &Extensions) -> Option<PluginViolation> {
+        let context = match self
             .resolve_values(extensions)
             .and_then(|values| self.check_context(values))
-            .map_err(|violation| *violation)?;
+        {
+            Ok(context) => context,
+            Err(violation) => return Some(*violation),
+        };
         let checked = self
             .limiter
             .check_and_update(&self.namespace, &context, extensions)
             .await;
         match checked {
-            Ok(mut result) if result.limited => Err(self.deny_exceeded(&mut result)),
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.deny_check_failed(&error)),
+            Ok(mut result) if result.limited => Some(self.deny_exceeded(&mut result)),
+            Ok(_) => None,
+            Err(error) => Some(self.deny_check_failed(&error)),
         }
     }
 }
@@ -586,9 +590,9 @@ impl HookHandler<HttpHook> for RateLimit {
         extensions: &Extensions,
         _ctx: &mut PluginContext,
     ) -> PluginResult<HttpPayload> {
-        self.internal_handle(extensions)
+        self.request_limit_violation(extensions)
             .await
-            .map_or_else(PluginResult::deny, |()| PluginResult::allow())
+            .map_or_else(PluginResult::allow, PluginResult::deny)
     }
 }
 
@@ -599,9 +603,9 @@ impl HookHandler<CmfHook> for RateLimit {
         extensions: &Extensions,
         _ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
-        self.internal_handle(extensions)
+        self.request_limit_violation(extensions)
             .await
-            .map_or_else(PluginResult::deny, |()| PluginResult::allow())
+            .map_or_else(PluginResult::allow, PluginResult::deny)
     }
 }
 

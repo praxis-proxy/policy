@@ -365,7 +365,7 @@ impl OAuthDelegator {
         &self,
         svid: &str,
         ext: &Extensions,
-    ) -> Result<String, PluginViolation> {
+    ) -> Result<String, Box<PluginViolation>> {
         let form = [
             ("grant_type", GRANT_TYPE_CLIENT_CREDENTIALS),
             (
@@ -384,8 +384,7 @@ impl OAuthDelegator {
         // one to reconcile.
         let request = self
             .token_request(&form)
-            .and_then(|r| self.with_idempotency_key(r, &key));
-        let request = request.map_err(|v| *v)?;
+            .and_then(|r| self.with_idempotency_key(r, &key))?;
 
         self.audit_mint(
             ext,
@@ -405,15 +404,18 @@ impl OAuthDelegator {
                 if !response.is_success() {
                     // Leg 1 submits the SVID as a `client_assertion`, which is
                     // why `idp_rejection` never echoes the body.
-                    return Err(idp_rejection("workload client_assertion", &response));
+                    return Err(Box::new(idp_rejection(
+                        "workload client_assertion",
+                        &response,
+                    )));
                 }
 
                 match serde_json::from_slice::<TokenExchangeResponse>(&response.body) {
                     Ok(parsed) => Ok(parsed.access_token),
-                    Err(e) => Err(PluginViolation::new(
+                    Err(e) => Err(Box::new(PluginViolation::new(
                         "delegation.bad_response",
                         format!("workload client_assertion response wasn't valid token JSON: {e}"),
-                    )),
+                    ))),
                 }
             },
         )
@@ -440,10 +442,10 @@ impl OAuthDelegator {
         description: &str,
         details: &[(&str, &str)],
         mint: F,
-    ) -> Result<T, PluginViolation>
+    ) -> Result<T, Box<PluginViolation>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<T, PluginViolation>>,
+        Fut: std::future::Future<Output = Result<T, Box<PluginViolation>>>,
     {
         let mut intent = EffectRecord::prepared("token_mint", description, key)
             .with_detail("token_endpoint", self.typed.token_endpoint.clone());
@@ -462,14 +464,15 @@ impl OAuthDelegator {
                 PluginError::Execution { code: Some(c), .. }
                     if c == "effect_phase_not_permitted" || c == "effect_extensions_detached"
             );
-            return Err(if wrong_phase {
+            let violation = if wrong_phase {
                 PluginViolation::new("delegation.effects_not_permitted", format!("{e}"))
             } else {
                 PluginViolation::new(
                     "delegation.effect_log_failed",
                     format!("could not durably record the token-mint intent: {e}"),
                 )
-            });
+            };
+            return Err(Box::new(violation));
         }
 
         let outcome = mint().await;
@@ -633,7 +636,7 @@ impl OAuthDelegator {
         &self,
         payload: &DelegationPayload,
         ext: &Extensions,
-    ) -> Result<Mint, PluginViolation> {
+    ) -> Result<Mint, Box<PluginViolation>> {
         let as_this_workload = *payload.subject() == DelegationSubject::ThisWorkload;
         let is_workload = *payload.subject() == DelegationSubject::CallerWorkload;
         let bearer = payload.bearer_token();
@@ -647,10 +650,7 @@ impl OAuthDelegator {
         // own `bearer` directly. `Cow` avoids cloning the (already
         // borrowed) bearer on the non-workload path.
         let subject_token: Cow<str> = if is_workload {
-            match self.mint_base_token(bearer, ext).await {
-                Ok(token) => Cow::Owned(token),
-                Err(violation) => return Err(violation),
-            }
+            Cow::Owned(self.mint_base_token(bearer, ext).await?)
         } else {
             Cow::Borrowed(bearer)
         };
@@ -712,21 +712,16 @@ impl OAuthDelegator {
         // Same ordering as leg 1: the key exists before the request does, so
         // an operator who has named an idempotency header gets it sent.
         let key = new_effect_key();
-        let request = match self.token_request(&form) {
-            Ok(r) => match r.header("authorization", self.basic_auth_header()) {
-                Ok(r) => match self.with_idempotency_key(r, &key) {
-                    Ok(r) => r,
-                    Err(v) => return Err(*v),
-                },
-                Err(e) => {
-                    return Err(PluginViolation::new(
-                        "delegation.bad_request",
-                        format!("could not attach client credentials: {e}"),
-                    ));
-                },
-            },
-            Err(v) => return Err(*v),
-        };
+        let request = self
+            .token_request(&form)?
+            .header("authorization", self.basic_auth_header())
+            .map_err(|e| {
+                PluginViolation::new(
+                    "delegation.bad_request",
+                    format!("could not attach client credentials: {e}"),
+                )
+            })?;
+        let request = self.with_idempotency_key(request, &key)?;
 
         // The bracket covers the POST and reading the answer, and stops
         // there. Everything below works on a token the IdP has already
@@ -739,15 +734,10 @@ impl OAuthDelegator {
                 "token exchange",
                 &[("audience", audience), ("scope", scope.as_str())],
                 || async {
-                    let response = match ext
+                    let response = ext
                         .http_request(request, RetryPolicy::undelivered_only())
                         .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return Err(self.violation_for("token-exchange POST", &e));
-                        },
-                    };
+                        .map_err(|e| self.violation_for("token-exchange POST", &e))?;
 
                     if !response.is_success() {
                         // Leg 2 submits the caller's bearer as `subject_token`,
@@ -756,18 +746,18 @@ impl OAuthDelegator {
                             (!as_this_workload).then_some(subject_token.as_ref()),
                             actor_requested.then_some(actor_token),
                         );
-                        return Err(with_binding_hint(
+                        return Err(Box::new(with_binding_hint(
                             idp_rejection("token exchange", &response),
                             &sent_bound,
-                        ));
+                        )));
                     }
 
                     match serde_json::from_slice::<TokenExchangeResponse>(&response.body) {
                         Ok(p) => Ok(p),
-                        Err(e) => Err(PluginViolation::new(
+                        Err(e) => Err(Box::new(PluginViolation::new(
                             "delegation.bad_response",
                             format!("IdP response wasn't valid token-exchange JSON: {e}"),
-                        )),
+                        ))),
                     }
                 },
             )
@@ -806,7 +796,7 @@ impl OAuthDelegator {
             )))
         };
         if parsed.scope.is_some() {
-            require_permissions(&effective_scopes).map_err(|violation| *violation)?;
+            require_permissions(&effective_scopes)?;
         }
 
         let jwt_scopes = if self.typed.strict_response_validation {
@@ -837,8 +827,7 @@ impl OAuthDelegator {
                 caller_identity,
                 !as_this_workload,
                 &self.typed.allowed_extra_scopes,
-            )
-            .map_err(|violation| *violation)?
+            )?
         } else {
             None
         };
@@ -848,7 +837,7 @@ impl OAuthDelegator {
         // what the delegated-token metadata reports. Route attenuation
         // capabilities are advisory extras and may be narrowed.
         if let Some(scopes) = jwt_scopes {
-            require_permissions(&scopes).map_err(|violation| *violation)?;
+            require_permissions(&scopes)?;
             effective_scopes = scopes;
         }
 
@@ -1003,7 +992,7 @@ impl HookHandler<TokenDelegateHook> for OAuthDelegator {
                 // One failed exchange may be reported to several
                 // coalesced waiters, hence the `Arc`. Nothing was
                 // cached: `get_or_mint` does not store an `Err`.
-                Err(violation) => return PluginResult::deny((*violation).clone()),
+                Err(violation) => return PluginResult::deny((**violation).clone()),
             },
             None => match self.exchange(payload, ext).await {
                 Ok(mint) => Served {
@@ -1011,7 +1000,7 @@ impl HookHandler<TokenDelegateHook> for OAuthDelegator {
                     source: Source::Mint,
                     minted_at: Utc::now(),
                 },
-                Err(violation) => return PluginResult::deny(violation),
+                Err(violation) => return PluginResult::deny(*violation),
             },
         };
 

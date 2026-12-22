@@ -1057,7 +1057,7 @@ impl RefHost {
         entity_type: &str,
         entity_name: &str,
         trace: &mut Trace,
-    ) -> Result<IdentityPayload, Option<PluginViolation>> {
+    ) -> Result<IdentityPayload, Option<Box<PluginViolation>>> {
         let ext = Extensions {
             meta: Some(Arc::new(MetaExtension {
                 entity_type: Some(entity_type.to_owned()),
@@ -1076,7 +1076,7 @@ impl RefHost {
         wait_background(bg).await;
         let result = trace.keep(result);
         if !result.continue_processing {
-            return Err(result.violation);
+            return Err(result.violation.map(Box::new));
         }
         IdentityPayload::from_pipeline_result(&result).ok_or(None)
     }
@@ -1087,7 +1087,7 @@ impl RefHost {
         hook: &str,
         ext: Extensions,
         trace: &mut Trace,
-    ) -> Result<(), Option<PluginViolation>> {
+    ) -> Result<(), Option<Box<PluginViolation>>> {
         let registered = match hook {
             HOOK_RATELIMIT_PRE_IDENTITY => self.pre_identity_hook,
             _ => self.post_identity_hook,
@@ -1104,7 +1104,7 @@ impl RefHost {
         if result.continue_processing {
             Ok(())
         } else {
-            Err(result.violation)
+            Err(result.violation.map(Box::new))
         }
     }
 
@@ -1157,13 +1157,23 @@ impl RefHost {
             .rate_limit(HOOK_RATELIMIT_PRE_IDENTITY, edge_ext, &mut trace)
             .await
         {
-            return deny(outcome, Stage::PreIdentityRateLimit, v, trace);
+            return deny(
+                outcome,
+                Stage::PreIdentityRateLimit,
+                v.map(|violation| *violation),
+                trace,
+            );
         }
         if let Err(v) = self
             .resolve_identity(&inbound, &http, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &mut trace)
             .await
         {
-            return deny(outcome, Stage::Identity, v, trace);
+            return deny(
+                outcome,
+                Stage::Identity,
+                v.map(|violation| *violation),
+                trace,
+            );
         }
 
         // Body phase.
@@ -1172,7 +1182,14 @@ impl RefHost {
             .await
         {
             Ok(identity) => identity,
-            Err(v) => return deny(outcome, Stage::Identity, v, trace),
+            Err(v) => {
+                return deny(
+                    outcome,
+                    Stage::Identity,
+                    v.map(|violation| *violation),
+                    trace,
+                );
+            },
         };
         let session = inbound.get("x-session-id").map(String::as_str);
         let mut identity_ext = mcp::tool_extensions(
@@ -1190,7 +1207,12 @@ impl RefHost {
             )
             .await
         {
-            return deny(outcome, Stage::PostIdentityRateLimit, v, trace);
+            return deny(
+                outcome,
+                Stage::PostIdentityRateLimit,
+                v.map(|violation| *violation),
+                trace,
+            );
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
