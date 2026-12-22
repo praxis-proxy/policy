@@ -142,8 +142,9 @@ where
     plan: Arc<RouteDispatchPlan>,
     /// Session ID resolved at request start by
     /// [`session_resolver::resolve_session`]: `agent.session_id` (tier 0),
-    /// then the subject's `session_id` (tier 1), then identity-derived
-    /// (tier 2), then none. `None` when no subject is present, so
+    /// then the subject's `session_id` (tier 1), then
+    /// `agent.asserted_session_id` (tier 2), then identity-derived (tier 3),
+    /// then none. `None` when no subject is present, so
     /// hydration and persistence become no-ops.
     session_id: Option<String>,
     /// Owner of `session_id` (a hash of the subject), passed to the store
@@ -193,7 +194,7 @@ where
         session_store: Arc<dyn SessionStore>,
     ) -> Result<Self, SessionStoreError> {
         // Resolve the session id: agent (tier 0), subject `session_id`
-        // (tier 1), identity-derived (tier 2), else none. Snapshotted before
+        // (tier 1), asserted (tier 2), identity-derived (tier 3), else none. Snapshotted before
         // hydration so the lookup is independent of the COW write
         // that hydration performs.
         let crypto_failed = |error: praxis_policy_core::crypto::CryptoError| {

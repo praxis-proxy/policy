@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-// 3-tier session-id resolver.
+// 4-tier session-id resolver.
 //
-// **There is deliberately no client-supplied header tier.** Letting a client
-// name its own session id reads like a feature — a smart client maintaining its
-// own session boundary — but an authenticated client could set the header to
-// another subject's known session id and inherit their accumulated taint labels,
-// or to a fresh value and escape its own tainted session. Either defeats
-// `session.labels`-based deny policies outright. If a deployment ever needs
-// client-supplied grouping, the shape to use is a subject-bound hash
-// (see "Key encoding" below), never the raw header value.
+// **A client-asserted session id ranks below every verified one.** Letting a
+// client name its own session reads like a feature, a smart client keeping its
+// own session boundary, but a client that names a fresh value escapes its own
+// tainted session. So an asserted id has its own tier, below the host and
+// credential sessions, is bound to the subject like every tier (a client never
+// reaches another subject's bucket), and is audited as `asserted` so a record
+// shows that nothing verified it.
 //
 // The resolver walks these tiers in order, returning the first hit:
 //
@@ -20,7 +19,8 @@
 //      authenticated subject, never across principals. Falls through when
 //      no subject is present. A host that copies a client-chosen value into
 //      it (a request header, an A2A `contextId`) lets that client pick a
-//      clean session and step around its own session-scoped taint.
+//      clean session and step around its own session-scoped taint; such a
+//      value belongs in tier 2.
 //
 //   1. `credential`: the issuer-established session, read from the typed
 //      `SecurityExtension.subject.session_id`. An identity resolver sets it
@@ -33,13 +33,19 @@
 //      **Subject-bound** the same way (a signed claim is per-issuer and may
 //      repeat across principals, so the key must still include the subject).
 //
-//   2. `identity`   — derived: hash of (sub, caller_workload, this_workload).
+//   2. `asserted`: `AgentExtension.asserted_session_id`, a session the
+//      request named and nothing verified, such as a header the host maps
+//      on an operator's opt-in. **Subject-bound** the same way. Used only
+//      when tiers 0 and 1 are empty, so it can split an identity-derived
+//      session but never a host or credential one.
+//
+//   3. `identity`   — derived: hash of (sub, caller_workload, this_workload).
 //      No special infrastructure needed; the triple is already populated
 //      by the JWT identity plugin's claim mapping. Same user + same agent +
 //      same gateway = same session, stable across token refresh (the
 //      claims are stable even when the token string isn't).
 //
-//   3. `none`       — no usable identifier; caller (CmfPluginInvoker)
+//   4. `none`       — no usable identifier; caller (CmfPluginInvoker)
 //      skips hydration / persistence. Returns `Ok(None)` so the caller
 //      can distinguish "no session" from "resolver error" if we ever
 //      add an error variant.
@@ -137,9 +143,9 @@ fn subject_scoped(
 /// Resolve a session id from the request's `Extensions`. Returns
 /// `Some((id, source))` on the first tier that hits, or `None` when
 /// every tier comes up empty (anonymous request, no claims, no
-/// header, no identity).
+/// asserted id, no identity).
 ///
-/// Identity-tier (2) requires at minimum `security.subject.id` to be
+/// Identity-tier (3) requires at minimum `security.subject.id` to be
 /// populated — without an end-user identifier there's no meaningful
 /// session boundary to hash against. The other two identity-triple
 /// components (`caller_workload`, `this_workload`) are hashed as absent
@@ -186,7 +192,18 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
         return Ok(Some((bound, SessionSource::Credential)));
     }
 
-    // Tier 2: identity-derived. Hash the triple
+    // Tier 2: a session the request asserted and nothing verified. Ranked
+    // below the credential so a client cannot split a verified login, and
+    // subject-bound like the tiers above.
+    if let Some(agent) = ext.agent.as_deref()
+        && let Some(sid) = agent.asserted_session_id.as_deref()
+        && !sid.is_empty()
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::Asserted, sid)?
+    {
+        return Ok(Some((bound, SessionSource::Asserted)));
+    }
+
+    // Tier 3: identity-derived. Hash the triple
     // (end-user : calling agent : our gateway) — stable across token
     // refresh because all three components survive token rotation.
     if let Some(sec) = ext.security.as_deref() {
@@ -209,7 +226,7 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
         }
     }
 
-    // Tier 3: no session.
+    // Tier 4: no session.
     Ok(None)
 }
 
@@ -607,16 +624,89 @@ mod tests {
         );
     }
 
-    // The client-supplied `X-PPE-Session-Id` header tier is
-    // intentionally absent — it has no slot in the walk above.
-    //
-    // A client-supplied header tier is excluded by design; this
-    // does not. See the module-level doc comment for the threat model.
-    // A spoofing-regression guard lives below in
-    // `header_x_policy_session_id_is_ignored`.
+    /// Extensions with an asserted session id, an optional agent session and
+    /// an optional credential session, for `subject`.
+    fn asserted_ext(
+        subject: Option<&str>,
+        asserted: &str,
+        agent_session: Option<&str>,
+        credential_session: Option<&str>,
+    ) -> Extensions {
+        let agent = AgentExtension {
+            session_id: agent_session.map(String::from),
+            asserted_session_id: Some(asserted.into()),
+            ..Default::default()
+        };
+        Extensions {
+            agent: Some(Arc::new(agent)),
+            security: Some(Arc::new(SecurityExtension {
+                subject: Some(subject_with_session(subject, credential_session)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn tier2_identity_derived_when_no_claim() {
+    fn tier2_asserted_wins_over_identity_and_is_subject_bound() {
+        let (sid, src) = resolve_session(&asserted_ext(Some("alice"), "conv-1", None, None))
+            .expect("should resolve");
+        assert_eq!(src, SessionSource::Asserted);
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Asserted, "conv-1")
+        );
+        assert_ne!(sid, "conv-1", "raw asserted value must not be the key");
+
+        let (bob, _) = resolve_session(&asserted_ext(Some("bob"), "conv-1", None, None)).unwrap();
+        assert_ne!(sid, bob, "the same asserted value under another subject");
+    }
+
+    #[test]
+    fn tier2_asserted_keys_never_name_another_tiers_bucket() {
+        let asserted = subject_scoped(Some("alice"), SessionSource::Asserted, "s-1");
+        assert_ne!(
+            asserted,
+            subject_scoped(Some("alice"), SessionSource::Agent, "s-1")
+        );
+        assert_ne!(
+            asserted,
+            subject_scoped(Some("alice"), SessionSource::Credential, "s-1")
+        );
+    }
+
+    #[test]
+    fn tier2_asserted_ranks_below_agent_and_credential() {
+        let (_, src) =
+            resolve_session(&asserted_ext(Some("alice"), "conv-1", Some("host"), None)).unwrap();
+        assert_eq!(src, SessionSource::Agent);
+
+        let (sid, src) =
+            resolve_session(&asserted_ext(Some("alice"), "conv-1", None, Some("kc-1"))).unwrap();
+        assert_eq!(src, SessionSource::Credential);
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Credential, "kc-1"),
+            "an asserted id cannot split a verified login"
+        );
+    }
+
+    #[test]
+    fn tier2_asserted_skips_empty_and_subjectless_values() {
+        let (_, src) = resolve_session(&asserted_ext(Some("alice"), "", None, None)).unwrap();
+        assert_eq!(src, SessionSource::Identity);
+        assert_eq!(
+            resolve_session(&asserted_ext(None, "conv-1", None, None)),
+            None
+        );
+    }
+
+    // The resolver never reads a request header itself. A host that opts in
+    // maps one into `asserted_session_id` (tier 2). A spoofing-regression
+    // guard lives below in `header_x_policy_session_id_is_ignored`.
+
+    #[test]
+    fn tier3_identity_derived_when_no_claim() {
         let sec = SecurityExtension {
             subject: Some(subject_with_session(Some("alice@corp.com"), None)),
             caller_workload: Some(WorkloadIdentity {
@@ -643,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn tier2_identity_is_stable_across_calls() {
+    fn tier3_identity_is_stable_across_calls() {
         // Same triple → same session id. Property guarantees that
         // a token refresh (which doesn't change sub/caller/this) keeps
         // the session intact.
@@ -669,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn tier2_distinguishes_different_users() {
+    fn tier3_distinguishes_different_users() {
         let alice = SecurityExtension {
             subject: Some(subject_with_session(Some("alice"), None)),
             ..Default::default()
@@ -684,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn tier2_distinguishes_different_agents() {
+    fn tier3_distinguishes_different_agents() {
         // Same user, two different agents → different sessions.
         // Important so a malicious agent's accumulated taints don't
         // affect a different agent that user runs.
@@ -704,13 +794,13 @@ mod tests {
     }
 
     #[test]
-    fn tier3_no_session_when_no_data() {
+    fn tier4_no_session_when_no_data() {
         let ext = Extensions::default();
         assert!(resolve_session(&ext).is_none());
     }
 
     #[test]
-    fn tier3_no_session_when_no_subject_id() {
+    fn tier4_no_session_when_no_subject_id() {
         // Security exists but no subject id → identity can't hash.
         // Claim is absent too. Should be None.
         let sec = SecurityExtension {
@@ -819,16 +909,12 @@ mod tests {
 
     #[test]
     fn header_x_policy_session_id_is_ignored() {
-        // A client-supplied `X-PPE-Session-Id`
-        // header tier between credential and identity. We deliberately
-        // dropped it: an authenticated client could set the header to
-        // another subject's session id and inherit their accumulated
-        // taints, or to a random unused value and escape their own
-        // tainted session. This test pins that behaviour: the header is
-        // present, no credential session exists, and the resolver still falls
-        // through to identity-derived (or none) rather than honoring
-        // the header. If a future PR adds a header tier without
-        // subject binding, this test fails.
+        // The resolver never reads a raw request header: a client-chosen
+        // value reaches it only when the host maps one into
+        // `asserted_session_id`, subject-bound and audited as `asserted`.
+        // This test pins that: the header is present, no other session
+        // exists, and the resolver still falls through to identity-derived
+        // rather than honoring the header.
         let sec = SecurityExtension {
             subject: Some(subject_with_session(Some("alice"), None)),
             caller_workload: Some(WorkloadIdentity {

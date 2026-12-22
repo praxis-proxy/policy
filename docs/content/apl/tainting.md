@@ -137,11 +137,12 @@ a long-running session's information-flow history is not lost.
 
 A host-supplied session id (`agent.session_id`) ranks first. It is for a
 session the host or an issuer established, and it is bound to the subject. A
-host that passes in a client-asserted value, such as a request header, lets the
-client start a clean session and reset its own session taint.
+host that passes in a client-asserted value there, such as a request header,
+lets the client start a clean session and reset its own session taint.
 
 Without a host-supplied session id, the session is the subject's session id,
-or failing that one derived from the caller's identity. The `identity/jwt`
+then an asserted session id, or failing both one derived from the caller's
+identity. The `identity/jwt`
 resolver sets the subject's session id through its claim map, and every preset
 reads it from the `session_id` claim. To scope taint to an IdP login, map the
 claim the IdP signs its login session into. For Keycloak, that is `sid`:
@@ -188,6 +189,14 @@ decides session boundaries: a new login, or switching keys, starts a different
 session-scoped history.
 A `subject` scope for taint that must survive a new session is tracked in
 [#217](https://github.com/praxis-proxy/policy/issues/217).
+
+An asserted session id (`agent.asserted_session_id`) is one the request named
+and nothing verified, such as a header a host maps when an operator opts in. It
+is used only when there is no host or subject session id, so it can split an
+identity-derived session but never a verified login. It is bound to the subject
+like every session id, and audit records its source as `asserted`. A caller
+that chooses it can still leave a session it tainted by naming a new one, so a
+host should fill it only from a value a trusted layer set or checked.
 
 ### What audit records about the session
 

@@ -410,6 +410,7 @@ not stable across requests.
 |---|---|---|
 | `agent.input` | String | `Some` |
 | `agent.session_id` | String | `Some` |
+| `agent.asserted_session_id` | String | `Some` |
 | `agent.conversation_id` | String | `Some` |
 | `agent.turn` | Int | `Some` |
 | `agent.agent_id` | String | `Some` |

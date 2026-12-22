@@ -25,6 +25,9 @@ pub fn extract_agent(agent: &AgentExtension, bag: &mut AttributeBag) {
     if let Some(v) = &agent.session_id {
         bag.set("agent.session_id", v.clone());
     }
+    if let Some(v) = &agent.asserted_session_id {
+        bag.set("agent.asserted_session_id", v.clone());
+    }
     if let Some(v) = &agent.conversation_id {
         bag.set("agent.conversation_id", v.clone());
     }
@@ -74,6 +77,7 @@ mod tests {
     fn populates_present_fields_only() {
         let agent = AgentExtension {
             session_id: Some("sess-1".into()),
+            asserted_session_id: Some("asserted-1".into()),
             conversation_id: Some("conv-9".into()),
             turn: Some(3),
             agent_id: Some("hr-agent".into()),
@@ -88,6 +92,10 @@ mod tests {
         let mut bag = AttributeBag::new();
         extract_agent(&agent, &mut bag);
         assert_eq!(bag.get_string("agent.session_id"), Some("sess-1"));
+        assert_eq!(
+            bag.get_string("agent.asserted_session_id"),
+            Some("asserted-1")
+        );
         assert_eq!(bag.get_int("agent.turn"), Some(3));
         assert_eq!(
             bag.get_string("agent.conversation.summary"),

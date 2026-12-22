@@ -39,6 +39,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   one login would otherwise hold a separate session on each route; a factory
   reports its mapping through `PluginFactory::session_id_mapping`.
   ([#217](https://github.com/praxis-proxy/policy/issues/217))
+- **Asserted session tier.** `AgentExtension` gains `asserted_session_id`, a
+  session id the request named and nothing verified, such as a request header
+  a host maps when an operator opts in. The session resolver uses it after
+  `agent.session_id` and the subject's `session_id` and before the
+  identity-derived session, so it can split an identity session but never a
+  verified login. It is bound to the subject and tier-tagged like the other
+  tiers, `SessionSource::Asserted` (`asserted`) records it in audit, and APL
+  reads it as `agent.asserted_session_id` under `read_agent`. A caller that
+  chooses the value can still leave a session it tainted by naming a new one,
+  so fill it only from a value a trusted layer set or checked.
+  `AgentExtension` struct literals need the field or `..Default::default()`,
+  and an exhaustive `match` on `SessionSource` needs the new arm.
 - **Audit records the resolved session.** `SecurityExtension` gains `session`,
   an opaque `audit_id` (a SHA-256 digest of the session store key, never the key
   or the raw session id) and the tier it came from. The APL route handler
@@ -54,7 +66,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - **`SessionSource` lives in `praxis_policy_core::extensions`.** It now
-  serializes as `agent`, `credential` or `identity`. The old path,
+  serializes as `agent`, `credential`, `asserted` or `identity`. The old path,
   `praxis_policy_apl_runtime::session_resolver::SessionSource`, re-exports it.
   `SecurityExtension` gains a public field: struct literals need `session` or
   `..Default::default()`.

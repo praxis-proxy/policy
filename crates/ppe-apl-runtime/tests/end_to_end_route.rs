@@ -1256,7 +1256,16 @@ fn credential_ext(subject_id: &str, session_id: &str) -> Extensions {
     }
 }
 
-/// A subject and nothing else, so the session is identity-derived (tier 2).
+/// A subject and an asserted session id, so the session is asserted (tier 2).
+fn asserted_ext(subject_id: &str, asserted: &str) -> Extensions {
+    let mut ext = identity_ext(subject_id);
+    let mut agent = praxis_policy_core::extensions::AgentExtension::default();
+    agent.asserted_session_id = Some(asserted.into());
+    ext.agent = Some(Arc::new(agent));
+    ext
+}
+
+/// A subject and nothing else, so the session is identity-derived (tier 3).
 fn identity_ext(subject_id: &str) -> Extensions {
     let mut subject = praxis_policy_core::extensions::SubjectExtension::default();
     subject.id = Some(subject_id.into());
@@ -1285,6 +1294,7 @@ async fn each_tier_publishes_its_source() {
             credential_ext("alice", "kc-login-1"),
             SessionSource::Credential,
         ),
+        (asserted_ext("alice", "conv-2"), SessionSource::Asserted),
         (identity_ext("alice"), SessionSource::Identity),
     ];
     for (ext, want) in cases {
