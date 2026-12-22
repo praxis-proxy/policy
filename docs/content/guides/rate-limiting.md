@@ -242,11 +242,9 @@ attribute denies before counters change.
 `conditions` decide whether a rule applies. `variables` choose its counter
 key. A rule with no `variables` uses one shared counter for all matching
 requests; a rule with `variables: [subject_id]` gives each subject a counter.
-Every matching rule must produce a key. For example,
-`{'alice': 'known'}[subject_id]` produces no key for Charlie. If the rule
-matches Charlie, the plugin denies with `ratelimit.check_failed` (503)
-before changing this instance's counters. To apply the rule only to Alice,
-put `subject_id == 'alice'` in `conditions`.
+If a counter key does not resolve, Limitador skips only that rule. For example,
+`{'alice': 'known'}[subject_id]` produces no key for Charlie. To apply the rule
+only to Alice, put `subject_id == 'alice'` in `conditions`.
 
 Conditions and variables run in Limitador's CEL environment: the standard
 library plus the strings and lists extensions, over the configured binding
@@ -255,7 +253,9 @@ available here.
 CEL macros such as
 `exists`, `all`, `map`, and `filter` can introduce local names. For example,
 `['/api/'].exists(prefix, path.startsWith(prefix))` needs a binding for
-`path`, not for the local `prefix`. An unbound free name fails the load.
+`path`, not for the local `prefix`. Load-time validation rejects unbound
+free names, unknown functions and message types, and non-boolean
+conditions such as `subject_id + '-suffix'`.
 Limitador's `limit.name` and `limit.id` metadata are available in
 conditions, not counter expressions.
 There is no mapping from Kuadrant's `auth.identity.*` or `request.*`

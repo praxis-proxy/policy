@@ -9,8 +9,8 @@ in `praxis-policy-builtins` behind the `experimental-ratelimit` feature; the
 
 The [rate-limiting guide] covers policy examples, host integration,
 counter behavior, denials, and limits. The source is split across
-`config.rs` (config validation), `cel.rs` (expression checks),
-`factory.rs` (instance construction), and `handler.rs` (request checks).
+`config.rs` (config validation), `factory.rs` (instance construction),
+and `handler.rs` (expression checks and request checks).
 
 To run the focused tests or benchmark:
 

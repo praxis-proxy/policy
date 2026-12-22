@@ -155,16 +155,19 @@ dispatch mode:
 
 `ratelimit/limitador` refuses `on_error` other than `fail` and `mode` other
 than `sequential` at load, in both modes, so no I4 configured default can
-admit a request the limiter did not check. If Limitador returns a condition evaluation
-error, the plugin denies with `ratelimit.check_failed` (503) before any
-counter changes. This also applies to conditions that use `limit` metadata.
+admit a request the limiter did not check. If Limitador returns a condition
+or counter key evaluation error, the plugin denies with `ratelimit.check_failed`
+(503) before any counter changes. This also applies to conditions that use
+`limit` metadata. An unresolved counter key skips only its rule.
 Tests: `a_rate_limit_denial_returns_the_plugin_violation_unchanged` and
 `an_override_config_the_factory_rejects_fails_the_load` in
 `crates/ppe-core/src/engine.rs`; `a_typed_policy_scope_is_rejected_in_hook_mode`
 in `crates/ppe-core/src/config.rs`;
 `on_error_other_than_fail_and_non_sequential_modes_fail_to_load`,
 `a_condition_evaluation_error_denies_as_check_failed`,
-and `a_missing_client_address_denies_before_any_counter_changes` in
+`a_condition_error_denies_before_other_counters_change`,
+`an_unresolved_computed_key_skips_the_rule_and_keeps_the_others`, and
+`a_missing_client_address_denies_before_any_counter_changes` in
 `crates/builtins/tests/ratelimit/main.rs`.
 
 **I15. A failed `credential_bind:` step never releases a credential.** A
