@@ -23,6 +23,7 @@ name it by `kind`.
 | `opa` | decision point | `opa` | Evaluate Rego, embedded (dialect `opa`). |
 | `valkey` | session store | `valkey` | Persist Session Taint labels across processes. CIBA can use the same server for approvals. See [Session Taint](../apl/tainting.md). |
 | `vault` | secret provider | `secrets-vault` | Resolve `secret:` references from Vault KV v2. Not auto-registered: it needs an `HttpTransport` the host supplies. |
+| `budget/admission` | rate-limit plugin | `experimental-budget` | Admit each LLM request against the Metering Service's precomputed budget flags at `ratelimit.llm_input`, listed under `rate_limits:`, and deny an exhausted budget with 429. Reports the values it read at `ratelimit.llm_output` for the usage event. Experimental and excluded from `builtins`. See [Budget admission](../guides/rate-limiting.md#budget-admission). |
 | `quota` | policy plugin | `experimental-quota` | Enforce a per-principal token budget through Limitador. Experimental and excluded from `builtins`. |
 | `ratelimit/limitador` | rate-limit plugin | `experimental-ratelimit` or `experimental-ratelimit-redis` | Count requests with in-memory counters (default) or shared Redis counters at `ratelimit.pre_identity`, `ratelimit.post_identity`, or `ratelimit.llm_input`, listed under `rate_limits:`, and deny with 429. Token accounting uses either store at `ratelimit.llm_input` and `ratelimit.llm_output` with `unit: tokens`. Experimental and excluded from `builtins`. See [Rate Limiting](../guides/rate-limiting.md). |
 
@@ -85,6 +86,7 @@ praxis-policy = { version = "0.10.0", features = ["jwt", "cedar"] }
 | `opa` | the `opa` decision point |
 | `valkey` | the Valkey session store, and the redis and TLS stack it carries |
 | `secrets-vault` | the Vault KV v2 secret provider. Not auto-registered: it needs an `HttpTransport` the host supplies |
+| `experimental-budget` | the opt-in Metering Service budget admission plugin; includes `valkey` for its store connection; excluded from `builtins` |
 | `experimental-quota` | the opt-in Limitador-backed token quota plugin; excluded from `builtins` |
 | `experimental-ratelimit` | the opt-in Limitador request rate limiter with in-memory counters; excluded from `builtins` |
 | `experimental-ratelimit-redis` | includes `experimental-ratelimit` and enables `storage: redis` with a host-provided connection provider |
