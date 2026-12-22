@@ -581,6 +581,7 @@ impl AplRouteHandler {
                 modified_payload: None,
                 modified_extensions: None,
                 violation: Some(v),
+                published_session: invoker.resolved_session().cloned(),
             }));
         }
 

@@ -271,10 +271,17 @@ mod tests {
 
     #[test]
     fn the_audit_id_is_a_domain_separated_digest_of_the_store_key() {
-        let key = subject_scoped(Some("alice"), "kc-login-1");
+        let key = subject_scoped(Some("alice"), SessionSource::TokenClaim, "kc-login-1");
         let id = audit_id(&key);
         assert_eq!(id, audit_id(&key), "stable for one session");
-        assert_ne!(id, audit_id(&subject_scoped(Some("alice"), "kc-login-2")));
+        assert_ne!(
+            id,
+            audit_id(&subject_scoped(
+                Some("alice"),
+                SessionSource::TokenClaim,
+                "kc-login-2"
+            ))
+        );
         assert_ne!(id, key);
         assert!(!id.contains(&key), "the store key is not a substring");
         assert_eq!(id.len(), 64);
@@ -730,7 +737,7 @@ mod tests {
         // A client-chosen session id spelling `{actor}:{aud}` must not land
         // in the identity bucket of another agent acting for the same user.
         let identity = extensions_with_security(SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice@corp.com"), &[])),
+            subject: Some(subject_with_session(Some("alice@corp.com"), None)),
             caller_workload: Some(WorkloadIdentity {
                 client_id: Some("agent-007".into()),
                 ..Default::default()
@@ -757,10 +764,7 @@ mod tests {
         // name the bucket of an issuer-signed session claim.
         let header = extensions_with_agent_and_subject("sess-1", "alice");
         let claim = extensions_with_security(SecurityExtension {
-            subject: Some(subject_with_claims(
-                Some("alice"),
-                &[("session_id", "sess-1")],
-            )),
+            subject: Some(subject_with_session(Some("alice"), Some("sess-1"))),
             ..Default::default()
         });
         let (header_sid, src) = resolve_session(&header).unwrap();
@@ -774,7 +778,7 @@ mod tests {
     fn an_absent_workload_and_a_workload_named_dash_key_different_buckets() {
         let mk = |actor: Option<&str>| {
             extensions_with_security(SecurityExtension {
-                subject: Some(subject_with_claims(Some("alice"), &[])),
+                subject: Some(subject_with_session(Some("alice"), None)),
                 caller_workload: actor.map(|a| WorkloadIdentity {
                     client_id: Some(a.into()),
                     ..Default::default()
