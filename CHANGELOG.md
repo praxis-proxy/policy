@@ -116,7 +116,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `build_rego_input` return `Result<_, KeyTooDeep>`
   ([#480](https://github.com/praxis-proxy/policy/pull/480)).
 - **Dependency updates.** chrono 0.4.46 and hyper-util 0.1.22
-  ([#470](https://github.com/praxis-proxy/policy/pull/470)), and tokio 1.54.2,
+  ([#470](https://github.com/praxis-proxy/policy/pull/470)), and tokio 1.55.0,
   tracing 0.1.45, hyper-rustls 0.27.11 and redis 1.8.5
   ([#491](https://github.com/praxis-proxy/policy/pull/491)).
 
@@ -326,6 +326,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#467](https://github.com/praxis-proxy/policy/pull/467)), and update
   testcontainers for the Valkey tests
   ([#468](https://github.com/praxis-proxy/policy/pull/468)).
+- Building the workspace's tests now needs Rust 1.95, because testcontainers
+  turns on tokio's `parking_lot` feature and tokio 1.55 uses parking_lot 0.13.
+  The published crates still build on Rust 1.92.
 - Update the PR review tracker workflow
   ([#469](https://github.com/praxis-proxy/policy/pull/469),
   [#475](https://github.com/praxis-proxy/policy/pull/475)) and remove the PR
