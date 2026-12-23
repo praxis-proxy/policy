@@ -1144,6 +1144,7 @@ fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Se
         modified_payload: None,
         modified_extensions: None,
         violation: Some(PluginViolation::new(code, reason)),
+        metadata: None,
         published_session: None,
     })
 }

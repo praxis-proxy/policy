@@ -232,6 +232,66 @@ Both codes are exported beside the engine's, as
 `credential_plan`, so every host raises the same strings. The engine never
 raises them.
 
+## Plugin metadata
+
+An allowed request can carry plugin output the host must act on, such as a
+usage record or a signal to forward. A plugin returns it as
+`PluginResult::metadata`, and the engine hands it to the host as
+`PipelineResult::metadata`: an object keyed by plugin name, holding each
+plugin's value as it returned it.
+
+- Only `sequential` and `transform` plugins contribute, and only when the
+  pipeline honored their result. A plugin that denied, failed, or had its
+  stop ignored in `transform` adds nothing.
+- A denied request keeps the metadata of the plugins that ran before the
+  denial, so the host can still account for what they recorded.
+- `metadata` is `None` when no plugin returned any.
+
+The key is the plugin's `name:` from the document, so two instances of the
+same kind never collide and no plugin can write under another's key. Look up
+the instances you read by name.
+
+In this document, `usage-tag` records the caller's tier on every LLM request
+and `model-gate` refuses one model. Both are host-registered kinds:
+
+<!-- evaluate: plugin-metadata -->
+```yaml
+plugins:
+  - name: usage-tag
+    kind: example/usage-tag
+    hooks: [ratelimit.llm_input]
+    config:
+      tier: gold
+  - name: model-gate
+    kind: example/model-gate
+    hooks: [ratelimit.llm_input]
+    config:
+      refuse: legacy-model
+
+global:
+  rate_limits: [usage-tag, model-gate]
+
+routes:
+  - llm: gpt-4o
+  - llm: legacy-model
+```
+
+A request for `gpt-4o` is allowed with `{"usage-tag": {"tier": "gold"}}`. A
+request for `legacy-model` is denied by `model-gate` and still carries
+`{"usage-tag": {"tier": "gold"}}`; the denier's own metadata, if any, is
+dropped. A host reads its entry by name:
+
+```rust
+let (result, _) = engine
+    .invoke_named::<CmfHook>(HOOK_RATELIMIT_LLM_INPUT, payload, extensions, None)
+    .await;
+let tier = result
+    .metadata
+    .as_ref()
+    .and_then(|metadata| metadata.get("usage-tag"))
+    .and_then(|tag| tag.get("tier"));
+```
+
 ## Related pages
 
 - [Provider credentials](provider-credentials.md): the configuration behind the
