@@ -777,9 +777,10 @@ impl AplRouteHandler {
         // `candidate_constraint` extension slot so the host router reads
         // it TYPED off `PipelineResult.modified_extensions` — the same
         // in-process, type-shared channel `raw_credentials.delegated_tokens`
-        // rides. `extensions_changed` doesn't track this
-        // slot, so we force `modified_extensions` to `Some` here to
-        // guarantee the constraint reaches the executor's merge.
+        // rides. The fold is not part of `final_extensions`, so
+        // `extensions_changed` cannot see it: force
+        // `modified_extensions` to `Some` here to guarantee the
+        // constraint reaches the executor's merge.
         if let Some(constraint) = folded_constraint {
             let mut owned = modified_extensions
                 .take()
@@ -1027,7 +1028,16 @@ fn extensions_changed(before: &Extensions, after: &Extensions) -> bool {
         (None, None) => false,
         _ => true,
     };
-    // `http` and `custom` are mutable slots; `candidate_constraint` is handled above.
+    // A plugin holding `write_candidate_constraint` may narrow the backends and
+    // change nothing else. Missing it would let the request route unrestricted.
+    let constraint_changed = match (
+        before.candidate_constraint.as_ref(),
+        after.candidate_constraint.as_ref(),
+    ) {
+        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+        (None, None) => false,
+        _ => true,
+    };
     let http_changed = match (before.http.as_ref(), after.http.as_ref()) {
         (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
         (None, None) => false,
@@ -1042,6 +1052,7 @@ fn extensions_changed(before: &Extensions, after: &Extensions) -> bool {
         || security_changed
         || delegation_changed
         || raw_creds_changed
+        || constraint_changed
         || http_changed
         || custom_changed
 }
@@ -1599,6 +1610,24 @@ mod tests {
                 &with_custom(&Arc::new(CustomMap::new()))
             ),
             "a replaced custom slot must be detected"
+        );
+
+        use praxis_policy_core::extensions::CandidateConstraintExtension;
+        let constraint = Arc::new(CandidateConstraintExtension::default());
+        let with_constraint = |c: &Arc<CandidateConstraintExtension>| Extensions {
+            candidate_constraint: Some(Arc::clone(c)),
+            ..Extensions::default()
+        };
+        assert!(
+            !extensions_changed(&with_constraint(&constraint), &with_constraint(&constraint)),
+            "the same constraint Arc on both sides is not a change"
+        );
+        assert!(
+            extensions_changed(
+                &with_constraint(&constraint),
+                &with_constraint(&Arc::new(CandidateConstraintExtension::default()))
+            ),
+            "a replaced candidate constraint must be detected"
         );
     }
 }

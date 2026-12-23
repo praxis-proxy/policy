@@ -22,12 +22,19 @@
 )]
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use praxis_policy_core::cmf::enums::Role;
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
+use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::error::PluginError;
 use praxis_policy_core::extensions::{
     CandidateConstraintExtension, CredentialConstraintExtension, Extensions, MetaExtension, OnEmpty,
 };
+use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
+use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
+use praxis_policy_core::plugin::{Plugin, PluginConfig};
 
 use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
 
@@ -44,10 +51,50 @@ fn meta_for_tool(name: &str) -> MetaExtension {
     meta
 }
 
-/// Build a engine wired with the APL visitor from `yaml`. `restrict`
-/// needs no plugins of its own, so no factories are registered.
+/// Narrows the request to the `eu` region and changes nothing else.
+struct EuOnly(PluginConfig);
+
+#[async_trait]
+impl Plugin for EuOnly {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+impl HookHandler<CmfHook> for EuOnly {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let mut owned = extensions.cow_copy();
+        owned.candidate_constraint = Some(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..Default::default()
+        });
+        PluginResult::modify_extensions(owned)
+    }
+}
+
+struct EuOnlyFactory;
+
+impl PluginFactory for EuOnlyFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(EuOnly(config.clone()));
+        let handler = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![("cmf.tool_pre_invoke", handler)],
+        })
+    }
+}
+
+/// Build a engine wired with the APL visitor from `yaml`. `restrict` needs no
+/// plugins of its own; `eu_only` is for routes that run one that narrows.
 async fn build_manager(yaml: &str) -> Arc<PolicyEngine> {
     let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("eu_only", Box::new(EuOnlyFactory));
     register_apl(
         &mgr,
         AplOptions {
@@ -324,4 +371,26 @@ routes:
     )
     .await;
     assert!(merged.credential_constraint.is_none());
+}
+
+#[tokio::test]
+async fn a_constraint_that_only_a_plugin_writes_reaches_the_host() {
+    let merged = infer(
+        "
+engine_settings: { dispatch: policy }
+plugins:
+  - name: residency
+    kind: eu_only
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [write_candidate_constraint]
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - run(residency)
+",
+    )
+    .await;
+    let candidates = constraint(&merged).expect("the plugin's constraint stands");
+    assert_eq!(candidates.allow_regions, Some(vec!["eu".to_owned()]));
 }
