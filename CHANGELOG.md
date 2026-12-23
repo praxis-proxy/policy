@@ -63,9 +63,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Audit records the resolved session.** `SecurityExtension::session` holds an
   opaque `audit_id`, a SHA-256 digest of the session store key and never the raw
   id, and the tier it came from, on allows and denials alike. Only the APL route
-  handler sets it, and the engine clears a caller-supplied value. The OCSF
-  reference sink fills `ai_agent.instance_uid` from it when the agent sent no
-  session id and records both under `unmapped`.
+  handler sets it, and the engine clears a caller-supplied value. Records from a
+  hook with no plugins, a route-resolution denial, an identity-stage denial, a
+  session-store load failure or a session-hashing failure carry no session. The
+  OCSF reference sink fills `ai_agent.instance_uid` from it when the agent sent
+  no session id and records both under `unmapped`.
   ([#474](https://github.com/praxis-proxy/policy/pull/474))
 - **Extend a claim-map preset inline.** `identity/jwt` accepts `claim_mapper`
   and `claim_map` together: the inline map extends the preset field by field,
