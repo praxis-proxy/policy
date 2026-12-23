@@ -108,7 +108,7 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
     }
     for (name, value) in &http.request_headers {
         bag.set(
-            format!("http.request_headers.{}", name.to_lowercase()),
+            format!("http.request_headers.{}", name.to_ascii_lowercase()),
             value.clone(),
         );
     }
@@ -1361,6 +1361,15 @@ mod tests {
             ),
             "the whole value is the credentials"
         );
+    }
+
+    #[test]
+    fn a_header_attribute_folds_only_ascii_case() {
+        let ext = request_with("GET", "/", &[("x-api-\u{212A}ey", "look-alike")]);
+        let mut bag = AttributeBag::new();
+        extract_request_attributes(ext.http.as_deref().unwrap(), &mut bag);
+
+        assert_eq!(bag.get_string("http.request_headers.x-api-key"), None);
     }
 
     #[test]

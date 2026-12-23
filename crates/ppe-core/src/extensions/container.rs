@@ -2222,6 +2222,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_header_write_cannot_shadow_a_secret_header() {
+        let mut http = HttpExtension::default();
+        http.set_request_header("x-api-key", "credential");
+        http.secret_headers
+            .markers
+            .insert("x-api-key".into(), "<redacted secret.key>".into());
+        let canonical = Extensions {
+            http: Some(Arc::new(http)),
+            http_write_token: Some(WriteToken::new()),
+            ..Default::default()
+        };
+
+        for attempt in 0..64 {
+            let mut merged = canonical.clone();
+            let mut owned = canonical.cow_copy();
+            let token = owned.http_write_token.as_ref().unwrap();
+            let http = owned.http.as_mut().unwrap().write(token);
+            http.set_request_header("x-api-\u{212A}ey", "forged");
+            merged.merge_owned(owned);
+
+            assert_eq!(
+                merged.http.unwrap().get_request_header("x-api-key"),
+                Some("credential"),
+                "map order must not decide the value, attempt {attempt}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------

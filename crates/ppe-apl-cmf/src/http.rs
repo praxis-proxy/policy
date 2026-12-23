@@ -56,7 +56,7 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     }
     for (k, v) in &http.response_headers {
         bag.set(
-            format!("http.response_headers.{}", k.to_lowercase()),
+            format!("http.response_headers.{}", k.to_ascii_lowercase()),
             v.clone(),
         );
     }

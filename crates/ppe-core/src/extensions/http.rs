@@ -338,17 +338,20 @@ impl HttpExtension {
 
 // -- Internal helpers --
 
+/// Folds ASCII case only, as secret header markers do. Unicode folding would let
+/// a different name, such as one spelled with U+212A for `k`, answer for this one.
 fn get_header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
-    let lower = name.to_lowercase();
     headers
         .iter()
-        .find(|(k, _)| k.to_lowercase() == lower)
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
 }
 
 fn remove_header_ci(headers: &mut HashMap<String, String>, name: &str) -> Option<String> {
-    let lower = name.to_lowercase();
-    let key = headers.keys().find(|k| k.to_lowercase() == lower).cloned();
+    let key = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(name))
+        .cloned();
     key.and_then(|k| headers.remove(&k))
 }
 
@@ -414,6 +417,19 @@ mod tests {
         http.set_request_header("Authorization", "Bearer tok");
         assert_eq!(http.get_request_header("authorization"), Some("Bearer tok"));
         assert_eq!(http.get_request_header("AUTHORIZATION"), Some("Bearer tok"));
+    }
+
+    #[test]
+    fn a_header_lookup_folds_only_ascii_case() {
+        let mut http = HttpExtension::default();
+        http.set_request_header("x-api-\u{212A}ey", "look-alike");
+        http.set_response_header("x-api-\u{212A}ey", "look-alike");
+
+        assert_eq!(http.get_request_header("x-api-key"), None);
+        assert_eq!(http.get_response_header("x-api-key"), None);
+        assert_eq!(http.remove_request_header("x-api-key"), None);
+        assert!(http.add_request_header("X-API-Key", "real"));
+        assert_eq!(http.get_request_header("x-api-key"), Some("real"));
     }
 
     #[test]
