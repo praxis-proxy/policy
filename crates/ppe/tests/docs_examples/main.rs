@@ -39,7 +39,8 @@
 // PDPs, and `basic_recipe.rs` sends a Basic credential through the block
 // marked `<!-- evaluate: basic-htpasswd -->`. `cel_condition.rs` loads the block
 // marked `<!-- evaluate: cel-authentication-condition -->` with its plugins
-// built, and `readme.rs` does the same for the README's example. None of these markers changes how this file validates the block.
+// built, `budget_admission.rs` does the same for
+// `<!-- evaluate: budget-admission -->`, and `readme.rs` for the README's example. None of these markers changes how this file validates the block.
 //
 // The blocks marked `<!-- evaluate: bearer-jwt-issuer -->` and
 // `<!-- evaluate: bearer-jwt-issuer-cel -->` on the identity page run in
@@ -67,6 +68,8 @@ use praxis_policy_core::config::parse_config;
 
 #[cfg(feature = "basic")]
 mod basic_recipe;
+#[cfg(feature = "experimental-budget")]
+mod budget_admission;
 #[cfg(all(feature = "cel", feature = "api-key"))]
 mod cel_condition;
 #[cfg(all(feature = "opa", feature = "cel"))]

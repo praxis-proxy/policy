@@ -471,4 +471,60 @@ changes. A missing map key in a condition makes it false.
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador
 service. Its counters can survive restarts and be shared by replicas.
 
+## Budget admission
+
+`budget/admission` admits each LLM request against a budget the Metering
+Service keeps. It is a limiter with remote state: the service prices usage and
+precomputes one flag per identity level and resource, `allow`, `over` or
+`deny`, and the plugin reads them before the upstream call. Enable the
+`experimental-budget` Cargo feature; like `ratelimit/limitador`, it is
+excluded from `builtins`.
+
+The plugin runs at `ratelimit.llm_input`, after the `llm:` route's policy
+chain allows, and reports the values it read at `ratelimit.llm_output` so the
+usage event carries them. List it under `global.rate_limits` so every `llm:`
+route reaches it; with other limiters, the list order is the evaluation order.
+
+<!-- evaluate: budget-admission -->
+```yaml
+plugins:
+  - name: budget
+    kind: budget/admission
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject, read_teams, read_claims]
+    config:
+      connection:
+        endpoint: localhost:6379
+      identity:
+        tenant: { value: team-alpha }
+
+global:
+  rate_limits: [budget]
+
+routes:
+  - llm: claude-sonnet
+  - llm: gpt-4o
+```
+
+`identity.tenant` scopes every read and never comes from the request. The
+default subjects are the user (`subject.id`), up to 50 groups
+(`subject.teams`) and the organization (`claim.org_id`). A missing subject
+narrows the read to the levels that remain, at least the tenant; it never
+skips budgeting.
+
+| Flag or failure | Result |
+| --- | --- |
+| `deny` | 429 `budget.exhausted` |
+| `over` | admitted, reported as over budget |
+| `allow`, or no flag | admitted |
+| timeout or unreachable store | `on_error`: `allow` (default) or 503 |
+| authentication failure or corrupt flag | 503 `budget.backend_unavailable` |
+
+Off localhost the connection requires TLS; use the Metering Service's
+read-only credential, never the session store. Give every budgeted model an
+explicit `llm:` route: a glob would let a client name models nobody budgeted,
+and each new name is admitted until its flags exist. The plugin README,
+`crates/builtins/src/plugins/budget/README.md`, documents every field,
+violation code and failure class.
+
 [Limitador]: https://github.com/Kuadrant/limitador
