@@ -428,7 +428,7 @@ CEL is compiled in only when the host enables the `cel` Cargo feature of
 `praxis-policy`, which is off by default:
 
 ```toml
-praxis-policy = { version = "0.9.0", features = ["cel"] }  # or ["builtins"]
+praxis-policy = { version = "0.10.0", features = ["cel"] }  # or ["builtins"]
 ```
 
 The config must also have a `- kind: cel` entry under `global.pdp`. The

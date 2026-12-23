@@ -299,7 +299,7 @@ global:
   http.request_headers` before reading it.
 - **CEL must be compiled in and configured.** The host must enable the `cel`
   Cargo feature of `praxis-policy`, which is off by default:
-  `praxis-policy = { version = "0.9.0", features = ["cel"] }`, or
+  `praxis-policy = { version = "0.10.0", features = ["cel"] }`, or
   `features = ["builtins"]`, which includes it. The config must also have
   `- kind: cel` under `global.pdp`. If either is missing, the load fails.
 - **It is compiled at load**, so a syntax error or a variable other than
