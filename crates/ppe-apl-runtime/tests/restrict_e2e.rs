@@ -394,3 +394,67 @@ routes:
     let candidates = constraint(&merged).expect("the plugin's constraint stands");
     assert_eq!(candidates.allow_regions, Some(vec!["eu".to_owned()]));
 }
+
+#[tokio::test]
+async fn a_route_restrict_narrows_a_plugins_constraint_in_either_order() {
+    for steps in [
+        "[run(residency), { restrict: { allow_models: [vllm/*] } }]",
+        "[{ restrict: { allow_models: [vllm/*] } }, run(residency)]",
+    ] {
+        let merged = infer(&format!(
+            "
+engine_settings: {{ dispatch: policy }}
+plugins:
+  - name: residency
+    kind: eu_only
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [write_candidate_constraint]
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation: {steps}
+"
+        ))
+        .await;
+        let candidates = constraint(&merged).expect("both constraints stand");
+        assert_eq!(
+            candidates.allow_regions,
+            Some(vec!["eu".to_owned()]),
+            "{steps}"
+        );
+        assert_eq!(
+            candidates.allow_models,
+            Some(vec!["vllm/*".to_owned()]),
+            "{steps}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restrict_that_contradicts_an_existing_constraint_fails_closed() {
+    let existing = CandidateConstraintExtension {
+        custom: [("gpu".to_owned(), "h100".to_owned())].into(),
+        ..Default::default()
+    };
+    let ext = Extensions {
+        meta: Some(Arc::new(meta_for_tool("infer"))),
+        candidate_constraint: Some(Arc::new(existing)),
+        ..Default::default()
+    };
+    let (result, _bg) = build_manager(
+        "
+engine_settings: { dispatch: policy }
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - restrict: { custom: { gpu: a100 } }
+",
+    )
+    .await
+    .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+    .await;
+    assert!(!result.continue_processing);
+    let violation = result.violation.expect("the conflict names itself");
+    assert_eq!(violation.code, "policy.restrict_conflict");
+}

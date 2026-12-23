@@ -59,7 +59,7 @@ use praxis_policy_apl_core::AttributeTree;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::plugin_decl::PluginRegistry;
 
-use crate::candidate_constraint::{fold_candidate_constraints, fold_credential_constraints};
+use crate::candidate_constraint::{fold_credential_constraints, narrow_candidate_constraint};
 use praxis_policy_apl_core::route::{RoutePayload, StructuredInput, evaluate_post, evaluate_pre};
 use praxis_policy_apl_core::rules::{CompiledRoute, DenyResponse};
 use praxis_policy_apl_core::step::PdpResolver;
@@ -671,17 +671,6 @@ impl AplRouteHandler {
         // No-op when no taints emitted.
         invoker.apply_session_taints(&decision.taints).await;
 
-        // Fold this request's `restrict` constraints into one typed
-        // `CandidateConstraintExtension`. A custom-label contradiction
-        // (two restricts requiring the same label to differ) cannot be
-        // honored by any backend, so it fails closed below (mirrors the
-        // persist-failure handling). `Ok(None)` = no restrict fired.
-        let (folded_constraint, constraint_conflict) =
-            match fold_candidate_constraints(&decision.constraints) {
-                Ok(folded) => (folded, None),
-                Err(e) => (None, Some(e)),
-            };
-
         // Commit any session-scoped labels accumulated during this
         // request. No-op when there was no session id. The result is
         // folded into the decision below — captured here because
@@ -694,6 +683,19 @@ impl AplRouteHandler {
         // (e.g. a redact stage that rewrote args.text).
         let final_payload = invoker.current_payload().await;
         let final_extensions = invoker.current_extensions().await;
+
+        // Fold this request's `restrict` constraints into one typed
+        // `CandidateConstraintExtension`, on top of any constraint a plugin
+        // or an earlier handler left in the slot. A custom-label contradiction
+        // (two restricts requiring the same label to differ) cannot be
+        // honored by any backend, so it fails closed below (mirrors the
+        // persist-failure handling). `Ok(None)` = no restrict fired.
+        let existing_constraint = final_extensions.candidate_constraint.as_deref();
+        let (folded_constraint, constraint_conflict) =
+            match narrow_candidate_constraint(existing_constraint, &decision.constraints) {
+                Ok(folded) => (folded, None),
+                Err(e) => (None, Some(e)),
+            };
 
         // Write events retain policy edits even when their output equals the input.
         let mut envelope_replaced: Option<(&'static str, EnvelopeReplaced)> = None;

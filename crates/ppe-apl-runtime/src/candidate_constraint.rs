@@ -56,7 +56,30 @@ impl std::fmt::Display for ConstraintConflict {
 pub fn fold_candidate_constraints(
     constraints: &[CandidateConstraint],
 ) -> Result<Option<CandidateConstraintExtension>, ConstraintConflict> {
-    if constraints.is_empty() {
+    narrow_candidate_constraint(None, constraints)
+}
+
+/// Fold `constraints` onto the constraint already in the slot, which a plugin
+/// or an earlier handler wrote. Replacing it instead would let a route widen
+/// what they narrowed.
+///
+/// Returns `Ok(None)` when no `restrict` narrows the backends, so the slot
+/// keeps what it holds.
+/// # Errors
+///
+/// Returns `ConstraintConflict` when a `custom` key would have to hold two
+/// different values.
+pub(crate) fn narrow_candidate_constraint(
+    existing: Option<&CandidateConstraintExtension>,
+    constraints: &[CandidateConstraint],
+) -> Result<Option<CandidateConstraintExtension>, ConstraintConflict> {
+    // A credential-only `restrict` says nothing about backends, so its default
+    // `on_empty` must not tighten another one's.
+    let mut constraints = constraints
+        .iter()
+        .filter(|c| c.restricts_candidates())
+        .peekable();
+    if constraints.peek().is_none() {
         return Ok(None);
     }
 
@@ -71,9 +94,18 @@ pub fn fold_candidate_constraints(
     // lands on `Deny` in the common case.
     let mut on_empty = OnEmpty::Fallback;
 
-    // A credential-only `restrict` says nothing about backends, so its default
-    // `on_empty` must not tighten another one's.
-    for c in constraints.iter().filter(|c| c.restricts_candidates()) {
+    // An empty constraint restricts nothing, so its `on_empty` does not count.
+    if let Some(existing) = existing.filter(|e| !e.is_empty()) {
+        intersect_into(&mut allow_models, existing.allow_models.as_deref());
+        intersect_into(&mut allow_regions, existing.allow_regions.as_deref());
+        intersect_into(&mut allow_sites, existing.allow_sites.as_deref());
+        deny_models.extend(existing.deny_models.iter().cloned());
+        tiers.extend(existing.max_cost_tiers.iter().cloned());
+        custom.clone_from(&existing.custom);
+        on_empty = existing.on_empty;
+    }
+
+    for c in constraints {
         intersect_into(&mut allow_models, c.allow_models.as_deref());
         intersect_into(&mut allow_regions, c.allow_regions.as_deref());
         intersect_into(&mut allow_sites, c.allow_sites.as_deref());
@@ -387,6 +419,82 @@ mod tests {
         assert_eq!(
             fold_candidate_constraints(&[a.clone(), b.clone()]).unwrap(),
             fold_candidate_constraints(&[b, a]).unwrap()
+        );
+    }
+
+    #[test]
+    fn narrowing_an_existing_constraint_matches_folding_both_at_once() {
+        let first = CandidateConstraint {
+            allow_models: Some(strs(&["vllm/*", "anthropic/*"])),
+            deny_models: strs(&["openai/*"]),
+            allow_regions: Some(strs(&["eu", "us"])),
+            allow_sites: Some(strs(&["a", "b"])),
+            max_cost_tier: Some("standard".into()),
+            custom: [("gpu".to_owned(), "h100".to_owned())].into(),
+            on_empty: AplOnEmpty::Deny,
+            ..c()
+        };
+        let second = CandidateConstraint {
+            allow_models: Some(strs(&["anthropic/*", "cohere/*"])),
+            deny_models: strs(&["mistral/*"]),
+            allow_regions: Some(strs(&["eu"])),
+            allow_sites: Some(strs(&["b", "c"])),
+            max_cost_tier: Some("cheap".into()),
+            custom: [("tenancy".to_owned(), "dedicated".to_owned())].into(),
+            on_empty: AplOnEmpty::Fallback,
+            ..c()
+        };
+        let existing = fold(std::slice::from_ref(&first));
+        assert_eq!(
+            narrow_candidate_constraint(Some(&existing), std::slice::from_ref(&second)).unwrap(),
+            Some(fold(&[first, second]))
+        );
+    }
+
+    #[test]
+    fn a_route_that_restricts_no_backend_leaves_the_existing_constraint_alone() {
+        let existing = fold(&[CandidateConstraint {
+            allow_regions: Some(strs(&["eu"])),
+            ..c()
+        }]);
+        let credentials_only = CandidateConstraint {
+            allow_credentials: Some(strs(&["openai"])),
+            ..c()
+        };
+        for constraints in [vec![], vec![credentials_only]] {
+            assert_eq!(
+                narrow_candidate_constraint(Some(&existing), &constraints).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_existing_constraint_does_not_tighten_on_empty() {
+        let fallback = CandidateConstraint {
+            allow_regions: Some(strs(&["eu"])),
+            on_empty: AplOnEmpty::Fallback,
+            ..c()
+        };
+        let existing = CandidateConstraintExtension::default();
+        let narrowed = narrow_candidate_constraint(Some(&existing), &[fallback]).unwrap();
+        assert_eq!(narrowed.map(|n| n.on_empty), Some(OnEmpty::Fallback));
+    }
+
+    #[test]
+    fn an_existing_custom_label_conflicts_with_a_different_value() {
+        let gpu = |model: &str| CandidateConstraint {
+            custom: [("gpu".to_owned(), model.to_owned())].into(),
+            ..c()
+        };
+        let existing = fold(&[gpu("h100")]);
+        assert_eq!(
+            narrow_candidate_constraint(Some(&existing), &[gpu("a100")]).unwrap_err(),
+            ConstraintConflict {
+                key: "gpu".into(),
+                existing: "h100".into(),
+                incoming: "a100".into(),
+            }
         );
     }
 }

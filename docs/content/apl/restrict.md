@@ -178,7 +178,10 @@ the fine-grained decision, then pin routing on allow.
 
 Multiple `restrict` effects in one request fold into a single constraint:
 allow-sets intersect, deny-sets and `custom` grow, tier ceilings combine, and
-`on_empty` takes the strictest. The result rides out on the typed
+`on_empty` takes the strictest. A constraint that a plugin already wrote folds in
+by the same rules, so a route can narrow it but not widen it. Two `custom` values
+for one label cannot both hold, so PPE denies that request with
+`policy.restrict_conflict`. The result rides out on the typed
 `candidate_constraint` extension (see [Extensions](../concepts/extensions.md)) —
 the same in-process channel minted delegation tokens use, not a request header.
 
