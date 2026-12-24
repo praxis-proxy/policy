@@ -31,7 +31,7 @@ use hashbrown::HashMap;
 use praxis_policy_apl_core::step::PdpResolver;
 use tracing::{error, info, trace, warn};
 
-use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
+use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL, ENTITY_RESOURCE};
 use crate::config::{self, PolicyConfig, config_error};
 use crate::context::PluginContextTable;
 use crate::error::PluginError;
@@ -52,6 +52,15 @@ pub const DEFAULT_ROUTE_CACHE_MAX_ENTRIES: usize = 10_000;
 /// Violation code for a request whose path the engine could not read.
 /// Stable, so a host can map it without matching on the reason text.
 pub const VIOLATION_UNREADABLE_REQUEST_PATH: &str = "unreadable_request_path";
+
+/// Violation code for a resource name with a `.` or `..` segment in its path.
+/// Stable, so a host can map it without matching on the reason text.
+pub const VIOLATION_RESOURCE_DOT_SEGMENT: &str = "resource_dot_segment";
+
+/// Violation code for a named entity no route matches, of a type the `global`
+/// and `global.defaults.<entity>` policy cannot apply to. Stable, so a host can
+/// map it without matching on the reason text.
+pub const VIOLATION_ENTITY_POLICY_UNAVAILABLE: &str = "entity_policy_unavailable";
 
 /// Violation code for a request an `assertions:` entry refused to forward
 /// because its source gave no value that can be sent. Stable, so a host can map
@@ -79,8 +88,9 @@ const DETAIL_HTTP_STATUS: &str = "http.status";
 ///
 /// Resolving no route is not an error: the request falls back to the global
 /// policy, as it always has. This is produced when the request line cannot be
-/// read at all and at least one `http:` route is declared, when a request
-/// carries no entity metadata under a configured policy, and when a
+/// read at all and at least one `http:` route is declared, when a resource name
+/// has a dot segment and at least one `resource:` route is declared, when a
+/// request carries no entity metadata under a configured policy, and when a
 /// `rate_limits:` step has no limiter in the running snapshot. Matching uses the
 /// path as given, so the engine and the host's router read one string; a string
 /// that breaks the rules of a path is one the engine cannot vouch is the string
@@ -95,6 +105,11 @@ pub enum RouteResolutionError {
     /// The request path broke a rule that makes a path readable.
     #[error("the request path cannot be read: {0}")]
     UnreadablePath(#[from] http_path::PathError),
+
+    /// A resource name has a `.` or `..` segment in its path, which a glob
+    /// matches as text and a backend may resolve to a name outside it.
+    #[error("the resource name has a `.` or `..` path segment")]
+    ResourceDotSegment,
 
     /// The request carried no entity metadata, and the configuration declares
     /// a policy that is written in terms of it.
@@ -116,14 +131,22 @@ pub enum RouteResolutionError {
     /// snapshot.
     #[error("a credential_bind step has no plugin in the running configuration")]
     CredentialBindUnavailable,
+
+    /// No route matches the named entity, and the `global` and
+    /// `global.defaults.<entity>` policy it would run cannot apply to its type.
+    #[error(
+        "no route matches this entity, and the global policy for its entity type could not be \
+         loaded"
+    )]
+    EntityPolicyUnavailable,
 }
 
 impl RouteResolutionError {
     /// The denial a host turns into a wire-level status. `400` for an
-    /// unreadable path or an unidentified request, because the request itself
-    /// is malformed rather than forbidden: the engine is missing something the
-    /// host was supposed to supply, and no rule was ever reached to forbid
-    /// anything. `503` for a missing limiter or checker, because the fault is
+    /// unreadable path, a resource dot segment or an unidentified request,
+    /// because the request itself is malformed rather than forbidden and no
+    /// rule was ever reached to forbid anything. `503` for a missing limiter or
+    /// checker, or a catch-all policy that could not load, because the fault is
     /// the engine's state, not the request.
     fn violation(self) -> crate::error::PluginViolation {
         match self {
@@ -132,6 +155,10 @@ impl RouteResolutionError {
                 cause.to_string(),
             )
             .with_proto_error_code(400),
+            Self::ResourceDotSegment => {
+                crate::error::PluginViolation::new(VIOLATION_RESOURCE_DOT_SEGMENT, self.to_string())
+                    .with_proto_error_code(400)
+            },
             Self::UnidentifiedRequest => {
                 crate::error::PluginViolation::new(VIOLATION_UNIDENTIFIED_REQUEST, self.to_string())
                     .with_proto_error_code(400)
@@ -147,6 +174,15 @@ impl RouteResolutionError {
             .with_proto_error_code(503),
             Self::RevocationUnavailable => crate::revocation::unavailable(),
             Self::CredentialBindUnavailable => crate::credential_plan::unavailable(),
+            Self::EntityPolicyUnavailable => crate::error::PluginViolation::new(
+                VIOLATION_ENTITY_POLICY_UNAVAILABLE,
+                self.to_string(),
+            )
+            .with_details(std::collections::HashMap::from([(
+                DETAIL_HTTP_STATUS.to_owned(),
+                serde_json::json!(503),
+            )]))
+            .with_proto_error_code(503),
         }
     }
 }
@@ -155,6 +191,24 @@ impl RouteResolutionError {
 /// is only worth denying over when a route could have answered for it.
 fn declares_http_route(config: &PolicyConfig) -> bool {
     config.routes.iter().any(|route| route.http.is_some())
+}
+
+/// Whether the configuration declares any `resource:` route. Without one
+/// every resource name runs the same policy, so a dot segment changes nothing.
+fn declares_resource_route(config: &PolicyConfig) -> bool {
+    config.routes.iter().any(|route| route.resource.is_some())
+}
+
+/// Whether a resource name is refused before any route is resolved for it: it
+/// has a dot segment and a `resource:` route could match it as text.
+fn refuses_resource_name(
+    routing_config: Option<&PolicyConfig>,
+    entity_type: Option<&str>,
+    entity_name: Option<&str>,
+) -> bool {
+    entity_type == Some(ENTITY_RESOURCE)
+        && entity_name.is_some_and(crate::resource_uri::has_dot_segment)
+        && routing_config.is_some_and(declares_resource_route)
 }
 
 /// Whether the configuration declares a policy at all.
@@ -182,6 +236,7 @@ fn declares_a_policy(config: &PolicyConfig, snapshot: &RuntimeSnapshot) -> bool 
         || config.global.revocation.is_some()
         || config.global.credential_bind.is_some()
         || !snapshot.route_annotations.is_empty()
+        || !snapshot.entity_catchalls.is_empty()
 }
 
 /// Whether any level declares an `assertions:` block.
@@ -203,36 +258,6 @@ fn declares_assertions(config: &PolicyConfig) -> bool {
             .values()
             .any(|bundle| bundle.assertions.is_some())
         || config.routes.iter().any(|route| route.assertions.is_some())
-}
-
-/// Whether any named route uses a glob selector.
-///
-/// This avoids resolving routes before annotation lookup in exact/list-only configs.
-fn declares_glob_named_routes(config: &PolicyConfig) -> bool {
-    config.routes.iter().any(|route| {
-        [
-            route.tool.as_ref(),
-            route.resource.as_ref(),
-            route.prompt.as_ref(),
-            route.llm.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(is_glob_selector)
-    })
-}
-
-/// Whether a selector can match a different name through wildcards.
-///
-/// `*` and `?` are the whole set: `wildmatch` defines no others and no escapes,
-/// so `hr-[a-z]` is the literal eight characters rather than a character class.
-/// A literal selector needs nothing here, because its annotation key and the
-/// request name agree whenever it matches.
-fn is_glob_selector(selector: &config::StringOrList) -> bool {
-    match selector {
-        config::StringOrList::Single(pattern) => pattern.as_str().contains(['*', '?']),
-        config::StringOrList::List(_) => false,
-    }
 }
 
 /// Turn a refused assertion into a denial, keeping what the pipeline recorded.
@@ -329,13 +354,15 @@ fn keep_branches(
     }
 }
 
-/// Builds the `config:` overrides an `authentication:` plan chooses, each
+/// Builds the `config:` overrides an `authentication:` plan runs, each
 /// within `deadline`: a request waits on the build, so one that hangs must
 /// not hold it past the budget a resolver gets.
 struct OverrideBuilder<'a> {
     engine: &'a PolicyEngine,
     context: &'a crate::factory::FactoryContext,
     deadline: std::time::Duration,
+    /// The matched route's name, for the alarm a failed build raises.
+    route: Option<&'a str>,
 }
 
 #[async_trait::async_trait]
@@ -348,18 +375,24 @@ impl crate::identity::conditional::BuildOverride for OverrideBuilder<'_> {
         let built = self
             .engine
             .create_override_instance(base, overrides, self.context);
-        let timed = praxis_policy_orchestration::timeout(
+        let outcome = praxis_policy_orchestration::timeout(
             self.deadline,
             || std::time::Duration::ZERO,
             built,
-        );
-        if let Ok(entry) = timed.await {
-            return entry;
+        )
+        .await;
+        if let Ok(Some(entry)) = outcome {
+            return Some(entry);
         }
         warn!(
+            alarm = "authentication_override_unavailable",
+            route = self.route.unwrap_or("(no route matched)"),
             resolver = base.plugin_ref.name(),
+            timed_out = outcome.is_err(),
             deadline_seconds = self.deadline.as_secs(),
-            "an authentication override was not built within plugin_timeout",
+            "an authentication `config:` override could not be built, so requests that run it \
+             are denied with auth.resolver_unavailable rather than run with the plugin's own \
+             config",
         );
         None
     }
@@ -649,6 +682,35 @@ fn merge_override_config(base: &PluginConfig, override_config: &serde_json::Valu
     merged
 }
 
+/// The config a route `plugins:` override describes. `capabilities` and
+/// `on_error` replace the base values, though a route may only narrow the
+/// secrets the plugin's own entry grants, and `config` replaces the base
+/// `config` wholesale.
+///
+/// # Errors
+///
+/// A `config` that does not convert to JSON.
+fn route_override_config(
+    base: &PluginConfig,
+    config_override: Option<&serde_yaml::Value>,
+    capabilities_override: Option<&std::collections::HashSet<String>>,
+    on_error_override: Option<crate::plugin::OnError>,
+) -> Result<PluginConfig, String> {
+    let mut merged = base.clone();
+    if let Some(caps) = capabilities_override {
+        merged.capabilities = narrow_secret_grants(&base.capabilities, caps, &base.name);
+    }
+    if let Some(on_error) = on_error_override {
+        merged.on_error = on_error;
+    }
+    if let Some(config) = config_override {
+        let config = serde_json::to_value(config)
+            .map_err(|e| format!("the override `config:` does not convert to JSON: {e}"))?;
+        merged.config = Some(config);
+    }
+    Ok(merged)
+}
+
 /// A route's capability list, with its `read_secret:` grants limited to the
 /// ones the plugin's own entry holds.
 ///
@@ -812,6 +874,84 @@ fn validate_branch_handlers(
     Ok(())
 }
 
+/// Refuse an `authentication:` step whose `config:` override is not a
+/// mapping, is rejected by the plugin's factory, or builds an instance with no
+/// `identity.resolve` handler. The instance is dropped: a request builds and
+/// initializes its own within `plugin_timeout`, and denies while it cannot.
+///
+/// Must run with no engine lock held, for the reason
+/// [`create_plugin_instances`] gives.
+fn validate_authentication_overrides(
+    config: &PolicyConfig,
+    factories: &[Arc<dyn crate::factory::PluginFactory>],
+    context: &crate::factory::FactoryContext,
+) -> Result<(), Box<PluginError>> {
+    use crate::identity::HOOK_IDENTITY_RESOLVE;
+
+    for (section, step) in config::authentication_override_steps(config) {
+        let Some(override_config) = step.config_override.as_ref() else {
+            continue;
+        };
+        let Some((base, factory)) = config
+            .plugins
+            .iter()
+            .zip(factories)
+            .find(|(plugin, _)| plugin.name == step.name)
+        else {
+            continue;
+        };
+        let where_declared = format!("`{section}` authentication step (plugin '{}')", step.name);
+        if !override_config.is_object() {
+            return Err(config_error(format!(
+                "{where_declared}: the step's `config:` must be a mapping"
+            )));
+        }
+        let merged = merge_override_config(base, override_config);
+        let scoped = context.for_plugin(factory.needs_session_store_context(&merged));
+        let instance = factory.create_with(&merged, &scoped).map_err(|e| {
+            config_error(format!(
+                "{where_declared}: the plugin's factory rejects the step's `config:` override: {e}"
+            ))
+        })?;
+        if factory.session_id_mapping(base)? != factory.session_id_mapping(&merged)? {
+            return Err(config_error(format!(
+                "{where_declared}: the step's `config:` override takes the subject's session id \
+                 from somewhere other than the plugin's own config does, so one login would hold \
+                 separate session state, such as taint, where each applies; map \
+                 `subject.session_id` the same way in both"
+            )));
+        }
+        if !instance
+            .handlers
+            .iter()
+            .any(|(hook, _)| *hook == HOOK_IDENTITY_RESOLVE)
+        {
+            return Err(config_error(format!(
+                "{where_declared}: the instance built for the step's `config:` override serves \
+                 no `{HOOK_IDENTITY_RESOLVE}` handler"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The registered entries for the plugins `resolved` names, in its order. A
+/// name with no handler for the hook is left out. A `config:` override is not
+/// built here: a list carrying one runs as an [`AuthenticationPlan`], which
+/// denies while the override cannot be built.
+///
+/// [`AuthenticationPlan`]: crate::identity::conditional::AuthenticationPlan
+fn registered_entries(
+    entries: &[crate::registry::HookEntry],
+    resolved: &[config::ResolvedPlugin],
+) -> Vec<crate::registry::HookEntry> {
+    resolved
+        .iter()
+        .filter_map(|plugin| entries.iter().find(|e| e.plugin_ref.name() == plugin.name))
+        .cloned()
+        .collect()
+}
+
 /// The entries one rate-limit hook dispatches for a request, in `rate_limits:`
 /// order.
 ///
@@ -973,8 +1113,8 @@ impl Default for PolicyEngineConfig {
 ///   Rust callers.
 ///
 /// - **`invoke_by_name()`** — dynamic dispatch. The hook name is a
-///   string. Payload is `Box<dyn PluginPayload>`. Used by Python/Go/WASM
-///   callers via the FFI or `PyO3` bindings.
+///   string. Payload is `Box<dyn PluginPayload>`. Used by hosts that call
+///   by hook name.
 ///
 /// Both paths use the same registry, executor, and 5-phase pipeline.
 ///
@@ -1115,6 +1255,13 @@ pub(crate) struct RuntimeSnapshot {
     /// `run(name)` references inside APL rules).
     route_annotations: HashMap<AnnotationKey, crate::registry::HookEntry>,
 
+    /// The handler for a named entity no route matches, keyed by
+    /// `(entity_type, hook_name)`. It runs `global` plus the entity's
+    /// `global.defaults`. Kept apart from `route_annotations` so
+    /// [`PolicyEngine::has_hooks_for`] counts only a catch-all that stacks an
+    /// entity default.
+    entity_catchalls: HashMap<(String, String), EntityCatchall>,
+
     /// The `http:` routes that declare `authentication:`, by the name each
     /// resolves under. Derived from `policy_config` when the snapshot is built,
     /// so the identity hook reads an answer instead of walking the route table
@@ -1158,9 +1305,6 @@ pub(crate) struct RuntimeSnapshot {
     /// under. Read on the generic-HTTP path when a request carries no readable
     /// path, for the same reason its authentication counterpart is.
     http_routes_declaring_assertions: Arc<[String]>,
-
-    /// Whether any named route uses a glob selector.
-    declares_glob_named_routes: bool,
 
     /// The secret store published with this snapshot.
     ///
@@ -1219,8 +1363,21 @@ impl RuntimeSnapshot {
     ) -> bool {
         entries.is_empty()
             && self.route_annotations.is_empty()
+            && self.entity_catchalls.is_empty()
             && !self.declares_structural_steps(hook_name)
     }
+}
+
+/// What a named entity no route matches runs at one hook.
+#[derive(Clone)]
+struct EntityCatchall {
+    /// The handler, or `None` when the policy cannot apply to the entity type
+    /// and such a call is refused.
+    entry: Option<crate::registry::HookEntry>,
+
+    /// Whether the handler stacks a `global.defaults.<entity>` layer, which
+    /// runs nowhere else, so a host has to dispatch the entity's hooks for it.
+    entity_default: bool,
 }
 
 /// Composite key for route annotations. Includes the hook name so a single
@@ -2193,7 +2350,6 @@ fn snapshot_from_config(
         && config::declares_conditional_authentication(&policy_config);
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
-    let declares_glob_named_routes = declares_glob_named_routes(&policy_config);
     RuntimeSnapshot {
         registry,
         executor,
@@ -2202,6 +2358,7 @@ fn snapshot_from_config(
         pdp_router,
         route_cache_max_entries,
         route_annotations: HashMap::new(),
+        entity_catchalls: HashMap::new(),
         http_routes_declaring_authentication,
         http_routes_declaring_rate_limits,
         http_routes_declaring_revocation,
@@ -2216,7 +2373,6 @@ fn snapshot_from_config(
         step_overrides,
         declares_assertions,
         http_routes_declaring_assertions,
-        declares_glob_named_routes,
         secrets,
     }
 }
@@ -2414,6 +2570,7 @@ impl PolicyEngine {
             pdp_router: Arc::new(crate::pdp::PdpRouter::new()),
             route_cache_max_entries: config.route_cache_max_entries,
             route_annotations: HashMap::new(),
+            entity_catchalls: HashMap::new(),
             http_routes_declaring_authentication: Arc::from(Vec::new()),
             http_routes_declaring_rate_limits: Arc::from(Vec::new()),
             http_routes_declaring_revocation: Arc::from(Vec::new()),
@@ -2428,7 +2585,6 @@ impl PolicyEngine {
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
             http_routes_declaring_assertions: Arc::from(Vec::new()),
-            declares_glob_named_routes: false,
             secrets: None,
         };
         Self {
@@ -2692,8 +2848,15 @@ impl PolicyEngine {
                     policy_config,
                     config::RouteQuery::named(entity_type, entity_name).with_scope(request_scope),
                 );
-                !config::identity_resolvers_named_by_route(policy_config, matched.as_ref())
-                    .is_empty()
+                // A name no route matches authenticates through its entity
+                // default, as `identity.resolve` resolves it.
+                let request_entity_type = (entity_type != ENTITY_HTTP).then_some(entity_type);
+                !config::identity_resolvers_for_request(
+                    policy_config,
+                    matched.as_ref(),
+                    request_entity_type,
+                )
+                .is_empty()
             })
     }
 
@@ -2909,6 +3072,7 @@ impl PolicyEngine {
         };
         let instances = create_plugin_instances(&policy_config.plugins, &factories, context)?;
         validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_overrides(&policy_config, &factories, context)?;
         let step_overrides = create_step_overrides(&policy_config, &factories, context)?;
 
         // Build the new snapshot from the current one — copy-on-write so
@@ -3423,6 +3587,11 @@ impl PolicyEngine {
             &crate::factory::FactoryContext::default(),
         )?;
         validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_overrides(
+            &policy_config,
+            &resolved,
+            &crate::factory::FactoryContext::default(),
+        )?;
         let step_overrides = create_step_overrides(
             &policy_config,
             &resolved,
@@ -4429,9 +4598,9 @@ impl PolicyEngine {
 
     /// Invoke a hook by name with a type-erased payload.
     ///
-    /// This is the dynamic dispatch path used by Python/Go/WASM
-    /// callers via FFI or `PyO3` bindings. The hook name is resolved
-    /// from the registry and dispatched through the 5-phase executor.
+    /// This is the dynamic dispatch path used by hosts that call by hook
+    /// name. The hook name is resolved from the registry and dispatched
+    /// through the 5-phase executor.
     ///
     /// # Arguments
     ///
@@ -4514,6 +4683,9 @@ impl PolicyEngine {
         context_table: Option<PluginContextTable>,
         route_pin: Option<&crate::credential_plan::RoutePin>,
     ) -> (PipelineResult, BackgroundTasks) {
+        // `security.session` is what this engine resolved, never a caller's
+        // claim, so a value passed in does not survive entry.
+        let extensions = extensions.without_session();
         let mut context_table =
             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
         // Gated on the snapshot, not left to the revocation dispatch to find
@@ -4725,6 +4897,29 @@ impl PolicyEngine {
         // allowed rather than denied on such a hook. Nothing would have
         // enforced on it either way.
         if snapshot.has_nothing_to_dispatch(hook_name, hook_entries) {
+            // Route filtering has not run, so the name is checked here too: a
+            // contract would otherwise resolve from a route the name climbs out
+            // of.
+            let meta = extensions.meta.as_deref();
+            if refuses_resource_name(
+                snapshot
+                    .policy_config
+                    .as_ref()
+                    .filter(|config| config.dispatch_mode().is_policy()),
+                meta.and_then(|m| m.entity_type.as_deref()),
+                meta.and_then(|m| m.entity_name.as_deref()),
+            ) {
+                return Dispatched {
+                    result: PipelineResult::denied(
+                        RouteResolutionError::ResourceDotSegment.violation(),
+                        extensions,
+                        context_table.unwrap_or_default(),
+                    ),
+                    tasks: BackgroundTasks::empty(),
+                    matched: None,
+                    refused: Some(payload),
+                };
+            }
             // Route filtering has not run, so the route is resolved here: a
             // contract written on a route holds whether or not this hook has a
             // plugin on it.
@@ -4782,6 +4977,7 @@ impl PolicyEngine {
                             .as_ref()
                             .map_or(30, |config| config.engine_settings.plugin_timeout),
                     ),
+                    route: matched.as_ref().map(|route| route.name.as_str()),
                 };
                 match plan.select(&extensions, &pdps, &builder).await {
                     Ok(selection) => (
@@ -5122,6 +5318,8 @@ impl PolicyEngine {
             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
         let executor = snapshot.executor.for_captured_invocation(provenance);
         self.warn_if_dispatch_has_no_boundary(&snapshot);
+        // As in `dispatch_with_route_pin`: only this engine sets the session.
+        let extensions = extensions.without_session();
         if entries.is_empty() {
             let boxed: Box<dyn PluginPayload> = Box::new(payload);
             return (
@@ -5235,6 +5433,61 @@ impl PolicyEngine {
             handler,
         };
         self.mutate_runtime(|snap| snap.route_annotations.insert(key, entry).is_some())
+    }
+
+    /// Install the handler for a named entity of `entity_type` that no route
+    /// matches, at `hook_name`. A route annotation for the name, exact or glob,
+    /// wins over it. Returns whether a handler was already installed there.
+    ///
+    /// Set `entity_default` when the handler stacks `global.defaults.<entity>`.
+    /// [`Self::has_hooks_for`] then counts it, because that layer runs nowhere
+    /// else. A handler built from `global` alone is not counted: a host that
+    /// dispatches no entity hooks already runs `global` at `http.request`.
+    pub fn annotate_entity_catchall<H>(
+        &self,
+        entity_type: impl Into<String>,
+        hook_name: impl Into<String>,
+        handler: Arc<H>,
+        config: crate::plugin::PluginConfig,
+        entity_default: bool,
+    ) -> bool
+    where
+        H: crate::plugin::Plugin + crate::registry::AnyHookHandler + 'static,
+    {
+        let key = (entity_type.into(), hook_name.into());
+        let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
+            handler.clone(),
+            config,
+        ));
+        let entry = crate::registry::HookEntry {
+            plugin_ref,
+            handler,
+        };
+        let catchall = EntityCatchall {
+            entry: Some(entry),
+            entity_default,
+        };
+        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, catchall).is_some())
+    }
+
+    /// Refuse a named entity of `entity_type` that no route matches, at
+    /// `hook_name`, with [`VIOLATION_ENTITY_POLICY_UNAVAILABLE`]. For an
+    /// orchestrator that cannot build the catch-all
+    /// [`Self::annotate_entity_catchall`] would install, so such a call is
+    /// denied rather than run with no policy. A route for the name still wins.
+    /// `entity_default` and the return value are as for that method.
+    pub fn refuse_entity_catchall(
+        &self,
+        entity_type: impl Into<String>,
+        hook_name: impl Into<String>,
+        entity_default: bool,
+    ) -> bool {
+        let key = (entity_type.into(), hook_name.into());
+        let catchall = EntityCatchall {
+            entry: None,
+            entity_default,
+        };
+        self.mutate_runtime(|snap| snap.entity_catchalls.insert(key, catchall).is_some())
     }
 
     /// Remove a route annotation for a specific hook. No-op when no
@@ -5575,7 +5828,8 @@ impl PolicyEngine {
     /// # Errors
     ///
     /// [`RouteResolutionError`] when an HTTP request's path cannot be read and
-    /// the configuration declares at least one `http:` route.
+    /// the configuration declares at least one `http:` route, or a resource
+    /// name has a dot segment and it declares a `resource:` route.
     async fn filter_entries_by_route<'snapshot>(
         &self,
         snapshot: &'snapshot RuntimeSnapshot,
@@ -5666,108 +5920,155 @@ impl PolicyEngine {
                 .or_else(|| pinned_matched.map(|matched| matched.name.as_str()))
         };
 
-        // The route an `assertions:` contract resolves from. A generic-HTTP
-        // request matched above; a named entity matches on the slow path below,
-        // which a cache hit skips, so it is matched here instead when a contract
-        // could need it. Guarded on the config declaring one, because that walk
-        // is exactly what the route cache exists to avoid.
+        // A glob matches a resource name as text, so `public/*` also matches
+        // `public/x/../secret`. Refused before any lookup, cached or not.
+        if refuses_resource_name(routing_config, entity_type, resolved_name) {
+            return Err(RouteResolutionError::ResourceDotSegment);
+        }
+
+        // Rate-limit, revocation and credential-bind lists skip the cache. A
+        // fill from a request still on an older snapshot could outlive the
+        // clear a reload runs, and would then keep serving that generation's
+        // plugins. A bind runs on an older snapshot by design.
+        let cacheable = matches!(
+            StructuralList::for_hook(hook_name),
+            None | Some(StructuralList::Authentication)
+        );
+
+        // What a named entity runs, its route's annotation included, depends on
+        // its coordinates and the snapshot alone, so a cached answer skips
+        // matching the route table. A pinned route and an HTTP request resolve
+        // from more than the coordinates, so they read the cache further down.
+        let named_cache_key = if cacheable
+            && pinned.is_none()
+            && routing_config.is_some()
+            && entity_type != Some(ENTITY_HTTP)
+        {
+            entity_type.zip(resolved_name)
+        } else {
+            None
+        };
+        if let Some((entity_type, resolved_name)) = named_cache_key
+            && let Some(entries) = self.cached_route_entries(
+                snapshot,
+                entity_type,
+                resolved_name,
+                hook_name,
+                request_scope,
+            )
+        {
+            let named_matched = routing_config
+                .filter(|_| snapshot.declares_assertions)
+                .and_then(|policy_config| {
+                    config::resolve_route(
+                        policy_config,
+                        config::RouteQuery::named(entity_type, resolved_name)
+                            .with_scope(request_scope),
+                    )
+                });
+            return Ok((
+                entries,
+                contract_route(snapshot, None, named_matched.as_ref()),
+            ));
+        }
+
+        // The route a named entity resolves to, matched once and shared by the
+        // annotation lookup, the `assertions:` contract and the structural lists
+        // below, so all of them run the same route. Matched here because the
+        // annotation lookup returns before the slow path. Reached only on a
+        // cache miss for an unpinned named entity, and guarded on something
+        // reading it, because that walk is what the route cache exists to
+        // avoid. `Some(None)` records that no route matched.
         let early_named = if entity_type != Some(ENTITY_HTTP)
-            && snapshot.declares_assertions
+            && (snapshot.declares_assertions
+                || !snapshot.route_annotations.is_empty()
+                || !snapshot.entity_catchalls.is_empty())
             && let (Some(policy_config), Some(entity_type), Some(resolved_name)) =
                 (routing_config, entity_type, resolved_name)
         {
-            match pinned {
+            Some(match pinned {
                 Some(pinned) => pinned.route().cloned(),
                 None => config::resolve_route(
                     policy_config,
                     config::RouteQuery::named(entity_type, resolved_name).with_scope(request_scope),
                 ),
-            }
+            })
         } else {
             None
         };
+        let named_matched = early_named.as_ref().and_then(Option::as_ref);
 
-        // Route annotation short-circuit: if the request's
-        // (entity_type, resolved_name) has an annotation that handles this
-        // hook, return a one-entry list containing the annotated handler.
+        // Route annotation short-circuit: if the route the request resolved to
+        // has an annotation that handles this hook, return a one-entry list
+        // containing the annotated handler.
         // External orchestrators (APL via praxis-policy-apl-runtime; future Rego/Cedar)
         // register annotations to drive plugin dispatch under their own
         // semantics instead of praxis-policy-core's imperative chain. Underlying
         // `plugins:` entries stay in the registry for the orchestrator
         // to dispatch into by-name via `invoke_entries`.
-        if !snapshot.route_annotations.is_empty()
+        if (!snapshot.route_annotations.is_empty() || !snapshot.entity_catchalls.is_empty())
             && let (Some(et), Some(en)) = (entity_type, resolved_name)
         {
-            // Scoped lookup first (specific wins); unscoped lookup
-            // falls back as a "global default" — matches the
-            // specificity tiebreaker `resolve_route` uses.
-            // Lookup is keyed on the hook name as well, so a route
-            // can install distinct handlers per phase.
-            let scoped = request_scope.and_then(|s| {
+            let annotation = |name: &str, scope: Option<&str>| {
                 snapshot.route_annotations.get(&AnnotationKey {
                     entity_type: et.to_owned(),
-                    entity_name: en.to_owned(),
-                    scope: Some(s.to_owned()),
+                    entity_name: name.to_owned(),
+                    scope: scope.map(str::to_owned),
                     hook_name: hook_name.to_owned(),
                 })
-            });
-            let candidate = scoped.or_else(|| {
-                snapshot.route_annotations.get(&AnnotationKey {
-                    entity_type: et.to_owned(),
-                    entity_name: en.to_owned(),
-                    scope: None,
-                    hook_name: hook_name.to_owned(),
-                })
-            });
-            // Glob annotations are keyed by their pattern, not the request name.
-            // Resolve only when a glob exists, reusing assertion resolution when available.
-            let glob_matched = if candidate.is_none() && snapshot.declares_glob_named_routes {
-                early_named.as_ref().map_or_else(
-                    || {
-                        routing_config.and_then(|policy_config| {
-                            config::resolve_route(
-                                policy_config,
-                                config::RouteQuery::named(et, en).with_scope(request_scope),
-                            )
-                        })
-                    },
-                    |matched| {
-                        Some(config::MatchedRoute {
-                            route: matched.route,
-                            name: matched.name.clone(),
-                        })
-                    },
-                )
-            } else {
-                None
             };
-            // An equal name was already checked above.
-            let candidate = candidate.or_else(|| {
-                let matched = glob_matched.as_ref()?;
-                if matched.name == en {
-                    return None;
-                }
-                let scoped = request_scope.and_then(|s| {
-                    snapshot.route_annotations.get(&AnnotationKey {
-                        entity_type: et.to_owned(),
-                        entity_name: matched.name.clone(),
-                        scope: Some(s.to_owned()),
-                        hook_name: hook_name.to_owned(),
-                    })
-                });
-                scoped.or_else(|| {
-                    snapshot.route_annotations.get(&AnnotationKey {
-                        entity_type: et.to_owned(),
-                        entity_name: matched.name.clone(),
-                        scope: None,
-                        hook_name: hook_name.to_owned(),
-                    })
-                })
-            });
+            // The route that won is looked up under its own name and scope,
+            // which load validation keeps unique per entity type. Looking the
+            // request's name up instead could pick a route `resolve_route`
+            // ranked lower, such as a scoped list over an unscoped exact name,
+            // and authorize against another body than the one authenticating.
+            // Keyed on the hook name too, so a route can install distinct
+            // handlers per phase.
+            let candidate = match http_matched.as_ref().or(named_matched) {
+                Some(matched) => annotation(
+                    &matched.name,
+                    matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
+                ),
+                // No route matched, or routing is off, so no route can be
+                // outranked: the HTTP global handler or an annotation the host
+                // installed directly, by the request's own coordinates.
+                None => request_scope
+                    .and_then(|s| annotation(en, Some(s)))
+                    .or_else(|| annotation(en, None)),
+            };
+            // A named entity no route claims runs `global` and its entity
+            // default. Every route stacks both, so a route that matched but
+            // annotated nothing for this hook has nothing the catch-all would add.
+            let candidate = match candidate {
+                Some(entry) => Some(entry),
+                None => match snapshot
+                    .entity_catchalls
+                    .get(&(et.to_owned(), hook_name.to_owned()))
+                {
+                    Some(EntityCatchall { entry: None, .. }) => {
+                        return Err(RouteResolutionError::EntityPolicyUnavailable);
+                    },
+                    Some(EntityCatchall { entry, .. }) => entry.as_ref(),
+                    None => None,
+                },
+            };
             if let Some(entry) = candidate {
+                let entries = RouteEntries::flat(vec![entry.clone()]);
+                if let Some((entity_type, resolved_name)) = named_cache_key {
+                    self.cache_route_entries(
+                        snapshot,
+                        RouteCacheKey {
+                            entity_type: entity_type.to_owned(),
+                            resolved_name: resolved_name.to_owned(),
+                            hook_name: hook_name.to_owned(),
+                            scope: request_scope.map(str::to_owned),
+                        },
+                        &entries,
+                    );
+                }
                 return Ok((
-                    RouteEntries::flat(vec![entry.clone()]),
-                    contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                    entries,
+                    contract_route(snapshot, http_matched.as_ref(), named_matched),
                 ));
             }
         }
@@ -5783,7 +6084,7 @@ impl PolicyEngine {
                 .collect();
             return Ok((
                 RouteEntries::flat(filtered),
-                contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
             ));
         };
 
@@ -5806,52 +6107,25 @@ impl PolicyEngine {
             }
             return Ok((
                 RouteEntries::flat(entries.to_vec()),
-                contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
             ));
         };
 
-        // Rate-limit, revocation and credential-bind lists skip the cache. A
-        // fill from a request still on an older snapshot could outlive the
-        // clear a reload runs, and would then keep serving that generation's
-        // plugins. A bind runs on an older snapshot by design.
-        let cacheable = matches!(
-            StructuralList::for_hook(hook_name),
-            None | Some(StructuralList::Authentication)
-        );
-
-        // Fast path: zero-allocation cache lookup with raw_entry
-        let hash = {
-            use std::hash::BuildHasher as _;
-            let mut hasher = self.cache_hasher.build_hasher();
-            entity_type.hash(&mut hasher);
-            resolved_name.hash(&mut hasher);
-            hook_name.hash(&mut hasher);
-            request_scope.hash(&mut hasher);
-            hasher.finish()
-        };
-        if cacheable {
-            // Recover from poisoning: a panic in another thread while holding
-            // this lock leaves the cache flagged poisoned. The cache's contents
-            // are still valid (HashMap operations are panic-safe and stale
-            // entries are healed by `clear_routing_cache()`), so we don't want
-            // a one-time panic to permanently disable dispatch. Same idiom
-            // applies to all four lock sites in this file.
-            let cache = self
-                .route_cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((_, cached)) = cache.raw_entry().from_hash(hash, |key| {
-                key.entity_type == entity_type
-                    && key.resolved_name == resolved_name
-                    && key.hook_name == hook_name
-                    && key.scope.as_deref() == request_scope
-            }) && cached.generation == snapshot.generation
-            {
-                return Ok((
-                    cached.entries.clone(),
-                    contract_route(snapshot, http_matched.as_ref(), early_named.as_ref()),
-                ));
-            }
+        // A named entity's lookup above already missed.
+        if cacheable
+            && named_cache_key.is_none()
+            && let Some(entries) = self.cached_route_entries(
+                snapshot,
+                entity_type,
+                resolved_name,
+                hook_name,
+                request_scope,
+            )
+        {
+            return Ok((
+                entries,
+                contract_route(snapshot, http_matched.as_ref(), named_matched),
+            ));
         }
 
         // Slow path: resolve, filter, and cache (allocations only here).
@@ -5861,9 +6135,9 @@ impl PolicyEngine {
         // than scanning the route table again.
         let name_matched = if entity_type == ENTITY_HTTP {
             None
-        } else if early_named.is_some() {
-            // Already resolved above, for the cache-hit path. Reused rather
-            // than resolved a second time.
+        } else if let Some(early_named) = early_named {
+            // Already resolved above. Reused rather than resolved a second
+            // time, so every consumer reads the same route.
             early_named
         } else {
             config::resolve_route(
@@ -5917,9 +6191,12 @@ impl PolicyEngine {
                 hook_name,
                 &self.rate_limit_unavailable_warned,
             )?),
+            // An unrouted named entity authenticates through its entity
+            // default, as its catch-all authorizes through it. Unmatched HTTP
+            // traffic runs `global` alone, so it authenticates with `global`.
             Some(StructuralList::Authentication) => {
-                self.authentication_entries(snapshot, policy_config, entries, matched)
-                    .await
+                let request_entity_type = (entity_type != ENTITY_HTTP).then_some(entity_type);
+                Self::authentication_entries(policy_config, entries, matched, request_entity_type)
             },
             Some(StructuralList::Revocation) => {
                 let checkers = step_entries(
@@ -5983,7 +6260,7 @@ impl PolicyEngine {
             ),
             None => {
                 let resolved = config::resolve_plugins_for_entity(policy_config);
-                RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await)
+                RouteEntries::flat(registered_entries(entries, &resolved))
             },
         };
 
@@ -5994,16 +6271,75 @@ impl PolicyEngine {
             ));
         }
 
-        // Store in cache — owned key allocated only on cache miss.
-        // Reject-on-full: when the cache is at capacity we still return
-        // the freshly resolved Vec but skip memoization, bounding memory
-        // growth from attacker-controlled entity names.
-        let cache_key = RouteCacheKey {
-            entity_type: entity_type.to_owned(),
-            resolved_name: resolved_name.to_owned(),
-            hook_name: hook_name.to_owned(),
-            scope: request_scope.map(str::to_owned),
+        self.cache_route_entries(
+            snapshot,
+            RouteCacheKey {
+                entity_type: entity_type.to_owned(),
+                resolved_name: resolved_name.to_owned(),
+                hook_name: hook_name.to_owned(),
+                scope: request_scope.map(str::to_owned),
+            },
+            &cached,
+        );
+
+        Ok((
+            cached,
+            contract_route(snapshot, http_matched.as_ref(), name_matched.as_ref()),
+        ))
+    }
+
+    /// The entries cached for a lookup, when the cache holds them for this
+    /// snapshot's generation.
+    fn cached_route_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        entity_type: &str,
+        resolved_name: &str,
+        hook_name: &str,
+        scope: Option<&str>,
+    ) -> Option<RouteEntries> {
+        // Fast path: zero-allocation cache lookup with raw_entry
+        let hash = {
+            use std::hash::BuildHasher as _;
+            let mut hasher = self.cache_hasher.build_hasher();
+            entity_type.hash(&mut hasher);
+            resolved_name.hash(&mut hasher);
+            hook_name.hash(&mut hasher);
+            scope.hash(&mut hasher);
+            hasher.finish()
         };
+        // Recover from poisoning: a panic in another thread while holding
+        // this lock leaves the cache flagged poisoned. The cache's contents
+        // are still valid (HashMap operations are panic-safe and stale
+        // entries are healed by `clear_routing_cache()`), so we don't want
+        // a one-time panic to permanently disable dispatch. Same idiom
+        // applies to all four lock sites in this file.
+        let cache = self
+            .route_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .raw_entry()
+            .from_hash(hash, |key| {
+                key.entity_type == entity_type
+                    && key.resolved_name == resolved_name
+                    && key.hook_name == hook_name
+                    && key.scope.as_deref() == scope
+            })
+            .filter(|(_, cached)| cached.generation == snapshot.generation)
+            .map(|(_, cached)| cached.entries.clone())
+    }
+
+    /// Cache the entries a lookup resolved to.
+    fn cache_route_entries(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        cache_key: RouteCacheKey,
+        entries: &RouteEntries,
+    ) {
+        // Reject-on-full: when the cache is at capacity the caller still
+        // returns the freshly resolved entries but they are not memoized,
+        // bounding memory growth from attacker-controlled entity names.
         // Decide under the lock; log outside it so I/O doesn't block readers.
         // One warn per fill cycle — prevents log spam under DoS.
         let should_warn = {
@@ -6031,7 +6367,7 @@ impl PolicyEngine {
                     cache_key,
                     CachedRoute {
                         generation: snapshot.generation,
-                        entries: cached.clone(),
+                        entries: entries.clone(),
                     },
                 );
                 false
@@ -6045,35 +6381,35 @@ impl PolicyEngine {
                  investigate entity name growth.",
             );
         }
-
-        Ok((
-            cached,
-            contract_route(snapshot, http_matched.as_ref(), name_matched.as_ref()),
-        ))
     }
 
     /// The `identity.resolve` entries for a route's `authentication:` list.
     ///
-    /// A list of plain resolvers is the flat list it has always been. A list
-    /// with a `when:`/`do:` step or a `first_applicable:` group becomes a plan,
-    /// each entry holding the handlers it runs, so that building override
-    /// instances stays on the cache-miss path and only the choice is made per
-    /// request.
-    async fn authentication_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
+    /// A list of plain resolvers with no `config:` override is the flat list
+    /// it has always been. Any other list becomes a plan, each entry holding
+    /// the handlers it runs and only the choice made per request. A plan
+    /// builds a `config:` override when a request first runs it, and denies
+    /// while it cannot be built rather than run the plugin's own config.
+    fn authentication_entries(
         policy_config: &PolicyConfig,
         entries: &[crate::registry::HookEntry],
         matched: Option<&config::MatchedRoute<'_>>,
+        request_entity_type: Option<&str>,
     ) -> RouteEntries {
         use crate::identity::AuthenticationEntry;
         use crate::identity::conditional::{AuthenticationPlan, PlanBranch};
 
-        let folded = config::authentication_entries_for_route(policy_config, matched);
-        if folded.iter().all(|entry| entry.is_unconditional()) {
-            // Only a list without conditions may run the named list as is.
-            let resolved = config::identity_resolvers_named_by_route(policy_config, matched);
-            return RouteEntries::flat(self.resolved_entries(snapshot, entries, &resolved).await);
+        let folded =
+            config::authentication_entries_for_route(policy_config, matched, request_entity_type);
+        let plain = folded.iter().all(|entry| entry.is_unconditional())
+            && folded
+                .iter()
+                .flat_map(|entry| entry.resolver_steps())
+                .all(|step| step.config_override.is_none());
+        if plain {
+            let resolved =
+                config::identity_resolvers_for_request(policy_config, matched, request_entity_type);
+            return RouteEntries::flat(registered_entries(entries, &resolved));
         }
 
         // A list with a group checks every resolver's slots; one with only
@@ -6105,10 +6441,7 @@ impl PolicyEngine {
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {
-                    let run = self
-                        .resolver_entries(snapshot, entries, std::slice::from_ref(step))
-                        .await;
-                    plan.push_always(run);
+                    plan.push_always(Self::plain_entries(entries, step));
                 },
                 AuthenticationEntry::When { id, condition, run } => {
                     // A matching step runs exactly what it names, as a branch does.
@@ -6133,18 +6466,13 @@ impl PolicyEngine {
         RouteEntries::Authentication(Arc::new(plan))
     }
 
-    /// The entries for `steps`, through the same pathway as a flat list.
-    async fn resolver_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
+    /// The step for a plain resolver entry. As in a flat list, a resolver with
+    /// no `identity.resolve` handler is left out.
+    fn plain_entries(
         entries: &[crate::registry::HookEntry],
-        steps: &[crate::identity::ResolverStep],
-    ) -> Vec<crate::registry::HookEntry> {
-        let resolved: Vec<_> = steps
-            .iter()
-            .map(|step| config::resolved_step(&step.name, step.config_override.as_ref()))
-            .collect();
-        self.resolved_entries(snapshot, entries, &resolved).await
+        step: &crate::identity::ResolverStep,
+    ) -> Vec<crate::identity::conditional::PlanStep> {
+        Self::branch_entries(entries, std::slice::from_ref(step)).unwrap_or_default()
     }
 
     /// `run`, unless a resolver runs in a mode a branch's resolvers may not.
@@ -6200,35 +6528,6 @@ impl PolicyEngine {
                 })
             })
             .collect()
-    }
-
-    /// The entries for a resolved plugin list, in resolution order. A plugin
-    /// with config overrides runs an override instance when its factory can
-    /// build one.
-    async fn resolved_entries(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        entries: &[crate::registry::HookEntry],
-        resolved: &[config::ResolvedPlugin],
-    ) -> Vec<crate::registry::HookEntry> {
-        let mut filtered = Vec::new();
-        for resolved_plugin in resolved {
-            if let Some(entry) = entries
-                .iter()
-                .find(|e| e.plugin_ref.name() == resolved_plugin.name)
-            {
-                if let Some(overrides) = &resolved_plugin.config_overrides
-                    && let Some(override_entry) = self
-                        .create_override_instance(entry, overrides, &snapshot.factory_context)
-                        .await
-                {
-                    filtered.push(override_entry);
-                    continue;
-                }
-                filtered.push(entry.clone());
-            }
-        }
-        filtered
     }
 
     /// Warn once when an `http:` route's structural list cannot apply because
@@ -6455,6 +6754,61 @@ impl PolicyEngine {
         );
     }
 
+    /// Check a route `plugins:` override's `config` and `on_error` at load:
+    /// the plugin's factory must accept them merged as
+    /// [`Self::build_override_entries`] merges them. An `on_error`-only
+    /// override otherwise never reaches the factory. The plugin's own
+    /// capabilities are kept, since a route that narrows them fails on its
+    /// first request, as documented. The instance is dropped without
+    /// initializing it.
+    ///
+    /// # Errors
+    ///
+    /// The factory's refusal, or no factory for the plugin's kind.
+    pub fn validate_route_override(
+        &self,
+        plugin_name: &str,
+        config_override: Option<&serde_yaml::Value>,
+        on_error_override: Option<crate::plugin::OnError>,
+    ) -> Result<(), String> {
+        let snapshot = self.load_runtime();
+        // An unregistered plugin, such as a `disabled` one, has no instance
+        // for a route to override.
+        let Some((_, base)) = snapshot
+            .registry
+            .entries_for_plugin(plugin_name)
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let merged = route_override_config(
+            base.plugin_ref.trusted_config(),
+            config_override,
+            None,
+            on_error_override,
+        )?;
+        // Released before `create_with`, as in `build_override_entries`.
+        let factory = self
+            .factories
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&merged.kind);
+        let Some(factory) = factory else {
+            return Err(format!(
+                "no factory is registered for kind `{}`",
+                merged.kind
+            ));
+        };
+        let scoped = snapshot
+            .factory_context
+            .for_plugin(factory.needs_session_store_context(&merged));
+        factory
+            .create_with(&merged, &scoped)
+            .map(drop)
+            .map_err(|e| format!("the plugin's factory rejects the override: {e}"))
+    }
+
     /// Build per-hook `HookEntry`s for a plugin with optional route-
     /// level overrides. Used by external orchestrators (notably
     /// praxis-policy-apl-runtime's dispatch plan) that need to splice per-route plugin
@@ -6520,19 +6874,22 @@ impl PolicyEngine {
             // Unreachable: the is_empty() check above already returned.
             return Vec::new();
         };
-        let mut merged_config = base_ref.trusted_config().clone();
-
-        // Capabilities: override replaces base when present, except that a
-        // route may only narrow the secrets the plugin's own entry grants.
-        if let Some(caps) = capabilities_override {
-            merged_config.capabilities =
-                narrow_secret_grants(&base_ref.trusted_config().capabilities, caps, plugin_name);
-        }
-
-        // on_error: override replaces base when present.
-        if let Some(oe) = on_error_override {
-            merged_config.on_error = oe;
-        }
+        let merged_config = match route_override_config(
+            base_ref.trusted_config(),
+            config_override,
+            capabilities_override,
+            on_error_override,
+        ) {
+            Ok(merged) => merged,
+            Err(e) => {
+                error!(
+                    plugin = %plugin_name,
+                    error = %e,
+                    "build_override_entries: the route override is unusable",
+                );
+                return Vec::new();
+            },
+        };
 
         // A base instance that took a secret at initialization keeps the
         // handle, so sharing it would let a route that dropped the grant keep
@@ -6563,25 +6920,7 @@ impl PolicyEngine {
         }
 
         // Factory path: a config override, or a dropped secret grant on the
-        // base config. Convert a YAML override value into the JSON shape
-        // `PluginConfig.config` carries (YAML is a superset of JSON so serde
-        // re-serialization is safe). Per spec, override `config` replaces the
-        // base `config` wholesale.
-        if let Some(cfg_yaml) = config_override {
-            let cfg_json = match serde_json::to_value(cfg_yaml) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!(
-                        plugin = %plugin_name,
-                        error = %e,
-                        "build_override_entries: YAML→JSON config conversion failed",
-                    );
-                    return Vec::new();
-                },
-            };
-            merged_config.config = Some(cfg_json);
-        }
-
+        // base config.
         let kind = merged_config.kind.clone();
         // The registry lock is released before `create_with` runs. It is
         // host-supplied code and may re-enter the engine; taking the write side
@@ -6676,7 +7015,7 @@ impl PolicyEngine {
     /// `local_state` in the context table, isolating per-instance
     /// state from the base for the same reason.
     ///
-    /// Returns `None` (and the caller falls back to the base entry) if:
+    /// Returns `None`, and the plan denies the request, if:
     /// - no factory is available for the plugin's kind,
     /// - the factory fails to create the instance,
     /// - the new instance has no handler for the target hook,
@@ -6901,6 +7240,14 @@ impl PolicyEngine {
     /// hook counts too, because the engine checks revocation inside their
     /// dispatch. A host that skipped one would release a revoked caller's
     /// request or response unchecked.
+    ///
+    /// The catch-all a named entity no route matches runs counts when it
+    /// stacks a `global.defaults.<entity>` layer, as a `<entity>: "*"` route
+    /// would: that layer runs nowhere else, so a policy whose only rules for an
+    /// entity type are its default still makes the host dispatch that type.
+    /// A catch-all built from `global` alone does not count, so a policy with
+    /// only `global` keeps reporting no entity hook. See
+    /// [`Self::has_entity_catchall_for`].
     pub fn has_hooks_for(&self, hook_name: &str) -> bool {
         let snapshot = self.load_runtime();
         snapshot.registry.has_hooks_for(&HookType::new(hook_name))
@@ -6909,8 +7256,35 @@ impl PolicyEngine {
                 .route_annotations
                 .keys()
                 .any(|k| k.hook_name.as_str() == hook_name)
+            || snapshot
+                .entity_catchalls
+                .iter()
+                .any(|((_, hook), catchall)| hook == hook_name && catchall.entity_default)
             || (snapshot.declares_revocation
                 && crate::revocation::check_points(hook_name) != (None, None))
+    }
+
+    /// Whether a named entity no route matches runs steps at `hook_name`:
+    /// the catch-all that stacks `global` and `global.defaults.<entity>`
+    /// declares a step for that phase, or refuses the call because that policy
+    /// cannot apply to the entity type.
+    ///
+    /// Decide whether to dispatch an entity type's hooks at all from
+    /// [`Self::has_hooks_for`]. It already counts a catch-all that stacks an
+    /// entity default. It leaves out one built from `global` alone, which a
+    /// host that dispatches no entity hooks runs at `http.request` instead.
+    ///
+    /// Once a host dispatches an entity type's hooks, for whatever reason, it
+    /// should also run each hook of that type this reports, if it decides per
+    /// hook which to run, such as buffering a response only where a post hook
+    /// is wired. Otherwise an unrouted name skips the `global` steps at that
+    /// hook. A host that runs every hook of a type it dispatches needs only
+    /// [`Self::has_hooks_for`].
+    pub fn has_entity_catchall_for(&self, hook_name: &str) -> bool {
+        self.load_runtime()
+            .entity_catchalls
+            .keys()
+            .any(|(_, hook)| hook == hook_name)
     }
 
     /// Look up a plugin by name. Returns an `Arc<PluginRef>` clone — works
@@ -13264,6 +13638,54 @@ routes:
         assert_eq!(result.violation.as_ref().unwrap().code, "denied");
     }
 
+    #[tokio::test]
+    async fn an_unrouted_name_resolves_identity_through_its_entity_default() {
+        register_fixture_hooks();
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory("test/deny", Box::new(DenyPluginFactory));
+        load_fixture_yaml(
+            &mgr,
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: gate
+    kind: test/deny
+    hooks: [identity.resolve]
+    mode: sequential
+global:
+  defaults:
+    tool:
+      authentication: [gate]
+routes:
+  - prompt: known
+"#,
+        )
+        .expect("config must load");
+
+        for (entity_type, name, runs) in [
+            ("tool", "unrouted", true),
+            ("prompt", "unrouted", false),
+            ("prompt", "known", false),
+        ] {
+            let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+            let (result, _bg) = mgr
+                .invoke_by_name(
+                    crate::identity::HOOK_IDENTITY_RESOLVE,
+                    payload,
+                    make_meta(entity_type, name, None, &[]),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                !result.continue_processing, runs,
+                "`global.defaults.tool.authentication` runs for a tool no route names, as \
+                 it does under `tool: \"*\"`, and for no other entity type \
+                 ({entity_type} {name})",
+            );
+        }
+    }
+
     /// Regression (visitor path): the visitor walk read a nested bundle map
     /// only, so a top-level `groups:` bundle's `authorization:` was never
     /// compiled. This registers a visitor that records which
@@ -16135,10 +16557,26 @@ plugins:
         );
     }
 
+    /// One path served by an unscoped route and by a route scoped to
+    /// `tenant-a`, so the two contribute the same name in two scopes.
+    const HTTP_ROUTES_SCOPED_YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - http:
+      path_prefix: /v1/files
+  - http:
+      path_prefix: /v1/files
+    meta:
+      scope: tenant-a
+"#;
+
+    /// The annotation is the one of the route that won, so a scoped route's
+    /// annotation answers in its scope and the unscoped one everywhere else.
     #[tokio::test]
     async fn a_scoped_annotation_wins_over_an_unscoped_one_for_a_resolved_name() {
-        let (mgr, _ledger) = recording_engine(HTTP_ROUTES_YAML).await;
-        let (entity_type, resolved_name) = first_route_identity(HTTP_ROUTES_YAML);
+        let (mgr, _ledger) = recording_engine(HTTP_ROUTES_SCOPED_YAML).await;
+        let (entity_type, resolved_name) = first_route_identity(HTTP_ROUTES_SCOPED_YAML);
         let annotated: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         for (tag, scope) in [("scoped", Some("tenant-a".to_owned())), ("unscoped", None)] {
@@ -16168,6 +16606,58 @@ plugins:
             ],
             "the scoped annotation wins for its own scope; every other scope \
              falls back to the unscoped default"
+        );
+    }
+
+    /// A named entity's annotation is served from the route cache once it has
+    /// been resolved, so a repeat call matches no route glob. Emptying the
+    /// cached entry proves the second call read it.
+    #[tokio::test]
+    async fn an_annotated_named_entity_is_served_from_the_route_cache() {
+        let (mgr, _ledger) = recording_engine(
+            "engine_settings:\n  dispatch: policy\nroutes:\n  - tool: \"read_*\"\n",
+        )
+        .await;
+        let annotated: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = make_config("route", 0, PluginMode::Sequential);
+        mgr.annotate_route(
+            "tool",
+            "read_*",
+            None,
+            "test_hook",
+            Arc::new(RecordingHandler::new(cfg.clone(), &annotated)),
+            cfg,
+        );
+        let tool_call = || Extensions {
+            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("read_file".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        dispatch(&mgr, "test_hook", tool_call()).await;
+        assert_eq!(plugins_that_fired(&annotated), vec!["route".to_owned()]);
+        assert_eq!(
+            mgr.routing_cache_size(),
+            1,
+            "the annotation lookup is cached"
+        );
+
+        for cached in mgr
+            .route_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            cached.entries = RouteEntries::flat(Vec::new());
+        }
+        dispatch(&mgr, "test_hook", tool_call()).await;
+        assert_eq!(
+            plugins_that_fired(&annotated),
+            vec!["route".to_owned()],
+            "the repeat call ran the cached entries, not the annotation"
         );
     }
 
@@ -17233,7 +17723,11 @@ routes:
         assert!(!entries.is_empty(), "dispatch-plan override runs");
 
         let blocks = seen.lock().unwrap().clone();
-        assert_eq!(blocks.len(), 3, "base and both override paths ran");
+        assert_eq!(
+            blocks.len(),
+            4,
+            "base, the load-time override check and both override paths ran"
+        );
         assert!(
             blocks.iter().all(|block| {
                 block
@@ -17242,7 +17736,7 @@ routes:
                     .and_then(serde_yaml::Value::as_str)
                     == Some("memory")
             }),
-            "both override paths receive the YAML session store"
+            "the load-time check and both override paths receive the YAML session store"
         );
 
         mgr.load_config(PolicyConfig::default())
@@ -18671,6 +19165,322 @@ routes:
             std::fs::remove_dir_all(other).expect("remove replacement fixture");
         }
         (old, next)
+    }
+
+    #[tokio::test]
+    async fn an_authentication_override_that_cannot_be_built_denies_instead_of_running_the_base() {
+        let (mgr, ledger) = rejecting_engine(UNBUILDABLE_OVERRIDE_YAML).await;
+
+        let result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("delete_records"),
+        )
+        .await;
+
+        assert!(
+            !result.continue_processing,
+            "an override that cannot be built must deny, not run the base resolver"
+        );
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            Some(crate::identity::conditional::VIOLATION_RESOLVER_UNAVAILABLE),
+            "the denial names the unavailable resolver"
+        );
+        assert!(
+            plugins_that_fired(&ledger).is_empty(),
+            "no resolver runs in the override's place"
+        );
+
+        let other = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("read_records"),
+        )
+        .await;
+        assert!(
+            other.continue_processing,
+            "a route without the broken override keeps serving: {:?}",
+            other.violation
+        );
+        assert_eq!(
+            plugins_that_fired(&ledger),
+            ["corp-jwt"],
+            "the other route runs the base resolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbuildable_override_beside_a_when_step_denies_instead_of_running_the_base() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+  - name: workload
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config:
+          fail_init: true
+      - when: "exists(http.request_headers['x-workload-token'])"
+        do: [workload]
+"#;
+        let (mgr, ledger) = rejecting_engine(yaml).await;
+
+        let result = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("delete_records"),
+        )
+        .await;
+
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            Some(crate::identity::conditional::VIOLATION_RESOLVER_UNAVAILABLE),
+            "a plain step's unbuildable override denies in a conditional list too"
+        );
+        assert!(
+            plugins_that_fired(&ledger).is_empty(),
+            "no resolver runs in the override's place"
+        );
+    }
+
+    /// A route whose `authentication:` override fails to initialize, beside
+    /// one that runs the plugin as declared.
+    const UNBUILDABLE_OVERRIDE_YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config:
+          fail_init: true
+  - tool: read_records
+    authentication: [corp-jwt]
+"#;
+
+    #[tokio::test]
+    async fn an_authentication_override_the_factory_rejects_fails_the_load() {
+        let plain = UNBUILDABLE_OVERRIDE_YAML.replace("fail_init: true", "reject: true");
+        let in_a_when_step = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+global:
+  authentication:
+    - when: "exists(http.request_headers['x-token'])"
+      do:
+        - name: corp-jwt
+          config:
+            reject: true
+"#;
+        let not_a_mapping = UNBUILDABLE_OVERRIDE_YAML
+            .replace("config:\n          fail_init: true", "config: [reject]");
+        for (yaml, expected) in [
+            (plain.as_str(), "rejects the step's `config:` override"),
+            (in_a_when_step, "rejects the step's `config:` override"),
+            (not_a_mapping.as_str(), "must be a mapping"),
+        ] {
+            register_fixture_hooks();
+            let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut factories = PluginFactoryRegistry::new();
+            factories.register(
+                "test/reject",
+                Box::new(RejectingFactory(Arc::clone(&ledger))),
+            );
+            let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+            let Err(e) = PolicyEngine::from_config(parsed.clone(), &factories) else {
+                panic!("an override the factory refuses must fail the load:\n{yaml}")
+            };
+            assert!(e.to_string().contains(expected), "{e}");
+
+            let engine = PolicyEngine::default();
+            engine.register_factory(
+                "test/reject",
+                Box::new(RejectingFactory(Arc::clone(&ledger))),
+            );
+            let Err(e) = engine.load_config(parsed) else {
+                panic!("a reload must refuse the override too:\n{yaml}")
+            };
+            assert!(e.to_string().contains(expected), "{e}");
+        }
+    }
+
+    /// An `authentication:` override that takes the session id from elsewhere
+    /// than its base would split one login's session state across routes, so
+    /// the load refuses it. One that changes other keys, or repeats the base's
+    /// mapping, loads.
+    #[test]
+    fn an_authentication_override_that_remaps_the_session_id_fails_the_load() {
+        let yaml = |base: &str, step: &str| {
+            format!(
+                r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: corp-jwt
+    kind: test/reject
+    hooks: [identity.resolve]
+    mode: sequential
+    capabilities: [read_headers]
+    config: {base}
+routes:
+  - tool: delete_records
+    authentication:
+      - name: corp-jwt
+        config: {step}
+  - tool: read_records
+    authentication: [corp-jwt]
+"#
+            )
+        };
+        let load = |yaml: &str| {
+            register_fixture_hooks();
+            let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut factories = PluginFactoryRegistry::new();
+            factories.register("test/reject", Box::new(RejectingFactory(ledger)));
+            let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+            PolicyEngine::from_config(parsed, &factories).map(drop)
+        };
+
+        for (base, step) in [
+            ("{ session: sid }", "{ session: other }"),
+            ("{ session: sid }", "{ session: null }"),
+            ("{ other: 1 }", "{ session: sid }"),
+        ] {
+            let Err(e) = load(&yaml(base, step)) else {
+                panic!("base {base}, override {step}: a remapped session id must fail the load")
+            };
+            assert!(
+                e.to_string()
+                    .contains("takes the subject's session id from somewhere other"),
+                "{e}"
+            );
+        }
+        for (base, step) in [
+            ("{ session: sid }", "{ other: 1 }"),
+            ("{ session: sid }", "{ session: sid, other: 1 }"),
+        ] {
+            load(&yaml(base, step)).unwrap_or_else(|e| {
+                panic!("base {base}, override {step}: the same session id mapping loads: {e}")
+            });
+        }
+    }
+
+    /// A [`RecordingFactory`] that refuses any config carrying `reject: true`,
+    /// as a factory refuses an override it cannot build, and builds a plugin
+    /// whose initialization fails for one carrying `fail_init: true`.
+    struct RejectingFactory(Ledger);
+
+    impl crate::factory::PluginFactory for RejectingFactory {
+        fn create(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
+            let flag = |key: &str| {
+                config
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.get(key))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            if flag("reject") {
+                return Err(Box::new(PluginError::Config {
+                    message: "the override config is rejected".to_owned(),
+                }));
+            }
+            let mut instance = RecordingFactory(Arc::clone(&self.0)).create(config)?;
+            if flag("fail_init") {
+                instance.plugin = Arc::new(FailsToInitialize {
+                    cfg: config.clone(),
+                });
+            }
+            Ok(instance)
+        }
+
+        /// The config's `session` string stands in for its session id mapping.
+        fn session_id_mapping(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<Option<String>, Box<PluginError>> {
+            Ok(config
+                .config
+                .as_ref()
+                .and_then(|c| c.get("session"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
+        }
+    }
+
+    /// A plugin whose initialization always fails.
+    struct FailsToInitialize {
+        cfg: PluginConfig,
+    }
+
+    #[async_trait]
+    impl Plugin for FailsToInitialize {
+        fn config(&self) -> &PluginConfig {
+            &self.cfg
+        }
+
+        async fn initialize(&self) -> Result<(), Box<PluginError>> {
+            Err(Box::new(PluginError::Config {
+                message: "initialization fails".to_owned(),
+            }))
+        }
+
+        async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+            Ok(())
+        }
+    }
+
+    /// An initialized engine serving [`RejectingFactory`] plugins for `yaml`.
+    async fn rejecting_engine(yaml: &str) -> (PolicyEngine, Ledger) {
+        register_fixture_hooks();
+        let ledger: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut factories = PluginFactoryRegistry::new();
+        factories.register(
+            "test/reject",
+            Box::new(RejectingFactory(Arc::clone(&ledger))),
+        );
+        let parsed = crate::config::parse_config(yaml).expect("the fixture must parse");
+        let mgr = PolicyEngine::from_config(parsed, &factories).expect("the engine builds");
+        mgr.initialize().await.expect("initialize");
+        (mgr, ledger)
+    }
+
+    fn tool_request(name: &str) -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some(name.to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
     }
 }
 
@@ -20504,5 +21314,69 @@ routes:
             vec!["model-a", "model-a", "model-a", "model-a"],
             "each entry point runs its hook's list"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
+mod host_session_tests {
+    //! `security.session` means what this engine resolved, so a value the
+    //! host passed in never survives entry, even where no plugin runs.
+
+    use super::*;
+    use crate::extensions::{ResolvedSession, SecurityExtension, SessionSource};
+
+    fn with_host_session() -> Extensions {
+        Extensions {
+            security: Some(Arc::new(SecurityExtension {
+                session: Some(ResolvedSession {
+                    audit_id: "host".to_owned(),
+                    source: SessionSource::Agent,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn payload() -> crate::cmf::MessagePayload {
+        crate::cmf::MessagePayload {
+            message: crate::cmf::Message::text(crate::cmf::enums::Role::User, "hi"),
+        }
+    }
+
+    fn session_of(result: &PipelineResult) -> Option<&ResolvedSession> {
+        result
+            .modified_extensions
+            .as_ref()?
+            .security
+            .as_ref()?
+            .session
+            .as_ref()
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_on_a_hook_with_no_plugins() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_by_name(
+                crate::cmf::constants::HOOK_CMF_TOOL_PRE_INVOKE,
+                Box::new(payload()),
+                with_host_session(),
+                None,
+            )
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_when_entries_are_dispatched_directly() {
+        let engine = PolicyEngine::default();
+        let (result, _bg) = engine
+            .invoke_entries::<crate::cmf::CmfHook>(&[], payload(), with_host_session(), None)
+            .await;
+        assert!(result.continue_processing);
+        assert_eq!(session_of(&result), None);
     }
 }

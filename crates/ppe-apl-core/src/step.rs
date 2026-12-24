@@ -147,11 +147,10 @@ pub struct DelegateStep {
     /// hook.
     pub plugin_name: String,
 
-    /// Per-call config overrides applied for this delegation only.
-    /// Layered on top of the plugin's default config; the framework's
-    /// `build_override_entries` plumbing handles the merge.
-    /// Common keys: `target`, `audience`, `permissions`, `mode`,
-    /// `attenuation`. Schema is plugin-defined.
+    /// Per-call arguments for this delegation only: `target`,
+    /// `audience`, `permissions`, `subject`, `actor`, `target_type`,
+    /// `auth_enforced_by`, `attenuation`. The runtime refuses any
+    /// other key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_override: Option<serde_yaml::Value>,
 
@@ -959,7 +958,9 @@ pub trait DelegationInvoker: Send + Sync {
 /// `delegation.granted` flag is not set (absent → falsy).
 #[derive(Debug, Clone)]
 pub struct DelegationOutcome {
-    /// Whether the exchange was permitted.
+    /// Whether the exchange was permitted. An `Allow` with no
+    /// `granted_audience` minted nothing, so the evaluator treats it as a
+    /// failed delegation.
     pub decision: Decision,
     /// Permissions the `IdP` actually granted on the minted token. Empty
     /// when the call failed or the plugin returned no token.
@@ -1069,10 +1070,17 @@ pub trait ElicitationInvoker: Send + Sync {
     /// passed (the same step that dispatched) so the invoker can resolve
     /// which handler plugin owns this elicitation — on a retry only the
     /// id is in the bag, but the step is still in scope.
+    ///
+    /// `resolved_from` is the approver the live request selects, resolved
+    /// as for [`dispatch`]. A channel may refuse an id dispatched to a
+    /// different approver before it polls or spends the approval.
+    ///
+    /// [`dispatch`]: ElicitationInvoker::dispatch
     async fn check(
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError>;
 
     /// Resolution. Verify that the resolved response is *genuine* — the
@@ -1080,13 +1088,19 @@ pub trait ElicitationInvoker: Send + Sync {
     /// the responder is the resolved approver. Returns the verdict plus
     /// the facts the evaluator records for audit. The runtime applies the
     /// `scope`-over-args check separately before honoring an approval.
-    /// `step` resolves the owning handler plugin (see [`check`]).
+    /// `step` resolves the owning handler plugin and `resolved_from` is the
+    /// live approver (see [`check`]).
+    ///
+    /// The returned [`ElicitationValidation::approver`] must name the
+    /// approver bound to `id` when it was dispatched, not echo
+    /// `resolved_from`. The runtime denies the call unless the two match.
     ///
     /// [`check`]: ElicitationInvoker::check
     async fn validate(
         &self,
         step: &ElicitStep,
         id: &str,
+        resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError>;
 }
 
@@ -1150,7 +1164,10 @@ pub struct ElicitationValidation {
     /// the resolved approver.
     pub valid: bool,
     /// Who actually consented — cross-checked against the dispatch-time
-    /// approver. Recorded as `elicitation.approver`.
+    /// approver. Recorded as `elicitation.approver`. The runtime denies
+    /// unless it equals the approver the live request selects. `None`
+    /// falls back to the approver a dispatch in the same request
+    /// reported, and denies without one.
     pub approver: Option<String>,
     /// Intent id carried in the signed response, for audit
     /// reconciliation against the registered intent.
@@ -1217,6 +1234,17 @@ pub enum ElicitationError {
         reason: String,
     },
 
+    /// The presented id did not validate: the channel does not know it, or
+    /// it belongs to another route, tool, or requester. The id comes from
+    /// the caller, so this always halts, even with `on_error: continue`.
+    #[error("elicitation id rejected {code}: {reason}")]
+    Rejected {
+        /// Stable violation code supplied by the runtime bridge.
+        code: String,
+        /// Human-readable failure detail.
+        reason: String,
+    },
+
     /// Approval state is unknown. This always halts, even when the step sets
     /// `on_error: continue`.
     #[error("elicitation storage unavailable {code}: {reason}")]
@@ -1232,7 +1260,9 @@ impl ElicitationError {
     /// Stable plugin code, when the failure came from a handler denial.
     pub fn code(&self) -> Option<&str> {
         match self {
-            Self::HandlerViolation { code, .. } | Self::StoreUnavailable { code, .. } => Some(code),
+            Self::HandlerViolation { code, .. }
+            | Self::Rejected { code, .. }
+            | Self::StoreUnavailable { code, .. } => Some(code),
             _ => None,
         }
     }
@@ -1259,6 +1289,7 @@ impl ElicitationInvoker for NoopElicitationInvoker {
         &self,
         _step: &ElicitStep,
         id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError> {
         Err(ElicitationError::NotFound(id.to_owned()))
     }
@@ -1267,6 +1298,7 @@ impl ElicitationInvoker for NoopElicitationInvoker {
         &self,
         _step: &ElicitStep,
         id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError> {
         Err(ElicitationError::NotFound(id.to_owned()))
     }
@@ -1304,6 +1336,7 @@ impl ElicitationInvoker for AutoApprovingElicitor {
         &self,
         _step: &ElicitStep,
         _id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationStatus, ElicitationError> {
         Ok(ElicitationStatus::Resolved {
             outcome: ElicitationOutcome::Approved,
@@ -1314,6 +1347,7 @@ impl ElicitationInvoker for AutoApprovingElicitor {
         &self,
         _step: &ElicitStep,
         _id: &str,
+        _resolved_from: &str,
     ) -> Result<ElicitationValidation, ElicitationError> {
         Ok(ElicitationValidation {
             valid: true,
@@ -1349,6 +1383,59 @@ pub struct PdpDecision {
     /// Optional diagnostic info: matched policy IDs, error codes, etc.
     /// Surfaces in audit logs; not used for control flow.
     pub diagnostics: Vec<String>,
+}
+
+impl PdpDecision {
+    /// Deny for a PDP step whose input nests deeper than
+    /// [`MAX_STRUCTURED_DEPTH`](crate::route::MAX_STRUCTURED_DEPTH), with
+    /// [`INPUT_TOO_DEEP_CODE`](crate::route::INPUT_TOO_DEEP_CODE). The reason
+    /// names no value from the input.
+    pub fn input_too_deep() -> Self {
+        Self {
+            cacheable: true,
+            decision: Decision::Deny {
+                reason: Some(format!(
+                    "PDP step denied: input nests deeper than {} levels",
+                    crate::route::MAX_STRUCTURED_DEPTH
+                )),
+                rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Deny for a PDP step whose evaluation ran past its iteration or time
+    /// budget, with
+    /// [`EVALUATION_BUDGET_EXCEEDED_CODE`](crate::route::EVALUATION_BUDGET_EXCEEDED_CODE).
+    /// Not cacheable, since a time budget depends on load.
+    pub fn evaluation_budget_exceeded() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: evaluation exceeded its budget",
+            crate::route::EVALUATION_BUDGET_EXCEEDED_CODE,
+        )
+    }
+
+    /// Deny for a PDP step refused because its decision point already runs as
+    /// many evaluations as it allows, with
+    /// [`EVALUATION_CAPACITY_EXCEEDED_CODE`](crate::route::EVALUATION_CAPACITY_EXCEEDED_CODE).
+    /// Not cacheable, since capacity frees up.
+    pub fn evaluation_capacity_exceeded() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: too many evaluations in progress",
+            crate::route::EVALUATION_CAPACITY_EXCEEDED_CODE,
+        )
+    }
+
+    fn not_evaluated(reason: &str, code: &str) -> Self {
+        Self {
+            cacheable: false,
+            decision: Decision::Deny {
+                reason: Some(reason.to_owned()),
+                rule_source: code.to_owned(),
+            },
+            diagnostics: Vec::new(),
+        }
+    }
 }
 
 /// What a plugin returned.
@@ -1438,11 +1525,12 @@ pub mod delegation_bag_keys {
     pub const GRANTED_AUDIENCE: &str = "delegation.granted.audience";
     /// `String` — token expiry as RFC 3339.
     pub const GRANTED_EXPIRES_AT: &str = "delegation.granted.expires_at";
-    /// `Bool` — set to `true` after a successful `delegate(...)`
-    /// step. Lets policy branch on success without inspecting the
+    /// `Bool` — set to `true` after a `delegate(...)` step that minted a
+    /// credential. Lets policy branch on success without inspecting the
     /// `granted_permissions` set: `require(delegation.granted)`. Absent
     /// (i.e. evaluates to false) when no delegate step has run OR
-    /// when the most recent one denied.
+    /// when the most recent one minted nothing. Each step clears all
+    /// `delegation.granted*` keys before it runs.
     pub const GRANTED: &str = "delegation.granted";
 }
 
@@ -1475,6 +1563,21 @@ pub mod elicitation_bag_keys {
     /// `String` — when the elicitation expires (RFC 3339), when the
     /// channel reported one at dispatch.
     pub const EXPIRES_AT: &str = "elicitation.expires_at";
+}
+
+/// Violation codes for an approval that did not hold for this call. These
+/// always deny, whatever the step's `on_error` says: `on_error` covers
+/// channel failures, not a caller presenting an id that does not apply.
+pub mod elicitation_codes {
+    /// The approval expired before anyone answered.
+    pub const EXPIRED: &str = "elicitation.expired";
+    /// The channel judged the response not genuine.
+    pub const INVALID: &str = "elicitation.invalid";
+    /// The approval's `scope` does not cover the live request.
+    pub const SCOPE_NOT_SATISFIED: &str = "elicitation.scope_not_satisfied";
+    /// The approval was given by someone other than the approver the live
+    /// request's `from` selects, or `from` does not resolve for it.
+    pub const APPROVER_MISMATCH: &str = "elicitation.approver_mismatch";
 }
 
 #[cfg(test)]
@@ -1548,10 +1651,10 @@ mod tests {
         let d = inv.dispatch(&step, "alice@example.com").await;
         assert!(matches!(d, Err(ElicitationError::NotFound(c)) if c == "manager-approver"));
 
-        let c = inv.check(&step, "elic-123").await;
+        let c = inv.check(&step, "elic-123", "alice@example.com").await;
         assert!(matches!(c, Err(ElicitationError::NotFound(id)) if id == "elic-123"));
 
-        let v = inv.validate(&step, "elic-123").await;
+        let v = inv.validate(&step, "elic-123", "alice@example.com").await;
         assert!(matches!(v, Err(ElicitationError::NotFound(id)) if id == "elic-123"));
     }
 

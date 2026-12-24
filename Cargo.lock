@@ -3243,6 +3243,7 @@ dependencies = [
  "praxis-policy-apl-core",
  "praxis-policy-core",
  "serde_json",
+ "thiserror",
  "tokio",
 ]
 
@@ -3285,6 +3286,7 @@ dependencies = [
 name = "praxis-policy-builtins"
 version = "0.9.0"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "argon2",
  "async-trait",
@@ -3471,6 +3473,7 @@ dependencies = [
  "praxis-policy",
  "praxis-policy-core",
  "praxis-policy-plugin-audit-logger",
+ "praxis-policy-plugin-ocsf-audit",
  "praxis-policy-plugin-pii-scanner",
  "rand 0.10.5",
  "rsa",

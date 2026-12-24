@@ -37,9 +37,37 @@ use crate::step::{
 /// `serde_json` applies when parsing. See [`StructuredInput::too_deep`].
 pub const MAX_STRUCTURED_DEPTH: usize = 128;
 
-/// Violation code for a PDP step refused because its structured input
-/// nests deeper than [`MAX_STRUCTURED_DEPTH`].
+/// Violation code for a PDP step refused because its structured input, or a
+/// bag key split on its dots, nests deeper than [`MAX_STRUCTURED_DEPTH`].
 pub const INPUT_TOO_DEEP_CODE: &str = "pdp.input_too_deep";
+
+/// A bag key that splits into more than [`MAX_STRUCTURED_DEPTH`] names.
+///
+/// A PDP that nests the flat bag by its dots refuses such a key instead of
+/// building one level per name, so a client-chosen name cannot exhaust the
+/// stack. A PDP step then denies with [`INPUT_TOO_DEEP_CODE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an attribute key nests deeper than {MAX_STRUCTURED_DEPTH} levels")]
+pub struct KeyTooDeep;
+
+/// Violation code for an `args` field rule whose field the payload holds under
+/// a dotted member name, such as `{"payment.amount": "0"}` for
+/// `payment.amount`. The attribute bag reads that name as the nested field,
+/// but the rule resolves fields through nested objects and cannot reach it, so
+/// the route denies rather than skip the value.
+pub const ARGS_DOTTED_FIELD_CODE: &str = "args.dotted_field_unreachable";
+
+/// The `result` counterpart of [`ARGS_DOTTED_FIELD_CODE`]: `{"user.ssn": "x"}`
+/// under a `user.ssn` rule.
+pub const RESULT_DOTTED_FIELD_CODE: &str = "result.dotted_field_unreachable";
+
+/// Violation code for a PDP step whose evaluation ran past its iteration or
+/// time budget.
+pub const EVALUATION_BUDGET_EXCEEDED_CODE: &str = "pdp.evaluation_budget_exceeded";
+
+/// Violation code for a PDP step refused because its decision point already
+/// runs as many evaluations as it allows at once.
+pub const EVALUATION_CAPACITY_EXCEEDED_CODE: &str = "pdp.evaluation_capacity_exceeded";
 
 /// Violation code for a PDP step that requires an absent request document.
 pub const LLM_REQUEST_MISSING_CODE: &str = "pdp.llm_request_missing";
@@ -297,23 +325,23 @@ pub async fn evaluate_pre(
     let mut args_modified = false;
 
     for rule in &route.args {
-        // Expand intermediate arrays; excessive fan-out fails closed.
-        let Some(paths) = expand_for_pipeline(&payload.args, &rule.field, &rule.pipeline.stages)
-        else {
-            return RouteDecision {
-                decision: Decision::Deny {
-                    reason: Some(format!(
-                        "args field `{}` expands to too many elements to redact safely",
-                        rule.field
-                    )),
-                    rule_source: rule.source.clone(),
-                },
-                taints,
-                constraints: Vec::new(),
-                args_modified,
-                result_modified: false,
-                pending: None,
-            };
+        // Expand intermediate arrays; excessive fan-out and a dotted member
+        // the rule cannot reach fail closed.
+        let paths = match field_rule_paths(&payload.args, &rule.field, &rule.pipeline.stages) {
+            Ok(paths) => paths,
+            Err(refusal) => {
+                return RouteDecision {
+                    decision: Decision::Deny {
+                        reason: Some(refusal.reason("args", &rule.field)),
+                        rule_source: refusal.code("args", &rule.source),
+                    },
+                    taints,
+                    constraints: Vec::new(),
+                    args_modified,
+                    result_modified: false,
+                    pending: None,
+                };
+            },
         };
         let mut omissions = Vec::new();
         for path in paths {
@@ -439,23 +467,23 @@ pub async fn evaluate_post(
 
     if let Some(result) = payload.result.as_mut() {
         for rule in &route.result {
-            // Expand intermediate arrays; excessive fan-out fails closed.
-            let Some(paths) = expand_for_pipeline(result, &rule.field, &rule.pipeline.stages)
-            else {
-                return RouteDecision {
-                    decision: Decision::Deny {
-                        reason: Some(format!(
-                            "result field `{}` expands to too many elements to redact safely",
-                            rule.field
-                        )),
-                        rule_source: rule.source.clone(),
-                    },
-                    taints,
-                    constraints: Vec::new(),
-                    args_modified: false,
-                    result_modified,
-                    pending: None,
-                };
+            // Expand intermediate arrays; excessive fan-out and a dotted
+            // member the rule cannot reach fail closed.
+            let paths = match field_rule_paths(result, &rule.field, &rule.pipeline.stages) {
+                Ok(paths) => paths,
+                Err(refusal) => {
+                    return RouteDecision {
+                        decision: Decision::Deny {
+                            reason: Some(refusal.reason("result", &rule.field)),
+                            rule_source: refusal.code("result", &rule.source),
+                        },
+                        taints,
+                        constraints: Vec::new(),
+                        args_modified: false,
+                        result_modified,
+                        pending: None,
+                    };
+                },
             };
             let mut omissions = Vec::new();
             for path in paths {
@@ -843,6 +871,194 @@ pub(crate) fn expand_for_pipeline(
     Some(paths)
 }
 
+/// Why a field rule cannot run over a payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldPathRefusal {
+    /// The field fans out past the depth or path bounds.
+    TooMany,
+    /// A value the field names is held under a dotted member name the rule
+    /// cannot reach.
+    DottedMember,
+}
+
+impl FieldPathRefusal {
+    /// The deny reason for a rule on `field` of `side` (`args` or `result`).
+    pub(crate) fn reason(self, side: &str, field: &str) -> String {
+        match self {
+            Self::TooMany => {
+                format!("{side} field `{field}` expands to too many elements to redact safely")
+            },
+            Self::DottedMember => format!(
+                "{side} field `{field}` is held under a dotted member name the field rule cannot \
+                 reach"
+            ),
+        }
+    }
+
+    /// The deny code for `side`: the rule's own `source` for fan-out, a fixed
+    /// code for a dotted member.
+    pub(crate) fn code(self, side: &str, source: &str) -> String {
+        match (self, side) {
+            (Self::TooMany, _) => source.to_owned(),
+            (Self::DottedMember, "args") => ARGS_DOTTED_FIELD_CODE.to_owned(),
+            (Self::DottedMember, _) => RESULT_DOTTED_FIELD_CODE.to_owned(),
+        }
+    }
+}
+
+/// The concrete paths a field rule runs over, as [`expand_for_pipeline`] finds
+/// them.
+///
+/// The attribute bag reads a member name with dots as nested names, so
+/// `{"user.ssn": "x"}` holds `user.ssn` for `exists(result.user.ssn)`, while
+/// the rule resolves paths through nested objects and would skip it. A value
+/// some dotted spelling of `path` reaches, and the paths do not, refuses the
+/// rule with [`FieldPathRefusal::DottedMember`]. Arrays and `**` are read as
+/// the expansion reads them. A dotted name `path` does not spell, such as
+/// `report.pdf`, is left alone.
+pub(crate) fn field_rule_paths(
+    root: &serde_json::Value,
+    path: &str,
+    stages: &[Stage],
+) -> Result<Vec<Vec<String>>, FieldPathRefusal> {
+    let paths = expand_for_pipeline(root, path, stages).ok_or(FieldPathRefusal::TooMany)?;
+    let reached = paths
+        .iter()
+        .filter_map(|concrete| get_concrete(root, concrete))
+        .map(std::ptr::from_ref)
+        .collect();
+    let redact = stages
+        .iter()
+        .any(|stage| matches!(stage, Stage::Redact { .. }));
+    let segs: Vec<String> = path
+        .split('.')
+        .map(|seg| {
+            if redact {
+                seg.to_lowercase()
+            } else {
+                seg.to_owned()
+            }
+        })
+        .collect();
+    let mut walk = DottedWalk {
+        redact,
+        reached: &reached,
+        budget: if redact && segs.iter().any(|seg| seg == "**") {
+            MAX_REDACTION_WALK_STATES
+        } else {
+            usize::MAX
+        },
+    };
+    match walk.unreached(Spelled::Value(root), &segs, false, 0) {
+        None => Err(FieldPathRefusal::TooMany),
+        Some(true) => Err(FieldPathRefusal::DottedMember),
+        Some(false) => Ok(paths),
+    }
+}
+
+/// A value, or the names of a dotted member still to read before its value.
+#[derive(Clone, Copy)]
+enum Spelled<'a> {
+    Value(&'a serde_json::Value),
+    Dotted {
+        rest: &'a str,
+        value: &'a serde_json::Value,
+    },
+}
+
+/// The walk of [`field_rule_paths`] over the spellings the bag reads.
+struct DottedWalk<'a> {
+    redact: bool,
+    reached: &'a std::collections::HashSet<*const serde_json::Value>,
+    budget: usize,
+}
+
+impl<'a> DottedWalk<'a> {
+    /// Whether `segs` from `node` reaches, through a dotted name, a value the
+    /// expanded paths do not. `None` past the expansion's bounds.
+    fn unreached(
+        &mut self,
+        node: Spelled<'a>,
+        segs: &[String],
+        dotted: bool,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > MAX_FANOUT_DEPTH || self.budget == 0 {
+            return None;
+        }
+        self.budget -= 1;
+        let Some((seg, rest)) = segs.split_first() else {
+            // A path that ends inside a dotted name, `user` over `user.ssn`,
+            // names no value the bag holds.
+            return Some(match node {
+                Spelled::Value(value) => {
+                    dotted && !self.reached.contains(&std::ptr::from_ref(value))
+                },
+                Spelled::Dotted { .. } => false,
+            });
+        };
+        let recursive = self.redact && seg == "**";
+        if recursive && self.unreached(node, rest, dotted, depth + 1)? {
+            return Some(true);
+        }
+        if let Spelled::Value(serde_json::Value::Array(items)) = node {
+            if !recursive && let Ok(index) = seg.parse::<usize>() {
+                return match items.get(index) {
+                    Some(item) => self.unreached(Spelled::Value(item), rest, dotted, depth + 1),
+                    None => Some(false),
+                };
+            }
+            for item in items {
+                if self.unreached(Spelled::Value(item), segs, dotted, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        let next = if recursive { segs } else { rest };
+        for (name, child, through_dot) in self.children(node, recursive) {
+            let named = recursive
+                || if self.redact {
+                    name.to_lowercase() == *seg
+                } else {
+                    name == seg
+                };
+            if named && self.unreached(child, next, dotted || through_dot, depth + 1)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// The named children of an object or a dotted name, each with whether it
+    /// is read through a dot. A dotted member is its first name; `whole_keys`
+    /// also lists it whole, as `**` descends.
+    fn children(&self, node: Spelled<'a>, whole_keys: bool) -> Vec<(&'a str, Spelled<'a>, bool)> {
+        match node {
+            Spelled::Value(serde_json::Value::Object(map)) => {
+                let mut out = Vec::new();
+                for (key, value) in map {
+                    match key.split_once('.') {
+                        Some((head, rest)) => {
+                            out.push((head, Spelled::Dotted { rest, value }, true));
+                            if whole_keys {
+                                out.push((key.as_str(), Spelled::Value(value), false));
+                            }
+                        },
+                        None => out.push((key.as_str(), Spelled::Value(value), false)),
+                    }
+                }
+                out
+            },
+            Spelled::Dotted { rest, value } => match rest.split_once('.') {
+                Some((head, more)) => vec![(head, Spelled::Dotted { rest: more, value }, true)],
+                None => vec![(rest, Spelled::Value(value), true)],
+            },
+            Spelled::Value(_) => Vec::new(),
+        }
+    }
+}
+
 /// Descend to the parent value of a dotted path, following object keys and
 /// numeric array indices. Returns `None` if any parent segment is missing or
 /// crosses a scalar. Shared by `set_dotted` / `remove_dotted` so both write
@@ -1202,6 +1418,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
             Ok(crate::step::ElicitationStatus::Pending)
         }
@@ -1209,6 +1426,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
             unreachable!("validate must not run while pending")
         }
@@ -1228,6 +1446,27 @@ mod tests {
     }
     fn elicitations() -> Arc<dyn ElicitationInvoker> {
         Arc::new(NoopElicitationInvoker)
+    }
+
+    /// Run `route` over a response carrying `result`, returning the decision
+    /// and the result as the route left it.
+    async fn route_post(
+        route: &CompiledRoute,
+        result: serde_json::Value,
+    ) -> (RouteDecision, serde_json::Value) {
+        let mut bag = AttributeBag::new();
+        let mut payload = RoutePayload::with_result(json!({}), result);
+        let decision = evaluate_route(
+            route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        (decision, payload.result.unwrap_or_default())
     }
 
     fn field_rule(field: &str, stages: Vec<Stage>) -> FieldRule {
@@ -1795,6 +2034,139 @@ mod tests {
         assert_eq!(result["rows"][0]["ssn"], json!("[REDACTED]"));
         assert_eq!(result["rows"][1]["ssn"], json!("[REDACTED]"));
         assert_eq!(result["rows"][0]["name"], json!("a"));
+    }
+
+    #[tokio::test]
+    async fn a_result_field_held_under_a_dotted_member_name_denies() {
+        let redact = || vec![Stage::Redact { condition: None }];
+        for (field, result) in [
+            ("user.ssn", json!({ "user.ssn": "x" })),
+            (
+                "user.ssn",
+                json!({ "user": { "name": "a" }, "user.ssn": "x" }),
+            ),
+            ("a.b.c", json!({ "a.b": { "c": "x" } })),
+            ("a.b.c", json!({ "a": { "b.c": "x" } })),
+            (
+                "rows.user.ssn",
+                json!({ "rows": [{ "user": { "ssn": "a" } }, { "user.ssn": "x" }] }),
+            ),
+            ("rows.0.user.ssn", json!({ "rows": [{ "user.ssn": "x" }] })),
+            ("**.ssn", json!({ "user.ssn": "x" })),
+            ("**.ssn", json!({ "rows": [{ "user.ssn": "x" }] })),
+            ("USER.SSN", json!({ "user.ssn": "x" })),
+        ] {
+            let mut route = CompiledRoute::new("ping");
+            route.result.push(field_rule(field, redact()));
+            let (r, after) = route_post(&route, result.clone()).await;
+            assert_eq!(after, result, "nothing is redacted on a deny");
+            match &r.decision {
+                Decision::Deny {
+                    reason,
+                    rule_source,
+                } => {
+                    assert_eq!(
+                        rule_source, RESULT_DOTTED_FIELD_CODE,
+                        "{field} over {result}"
+                    );
+                    let reason = reason.as_deref().unwrap_or_default();
+                    assert!(reason.contains("dotted member name"), "{reason}");
+                    assert!(
+                        reason.contains(field),
+                        "the reason names the rule: {reason}"
+                    );
+                },
+                other => panic!("{field} over {result} must deny, got {other:?}"),
+            }
+            assert!(!r.result_modified, "nothing is redacted on a deny");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_field_spelled_only_nested_still_redacts() {
+        for (field, result, pointer) in [
+            ("user.ssn", json!({ "user": { "ssn": "x" } }), "/user/ssn"),
+            (
+                "user.ssn",
+                json!({ "report.pdf": 1, "user": { "ssn": "x" } }),
+                "/user/ssn",
+            ),
+            (
+                "user.ssn",
+                json!({ "user": { "ssn": "x", "ssn.last4": "y" } }),
+                "/user/ssn",
+            ),
+            ("user", json!({ "user": "x", "user.ssn": "y" }), "/user"),
+            (
+                "**.ssn",
+                json!({ "employee.v2": { "ssn": "x" } }),
+                "/employee.v2/ssn",
+            ),
+        ] {
+            let mut route = CompiledRoute::new("ping");
+            route
+                .result
+                .push(field_rule(field, vec![Stage::Redact { condition: None }]));
+            let (r, after) = route_post(&route, result.clone()).await;
+            assert_eq!(r.decision, Decision::Allow, "{field} over {result}");
+            assert_eq!(
+                after.pointer(pointer),
+                Some(&json!("[REDACTED]")),
+                "{field} over {result} is redacted"
+            );
+        }
+        let mut route = CompiledRoute::new("ping");
+        route.result.push(field_rule(
+            "user.ssn",
+            vec![Stage::Redact { condition: None }],
+        ));
+        let (r, _) = route_post(&route, json!({ "report.pdf": 1, "api.example.com": "up" })).await;
+        assert_eq!(
+            r.decision,
+            Decision::Allow,
+            "a dotted name the field does not spell passes"
+        );
+        assert!(!r.result_modified, "nothing to redact");
+    }
+
+    #[tokio::test]
+    async fn an_args_field_held_under_a_dotted_member_name_denies() {
+        let mut route = CompiledRoute::new("ping");
+        route.args.push(field_rule(
+            "payment.amount",
+            vec![Stage::Type(crate::pipeline::TypeCheck::Int)],
+        ));
+        let mut bag = AttributeBag::new();
+        let mut payload = RoutePayload::new(json!({ "payment.amount": "0" }));
+        let r = evaluate_route(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        match r.decision {
+            Decision::Deny { rule_source, .. } => {
+                assert_eq!(rule_source, ARGS_DOTTED_FIELD_CODE);
+            },
+            other => panic!("a dotted args member must not skip its validator, got {other:?}"),
+        }
+
+        let mut payload = RoutePayload::new(json!({ "payment": { "amount": 5 } }));
+        let r = evaluate_route(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert_eq!(r.decision, Decision::Allow, "the nested spelling validates");
     }
 
     #[tokio::test]

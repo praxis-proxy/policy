@@ -2913,6 +2913,32 @@ fn reject_reserved_route_names(config: &PolicyConfig) -> Result<(), Box<PluginEr
     Ok(())
 }
 
+/// Refuse a plugin that declares a framework-only capability.
+///
+/// The framework grants these to the handlers it registers; a plugin entry that
+/// names one would hand it to the APL handler for every route that runs the plugin.
+fn reject_framework_capabilities(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    for plugin in &config.plugins {
+        let mut reserved: Vec<&String> = plugin
+            .capabilities
+            .iter()
+            .filter(|cap| cap.starts_with(crate::extensions::FRAMEWORK_CAPABILITY_PREFIX))
+            .collect();
+        reserved.sort_unstable();
+        if let Some(cap) = reserved.first() {
+            return Err(Box::new(PluginError::Config {
+                message: format!(
+                    "plugin '{}' declares capability '{cap}'; capabilities starting with '{}' \
+                     are granted only by the framework",
+                    plugin.name,
+                    crate::extensions::FRAMEWORK_CAPABILITY_PREFIX
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Check `content_provenance_key` names something this document can supply.
 ///
 /// Shape only, like the `secrets:` check: whether the value resolves, and
@@ -2995,6 +3021,7 @@ fn validate_content_provenance_key(config: &PolicyConfig) -> Result<(), Box<Plug
 pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
     validate_declared_hooks(config)?;
     reject_reserved_route_names(config)?;
+    reject_framework_capabilities(config)?;
 
     // An empty namespace would compose stream ids like ":decision", which is
     // neither the bare label nor a usable namespace, so refuse it rather than
@@ -3265,7 +3292,7 @@ fn validate_lists_with_groups(config: &PolicyConfig) -> Result<(), Box<PluginErr
         }),
     );
     for (label, route) in lists {
-        let entries = fold_authentication_layers(authentication_layers(config, route));
+        let entries = fold_authentication_layers(authentication_layers(config, route, None));
         let has_group = entries.iter().any(|entry| {
             matches!(
                 entry,
@@ -3456,6 +3483,21 @@ fn branch_steps(
 pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool {
     authentication_sections(config)
         .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
+}
+
+/// Every `authentication:` step with a `config:` override, and the section
+/// declaring it, including the resolvers of `when:` steps and group branches.
+pub(crate) fn authentication_override_steps(
+    config: &PolicyConfig,
+) -> Vec<(String, &crate::identity::ResolverStep)> {
+    authentication_sections(config)
+        .flat_map(|(section, block)| {
+            block
+                .resolver_steps()
+                .filter(|step| step.config_override.is_some())
+                .map(move |step| (section.clone(), step))
+        })
+        .collect()
 }
 
 /// The names of the resolvers in a `first_applicable:` branch or a `when:`
@@ -3763,7 +3805,7 @@ fn score_entity_match(matcher: Option<&StringOrList>, entity_name: &str) -> Opti
     }
     let score = match matcher {
         StringOrList::Single(p) if p.as_str() == "*" => SPECIFICITY_WILDCARD,
-        StringOrList::Single(p) if p.as_str().contains('*') => SPECIFICITY_GLOB,
+        StringOrList::Single(p) if p.as_str().contains(['*', '?']) => SPECIFICITY_GLOB,
         StringOrList::List(_) => SPECIFICITY_NAME_LIST,
         StringOrList::Single(_) => SPECIFICITY_EXACT_NAME,
     };
@@ -4403,7 +4445,9 @@ fn section_layers<'a, T>(
 
 /// The `authentication:` layers that apply to a route, in the order they
 /// stack: global, the entity type's default, each tag bundle the route joins,
-/// then the route.
+/// then the route. `request_entity_type` lets the entity default reach a
+/// request that matched no route, as the entity catch-all's `authorization:`
+/// does.
 ///
 /// That is the order the policy layers stack in, and the two chains have to
 /// agree: a `global.defaults.<entity>:` block contributing its policy but not
@@ -4423,13 +4467,12 @@ fn section_layers<'a, T>(
 fn authentication_layers<'a>(
     config: &'a PolicyConfig,
     route: Option<&'a RouteEntry>,
+    request_entity_type: Option<&'a str>,
 ) -> Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>> {
-    // `None`: identity layers reach a request through its route, and threading a
-    // request's entity type into that chain is a change to which plugins fire.
     section_layers(
         config,
         route,
-        None,
+        request_entity_type,
         |global| global.authentication.as_ref(),
         |section| section.authentication.as_ref(),
         |route| route.authentication.as_ref(),
@@ -4525,7 +4568,17 @@ pub fn identity_resolvers_named_by_route(
     config: &PolicyConfig,
     matched: Option<&MatchedRoute<'_>>,
 ) -> Vec<ResolvedPlugin> {
-    authentication_entries_for_route(config, matched)
+    identity_resolvers_for_request(config, matched, None)
+}
+
+/// [`identity_resolvers_named_by_route`] for a request of
+/// `request_entity_type`, whose entity default applies when no route matched.
+pub(crate) fn identity_resolvers_for_request(
+    config: &PolicyConfig,
+    matched: Option<&MatchedRoute<'_>>,
+    request_entity_type: Option<&str>,
+) -> Vec<ResolvedPlugin> {
+    authentication_entries_for_route(config, matched, request_entity_type)
         .into_iter()
         .flat_map(crate::identity::AuthenticationEntry::resolver_steps)
         .map(|step| resolved_step(&step.name, step.config_override.as_ref()))
@@ -4538,12 +4591,17 @@ pub fn identity_resolvers_named_by_route(
 ///
 /// No matched route means there is no route to inherit identity for. The
 /// global layer still applies, since the host might be routing hooks on the
-/// entity type alone.
+/// entity type alone, and so does `request_entity_type`'s default when given.
 pub(crate) fn authentication_entries_for_route<'a>(
     config: &'a PolicyConfig,
     matched: Option<&MatchedRoute<'a>>,
+    request_entity_type: Option<&'a str>,
 ) -> Vec<&'a crate::identity::AuthenticationEntry> {
-    fold_authentication_layers(authentication_layers(config, matched.map(|m| m.route)))
+    fold_authentication_layers(authentication_layers(
+        config,
+        matched.map(|m| m.route),
+        request_entity_type,
+    ))
 }
 
 /// Where a step-list step is declared. A step's override instance is keyed by
@@ -4857,7 +4915,7 @@ pub(crate) fn dropped_inherited_authentication(
             continue;
         }
         let mut steps: Vec<&str> = Vec::new();
-        for layer in authentication_layers(config, Some(route)) {
+        for layer in authentication_layers(config, Some(route), None) {
             // Global cannot drop anything: it stacks first, so nothing has
             // accumulated by the time its flag is read. Route is the author's
             // own choice, handled above. What is left is the sections between.
@@ -5100,7 +5158,9 @@ pub(crate) fn rate_limits_without_authentication(
         .iter()
         .enumerate()
         .filter_map(|(i, route)| {
-            if !fold_authentication_layers(authentication_layers(config, Some(route))).is_empty() {
+            if !fold_authentication_layers(authentication_layers(config, Some(route), None))
+                .is_empty()
+            {
                 return None;
             }
             let limiters: Vec<String> = fold_step_layers(step_list_layers(
@@ -5137,7 +5197,9 @@ const NO_ROUTE_FALLBACK: &str = "global (requests matching no route)";
 /// A request matching no route is authenticated by `global.authentication`
 /// and checked by `global.revocation` and its entity's default. An entity
 /// default covers only its own entity type, so only a global checker covers
-/// the fallback.
+/// the fallback. A named entity no route matches also authenticates through
+/// its entity default, so each default that declares `authentication:` or
+/// `revocation:` is checked as its own fallback.
 pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
     let in_use = config.engine_settings.require_revocation
         || step_list_blocks(config, &REVOCATION_BLOCK)
@@ -5146,23 +5208,42 @@ pub(crate) fn routes_without_revocation(config: &PolicyConfig) -> Vec<String> {
     if !in_use {
         return Vec::new();
     }
-    let uncovered = |route: Option<&RouteEntry>| {
-        if fold_authentication_layers(authentication_layers(config, route)).is_empty() {
+    let uncovered = |route: Option<&RouteEntry>, entity_type: Option<&str>| {
+        if fold_authentication_layers(authentication_layers(config, route, entity_type)).is_empty()
+        {
             return false;
         }
-        let layers = step_list_layers(config, &REVOCATION_BLOCK, route, None);
+        let layers = step_list_layers(config, &REVOCATION_BLOCK, route, entity_type);
         let excluded = layers.iter().any(|layer| layer.config.replace_inherited);
         fold_step_layers(layers).is_empty() && !excluded
     };
-    let fallback = uncovered(None).then(|| NO_ROUTE_FALLBACK.to_owned());
+    let fallback = uncovered(None, None).then(|| NO_ROUTE_FALLBACK.to_owned());
+    let mut defaults: Vec<&str> = config
+        .global
+        .defaults
+        .iter()
+        .filter(|(entity_type, default)| {
+            entity_type.as_str() != ENTITY_HTTP
+                && (default.authentication.is_some() || default.revocation.is_some())
+        })
+        .map(|(entity_type, _)| entity_type.as_str())
+        .collect();
+    defaults.sort_unstable();
+    let entity_fallbacks = defaults
+        .into_iter()
+        .filter(|entity_type| uncovered(None, Some(entity_type)))
+        .map(|entity_type| {
+            format!("global.defaults.{entity_type} ({entity_type} names matching no route)")
+        });
     fallback
         .into_iter()
+        .chain(entity_fallbacks)
         .chain(
             config
                 .routes
                 .iter()
                 .enumerate()
-                .filter(|(_, route)| uncovered(Some(route)))
+                .filter(|(_, route)| uncovered(Some(route), None))
                 .map(|(i, route)| route_display_name(route, i)),
         )
         .collect()
@@ -6266,6 +6347,30 @@ plugins:
     }
 
     #[test]
+    fn a_plugin_declaring_a_framework_capability_is_rejected() {
+        for cap in [
+            crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
+            crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+        ] {
+            let yaml = format!(
+                r#"
+plugins:
+  - name: scanner
+    kind: builtin
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_subject, {cap}]
+"#
+            );
+            let err = parse_config(&yaml).unwrap_err().to_string();
+            assert!(
+                err.contains("plugin 'scanner' declares capability") && err.contains(cap),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_duplicate_plugin_names_rejected() {
         let yaml = r#"
 plugins:
@@ -6604,6 +6709,33 @@ routes:
             matched_name(&config, "tool", "hr-compensation", None).as_deref(),
             Some("hr-compensation"),
             "the exact selector outranks the glob that also matches",
+        );
+    }
+
+    /// `?` is a glob too, so it ranks below an exact name declared after it.
+    #[test]
+    fn test_exact_match_beats_question_mark_glob() {
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins: []
+routes:
+  - tool: "hr-?"
+    authorization:
+      pre_invocation: ["allow"]
+  - tool: hr-a
+    authorization:
+      pre_invocation: ["deny"]
+"#;
+        let config = parse_config(yaml).unwrap();
+        assert_eq!(
+            matched_name(&config, "tool", "hr-a", None).as_deref(),
+            Some("hr-a"),
+            "the exact selector outranks the `?` glob that also matches",
+        );
+        assert_eq!(
+            matched_name(&config, "tool", "hr-b", None).as_deref(),
+            Some("hr-?")
         );
     }
 
@@ -7892,6 +8024,28 @@ routes:
             err.contains("require_revocation") && err.contains(NO_ROUTE_FALLBACK),
             "requests matching no route are authenticated and never checked: {err}"
         );
+    }
+
+    #[test]
+    fn require_revocation_rejects_an_authenticated_entity_default_fallback() {
+        let err = revocation_error(
+            "engine_settings:\n  require_revocation: true\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [jwt]\n",
+        );
+        assert!(
+            err.contains("require_revocation") && err.contains("global.defaults.tool"),
+            "unrouted tool calls authenticate through the default and are never checked: {err}"
+        );
+    }
+
+    #[test]
+    fn an_entity_default_checker_covers_its_own_fallback() {
+        let cfg = revocation_config(
+            "engine_settings:\n  require_revocation: true\nglobal:\n  defaults:\n    tool:\n      \
+             authentication: [jwt]\n      revocation: [introspect]\n",
+        )
+        .expect("the default's own checker covers unrouted tool calls");
+        assert!(routes_without_revocation(&cfg).is_empty());
     }
 
     #[test]

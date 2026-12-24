@@ -322,24 +322,29 @@ enum OrderOp {
     LtEq,
 }
 
-#[allow(
-    clippy::useless_vec,
-    unused_mut,
-    clippy::cast_precision_loss,
-    reason = "mixed int/float comparison has no exact common type; the same-type \
-              arms above are exact and handle the cases where one exists"
-)]
 fn values_eq(attr: &AttributeValue, lit: &Literal) -> bool {
     match (attr, lit) {
         (AttributeValue::Bool(a), Literal::Bool(b)) => a == b,
         (AttributeValue::Int(a), Literal::Int(b)) => a == b,
         (AttributeValue::Float(a), Literal::Float(b)) => a == b,
         (AttributeValue::String(a), Literal::String(b)) => a == b,
-        // Int↔Float promotion for equality (matches AttributeBag::get_float).
-        (AttributeValue::Int(a), Literal::Float(b)) => (*a as f64) == *b,
-        (AttributeValue::Float(a), Literal::Int(b)) => *a == (*b as f64),
+        (AttributeValue::Int(a), Literal::Float(b)) => int_eq_float(*a, *b),
+        (AttributeValue::Float(a), Literal::Int(b)) => int_eq_float(*b, *a),
         _ => false,
     }
+}
+
+/// Exact mixed equality: `f` must be a whole number in the `i64` range that
+/// converts back to `i`. Promoting `i` to `f64` instead would make 2^53 + 1
+/// equal 2^53. `NaN` and infinities equal no integer; `-0.0` equals `0`.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`f` is whole and inside the i64 range, so the cast is exact"
+)]
+fn int_eq_float(i: i64, f: f64) -> bool {
+    // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
+    const I64_END: f64 = 9.223_372_036_854_776e18;
+    f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) && f as i64 == i
 }
 
 fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<bool, ()> {
@@ -473,9 +478,9 @@ fn looks_like_attribute_ref(s: &str) -> bool {
 ///   (reactions can override with their own deny, but cannot turn a deny
 ///   into an allow).
 /// - `Effect::Plugin` — invoke; Allow continues, Deny returns.
-/// - `Effect::Delegate` — mint downstream credential; writes
-///   `delegation.granted.*` keys back into the bag; deny-on-failure unless
-///   the step's `on_error` overrides.
+/// - `Effect::Delegate` — mint downstream credential; clears the previous
+///   `delegation.granted.*` keys and writes them back only when a credential
+///   was minted; deny-on-failure unless the step's `on_error` overrides.
 /// - `Effect::Taint` — record the label; never halts.
 /// - `Effect::FieldOp` — apply a pipe chain to `args.X` / `result.X`;
 ///   may set `args_modified` / `result_modified`.
@@ -658,7 +663,7 @@ pub async fn evaluate_condition_contained(
 ) -> Result<bool, crate::step::PdpError> {
     if structured.too_deep() {
         return Err(crate::step::PdpError::Dispatch(format!(
-            "structured input nests deeper than {} levels",
+            "input nests deeper than {} levels",
             crate::route::MAX_STRUCTURED_DEPTH
         )));
     }
@@ -694,7 +699,7 @@ async fn evaluate_pdp_contained(
         return Ok(llm_request_missing());
     }
     if structured.too_deep() {
-        return Ok(input_too_deep());
+        return Ok(crate::step::PdpDecision::input_too_deep());
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -731,22 +736,6 @@ fn llm_request_missing() -> crate::step::PdpDecision {
         decision: Decision::Deny {
             reason: Some("PDP step denied: LLM request document is missing".to_owned()),
             rule_source: crate::route::LLM_REQUEST_MISSING_CODE.to_owned(),
-        },
-        diagnostics: Vec::new(),
-    }
-}
-
-/// Deny for a PDP step whose structured input is too deep. The reason names
-/// no value from the input.
-fn input_too_deep() -> crate::step::PdpDecision {
-    crate::step::PdpDecision {
-        cacheable: true,
-        decision: Decision::Deny {
-            reason: Some(format!(
-                "PDP step denied: structured input nests deeper than {} levels",
-                crate::route::MAX_STRUCTURED_DEPTH
-            )),
-            rule_source: crate::route::INPUT_TOO_DEEP_CODE.to_owned(),
         },
         diagnostics: Vec::new(),
     }
@@ -880,66 +869,71 @@ async fn dispatch_effect(
         },
 
         Effect::Delegate(delegate_step) => {
-            match delegations.delegate(delegate_step).await {
-                Ok(outcome) => match &outcome.decision {
-                    Decision::Allow => {
-                        // Surface granted_* keys into the bag so
-                        // downstream rules in this same step list can
-                        // read them (`require(delegation.granted.permissions
-                        // contains "X")`, etc.).
-                        use crate::step::delegation_bag_keys as bk;
+            use crate::step::delegation_bag_keys as bk;
 
-                        bag.set(bk::GRANTED, AttributeValue::Bool(true));
-                        if !outcome.granted_permissions.is_empty() {
-                            let set: std::collections::HashSet<String> =
-                                outcome.granted_permissions.iter().cloned().collect();
-                            bag.set(bk::GRANTED_PERMISSIONS, AttributeValue::StringSet(set));
-                        }
-                        if let Some(aud) = &outcome.granted_audience {
+            // Grant facts describe the latest attempt only, so a failure
+            // never leaves an earlier attempt's facts behind.
+            for key in [
+                bk::GRANTED,
+                bk::GRANTED_PERMISSIONS,
+                bk::GRANTED_AUDIENCE,
+                bk::GRANTED_EXPIRES_AT,
+            ] {
+                bag.remove(key);
+            }
+            let failure = match delegations.delegate(delegate_step).await {
+                // An allow with no audience minted nothing: not a grant.
+                Ok(outcome) if outcome.decision == Decision::Allow => {
+                    match &outcome.granted_audience {
+                        Some(aud) => {
+                            // Surface granted_* keys into the bag so
+                            // downstream rules in this same step list can
+                            // read them (`require(delegation.granted.permissions
+                            // contains "X")`, etc.).
+                            bag.set(bk::GRANTED, AttributeValue::Bool(true));
+                            if !outcome.granted_permissions.is_empty() {
+                                let set: std::collections::HashSet<String> =
+                                    outcome.granted_permissions.iter().cloned().collect();
+                                bag.set(bk::GRANTED_PERMISSIONS, AttributeValue::StringSet(set));
+                            }
                             bag.set(bk::GRANTED_AUDIENCE, aud.clone());
-                        }
-                        if let Some(exp) = &outcome.granted_expires_at {
-                            bag.set(bk::GRANTED_EXPIRES_AT, exp.clone());
-                        }
-                        EffectOutcome::Continue
-                    },
-                    Decision::Deny { .. } => {
-                        // Apply the step's on_error policy. Default
-                        // ("deny") halts; "continue" lets the pipeline
-                        // keep going so subsequent rules can branch on
-                        // the absent `delegation.granted` flag.
-                        let on_error = delegate_step
-                            .on_error
-                            .as_deref()
-                            .unwrap_or("deny")
-                            .to_ascii_lowercase();
-                        if on_error == "continue" {
-                            EffectOutcome::Continue
-                        } else {
-                            EffectOutcome::Halt(outcome.decision)
-                        }
-                    },
-                },
-                Err(e) => {
-                    // Transport / lookup failure. on_error treats this
-                    // the same way as a plugin-side deny.
-                    let on_error = delegate_step
-                        .on_error
-                        .as_deref()
-                        .unwrap_or("deny")
-                        .to_ascii_lowercase();
-                    if on_error == "continue" {
-                        EffectOutcome::Continue
-                    } else {
-                        EffectOutcome::Halt(Decision::Deny {
+                            if let Some(exp) = &outcome.granted_expires_at {
+                                bag.set(bk::GRANTED_EXPIRES_AT, exp.clone());
+                            }
+                            return EffectOutcome::Continue;
+                        },
+                        None => Decision::Deny {
                             reason: Some(format!(
-                                "delegate `{}` error: {}",
-                                delegate_step.plugin_name, e
+                                "delegate `{}` produced no credential",
+                                delegate_step.plugin_name
                             )),
                             rule_source: delegate_step.source.clone(),
-                        })
+                        },
                     }
                 },
+                Ok(outcome) => outcome.decision,
+                // Transport / lookup failure. on_error treats this
+                // the same way as a plugin-side deny.
+                Err(e) => Decision::Deny {
+                    reason: Some(format!(
+                        "delegate `{}` error: {}",
+                        delegate_step.plugin_name, e
+                    )),
+                    rule_source: delegate_step.source.clone(),
+                },
+            };
+            // Apply the step's on_error policy. Default ("deny") halts;
+            // "continue" lets the pipeline keep going so subsequent rules
+            // can branch on the absent `delegation.granted` flag.
+            let on_error = delegate_step
+                .on_error
+                .as_deref()
+                .unwrap_or("deny")
+                .to_ascii_lowercase();
+            if on_error == "continue" {
+                EffectOutcome::Continue
+            } else {
+                EffectOutcome::Halt(failure)
             }
         },
 
@@ -1211,10 +1205,12 @@ async fn dispatch_effect(
 /// the runtime's `scope`-over-args sufficiency check before allowing the
 /// phase to continue.
 ///
-/// Failure handling follows the step's `on_error` (default `deny`,
-/// fail-closed). An explicit human *denial* always halts regardless of
-/// `on_error` — `on_error` governs channel/validation *failures*, not a
-/// valid "no" from the approver.
+/// Channel failures follow the step's `on_error` (default `deny`,
+/// fail-closed). An approval that does not hold for this call always
+/// halts regardless of `on_error`: a human *denial*, an unknown or
+/// mismatched id, expiry, an invalid response, an approver other than the
+/// one `from` selects for this request, or an unmet `scope`. The id comes
+/// from the caller, so `continue` must not turn it into a bypass.
 ///
 /// While the human hasn't answered, the phase *suspends*: the step yields
 /// an [`EffectOutcome::Pending`] carrying the bundle the host turns into a
@@ -1228,10 +1224,11 @@ async fn dispatch_elicitation(
 ) -> EffectOutcome {
     use crate::step::{
         ElicitationError, ElicitationOutcome, ElicitationStatus, elicitation_bag_keys as bk,
+        elicitation_codes,
     };
 
-    // `on_error` applies to *failures* (channel error, invalid response,
-    // expiry, still-pending) — not to a genuine denial.
+    // `on_error` applies to channel failures only, never to a verdict on
+    // the presented approval.
     let on_error_continue = step
         .on_error
         .as_deref()
@@ -1247,11 +1244,19 @@ async fn dispatch_elicitation(
             })
         }
     };
-    let fail = |reason: String| fail_with_code(reason, None);
+    let reject = |reason: String, code: &str| {
+        EffectOutcome::Halt(Decision::Deny {
+            reason: Some(reason),
+            rule_source: code.to_owned(),
+        })
+    };
     let invocation_failure = |op: &str, error: ElicitationError| {
         let code = error.code().map(str::to_owned);
         let reason = format!("elicitation {op} failed: {error}");
-        if matches!(error, ElicitationError::StoreUnavailable { .. }) {
+        if matches!(
+            error,
+            ElicitationError::StoreUnavailable { .. } | ElicitationError::Rejected { .. }
+        ) {
             EffectOutcome::Halt(Decision::Deny {
                 reason: Some(reason),
                 rule_source: code.unwrap_or_else(|| step.source.clone()),
@@ -1274,18 +1279,26 @@ async fn dispatch_elicitation(
     // `login_hint`. This is an auth boundary: fail closed instead. The
     // attribute vocabulary lives here in the runtime, so the invoker
     // receives the resolved identity rather than re-deriving it.
+    //
+    // A retry resolves `from` too: the presented approval must come from
+    // the approver this request selects, and without one it cannot.
+    let presented = bag.get_string(bk::ID).map(str::to_owned);
     let resolved_from = match bag.get_string(&step.from) {
         Some(v) => v.to_owned(),
         None if looks_like_attribute_ref(&step.from) => {
-            return fail(format!(
+            let reason = format!(
                 "elicitation `from` attribute `{}` did not resolve to an identity",
                 step.from
-            ));
+            );
+            // Not a channel failure, so `on_error` does not apply.
+            return reject(reason, elicitation_codes::APPROVER_MISMATCH);
         },
         None => step.from.clone(),
     };
-    let id = match bag.get_string(bk::ID) {
-        Some(existing) => existing.to_owned(),
+    // The approver a dispatch in this request reported, if any.
+    let mut dispatched_approver = None;
+    let id = match presented {
+        Some(existing) => existing,
         None => match elicitations.dispatch(step, &resolved_from).await {
             Ok(d) => {
                 bag.set(bk::ID, d.id.clone());
@@ -1297,6 +1310,7 @@ async fn dispatch_elicitation(
                 if let Some(approver) = &d.approver {
                     bag.set(bk::APPROVER, approver.clone());
                 }
+                dispatched_approver = d.approver;
                 if let Some(intent) = &d.intent_id {
                     bag.set(bk::INTENT_ID, intent.clone());
                 }
@@ -1310,7 +1324,7 @@ async fn dispatch_elicitation(
     };
 
     // Status check — non-blocking read of the channel's current state.
-    let status = match elicitations.check(step, &id).await {
+    let status = match elicitations.check(step, &id, &resolved_from).await {
         Ok(s) => s,
         Err(e) => return invocation_failure("check", e),
     };
@@ -1337,7 +1351,10 @@ async fn dispatch_elicitation(
         },
         ElicitationStatus::Expired => {
             bag.set(bk::STATUS, "expired".to_owned());
-            fail("elicitation expired before a response".to_owned())
+            reject(
+                "elicitation expired before a response".to_owned(),
+                elicitation_codes::EXPIRED,
+            )
         },
         ElicitationStatus::Resolved {
             outcome: ElicitationOutcome::Denied,
@@ -1356,7 +1373,7 @@ async fn dispatch_elicitation(
         } => {
             // Genuineness (plugin): signature / intent binding /
             // responder identity.
-            let validation = match elicitations.validate(step, &id).await {
+            let validation = match elicitations.validate(step, &id, &resolved_from).await {
                 Ok(v) => v,
                 Err(e) => {
                     return invocation_failure("validation", e);
@@ -1366,26 +1383,42 @@ async fn dispatch_elicitation(
                 let why = validation
                     .reason
                     .unwrap_or_else(|| "response failed validation".to_owned());
-                return fail(format!("elicitation invalid: {why}"));
+                return reject(
+                    format!("elicitation invalid: {why}"),
+                    elicitation_codes::INVALID,
+                );
+            }
+
+            // Binding (runtime): the approval must come from the approver
+            // this request selects. A retry may carry an id dispatched for
+            // a request whose `from` selected someone else.
+            let approver = validation.approver.or(dispatched_approver);
+            if approver.as_deref() != Some(resolved_from.as_str()) {
+                return reject(
+                    "elicitation approver is not the one this request selects".to_owned(),
+                    elicitation_codes::APPROVER_MISMATCH,
+                );
             }
 
             // Sufficiency (runtime): evaluate `scope` against the live
             // args. Kept in APL because the channel (Keycloak CIBA) can't
-            // bind args — no RFC 9396 RAR.
+            // bind args — no RFC 9396 RAR. Any outcome but `true` leaves
+            // the call uncovered.
             if let Some(scope_src) = &step.scope {
-                match crate::parser::parse_predicate(scope_src) {
+                let unmet = match crate::parser::parse_predicate(scope_src) {
                     Ok(expr) => match eval_expression(&expr, bag) {
-                        Ok(true) => {},
+                        Ok(true) => None,
                         Ok(false) => {
-                            return fail(format!("elicitation scope not satisfied: `{scope_src}`"));
+                            Some(format!("elicitation scope not satisfied: `{scope_src}`"))
                         },
-                        Err(err) => return fail(err.reason()),
+                        Err(err) => Some(err.reason()),
                     },
-                    Err(e) => {
-                        return fail(format!(
-                            "elicitation scope `{scope_src}` failed to parse: {e}"
-                        ));
-                    },
+                    Err(e) => Some(format!(
+                        "elicitation scope `{scope_src}` failed to parse: {e}"
+                    )),
+                };
+                if let Some(reason) = unmet {
+                    return reject(reason, elicitation_codes::SCOPE_NOT_SATISFIED);
                 }
             }
 
@@ -1393,9 +1426,7 @@ async fn dispatch_elicitation(
             // downstream rules / audit, then continue.
             bag.set(bk::STATUS, "resolved".to_owned());
             bag.set(bk::OUTCOME, "approved".to_owned());
-            if let Some(approver) = validation.approver {
-                bag.set(bk::APPROVER, approver);
-            }
+            bag.set(bk::APPROVER, resolved_from);
             if let Some(intent) = validation.intent_id {
                 bag.set(bk::INTENT_ID, intent);
             }
@@ -1670,14 +1701,28 @@ async fn dispatch_field_op(
         });
     };
 
-    // Expand intermediate arrays; excessive fan-out fails closed.
-    let Some(paths) = crate::route::expand_for_pipeline(root, subpath, stages) else {
-        return EffectOutcome::Halt(Decision::Deny {
-            reason: Some(format!(
-                "FieldOp path `{path}` expands to too many elements to redact safely"
-            )),
-            rule_source: fallback_source.to_owned(),
-        });
+    // Expand intermediate arrays; excessive fan-out and a dotted member the
+    // op cannot reach fail closed.
+    let paths = match crate::route::field_rule_paths(root, subpath, stages) {
+        Ok(paths) => paths,
+        Err(crate::route::FieldPathRefusal::TooMany) => {
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(format!(
+                    "FieldOp path `{path}` expands to too many elements to redact safely"
+                )),
+                rule_source: fallback_source.to_owned(),
+            });
+        },
+        Err(refusal) => {
+            let side = match side {
+                Side::Args => "args",
+                Side::Result => "result",
+            };
+            return EffectOutcome::Halt(Decision::Deny {
+                reason: Some(refusal.reason(side, subpath)),
+                rule_source: refusal.code(side, fallback_source),
+            });
+        },
     };
 
     let pipeline = crate::pipeline::Pipeline {
@@ -2354,6 +2399,49 @@ mod tests {
         );
     }
 
+    /// Mixed int/float `==` is exact: an integer past 2^53 must not equal
+    /// the float it rounds onto, in either operand order.
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the lossy conversion is the premise under test"
+    )]
+    fn mixed_int_float_equality_is_exact() {
+        let big = 9_007_199_254_740_993_i64; // 2^53 + 1
+        let boundary = 9_007_199_254_740_992_i64; // 2^53
+        let eq_both_ways = |i: i64, f: f64| {
+            let mut bag = AttributeBag::default();
+            bag.set("args.n", AttributeValue::Int(i));
+            let int_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Float(f), &bag);
+            let int_ne = eval_comparison("args.n", CompareOp::NotEq, &Literal::Float(f), &bag);
+            bag.set("args.n", AttributeValue::Float(f));
+            let float_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Int(i), &bag);
+            assert_eq!(
+                int_attr, float_attr,
+                "`==` must be symmetric for {i} and {f}"
+            );
+            assert_eq!(int_ne, !int_attr, "`!=` must negate `==` for {i} and {f}");
+            int_attr
+        };
+
+        assert!(!eq_both_ways(big, boundary as f64), "2^53 + 1 is not 2^53");
+        assert!(eq_both_ways(boundary, boundary as f64), "2^53 is exact");
+        assert!(eq_both_ways(1, 1.0), "1 == 1.0");
+        assert!(!eq_both_ways(1, 1.5), "1 != 1.5");
+        assert!(eq_both_ways(0, -0.0), "0 == -0.0");
+        assert!(!eq_both_ways(0, f64::NAN), "NaN equals nothing");
+        assert!(
+            !eq_both_ways(i64::MAX, f64::INFINITY),
+            "infinity equals no integer"
+        );
+        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range.
+        assert!(
+            !eq_both_ways(i64::MAX, i64::MAX as f64),
+            "i64::MAX is not 2^63"
+        );
+        assert!(eq_both_ways(i64::MIN, i64::MIN as f64), "i64::MIN is -2^63");
+    }
+
     fn deny(reason: &str) -> Effect {
         Effect::Deny {
             reason: Some(reason.into()),
@@ -2824,6 +2912,53 @@ mod tests {
     }
 
     #[test]
+    fn equality_is_typed_while_ordering_coerces_numeric_strings() {
+        let decide = |source: &str, value: AttributeValue| {
+            let rule = crate::parser::parse_rule(source, "test").expect("the rule parses");
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", value);
+            evaluate_rules(&[rule], &bag)
+        };
+        let denied = |source: &str, value: AttributeValue| {
+            matches!(decide(source, value), Decision::Deny { .. })
+        };
+        let string = |s: &str| AttributeValue::String(s.to_owned());
+
+        assert!(
+            !denied("args.amount == 0: deny", string("0")),
+            "`==` does not coerce: the string \"0\" is not the number 0"
+        );
+        assert!(
+            !denied(r#"args.amount == "0": deny"#, AttributeValue::Int(0)),
+            "`==` does not coerce: the number 0 is not the string \"0\""
+        );
+        assert!(
+            !denied("args.amount == true: deny", string("true")),
+            "`==` does not coerce: the string \"true\" is not the Boolean true"
+        );
+        assert!(
+            denied("args.amount == 0: deny", AttributeValue::Float(0.0)),
+            "`==` compares an integer and a float by value"
+        );
+        assert!(
+            denied("args.amount != 0: deny", string("0")),
+            "`!=` is the negation of `==`, so it holds across types"
+        );
+        assert!(
+            denied("args.amount <= 0: deny", string("0")),
+            "ordering coerces the numeric string \"0\""
+        );
+        assert!(
+            !denied("args.amount < 0: deny", string("0")),
+            "a coerced numeric string orders by value, not fail-closed"
+        );
+        assert!(
+            denied("args.amount < 0: deny", AttributeValue::Bool(true)),
+            "ordering a Boolean is unorderable and fails closed"
+        );
+    }
+
+    #[test]
     fn missing_key_not_eq_is_true() {
         // Duality: `x != "admin"` must match `!(x == "admin")` when x
         // is absent. Returning false for NotEq let
@@ -2944,6 +3079,72 @@ mod tests {
             Decision::Allow,
             "a missing amount is not Unorderable"
         );
+    }
+
+    /// A delegation invoker that allows without minting a credential.
+    struct AllowsWithoutCredential;
+
+    #[async_trait::async_trait]
+    impl DelegationInvoker for AllowsWithoutCredential {
+        async fn delegate(
+            &self,
+            _step: &crate::step::DelegateStep,
+        ) -> Result<crate::step::DelegationOutcome, crate::step::DelegationError> {
+            Ok(crate::step::DelegationOutcome {
+                decision: Decision::Allow,
+                granted_permissions: vec!["read".into()],
+                granted_audience: None,
+                granted_expires_at: None,
+            })
+        }
+    }
+
+    /// An allow with no minted credential is a failed delegation: it grants
+    /// nothing, clears earlier grant facts, and follows the step's `on_error`.
+    #[tokio::test]
+    async fn delegate_allow_without_credential_grants_nothing() {
+        use crate::step::delegation_bag_keys as bk;
+
+        for (on_error, denies) in [(None, true), (Some("continue".to_owned()), false)] {
+            let mut bag = AttributeBag::new();
+            bag.set(bk::GRANTED, true);
+            bag.set(bk::GRANTED_AUDIENCE, "earlier-api");
+            let steps = vec![Effect::Delegate(crate::step::DelegateStep {
+                plugin_name: "idp".into(),
+                config_override: None,
+                on_error,
+                source: "delegate.test".into(),
+            })];
+            let decision = evaluate_effects(
+                &steps,
+                &mut bag,
+                &(Arc::new(FakePdp {
+                    decision: Decision::Allow,
+                }) as Arc<dyn PdpResolver>),
+                &null_plugins(),
+                &(Arc::new(AllowsWithoutCredential) as Arc<dyn DelegationInvoker>),
+                &noop_elicitations(),
+                crate::step::DispatchPhase::Pre,
+                &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+            )
+            .await
+            .decision;
+
+            assert_eq!(
+                matches!(decision, Decision::Deny { .. }),
+                denies,
+                "{decision:?}"
+            );
+            assert!(!bag.contains(bk::GRANTED), "no credential, no grant");
+            assert!(
+                !bag.contains(bk::GRANTED_AUDIENCE),
+                "earlier facts are cleared"
+            );
+            assert!(
+                !bag.contains(bk::GRANTED_PERMISSIONS),
+                "no credential, no permissions"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4058,6 +4259,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
             Ok(crate::step::ElicitationStatus::Resolved {
                 outcome: crate::step::ElicitationOutcome::Denied,
@@ -4067,6 +4269,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
             // Never reached on a denial — the arm halts before validate.
             unreachable!("validate must not run on a denied elicitation")
@@ -4094,6 +4297,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
             Ok(crate::step::ElicitationStatus::Pending)
         }
@@ -4101,6 +4305,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
             unreachable!("validate must not run while pending")
         }
@@ -4134,6 +4339,7 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
             if self.failed_operation == "check" {
                 return Err(unavailable_error());
@@ -4147,9 +4353,70 @@ mod tests {
             &self,
             _step: &crate::step::ElicitStep,
             _id: &str,
+            _resolved_from: &str,
         ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
             Err(unavailable_error())
         }
+    }
+
+    /// Elicitation invoker for a retry: `check` answers as scripted and
+    /// `validate` returns `valid`. Dispatch never runs, since the bag
+    /// already carries the caller's id.
+    struct RetryElicitor {
+        check: fn() -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError>,
+        valid: bool,
+    }
+
+    #[async_trait]
+    impl crate::step::ElicitationInvoker for RetryElicitor {
+        async fn dispatch(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationDispatch, crate::step::ElicitationError> {
+            unreachable!("a retry carries its id")
+        }
+
+        async fn check(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
+            (self.check)()
+        }
+
+        async fn validate(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
+            Ok(crate::step::ElicitationValidation {
+                valid: self.valid,
+                // The approver `run_elicit` selects.
+                approver: Some("manager@corp.com".to_owned()),
+                intent_id: None,
+                reason: None,
+            })
+        }
+    }
+
+    fn approved() -> crate::step::ElicitationStatus {
+        crate::step::ElicitationStatus::Resolved {
+            outcome: crate::step::ElicitationOutcome::Approved,
+        }
+    }
+
+    /// Run `effect` as a retry that echoes a caller-supplied id.
+    async fn run_retry(
+        effect: Effect,
+        invoker: RetryElicitor,
+        bag: &mut AttributeBag,
+    ) -> StepsEvaluation {
+        bag.set("elicitation.id", "caller-supplied");
+        let invoker: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(invoker);
+        run_elicit(effect, &invoker, bag).await
     }
 
     fn unavailable_error() -> crate::step::ElicitationError {
@@ -4378,6 +4645,14 @@ mod tests {
         };
         assert_eq!(rule_source, crate::route::INPUT_TOO_DEEP_CODE);
         let reason = reason.unwrap();
+        assert_eq!(
+            reason,
+            format!(
+                "PDP step denied: input nests deeper than {} levels",
+                crate::route::MAX_STRUCTURED_DEPTH
+            ),
+            "the reason covers a deep value and a deep dotted key alike"
+        );
         assert!(!reason.contains(DEEP_KEY), "{reason}");
         assert!(!reason.contains(DEEP_LEAF), "{reason}");
     }
@@ -5194,6 +5469,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn field_op_over_a_dotted_member_name_denies() {
+        let rule = Rule {
+            condition: Expression::Always,
+            effects: vec![Effect::FieldOp {
+                path: "result.user.ssn".into(),
+                stages: vec![Stage::Redact { condition: None }],
+            }],
+            source: "demo.policy[0]".into(),
+        };
+        let steps = vec![Effect::from(rule)];
+        let mut payload =
+            crate::route::RoutePayload::with_result(json!({}), json!({ "user.ssn": "x" }));
+
+        let eval = evaluate_effects(
+            &steps,
+            &mut AttributeBag::new(),
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Post,
+            &mut payload,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &eval.decision,
+                Decision::Deny { rule_source, .. }
+                    if rule_source == crate::route::RESULT_DOTTED_FIELD_CODE
+            ),
+            "a FieldOp must not skip a dotted spelling of its field: {:?}",
+            eval.decision
+        );
+        assert_eq!(payload.result, Some(json!({ "user.ssn": "x" })));
+    }
+
     /// A plugin stage learns which field it's operating on from the
     /// invocation's `name`. That name is relative to the args / result
     /// root at every call site, so an invoker can look the field up in
@@ -5742,6 +6057,222 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_presented_id_that_does_not_hold_halts_despite_on_error_continue() {
+        let cases: [(&str, RetryElicitor, Option<&str>, &str); 5] = [
+            (
+                "unknown id",
+                RetryElicitor {
+                    check: || {
+                        Err(crate::step::ElicitationError::Rejected {
+                            code: "elicitation.unknown_id".into(),
+                            reason: "unknown elicitation id".into(),
+                        })
+                    },
+                    valid: true,
+                },
+                None,
+                "elicitation.unknown_id",
+            ),
+            (
+                "expired",
+                RetryElicitor {
+                    check: || Ok(crate::step::ElicitationStatus::Expired),
+                    valid: true,
+                },
+                None,
+                "elicitation.expired",
+            ),
+            (
+                "invalid",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: false,
+                },
+                None,
+                "elicitation.invalid",
+            ),
+            (
+                "scope unmet",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: true,
+                },
+                Some("args.amount <= 25000"),
+                "elicitation.scope_not_satisfied",
+            ),
+            (
+                "scope unresolvable",
+                RetryElicitor {
+                    check: || Ok(approved()),
+                    valid: true,
+                },
+                Some("args.missing <= 25000"),
+                "elicitation.scope_not_satisfied",
+            ),
+        ];
+        for (case, invoker, scope, code) in cases {
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", 90_000_i64);
+            let eval = run_retry(elicit_effect(scope, Some("continue")), invoker, &mut bag).await;
+            assert!(
+                matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == code),
+                "{case}: {:?}",
+                eval.decision
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_failure_on_retry_still_honors_on_error_continue() {
+        let invoker = RetryElicitor {
+            check: || {
+                Err(crate::step::ElicitationError::HandlerViolation {
+                    code: "elicitation.op_unreachable".into(),
+                    reason: "OP unreachable".into(),
+                })
+            },
+            valid: true,
+        };
+        let mut bag = AttributeBag::new();
+        let eval = run_retry(elicit_effect(None, Some("continue")), invoker, &mut bag).await;
+        assert_eq!(eval.decision, Decision::Allow);
+
+        let invoker = RetryElicitor {
+            check: || {
+                Err(crate::step::ElicitationError::HandlerViolation {
+                    code: "elicitation.op_unreachable".into(),
+                    reason: "OP unreachable".into(),
+                })
+            },
+            valid: true,
+        };
+        let mut bag = AttributeBag::new();
+        let eval = run_retry(elicit_effect(None, None), invoker, &mut bag).await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.op_unreachable"),
+            "{:?}",
+            eval.decision
+        );
+    }
+
+    /// Elicitation invoker that, like CIBA, binds the approval to the
+    /// approver asked at dispatch and reports that approver on validate.
+    struct StoredApproverElicitor {
+        asked: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl crate::step::ElicitationInvoker for StoredApproverElicitor {
+        async fn dispatch(
+            &self,
+            _step: &crate::step::ElicitStep,
+            resolved_from: &str,
+        ) -> Result<crate::step::ElicitationDispatch, crate::step::ElicitationError> {
+            *self.asked.lock().unwrap() = Some(resolved_from.to_owned());
+            Ok(crate::step::ElicitationDispatch {
+                id: "elic-1".into(),
+                approver: Some(resolved_from.to_owned()),
+                intent_id: None,
+                expires_at: None,
+            })
+        }
+
+        async fn check(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationStatus, crate::step::ElicitationError> {
+            Ok(approved())
+        }
+
+        async fn validate(
+            &self,
+            _step: &crate::step::ElicitStep,
+            _id: &str,
+            _resolved_from: &str,
+        ) -> Result<crate::step::ElicitationValidation, crate::step::ElicitationError> {
+            Ok(crate::step::ElicitationValidation {
+                valid: true,
+                approver: self.asked.lock().unwrap().clone(),
+                intent_id: None,
+                reason: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_denies_when_the_live_request_selects_another_approver() {
+        for on_error in [None, Some("continue")] {
+            let elicitor = Arc::new(StoredApproverElicitor {
+                asked: std::sync::Mutex::new(None),
+            });
+            let elicitations: Arc<dyn crate::step::ElicitationInvoker> = elicitor.clone();
+
+            // The first call selects alice, who approves.
+            let mut first = AttributeBag::new();
+            first.set("user.manager", "alice");
+            let eval = run_elicit(elicit_effect(None, on_error), &elicitations, &mut first).await;
+            assert_eq!(eval.decision, Decision::Allow, "{on_error:?}");
+
+            // The retry echoes alice's id, but its `from` now selects bob.
+            let mut retry = AttributeBag::new();
+            retry.set("user.manager", "bob");
+            retry.set("elicitation.id", "elic-1");
+            let eval = run_elicit(elicit_effect(None, on_error), &elicitations, &mut retry).await;
+            assert!(
+                matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.approver_mismatch"),
+                "{on_error:?}: {:?}",
+                eval.decision
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_without_a_live_or_reported_approver_denies() {
+        // `from` does not resolve for the retry, so the approval cannot be
+        // matched to anyone. `continue` must not skip it.
+        let mut bag = AttributeBag::new();
+        bag.set("elicitation.id", "elic-1");
+        let invoker: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(RetryElicitor {
+            check: || Ok(approved()),
+            valid: true,
+        });
+        let eval = evaluate_effects(
+            &[elicit_effect(None, Some("continue"))],
+            &mut bag,
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &invoker,
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+        )
+        .await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.approver_mismatch"),
+            "{:?}",
+            eval.decision
+        );
+
+        // The channel validates the presented id but names no approver.
+        let elicitor = Arc::new(StoredApproverElicitor {
+            asked: std::sync::Mutex::new(None),
+        });
+        let invoker: Arc<dyn crate::step::ElicitationInvoker> = elicitor;
+        let mut bag = AttributeBag::new();
+        bag.set("elicitation.id", "elic-1");
+        let eval = run_elicit(elicit_effect(None, Some("continue")), &invoker, &mut bag).await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.approver_mismatch"),
+            "{:?}",
+            eval.decision
+        );
+    }
+
+    #[tokio::test]
     async fn elicit_denied_halts_regardless_of_on_error() {
         // A genuine human "no" halts even with on_error=continue — on_error
         // governs failures, not a valid denial.
@@ -5853,6 +6384,32 @@ mod tests {
             d => panic!("expected fail-closed Deny on unresolved `from`, got {d:?}"),
         }
         // Nothing was dispatched, so no elicitation id was recorded.
+        assert!(bag.get_string("elicitation.id").is_none());
+    }
+
+    #[tokio::test]
+    async fn elicit_unresolved_from_attribute_denies_despite_on_error_continue() {
+        // No `user.manager` in the bag, so `from` does not resolve. That is
+        // not a channel failure, so `on_error: continue` must not skip it.
+        let mut bag = AttributeBag::new();
+        let eval = evaluate_effects(
+            &[elicit_effect(None, Some("continue"))],
+            &mut bag,
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &null_plugins(),
+            &noop_delegations(),
+            &auto_elicitations(),
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+        )
+        .await;
+        assert!(
+            matches!(&eval.decision, Decision::Deny { rule_source, .. } if rule_source == "elicitation.approver_mismatch"),
+            "{:?}",
+            eval.decision
+        );
         assert!(bag.get_string("elicitation.id").is_none());
     }
 

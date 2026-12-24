@@ -18,14 +18,15 @@
 //      the inbound bearer token (from
 //      `Extensions.raw_credentials.inbound_tokens[User]`) plus the
 //      step's `config_override` (target / audience / permissions /
-//      attenuation — schema is plugin-defined; we map a few
-//      well-known keys onto the typed payload builders and stash
-//      everything else as metadata for plugin-specific consumption).
+//      attenuation). Each known key maps onto a typed payload builder;
+//      an unknown key is refused, at load and here.
 //   3. Calls `mgr.invoke_entries::<TokenDelegateHook>(&[entry], ...)`.
 //   4. Pulls the resulting `DelegationPayload` from the
 //      `PipelineResult`, applies it to the shared `Extensions` (via
 //      `apply_to_extensions`), and returns a `DelegationOutcome` with
-//      the granted_* fields extracted from the minted token.
+//      the granted_* fields extracted from the minted token. A result
+//      with no minted token is an error, and any outcome but a minted
+//      token sets `raw_credentials.delegation_unmet` for the host.
 //
 // # Shared extensions
 //
@@ -93,7 +94,26 @@ impl DelegationPluginInvoker {
 
 #[async_trait]
 impl DelegationInvoker for DelegationPluginInvoker {
+    /// Run one `delegate(...)` step. Any outcome but a minted credential
+    /// sets `raw_credentials.delegation_unmet`, so the host never forwards
+    /// the caller's credential in the delegated one's place.
     async fn delegate(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
+        let result = self.dispatch(step).await;
+        if !matches!(&result, Ok(outcome) if outcome.decision == Decision::Allow) {
+            let mut ext = lock(&self.extensions);
+            let mut raw = ext.raw_credentials.as_deref().cloned().unwrap_or_default();
+            raw.delegation_unmet = true;
+            ext.raw_credentials = Some(Arc::new(raw));
+        }
+        result
+    }
+}
+
+impl DelegationPluginInvoker {
+    /// Dispatch `step` to its delegator. Allows only when it minted a token.
+    async fn dispatch(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
+        validate_delegate_step(step)?;
+
         // Resolve the plugin's token.delegate entry out of
         // `self.plan.delegation_entries`. Routes that don't reference this
         // plugin in `pre_invocation:` / `post_invocation:` at compile time
@@ -117,9 +137,8 @@ impl DelegationInvoker for DelegationPluginInvoker {
         // each recognized key is lifted onto the typed DelegationPayload.
         // Recognized keys: `target` (required), `subject`, `actor`,
         // `audience`, `permissions`, `target_type`, `auth_enforced_by`, and
-        // `attenuation`. Any other key is intentionally dropped: the payload
-        // has no untyped input channel, so an unrecognized key never reaches
-        // the plugin.
+        // `attenuation`. Any other key was refused above: the payload has no
+        // untyped input channel, so it would never reach the plugin.
         //
         // There is deliberately no `mode` key: the delegation mode is
         // *derived* from `subject` by the handler rather than declared, so a
@@ -257,31 +276,74 @@ impl DelegationInvoker for DelegationPluginInvoker {
                 step.plugin_name,
             ))
         })?;
+        // A failure stepped over by a lenient `on_error`, or a delegator in a
+        // mode that drops its output, hands back the payload unchanged.
+        // Nothing was minted, so nothing may be granted or applied.
+        let Some(tok) = resolved.delegated_token.clone() else {
+            return Err(DelegationError::Dispatch(format!(
+                "plugin `{}` minted no credential",
+                step.plugin_name,
+            )));
+        };
 
         {
             let mut ext_lock = lock(&self.extensions);
-            let merged = resolved.clone().apply_to_extensions(ext_lock.clone());
+            let merged = resolved.apply_to_extensions(ext_lock.clone());
             *ext_lock = merged;
         }
 
         // Extract granted_* for the evaluator to surface into the bag.
-        let (granted_permissions, granted_audience, granted_expires_at) =
-            match resolved.delegated_token {
-                Some(tok) => (
-                    tok.scopes,
-                    Some(tok.audience),
-                    Some(tok.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-                ),
-                None => (Vec::new(), None, None),
-            };
-
         Ok(DelegationOutcome {
             decision: Decision::Allow,
-            granted_permissions,
-            granted_audience,
-            granted_expires_at,
+            granted_permissions: tok.scopes,
+            granted_audience: Some(tok.audience),
+            granted_expires_at: Some(tok.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         })
     }
+}
+
+/// Keys a `delegate(...)` step may carry.
+const STEP_KEYS: &[&str] = &[
+    "target",
+    "subject",
+    "actor",
+    "audience",
+    "permissions",
+    "target_type",
+    "auth_enforced_by",
+    "attenuation",
+];
+
+/// Check a `delegate(...)` step's keys and values without dispatching it.
+///
+/// Run at config load and again before each dispatch. An unknown key is
+/// refused rather than dropped, so a misspelled `permissions` cannot leave
+/// the `IdP` to pick the scope.
+pub(crate) fn validate_delegate_step(step: &DelegateStep) -> Result<(), DelegationError> {
+    let cfg = match &step.config_override {
+        None | Some(serde_yaml::Value::Null) => return Ok(()),
+        Some(value) => value.as_mapping().ok_or_else(|| {
+            DelegationError::InvalidConfig("`delegate` config must be a mapping".into())
+        })?,
+    };
+    if let Some(key) = cfg
+        .keys()
+        .find(|key| !key.as_str().is_some_and(|k| STEP_KEYS.contains(&k)))
+    {
+        let key = key
+            .as_str()
+            .map_or_else(|| format!("{key:?}"), str::to_owned);
+        return Err(DelegationError::InvalidConfig(format!(
+            "unknown `delegate` key `{key}` (expected one of: {})",
+            STEP_KEYS.join(", ")
+        )));
+    }
+    let cfg = Some(cfg);
+    let subject = subject_from_cfg(cfg)?;
+    reject_unsupported_actor_combo(&subject, role_from_cfg(cfg, "actor")?.as_ref())?;
+    permissions_from_cfg(cfg)?;
+    attenuation_from_cfg(cfg)?;
+    Ok(())
 }
 
 /// Resolve a `TokenRole` from the `actor` step-config key, whose

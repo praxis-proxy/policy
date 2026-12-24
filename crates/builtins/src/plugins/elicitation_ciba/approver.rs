@@ -36,8 +36,8 @@ use zeroize::Zeroizing;
 
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::elicitation::{
-    ElicitationHook, ElicitationOp, ElicitationOutcomeKind, ElicitationPayload,
-    ElicitationStatusKind,
+    BINDING_MISMATCH_CODE, ElicitationHook, ElicitationOp, ElicitationOutcomeKind,
+    ElicitationPayload, ElicitationStatusKind, UNKNOWN_ID_CODE,
 };
 use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::factory::FactoryContext;
@@ -401,7 +401,7 @@ impl CibaApprover {
 
         let correlation = match self.store.get(id).await {
             Ok(Some(c)) => c,
-            Ok(None) => return deny("elicitation.unknown_id", "unknown elicitation id"),
+            Ok(None) => return deny(UNKNOWN_ID_CODE, "unknown elicitation id"),
             Err(e) => return self.store_unavailable("check", &e),
         };
         if correlation.route_key != payload.route_key()
@@ -409,7 +409,7 @@ impl CibaApprover {
             || correlation.requester != payload.requester()
         {
             return deny(
-                "elicitation.binding_mismatch",
+                BINDING_MISMATCH_CODE,
                 "approval belongs to another route, tool, or requester",
             );
         }
@@ -469,11 +469,11 @@ impl CibaApprover {
             },
             Ok(PollClaim::Resolved) => return approved_check(payload),
             Ok(PollClaim::Missing) => {
-                return deny("elicitation.unknown_id", "unknown elicitation id");
+                return deny(UNKNOWN_ID_CODE, "unknown elicitation id");
             },
             Ok(PollClaim::BindingMismatch) => {
                 return deny(
-                    "elicitation.binding_mismatch",
+                    BINDING_MISMATCH_CODE,
                     "approval belongs to another route, tool, or requester",
                 );
             },
@@ -618,11 +618,11 @@ impl CibaApprover {
                 },
                 Ok(Some(_)) => {
                     return deny(
-                        "elicitation.binding_mismatch",
+                        BINDING_MISMATCH_CODE,
                         "approval belongs to another route, tool, or requester",
                     );
                 },
-                Ok(None) => return deny("elicitation.unknown_id", "unknown elicitation id"),
+                Ok(None) => return deny(UNKNOWN_ID_CODE, "unknown elicitation id"),
             }
         } else {
             let taken = self
@@ -633,11 +633,11 @@ impl CibaApprover {
                 Err(e) => return self.store_unavailable("validate", &e),
                 Ok(TakeResult::Ready(c)) => c,
                 Ok(TakeResult::Missing) => {
-                    return deny("elicitation.unknown_id", "unknown elicitation id");
+                    return deny(UNKNOWN_ID_CODE, "unknown elicitation id");
                 },
                 Ok(TakeResult::BindingMismatch) => {
                     return deny(
-                        "elicitation.binding_mismatch",
+                        BINDING_MISMATCH_CODE,
                         "approval belongs to another route, tool, or requester",
                     );
                 },

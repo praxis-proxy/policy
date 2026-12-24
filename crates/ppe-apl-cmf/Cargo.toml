@@ -26,6 +26,7 @@ fips = ["praxis-policy-core/fips"]
 praxis-policy-apl-core = { workspace = true }
 praxis-policy-core = { workspace = true, default-features = false }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 # Only to render `WorkloadIdentity.attested_at` in a canonical, orderable form.
 # The typed value is core's; the formatting choice is the bridge's.
 chrono = { workspace = true }

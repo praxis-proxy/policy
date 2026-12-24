@@ -780,6 +780,111 @@ async fn append_failure_fails_request_closed() {
     );
 }
 
+/// A full memory store refuses a new session's taint with the distinct
+/// `session.capacity_exceeded` violation, never evicting an existing session
+/// to make room; a session it already holds keeps working.
+#[tokio::test]
+async fn full_memory_store_denies_a_new_session_and_keeps_existing_ones() {
+    let store = Arc::new(MemorySessionStore::with_capacity(1));
+    let mgr = tagger_manager_with_store(Arc::clone(&store) as Arc<dyn SessionStore>).await;
+    let call = |sid: &str| {
+        let (mut ext, key) = session_ext_and_key(sid, "alice");
+        set_tool_meta(&mut ext, "get_weather");
+        let mgr = Arc::clone(&mgr);
+        async move {
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+                .await;
+            (result, key)
+        }
+    };
+
+    let (first, first_key) = call("sess-first").await;
+    assert!(first.continue_processing, "{:?}", first.violation);
+
+    let (second, second_key) = call("sess-second").await;
+    assert!(
+        !second.continue_processing,
+        "a new session past capacity is denied"
+    );
+    assert_eq!(
+        second.violation.as_ref().map(|v| v.code.as_str()),
+        Some("session.capacity_exceeded"),
+    );
+
+    let (again, _) = call("sess-first").await;
+    assert!(again.continue_processing, "{:?}", again.violation);
+
+    let snapshot = store.snapshot();
+    assert!(
+        snapshot.contains_key(&first_key),
+        "the existing session is kept"
+    );
+    assert!(!snapshot.contains_key(&second_key));
+}
+
+/// `kind: memory` limits set in YAML apply: one subject past its quota is
+/// refused a new session, while another subject and the first subject's
+/// existing session keep working.
+#[tokio::test]
+async fn yaml_memory_limits_cap_sessions_per_subject() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+global:
+  session_store:
+    kind: memory
+    max_sessions: 3
+    max_sessions_per_subject: 1
+plugins:
+  - name: tagger
+    kind: tagger
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels, read_labels]
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "run(tagger)"
+"#;
+    let unused: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let mgr = tagger_manager_with_store_and_yaml(unused, YAML).await;
+    let call = |sid: &str, subject: &str| {
+        let (mut ext, _key) = session_ext_and_key(sid, subject);
+        set_tool_meta(&mut ext, "get_weather");
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+                .await
+                .0
+        }
+    };
+
+    let first = call("sess-1", "alice").await;
+    assert!(first.continue_processing, "{:?}", first.violation);
+
+    let second = call("sess-2", "alice").await;
+    assert_eq!(
+        second.violation.as_ref().map(|v| v.code.as_str()),
+        Some("session.capacity_exceeded"),
+        "alice is at her quota of one session",
+    );
+
+    let other = call("sess-1", "bob").await;
+    assert!(
+        other.continue_processing,
+        "another subject still starts a session: {:?}",
+        other.violation
+    );
+
+    let again = call("sess-1", "alice").await;
+    assert!(
+        again.continue_processing,
+        "an existing session keeps working: {:?}",
+        again.violation
+    );
+}
+
 // Same tagger route as `TAGGER_ROUTE_YAML`, but with a route-level
 // `response:` block — proves the fail-closed session-store denials
 // (`session.load_failed` / `session.persist_failed`) decorate their
@@ -1111,5 +1216,267 @@ global:
     assert!(
         format!("{err}").contains("nonexistent-backend"),
         "error should name the unresolved kind: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// The resolved session on the result.
+//
+// The route handler publishes `security.session` so audit sinks can join
+// the records of one session. It carries an opaque id and the tier, never
+// the store key.
+// ---------------------------------------------------------------------
+
+use praxis_policy_core::extensions::{ResolvedSession, SessionSource};
+
+/// The session the pipeline finished with.
+async fn resolved_session(mgr: &PolicyEngine, mut ext: Extensions) -> Option<ResolvedSession> {
+    set_tool_meta(&mut ext, "get_weather");
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+        .await;
+    result
+        .modified_extensions
+        .and_then(|ext| ext.security.as_ref()?.session.clone())
+}
+
+/// A subject with an issuer-established session id (tier 1).
+fn credential_ext(subject_id: &str, session_id: &str) -> Extensions {
+    let mut subject = praxis_policy_core::extensions::SubjectExtension::default();
+    subject.id = Some(subject_id.into());
+    subject.session_id = Some(session_id.into());
+    Extensions {
+        security: Some(Arc::new(
+            praxis_policy_core::extensions::SecurityExtension {
+                subject: Some(subject),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// A subject and nothing else, so the session is identity-derived (tier 2).
+fn identity_ext(subject_id: &str) -> Extensions {
+    let mut subject = praxis_policy_core::extensions::SubjectExtension::default();
+    subject.id = Some(subject_id.into());
+    Extensions {
+        security: Some(Arc::new(
+            praxis_policy_core::extensions::SecurityExtension {
+                subject: Some(subject),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+async fn memory_tagger() -> Arc<PolicyEngine> {
+    tagger_manager_with_store(Arc::new(MemorySessionStore::new())).await
+}
+
+#[tokio::test]
+async fn each_tier_publishes_its_source() {
+    let mgr = memory_tagger().await;
+    let (agent, _) = session_ext_and_key("conv-1", "alice");
+    let cases = [
+        (agent, SessionSource::Agent),
+        (
+            credential_ext("alice", "kc-login-1"),
+            SessionSource::Credential,
+        ),
+        (identity_ext("alice"), SessionSource::Identity),
+    ];
+    for (ext, want) in cases {
+        let session = resolved_session(&mgr, ext)
+            .await
+            .unwrap_or_else(|| panic!("a {want:?} session is published"));
+        assert_eq!(session.source, want);
+    }
+}
+
+#[tokio::test]
+async fn one_session_keeps_one_audit_id_and_another_gets_its_own() {
+    let mgr = memory_tagger().await;
+    let first = resolved_session(&mgr, credential_ext("alice", "login-1")).await;
+    let again = resolved_session(&mgr, credential_ext("alice", "login-1")).await;
+    let other = resolved_session(&mgr, credential_ext("alice", "login-2")).await;
+    let (first, again, other) = (first.unwrap(), again.unwrap(), other.unwrap());
+    assert_eq!(first.audit_id, again.audit_id, "one session, one id");
+    assert_ne!(first.audit_id, other.audit_id, "a new login, a new id");
+}
+
+#[tokio::test]
+async fn the_audit_id_is_not_the_store_key() {
+    let mgr = memory_tagger().await;
+    let (ext, key) = session_ext_and_key("conv-1", "alice");
+    let session = resolved_session(&mgr, ext)
+        .await
+        .expect("session published");
+    assert_ne!(session.audit_id, key, "the store key must not reach audit");
+    assert!(
+        !session.audit_id.contains(&key),
+        "the store key must not be recoverable by substring"
+    );
+    assert_eq!(session.audit_id.len(), 64, "a full SHA-256 hex digest");
+    assert!(session.audit_id.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn a_denied_request_still_records_its_session() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: scope-gate
+    kind: scope-gate
+    hooks: [cmf.tool_pre_invoke]
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "run(scope-gate)"
+"#;
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scope-gate", Box::new(DenyPluginFactory));
+    register_apl(
+        &mgr,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: None,
+        },
+    );
+    mgr.load_config_yaml(YAML).expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    let mut ext = credential_ext("alice", "login-1");
+    set_tool_meta(&mut ext, "get_weather");
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+        .await;
+    assert!(!result.continue_processing, "the route denies");
+    let session = result
+        .modified_extensions
+        .and_then(|ext| ext.security.as_ref()?.session.clone())
+        .expect("a denial still carries the resolved session");
+    assert_eq!(session.source, SessionSource::Credential);
+}
+
+#[tokio::test]
+async fn a_host_supplied_session_does_not_survive_entry() {
+    let mgr = memory_tagger().await;
+    let forged = ResolvedSession {
+        audit_id: "forged".to_owned(),
+        source: SessionSource::Credential,
+    };
+
+    // Sessionless: nothing resolves, so nothing may be left standing.
+    let mut sessionless = Extensions::default();
+    sessionless.security = Some(Arc::new(
+        praxis_policy_core::extensions::SecurityExtension {
+            session: Some(forged.clone()),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(resolved_session(&mgr, sessionless).await, None);
+
+    // With a session, the resolved one replaces it.
+    let mut ext = identity_ext("alice");
+    let mut sec = (**ext.security.as_ref().unwrap()).clone();
+    sec.session = Some(forged);
+    ext.security = Some(Arc::new(sec));
+    let session = resolved_session(&mgr, ext)
+        .await
+        .expect("session published");
+    assert_eq!(session.source, SessionSource::Identity);
+    assert_ne!(session.audit_id, "forged");
+}
+
+/// The route step's action and the session the pipeline finished with.
+async fn step_and_session(
+    mgr: &PolicyEngine,
+    mut ext: Extensions,
+) -> (
+    praxis_policy_core::decision::PluginAction,
+    Option<ResolvedSession>,
+) {
+    set_tool_meta(&mut ext, "get_weather");
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+        .await;
+    let action = result
+        .decision_log
+        .steps()
+        .iter()
+        .find(|step| step.plugin_name.starts_with("apl::"))
+        .expect("the route handler ran")
+        .action
+        .clone();
+    let session = result
+        .modified_extensions
+        .and_then(|ext| ext.security.as_ref()?.session.clone());
+    (action, session)
+}
+
+#[tokio::test]
+async fn an_unchanged_authenticated_allow_is_recorded_allowed_and_keeps_its_session() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: scope-gate
+    kind: scope-gate
+    hooks: [cmf.tool_pre_invoke]
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "run(scope-gate)"
+"#;
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scope-gate", Box::new(AllowPluginFactory));
+    register_apl(
+        &mgr,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: None,
+        },
+    );
+    mgr.load_config_yaml(YAML).expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    let (action, session) = step_and_session(&mgr, credential_ext("alice", "login-1")).await;
+    assert_eq!(
+        action,
+        praxis_policy_core::decision::PluginAction::Allowed,
+        "publishing the session does not mark an unchanged request modified"
+    );
+    assert_eq!(
+        session.map(|s| s.source),
+        Some(SessionSource::Credential),
+        "the session still reaches audit"
+    );
+}
+
+#[tokio::test]
+async fn a_tainting_route_is_still_recorded_modified() {
+    let mgr = memory_tagger().await;
+    let (action, session) = step_and_session(&mgr, credential_ext("alice", "login-1")).await;
+    assert_eq!(
+        action,
+        praxis_policy_core::decision::PluginAction::ModifiedExtensions,
+        "a real taint is an extension change"
+    );
+    assert!(
+        session.is_some(),
+        "the session reaches audit beside the taint"
     );
 }

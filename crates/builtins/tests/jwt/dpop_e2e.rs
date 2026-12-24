@@ -42,7 +42,7 @@ use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::identity::{
     HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource,
 };
-use praxis_policy_core::plugin::{PluginConfig, PluginMode};
+use praxis_policy_core::plugin::{OnError, PluginConfig, PluginMode};
 use serde_json::{Value, json};
 #[cfg(feature = "valkey")]
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -1173,7 +1173,11 @@ async fn a_route_override_reuses_the_gates_proof_through_a_shared_guard() {
         "the route's instance must reuse the gate's verification: {:?}",
         tool.violation
     );
-    assert_eq!(built.load(Ordering::SeqCst), 2, "base and route instances");
+    assert_eq!(
+        built.load(Ordering::SeqCst),
+        3,
+        "base and route instances, and the route override's load-time check"
+    );
     assert_eq!(guard.calls(), 1, "the shared guard consumed the proof once");
     let fresh = resolve_at(&engine, &token, &once, ENTITY_TOOL, "get_weather", None).await;
     assert_eq!(
@@ -1181,6 +1185,54 @@ async fn a_route_override_reuses_the_gates_proof_through_a_shared_guard() {
         codes::DPOP_REPLAY,
         "a fresh table is a new request, so the proof is a replay"
     );
+}
+
+/// MCP tools share one URL, so a proof for one tool is valid for every other.
+/// The default factory shares an issuer's replay store between the base
+/// instance and a route override, so a proof consumed on one route is a replay
+/// on the other.
+#[tokio::test]
+async fn a_proof_used_on_one_route_is_a_replay_on_an_override_route() {
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(JwtIdentityFactory));
+    engine
+        .load_config_yaml(&two_route_config().to_string())
+        .expect("load");
+    engine.initialize().await.expect("initialize");
+    let token = bound_token(&agent());
+    let once = valid_proof(&token);
+
+    let first = resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_a", None).await;
+    assert!(first.continue_processing, "first = {:?}", first.violation);
+    let again = resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_a", None).await;
+    assert_eq!(denied_with(&again), codes::DPOP_REPLAY, "same route");
+
+    let replay = resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_b", None).await;
+    assert_eq!(
+        denied_with(&replay),
+        codes::DPOP_REPLAY,
+        "the override route's instance must see the consumed proof"
+    );
+}
+
+/// The default stores are per process, so a host that reloads policy by
+/// building a new engine still refuses a proof the previous engine accepted.
+#[tokio::test]
+async fn a_proof_used_before_a_reload_is_a_replay_after_it() {
+    let token = bound_token(&agent());
+    let once = valid_proof(&token);
+    let mut results = Vec::new();
+    for _ in 0..2 {
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory(KIND, Box::new(JwtIdentityFactory));
+        engine
+            .load_config_yaml(&two_route_config().to_string())
+            .expect("load");
+        engine.initialize().await.expect("initialize");
+        results.push(resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_a", None).await);
+    }
+    assert!(results[0].continue_processing, "{:?}", results[0].violation);
+    assert_eq!(denied_with(&results[1]), codes::DPOP_REPLAY);
 }
 
 #[tokio::test]
@@ -1318,6 +1370,25 @@ fn a_resolver_in_a_mode_that_cannot_refuse_fails_at_load() {
     JwtIdentityResolver::new(cfg).expect("sequential loads and keeps the record");
 }
 
+/// `ignore` would admit a request whose token was never checked when the
+/// resolver errors, times out or panics, and `disable` would do so for every
+/// later request too. Like every other identity resolver, only `fail` loads.
+#[test]
+fn a_resolver_with_a_lenient_on_error_fails_at_load() {
+    for on_error in [OnError::Ignore, OnError::Disable] {
+        for mut cfg in [required(), plugin_config(json!({}))] {
+            cfg.on_error = on_error;
+            let Err(e) = JwtIdentityResolver::new(cfg) else {
+                panic!("on_error {on_error} must not load")
+            };
+            assert!(e.to_string().contains("on_error: fail"), "{e}");
+        }
+    }
+    let mut cfg = required();
+    cfg.on_error = OnError::Fail;
+    JwtIdentityResolver::new(cfg).expect("on_error: fail loads");
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -1414,6 +1485,31 @@ fn gate_and_route_config() -> Value {
                 "steps": [{ "name": "jwt", "config": { "claim_mapper": "standard" } }],
             },
         }],
+    })
+}
+
+/// Two tool routes on one resolver, no global gate. `tool_b` overrides the
+/// resolver's `config:`, so it runs its own instance.
+fn two_route_config() -> Value {
+    let config = required().config.expect("config block");
+    json!({
+        "engine_settings": { "dispatch": "policy" },
+        "plugins": [{
+            "name": "jwt",
+            "kind": KIND,
+            "hooks": [HOOK_IDENTITY_RESOLVE],
+            "capabilities": ["read_headers"],
+            "config": config,
+        }],
+        "routes": [
+            { "tool": "tool_a", "authentication": { "steps": [{ "name": "jwt" }] } },
+            {
+                "tool": "tool_b",
+                "authentication": {
+                    "steps": [{ "name": "jwt", "config": { "claim_mapper": "standard" } }],
+                },
+            },
+        ],
     })
 }
 

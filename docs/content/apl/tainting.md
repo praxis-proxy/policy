@@ -61,8 +61,54 @@ around it by rewording the email.
 
 ## Persistence and isolation
 
-Session Taint labels live in a session store. The default is in-process memory;
-the bundled `valkey` store persists them across processes and restarts:
+Session Taint labels live in a session store. The default is in-process
+memory, capped at 100,000 sessions in all and 1,000 per subject. Session ids
+are client-chosen, so the per-subject cap keeps one subject minting fresh ids
+from taking every slot. Set both with `kind: memory`:
+
+```yaml
+global:
+  session_store:
+    kind: memory
+    max_sessions: 100000
+    max_sessions_per_subject: 1000
+    ttl_seconds: 86400
+```
+
+Each limit must be at least 1, the per-subject limit must not exceed
+`max_sessions`, and an unknown key fails the load. Without
+`max_sessions_per_subject`, it is 1,000 or `max_sessions`, whichever is
+smaller. Reloading config into the same engine keeps the stored labels while
+the block stays `kind: memory`; adding or removing the block switches to
+another store, which starts empty, as does a host that builds a new engine per
+reload.
+
+The memory store fails closed. It never evicts a live session to make room,
+since that would drop its taint: when either cap is reached, a request that
+would start a new session is denied with `session.capacity_exceeded`, and
+existing sessions keep working. A refusal logs a warning with alarm
+`session_store_capacity_exceeded`, naming the cap (`global` or `per_subject`)
+and its limit but not the session or subject, at most once a minute per cap.
+A session takes a slot when its first label is stored. The
+per-subject cap counts by `security.subject.id`. Unauthenticated requests have
+no session, so they take no slot, but a subject id shared by many callers (a
+shared service account, say) shares one quota.
+
+Without `ttl_seconds`, sessions never expire, so the caps count every session
+since the process started: a subject whose agent opens a new session per
+conversation is refused its 1,001st tainted session until the process
+restarts. `ttl_seconds` (at least 1, no expiry by default) expires a session
+once that many seconds pass with no load or append of its labels, the same
+sliding TTL the `valkey` store applies, and frees its slots, so the caps count
+live sessions. Its labels expire with it, so set `ttl_seconds` no shorter than
+the longest idle gap within a session whose taint must hold. An expired
+session is dropped when it is next used, and the expired sessions are swept
+before a cap refuses, so a refusal means the live sessions really are at the
+cap.
+
+A multi-replica deployment, or one whose taint must survive a restart, should
+use the bundled `valkey` store with `ttl_seconds` set to the real session
+lifetime. It persists labels across processes and restarts:
 
 ```yaml
 global:
@@ -71,6 +117,9 @@ global:
     endpoint: localhost:6379
 ```
 
+Its `ttl_seconds` is a sliding TTL, refreshed by each load and append, and
+must be at least 1: a TTL of 0 would delete a session's labels as soon as they
+are written, so it fails the load. Without it, keys never expire.
 `password` accepts a string, `{ env: NAME }`, or `{ file: PATH }`. File
 contents are trimmed to support mounted secrets. An unset variable or
 unreadable file fails at load.
@@ -84,13 +133,95 @@ share taint: a label set while acting as one subject does not leak into another
 subject's decisions. With the Valkey store, labels survive a gateway restart, so
 a long-running session's information-flow history is not lost.
 
+### Where the session comes from
+
+A host-supplied session id (`agent.session_id`) ranks first. It is for a
+session the host or an issuer established, and it is bound to the subject. A
+host that passes in a client-asserted value, such as a request header, lets the
+client start a clean session and reset its own session taint.
+
+Without a host-supplied session id, the session is the subject's session id,
+or failing that one derived from the caller's identity. The `identity/jwt`
+resolver sets the subject's session id through its claim map, and every preset
+reads it from the `session_id` claim. To scope taint to an IdP login, map the
+claim the IdP signs its login session into. For Keycloak, that is `sid`:
+
+```yaml
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    capabilities: [perform_http]
+    config:
+      role: user
+      claim_mapper: keycloak
+      claim_map:
+        subject:
+          session_id: sid
+      trusted_issuers:
+        - issuer: https://idp.example.com/realms/corp
+          audiences: [gateway]
+          algorithms: [RS256]
+          decoding_key:
+            kind: jwks_url
+            url: https://idp.example.com/realms/corp/protocol/openid-connect/certs
+
+global:
+  authentication: [jwt-user]
+```
+
+The `sid` is issuer-signed, so a client cannot pick it. Each new login gets a
+new `sid` and starts a clean session-scoped taint history; tokens refreshed
+within one login keep the same `sid` and share it. Nothing here survives
+re-login: a label set in one login is not visible to the next. The session id
+travels with the subject, so a plugin with subject access sees it. See
+[Identity and delegation](../guides/identity-delegation.md#taking-the-session-from-a-token-claim)
+for the field's rules.
+
+The introspection and API-key resolvers map `session_id` the same way, through
+`record_map`: `sid` from an introspection answer for opaque tokens, or a per-key
+directory field so separate automation jobs under one account keep separate
+taint histories. The session id comes only from data the engine verified or
+looked up itself (a signed token, the authorization server's answer, the
+operator's key directory), never from the request. Whoever controls that source
+decides session boundaries: a new login, or switching keys, starts a different
+session-scoped history.
+A `subject` scope for taint that must survive a new session is tracked in
+[#217](https://github.com/praxis-proxy/policy/issues/217).
+
+### What audit records about the session
+
+Audit records name the session without exposing it. Each record the route
+handler decides on, allowed or denied, carries `security.session`:
+
+- `audit_id`: an opaque, stable id, the SHA-256 digest of the session store
+  key under a fixed prefix. Every record of one session carries the same id and
+  a new login gets a new one, so records join on it. It is neither the store
+  key nor the raw session id, and cannot be used to address session state.
+- `source`: the tier the session came from, `agent`, `credential` or
+  `identity`, which says how tightly the session is bound to one login.
+
+Only the engine sets the field. A value a host passes in is cleared at entry,
+and a plugin cannot write it. An audit sink sees it with subject or labels
+access. The OCSF reference sink uses it as `ai_agent.instance_uid` when the
+agent sent no session id of its own.
+
+Some records carry no session: those from a hook with no plugins, a request
+denied before a route resolved, a denial in the identity stage, a request
+denied because the session store could not be loaded, and one denied because
+the session id could not be hashed. The session is resolved after identity,
+inside the route handler, and published once the route decides, so these
+records end before it is published.
+
 ## Pipeline integration
 
 `taint` is an effect; reading labels is an attribute check (`security.labels
 contains ...`) like any other predicate. The session store is a registered
 capability the runtime writes to after a tainting effect and reads from when
 building the attribute bag. Both operations happen inside PPE, so the untrusted
-model cannot forge the Session Taint history used for write-down enforcement.
+model cannot rewrite the Session Taint history used for write-down enforcement.
+Whoever controls the session id can still step around it by starting a new
+session, which is why the id must come from the host or the identity provider.
 
 ## Next
 

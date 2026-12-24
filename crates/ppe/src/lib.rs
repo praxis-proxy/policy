@@ -313,6 +313,13 @@ pub use praxis_policy_builtins::plugins::identity_basic::{
     BasicIdentityFactory, KIND as BASIC_KIND,
 };
 #[cfg(feature = "_jwt")]
+pub use praxis_policy_builtins::plugins::identity_jwt::dpop::{
+    DEFAULT_REPLAY_CAPACITY, DEFAULT_REPLAY_CAPACITY_PER_KEY, InMemoryReplayGuard, ReplayGuard,
+    ReplayUnavailable,
+};
+#[cfg(all(feature = "_jwt", feature = "valkey"))]
+pub use praxis_policy_builtins::plugins::identity_jwt::dpop_valkey::ValkeyReplayGuard;
+#[cfg(feature = "_jwt")]
 pub use praxis_policy_builtins::plugins::identity_jwt::{
     JwtIdentityFactory, JwtIdentityFactoryWithReplay, KIND as JWT_KIND,
 };
@@ -359,10 +366,10 @@ pub use praxis_policy_builtins::session::valkey::{
 /// crate's own `KIND` const.
 ///
 /// Explicit calls (rather than `inventory` / `linkme` link-section registration)
-/// are deliberate: when this engine is linked into an FFI staticlib the linker
-/// garbage-collects
-/// sections nothing references, which would silently drop auto-registered
-/// plugins. Naming each factory here keeps its object code alive.
+/// are deliberate: when this engine is linked into a static library the linker
+/// garbage-collects sections nothing references, which would silently drop
+/// auto-registered plugins. Naming each factory here keeps its object code
+/// alive.
 #[cfg(feature = "_builtin")]
 macro_rules! register_builtins {
     ( $( feature $feat:literal => $krate:ident :: $factory:ident ),* $(,)? ) => {

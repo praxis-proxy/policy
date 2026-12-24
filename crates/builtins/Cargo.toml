@@ -167,6 +167,7 @@ opa = [
   "_engine-apl-core",
   "_engine-apl-runtime",
   "_pdps",
+  "dep:anyhow",
   "dep:praxis-policy-orchestration",
   "dep:regorus",
 ]
@@ -193,7 +194,7 @@ _engine-apl-runtime = ["dep:praxis-policy-apl-runtime"]
 # silent, since `unexpected_cfgs` catches a stale feature *name* but not a
 # missing alternative.
 _plugins = []
-_pdps = ["dep:stacker"]
+_pdps = ["_engine-core", "dep:stacker"]
 _session = []
 _secrets = []
 _jwt = ["tokio", "_engine-core", "_plugins", "_actor_chain", "dep:jsonwebtoken", "dep:base64"]
@@ -353,11 +354,12 @@ cedar-policy = { version = "4", optional = true }
 
 # Stack-growth guard for the PDP evaluation paths. cedar-policy-core aborts
 # with "recursion limit reached" when `stacker::remaining_stack()` is below
-# ~100 KiB; hosts that hand the FFI a small thread stack (musl defaults to
-# 128 KiB) trip that on inputs glibc's 8 MiB stack handles fine. CEL and OPA
-# convert and evaluate nested client JSON recursively, so they grow the same
-# way. We use the same crate cedar does (0.1.x dedups with cedar's transitive
-# pin) to grow onto a fresh segment before calling in.
+# ~100 KiB; a host that runs evaluation on its own threads chooses the stack,
+# and a small one (musl defaults to 128 KiB) trips that on inputs glibc's
+# 8 MiB stack handles fine. CEL and OPA convert and evaluate nested client
+# JSON recursively, so they grow the same way. We use the same crate cedar
+# does (0.1.x dedups with cedar's transitive pin) to grow onto a fresh segment
+# before calling in.
 stacker = { version = "0.1", optional = true }
 
 # --- cel ---------------------------------------------------------------------
@@ -398,6 +400,8 @@ cel = { version = "0.16.1", optional = true, default-features = false, features 
 #   - net         → ipnet/CIDR builtins
 #   - opa-runtime → `opa.runtime()` environment/config introspection
 #   - jsonschema  → large dependency, unused for allow/deny predicates
+#   - graph       → `graph.reachable_paths` traverses to completion without
+#                   reading the evaluation's time budget
 # `arc` is load-bearing: it switches regorus's internal reference counting to
 # atomic `Arc` so `Engine` is `Send`/`Sync` and the resolver can be shared
 # across worker threads behind `Arc<dyn PdpResolver>`.
@@ -405,6 +409,8 @@ cel = { version = "0.16.1", optional = true, default-features = false, features 
 # it, which requires a newer Rust version than this workspace's 1.92 MSRV.
 # The resolver reads files itself and uses regorus's core engine API. This also
 # leaves the std-only `rand.intn` builtin unavailable to policies.
+# regorus extensions return `anyhow::Result`.
+anyhow = { version = "1.0.102", optional = true, default-features = false }
 regorus = { version = "0.15", optional = true, default-features = false, features = [
   "arc",
   "rvm",
@@ -414,7 +420,6 @@ regorus = { version = "0.15", optional = true, default-features = false, feature
   "base64url",
   "hex",
   "glob",
-  "graph",
   "semver",
   "urlquery",
   "uuid",

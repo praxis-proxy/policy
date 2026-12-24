@@ -32,4 +32,10 @@ impl PluginFactory for TokenReviewIdentityFactory {
             handlers: vec![(HOOK_IDENTITY_RESOLVE, handler)],
         })
     }
+    fn session_id_mapping(
+        &self,
+        config: &PluginConfig,
+    ) -> Result<Option<String>, Box<PluginError>> {
+        TokenReviewIdentityResolver::session_id_mapping(config)
+    }
 }

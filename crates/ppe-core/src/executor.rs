@@ -46,6 +46,7 @@ use crate::decision::{DecisionLog, PluginAction, Verdict};
 use crate::effect::{DurableEffectLog, EffectLogSlot, EffectSink, EffectStream, SinkWait};
 use crate::error::PluginError;
 use crate::extensions::filter_extensions;
+use crate::extensions::raw_credentials::TokenRole;
 use crate::hooks::payload::{Extensions, PluginPayload, WriteToken};
 use crate::plugin::OnError;
 use crate::registry::{AnyHookHandler, HookEntry, group_by_mode};
@@ -976,10 +977,11 @@ impl Executor {
         let mut payload_modified = false;
         // A later resolver may construct a fresh payload rather than clone the
         // previous one. Keep declines sticky independently of that payload.
-        let mut credential_declined = current_payload
+        let mut declined_roles: Vec<TokenRole> = current_payload
             .as_any()
             .downcast_ref::<crate::identity::IdentityPayload>()
-            .is_some_and(crate::identity::IdentityPayload::credential_declined);
+            .map(|identity| identity.declined_roles().to_vec())
+            .unwrap_or_default();
 
         // What each plugin did and how the pipeline ruled. Threaded through
         // the phases, finalized at each return point, and attached to the
@@ -998,7 +1000,7 @@ impl Executor {
                 &mut errors,
                 &mut decisions,
                 &mut payload_modified,
-                &mut credential_declined,
+                &mut declined_roles,
             )
             .await
         {
@@ -1025,7 +1027,7 @@ impl Executor {
             &mut errors,
             &mut decisions,
             &mut payload_modified,
-            &mut credential_declined,
+            &mut declined_roles,
         )
         .await;
 
@@ -1062,19 +1064,22 @@ impl Executor {
         }
 
         // A credential resolver may decline a value so that another
-        // population's resolver can inspect it. Once all resolvers have run,
-        // an unmatched value cannot be treated as an authenticated request.
+        // population's resolver for the same role can inspect it. Once all
+        // resolvers have run, a declined role whose slot is still empty was
+        // not authenticated, whatever the other slots hold.
         if let Some(identity) = current_payload
             .as_any()
             .downcast_ref::<crate::identity::IdentityPayload>()
-            && credential_declined
-            && identity.subject.is_none()
-            && identity.client.is_none()
-            && identity.caller_workload.is_none()
+            && let Some(role) = declined_roles
+                .iter()
+                .find(|role| !identity.fills_role(role))
         {
             let violation = crate::error::PluginViolation::new(
                 "auth.unrecognized_credential",
-                "no identity resolver recognized the presented credential",
+                format!(
+                    "no identity resolver recognized the credential presented for `{}`",
+                    declined_slot_name(role)
+                ),
             );
             decisions.finalize(Verdict::Deny(violation.clone()));
             return (
@@ -1138,7 +1143,7 @@ impl Executor {
         errors: &mut Vec<crate::error::PluginErrorRecord>,
         decisions: &mut DecisionLog,
         payload_modified: &mut bool,
-        credential_declined: &mut bool,
+        declined_roles: &mut Vec<TokenRole>,
     ) -> Option<crate::error::PluginViolation> {
         for entry in entries {
             // Borrow names/ids on the happy path — allocate only when
@@ -1236,6 +1241,15 @@ impl Executor {
                                 phase,
                                 PluginAction::Denied(Box::new(v.clone())),
                             );
+                            // A denying handler's other changes are dropped,
+                            // but the session it resolved still reaches audit.
+                            if let Some(session) = published_session(
+                                entry,
+                                &capabilities,
+                                erased.published_session.take(),
+                            ) {
+                                extensions.publish_session(session);
+                            }
                             return Some(v);
                         }
 
@@ -1256,6 +1270,13 @@ impl Executor {
                             action = PluginAction::DenyIgnored(Box::new(v));
                         }
 
+                        // Not an extension change, so the step's action stays.
+                        if let Some(session) =
+                            published_session(entry, &capabilities, erased.published_session.take())
+                        {
+                            extensions.publish_session(session);
+                        }
+
                         // Accept modifications
                         if can_modify && !deny_ignored {
                             if let Some(mut mp) = erased.modified_payload {
@@ -1263,7 +1284,11 @@ impl Executor {
                                     mp.as_any_mut()
                                         .downcast_mut::<crate::identity::IdentityPayload>()
                                 {
-                                    *credential_declined |= identity.credential_declined();
+                                    for role in identity.declined_roles() {
+                                        if !declined_roles.contains(role) {
+                                            declined_roles.push(role.clone());
+                                        }
+                                    }
                                     if let Some(before) = payload
                                         .as_any()
                                         .downcast_ref::<crate::identity::IdentityPayload>(
@@ -1286,6 +1311,11 @@ impl Executor {
                                     entry.plugin_ref.is_framework_registered()
                                         && capabilities.contains(
                                             crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+                                        );
+                                let may_add_delegated_tokens =
+                                    entry.plugin_ref.is_framework_registered()
+                                        && capabilities.contains(
+                                            crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
                                         );
                                 let published_metadata = may_publish_metadata
                                     .then(|| owned.metadata.clone())
@@ -1358,6 +1388,8 @@ impl Executor {
                                     extensions.candidate_constraint_write_ok(&owned, &capabilities);
                                 let credentials_ok = extensions
                                     .credential_constraint_write_ok(&owned, may_narrow_credentials);
+                                let delegated_tokens_ok = extensions
+                                    .delegated_tokens_write_ok(&owned, may_add_delegated_tokens);
 
                                 if !immutable_ok {
                                     warn!(
@@ -1385,6 +1417,13 @@ impl Executor {
                                         "{} plugin '{}' attempted to modify the set of \
                                          credentials policy allows this request. Extension \
                                          changes rejected.",
+                                        phase_label, plugin_name
+                                    );
+                                } else if !delegated_tokens_ok {
+                                    warn!(
+                                        "{} plugin '{}' attempted to add a delegated token \
+                                         outside the delegation path. Extension changes \
+                                         rejected.",
                                         phase_label, plugin_name
                                     );
                                 } else {
@@ -2199,6 +2238,38 @@ pub struct ErasedResultFields {
     pub modified_extensions: Option<crate::hooks::payload::OwnedExtensions>,
     /// The violation, when the handler denied.
     pub violation: Option<crate::error::PluginViolation>,
+    /// The session the APL route handler resolved, for `security.session`.
+    /// Honored only from a framework handler holding
+    /// `CAP_FRAMEWORK_PUBLISH_SESSION`, and it does not mark the step modified.
+    #[doc(hidden)]
+    pub published_session: Option<crate::extensions::ResolvedSession>,
+}
+
+/// The identity slot a declined `role` names in a denial.
+fn declined_slot_name(role: &TokenRole) -> &str {
+    match role {
+        TokenRole::User => "subject",
+        TokenRole::Client => "client",
+        TokenRole::CallerWorkload => "caller_workload",
+        TokenRole::Custom(name) => name,
+    }
+}
+
+/// The session a handler published, when it may publish one: a
+/// framework-registered handler holding [`CAP_FRAMEWORK_PUBLISH_SESSION`]. A
+/// configured plugin cannot hold the registration, so a capability string in
+/// its config grants nothing.
+///
+/// [`CAP_FRAMEWORK_PUBLISH_SESSION`]: crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION
+fn published_session(
+    entry: &HookEntry,
+    capabilities: &std::collections::HashSet<String>,
+    session: Option<crate::extensions::ResolvedSession>,
+) -> Option<crate::extensions::ResolvedSession> {
+    (entry.plugin_ref.is_framework_registered()
+        && capabilities.contains(crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION))
+    .then_some(session)
+    .flatten()
 }
 
 /// What an audit-phase plugin that returned normally did.
@@ -2251,6 +2322,7 @@ pub fn erase_result<P: crate::hooks::PluginPayload>(
             .map(|p| -> Box<dyn PluginPayload> { Box::new(p) }),
         modified_extensions: result.modified_extensions,
         violation: result.violation,
+        published_session: None,
     })
 }
 
@@ -2419,6 +2491,273 @@ mod tests {
                 .as_ref()
                 .is_none_or(|extensions| extensions.metadata.is_none()),
             "ordinary registration must not publish forged metadata"
+        );
+    }
+
+    // ---- Delegated-token authority -----------------------------------------
+
+    fn delegated_key(audience: &str) -> crate::extensions::DelegationKey {
+        crate::extensions::DelegationKey::new(
+            crate::extensions::DelegationMode::OnBehalfOfUser,
+            audience,
+            Vec::new(),
+        )
+    }
+
+    fn delegated_token(token: &str, audience: &str) -> crate::extensions::RawDelegatedToken {
+        crate::extensions::RawDelegatedToken::new(
+            token,
+            "Authorization",
+            audience,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+    }
+
+    /// Extensions holding one minted token for `api`.
+    fn with_minted_token() -> Extensions {
+        let mut raw = crate::extensions::RawCredentialsExtension::default();
+        raw.delegated_tokens
+            .insert(delegated_key("api"), delegated_token("minted", "api"));
+        Extensions {
+            raw_credentials: Some(Arc::new(raw)),
+            ..Default::default()
+        }
+    }
+
+    /// Run `TokenWriter` once over extensions holding one minted token.
+    async fn run_token_writer(
+        framework: bool,
+        capabilities: &[&str],
+        adds: Option<&str>,
+    ) -> PipelineResult {
+        let config = crate::plugin::PluginConfig {
+            name: "writer".to_owned(),
+            kind: "builtin".to_owned(),
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+            mode: crate::plugin::PluginMode::Sequential,
+            ..Default::default()
+        };
+        let writer = Arc::new(TokenWriter {
+            cfg: config.clone(),
+            adds: adds.map(str::to_owned),
+        });
+        let plugin_ref = if framework {
+            crate::registry::PluginRef::new_framework(writer.clone(), config)
+        } else {
+            crate::registry::PluginRef::new(writer.clone(), config)
+        };
+        let entry = HookEntry {
+            plugin_ref: Arc::new(plugin_ref),
+            handler: writer,
+        };
+        let tracker = crate::executor::Background::default();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
+            value: "test".to_owned(),
+        });
+        let (result, _) = Executor::default()
+            .execute(
+                std::slice::from_ref(&entry),
+                payload,
+                with_minted_token(),
+                None,
+                &tracker,
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "a rejected extension write does not deny: {:?}",
+            result.violation
+        );
+        result
+    }
+
+    fn delegated_audiences(result: &PipelineResult) -> Vec<String> {
+        let mut audiences: Vec<String> = result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.raw_credentials.as_ref())
+            .map(|raw| {
+                raw.delegated_tokens
+                    .keys()
+                    .map(|k| k.audience.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        audiences.sort();
+        audiences
+    }
+
+    fn custom_marker_kept(result: &PipelineResult) -> bool {
+        result
+            .modified_extensions
+            .as_ref()
+            .and_then(|ext| ext.custom.as_ref())
+            .is_some_and(|custom| custom.contains_key("writer"))
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_plugin_cannot_add_a_delegated_token() {
+        for capabilities in [
+            &["read_delegated_tokens"][..],
+            &[
+                "read_delegated_tokens",
+                "write_delegated_tokens",
+                crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+            ][..],
+        ] {
+            let result = run_token_writer(false, capabilities, Some("forged-api")).await;
+            assert_eq!(
+                delegated_audiences(&result),
+                ["api"],
+                "the forged token must not be merged ({capabilities:?})"
+            );
+            assert!(
+                !custom_marker_kept(&result),
+                "the plugin's other extension changes are rejected too"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_framework_handler_needs_the_capability_to_add_a_delegated_token() {
+        let result = run_token_writer(true, &["read_delegated_tokens"], Some("forged-api")).await;
+        assert_eq!(delegated_audiences(&result), ["api"]);
+        assert!(!custom_marker_kept(&result));
+
+        let result = run_token_writer(
+            true,
+            &[crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS],
+            Some("other-api"),
+        )
+        .await;
+        assert_eq!(delegated_audiences(&result), ["api", "other-api"]);
+        assert!(custom_marker_kept(&result));
+    }
+
+    #[tokio::test]
+    async fn echoing_existing_delegated_tokens_is_not_an_addition() {
+        for capabilities in [&["read_delegated_tokens"][..], &[][..]] {
+            let result = run_token_writer(false, capabilities, None).await;
+            assert_eq!(delegated_audiences(&result), ["api"]);
+            assert!(
+                custom_marker_kept(&result),
+                "an echo of the tokens it saw does not reject the write ({capabilities:?})"
+            );
+        }
+    }
+
+    // =====================================================================
+    // security.session: only the framework route handler publishes it
+    // =====================================================================
+
+    fn published() -> crate::extensions::ResolvedSession {
+        crate::extensions::ResolvedSession {
+            audit_id: "resolved".to_owned(),
+            source: crate::extensions::SessionSource::Credential,
+        }
+    }
+
+    /// Run one `SessionPublisher` and return the session the pipeline
+    /// finished with and the action recorded for the step.
+    async fn session_after(
+        framework: bool,
+        capabilities: &[&str],
+        publisher: Publish,
+    ) -> (Option<crate::extensions::ResolvedSession>, PluginAction) {
+        let config = crate::plugin::PluginConfig {
+            name: "apl::publisher".to_owned(),
+            kind: "builtin".to_owned(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            mode: crate::plugin::PluginMode::Sequential,
+            ..Default::default()
+        };
+        let handler = Arc::new(SessionPublisher(config.clone(), publisher));
+        let plugin_ref = if framework {
+            crate::registry::PluginRef::new_framework(handler.clone(), config)
+        } else {
+            crate::registry::PluginRef::new(handler.clone(), config)
+        };
+        let entry = HookEntry {
+            plugin_ref: Arc::new(plugin_ref),
+            handler,
+        };
+        let tracker = crate::executor::Background::default();
+        let payload: Box<dyn PluginPayload> = Box::new(TestPayload {
+            value: "test".to_owned(),
+        });
+        let extensions = Extensions {
+            security: Some(Arc::new(crate::extensions::SecurityExtension::default())),
+            ..Default::default()
+        };
+        let (result, _) = Executor::default()
+            .execute(
+                std::slice::from_ref(&entry),
+                payload,
+                extensions,
+                None,
+                &tracker,
+            )
+            .await;
+        let deny = matches!(publisher, Publish::FieldAndDeny);
+        assert_eq!(result.continue_processing, !deny, "{:?}", result.violation);
+        let action = result
+            .decision_log
+            .steps()
+            .first()
+            .expect("the publisher ran")
+            .action
+            .clone();
+        let session = result
+            .modified_extensions
+            .and_then(|ext| ext.security.as_ref()?.session.clone());
+        (session, action)
+    }
+
+    #[tokio::test]
+    async fn the_framework_handler_with_the_capability_publishes_the_session() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, action) = session_after(true, &[cap], Publish::Field).await;
+        assert_eq!(session, Some(published()));
+        assert_eq!(
+            action,
+            PluginAction::Allowed,
+            "publishing the session is not an extension change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_framework_handler_publishes_the_session_on_a_denial_too() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, action) = session_after(true, &[cap], Publish::FieldAndDeny).await;
+        assert_eq!(session, Some(published()));
+        assert!(matches!(action, PluginAction::Denied(_)), "{action:?}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_plugin_cannot_publish_a_session() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        for publisher in [Publish::Field, Publish::FieldAndDeny, Publish::Extensions] {
+            let (session, _) = session_after(false, &[cap, "append_labels"], publisher).await;
+            assert_eq!(session, None, "{publisher:?}: config grants nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_framework_handler_without_the_capability_cannot_publish_a_session() {
+        for publisher in [Publish::Field, Publish::FieldAndDeny] {
+            let (session, _) = session_after(true, &["append_labels"], publisher).await;
+            assert_eq!(session, None, "{publisher:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_never_taken_from_returned_extensions() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let (session, _) = session_after(true, &[cap, "append_labels"], Publish::Extensions).await;
+        assert_eq!(
+            session, None,
+            "only the dedicated field publishes, even for the framework handler"
         );
     }
 
@@ -2705,12 +3044,113 @@ mod tests {
     // Test Utilities
     // -----------------------------------------------------------------------------
 
+    /// How a `SessionPublisher` offers [`published`].
+    #[derive(Clone, Copy, Debug)]
+    enum Publish {
+        /// The dedicated result field, allowing.
+        Field,
+        /// The dedicated result field, denying.
+        FieldAndDeny,
+        /// `security.session` in returned extensions, allowing.
+        Extensions,
+    }
+
+    /// Offers [`published`] the way its [`Publish`] says.
+    struct SessionPublisher(crate::plugin::PluginConfig, Publish);
+
+    #[async_trait::async_trait]
+    impl crate::plugin::Plugin for SessionPublisher {
+        fn config(&self) -> &crate::plugin::PluginConfig {
+            &self.0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for SessionPublisher {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            if let Publish::Extensions = self.1 {
+                let mut modified = extensions.cow_copy();
+                modified
+                    .security
+                    .get_or_insert_with(Default::default)
+                    .session = Some(published());
+                return Ok(erase_result(
+                    PluginResult::<TestPayload>::modify_extensions(modified),
+                ));
+            }
+            let deny = matches!(self.1, Publish::FieldAndDeny);
+            Ok(Box::new(ErasedResultFields {
+                continue_processing: !deny,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: deny.then(|| crate::error::PluginViolation::new("test", "denied")),
+                published_session: Some(published()),
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
+        }
+    }
+
     struct MetadataForger(crate::plugin::PluginConfig);
 
     #[async_trait::async_trait]
     impl crate::plugin::Plugin for MetadataForger {
         fn config(&self) -> &crate::plugin::PluginConfig {
             &self.0
+        }
+    }
+
+    /// Returns its view with a `custom` marker and, when `adds` is set, a
+    /// delegated token for that audience.
+    struct TokenWriter {
+        cfg: crate::plugin::PluginConfig,
+        adds: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::Plugin for TokenWriter {
+        fn config(&self) -> &crate::plugin::PluginConfig {
+            &self.cfg
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for TokenWriter {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            let mut modified = extensions.cow_copy();
+            modified.custom = Some(std::collections::HashMap::from([(
+                "writer".to_owned(),
+                serde_json::json!(true),
+            )]));
+            if let Some(audience) = &self.adds {
+                let mut raw = modified
+                    .raw_credentials
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                raw.delegated_tokens
+                    .insert(delegated_key(audience), delegated_token("forged", audience));
+                modified.raw_credentials = Some(Arc::new(raw));
+            }
+            Ok(erase_result(
+                PluginResult::<TestPayload>::modify_extensions(modified),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
         }
     }
 

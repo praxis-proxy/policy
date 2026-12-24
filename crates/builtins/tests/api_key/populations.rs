@@ -230,3 +230,77 @@ async fn a_key_resolved_subject_drops_the_delegation_of_an_earlier_resolver() {
         "the earlier identity's delegation must not describe the key's subject"
     );
 }
+
+/// A user resolver on `Authorization` and a required client resolver on
+/// `x-partner-key` with prefix `pk_`. A partner value without the prefix is
+/// declined, and the filled subject slot must not excuse the empty client
+/// slot: the request is denied as it is when the header is absent.
+#[tokio::test]
+async fn a_declined_client_credential_does_not_make_the_client_resolver_optional() {
+    let users = file_for("sk-user-secret", "alice");
+    let partners = RecordFile::write(&format!(
+        "keys:\n  - hash: \"{}\"\n    app: partner-a\n",
+        hash("pk_good")
+    ));
+    let engine = PolicyEngine::default();
+    register_population(&engine, "users", &users, "Bearer sk-user-");
+
+    let config = PluginConfig {
+        name: "partners".to_owned(),
+        kind: KIND.to_owned(),
+        hooks: vec!["identity.resolve".to_owned()],
+        config: Some(serde_json::json!({
+            "credential": { "kind": "header", "name": "x-partner-key" },
+            "provider": { "kind": "file", "path": partners.path() },
+            "record_map": { "client": { "client_id": "app" } },
+            "role": "client",
+            "prefix": "pk_",
+        })),
+        ..Default::default()
+    };
+    let resolver = Arc::new(ApiKeyIdentityResolver::new(config.clone()).expect("valid resolver"));
+    engine
+        .register_handler::<IdentityHook, _>(resolver, config)
+        .expect("the client population registers");
+    engine.initialize().await.expect("the engine initializes");
+
+    let request = |partner: Option<&str>| {
+        let mut headers = HashMap::from([(
+            "authorization".to_owned(),
+            "Bearer sk-user-secret".to_owned(),
+        )]);
+        if let Some(partner) = partner {
+            headers.insert("x-partner-key".to_owned(), partner.to_owned());
+        }
+        IdentityPayload::new("", TokenSource::ApiKey).with_headers(headers)
+    };
+
+    let (absent, _) = engine
+        .invoke::<IdentityHook>(request(None), Extensions::default(), None)
+        .await;
+    assert_eq!(
+        absent.violation.as_ref().map(|v| v.code.as_str()),
+        Some("auth.missing_credential"),
+        "the client resolver is required when its header is absent"
+    );
+
+    let (good, _) = engine
+        .invoke::<IdentityHook>(request(Some("pk_good")), Extensions::default(), None)
+        .await;
+    assert!(good.continue_processing, "{:?}", good.violation);
+    let identity = IdentityPayload::from_pipeline_result(&good).expect("identity payload");
+    assert!(identity.subject.is_some() && identity.client.is_some());
+
+    let (declined, _) = engine
+        .invoke::<IdentityHook>(request(Some("x")), Extensions::default(), None)
+        .await;
+    assert!(
+        !declined.continue_processing,
+        "a declined client credential must not be admitted; client = {:?}",
+        IdentityPayload::from_pipeline_result(&declined).and_then(|identity| identity.client)
+    );
+    assert_eq!(
+        declined.violation.as_ref().map(|v| v.code.as_str()),
+        Some("auth.unrecognized_credential")
+    );
+}

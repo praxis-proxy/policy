@@ -70,9 +70,9 @@ an unset prefix here keeps `Bearer `.
 
 The bundled `delegator/vault` plugin resolves an existing PAT or API key from
 Vault KV v2 instead of minting an OAuth token. It requires
-`perform_http`, `read_inbound_credentials`, the relevant identity-read
-capability, and `write_delegated_tokens`. `scheme_prefix` explicitly controls
-the outbound header value: use `"token "` for GitHub-style Authorization values,
+`perform_http`, `read_inbound_credentials`, and the relevant identity-read
+capability. `scheme_prefix` explicitly controls the outbound header value:
+use `"token "` for GitHub-style Authorization values,
 `"Bearer "` where required, or omit it for a bare `X-API-Key`. See the
 [Vault recipes](../guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential)
 for Vault policy, enrollment, and complete configuration.
@@ -215,6 +215,42 @@ cached per `(subject, workload, delegator, target, audience, scopes,
 attribution)`, so tokens minted for one calling agent or one plugin instance
 are never silently replaced by another's.
 
+## Step keys and attenuation
+
+A `delegate` step accepts `target`, `audience`, `permissions`, `subject`,
+`actor`, `target_type`, `auth_enforced_by`, `attenuation` and `on_error`. Any
+other key fails the config load, so a misspelled `permissions` cannot leave the
+IdP to choose the scope. A step that skipped the load check fails on each
+request instead.
+
+`attenuation` narrows the minted credential further. It is a nested map, so it
+needs the map form:
+
+<!-- validate: phase-list -->
+```yaml
+- delegate:
+    plugin: workday-oauth
+    config:
+      target: workday-api
+      audience: workday-api
+      permissions: [read_compensation]
+      attenuation:
+        capabilities: [audit]
+        ttl_seconds: 120
+```
+
+| Field | `delegator/oauth` | `delegator/vault` |
+|-------|-------------------|-------------------|
+| `capabilities` | Added to the requested `scope`. | Refused. |
+| `ttl_seconds` | Shortens the token lifetime, never extends it. | Refused. |
+| `actions` | Refused. | Refused. |
+| `resource_template` | Refused. | Refused. |
+
+A refused field denies the step with `delegation.attenuation_unsupported`
+before the IdP or Vault is called. Neither delegator can narrow a credential to
+actions or a resource, so each refuses them rather than mint a credential wider
+than the route asked for.
+
 ## Delegation attributes
 
 After a `delegate` effect, policy can read the outcome and the delegation
@@ -222,11 +258,16 @@ context:
 
 | Attribute | Meaning |
 |-----------|---------|
+| `delegation.granted` | True when the latest `delegate` step minted a credential. |
 | `delegation.granted.permissions` | Scopes the IdP actually granted on the minted token. |
 | `delegation.depth` | How many delegations deep this request is. |
 | `delegated` | True when the request is acting under a delegated credential. |
 | `delegation.origin_subject_id` | The original subject at the head of the chain. |
 | `delegation.actor_subject_id` | The acting subject for this hop. |
+
+A `delegate` step clears the `delegation.granted` attributes before it runs and
+sets them only when it mints a credential, so a failed step leaves none behind.
+See [When a delegation fails](../guides/identity-delegation.md#when-a-delegation-fails).
 
 These let policy reason about the chain itself, for example
 `require(!delegated)` to refuse delegated calls, `require(delegation.actor_subject_id == "agent-a")`

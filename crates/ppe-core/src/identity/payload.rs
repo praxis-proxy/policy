@@ -164,10 +164,11 @@ pub struct IdentityPayload {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub raw_claims: HashMap<String, serde_json::Value>,
 
-    /// At least one credential resolver declined this value as belonging to
-    /// another population. Kept inside the hook pipeline, never serialized.
+    /// The roles whose resolver declined its credential as belonging to
+    /// another population, each once. Kept inside the hook pipeline, never
+    /// serialized.
     #[serde(skip)]
-    credential_declined: bool,
+    declined_roles: Vec<TokenRole>,
 
     /// The roles whose token the resolver now running supplied through
     /// [`supply_inbound_token`](Self::supply_inbound_token). Cleared after
@@ -228,26 +229,48 @@ impl IdentityPayload {
             raw_credentials: None,
             resolved_at: None,
             raw_claims: HashMap::new(),
-            credential_declined: false,
+            declined_roles: Vec::new(),
             tokens_supplied: HashSet::new(),
         }
     }
 
-    /// Record that a resolver did not recognize this credential's population.
-    /// The next resolver may still resolve it; the executor rejects only when
-    /// the complete chain finishes without an identity.
-    pub fn mark_credential_declined(&mut self) {
-        self.credential_declined = true;
+    /// Record that the resolver for `role` did not recognize this credential's
+    /// population. Another resolver for the same role may still resolve it;
+    /// the executor denies when the chain finishes with that role's slot
+    /// empty, whatever other slots hold. A custom role has no slot, so it
+    /// counts as resolved when another resolver stores its inbound token with
+    /// [`supply_inbound_token`](Self::supply_inbound_token).
+    pub fn mark_credential_declined(&mut self, role: TokenRole) {
+        if !self.declined_roles.contains(&role) {
+            self.declined_roles.push(role);
+        }
     }
 
     pub(crate) fn credential_declined(&self) -> bool {
-        self.credential_declined
+        !self.declined_roles.is_empty()
     }
 
-    /// Forget an earlier resolver's decline, so a resolver whose decline is
-    /// final can be told apart from one that ran before it.
-    pub(crate) fn clear_credential_declined(&mut self) {
-        self.credential_declined = false;
+    /// The roles whose resolver declined, in the order they first did.
+    pub(crate) fn declined_roles(&self) -> &[TokenRole] {
+        &self.declined_roles
+    }
+
+    /// Forget earlier resolvers' declines, returning them, so a resolver whose
+    /// decline is final can be told apart from one that ran before it.
+    pub(crate) fn take_credential_declines(&mut self) -> Vec<TokenRole> {
+        std::mem::take(&mut self.declined_roles)
+    }
+
+    /// Whether a resolver authenticated `role`: its slot holds an identity,
+    /// or, for a custom role, which has no slot, an inbound token is stored
+    /// for it.
+    pub(crate) fn fills_role(&self, role: &TokenRole) -> bool {
+        match role {
+            TokenRole::User => self.subject.is_some(),
+            TokenRole::Client => self.client.is_some(),
+            TokenRole::CallerWorkload => self.caller_workload.is_some(),
+            TokenRole::Custom(_) => token(self.raw_credentials.as_ref(), role).is_some(),
+        }
     }
 
     /// Whether `slot` holds an identity.
@@ -418,7 +441,9 @@ impl IdentityPayload {
 
     /// The field-by-field overlay [`merge`](Self::merge) applies.
     fn merge_fields(&mut self, other: IdentityPayload) {
-        self.credential_declined |= other.credential_declined;
+        for role in other.declined_roles {
+            self.mark_credential_declined(role);
+        }
         // The chain describes the subject it was read with, so a new subject
         // brings its own chain, or none, and never inherits the earlier one.
         if other.subject.is_some() {

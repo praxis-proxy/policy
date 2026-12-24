@@ -102,9 +102,13 @@ dialect so a new dialect without a cell fails to compile.
 
 **I8. CEL eval errors default to deny.** `CelResolver`'s `OnError`
 defaults to `Deny`. `on_error: allow` is an operator-chosen default for
-runtime eval errors only; compile errors still deny.
-Test: `membership_on_absent_key_denies_but_empty_set_evaluates` in
-`crates/builtins/src/pdps/cel/resolver.rs`, and the missing-attribute cells
+runtime eval errors only; compile errors still deny. No CEL or OPA
+decision produced by an error is cacheable, so a decision cache never
+extends an `on_error: allow` fallback past the request that hit the error.
+Test: `membership_on_absent_key_denies_but_empty_set_evaluates` and
+`error_decisions_are_not_cacheable` in
+`crates/builtins/src/pdps/cel/resolver.rs`, `error_decisions_are_not_cacheable`
+in `crates/builtins/src/pdps/opa/resolver.rs`, and the missing-attribute cells
 below.
 
 **I9. A missing attribute is not an allow.** Each shipped dialect's
@@ -165,6 +169,12 @@ in `crates/ppe-core/src/config.rs`;
 `a_condition_evaluation_error_denies_as_check_failed`,
 and `a_missing_client_address_denies_before_any_counter_changes` in
 `crates/builtins/tests/ratelimit/main.rs`.
+`quota/limitador` refuses the same `on_error` and `mode` values at load,
+on its own entry and in a route `plugins:` override.
+Tests: `a_mode_or_on_error_that_cannot_enforce_fails_the_factory` in
+`crates/builtins/src/plugins/quota/factory.rs` and
+`a_quota_that_cannot_enforce_fails_the_load` in
+`crates/builtins/tests/quota/main.rs`.
 
 ## Catalog
 

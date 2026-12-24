@@ -483,6 +483,34 @@ async fn missing_audience_rejects_without_network() {
     assert!(violation.reason.contains("target_audience"));
 }
 
+/// The delegator cannot narrow a token to actions or a resource, so a route
+/// attenuation naming either is refused before the `IdP` is called, rather
+/// than minting a token wider than the route asked for.
+#[tokio::test]
+async fn attenuation_it_cannot_enforce_is_refused_without_network() {
+    let actions = AttenuationConfig {
+        actions: vec!["read".into()],
+        ..AttenuationConfig::default()
+    };
+    let resource = AttenuationConfig {
+        resource_template: Some("hr://employees/{{ args.employee_id }}".into()),
+        ..AttenuationConfig::default()
+    };
+    for attenuation in [actions, resource] {
+        let http = idp(200, &ok_token_response());
+        let mgr = build_manager(&http).await;
+        let payload = DelegationPayload::new(test_jwt(json!({ "sub": "alice" })), "tool")
+            .with_target_audience("https://downstream.example.com")
+            .with_route_attenuation(attenuation);
+
+        let result = invoke(&mgr, payload).await;
+        assert!(!result.continue_processing);
+        let violation = result.violation.expect("rejection should surface");
+        assert_eq!(violation.code, "delegation.attenuation_unsupported");
+        assert_eq!(http.call_count(), 0, "the IdP must not be called");
+    }
+}
+
 /// `IdP` grants narrower scopes than requested — delegator emits the
 /// documented `delegation.scope_too_broad` code rather than silently
 /// proceeding. Without this check, a route that requested

@@ -10,27 +10,30 @@
 // or to a fresh value and escape its own tainted session. Either defeats
 // `session.labels`-based deny policies outright. If a deployment ever needs
 // client-supplied grouping, the shape to use is a subject-bound hash
-// (`sha256(subject_id : client_value)`), never the raw header value.
+// (see "Key encoding" below), never the raw header value.
 //
 // The resolver walks these tiers in order, returning the first hit:
 //
-//   0. `agent`      — `AgentExtension.session_id`. A *pre-resolved*
-//      value: an upstream plugin or middleware decided what the
-//      session is and wrote it here (for the FFI/AuthBridge path this
-//      is the client `X-Session-Id` header / A2A contextId). Highest
-//      priority among sources, but **subject-bound** before use
-//      (`sha256(subject_id : value)`): the raw value is attacker-chosen,
-//      so it must only scope state WITHIN the authenticated subject,
-//      never across principals. Falls through when no subject is present.
+//   0. `agent`: `AgentExtension.session_id`, for a session the host or an
+//      issuer established. Ranks first, and is **subject-bound** before use
+//      (hashed with the subject), so it only scopes state WITHIN the
+//      authenticated subject, never across principals. Falls through when
+//      no subject is present. A host that copies a client-chosen value into
+//      it (a request header, an A2A `contextId`) lets that client pick a
+//      clean session and step around its own session-scoped taint.
 //
-//   1. `token_claim` — explicit `session_id` claim in the inbound JWT.
-//      Strongest binding among the *derived* tiers: the auth issuer
-//      chose this session and signed it into the token. Read from
-//      `SecurityExtension.subject.claims["session_id"]` and **subject-
-//      bound** the same way (a signed claim is per-issuer and may repeat
-//      across principals, so the key must still include the subject).
+//   1. `credential`: the issuer-established session, read from the typed
+//      `SecurityExtension.subject.session_id`. An identity resolver sets it
+//      through the shared claim map's `subject.session_id`, from data it
+//      verified or looked up: a signed token (every JWT preset reads
+//      `session_id`), an introspection answer, or a key directory record.
+//      Strongest binding among the *derived* tiers: the issuer chose this
+//      session. Never read from the claims bag, which any resolver fills
+//      with whatever it saw.
+//      **Subject-bound** the same way (a signed claim is per-issuer and may
+//      repeat across principals, so the key must still include the subject).
 //
-//   2. `identity`   — derived: sha256(sub : caller_workload : this_workload)[:16].
+//   2. `identity`   — derived: hash of (sub, caller_workload, this_workload).
 //      No special infrastructure needed; the triple is already populated
 //      by the JWT identity plugin's claim mapping. Same user + same agent +
 //      same gateway = same session, stable across token refresh (the
@@ -45,58 +48,90 @@
 // payloads — those have already been mapped by upstream identity
 // plugins (the JWT identity plugin). The resolver stays free of crypto /
 // parsing logic.
+//
+// # Key encoding
+//
+// Every key is the full hex sha256 of a domain tag, the tier name, then the
+// tier's fields, each length-prefixed (an absent field has its own marker).
+// The encoding is injective, so a value chosen for one field or tier never
+// equals another's: `alice` + `ops:x` differs from `alice:ops` + `x`, and an
+// agent session id of `agent-007:gw` cannot name an identity bucket.
 
 use praxis_policy_core::crypto::{CryptoError, Sha256};
 use praxis_policy_core::extensions::Extensions;
 
-/// Which tier produced the session id. Useful for diagnostics / audit
-/// and to let downstream code branch on binding strength (e.g., only
-/// trust `token_claim`-derived sessions for the highest-stakes
-/// operations).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionSource {
-    /// Pre-resolved by an upstream plugin via `AgentExtension.session_id`.
-    /// Highest priority — represents an authoritative decision.
-    Agent,
-    /// JWT `session_id` claim — strongest binding among derived tiers.
-    TokenClaim,
-    /// Derived from the identity triple. Stable across token refresh.
-    Identity,
+/// Which tier produced the session id. Defined in `praxis_policy_core` so
+/// audit can carry it on `security.session`; re-exported here so this path
+/// still resolves.
+pub use praxis_policy_core::extensions::SessionSource;
+
+/// Domain tag hashed ahead of every session key. Bump it with any change to
+/// the encoding below.
+const SESSION_KEY_DOMAIN: &str = "praxis-policy/session-key/v2";
+
+/// Domain tag hashed ahead of a session owner id.
+const SESSION_OWNER_DOMAIN: &str = "praxis-policy/session-owner/v1";
+
+/// Hash one optional field: `0` when absent, else `1`, its byte length as a
+/// big-endian `u64`, then the bytes. No two field lists share an encoding.
+fn hash_field(hasher: &mut Sha256, field: Option<&str>) -> Result<(), CryptoError> {
+    let Some(field) = field else {
+        return hasher.update([0]);
+    };
+    hasher.update([1])?;
+    hasher.update((field.len() as u64).to_be_bytes())?;
+    hasher.update(field.as_bytes())
 }
 
-impl SessionSource {
-    /// The tier's name, for logs and diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionSource::Agent => "agent",
-            SessionSource::TokenClaim => "token_claim",
-            SessionSource::Identity => "identity",
-        }
-    }
-}
-
-/// 16 hex chars (64 bits) of `sha256(raw)`. Shared by the identity tier
-/// and the subject-binding of the Agent/TokenClaim tiers so all derived
-/// session ids have one keying scheme.
-fn short_hash(raw: &str) -> Result<String, CryptoError> {
+/// The full hex `sha256` of the domain tag, the tier and `fields`. The tier is
+/// part of the input, so a value from one tier never names another tier's
+/// bucket.
+fn session_key(source: SessionSource, fields: &[Option<&str>]) -> Result<String, CryptoError> {
     let mut hasher = Sha256::new()?;
-    hasher.update(raw.as_bytes())?;
+    hash_field(&mut hasher, Some(SESSION_KEY_DOMAIN))?;
+    hash_field(&mut hasher, Some(source.as_str()))?;
+    for field in fields {
+        hash_field(&mut hasher, *field)?;
+    }
     let digest = hasher.finalize()?;
-    Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Domain prefix for [`audit_id`], so the digest cannot collide with another
+/// use of SHA-256 over a store key.
+const AUDIT_ID_DOMAIN: &[u8] = b"ppe/session-audit/v1";
+
+/// The opaque id audit records carry for a session: hex
+/// `sha256("ppe/session-audit/v1" || store_key)`.
+///
+/// One-way, so a record never exposes the key that addresses the session's
+/// state, and stable, so every record of one session carries the same id.
+///
+/// # Errors
+/// Returns an error if the selected SHA-256 provider cannot hash.
+pub(crate) fn audit_id(store_key: &str) -> Result<String, CryptoError> {
+    let mut hasher = Sha256::new()?;
+    hasher.update(AUDIT_ID_DOMAIN)?;
+    hasher.update(store_key.as_bytes())?;
+    let digest = hasher.finalize()?;
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Bind a client/upstream-supplied raw session value to the authenticated
-/// subject: `sha256(subject_id : raw)`. This is the subject-bound shape the
-/// module doc prescribes for the (previously raw) Agent and `TokenClaim` tiers,
-/// so a session id chosen by one principal cannot address another principal's
-/// session bucket. Returns `None` when there is no authenticated subject — a
-/// bare client value has no safe scope, consistent with the identity tier,
-/// which also requires a subject.
-fn subject_scoped(subject_id: Option<&str>, raw: &str) -> Result<Option<String>, CryptoError> {
+/// subject and its tier, so a session id chosen by one principal cannot
+/// address another principal's bucket, nor a bucket of another tier. Returns
+/// `None` when there is no authenticated subject: a bare client value has no
+/// safe scope, consistent with the identity tier, which also requires a
+/// subject.
+fn subject_scoped(
+    subject_id: Option<&str>,
+    source: SessionSource,
+    raw: &str,
+) -> Result<Option<String>, CryptoError> {
     let Some(sub) = subject_id else {
         return Ok(None);
     };
-    Ok(Some(short_hash(&format!("{sub}:{raw}"))?))
+    Ok(Some(session_key(source, &[Some(sub), Some(raw)])?))
 }
 
 /// Resolve a session id from the request's `Extensions`. Returns
@@ -107,8 +142,8 @@ fn subject_scoped(subject_id: Option<&str>, raw: &str) -> Result<Option<String>,
 /// Identity-tier (2) requires at minimum `security.subject.id` to be
 /// populated — without an end-user identifier there's no meaningful
 /// session boundary to hash against. The other two identity-triple
-/// components (`caller_workload`, `this_workload`) fall back to the
-/// `"-"` sentinel when absent, which keeps the hash defined but
+/// components (`caller_workload`, `this_workload`) are hashed as absent
+/// when missing, which keeps the hash defined but
 /// degrades to a (sub, *, *) session — usually fine for demos with
 /// a single gateway and single agent.
 ///
@@ -125,29 +160,30 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
         .and_then(|s| s.subject.as_ref())
         .and_then(|s| s.id.as_deref());
 
-    // Tier 0: pre-resolved by an upstream plugin (for the FFI/AuthBridge
-    // path this is `X-Session-Id` / the A2A contextId). Authoritative among
-    // sources, but subject-bound here rather than trusted raw: the raw value
-    // is attacker-chosen, so it only ever scopes state WITHIN the
-    // authenticated subject. Falls through when no subject is present.
+    // Tier 0: a session the host or an issuer established. It ranks first
+    // and is subject-bound, so it only scopes state WITHIN the authenticated
+    // subject. A client-chosen value copied in here (a request header, an
+    // A2A `contextId`) would let the client pick a clean session and step
+    // around its own session-scoped taint. Falls through when no subject is
+    // present.
     if let Some(agent) = ext.agent.as_deref()
         && let Some(sid) = agent.session_id.as_deref()
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, sid)?
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::Agent, sid)?
     {
         return Ok(Some((bound, SessionSource::Agent)));
     }
 
-    // Tier 1: explicit JWT `session_id` claim — also subject-bound. Even a
+    // Tier 1: the issuer-established session, also subject-bound. Even a
     // signed claim is per-issuer and could repeat across principals, so the
     // store key must still incorporate the subject.
     if let Some(sec) = ext.security.as_deref()
         && let Some(subj) = sec.subject.as_ref()
-        && let Some(sid) = subj.claim_str("session_id")
+        && let Some(sid) = subj.session_id.as_deref()
         && !sid.is_empty()
-        && let Some(bound) = subject_scoped(subject_id, sid.as_ref())?
+        && let Some(bound) = subject_scoped(subject_id, SessionSource::Credential, sid)?
     {
-        return Ok(Some((bound, SessionSource::TokenClaim)));
+        return Ok(Some((bound, SessionSource::Credential)));
     }
 
     // Tier 2: identity-derived. Hash the triple
@@ -156,27 +192,48 @@ pub fn resolve_session(ext: &Extensions) -> Result<Option<(String, SessionSource
     if let Some(sec) = ext.security.as_deref() {
         let sub = sec.subject.as_ref().and_then(|s| s.id.as_deref());
         if let Some(sub) = sub {
-            // Fall back to `-` so a missing component degrades the
+            // A missing component is hashed as absent, which degrades the
             // session to (sub, *, *) rather than the resolver silently
             // returning None. Important for demos where the gateway
             // hasn't yet attested its own `this_workload` identity.
             let actor = sec
                 .caller_workload
                 .as_ref()
-                .and_then(|w| w.client_id.as_deref())
-                .unwrap_or("-");
+                .and_then(|w| w.client_id.as_deref());
             let aud = sec
                 .this_workload
                 .as_ref()
-                .and_then(|w| w.client_id.as_deref())
-                .unwrap_or("-");
-            let raw = format!("{sub}:{actor}:{aud}");
-            return Ok(Some((short_hash(&raw)?, SessionSource::Identity)));
+                .and_then(|w| w.client_id.as_deref());
+            let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
+            return Ok(Some((key, SessionSource::Identity)));
         }
     }
 
     // Tier 3: no session.
     Ok(None)
+}
+
+/// The owner of the request's session: the hex `sha256` of a domain tag and
+/// the subject id, which a store may count sessions under. `None` without a
+/// subject; every tier of [`resolve_session`] needs one, so a resolved
+/// session always has an owner. All tiers of one subject share it.
+///
+/// # Errors
+/// Returns an error if the selected SHA-256 provider cannot derive the id.
+pub(crate) fn session_owner(ext: &Extensions) -> Result<Option<String>, CryptoError> {
+    let Some(sub) = ext
+        .security
+        .as_deref()
+        .and_then(|s| s.subject.as_ref())
+        .and_then(|s| s.id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new()?;
+    hash_field(&mut hasher, Some(SESSION_OWNER_DOMAIN))?;
+    hash_field(&mut hasher, Some(sub))?;
+    let digest = hasher.finalize()?;
+    Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 #[cfg(test)]
@@ -202,10 +259,42 @@ mod tests {
         super::resolve_session(ext).expect("selected SHA-256 backend is available")
     }
 
-    fn subject_scoped(subject: Option<&str>, raw: &str) -> String {
-        super::subject_scoped(subject, raw)
+    fn subject_scoped(subject: Option<&str>, source: SessionSource, raw: &str) -> String {
+        super::subject_scoped(subject, source, raw)
             .expect("selected SHA-256 backend is available")
             .expect("subject is present")
+    }
+
+    fn audit_id(key: &str) -> String {
+        super::audit_id(key).expect("selected SHA-256 backend is available")
+    }
+
+    #[test]
+    fn the_audit_id_is_a_domain_separated_digest_of_the_store_key() {
+        let key = subject_scoped(Some("alice"), SessionSource::Credential, "kc-login-1");
+        let id = audit_id(&key);
+        assert_eq!(id, audit_id(&key), "stable for one session");
+        assert_ne!(
+            id,
+            audit_id(&subject_scoped(
+                Some("alice"),
+                SessionSource::Credential,
+                "kc-login-2"
+            ))
+        );
+        assert_ne!(id, key);
+        assert!(!id.contains(&key), "the store key is not a substring");
+        assert_eq!(id.len(), 64);
+        // Not a bare SHA-256 of the key: the domain prefix is in the input.
+        let mut bare = Sha256::new().unwrap();
+        bare.update(key.as_bytes()).unwrap();
+        let bare: String = bare
+            .finalize()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(id, bare);
     }
 
     fn extensions_with_security(sec: SecurityExtension) -> Extensions {
@@ -215,13 +304,10 @@ mod tests {
         }
     }
 
-    fn subject_with_claims(id: Option<&str>, claims: &[(&str, &str)]) -> SubjectExtension {
+    fn subject_with_session(id: Option<&str>, session_id: Option<&str>) -> SubjectExtension {
         SubjectExtension {
             id: id.map(String::from),
-            claims: claims
-                .iter()
-                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-                .collect(),
+            session_id: session_id.map(String::from),
             ..Default::default()
         }
     }
@@ -233,7 +319,7 @@ mod tests {
         Extensions {
             agent: Some(Arc::new(agent)),
             security: Some(Arc::new(SecurityExtension {
-                subject: Some(subject_with_claims(Some(subject_id), &[])),
+                subject: Some(subject_with_session(Some(subject_id), None)),
                 ..Default::default()
             })),
             ..Default::default()
@@ -247,8 +333,14 @@ mod tests {
         let ext = extensions_with_agent_and_subject("sess-upstream", "alice");
         let (sid, src) = resolve_session(&ext).expect("should resolve");
         assert_eq!(src, SessionSource::Agent);
-        assert_eq!(sid, subject_scoped(Some("alice"), "sess-upstream"));
-        assert_eq!(sid, "68755f41a98324d6");
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "sess-upstream")
+        );
+        assert_eq!(
+            sid,
+            "6c57effa3496c2d84c665e0136ca87869194154b82cb58de4078aff16468de99"
+        );
         assert_ne!(sid, "sess-upstream", "raw client value must not be the key");
     }
 
@@ -298,7 +390,7 @@ mod tests {
         let ext = Extensions {
             agent: Some(Arc::new(agent)),
             security: Some(Arc::new(SecurityExtension {
-                subject: Some(subject_with_claims(Some("alice"), &[])),
+                subject: Some(subject_with_session(Some("alice"), None)),
                 ..Default::default()
             })),
             ..Default::default()
@@ -309,16 +401,13 @@ mod tests {
     }
 
     #[test]
-    fn tier0_wins_over_token_claim() {
+    fn tier0_wins_over_credential() {
         // Pre-resolved value beats a JWT claim — upstream authority — and is
         // subject-bound rather than returned raw.
         let mut agent = AgentExtension::default();
         agent.session_id = Some("from-agent".into());
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(
-                Some("alice"),
-                &[("session_id", "from-token")],
-            )),
+            subject: Some(subject_with_session(Some("alice"), Some("from-token"))),
             ..Default::default()
         };
         let ext = Extensions {
@@ -329,7 +418,10 @@ mod tests {
 
         let (sid, src) = resolve_session(&ext).unwrap();
         assert_eq!(src, SessionSource::Agent);
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-agent"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "from-agent")
+        );
     }
 
     #[test]
@@ -340,7 +432,7 @@ mod tests {
         let mut agent = AgentExtension::default();
         agent.session_id = Some("from-agent".into());
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice"), &[])),
+            subject: Some(subject_with_session(Some("alice"), None)),
             caller_workload: Some(WorkloadIdentity {
                 client_id: Some("agent-007".into()),
                 ..Default::default()
@@ -363,26 +455,33 @@ mod tests {
             SessionSource::Agent,
             "agent tier must win over identity tier when both are available",
         );
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-agent"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Agent, "from-agent")
+        );
     }
 
     #[test]
-    fn tier1_token_claim_hits_when_session_id_claim_present() {
+    fn tier1_credential_hits_when_session_id_claim_present() {
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(
+            subject: Some(subject_with_session(
                 Some("alice@corp.com"),
-                &[("session_id", "sess-from-token-789")],
+                Some("sess-from-token-789"),
             )),
             ..Default::default()
         };
         let ext = extensions_with_security(sec);
 
         let (sid, src) = resolve_session(&ext).expect("should resolve");
-        assert_eq!(src, SessionSource::TokenClaim);
+        assert_eq!(src, SessionSource::Credential);
         // Subject-bound, not the raw claim value.
         assert_eq!(
             sid,
-            subject_scoped(Some("alice@corp.com"), "sess-from-token-789")
+            subject_scoped(
+                Some("alice@corp.com"),
+                SessionSource::Credential,
+                "sess-from-token-789"
+            )
         );
         assert_ne!(sid, "sess-from-token-789");
     }
@@ -394,7 +493,7 @@ mod tests {
         // an empty string in the claim would yield "" as the session
         // key, which would alias every such request.
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice"), &[("session_id", "")])),
+            subject: Some(subject_with_session(Some("alice"), Some(""))),
             ..Default::default()
         };
         let ext = extensions_with_security(sec);
@@ -412,10 +511,7 @@ mod tests {
         // session bucket. Direct mirror of the agent-tier test above.
         let mk = |sub: &str| -> SecurityExtension {
             SecurityExtension {
-                subject: Some(subject_with_claims(
-                    Some(sub),
-                    &[("session_id", "issuer-shared-sid")],
-                )),
+                subject: Some(subject_with_session(Some(sub), Some("issuer-shared-sid"))),
                 ..Default::default()
             }
         };
@@ -434,10 +530,7 @@ mod tests {
         // claim, so accumulated taint persists where it should.
         let mk = || -> Extensions {
             extensions_with_security(SecurityExtension {
-                subject: Some(subject_with_claims(
-                    Some("alice"),
-                    &[("session_id", "claim-value-42")],
-                )),
+                subject: Some(subject_with_session(Some("alice"), Some("claim-value-42"))),
                 ..Default::default()
             })
         };
@@ -453,13 +546,7 @@ mod tests {
         // scope without a subject — must fall through. The identity tier
         // also requires a subject, so resolution returns None overall.
         let sec = SecurityExtension {
-            subject: Some(SubjectExtension {
-                id: None,
-                claims: [("session_id".to_owned(), serde_json::json!("claim-value"))]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            }),
+            subject: Some(subject_with_session(None, Some("claim-value"))),
             ..Default::default()
         };
         let ext = extensions_with_security(sec);
@@ -470,16 +557,32 @@ mod tests {
     }
 
     #[test]
+    fn a_session_id_left_in_the_claims_bag_does_not_select_tier1() {
+        let sec = SecurityExtension {
+            subject: Some(SubjectExtension {
+                id: Some("alice".into()),
+                claims: [("session_id".to_owned(), serde_json::json!("bag-value"))].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_, src) = resolve_session(&extensions_with_security(sec))
+            .expect("the identity tier still resolves");
+        assert_eq!(
+            src,
+            SessionSource::Identity,
+            "only the typed session id, set from a verified claim, feeds tier 1"
+        );
+    }
+
+    #[test]
     fn tier1_wins_over_identity() {
         // Both a JWT session_id claim AND a full identity triple are
         // present. The token-claim tier must win over the identity tier.
         // Pins the priority explicitly — the happy-path test above omits
         // identity-tier inputs, so otherwise the ordering is only implicit.
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(
-                Some("alice"),
-                &[("session_id", "from-claim")],
-            )),
+            subject: Some(subject_with_session(Some("alice"), Some("from-claim"))),
             caller_workload: Some(WorkloadIdentity {
                 client_id: Some("agent-007".into()),
                 ..Default::default()
@@ -495,10 +598,13 @@ mod tests {
         let (sid, src) = resolve_session(&ext).unwrap();
         assert_eq!(
             src,
-            SessionSource::TokenClaim,
+            SessionSource::Credential,
             "token-claim tier must win over identity tier when both are available",
         );
-        assert_eq!(sid, subject_scoped(Some("alice"), "from-claim"));
+        assert_eq!(
+            sid,
+            subject_scoped(Some("alice"), SessionSource::Credential, "from-claim")
+        );
     }
 
     // The client-supplied `X-PPE-Session-Id` header tier is
@@ -512,7 +618,7 @@ mod tests {
     #[test]
     fn tier2_identity_derived_when_no_claim() {
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice@corp.com"), &[])),
+            subject: Some(subject_with_session(Some("alice@corp.com"), None)),
             caller_workload: Some(WorkloadIdentity {
                 client_id: Some("agent-007".into()),
                 ..Default::default()
@@ -527,9 +633,12 @@ mod tests {
 
         let (sid, src) = resolve_session(&ext).expect("should resolve");
         assert_eq!(src, SessionSource::Identity);
-        assert_eq!(sid, "a0cd6df24fe19df1");
-        // 16 hex chars of the sha256 digest.
-        assert_eq!(sid.len(), 16);
+        assert_eq!(
+            sid,
+            "ffc25705589ef3a8b5405d61c2b25b4761fe283cdebfc7d061371dcbf92fbb65"
+        );
+        // The full sha256 digest, 64 hex chars.
+        assert_eq!(sid.len(), 64);
         assert!(sid.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
@@ -540,7 +649,7 @@ mod tests {
         // the session intact.
         let mk = || -> SecurityExtension {
             SecurityExtension {
-                subject: Some(subject_with_claims(Some("alice@corp.com"), &[])),
+                subject: Some(subject_with_session(Some("alice@corp.com"), None)),
                 caller_workload: Some(WorkloadIdentity {
                     client_id: Some("agent-007".into()),
                     ..Default::default()
@@ -562,11 +671,11 @@ mod tests {
     #[test]
     fn tier2_distinguishes_different_users() {
         let alice = SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice"), &[])),
+            subject: Some(subject_with_session(Some("alice"), None)),
             ..Default::default()
         };
         let bob = SecurityExtension {
-            subject: Some(subject_with_claims(Some("bob"), &[])),
+            subject: Some(subject_with_session(Some("bob"), None)),
             ..Default::default()
         };
         let (sid_a, _) = resolve_session(&extensions_with_security(alice)).unwrap();
@@ -581,7 +690,7 @@ mod tests {
         // affect a different agent that user runs.
         let mk = |agent: &str| -> SecurityExtension {
             SecurityExtension {
-                subject: Some(subject_with_claims(Some("alice"), &[])),
+                subject: Some(subject_with_session(Some("alice"), None)),
                 caller_workload: Some(WorkloadIdentity {
                     client_id: Some(agent.into()),
                     ..Default::default()
@@ -613,45 +722,115 @@ mod tests {
     }
 
     #[test]
-    fn separator_format_collides_when_subject_contains_colon() {
-        // Document — but do not silently ignore — the colon-separator
-        // format's known ambiguity. A colon inside subject_id collides
-        // with one inside the raw value: both
-        //   subject="alice:foo", raw="bar"
-        // and
-        //   subject="alice",     raw="foo:bar"
-        // hash the same string "alice:foo:bar" and thus produce the
-        // same session key.
-        //
-        // JWT `sub` claims are conventionally opaque URNs or emails,
-        // which in practice don't carry colons. This test asserts the
-        // collision exists so a future migration that introduces
-        // colon-bearing subject IDs (or changes the separator format
-        // unilaterally) breaks the build and forces a deliberate
-        // re-design — most likely a length-prefixed format like
-        // `{sub_len}:{sub}:{raw}`.
-        let a = subject_scoped(Some("alice:foo"), "bar");
-        let b = subject_scoped(Some("alice"), "foo:bar");
+    fn a_colon_in_the_subject_does_not_shift_into_the_session_id() {
+        // Fields are length-prefixed, so `alice:ops` + `x` and `alice` +
+        // `ops:x` are different inputs, not the same `alice:ops:x` string.
+        let a = extensions_with_agent_and_subject("ops:x", "alice");
+        let b = extensions_with_agent_and_subject("x", "alice:ops");
+        let (a_sid, _) = resolve_session(&a).expect("a");
+        let (b_sid, _) = resolve_session(&b).expect("b");
+        assert_ne!(a_sid, b_sid, "two subjects must not share a session bucket");
+    }
+
+    #[test]
+    fn an_agent_session_id_cannot_address_an_identity_bucket() {
+        // A client-chosen session id spelling `{actor}:{aud}` must not land
+        // in the identity bucket of another agent acting for the same user.
+        let identity = extensions_with_security(SecurityExtension {
+            subject: Some(subject_with_session(Some("alice@corp.com"), None)),
+            caller_workload: Some(WorkloadIdentity {
+                client_id: Some("agent-007".into()),
+                ..Default::default()
+            }),
+            this_workload: Some(WorkloadIdentity {
+                client_id: Some("praxis-gateway".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (identity_sid, src) = resolve_session(&identity).expect("identity tier");
+        assert_eq!(src, SessionSource::Identity);
+
+        let chosen =
+            extensions_with_agent_and_subject("agent-007:praxis-gateway", "alice@corp.com");
+        let (agent_sid, src) = resolve_session(&chosen).expect("agent tier");
+        assert_eq!(src, SessionSource::Agent);
+        assert_ne!(agent_sid, identity_sid, "tiers must not share a key space");
+    }
+
+    #[test]
+    fn the_same_value_as_agent_session_id_and_signed_claim_keys_different_buckets() {
+        // The tier is part of the key: a client-supplied session id cannot
+        // name the bucket of an issuer-signed session claim.
+        let header = extensions_with_agent_and_subject("sess-1", "alice");
+        let claim = extensions_with_security(SecurityExtension {
+            subject: Some(subject_with_session(Some("alice"), Some("sess-1"))),
+            ..Default::default()
+        });
+        let (header_sid, src) = resolve_session(&header).unwrap();
+        assert_eq!(src, SessionSource::Agent);
+        let (claim_sid, src) = resolve_session(&claim).unwrap();
+        assert_eq!(src, SessionSource::Credential);
+        assert_ne!(header_sid, claim_sid);
+    }
+
+    #[test]
+    fn an_absent_workload_and_a_workload_named_dash_key_different_buckets() {
+        let mk = |actor: Option<&str>| {
+            extensions_with_security(SecurityExtension {
+                subject: Some(subject_with_session(Some("alice"), None)),
+                caller_workload: actor.map(|a| WorkloadIdentity {
+                    client_id: Some(a.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let (absent, _) = resolve_session(&mk(None)).unwrap();
+        let (dash, _) = resolve_session(&mk(Some("-"))).unwrap();
+        assert_ne!(absent, dash);
+    }
+
+    #[test]
+    fn every_session_of_one_subject_has_one_owner() {
+        let owner = |sid: &str, sub: &str| {
+            super::session_owner(&extensions_with_agent_and_subject(sid, sub))
+                .unwrap()
+                .expect("a subject owns its sessions")
+        };
         assert_eq!(
-            a, b,
-            "current format collides; if subject IDs can contain colons, switch to length-prefix",
+            owner("s1", "alice"),
+            owner("s2", "alice"),
+            "fresh session ids stay under one owner"
+        );
+        assert_ne!(owner("s1", "alice"), owner("s1", "bob"));
+        assert_ne!(
+            owner("s1", "alice"),
+            "alice",
+            "the owner is a hash, not the subject"
+        );
+        assert!(
+            super::session_owner(&Extensions::default())
+                .unwrap()
+                .is_none(),
+            "no subject, no owner"
         );
     }
 
     #[test]
     fn header_x_policy_session_id_is_ignored() {
         // A client-supplied `X-PPE-Session-Id`
-        // header tier between token_claim and identity. We deliberately
+        // header tier between credential and identity. We deliberately
         // dropped it: an authenticated client could set the header to
         // another subject's session id and inherit their accumulated
         // taints, or to a random unused value and escape their own
         // tainted session. This test pins that behaviour: the header is
-        // present, no token claim exists, and the resolver still falls
+        // present, no credential session exists, and the resolver still falls
         // through to identity-derived (or none) rather than honoring
         // the header. If a future PR adds a header tier without
         // subject binding, this test fails.
         let sec = SecurityExtension {
-            subject: Some(subject_with_claims(Some("alice"), &[])),
+            subject: Some(subject_with_session(Some("alice"), None)),
             caller_workload: Some(WorkloadIdentity {
                 client_id: Some("agent-007".into()),
                 ..Default::default()

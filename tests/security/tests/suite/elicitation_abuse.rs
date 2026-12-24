@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use praxis_policy_core::http::HttpResponse;
+use praxis_policy_core::http::{HttpResponse, HttpTransportError};
 use praxis_policy_core::http_testing::FakeTransport;
 use praxis_policy_test_utils::fixtures::Fixture;
 use praxis_policy_test_utils::host::{Call, Outcome, RefHost, Stage};
@@ -17,9 +17,6 @@ use praxis_policy_test_utils::idp::{self, CibaPoll, Persona};
 use serde_json::json;
 
 use crate::support::{elicitation_id, planted_for};
-
-/// Where the approval step denies from.
-const APPROVAL_STEP: &str = "routes.tool:adjust_compensation.pre_invocation[1]";
 
 /// Fix the caller and employee so each test isolates one approval constraint.
 fn adjust(amount: i64) -> Call {
@@ -90,7 +87,10 @@ async fn an_approval_does_not_cover_a_larger_amount() {
     let planted = planted_for(&call);
     let out = host.call(call).await;
     assert_not_applied(&out);
-    assert_eq!(out.violation_code(), Some(APPROVAL_STEP));
+    assert_eq!(
+        out.violation_code(),
+        Some("elicitation.scope_not_satisfied")
+    );
     let reason = &out.violation.as_ref().expect("a violation").reason;
     assert!(reason.contains("scope not satisfied"), "{reason}");
     assert_eq!(applied(&host, "adjust_compensation"), 0);
@@ -106,7 +106,7 @@ async fn an_approval_from_someone_other_than_the_login_hint_is_denied() {
     let planted = planted_for(&call);
     let out = host.call(call).await;
     assert_not_applied(&out);
-    assert_eq!(out.violation_code(), Some(APPROVAL_STEP));
+    assert_eq!(out.violation_code(), Some("elicitation.invalid"));
     let reason = &out.violation.as_ref().expect("a violation").reason;
     assert!(reason.contains("approver mismatch"), "{reason}");
     assert!(host.upstream().requests().is_empty());
@@ -261,4 +261,112 @@ async fn an_approved_id_is_bound_to_its_subject() {
     let owner = host.call(owner_call).await;
     assert!(owner.allowed(), "{:?}", owner.violation);
     owner.assert_no_leaks(&owner_planted);
+}
+
+/// The demo approval step, exactly as the fixture writes it.
+const APPROVAL_LINE: &str = r#"            - "require_approval(manager-approver, from: claim.manager, channel: \"ciba\", scope: \"args.amount <= 25000\", purpose: \"Approve a compensation adjustment\", timeout: 24h)""#;
+
+/// The demo policy with `on_error: continue` on the approval step.
+fn continue_on_error_policy() -> String {
+    let step = APPROVAL_LINE.replace("timeout: 24h)", "timeout: 24h, on_error: continue)");
+    let yaml = Fixture::Cedar.hermetic().replacen(APPROVAL_LINE, &step, 1);
+    assert_ne!(yaml, Fixture::Cedar.hermetic(), "the anchor matched");
+    yaml
+}
+
+/// A host whose approval step continues on channel failures.
+async fn continue_on_error_host() -> RefHost {
+    RefHost::builder()
+        .start(&continue_on_error_policy())
+        .await
+        .expect("the continue fixture starts")
+}
+
+/// `on_error: continue` covers channel failures, not an id the caller made up.
+#[tokio::test]
+async fn an_invented_id_does_not_skip_a_continue_approval() {
+    let host = continue_on_error_host().await;
+    let call = adjust(20_000).elicitation_id("ciba-forged-by-the-caller");
+    let planted = planted_for(&call);
+    let out = host.call(call).await;
+    out.assert_no_leaks(&planted);
+    assert_not_applied(&out);
+    assert_eq!(out.violation_code(), Some("elicitation.unknown_id"));
+    assert_eq!(applied(&host, "adjust_compensation"), 0);
+}
+
+/// An approval for 20k replayed on 90k fails `scope` whatever `on_error` says.
+#[tokio::test]
+async fn an_unmet_scope_does_not_pass_a_continue_approval() {
+    let host = continue_on_error_host().await;
+    let id = elicitation_id(&host.call(adjust(20_000)).await);
+    approve(&host, "alice");
+
+    let call = adjust(90_000).elicitation_id(&id);
+    let planted = planted_for(&call);
+    let out = host.call(call).await;
+    out.assert_no_leaks(&planted);
+    assert_not_applied(&out);
+    assert_eq!(
+        out.violation_code(),
+        Some("elicitation.scope_not_satisfied")
+    );
+    assert_eq!(applied(&host, "adjust_compensation"), 0);
+}
+
+/// An expired approval denies whatever `on_error` says.
+#[tokio::test]
+async fn an_expired_id_does_not_pass_a_continue_approval() {
+    let host = continue_on_error_host().await;
+    let id = elicitation_id(&host.call(adjust(20_000)).await);
+    host.ciba().set(CibaPoll::Expired);
+
+    let call = adjust(20_000).elicitation_id(&id);
+    let planted = planted_for(&call);
+    let out = host.call(call).await;
+    out.assert_no_leaks(&planted);
+    assert_not_applied(&out);
+    assert_eq!(out.violation_code(), Some("elicitation.expired"));
+    assert_eq!(applied(&host, "adjust_compensation"), 0);
+}
+
+/// An OP that answers a poll with an error has not shown the approval holds.
+/// Only an OP that cannot be reached is a channel failure.
+#[tokio::test]
+async fn an_op_rejected_poll_does_not_pass_a_continue_approval() {
+    let error = json!({"error": "invalid_request"}).to_string();
+    let transport = FakeTransport::new().respond_with(idp::CIBA_TOKEN_URL, move |_| {
+        Ok(HttpResponse::new(400, error.clone().into()))
+    });
+    let host = RefHost::builder()
+        .transport(transport)
+        .start(&continue_on_error_policy())
+        .await
+        .expect("the continue fixture starts");
+    let call = adjust(20_000);
+    let planted = planted_for(&call);
+    let out = host.call(call).await;
+    out.assert_no_leaks(&planted);
+    assert_not_applied(&out);
+    assert_eq!(out.violation_code(), Some("elicitation.op_rejected"));
+    assert_eq!(applied(&host, "adjust_compensation"), 0);
+}
+
+/// An unreachable OP is the channel failure `on_error: continue` is for.
+#[tokio::test]
+async fn a_channel_failure_still_honors_continue() {
+    let transport = FakeTransport::new().respond_with(idp::CIBA_BACKCHANNEL_URL, |_| {
+        Err(HttpTransportError::Timeout)
+    });
+    let host = RefHost::builder()
+        .transport(transport)
+        .start(&continue_on_error_policy())
+        .await
+        .expect("the continue fixture starts");
+    let call = adjust(20_000);
+    let planted = planted_for(&call);
+    let out = host.call(call).await;
+    out.assert_no_leaks(&planted);
+    assert!(out.allowed(), "{:?}", out.violation);
+    assert_eq!(applied(&host, "adjust_compensation"), 1);
 }

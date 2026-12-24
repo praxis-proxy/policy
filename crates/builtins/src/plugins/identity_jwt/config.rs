@@ -80,9 +80,8 @@ pub struct JwtIdentityResolverConfig {
     /// Each preset's `description` in `src/presets/` records what it covers and
     /// what it deliberately omits, which matters: two of the three providers
     /// namespace or parameterize their roles claim per deployment, so no preset
-    /// can carry it. Reach those with [`claim_map`].
-    ///
-    /// Mutually exclusive with [`claim_map`].
+    /// can carry it. Reach those with [`claim_map`], which extends the preset
+    /// when both are set.
     ///
     /// [`claim_map`]: Self::claim_map
     #[serde(default)]
@@ -90,8 +89,9 @@ pub struct JwtIdentityResolverConfig {
 
     /// An inline claim map, for a shape no preset covers.
     ///
-    /// Mutually exclusive with [`claim_mapper`]; setting both is a config error
-    /// rather than a precedence rule.
+    /// Alongside [`claim_mapper`], it extends the named preset field by field: a
+    /// field it sets replaces the preset's field whole, `null` removes one, and
+    /// fields and sections it does not mention keep the preset's.
     ///
     /// See [`ClaimMapConfig`] for the surface and its escaping rules.
     ///

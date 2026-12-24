@@ -39,6 +39,13 @@ Written under `plugins[<name>].config`.
 `missing_usage_charge` must be greater than zero. Invalid values or unknown
 config keys fail plugin construction.
 
+The plugin entry itself must keep `mode: sequential` and `on_error: fail`, the
+defaults, as `ratelimit/limitador` does. Any other `mode` drops an over-budget
+deny, and `on_error: ignore` or `disable` lets a request on when the check
+fails, so either fails plugin construction, including in a route `plugins:`
+override. This plugin-level `on_error` is separate from `config.on_error`
+above, which governs only a transient Limitador failure.
+
 ## Usage metering
 
 The debit charges the gateway's typed usage: the `total_tokens` the completion
@@ -205,7 +212,7 @@ rate of the `on_error` warning.
 The debit path (`cmf.llm_output`) does not deny on a backend failure. It waits
 for `/report` before returning, so a slow Limitador adds up to
 `timeout_seconds` to the response tail. The executor's plugin timeout still
-applies to this hook and uses its configured `on_error` posture. The host
+applies to this hook and follows the plugin's `on_error: fail`. The host
 transport is scoped to this invocation and is not retained by a background
 task. A failed or cancelled debit is recorded as a
 per-principal pending debit and re-reported by the next admission, which is

@@ -1529,6 +1529,7 @@ impl praxis_policy_core::registry::AnyHookHandler for ForeignPayloadPlugin {
             modified_payload: Some(Box::new(praxis_policy_core::http_hook::HttpPayload)),
             modified_extensions: None,
             violation: None,
+            published_session: None,
         }))
     }
 

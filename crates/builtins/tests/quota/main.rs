@@ -837,3 +837,63 @@ async fn a_cancelled_report_keeps_its_debit_pending() {
     );
     assert_eq!(still_failing.call_count_for("/check"), 0);
 }
+
+/// A quota that cannot deny fails the load, whether its own entry or a route
+/// `plugins:` override sets the lenient value.
+#[test]
+fn a_quota_that_cannot_enforce_fails_the_load() {
+    use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
+    use praxis_policy_builtins::plugins::quota::factory::QuotaFactory;
+    use praxis_policy_core::engine::PolicyEngine;
+
+    for (entry, route_override, expected) in [
+        ("mode: audit", "", "`mode: audit`"),
+        ("on_error: ignore", "", "`on_error: ignore`"),
+        (
+            "",
+            "plugins:\n      token-quota:\n        on_error: ignore",
+            "`on_error: ignore`",
+        ),
+    ] {
+        let policy = format!(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: token-quota
+    kind: {KIND}
+    hooks: [cmf.llm_input, cmf.llm_output]
+    capabilities: [read_subject, perform_http]
+    {entry}
+    config:
+      endpoint: http://limitador.test:8080
+      namespace: grid-tokens
+      insecure_http: true
+routes:
+  - llm: "*"
+    {route_override}
+"#
+        );
+        let engine = Arc::new(PolicyEngine::default());
+        register_apl(
+            &engine,
+            AplOptions {
+                dispatch_cache: Arc::new(DispatchCache::new()),
+                session_store: Arc::new(MemorySessionStore::new()),
+                pdps: Vec::new(),
+                pdp_factories: Vec::new(),
+                session_store_factories: Vec::new(),
+                base_capabilities: None,
+            },
+        );
+        engine.register_factory(KIND, Box::new(QuotaFactory));
+        let error = engine
+            .load_config_yaml(&policy)
+            .expect_err("a quota that cannot enforce must not load")
+            .to_string();
+        assert!(
+            error.contains("token-quota") && error.contains(expected),
+            "{entry}{route_override}: {error}"
+        );
+    }
+}

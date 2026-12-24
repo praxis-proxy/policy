@@ -211,11 +211,18 @@ impl PdpResolver for SubjectAccessReviewResolver {
         bag: &AttributeBag,
         structured: &StructuredInput,
     ) -> Result<PdpDecision, PdpError> {
+        // `None` is a bag key too deep to nest, which denies like any PDP.
         let spec = self.step(&call.args).and_then(|step| {
-            stack::guarded(|| step.spec(&bag_to_context(bag, &serde_yaml::Value::Null, structured)))
+            stack::guarded(
+                || match bag_to_context(bag, &serde_yaml::Value::Null, structured) {
+                    Ok(ctx) => step.spec(&ctx).map(Some),
+                    Err(_) => Ok(None),
+                },
+            )
         });
         let spec = match spec {
-            Ok(spec) => spec,
+            Ok(Some(spec)) => spec,
+            Ok(None) => return Ok(PdpDecision::input_too_deep()),
             Err(cause) => {
                 tracing::debug!(cause, "kubernetes-sar: could not build the review; denying");
                 return Ok(deny(vec![format!("kubernetes-sar: {cause}")]));

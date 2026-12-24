@@ -241,6 +241,7 @@ are written only when the host reports that count, so the last rule does not
 fire for a provider that reports no reasoning tokens.
 
 A model outside `gpt-4*` matches no route here, so none of this applies to it.
+It still runs `global` and `global.defaults.llm`, as every route does.
 `visitor_e2e` runs this block against the engine, so it is kept working.
 
 ## Next

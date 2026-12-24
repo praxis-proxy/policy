@@ -70,7 +70,7 @@ use async_trait::async_trait;
 
 use praxis_policy_core::cmf::CmfHook;
 use praxis_policy_core::engine::PolicyEngine;
-use praxis_policy_core::extensions::MetadataOutcome;
+use praxis_policy_core::extensions::{MetadataOutcome, ResolvedSession};
 use praxis_policy_core::hooks::HookPhase;
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
@@ -139,16 +139,21 @@ where
     /// Pre-resolved per-route plugin lineup. Built (or fetched from a
     /// shared `DispatchCache`) at request start by the host.
     plan: Arc<RouteDispatchPlan>,
-    /// Session ID resolved at request start by the 4-tier
-    /// [`session_resolver::resolve_session`] (token claim → header →
-    /// identity-derived → none). `None` for fully-anonymous traffic
-    /// (no claim, no header, no subject id) — hydration + persistence
-    /// become no-ops in that case.
+    /// Session ID resolved at request start by
+    /// [`session_resolver::resolve_session`]: `agent.session_id` (tier 0),
+    /// then the subject's `session_id` (tier 1), then identity-derived
+    /// (tier 2), then none. `None` when no subject is present, so
+    /// hydration and persistence become no-ops.
     session_id: Option<String>,
+    /// Owner of `session_id` (a hash of the subject), passed to the store
+    /// so it can cap sessions per subject.
+    session_owner: Option<String>,
     /// Pluggable session-scoped state backend. `Arc<dyn SessionStore>`
     /// rather than a generic so a single invoker type works for memory /
     /// Redis / future-distributed stores without monomorphization churn.
     session_store: Arc<dyn SessionStore>,
+    /// The session as audit may record it. `None` when no session resolved.
+    resolved_session: Option<ResolvedSession>,
     /// Labels present in `extensions.security.labels` immediately after
     /// `SessionStore` hydration but before any plugins have run. Used
     /// by `persist_session` to diff against final labels and append only
@@ -186,16 +191,32 @@ where
         plan: Arc<RouteDispatchPlan>,
         session_store: Arc<dyn SessionStore>,
     ) -> Result<Self, SessionStoreError> {
-        // Resolve session id via the 4-tier resolver (token claim →
-        // header → identity-derived → none). Snapshotted before
+        // Resolve the session id: agent (tier 0), subject `session_id`
+        // (tier 1), identity-derived (tier 2), else none. Snapshotted before
         // hydration so the lookup is independent of the COW write
         // that hydration performs.
-        let session_id: Option<String> = crate::session_resolver::resolve_session(&extensions)
-            .map_err(|error| {
-                tracing::error!(alarm = "policy_crypto_failure", op = "session_id", %error);
-                SessionStoreError::Backend("session id hashing failed".to_owned())
-            })?
-            .map(|(sid, _src)| sid);
+        let crypto_failed = |error: praxis_policy_core::crypto::CryptoError| {
+            tracing::error!(alarm = "policy_crypto_failure", op = "session_id", %error);
+            SessionStoreError::Backend("session id hashing failed".to_owned())
+        };
+        let resolved =
+            crate::session_resolver::resolve_session(&extensions).map_err(crypto_failed)?;
+        // What audit may record: an opaque digest of the key and its tier.
+        // The key itself stays inside this invoker.
+        let resolved_session = match &resolved {
+            Some((key, source)) => Some(ResolvedSession {
+                audit_id: crate::session_resolver::audit_id(key).map_err(crypto_failed)?,
+                source: *source,
+            }),
+            None => None,
+        };
+        let session_id: Option<String> = resolved.map(|(key, _source)| key);
+        let session_owner = match session_id {
+            Some(_) => {
+                crate::session_resolver::session_owner(&extensions).map_err(crypto_failed)?
+            },
+            None => None,
+        };
 
         // Hydration: union the session's accumulated labels into the
         // request's security labels. Skipped when there's no session_id
@@ -221,6 +242,8 @@ where
             payload_modified: AtomicBool::new(false),
             plan,
             session_id,
+            session_owner,
+            resolved_session,
             session_store,
             initial_labels,
             project_structured_metadata: true,
@@ -228,6 +251,11 @@ where
             identities,
             written_fields: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The session this request resolved to, as audit may record it.
+    pub(crate) fn resolved_session(&self) -> Option<&ResolvedSession> {
+        self.resolved_session.as_ref()
     }
 
     /// Enable structured metadata projection only for phases containing PDPs.
@@ -366,7 +394,14 @@ where
                 .collect()
         };
         if !new_labels.is_empty() {
-            self.session_store.append_labels(sid, &new_labels).await?;
+            match &self.session_owner {
+                Some(owner) => {
+                    self.session_store
+                        .append_owned_labels(owner, sid, &new_labels)
+                        .await?;
+                },
+                None => self.session_store.append_labels(sid, &new_labels).await?,
+            }
         }
         Ok(())
     }
@@ -492,7 +527,7 @@ where
         // Persist any plugin-side payload mutation back into the shared
         // request payload. `PluginPayload` only exposes `as_any`, so we
         // downcast-ref and clone. `PayloadFields: Clone` makes this
-        // cheap relative to the FFI/invoke cost.
+        // cheap relative to the invoke cost.
         //
         // Gated on `payload_modified`, not on `modified_payload.is_some()`:
         // the executor returns the final payload on every allowed

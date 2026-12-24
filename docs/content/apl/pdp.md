@@ -59,7 +59,10 @@ global:
 A `pdp:` entry may carry an optional `cache:` block with positive
 `ttl_seconds` and `max_entries`. Omission leaves evaluation uncached.
 The cache stores Allow and Deny only when the resolver marks the result as
-cacheable; dispatch errors are never stored.
+cacheable; dispatch errors are never stored. The `cel` and `opa` resolvers
+never mark a decision from an error as cacheable, including an
+`on_error: allow` or `on_error: deny` fallback: the current request follows
+`on_error`, and the next one evaluates again.
 External PDP policy can still go stale until the TTL expires. See
 [PDP decision cache](../../pdp-decision-cache.md).
 
@@ -87,7 +90,11 @@ OPA package and import paths may contain at most 32 components. A module with
 a longer path fails when the PDP config loads. Query paths must preserve any
 literal package component: for `package graph["1.0.0"]`, use
 `data.graph["1.0.0"].allow`, rather than splitting the version at its dots.
-The bundled resolver does not expose regorus's `rand.intn` builtin.
+The bundled resolver does not expose regorus's `rand.intn` builtin, nor the
+`graph.reachable_paths` builtin, whose traversal the time budget cannot stop.
+A policy that calls a function the build does not provide denies, whatever
+`on_error` says. `numbers.range` and `numbers.range_step` return at most
+100000 elements; a longer range denies with `pdp.evaluation_budget_exceeded`.
 
 CEL is the lightest option for inline boolean policy:
 
@@ -144,6 +151,74 @@ applies when parsing, is refused for any engine: every PDP step on that
 request denies with the code `pdp.input_too_deep` and a reason that quotes no
 value, and the engine never runs. A scalar is depth 1, and each enclosing
 array or object adds one. APL-only steps are unaffected.
+
+CEL and OPA (and `kubernetes-sar`, which builds its review through CEL) nest
+the flat bag by its dots, one level per dotted name. A bag key that splits
+into more than 128 names, such as a top-level argument or result member name
+holding more than 126 dots, denies the step with the same `pdp.input_too_deep`
+code, whatever `on_error` says. In a `when:` condition it is an evaluation
+error, which denies. Both keep a header name as one name, so the dots in a
+header name never count.
+
+### Evaluation limits
+
+A CEL comprehension (`all`, `exists`, `map`, `filter`) or a Rego join over a
+client-supplied array, such as tool arguments or a request's `tools`, can cost
+far more than the request size suggests. CEL and OPA evaluate on Tokio's
+blocking pool, which the host shares, so each bounds its work:
+
+| Key | Engine | Default | Bounds |
+|---|---|---|---|
+| `max_iterations` | CEL | `100000` | Comprehension iterations in one evaluation, nested ones included. |
+| `max_evaluation_ms` | OPA | `250` | Wall-clock time of one evaluation. |
+| `max_concurrent_evaluations` | CEL, OPA | `64` | Evaluations of one decision point in progress at once. |
+
+Set them on the `global.pdp` entry; each must be a positive integer:
+
+```yaml
+global:
+  pdp:
+    - kind: cel
+      max_iterations: 500000
+    - kind: opa
+      max_evaluation_ms: 500
+      max_concurrent_evaluations: 128
+      modules:
+        - |
+          package authz
+          default allow := false
+          allow if count(input.args.items) <= 100
+```
+
+An evaluation past its budget denies the step with
+`pdp.evaluation_budget_exceeded`. When every slot is in use, a new step
+denies at once with `pdp.evaluation_capacity_exceeded` rather than waiting.
+Both deny whatever `on_error` says, and neither is stored in the decision
+cache. In a CEL `when:` condition, either is an evaluation error, which
+denies. An evaluation keeps its slot until it stops, even after the step's
+30 second timeout gave up on it. A CEL evaluation stops at its next
+iteration once its caller gives up; an OPA one stops at its time budget.
+
+Each refusal logs a warning with alarm `pdp_evaluation_capacity_exceeded`, and
+each budget overrun one with alarm `pdp_evaluation_budget_exceeded`, both
+naming the `dialect`. A decision point logs each alarm at most once a minute,
+counting the repeats it held back in `suppressed`, so a saturated PDP does not
+log once per denied request.
+
+The slots belong to the decision point, not to a caller: every request whose
+step reaches that `global.pdp` entry draws from the same
+`max_concurrent_evaluations`. One authenticated client that keeps that many
+expensive evaluations in flight leaves none for anyone else, whose steps then
+deny with `pdp.evaluation_capacity_exceeded`. The budgets bound how long each
+evaluation runs, at most `max_evaluation_ms` for OPA. A slot is taken before
+the evaluation is queued on the shared blocking thread pool, so it is held for
+that queue time as well. With no queueing, a client needs roughly
+`max_concurrent_evaluations` such requests per budget period to hold them all;
+a busy pool lowers that. The guard against one caller holding the cap is a per-subject
+rate limit on the routes that evaluate the policy; see [Rate
+limiting](../guides/rate-limiting.md). Size `max_concurrent_evaluations` for
+the concurrent evaluations legitimate traffic needs, and keep the budgets
+close to what the policy really takes.
 
 ### Types across engines
 

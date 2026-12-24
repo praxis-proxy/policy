@@ -3754,6 +3754,8 @@ routes:
         assert_eq!(tags(&calls), ["quota"]);
     }
 
+    /// The exact route outranks the glob, so the plan pins it and its
+    /// annotation binds rather than the glob route's steps.
     #[tokio::test]
     async fn an_exact_credential_bind_annotation_survives_a_glob_route_pin() {
         let mounts = Mounts::new();
@@ -3763,7 +3765,7 @@ routes:
         let yaml = mounts.document(
             &table(&[OPENAI_ROW, ANTHROPIC_ROW]),
             &format!(
-                "  credential_bind: [global]\nplugins:\n{}routes:\n  - tool: \"chat-*\"\n    assertions: {{ request: {{ credential: {ALLOW_BOTH} }} }}\n",
+                "  credential_bind: [global]\nplugins:\n{}routes:\n  - tool: \"chat-*\"\n    assertions: {{ request: {{ credential: {ALLOW_BOTH} }} }}\n  - tool: chat-x\n    assertions: {{ request: {{ credential: {ALLOW_BOTH} }} }}\n",
                 judge("global", "concurrent", "{ tag: global }")
             ),
         );
@@ -3797,7 +3799,7 @@ routes:
             .await;
         let plan = decision
             .credential_plan
-            .expect("the glob route authorizes a credential");
+            .expect("the exact route authorizes a credential");
         let bound = engine.bind_credential(plan, to_openai(), None).await;
 
         assert_refused(&bound, "quota.exhausted", 403);

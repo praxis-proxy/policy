@@ -7,7 +7,7 @@
 //
 // The resolvers are scripted. Each records that it ran and does what its
 // `config.outcome` says: fill `subject` (or `client`) with its own name,
-// decline the credential, or deny it. Which resolver runs is decided by the request's
+// decline the credential for `subject` (or `client`), or deny it. Which resolver runs is decided by the request's
 // headers through the entries' conditions, which is what these tests check.
 
 #![allow(
@@ -31,7 +31,8 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    ClientExtension, HttpExtension, MetaExtension, SubjectExtension,
+    ClientExtension, Credential, HttpExtension, MetaExtension, RawInboundToken, SubjectExtension,
+    TokenKind, TokenRole,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
@@ -64,6 +65,7 @@ impl Plugin for ScriptedResolver {
 
     /// With `config.init` set, records `init <name>` in the ledger. `init:
     /// pending` never finishes, and `init: flaky` fails during an [`OUTAGE`].
+    /// `init: broken` always fails, and records nothing.
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
         let Some(init) = self
             .cfg
@@ -74,6 +76,11 @@ impl Plugin for ScriptedResolver {
         else {
             return Ok(());
         };
+        if init == "broken" {
+            return Err(Box::new(CoreError::Config {
+                message: "the scripted resolver cannot start".to_owned(),
+            }));
+        }
         self.ledger
             .lock()
             .unwrap()
@@ -107,7 +114,19 @@ impl HookHandler<IdentityHook> for ScriptedResolver {
             .unwrap_or("subject");
         let mut updated = payload.clone();
         match outcome {
-            "decline" => updated.mark_credential_declined(),
+            "decline" => updated.mark_credential_declined(TokenRole::User),
+            "decline-client" => updated.mark_credential_declined(TokenRole::Client),
+            "decline-custom" => updated.mark_credential_declined(custom_role()),
+            "custom-token" => updated.supply_inbound_token(
+                custom_role(),
+                RawInboundToken::new(
+                    "partner-token",
+                    Credential::Header {
+                        name: "x-partner-token".to_owned(),
+                    },
+                    TokenKind::Opaque,
+                ),
+            ),
             "client" => {
                 updated.client = Some(ClientExtension {
                     client_id: self.cfg.name.clone(),
@@ -165,7 +184,7 @@ impl AnyHookHandler for FailingResolver {
 
 /// Builds a [`ScriptedResolver`]. `outcome: error` serves a
 /// [`FailingResolver`], `outcome: unbound` serves no handler at all, and
-/// `reject: true` is a config the factory refuses.
+/// `reject: true` is a config the factory refuses, which fails the load.
 struct ScriptedFactory(Ledger);
 
 impl PluginFactory for ScriptedFactory {
@@ -224,6 +243,9 @@ fn config(entries: &str) -> String {
         ("header-key", "subject", ""),
         ("token-review", "subject", ""),
         ("decliner", "decline", ""),
+        ("partner-key", "decline-client", ""),
+        ("custom-refuser", "decline-custom", ""),
+        ("custom-supplier", "custom-token", ""),
         ("fallback", "subject", ""),
         ("client-key", "client", ""),
         ("erring-key", "error", "    on_error: ignore\n"),
@@ -577,6 +599,59 @@ async fn a_decline_in_a_when_do_step_still_falls_through() {
 }
 
 #[tokio::test]
+async fn a_client_decline_in_a_when_do_step_is_not_excused_by_a_subject() {
+    let (mgr, ledger) = engine(
+        "      - fallback
+      - when: \"exists(http.request_headers['x-partner-key'])\"
+        do: [partner-key]
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[("x-partner-key", "x")]).await;
+
+    assert_eq!(
+        denial(&result),
+        Some("auth.unrecognized_credential"),
+        "a declined client credential leaves the client unauthenticated"
+    );
+    assert_eq!(ran(&ledger), ["fallback", "partner-key"]);
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "without the header the step does not run"
+    );
+}
+
+#[tokio::test]
+async fn a_custom_role_decline_is_excused_by_a_resolver_that_supplies_its_token() {
+    let (mgr, ledger) = engine(
+        "      - custom-refuser
+      - custom-supplier
+",
+    )
+    .await;
+
+    let result = resolve(&mgr, &[]).await;
+
+    assert_eq!(
+        denial(&result),
+        None,
+        "a supplied token for the custom role authenticates it after another resolver declined"
+    );
+    assert_eq!(ran(&ledger), ["custom-refuser", "custom-supplier"]);
+
+    let (mgr, _) = engine("      - custom-refuser\n      - fallback\n").await;
+    assert_eq!(
+        denial(&resolve(&mgr, &[]).await),
+        Some("auth.unrecognized_credential"),
+        "a subject does not excuse a custom role no resolver supplied"
+    );
+}
+
+#[tokio::test]
 async fn an_earlier_decline_is_not_charged_to_a_branch_that_resolves() {
     let (mgr, ledger) = engine(
         "      - decliner
@@ -922,11 +997,28 @@ async fn a_chosen_branch_whose_resolver_is_disabled_is_denied() {
 #[tokio::test]
 async fn a_chosen_branch_whose_override_cannot_be_built_is_denied() {
     the_keyed_branch_is_unavailable(
-        "{ name: header-key, config: { reject: true } }",
+        "{ name: header-key, config: { init: broken } }",
         "the `config:` override of resolver `header-key` could not be built",
         &[],
     )
     .await;
+}
+
+/// A factory that refuses an override is not left to a request to find out.
+#[test]
+fn an_override_the_factory_refuses_fails_the_load() {
+    let rejected = "{ name: header-key, config: { reject: true } }";
+    for entries in [
+        keyed_or_fallback(rejected),
+        keyed_when_then_fallback(rejected),
+    ] {
+        let error = load_error(&entries);
+        assert!(
+            error.contains("rejects the step's `config:` override")
+                && error.contains("refuses `reject: true`"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -964,7 +1056,7 @@ fn keyed_when_then_fallback(resolver: &str) -> String {
 #[tokio::test]
 async fn a_matching_when_step_whose_override_cannot_be_built_is_denied() {
     let (mgr, ledger) = engine(&keyed_when_then_fallback(
-        "{ name: header-key, config: { reject: true } }",
+        "{ name: header-key, config: { init: broken } }",
     ))
     .await;
 
@@ -1329,4 +1421,9 @@ async fn a_failed_override_is_retried_after_a_backoff() {
 
     resolve(&mgr, &keyed).await;
     assert_eq!(ran(&ledger), ["header-key"], "the built instance is kept");
+}
+
+/// The host-defined role the `decline-custom` and `custom-token` outcomes use.
+fn custom_role() -> TokenRole {
+    TokenRole::Custom("partner".to_owned())
 }

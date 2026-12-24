@@ -40,6 +40,8 @@
 //   * `delegation.scope_too_broad` — IdP returned a token whose
 //                                    scopes don't include all
 //                                    requested permissions
+//   * `delegation.attenuation_unsupported` — route attenuation names
+//                                    `actions` or a `resource_template`
 
 use crate::plugins::delegator_oauth::KIND;
 use std::borrow::Cow;
@@ -978,6 +980,17 @@ impl HookHandler<TokenDelegateHook> for OAuthDelegator {
                 "delegation.bad_request",
                 "target_audience missing — RFC 8693 token exchange requires \
                  an audience to scope the minted credential",
+            ));
+        }
+        // Only `capabilities` and `ttl_seconds` reach the token request.
+        if payload
+            .route_attenuation()
+            .is_some_and(|att| !att.actions.is_empty() || att.resource_template.is_some())
+        {
+            return PluginResult::deny(PluginViolation::new(
+                "delegation.attenuation_unsupported",
+                "delegator/oauth cannot narrow a token to actions or a resource; \
+                 route attenuation `actions` and `resource_template` cannot be honored",
             ));
         }
 
