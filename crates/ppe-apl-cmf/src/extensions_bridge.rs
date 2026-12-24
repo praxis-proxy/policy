@@ -236,6 +236,7 @@ mod tests {
             "security.classification",
             "delegation.origin_subject_id",
             "agent.session_id",
+            "agent.asserted_session_id",
             "agent.turn",
             "meta.entity_type",
             "request.environment",

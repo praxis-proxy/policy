@@ -137,6 +137,7 @@ fn fully_populated() -> Extensions {
     let agent = AgentExtension {
         input: Some("hi".to_owned()),
         session_id: Some("sess".to_owned()),
+        asserted_session_id: Some("asserted".to_owned()),
         conversation_id: Some("conv".to_owned()),
         turn: Some(3),
         agent_id: Some("ag".to_owned()),

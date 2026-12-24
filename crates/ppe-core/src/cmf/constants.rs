@@ -73,6 +73,8 @@ pub const FIELD_AGENT: &str = "agent";
 pub const FIELD_INPUT: &str = "input";
 /// Serialized field name `session_id`.
 pub const FIELD_SESSION_ID: &str = "session_id";
+/// Serialized field name `asserted_session_id`.
+pub const FIELD_ASSERTED_SESSION_ID: &str = "asserted_session_id";
 /// Serialized field name `conversation_id`.
 pub const FIELD_CONVERSATION_ID: &str = "conversation_id";
 /// Serialized field name `turn`.

@@ -40,6 +40,12 @@
 // marked `<!-- evaluate: basic-htpasswd -->`. `cel_condition.rs` loads the block
 // marked `<!-- evaluate: cel-authentication-condition -->` with its plugins
 // built, and `readme.rs` does the same for the README's example. None of these markers changes how this file validates the block.
+//
+// The blocks marked `<!-- evaluate: bearer-jwt-issuer -->` and
+// `<!-- evaluate: bearer-jwt-issuer-cel -->` on the identity page run in
+// `crates/builtins/tests/token_review/bearer_issuer.rs` instead, which sends
+// tokens through them with that harness's scripted API server and JWT
+// signing helpers.
 
 #![allow(
     missing_docs,

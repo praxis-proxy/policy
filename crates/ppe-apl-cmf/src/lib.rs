@@ -107,7 +107,9 @@ pub use request::extract_request;
 pub use security::{extract_client, extract_security, extract_workload};
 
 use praxis_policy_apl_core::AttributeBag;
-use praxis_policy_core::extensions::{DelegationExtension, Extensions, SecurityExtension};
+use praxis_policy_core::extensions::{
+    DelegationExtension, Extensions, SecurityExtension, SessionSource,
+};
 
 /// Fluent builder that composes the typed sources into a single bag.
 ///
@@ -207,6 +209,20 @@ impl BagBuilder {
     /// bundles applied across routes).
     pub fn with_route_key(mut self, route_key: impl Into<String>) -> Self {
         self.bag.set("route.key", route_key.into());
+        self
+    }
+
+    /// Set `session.source` to the tier the request's session resolved from
+    /// (`agent`, `credential`, `asserted` or `identity`), or `none` without a
+    /// session, so a route can refuse a session nothing verified with
+    /// `require(session.source != "asserted")`. Always set, since a
+    /// comparison on an absent key is false.
+    #[must_use]
+    pub fn with_session_source(mut self, source: Option<SessionSource>) -> Self {
+        self.bag.set(
+            constants::BAG_SESSION_SOURCE,
+            source.map_or("none", SessionSource::as_str),
+        );
         self
     }
 

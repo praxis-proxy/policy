@@ -10,6 +10,13 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # tokio 1.55 moves its parking_lot feature to parking_lot 0.13, which
+      # needs Rust 1.95, and testcontainers turns that feature on. Keep tokio
+      # on 1.54 so the workspace builds on its Rust 1.92 MSRV. Drop this when
+      # the MSRV reaches 1.95.
+      - dependency-name: tokio
+        versions: [">=1.55"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

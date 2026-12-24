@@ -18,7 +18,7 @@ use praxis_policy_core::revocation::{
 };
 
 use crate::plugins::oauth_introspection::IntrospectionPlugin;
-use crate::plugins::oauth_introspection::client::issuer_of;
+use praxis_policy_core::identity::credential::unverified_jwt_issuer;
 
 // -----------------------------------------------------------------------------
 // Checker
@@ -50,7 +50,8 @@ impl IntrospectionPlugin {
             Some(recorded) => recorded == self.settings.issuer,
             None => {
                 matches!(token.kind, TokenKind::Jwt | TokenKind::SpiffeJwt)
-                    && issuer_of(&token.token).as_deref() == Some(self.settings.issuer.as_str())
+                    && unverified_jwt_issuer(&token.token).as_deref()
+                        == Some(self.settings.issuer.as_str())
             },
         };
         ours.then_some(token.token.as_str())

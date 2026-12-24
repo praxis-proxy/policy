@@ -498,6 +498,9 @@ impl<'a> MessageView<'a> {
                 if let Some(ref sid) = agent.session_id {
                     agent_map.insert(FIELD_SESSION_ID.into(), serde_json::json!(sid));
                 }
+                if let Some(ref sid) = agent.asserted_session_id {
+                    agent_map.insert(FIELD_ASSERTED_SESSION_ID.into(), serde_json::json!(sid));
+                }
                 if let Some(ref cid) = agent.conversation_id {
                     agent_map.insert(FIELD_CONVERSATION_ID.into(), serde_json::json!(cid));
                 }
@@ -901,6 +904,7 @@ mod tests {
             })),
             agent: Some(Arc::new(AgentExtension {
                 session_id: Some("sess-001".into()),
+                asserted_session_id: Some("asserted-001".into()),
                 agent_id: Some("agent-x".into()),
                 ..Default::default()
             })),
@@ -945,6 +949,7 @@ mod tests {
 
         // Agent context visible
         assert_eq!(extensions["agent"]["session_id"], "sess-001");
+        assert_eq!(extensions["agent"]["asserted_session_id"], "asserted-001");
         assert_eq!(extensions["agent"]["agent_id"], "agent-x");
 
         // Meta visible
