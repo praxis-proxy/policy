@@ -162,6 +162,12 @@ where
     /// the additions to the session store. Empty when there was no
     /// `session_id` (so no hydration happened).
     initial_labels: HashSet<String>,
+    /// Labels the session store returned at request start.
+    stored_labels: HashSet<String>,
+    /// Labels a policy asked to save to the session. Kept apart from
+    /// `security.labels`, which cannot show that a policy added a label the
+    /// request already had.
+    session_taints: Mutex<HashSet<String>>,
     /// Whether this phase has a PDP consumer for structured metadata.
     project_structured_metadata: bool,
     /// Which content parts a field stage's readback reads. Must match the
@@ -251,10 +257,12 @@ where
         // caller fails the request closed *before* any decision is made
         // — a distributed store being unreachable must never silently
         // present as "no accumulated labels".
+        let mut stored_labels = HashSet::new();
         if let Some(sid) = &session_id {
             let stored = session_store.load_labels(sid).await?;
             if !stored.is_empty() {
                 extensions = hydrate_labels(extensions, &stored);
+                stored_labels.extend(stored);
             }
         }
 
@@ -272,6 +280,8 @@ where
             resolved_session,
             session_store,
             initial_labels,
+            stored_labels,
+            session_taints: Mutex::new(HashSet::new()),
             project_structured_metadata: true,
             projection: Projection::default(),
             identities,
@@ -373,6 +383,10 @@ where
         if session_labels.is_empty() {
             return;
         }
+        self.session_taints
+            .lock()
+            .await
+            .extend(session_labels.iter().map(|label| (*label).to_owned()));
         let mut current = self.extensions.lock().await;
         // `Extensions.security` is `Option<Arc<SecurityExtension>>`.
         // Initialize the slot if absent; `Arc::make_mut` gives us a
@@ -389,9 +403,10 @@ where
 
     /// Persist session-scoped state added during this request. Diffs
     /// current `security.labels` against the post-hydration snapshot
-    /// and appends new labels to the session store. No-op (returns
-    /// `Ok`) when there was no session ID or no new labels. Host calls
-    /// this exactly once after route evaluation completes.
+    /// and appends new labels to the session store, along with any label
+    /// [`Self::apply_session_taints`] added that the session does not hold
+    /// yet. No-op (returns `Ok`) when there was no session ID or no new
+    /// labels. Host calls this exactly once after route evaluation completes.
     ///
     /// An append error is returned so the caller can fail the request
     /// closed. Because this runs after the policy decision is
@@ -407,6 +422,7 @@ where
         let Some(sid) = &self.session_id else {
             return Ok(());
         };
+        let session_taints = self.session_taints.lock().await.clone();
         let current = self.extensions.lock().await;
         let Some(security) = current.security.as_ref() else {
             return Ok(());
@@ -414,7 +430,11 @@ where
         let new_labels: Vec<String> = security
             .labels
             .iter()
-            .filter(|l| !self.initial_labels.contains(l.as_str()))
+            .filter(|l| {
+                !self.stored_labels.contains(l.as_str())
+                    && (session_taints.contains(l.as_str())
+                        || !self.initial_labels.contains(l.as_str()))
+            })
             .cloned()
             .collect();
         drop(current); // release the lock before the await

@@ -15,10 +15,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 
-use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
+use praxis_policy_apl_runtime::{
+    AplOptions, DispatchCache, MemorySessionStore, SessionStore, SessionStoreError, register_apl,
+};
 use praxis_policy_core::cmf::enums::Role;
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
 use praxis_policy_core::context::PluginContext;
@@ -69,6 +72,10 @@ routes:
     authorization:
       pre_invocation:
         - "security.labels contains 'secret': deny('tainted', 'tainted')"
+  - tool: send_internal
+    authorization:
+      pre_invocation:
+        - "security.labels contains 'internal': deny('tainted', 'tainted')"
   - tool: send_with_reader
     authorization:
       pre_invocation:
@@ -182,6 +189,58 @@ async fn an_identity_hidden_from_a_route_stays_on_the_request() {
     );
 }
 
+#[tokio::test]
+async fn a_label_already_on_the_request_is_saved_when_the_policy_adds_it() {
+    let engine = engine(None).await;
+
+    let saved = call_with(&engine, labelled("save", "secret")).await;
+    assert!(
+        saved.continue_processing,
+        "the saving route must be allowed"
+    );
+
+    let sent = call(&engine, "send", Session::Identity).await;
+    assert!(
+        !sent.continue_processing,
+        "the policy added the label to the session, so a later request must see it"
+    );
+}
+
+#[tokio::test]
+async fn a_label_already_on_the_request_is_not_saved_unless_the_policy_adds_it() {
+    let engine = engine(None).await;
+
+    let seen = call_with(&engine, labelled("save", "internal")).await;
+    assert!(seen.continue_processing, "the saving route must be allowed");
+
+    let next = call(&engine, "send_internal", Session::Identity).await;
+    assert!(
+        next.continue_processing,
+        "no policy added this label to the session: {:?}",
+        next.violation
+    );
+}
+
+#[tokio::test]
+async fn a_label_the_session_already_holds_is_not_written_again() {
+    let store = Arc::new(CountingStore::default());
+    let engine = engine_with(None, store.clone()).await;
+
+    for _ in 0..3 {
+        let saved = call(&engine, "save", Session::Identity).await;
+        assert!(
+            saved.continue_processing,
+            "the saving route must be allowed"
+        );
+    }
+
+    assert_eq!(
+        store.writes.load(Ordering::Relaxed),
+        1,
+        "only the first request adds the label to the session"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -230,14 +289,43 @@ impl PluginFactory for ReaderFactory {
     }
 }
 
+#[derive(Default)]
+struct CountingStore {
+    inner: MemorySessionStore,
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl SessionStore for CountingStore {
+    async fn load_labels(&self, session_id: &str) -> Result<Vec<String>, SessionStoreError> {
+        self.inner.load_labels(session_id).await
+    }
+
+    async fn append_labels(
+        &self,
+        session_id: &str,
+        labels: &[String],
+    ) -> Result<(), SessionStoreError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.append_labels(session_id, labels).await
+    }
+}
+
 async fn engine(baseline: Option<&[&str]>) -> Arc<PolicyEngine> {
+    engine_with(baseline, Arc::new(MemorySessionStore::new())).await
+}
+
+async fn engine_with(
+    baseline: Option<&[&str]>,
+    session_store: Arc<dyn SessionStore>,
+) -> Arc<PolicyEngine> {
     let engine = Arc::new(PolicyEngine::default());
     engine.register_factory("reader", Box::new(ReaderFactory));
     register_apl(
         &engine,
         AplOptions {
             dispatch_cache: Arc::new(DispatchCache::new()),
-            session_store: Arc::new(MemorySessionStore::new()),
+            session_store,
             pdps: Vec::new(),
             pdp_factories: Vec::new(),
             session_store_factories: Vec::new(),
@@ -254,13 +342,24 @@ async fn engine(baseline: Option<&[&str]>) -> Arc<PolicyEngine> {
 }
 
 async fn call(engine: &PolicyEngine, tool: &str, session: Session) -> PipelineResult {
+    call_with(engine, request(tool, session)).await
+}
+
+async fn call_with(engine: &PolicyEngine, request: Extensions) -> PipelineResult {
     let payload = MessagePayload {
         message: Message::text(Role::User, "hi"),
     };
     let (result, _background) = engine
-        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, request(tool, session), None)
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, request, None)
         .await;
     result
+}
+
+fn labelled(tool: &str, label: &str) -> Extensions {
+    let mut request = request(tool, Session::Identity);
+    let security = request.security.get_or_insert_default();
+    Arc::make_mut(security).add_label(label);
+    request
 }
 
 fn request(tool: &str, session: Session) -> Extensions {
