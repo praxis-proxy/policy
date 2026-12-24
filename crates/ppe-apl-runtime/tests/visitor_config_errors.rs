@@ -15,9 +15,34 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use praxis_policy_apl_runtime::{AplOptions, register_apl};
 
 use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::error::PluginError as CoreError;
+use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+use praxis_policy_core::plugin::{Plugin, PluginConfig};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+const PARALLEL_IN_A_ROUTE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - parallel:
+            - "run(scan)"
+"#;
+
+const PARALLEL_IN_GLOBAL: &str = r#"
+global:
+  authorization:
+    pre_invocation:
+      - parallel:
+          - "run(scan)"
+"#;
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -903,9 +928,71 @@ fn a_delegate_step_with_an_unknown_key_is_rejected() {
     ));
 }
 
+#[test]
+fn a_plugin_that_may_change_the_request_is_refused_inside_a_parallel_block() {
+    for mode in ["sequential", "transform"] {
+        for policy in [PARALLEL_IN_GLOBAL, PARALLEL_IN_A_ROUTE] {
+            let e = load_parallel(mode, policy).expect_err("this config must not load");
+            assert!(
+                e.contains("parallel-safety") && e.contains("`scan`") && e.contains(mode),
+                "the message must name the check, the plugin and its mode: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refused_global_parallel_block_is_located_at_the_global_scope() {
+    let e = load_parallel("sequential", PARALLEL_IN_GLOBAL).expect_err("this config must not load");
+    assert!(
+        e.contains("global: parallel-safety"),
+        "the message must name the scope to edit: {e}"
+    );
+}
+
+#[test]
+fn a_plugin_that_cannot_change_the_request_loads_inside_a_parallel_block() {
+    for mode in ["audit", "concurrent", "fire_and_forget"] {
+        for policy in [PARALLEL_IN_GLOBAL, PARALLEL_IN_A_ROUTE] {
+            load_parallel(mode, policy).expect("this config must load");
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+struct Scan(PluginConfig);
+
+#[async_trait]
+impl Plugin for Scan {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+struct ScanFactory;
+
+impl PluginFactory for ScanFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        Ok(PluginInstance {
+            plugin: Arc::new(Scan(config.clone())),
+            handlers: Vec::new(),
+        })
+    }
+}
+
+fn load_parallel(mode: &str, policy: &str) -> Result<(), String> {
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scan", Box::new(ScanFactory));
+    register_apl(&mgr, AplOptions::in_process());
+    let plugins = format!(
+        "plugins:\n  - name: scan\n    kind: scan\n    hooks: [cmf.tool_pre_invoke]\n    mode: {mode}\n"
+    );
+    mgr.load_config_yaml(&in_policy_mode(&format!("{plugins}{policy}")))
+        .map_err(|e| e.to_string())
+}
 
 fn in_policy_mode(yaml: &str) -> String {
     format!("engine_settings:\n  dispatch: policy\n{yaml}")

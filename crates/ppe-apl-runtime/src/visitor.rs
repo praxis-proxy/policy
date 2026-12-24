@@ -1072,6 +1072,10 @@ impl ConfigVisitor for AplConfigVisitor {
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         validate_plugin_overrides("global", &compiled, mgr)?;
         validate_delegate_steps("global", &compiled)?;
+        // Generic HTTP requests run this block without passing through a route,
+        // so the check on each route does not cover it.
+        crate::parallel_safety::validate_parallel_plugin_modes(&compiled, mgr.as_ref())
+            .map_err(|msg| format!("global: parallel-safety: {msg}"))?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
