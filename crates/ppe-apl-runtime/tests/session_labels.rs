@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+// A label that one route saves to a session must reach every later route in
+// it, whatever each route and its plugins may read.
+
+#![allow(
+    missing_docs,
+    clippy::expect_used,
+    clippy::field_reassign_with_default,
+    clippy::panic,
+    clippy::tests_outside_test_module,
+    reason = "test and example code"
+)]
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use praxis_policy_apl_runtime::{AplOptions, DispatchCache, MemorySessionStore, register_apl};
+use praxis_policy_core::cmf::enums::Role;
+use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
+use praxis_policy_core::context::PluginContext;
+use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::error::PluginError as CoreError;
+use praxis_policy_core::executor::PipelineResult;
+use praxis_policy_core::extensions::{
+    AgentExtension, Extensions, MetaExtension, SecurityExtension, SubjectExtension,
+    WorkloadIdentity,
+};
+use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
+use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
+use praxis_policy_core::plugin::{Plugin, PluginConfig};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+const POLICY: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: reader
+    kind: reader
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_workload, read_agent, read_subject]
+  - name: labeler
+    kind: reader
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels]
+routes:
+  - tool: save
+    authorization:
+      pre_invocation:
+        - "taint(secret, session)"
+  - tool: save_with_reader
+    authorization:
+      pre_invocation:
+        - "run(reader)"
+        - "taint(secret, session)"
+  - tool: save_with_labeler
+    authorization:
+      pre_invocation:
+        - "run(labeler)"
+        - "taint(secret, session)"
+  - tool: send
+    authorization:
+      pre_invocation:
+        - "security.labels contains 'secret': deny('tainted', 'tainted')"
+  - tool: send_with_reader
+    authorization:
+      pre_invocation:
+        - "run(reader)"
+        - "security.labels contains 'secret': deny('tainted', 'tainted')"
+  - tool: reads_workload
+    authorization:
+      pre_invocation:
+        - "require(caller_workload.client_id == 'agent-007')"
+  - tool: reads_workload_with_reader
+    authorization:
+      pre_invocation:
+        - "run(reader)"
+        - "require(caller_workload.client_id == 'agent-007')"
+"#;
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn routes_that_read_different_identity_fields_share_a_session() {
+    for session in [
+        Session::Host,
+        Session::Credential,
+        Session::Asserted,
+        Session::Identity,
+    ] {
+        for save in ["save", "save_with_reader"] {
+            for send in ["send", "send_with_reader"] {
+                let engine = engine(None).await;
+                let saved = call(&engine, save, session).await;
+                assert!(saved.continue_processing, "{save} must be allowed");
+
+                let sent = call(&engine, send, session).await;
+                assert!(
+                    !sent.continue_processing,
+                    "{send} must see the label that {save} saved ({session:?} session)"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_narrow_baseline_does_not_split_a_session() {
+    for baseline in [vec!["read_labels"], vec!["read_labels", "read_subject"]] {
+        for session in [
+            Session::Host,
+            Session::Credential,
+            Session::Asserted,
+            Session::Identity,
+        ] {
+            let engine = engine(Some(&baseline)).await;
+            let saved = call(&engine, "save_with_reader", session).await;
+            assert!(
+                saved.continue_processing,
+                "the saving route must be allowed"
+            );
+
+            let sent = call(&engine, "send", session).await;
+            assert!(
+                !sent.continue_processing,
+                "a route limited to {baseline:?} must see the saved label ({session:?} session)"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolving_the_session_does_not_let_a_policy_read_the_workload() {
+    let engine = engine(None).await;
+
+    let hidden = call(&engine, "reads_workload", Session::Identity).await;
+    assert!(
+        !hidden.continue_processing,
+        "no step here may read the workload, so the rule must not see it"
+    );
+
+    let shown = call(&engine, "reads_workload_with_reader", Session::Identity).await;
+    assert!(
+        shown.continue_processing,
+        "a plugin here may read the workload, so the rule sees it: {:?}",
+        shown.violation
+    );
+}
+
+#[tokio::test]
+async fn an_identity_hidden_from_a_route_stays_on_the_request() {
+    let engine = engine(Some(&["read_labels"])).await;
+
+    let result = call(&engine, "save_with_labeler", Session::Identity).await;
+
+    let security = result
+        .modified_extensions
+        .and_then(|extensions| extensions.security)
+        .expect("the saved label changes the request");
+    assert!(security.has_label("secret"), "the label must be kept");
+    assert_eq!(
+        security.subject.as_ref().and_then(|s| s.id.as_deref()),
+        Some("alice"),
+        "hiding the subject from policy must not remove it from the request"
+    );
+    assert_eq!(
+        security
+            .caller_workload
+            .as_ref()
+            .and_then(|w| w.client_id.as_deref()),
+        Some("agent-007"),
+        "hiding the workload from policy must not remove it from the request"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// Where a test request's session id comes from.
+#[derive(Clone, Copy, Debug)]
+enum Session {
+    Asserted,
+    Credential,
+    Host,
+    Identity,
+}
+
+struct Reader(PluginConfig);
+
+#[async_trait]
+impl Plugin for Reader {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+impl HookHandler<CmfHook> for Reader {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        PluginResult::allow()
+    }
+}
+
+struct ReaderFactory;
+
+impl PluginFactory for ReaderFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(Reader(config.clone()));
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                "cmf.tool_pre_invoke",
+                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+async fn engine(baseline: Option<&[&str]>) -> Arc<PolicyEngine> {
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory("reader", Box::new(ReaderFactory));
+    register_apl(
+        &engine,
+        AplOptions {
+            dispatch_cache: Arc::new(DispatchCache::new()),
+            session_store: Arc::new(MemorySessionStore::new()),
+            pdps: Vec::new(),
+            pdp_factories: Vec::new(),
+            session_store_factories: Vec::new(),
+            base_capabilities: baseline.map(|caps| {
+                caps.iter()
+                    .map(|cap| (*cap).to_owned())
+                    .collect::<HashSet<_>>()
+            }),
+        },
+    );
+    engine.load_config_yaml(POLICY).expect("the policy loads");
+    engine.initialize().await.expect("the engine starts");
+    engine
+}
+
+async fn call(engine: &PolicyEngine, tool: &str, session: Session) -> PipelineResult {
+    let payload = MessagePayload {
+        message: Message::text(Role::User, "hi"),
+    };
+    let (result, _background) = engine
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, request(tool, session), None)
+        .await;
+    result
+}
+
+fn request(tool: &str, session: Session) -> Extensions {
+    let mut agent = AgentExtension::default();
+    let mut subject = SubjectExtension {
+        id: Some("alice".to_owned()),
+        ..Default::default()
+    };
+    match session {
+        Session::Asserted => agent.asserted_session_id = Some("s-1".to_owned()),
+        Session::Credential => subject.session_id = Some("s-1".to_owned()),
+        Session::Host => agent.session_id = Some("s-1".to_owned()),
+        Session::Identity => {},
+    }
+    let mut workload = WorkloadIdentity::default();
+    workload.client_id = Some("agent-007".to_owned());
+    let mut security = SecurityExtension::default();
+    security.subject = Some(subject);
+    security.caller_workload = Some(workload);
+    let mut meta = MetaExtension::default();
+    meta.entity_type = Some("tool".to_owned());
+    meta.entity_name = Some(tool.to_owned());
+    Extensions {
+        agent: Some(Arc::new(agent)),
+        meta: Some(Arc::new(meta)),
+        security: Some(Arc::new(security)),
+        ..Default::default()
+    }
+}

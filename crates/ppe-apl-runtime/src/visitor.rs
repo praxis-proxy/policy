@@ -1909,6 +1909,12 @@ fn install_handler(
         );
     }
 
+    // Routes that may read different identity fields must still agree on the
+    // session key, or one misses the labels another saved. The handler hides
+    // these fields again once it has the key.
+    let policy_view = capabilities.clone();
+    capabilities.extend(["read_agent", "read_subject", "read_workload"].map(str::to_owned));
+
     let plugin_config = PluginConfig {
         name: format!(
             "apl::{}::{}::{}",
@@ -1941,6 +1947,7 @@ fn install_handler(
         Arc::clone(session_store),
         engine.clone(),
     )
+    .with_policy_view(policy_view)
     .with_attribute_tree(attribute_tree)
     .with_projection(Projection::for_entity(entity_type))
     .with_structured_args(entity_type == ENTITY_TOOL)

@@ -188,6 +188,31 @@ where
     /// without the session's existing taint would be deciding on a partial view.
     pub async fn for_request(
         engine: Arc<PolicyEngine>,
+        extensions: Extensions,
+        payload: H::Payload,
+        plan: Arc<RouteDispatchPlan>,
+        session_store: Arc<dyn SessionStore>,
+    ) -> Result<Self, SessionStoreError> {
+        let identified = extensions.clone();
+        Self::for_identified_request(
+            engine,
+            &identified,
+            extensions,
+            payload,
+            plan,
+            session_store,
+        )
+        .await
+    }
+
+    /// [`Self::for_request`], with the session resolved from `identified`, which
+    /// may hold identity fields that `extensions` hides from this route.
+    /// # Errors
+    ///
+    /// As [`Self::for_request`].
+    pub(crate) async fn for_identified_request(
+        engine: Arc<PolicyEngine>,
+        identified: &Extensions,
         mut extensions: Extensions,
         payload: H::Payload,
         plan: Arc<RouteDispatchPlan>,
@@ -202,7 +227,7 @@ where
             SessionStoreError::Backend("session id hashing failed".to_owned())
         };
         let resolved =
-            crate::session_resolver::resolve_session(&extensions).map_err(crypto_failed)?;
+            crate::session_resolver::resolve_session(identified).map_err(crypto_failed)?;
         // What audit may record: an opaque digest of the key and its tier.
         // The key itself stays inside this invoker.
         let resolved_session = match &resolved {
@@ -213,7 +238,7 @@ where
             None => None,
         };
         let session_owner = match &resolved {
-            Some((_key, source)) => crate::session_resolver::session_owner(&extensions, *source)
+            Some((_key, source)) => crate::session_resolver::session_owner(identified, *source)
                 .map_err(crypto_failed)?,
             None => None,
         };

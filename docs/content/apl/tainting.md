@@ -187,6 +187,10 @@ looked up itself (a signed token, the authorization server's answer, the
 operator's key directory), never from the request. Whoever controls that source
 decides session boundaries: a new login, or switching keys, starts a different
 session-scoped history.
+Which session a request belongs to does not depend on the route it takes or on
+what that route's plugins may read, so every route in a session sees the labels
+the others saved.
+
 A `subject` scope for taint that must survive a new session is tracked in
 [#217](https://github.com/praxis-proxy/policy/issues/217).
 

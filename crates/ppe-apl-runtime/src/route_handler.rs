@@ -32,6 +32,7 @@
 // the duration of the call. If the upgrade fails (engine has been
 // dropped) the call returns a configuration error.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -46,7 +47,7 @@ use praxis_policy_core::elicitation::STORE_UNAVAILABLE_CODE;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::executor::ErasedResultFields;
-use praxis_policy_core::extensions::Extensions;
+use praxis_policy_core::extensions::{Extensions, filter_extensions};
 use praxis_policy_core::hooks::PluginPayload;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
@@ -182,6 +183,9 @@ pub struct AplRouteHandler {
     /// The hook family this handler dispatches. Decides which payload
     /// `invoke` expects and which typed invoker a request builds.
     family: HookFamily,
+    /// The capabilities that decide which identity fields policy and plugins
+    /// see. `None` shows them everything the handler was given.
+    policy_view: Option<HashSet<String>>,
     /// Which content parts `args.*` / `result.*` read, from the route's
     /// entity type. Shared with the plugin invoker so a field stage's
     /// readback reads the same part.
@@ -235,6 +239,7 @@ impl AplRouteHandler {
             route,
             phase,
             family,
+            policy_view: None,
             projection: Projection::default(),
             plugin_registry,
             dispatch_cache,
@@ -245,6 +250,13 @@ impl AplRouteHandler {
             structured_args: false,
             structured_input: false,
         }
+    }
+
+    /// Limit the identity fields that policy and plugins see to what `view` may
+    /// read. The session key still covers all of them.
+    pub(crate) fn with_policy_view(mut self, view: HashSet<String>) -> Self {
+        self.policy_view = Some(view);
+        self
     }
 
     /// Hand PDPs the pre-pipeline call arguments as structured JSON. The
@@ -396,8 +408,19 @@ impl AplRouteHandler {
         // distinguished violation rather than proceeding as if the
         // session carried no taint. Sessionless traffic never reaches
         // the store, so this only denies session-bearing requests.
-        let invoker = match HookPluginInvoker::<H>::for_request(
+        let identified = extensions;
+        let shown = self.policy_view.as_ref().map(|view| {
+            let narrowed = filter_extensions(identified, view);
+            Extensions {
+                agent: narrowed.agent,
+                security: narrowed.security,
+                ..identified.clone()
+            }
+        });
+        let extensions = shown.as_ref().unwrap_or(identified);
+        let invoker = match HookPluginInvoker::<H>::for_identified_request(
             Arc::clone(&engine),
+            identified,
             extensions.clone(),
             typed_payload.clone(),
             plan,
