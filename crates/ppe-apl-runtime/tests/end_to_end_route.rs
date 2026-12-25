@@ -244,7 +244,7 @@ route:
 
     let mgr = manager_with("scope-gate", Box::new(AllowPluginFactory)).await;
     let cfg = compile_test_policy("get_weather", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
     let invoker = Arc::new(
@@ -296,7 +296,7 @@ route:
 
     let mgr = manager_with("scope-gate", Box::new(DenyPluginFactory)).await;
     let cfg = compile_test_policy("get_weather", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
     let invoker = Arc::new(
@@ -424,7 +424,7 @@ route:
 
     let mgr = tainting_manager().await;
     let cfg = compile_test_policy("classify", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
 
@@ -510,7 +510,7 @@ route:
       - "run(tagger)"
 "#;
     let cfg = compile_test_policy("classify", yaml).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let plan = DispatchCache::new()
         .get_or_build(route, &cfg.plugins, &mgr)
         .await;
@@ -579,7 +579,7 @@ route:
 
     let mgr = manager_with("noop", Box::new(AllowPluginFactory)).await;
     let cfg = compile_test_policy("classify", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let plan = DispatchCache::new()
         .get_or_build(route, &cfg.plugins, &mgr)
         .await;

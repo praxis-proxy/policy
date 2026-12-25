@@ -127,6 +127,31 @@ mod tests {
     const POLICY: &str = "engine_settings:\n  dispatch: policy\nroutes:\n  - tool: pay\n";
 
     #[test]
+    fn a_plugin_removed_during_a_load_leaves_earlier_loads_once_it_is_published() {
+        let engine = loaded(HOOKS);
+        register(&engine, "base");
+        let earlier = engine.loaded_plugins();
+        let has_base = move || earlier.current().registry().get("base").is_some();
+        let during = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&during);
+        let check = has_base.clone();
+        engine.register_visitor(visitor(move |engine| {
+            engine.unregister("base");
+            *seen.lock().unwrap() = Some(check());
+            Ok(())
+        }));
+
+        engine.load_config_yaml(HOOKS).expect("it loads");
+
+        assert_eq!(
+            *during.lock().unwrap(),
+            Some(true),
+            "a load that is not published yet changes nothing for running requests"
+        );
+        assert!(!has_base());
+    }
+
+    #[test]
     fn only_the_loading_thread_sees_a_config_before_its_walk_ends() {
         let engine = loaded(HOOKS);
         let seen = Arc::new(Mutex::new(None));

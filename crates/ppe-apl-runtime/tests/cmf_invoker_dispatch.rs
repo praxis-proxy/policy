@@ -1626,7 +1626,7 @@ async fn a_step_whose_plugin_serves_another_context_denies_with_the_remedy() {
         let mgr = build_manager("tool-gate", Box::new(AllowPluginFactory)).await;
         let cfg = compile_test_policy("get_weather", &yaml).expect("compile_test_policy");
         let plan = DispatchCache::new()
-            .get_or_build(&cfg.route, &cfg.plugins, &mgr)
+            .get_or_build(&Arc::new(cfg.route.clone()), &cfg.plugins, &mgr)
             .await;
         let extensions = Extensions {
             meta: Some(Arc::new(MetaExtension {

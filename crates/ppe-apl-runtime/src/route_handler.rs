@@ -51,6 +51,7 @@ use praxis_policy_core::extensions::{Extensions, filter_extensions};
 use praxis_policy_core::hooks::PluginPayload;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
+use praxis_policy_core::loaded_plugins::LoadedPlugins;
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::registry::AnyHookHandler;
 
@@ -197,6 +198,9 @@ pub struct AplRouteHandler {
     /// dispatch into them by-name. `Weak` avoids the
     /// engine↔snapshot↔annotation↔handler cycle.
     engine: Weak<PolicyEngine>,
+    /// The plugins of the configuration that installed this handler. `None`
+    /// uses those of the configuration in force.
+    plugins: Option<LoadedPlugins>,
     /// PDP resolver. APL routes that don't use `pdp(...)` steps never
     /// touch this. Default is an empty [`PdpRouter`] — any `pdp(...)`
     /// step against an unregistered dialect returns
@@ -245,6 +249,7 @@ impl AplRouteHandler {
             dispatch_cache,
             session_store,
             engine,
+            plugins: None,
             pdp: Arc::new(PdpRouter::new()),
             attribute_tree: Arc::new(praxis_policy_apl_core::AttributeTree::empty()),
             structured_args: false,
@@ -256,6 +261,13 @@ impl AplRouteHandler {
     /// read. The session key still covers all of them.
     pub(crate) fn with_policy_view(mut self, view: HashSet<String>) -> Self {
         self.policy_view = Some(view);
+        self
+    }
+
+    /// Run only `plugins`, also for a request that is still running when another
+    /// configuration is loaded.
+    pub(crate) fn with_plugins(mut self, plugins: LoadedPlugins) -> Self {
+        self.plugins = Some(plugins);
         self
     }
 
@@ -383,12 +395,13 @@ impl AplRouteHandler {
             })
         })?;
 
-        // Build (or reuse) the dispatch plan for this route. Cache keyed
-        // by `(route_key, engine.config_generation())` — if the engine
-        // has reloaded since the last invoke, the next lookup rebuilds.
+        let plugins = self
+            .plugins
+            .clone()
+            .unwrap_or_else(|| engine.loaded_plugins());
         let plan = self
             .dispatch_cache
-            .get_or_build(&self.route, &self.plugin_registry, &engine)
+            .get_or_build_from(&self.route, &self.plugin_registry, &engine, &plugins)
             .await;
 
         // The invoker carries the request-scoped payload + extensions

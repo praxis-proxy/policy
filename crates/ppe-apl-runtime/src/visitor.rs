@@ -1375,10 +1375,8 @@ impl AplConfigVisitor {
         let route_response = response_subblock(yaml, &format!("routes.{entity_type}"));
 
         for (idx, entity_name) in entity_names.iter().enumerate() {
-            // route_key is what `DispatchCache` keys on, so it must
-            // disambiguate scoped vs unscoped routes for the same
-            // entity — otherwise two same-named annotations share one
-            // cached plan and the second's overrides leak into the first.
+            // Names the route in logs and errors, so it tells a scoped route
+            // from an unscoped one for the same entity.
             let route_key = match (&scope, slot) {
                 // Apart from an explicit `<entity>: "*"` route's key.
                 (_, InstallSlot::CatchAll { .. }) => format!("{entity_type} catch-all"),
@@ -1945,6 +1943,7 @@ fn install_handler(
         Arc::clone(session_store),
         engine.clone(),
     )
+    .with_plugins(mgr.loaded_plugins())
     .with_policy_view(policy_view)
     .with_attribute_tree(attribute_tree)
     .with_projection(Projection::for_entity(entity_type))

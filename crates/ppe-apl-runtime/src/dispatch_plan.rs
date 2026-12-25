@@ -12,7 +12,7 @@
 // per call wastes work and lets praxis-policy-core's parallel routing model
 // (entity-based conditions) override APL's intent.
 //
-// Building once per `(route_key, snapshot_generation)` and caching turns
+// Building once per installed route and plugin lineup, and caching, turns
 // dispatch into: cache lookup → pick handler by invocation context →
 // call `engine.invoke_entries::<CmfHook>(&[entry], ...)`.
 //
@@ -37,7 +37,7 @@
 // form alongside the flat hook list.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use tokio::sync::OnceCell;
 
@@ -45,6 +45,7 @@ use praxis_policy_core::delegation::HOOK_TOKEN_DELEGATE;
 use praxis_policy_core::elicitation::HOOK_ELICIT;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::hooks::{HookMetadata, HookPhase, lookup_hook_metadata};
+use praxis_policy_core::loaded_plugins::{LoadedPlugins, PluginLineup};
 use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
 use praxis_policy_core::plugin::OnError;
 use praxis_policy_core::registry::HookEntry;
@@ -118,8 +119,7 @@ impl RoutePluginEntry {
     }
 }
 
-/// A route's resolved plugin lineup. One per `(route_key, generation)`
-/// in the cache.
+/// A route's resolved plugin lineup.
 ///
 /// `plugins` holds entries for CMF-family dispatch (policy steps,
 /// pipe-chain stages). `delegation_entries` holds entries for the
@@ -160,11 +160,21 @@ impl RouteDispatchPlan {
         registry: &PluginRegistry,
         engine: &PolicyEngine,
     ) -> Self {
+        Self::build_from(route, registry, engine, &engine.loaded_plugins().current()).await
+    }
+
+    /// Like [`Self::build`], for the plugins in `lineup`.
+    async fn build_from(
+        route: &CompiledRoute,
+        registry: &PluginRegistry,
+        engine: &PolicyEngine,
+        lineup: &PluginLineup,
+    ) -> Self {
         let mut plan = Self::default();
         let mut resolved_entries: HashMap<String, Vec<(String, HookEntry)>> = HashMap::new();
         for name in collect_plugin_names(route) {
             let Some(entries) =
-                build_effective_plugin_entries(&name, route, registry, engine).await
+                build_effective_plugin_entries(&name, route, registry, engine, lineup).await
             else {
                 continue;
             };
@@ -197,7 +207,7 @@ impl RouteDispatchPlan {
         for name in collect_delegate_plugin_names(route) {
             let capabilities = capabilities_override(route, &name);
             let entries = engine
-                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .build_override_entries_from(lineup, &name, None, capabilities.as_ref(), None)
                 .await;
             // Pick the first token.delegate entry. Per delegation-hooks
             // spec, plugins typically register one handler under the
@@ -225,7 +235,7 @@ impl RouteDispatchPlan {
         for name in collect_elicit_plugin_names(route) {
             let capabilities = capabilities_override(route, &name);
             let entries = engine
-                .build_override_entries(&name, None, capabilities.as_ref(), None)
+                .build_override_entries_from(lineup, &name, None, capabilities.as_ref(), None)
                 .await;
             let elicit_entry = entries
                 .into_iter()
@@ -248,7 +258,7 @@ impl RouteDispatchPlan {
                 entries
             } else {
                 let Some(entries) =
-                    build_effective_plugin_entries(&name, route, registry, engine).await
+                    build_effective_plugin_entries(&name, route, registry, engine, lineup).await
                 else {
                     continue;
                 };
@@ -305,6 +315,7 @@ async fn build_effective_plugin_entries(
     route: &CompiledRoute,
     registry: &PluginRegistry,
     engine: &PolicyEngine,
+    lineup: &PluginLineup,
 ) -> Option<Vec<(String, HookEntry)>> {
     if !registry.contains_key(name) {
         tracing::warn!(
@@ -323,7 +334,8 @@ async fn build_effective_plugin_entries(
         .and_then(parse_on_error);
 
     let entries = engine
-        .build_override_entries(
+        .build_override_entries_from(
+            lineup,
             name,
             config_override,
             capabilities.as_ref(),
@@ -1166,14 +1178,14 @@ pub(crate) fn route_capability_union(
 /// across all `CmfPluginInvoker::for_request` calls so plans built for
 /// one request can be reused by the next.
 ///
-/// Cache key is the APL `route_key`. Entries pair with the praxis-policy-core
-/// snapshot generation observed at build time; a mismatch on lookup
-/// triggers eviction and rebuild. v0 keys on `route_key` only —
-/// entity-aware caching (`entity_type/entity_name` from `MetaExtension`)
-/// is a follow-up when per-tenant lineup variation lands.
+/// A plan carries the capabilities and settings its route gives each plugin,
+/// so it is kept for one compiled route and never found by name: two routes
+/// can share a `route_key`, and two engines a cache. A plan is built again
+/// once the engine replaces the [`PluginLineup`] it was built from.
 #[derive(Default)]
 pub struct DispatchCache {
-    inner: RwLock<HashMap<String, CachedDispatchPlan>>,
+    /// Keyed by the address of the compiled route, which each entry pins.
+    inner: RwLock<HashMap<usize, CachedDispatchPlan>>,
 }
 
 impl DispatchCache {
@@ -1182,19 +1194,32 @@ impl DispatchCache {
         Self::default()
     }
 
-    /// Return the shared plan for this route and configuration generation.
+    /// Return the shared plan for this route and the plugins `engine` now has.
     /// Concurrent first requests share initialization, including any stateful
     /// plugin instances created for route configuration overrides.
     pub async fn get_or_build(
         &self,
-        route: &CompiledRoute,
+        route: &Arc<CompiledRoute>,
         registry: &PluginRegistry,
         engine: &PolicyEngine,
     ) -> Arc<RouteDispatchPlan> {
-        let cell = self.plan_cell(&route.route_key, engine, engine.config_generation());
+        self.get_or_build_from(route, registry, engine, &engine.loaded_plugins())
+            .await
+    }
+
+    /// Like [`Self::get_or_build`], for a route whose configuration may no
+    /// longer be the one in force.
+    pub(crate) async fn get_or_build_from(
+        &self,
+        route: &Arc<CompiledRoute>,
+        registry: &PluginRegistry,
+        engine: &PolicyEngine,
+        plugins: &LoadedPlugins,
+    ) -> Arc<RouteDispatchPlan> {
+        let (lineup, plan) = self.plan_cell(route, plugins, plugins.current());
         Arc::clone(
-            cell.get_or_init(|| async {
-                Arc::new(RouteDispatchPlan::build(route, registry, engine).await)
+            plan.get_or_init(|| async {
+                Arc::new(RouteDispatchPlan::build_from(route, registry, engine, &lineup).await)
             })
             .await,
         )
@@ -1202,47 +1227,69 @@ impl DispatchCache {
 
     fn plan_cell(
         &self,
-        route_key: &str,
-        engine: &PolicyEngine,
-        current_gen: u64,
-    ) -> Arc<OnceCell<Arc<RouteDispatchPlan>>> {
+        route: &Arc<CompiledRoute>,
+        plugins: &LoadedPlugins,
+        seen: Arc<PluginLineup>,
+    ) -> (Arc<PluginLineup>, PlanCell) {
+        let key = Arc::as_ptr(route).addr();
         let cached = {
             let r = self
                 .inner
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            r.get(route_key)
-                .filter(|entry| entry.generation == current_gen)
+            r.get(&key)
+                .filter(|entry| entry.is_built_from(&seen))
                 .map(|entry| Arc::clone(&entry.plan))
         };
-        cached.unwrap_or_else(|| {
-            let mut w = self
-                .inner
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A request may have observed an older generation before another
-            // request installed a newer cell. Never evict that newer state.
-            let current_gen = engine.config_generation();
-            let entry = w
-                .entry(route_key.to_owned())
-                .or_insert_with(|| CachedDispatchPlan {
-                    generation: current_gen,
-                    plan: Arc::new(OnceCell::new()),
-                });
-            if entry.generation != current_gen {
-                *entry = CachedDispatchPlan {
-                    generation: current_gen,
-                    plan: Arc::new(OnceCell::new()),
-                };
-            }
-            Arc::clone(&entry.plan)
-        })
+        if let Some(plan) = cached {
+            return (seen, plan);
+        }
+
+        let mut w = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A request may have observed an older lineup before another request
+        // installed a newer cell. Never evict that newer state.
+        let current = plugins.current();
+        let mut retired: Vec<_> = w
+            .extract_if(|_, entry| entry.route.strong_count() == 0)
+            .collect();
+        if w.get(&key)
+            .is_some_and(|entry| !entry.is_built_from(&current))
+        {
+            retired.extend(w.remove_entry(&key));
+        }
+        let entry = w.entry(key).or_insert_with(|| CachedDispatchPlan {
+            route: Arc::downgrade(route),
+            lineup: Arc::downgrade(&current),
+            plan: Arc::default(),
+        });
+        let plan = Arc::clone(&entry.plan);
+        drop(w);
+        // After the lock: a plan can hold the last reference to a plugin, whose
+        // `Drop` is host code and may dispatch through this cache.
+        drop(retired);
+        (current, plan)
     }
 }
 
+type PlanCell = Arc<OnceCell<Arc<RouteDispatchPlan>>>;
+
 struct CachedDispatchPlan {
-    generation: u64,
-    plan: Arc<OnceCell<Arc<RouteDispatchPlan>>>,
+    /// Keeps the address from being given to another route while this entry
+    /// exists.
+    route: Weak<CompiledRoute>,
+    /// Weak, so that a route no request reaches does not keep plugins it never
+    /// used alive after they are unregistered.
+    lineup: Weak<PluginLineup>,
+    plan: PlanCell,
+}
+
+impl CachedDispatchPlan {
+    fn is_built_from(&self, lineup: &Arc<PluginLineup>) -> bool {
+        std::ptr::eq(self.lineup.as_ptr(), Arc::as_ptr(lineup))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1264,21 +1311,18 @@ mod cache_tests {
     use praxis_policy_apl_core::step::{ElicitKind, ElicitStep, FetchStep, PdpCall, PdpDialect};
 
     #[tokio::test]
-    async fn stale_generation_reuses_the_newer_initialized_plan() {
+    async fn a_request_that_saw_an_older_lineup_reuses_the_newer_plan() {
         let engine = PolicyEngine::default();
         let cache = DispatchCache::new();
-        let route = CompiledRoute {
-            route_key: "http:/toys".to_owned(),
-            ..Default::default()
-        };
+        let route = Arc::new(CompiledRoute::new("http:/toys"));
         let registry = PluginRegistry::new();
-        let stale_generation = engine.config_generation();
+        let stale = engine.loaded_plugins().current();
 
-        engine.remove_route_annotation("http", "/toys", None, "http.request");
-        assert!(engine.config_generation() > stale_generation);
+        engine.remove_route_annotation("tool", "unused", None, "cmf.tool_pre_invoke");
+        let plugins = engine.loaded_plugins();
         let installed = cache.get_or_build(&route, &registry, &engine).await;
 
-        let resumed = cache.plan_cell(&route.route_key, &engine, stale_generation);
+        let (_, resumed) = cache.plan_cell(&route, &plugins, stale);
         assert!(
             resumed
                 .get()
@@ -1288,8 +1332,38 @@ mod cache_tests {
         let subsequent = cache.get_or_build(&route, &registry, &engine).await;
         assert!(
             Arc::ptr_eq(&installed, &subsequent),
-            "the stale request must not evict the current generation's plan"
+            "the stale request must not evict the current plan"
         );
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_dropped_once_its_route_is_gone() {
+        let engine = PolicyEngine::default();
+        let cache = DispatchCache::new();
+        let registry = PluginRegistry::new();
+        let replaced = Arc::new(CompiledRoute::new("tool:pay"));
+        let plan = Arc::downgrade(&cache.get_or_build(&replaced, &registry, &engine).await);
+        drop(replaced);
+
+        let route = Arc::new(CompiledRoute::new("tool:pay"));
+        cache.get_or_build(&route, &registry, &engine).await;
+
+        assert!(plan.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cached_plan_does_not_keep_the_plugins_registered_when_it_was_built() {
+        let engine = PolicyEngine::default();
+        let cache = DispatchCache::new();
+        let route = Arc::new(CompiledRoute::new("tool:idle"));
+        cache
+            .get_or_build(&route, &PluginRegistry::new(), &engine)
+            .await;
+        let lineup = Arc::downgrade(&engine.loaded_plugins().current());
+
+        engine.remove_route_annotation("tool", "unused", None, "cmf.tool_pre_invoke");
+
+        assert!(lineup.upgrade().is_none());
     }
 
     #[test]

@@ -43,6 +43,7 @@ use crate::hooks::adapter::TypedHandlerAdapter;
 use crate::hooks::payload::{Extensions, PluginPayload};
 use crate::hooks::trait_def::{HookHandler, HookTypeDef, PluginResult};
 use crate::http_path;
+use crate::loaded_plugins::{LoadedPlugins, PluginLineup};
 use crate::plugin::{Plugin, PluginConfig};
 use crate::registry::{AnyHookHandler, PluginRef, PluginRegistry};
 
@@ -1202,7 +1203,11 @@ struct CachedRoute {
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
     /// Plugin registry — stores `PluginRefs` and hook-to-handler mappings.
-    registry: PluginRegistry,
+    registry: Arc<PluginRegistry>,
+
+    /// The same plugins, for the route handlers this load installed. Shared by
+    /// every snapshot of one load, and replaced by the next load.
+    loaded_plugins: LoadedPlugins,
 
     /// Executor — stateless 5-phase pipeline engine.
     executor: Executor,
@@ -1326,6 +1331,12 @@ impl RuntimeSnapshot {
         let value = secrets.values.get(name)?;
         let provider = secrets.providers.get(&value.provider)?;
         Some((provider.kind.as_str(), value.reference.as_str()))
+    }
+
+    /// Have the routes of this load resolve their plugins again, from this
+    /// snapshot's registry.
+    fn refresh_loaded_plugins(&self) {
+        self.loaded_plugins.update(Arc::clone(&self.registry));
     }
 
     /// Whether a configured structural list requires dispatch at `hook_name`.
@@ -2169,7 +2180,7 @@ fn register_instances_into(
 /// the route-cache cap from `engine_settings` so both registration paths
 /// agree on field-by-field translation.
 fn snapshot_from_config(
-    registry: PluginRegistry,
+    registry: Arc<PluginRegistry>,
     policy_config: PolicyConfig,
     prev: Option<&RuntimeSnapshot>,
     content_key: Option<crate::hooks::payload::ContentKey>,
@@ -2279,6 +2290,11 @@ fn snapshot_from_config(
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
     RuntimeSnapshot {
+        loaded_plugins: LoadedPlugins::new(
+            Arc::clone(&registry),
+            factory_context.clone(),
+            prev.map(|snapshot| &snapshot.loaded_plugins),
+        ),
         registry,
         executor,
         factory_context: factory_context.clone(),
@@ -2390,8 +2406,14 @@ impl PolicyEngine {
     /// Create a new `PolicyEngine` with the given configuration.
     pub fn new(config: PolicyEngineConfig) -> Self {
         let cache_hasher = hashbrown::DefaultHashBuilder::default();
+        let registry = Arc::new(PluginRegistry::new());
         let snapshot = RuntimeSnapshot {
-            registry: PluginRegistry::new(),
+            loaded_plugins: LoadedPlugins::new(
+                Arc::clone(&registry),
+                crate::factory::FactoryContext::default(),
+                None,
+            ),
+            registry,
             executor: Executor::new(config.executor),
             factory_context: crate::factory::FactoryContext::default(),
             policy_config: None,
@@ -2575,6 +2597,7 @@ impl PolicyEngine {
         if let Some(staged) = StagedRuntime::of(self) {
             let mut next = (*staged.load()).clone();
             let result = f(&mut next);
+            next.refresh_loaded_plugins();
             staged.store(next);
             return result;
         }
@@ -2582,6 +2605,8 @@ impl PolicyEngine {
         let current = self.runtime.load_full();
         let mut next = (*current).clone();
         let result = f(&mut next);
+        next.refresh_loaded_plugins();
+        next.loaded_plugins.retire_unregistered();
         next.generation += 1;
         self.runtime.store(Arc::new(next));
         // Release ordering pairs with the Acquire load in
@@ -2610,6 +2635,7 @@ impl PolicyEngine {
             let mut next = (*staged.load()).clone();
             let result = f(&mut next);
             if result.is_ok() {
+                next.refresh_loaded_plugins();
                 staged.store(next);
             }
             return result;
@@ -2619,6 +2645,7 @@ impl PolicyEngine {
         let mut next = (*current).clone();
         let result = f(&mut next);
         if result.is_ok() {
+            next.refresh_loaded_plugins();
             next.generation += 1;
             self.runtime.store(Arc::new(next));
             // Same Release-ordered bump as mutate_runtime — only on Ok, since
@@ -2636,10 +2663,9 @@ impl PolicyEngine {
     }
 
     /// Monotonic counter that increments on every runtime snapshot swap
-    /// (registry mutation, config (re)load). External orchestrators
-    /// (e.g. praxis-policy-apl-runtime's dispatch-plan cache) pair their cached values
-    /// with the generation seen at build time; a mismatch on lookup
-    /// signals "evict + rebuild." `Acquire` pairs with the `Release`
+    /// (registry mutation, config (re)load). External orchestrators pair their
+    /// cached values with the generation seen at build time; a mismatch on
+    /// lookup signals "evict + rebuild." `Acquire` pairs with the `Release`
     /// `fetch_add` in `mutate_runtime` / `try_mutate_runtime` so observing
     /// a higher generation guarantees visibility of the new snapshot.
     pub fn config_generation(&self) -> u64 {
@@ -3031,10 +3057,10 @@ impl PolicyEngine {
         } else {
             content_key_for(&load.policy_config, None)?
         };
-        let mut registry = current.registry.clone();
+        let mut registry = PluginRegistry::clone(&current.registry);
         register_instances_into(&mut registry, &load.policy_config.plugins, &load.instances)?;
         Ok(snapshot_from_config(
-            registry,
+            Arc::new(registry),
             load.policy_config.clone(),
             Some(current),
             content_key,
@@ -3048,6 +3074,7 @@ impl PolicyEngine {
     /// Publish a loaded snapshot over `current`. The caller holds the writer.
     fn publish_load(&self, current: &RuntimeSnapshot, mut snapshot: RuntimeSnapshot) {
         snapshot.generation = current.generation + 1;
+        snapshot.loaded_plugins.retire_unregistered();
         self.runtime.store(Arc::new(snapshot));
         // Same Release-ordered bump as mutate_runtime.
         self.generation.fetch_add(1, Ordering::Release);
@@ -3516,7 +3543,7 @@ impl PolicyEngine {
         let content_key = content_key_for(&policy_config, None)?;
 
         engine.runtime.store(Arc::new(snapshot_from_config(
-            new_registry,
+            Arc::new(new_registry),
             policy_config,
             None,
             content_key,
@@ -3567,7 +3594,7 @@ impl PolicyEngine {
         let handler: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<H, P>::new(Arc::clone(&plugin)));
         self.try_mutate_runtime(|snap| {
-            snap.registry
+            Arc::make_mut(&mut snap.registry)
                 .register::<H>(plugin, config, handler)
                 .map_err(|msg| Box::new(PluginError::Config { message: msg }))?;
             reattach_audit_handlers(snap);
@@ -3609,7 +3636,7 @@ impl PolicyEngine {
         let handler: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<H, P>::new(Arc::clone(&plugin)));
         self.try_mutate_runtime(|snap| {
-            snap.registry
+            Arc::make_mut(&mut snap.registry)
                 .register_for_names::<H>(plugin, config, handler, names)
                 .map_err(|msg| Box::new(PluginError::Config { message: msg }))?;
             reattach_audit_handlers(snap);
@@ -3636,7 +3663,7 @@ impl PolicyEngine {
         handler: Arc<dyn AnyHookHandler>,
     ) -> Result<(), Box<PluginError>> {
         self.try_mutate_runtime(|snap| {
-            snap.registry
+            Arc::make_mut(&mut snap.registry)
                 .register::<H>(plugin, config, handler)
                 .map_err(|msg| Box::new(PluginError::Config { message: msg }))?;
             reattach_audit_handlers(snap);
@@ -4294,7 +4321,7 @@ impl PolicyEngine {
 
         // A route cache entry outlives this call, and a later `initialize()`
         // re-initializes only the registered instances. Both caches rebuild.
-        self.mutate_runtime(|_| ());
+        self.mutate_runtime(|snap| snap.loaded_plugins.replace_earlier_lineups());
         self.clear_routing_cache();
 
         {
@@ -4978,6 +5005,12 @@ impl PolicyEngine {
             context_table,
         )
         .await
+    }
+
+    /// The plugins of the configuration in force. A config visitor gets those
+    /// of the configuration it is helping to load.
+    pub fn loaded_plugins(&self) -> LoadedPlugins {
+        self.load_runtime().loaded_plugins.clone()
     }
 
     /// Find every (`hook_name`, `HookEntry`) pair belonging to the named
@@ -6564,8 +6597,27 @@ impl PolicyEngine {
         capabilities_override: Option<&std::collections::HashSet<String>>,
         on_error_override: Option<crate::plugin::OnError>,
     ) -> Vec<(String, crate::registry::HookEntry)> {
-        let snapshot = self.load_runtime();
-        let base_entries = snapshot.registry.entries_for_plugin(plugin_name);
+        self.build_override_entries_from(
+            &self.loaded_plugins().current(),
+            plugin_name,
+            config_override,
+            capabilities_override,
+            on_error_override,
+        )
+        .await
+    }
+
+    /// Like [`Self::build_override_entries`], for a plugin in `lineup` rather
+    /// than the one now registered under that name.
+    pub async fn build_override_entries_from(
+        &self,
+        lineup: &PluginLineup,
+        plugin_name: &str,
+        config_override: Option<&serde_yaml::Value>,
+        capabilities_override: Option<&std::collections::HashSet<String>>,
+        on_error_override: Option<crate::plugin::OnError>,
+    ) -> Vec<(String, crate::registry::HookEntry)> {
+        let base_entries = lineup.registry().entries_for_plugin(plugin_name);
         if base_entries.is_empty() {
             return Vec::new();
         }
@@ -6653,8 +6705,8 @@ impl PolicyEngine {
             }
         };
         let instance = {
-            let scoped = snapshot
-                .factory_context
+            let scoped = lineup
+                .factory_context()
                 .for_plugin(factory.needs_session_store_context(&merged_config));
             match factory.create_with(&merged_config, &scoped) {
                 Ok(i) => i,
@@ -6977,7 +7029,7 @@ impl PolicyEngine {
     /// Unregister a plugin by name.
     pub fn unregister(&self, name: &str) -> Option<Arc<PluginRef>> {
         let removed = self.mutate_runtime(|snap| {
-            let removed = snap.registry.unregister(name);
+            let removed = Arc::make_mut(&mut snap.registry).unregister(name);
             reattach_audit_handlers(snap);
             removed
         });
