@@ -485,7 +485,8 @@ impl CapacityRefusals {
 ///
 /// A host that runs several engines on one policy gives them all the same
 /// factory, in [`crate::AplOptions::session_store_factories`], so that a label
-/// saved by one is seen by the others.
+/// saved by one is seen by the others. Give those stores the same limits,
+/// because the shortest `ttl_seconds` expires sessions for all of them.
 #[derive(Default)]
 pub struct MemorySessionStoreFactory {
     state: Arc<RwLock<MemoryState>>,
