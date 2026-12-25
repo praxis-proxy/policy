@@ -12,7 +12,7 @@
 // raw `serde_yaml::Value`), lets visitors validate the document, runs its own
 // plugin instantiation, then walks each visitor in registration order:
 //
-//   0. `validate_before_load` — before the new runtime snapshot is published
+//   0. `validate_before_load` — before any plugin is built
 //   1. `visit_plugins`       — once per visitor, immediately after
 //                              praxis-policy-core's own plugin instantiation,
 //                              receiving the parsed `&[PluginConfig]`
@@ -45,7 +45,8 @@
 // single-visitor deployments (the common case) this is identical to
 // any other ordering; for multi-visitor it gives each visitor a
 // consistent view of its own internal state. Visitor methods are
-// invoked synchronously — no async runtime needed at load time.
+// invoked synchronously — no async runtime needed at load time. The new
+// runtime snapshot is published after the last one returns.
 
 use std::sync::Arc;
 
@@ -64,6 +65,13 @@ pub type VisitorError = Box<dyn std::error::Error + Send + Sync>;
 ///
 /// All methods have default no-op implementations — a visitor only
 /// overrides the sections it cares about.
+///
+/// The engine a method receives shows the configuration being loaded, and what
+/// a visitor installs on it takes effect when the whole load succeeds. This
+/// holds only for calls made on the thread that runs the visitor: any other
+/// thread still sees the configuration in force, and a change it makes to the
+/// engine fails the load. A visitor that keeps state of its own must also
+/// expect a load to fail after it was visited.
 pub trait ConfigVisitor: Send + Sync {
     /// Stable identifier for diagnostics — included in error contexts
     /// if a visitor method returns Err. Convention: short kebab-case naming
@@ -93,7 +101,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects this section. The
-    /// error aborts the config load, and earlier sections are not rolled back.
+    /// error aborts the config load, and the engine keeps the configuration it
+    /// had.
     fn visit_plugins(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -107,7 +116,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects this section. The
-    /// error aborts the config load, and earlier sections are not rolled back.
+    /// error aborts the config load, and the engine keeps the configuration it
+    /// had.
     fn visit_global(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -122,7 +132,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects this section. The
-    /// error aborts the config load, and earlier sections are not rolled back.
+    /// error aborts the config load, and the engine keeps the configuration it
+    /// had.
     fn visit_default(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -138,7 +149,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects this section. The
-    /// error aborts the config load, and earlier sections are not rolled back.
+    /// error aborts the config load, and the engine keeps the configuration it
+    /// had.
     fn visit_policy_bundle(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -159,7 +171,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects this section. The
-    /// error aborts the config load, and earlier sections are not rolled back.
+    /// error aborts the config load, and the engine keeps the configuration it
+    /// had.
     fn visit_route(
         &self,
         _mgr: &Arc<PolicyEngine>,
@@ -181,8 +194,8 @@ pub trait ConfigVisitor: Send + Sync {
     /// # Errors
     ///
     /// Returns `VisitorError` when the implementor rejects the config as a
-    /// whole. The error aborts the config load, and earlier sections are not
-    /// rolled back.
+    /// whole. The error aborts the config load, and the engine keeps the
+    /// configuration it had.
     fn visit_complete(&self, _mgr: &Arc<PolicyEngine>) -> Result<(), VisitorError> {
         Ok(())
     }

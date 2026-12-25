@@ -49,6 +49,8 @@ pub mod audit;
 pub mod cmf;
 /// YAML configuration parsing for plugins, routes, and policies.
 pub mod config;
+/// The configuration a load is still building, kept from every request.
+mod config_staging;
 /// Per-plugin state carried across hook invocations.
 pub mod context;
 /// The sealed plan for a routed provider credential, and binding it.

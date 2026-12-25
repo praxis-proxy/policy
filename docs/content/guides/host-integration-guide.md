@@ -10,10 +10,11 @@ Resource and prompt response inspection requires the adapter work in
 
 [praxis#1583]: https://github.com/praxis-proxy/praxis/pull/1583
 
-If configuration loading fails, stop using that engine. `load_config_yaml`
-does not roll back partial loads. Hosts that must retain the current policy
-on failure should build and validate a replacement engine before switching
-traffic to it.
+`load_config_yaml` replaces the policy in one step. Requests meet the current
+policy until the new one is complete, and a load that fails leaves the current
+policy in place. An engine whose first load fails has no policy, so do not send
+it traffic. Do not register plugins from another thread during a load: the load
+then fails and has to be retried.
 
 ## Message inputs
 

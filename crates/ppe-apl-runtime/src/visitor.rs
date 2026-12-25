@@ -1507,10 +1507,8 @@ impl AplConfigVisitor {
             // during the config walk, rather than in
             // `RouteDispatchPlan::build`, which a route reaches only on
             // its first request — the route nobody has called yet is
-            // precisely the one this is for. `load_config` has already
-            // installed the policy config on the engine snapshot by the
-            // time visitors run, so the identity lookup sees the config
-            // being loaded.
+            // precisely the one this is for. On this thread the engine shows
+            // the config being loaded, so the identity lookup reads that one.
             crate::dispatch_plan::warn_if_delegating_without_identity(
                 &effective,
                 entity_type,

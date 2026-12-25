@@ -33,6 +33,7 @@ use tracing::{error, info, trace, warn};
 
 use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL, ENTITY_RESOURCE};
 use crate::config::{self, PolicyConfig, config_error};
+use crate::config_staging::{StagedRuntime, UNPUBLISHED_GENERATION, with_staged};
 use crate::context::PluginContextTable;
 use crate::error::PluginError;
 use crate::executor::{BackgroundTasks, Executor, ExecutorConfig, PipelineResult};
@@ -1386,6 +1387,15 @@ struct AnnotationKey {
     hook_name: String,
 }
 
+/// A validated config and the plugins built for it, not yet in any snapshot.
+struct PreparedLoad {
+    policy_config: PolicyConfig,
+    context: crate::factory::FactoryContext,
+    pdp_router: Arc<crate::pdp::PdpRouter>,
+    instances: Vec<crate::factory::PluginInstance>,
+    step_overrides: StepOverrides,
+}
+
 /// Keeps config replacement from crossing an in-progress initialization.
 ///
 /// The runtime writer serializes entering initialization with the final
@@ -1516,15 +1526,14 @@ pub struct PolicyEngine {
     /// `try_mutate_runtime`, and `load_config`, and released before the
     /// routing cache is cleared. It is not reentrant, so no host-supplied
     /// callback may run beneath it: `load_config` calls every
-    /// `PluginFactory::create` before taking it, and config visitors reach
-    /// `annotate_route` after `load_config` has returned, not during.
+    /// `PluginFactory::create` before taking it, and `load_config_yaml`
+    /// releases it for the visitor walk.
     runtime_write: Mutex<()>,
 
     /// Held for a whole config load, from building its plugins through the
-    /// visitor walk, so loads take turns. A visitor reads the live snapshot,
-    /// its decision points included, while it walks the document, and that must
-    /// be the snapshot its own load published. Taken before `runtime_write` and
-    /// never beneath it.
+    /// visitor walk, so loads take turns: a visitor keeps state for the
+    /// document it is walking, and a second walk would mix the two. Taken before
+    /// `runtime_write` and never beneath it.
     config_load: Mutex<()>,
 
     /// Tracks in-flight fire-and-forget background tasks across all
@@ -1729,6 +1738,22 @@ fn refuse_changed_secrets(
 fn config_load_during_initialization() -> Box<PluginError> {
     Box::new(PluginError::Config {
         message: "cannot load config while initialize() is in progress; retry after it returns"
+            .to_owned(),
+    })
+}
+
+/// A retryable load conflict: publishing would undo a change made meanwhile.
+fn config_changed_during_load() -> Box<PluginError> {
+    Box::new(PluginError::Config {
+        message: "the engine changed while the config was loading; retry the load".to_owned(),
+    })
+}
+
+/// The refusal for a lifecycle call a config visitor makes on its own load.
+fn engine_is_loading() -> Box<PluginError> {
+    Box::new(PluginError::Config {
+        message: "cannot initialize or reload secrets from a config visitor; retry after the \
+                  load returns"
             .to_owned(),
     })
 }
@@ -2494,9 +2519,10 @@ impl PolicyEngine {
         Ok(outcome.unresolved)
     }
 
-    /// Load the current runtime snapshot (lock-free, single atomic op).
+    /// Load the current runtime snapshot, without taking a lock. A config
+    /// visitor's own thread gets the snapshot it is helping to build.
     fn load_runtime(&self) -> Arc<RuntimeSnapshot> {
-        self.runtime.load_full()
+        StagedRuntime::of(self).map_or_else(|| self.runtime.load_full(), |staged| staged.load())
     }
 
     fn capture_invocation_runtime(
@@ -2539,10 +2565,19 @@ impl PolicyEngine {
     /// atomically swaps it in. Concurrent readers continue using the old
     /// snapshot; subsequent readers see the new one. Writers serialise on
     /// `runtime_write` for the length of the call.
+    ///
+    /// During a config visitor's walk, its thread changes the staged snapshot,
+    /// which the load publishes as a whole or not at all.
     fn mutate_runtime<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut RuntimeSnapshot) -> R,
     {
+        if let Some(staged) = StagedRuntime::of(self) {
+            let mut next = (*staged.load()).clone();
+            let result = f(&mut next);
+            staged.store(next);
+            return result;
+        }
         let writer = self.lock_runtime_writer();
         let current = self.runtime.load_full();
         let mut next = (*current).clone();
@@ -2571,6 +2606,14 @@ impl PolicyEngine {
     where
         F: FnOnce(&mut RuntimeSnapshot) -> Result<T, E>,
     {
+        if let Some(staged) = StagedRuntime::of(self) {
+            let mut next = (*staged.load()).clone();
+            let result = f(&mut next);
+            if result.is_ok() {
+                staged.store(next);
+            }
+            return result;
+        }
         let writer = self.lock_runtime_writer();
         let current = self.runtime.load_full();
         let mut next = (*current).clone();
@@ -2717,7 +2760,7 @@ impl PolicyEngine {
             .map_err(|e| config_error(format!("failed to parse config YAML: {e}")))?;
         let _loading = self.lock_config_load();
         let pdp_router = self.build_pdp_router(document_pdp_entries(&raw)?)?;
-        self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)
+        self.load_config_with(policy_config, document_factory_context(&raw), pdp_router)
     }
 
     /// Load plugins from a parsed config.
@@ -2742,7 +2785,7 @@ impl PolicyEngine {
         let pdp_router = self.build_pdp_router(&[])?;
         self.load_config_with(
             policy_config,
-            &crate::factory::FactoryContext::default(),
+            crate::factory::FactoryContext::default(),
             pdp_router,
         )
     }
@@ -2819,9 +2862,84 @@ impl PolicyEngine {
     fn load_config_with(
         &self,
         policy_config: PolicyConfig,
-        context: &crate::factory::FactoryContext,
+        context: crate::factory::FactoryContext,
         pdp_router: Arc<crate::pdp::PdpRouter>,
     ) -> Result<(), Box<PluginError>> {
+        let load = self.prepare_load(policy_config, context, pdp_router)?;
+
+        let writer = self.lock_runtime_writer();
+        let current = self.runtime.load_full();
+        let published = self
+            .snapshot_for_load(&current, &load)
+            .map(|snapshot| self.publish_load(&current, snapshot));
+        // Released before `load` and `current` fall out of scope, the same
+        // discipline try_mutate_runtime follows. A rejected load holds the only
+        // references to plugins the factories just built, and dropping one
+        // runs host `Drop` code that is free to re-enter the engine.
+        drop(writer);
+        drop(current);
+        published?;
+
+        // Clear routing cache — config changed.
+        self.clear_routing_cache();
+
+        Ok(())
+    }
+
+    /// Like [`Self::load_config_with`], with `walk` run on the new snapshot
+    /// before any request can reach it.
+    ///
+    /// The snapshot and what the walk installs on it are published together. If
+    /// the walk fails, nothing is published.
+    fn load_config_walked(
+        self: &Arc<Self>,
+        policy_config: PolicyConfig,
+        context: crate::factory::FactoryContext,
+        pdp_router: Arc<crate::pdp::PdpRouter>,
+        walk: impl FnOnce() -> Result<(), Box<PluginError>>,
+    ) -> Result<(), Box<PluginError>> {
+        let load = self.prepare_load(policy_config, context, pdp_router)?;
+
+        let writer = self.lock_runtime_writer();
+        let base = self.runtime.load_full();
+        let was_initialized = self.is_initialized();
+        let built = self.snapshot_for_load(&base, &load);
+        // The walk runs host code, so it cannot run beneath the writer lock.
+        drop(writer);
+        let mut snapshot = built?;
+        snapshot.generation = UNPUBLISHED_GENERATION;
+
+        let walked = Arc::unwrap_or_clone(with_staged(self, snapshot, walk)?);
+
+        // `walked` was built from `base`, so publishing it over anything else
+        // would undo whatever replaced `base` during the walk.
+        let writer = self.lock_runtime_writer();
+        let published = if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
+            Err(config_load_during_initialization())
+        } else if self.is_initialized() != was_initialized
+            || !Arc::ptr_eq(&base, &self.runtime.load_full())
+        {
+            Err(config_changed_during_load())
+        } else {
+            Ok(walked)
+        }
+        .map(|snapshot| self.publish_load(&base, snapshot));
+        drop(writer);
+        drop(base);
+        published?;
+
+        self.clear_routing_cache();
+
+        Ok(())
+    }
+
+    /// Validate `policy_config` and build its plugins, changing nothing.
+    fn prepare_load(
+        &self,
+        policy_config: PolicyConfig,
+        context: crate::factory::FactoryContext,
+        pdp_router: Arc<crate::pdp::PdpRouter>,
+    ) -> Result<PreparedLoad, Box<PluginError>> {
         // Warn before validating: an operator whose config both sets an inactive
         // knob and fails validation should see both, not just the refusal.
         warn_on_inactive_settings(&policy_config);
@@ -2868,81 +2986,71 @@ impl PolicyEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             resolve_factories(&policy_config.plugins, &registry)?
         };
-        let instances = create_plugin_instances(&policy_config.plugins, &factories, context)?;
+        let instances = create_plugin_instances(&policy_config.plugins, &factories, &context)?;
         validate_branch_handlers(&policy_config, &instances)?;
-        validate_authentication_overrides(&policy_config, &factories, context)?;
-        let step_overrides = create_step_overrides(&policy_config, &factories, context)?;
+        validate_authentication_overrides(&policy_config, &factories, &context)?;
+        let step_overrides = create_step_overrides(&policy_config, &factories, &context)?;
 
-        // Build the new snapshot from the current one — copy-on-write so
-        // concurrent invokes keep using the existing config until we swap.
-        // We can't use mutate_runtime here because we need to atomically
-        // ALSO build a new executor + new cache cap from the same config —
-        // the snapshot fields are coupled. Takes the writer lock by hand for
-        // the reason mutate_runtime takes it.
-        let writer = self.lock_runtime_writer();
+        Ok(PreparedLoad {
+            policy_config,
+            context,
+            pdp_router,
+            instances,
+            step_overrides,
+        })
+    }
 
-        let current = self.runtime.load_full();
-        let mut new_registry = current.registry.clone();
-
+    /// Build the snapshot that replaces `current` with `load`.
+    ///
+    /// The caller holds the runtime writer, so `current` is still the snapshot
+    /// in force. Everything `load` owns outlives the call, so an error drops no
+    /// plugin while that lock is held.
+    fn snapshot_for_load(
+        &self,
+        current: &RuntimeSnapshot,
+        load: &PreparedLoad,
+    ) -> Result<RuntimeSnapshot, Box<PluginError>> {
         // The early lifecycle checks avoid unnecessary factory calls in the
         // ordinary case. Repeating them beneath the writer closes the race
         // with initialize() entering or completing while those factories ran.
-        let lifecycle = if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
-            Err(config_load_during_initialization())
-        } else if self.is_initialized() || self.installed_secrets().is_some() {
-            let document_installed = current.policy_config.is_some();
+        if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
+            return Err(config_load_during_initialization());
+        }
+        let installed = current.secrets.clone();
+        if self.is_initialized() || installed.is_some() {
             refuse_changed_secrets(
-                self.installed_secrets().as_deref(),
-                &policy_config,
-                document_installed,
-            )
+                installed.as_deref(),
+                &load.policy_config,
+                current.policy_config.is_some(),
+            )?;
+        }
+        let content_key = if self.is_initialized() {
+            let empty = crate::secrets::SecretStore::empty();
+            let store = installed.as_deref().unwrap_or(&empty);
+            content_key_for(&load.policy_config, Some(store))?
         } else {
-            Ok(())
+            content_key_for(&load.policy_config, None)?
         };
-        let registered = lifecycle.and_then(|()| {
-            let content_key = if self.is_initialized() {
-                let empty = crate::secrets::SecretStore::empty();
-                let installed = self.installed_secrets();
-                let store = installed.as_deref().unwrap_or(&empty);
-                content_key_for(&policy_config, Some(store))?
-            } else {
-                content_key_for(&policy_config, None)?
-            };
-            register_instances_into(&mut new_registry, &policy_config.plugins, &instances)?;
-            self.runtime.store(Arc::new(snapshot_from_config(
-                new_registry,
-                policy_config,
-                Some(current.as_ref()),
-                content_key,
-                context,
-                Arc::clone(&step_overrides),
-                self.installed_secrets(),
-                // Cloned, not moved: a refused load drops this load's router,
-                // which may hold host decision points, after the writer is
-                // released, with the plugins below.
-                Arc::clone(&pdp_router),
-            )));
-            // Same generation bump as mutate_runtime — load_config doesn't
-            // go through that helper because it has to swap registry + executor
-            // + cache-cap atomically as one snapshot.
-            self.generation.fetch_add(1, Ordering::Release);
-            Ok(())
-        });
-        // Released before `instances`, `step_overrides`, `new_registry`
-        // and `current` fall out of scope, the same discipline
-        // try_mutate_runtime follows. A rejected load holds the only
-        // references to plugins the factories just built, and dropping one
-        // runs host `Drop` code that is free to re-enter the engine. Errors
-        // above stay in `registered`, so nothing returns from this method
-        // while it still holds the lock.
-        drop(writer);
-        drop(current);
-        registered?;
+        let mut registry = current.registry.clone();
+        register_instances_into(&mut registry, &load.policy_config.plugins, &load.instances)?;
+        Ok(snapshot_from_config(
+            registry,
+            load.policy_config.clone(),
+            Some(current),
+            content_key,
+            &load.context,
+            Arc::clone(&load.step_overrides),
+            installed,
+            Arc::clone(&load.pdp_router),
+        ))
+    }
 
-        // Clear routing cache — config changed.
-        self.clear_routing_cache();
-
-        Ok(())
+    /// Publish a loaded snapshot over `current`. The caller holds the writer.
+    fn publish_load(&self, current: &RuntimeSnapshot, mut snapshot: RuntimeSnapshot) {
+        snapshot.generation = current.generation + 1;
+        self.runtime.store(Arc::new(snapshot));
+        // Same Release-ordered bump as mutate_runtime.
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     async fn reload_secrets_with(
@@ -2952,6 +3060,9 @@ impl PolicyEngine {
     ) -> Result<(), Box<PluginError>> {
         use crate::config::{ContentKeySource, UNKEYED_CONTENT_PROVENANCE};
 
+        if StagedRuntime::of(self).is_some() {
+            return Err(engine_is_loading());
+        }
         if self.initializations_in_flight.load(Ordering::Acquire) != 0 {
             return Err(config_load_during_initialization());
         }
@@ -3136,7 +3247,7 @@ impl PolicyEngine {
     /// into a typed `PolicyConfig` for plugin instantiation, once into a
     /// raw `serde_yaml::Value` so visitors can inspect orchestrator-
     /// specific blocks (e.g. a `rego:` block) that praxis-policy-core doesn't
-    /// model. Calls existing `load_config(policy_config)` first, then
+    /// model. Builds the plugins as `load_config(policy_config)` does, then
     /// walks each registered visitor over the raw YAML's sections in
     /// the documented hierarchy order:
     ///
@@ -3148,17 +3259,19 @@ impl PolicyEngine {
     ///
     /// All sections for one visitor run before the next visitor starts,
     /// giving each visitor a consistent view of its own accumulated
-    /// state. A visitor returning Err aborts the load — the plugin
-    /// snapshot stays at the post-`load_config` state (partial load is
-    /// not rolled back; operators should treat any error from this
-    /// method as a hard stop).
+    /// state.
+    ///
+    /// Requests keep the configuration in force until the walk is done, then
+    /// move to the new plugins, decision points and route handlers together. A
+    /// load that fails leaves the engine on the configuration it had.
+    ///
     /// # Errors
     ///
     /// Returns `PluginError::Config` when the YAML does not parse, when it does
     /// not deserialize into a policy document, when plugin loading fails as in
-    /// [`Self::load_config`], or when a config visitor rejects a section. A
-    /// visitor error aborts the load and is not rolled back: treat it as a hard
-    /// stop rather than retrying on top of it.
+    /// [`Self::load_config`], when a config visitor rejects a section, or when
+    /// another thread changes the engine during the walk, for example by
+    /// registering a plugin. That last load can be retried.
     pub fn load_config_yaml(self: &Arc<Self>, yaml: &str) -> Result<(), Box<PluginError>> {
         // Parse once into a Value so the raw shape is available to
         // visitors. Then deserialize from that Value into PolicyConfig —
@@ -3197,10 +3310,7 @@ impl PolicyEngine {
         crate::config::reject_unknown_route_keys(&raw, &visitor_route_keys)?;
         crate::config::reject_unknown_section_keys(&raw, &visitor_route_keys)?;
         crate::config::reject_mode_conflicts(&raw)?;
-        // Before `load_config`, deliberately. A visitor error is documented as
-        // not rolled back, so a check that ran after the walk would leave the
-        // snapshot live on the very config it rejected. This one decides from
-        // the document alone and can run first.
+        // Decided from the document alone, so it runs before any factory does.
         if visitors.is_empty() {
             crate::config::reject_apl_keys_without_a_visitor(&raw)?;
         }
@@ -3225,22 +3335,29 @@ impl PolicyEngine {
         let parsed_routes: Vec<crate::config::RouteEntry> = policy_config.routes.clone();
         let parsed_plugins: Vec<crate::plugin::PluginConfig> = policy_config.plugins.clone();
 
-        // Held through the visitor walk below, which reads the snapshot this
-        // load publishes: another load publishing in between would hand the
-        // walk that load's decision points, plugins and session store.
+        // Held through the visitor walk below: visitors keep state for the
+        // document they are walking, so two walks must not overlap.
         let _loading = self.lock_config_load();
         // This load's decision points, built before anything is committed so a
         // bad `global.pdp[]` entry leaves the running config in place.
         let pdp_router = self.build_pdp_router(document_pdp_entries(&raw)?)?;
-        self.load_config_with(policy_config, &document_factory_context(&raw), pdp_router)?;
-
-        // Visitor walk. No-op when no visitors registered — the common
-        // case for hosts that don't use the orchestrator extension point.
+        let context = document_factory_context(&raw);
         if visitors.is_empty() {
-            return Ok(());
+            return self.load_config_with(policy_config, context, pdp_router);
         }
+        self.load_config_walked(policy_config, context, pdp_router, || {
+            self.walk_visitors(&visitors, &raw, &parsed_routes, &parsed_plugins)
+        })
+    }
 
-        let mgr: Arc<PolicyEngine> = Arc::clone(self);
+    /// Run each visitor over the document's sections, in registration order.
+    fn walk_visitors(
+        self: &Arc<Self>,
+        visitors: &[Arc<dyn crate::visitor::ConfigVisitor>],
+        raw: &serde_yaml::Value,
+        parsed_routes: &[crate::config::RouteEntry],
+        parsed_plugins: &[crate::plugin::PluginConfig],
+    ) -> Result<(), Box<PluginError>> {
         let global_yaml = raw
             .get("global")
             .cloned()
@@ -3262,14 +3379,14 @@ impl PolicyEngine {
             .cloned()
             .unwrap_or_default();
 
-        for visitor in &visitors {
-            visitor.visit_plugins(&mgr, &parsed_plugins).map_err(|e| {
+        for visitor in visitors {
+            visitor.visit_plugins(self, parsed_plugins).map_err(|e| {
                 Box::new(PluginError::Config {
                     message: format!("visitor '{}' visit_plugins: {}", visitor.name(), e),
                 })
             })?;
 
-            visitor.visit_global(&mgr, &global_yaml).map_err(|e| {
+            visitor.visit_global(self, &global_yaml).map_err(|e| {
                 Box::new(PluginError::Config {
                     message: format!("visitor '{}' visit_global: {}", visitor.name(), e),
                 })
@@ -3280,7 +3397,7 @@ impl PolicyEngine {
                     let Some(entity_type) = k.as_str() else {
                         continue;
                     };
-                    visitor.visit_default(&mgr, entity_type, v).map_err(|e| {
+                    visitor.visit_default(self, entity_type, v).map_err(|e| {
                         Box::new(PluginError::Config {
                             message: format!(
                                 "visitor '{}' visit_default('{}'): {}",
@@ -3296,7 +3413,7 @@ impl PolicyEngine {
             if let Some(bundles) = &bundles_yaml {
                 for (k, v) in bundles {
                     let Some(tag) = k.as_str() else { continue };
-                    visitor.visit_policy_bundle(&mgr, tag, v).map_err(|e| {
+                    visitor.visit_policy_bundle(self, tag, v).map_err(|e| {
                         Box::new(PluginError::Config {
                             message: format!(
                                 "visitor '{}' visit_policy_bundle('{}'): {}",
@@ -3315,7 +3432,7 @@ impl PolicyEngine {
                     .cloned()
                     .unwrap_or(serde_yaml::Value::Null);
                 visitor
-                    .visit_route(&mgr, &route_yaml, parsed)
+                    .visit_route(self, &route_yaml, parsed)
                     .map_err(|e| {
                         Box::new(PluginError::Config {
                             message: format!(
@@ -3328,7 +3445,7 @@ impl PolicyEngine {
                     })?;
             }
 
-            visitor.visit_complete(&mgr).map_err(|e| {
+            visitor.visit_complete(self).map_err(|e| {
                 Box::new(PluginError::Config {
                     message: format!("visitor '{}' visit_complete: {}", visitor.name(), e),
                 })
@@ -3950,6 +4067,9 @@ impl PolicyEngine {
     ///
     /// [`PluginError::Crypto`]: crate::error::PluginError::Crypto
     pub async fn initialize(&self) -> Result<(), Box<PluginError>> {
+        if StagedRuntime::of(self).is_some() {
+            return Err(engine_is_loading());
+        }
         let initialization = Arc::clone(&self.lock_initialization());
         initialization
             .get_or_try_init(|| self.initialize_lifecycle())
@@ -14087,7 +14207,7 @@ groups:
         );
     }
 
-    /// A visitor reads the snapshot its own load published, decision points
+    /// A visitor reads the snapshot its own load is building, decision points
     /// included, so a second load waits for the walk to finish instead of
     /// publishing beneath it.
     #[test]
@@ -15131,6 +15251,76 @@ routes:
             "the scoped annotation wins for its own scope; every other scope \
              falls back to the unscoped default"
         );
+    }
+
+    #[test]
+    fn a_route_resolved_during_a_failed_load_is_not_cached() {
+        struct Dispatching(Ledger);
+        impl crate::visitor::ConfigVisitor for Dispatching {
+            fn name(&self) -> &str {
+                "dispatching"
+            }
+            fn visit_complete(
+                &self,
+                mgr: &Arc<PolicyEngine>,
+            ) -> Result<(), crate::visitor::VisitorError> {
+                let cfg = make_config("staged", 0, PluginMode::Sequential);
+                mgr.annotate_route(
+                    "tool",
+                    "read_*",
+                    None,
+                    "test_hook",
+                    Arc::new(RecordingHandler::new(cfg.clone(), &self.0)),
+                    cfg,
+                );
+                std::thread::scope(|scope| {
+                    scope.spawn(|| mgr.refuse_entity_catchall("prompt", "test_hook", false));
+                });
+                let read_file = Extensions {
+                    meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                        entity_type: Some("tool".to_owned()),
+                        entity_name: Some("read_file".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(dispatch(mgr, "test_hook", read_file));
+                Ok(())
+            }
+        }
+
+        register_fixture_hooks();
+        let ledger: Ledger = Arc::default();
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_visitor(Arc::new(Dispatching(Arc::clone(&ledger))));
+
+        let error = mgr
+            .load_config_yaml(
+                "engine_settings:\n  dispatch: policy\nroutes:\n  - tool: \"read_*\"\n",
+            )
+            .expect_err("the other thread's change fails the load")
+            .to_string();
+
+        assert!(error.contains("retry the load"), "{error}");
+        assert_eq!(plugins_that_fired(&ledger), ["staged"]);
+        assert_eq!(
+            mgr.routing_cache_size(),
+            0,
+            "a request must not be served from a config that never took effect"
+        );
+    }
+
+    #[test]
+    fn a_walked_load_keeps_the_snapshot_and_engine_generations_equal() {
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_visitor(Arc::new(SilentVisitor));
+
+        load_fixture_yaml(&mgr, "engine_settings:\n  dispatch: hooks\n").expect("it loads");
+
+        assert_eq!(mgr.load_runtime().generation(), mgr.config_generation());
     }
 
     /// A named entity's annotation is served from the route cache once it has
