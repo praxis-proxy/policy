@@ -630,14 +630,22 @@ enum RateLimitStage {
 // A route-cache miss must not rebuild an override and reset its state (a
 // limiter's counters, a checker's cache): the cache is bounded and is cleared
 // on registration changes.
+#[derive(Clone)]
 struct StepOverride {
     handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)>,
     plugin_ref: Arc<PluginRef>,
+
+    /// Set once the plugin is unregistered. Nothing decided from then on uses
+    /// the instance, which stays only so that `shutdown` reaches it.
+    unregistered: bool,
 }
 
 impl StepOverride {
     /// The handler entry for `hook_name`, if this override serves it.
     fn entry_for(&self, hook_name: &str) -> Option<crate::registry::HookEntry> {
+        if self.unregistered {
+            return None;
+        }
         self.handlers
             .iter()
             .find(|(name, _)| *name == hook_name)
@@ -833,6 +841,7 @@ fn create_step_overrides(
             StepOverride {
                 handlers: instance.handlers,
                 plugin_ref: Arc::new(PluginRef::new(instance.plugin, merged)),
+                unregistered: false,
             },
         );
     }
@@ -986,8 +995,8 @@ fn rate_limit_entries(
                 index = missing.site.index,
                 hook = hook_name,
                 "a rate_limits step has no limiter in the running snapshot, so requests it \
-                 covers are denied with ratelimit.unavailable until the plugin is registered \
-                 again or the configuration is reloaded",
+                 covers are denied with ratelimit.unavailable until the configuration is \
+                 reloaded or, for a step without `config:`, the plugin is registered again",
             );
         }
         RouteResolutionError::RateLimitUnavailable
@@ -1337,6 +1346,20 @@ impl RuntimeSnapshot {
     /// snapshot's registry.
     fn refresh_loaded_plugins(&self) {
         self.loaded_plugins.update(Arc::clone(&self.registry));
+    }
+
+    /// Stop running the instances built for `plugin`'s steps.
+    ///
+    /// They hold the config and capabilities the plugin was registered with, so
+    /// running one would let a removed plugin act, and let one registered again
+    /// keep what its new registration no longer grants.
+    fn retire_step_overrides(&mut self, plugin: &str) {
+        let serves = |instance: &StepOverride| instance.plugin_ref.name() == plugin;
+        if self.step_overrides.values().any(serves) {
+            for instance in Arc::make_mut(&mut self.step_overrides).values_mut() {
+                instance.unregistered |= serves(instance);
+            }
+        }
     }
 
     /// Whether a configured structural list requires dispatch at `hook_name`.
@@ -5959,8 +5982,9 @@ impl PolicyEngine {
                         section = %missing.site.section,
                         index = missing.site.index,
                         "a revocation step has no checker in the running snapshot, so requests \
-                         it covers are denied with auth.revocation_unavailable until the plugin \
-                         is registered again or the configuration is reloaded",
+                         it covers are denied with auth.revocation_unavailable until the \
+                         configuration is reloaded or, for a step without `config:`, the plugin \
+                         is registered again",
                     );
                     RouteResolutionError::RevocationUnavailable
                 })?;
@@ -5996,8 +6020,8 @@ impl PolicyEngine {
                     section = %missing.site.section,
                     index = missing.site.index,
                     "a credential_bind step has no plugin in the running snapshot, so credentials \
-                     it covers are refused with credential.bind_unavailable until the plugin is \
-                     registered again or the configuration is reloaded",
+                     it covers are refused with credential.bind_unavailable until the configuration \
+                     is reloaded or, for a step without `config:`, the plugin is registered again",
                 );
                 RouteResolutionError::CredentialBindUnavailable
             })?,
@@ -7027,9 +7051,17 @@ impl PolicyEngine {
     }
 
     /// Unregister a plugin by name.
+    ///
+    /// Requests that start later run neither the plugin nor the instances built
+    /// for its steps. One already in progress, or a credential plan it returned,
+    /// keeps what it was decided on. A `rate_limits:`, `revocation:` or
+    /// `credential_bind:` step with its own `config:` stays unavailable until a
+    /// configuration is loaded, also if a plugin of this name is registered
+    /// again.
     pub fn unregister(&self, name: &str) -> Option<Arc<PluginRef>> {
         let removed = self.mutate_runtime(|snap| {
             let removed = Arc::make_mut(&mut snap.registry).unregister(name);
+            snap.retire_step_overrides(name);
             reattach_audit_handlers(snap);
             removed
         });
@@ -19075,7 +19107,7 @@ mod rate_limit_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn a_rate_limit_override_keeps_the_host_gate_open_after_base_unregistration() {
+    async fn a_rate_limit_override_is_unavailable_once_its_plugin_is_unregistered() {
         for (hook, ext) in rate_limit_requests() {
             let (engine, probe) = limiter_engine(&rate_limit_gate_config(
                 hook,
@@ -19084,22 +19116,62 @@ mod rate_limit_dispatch_tests {
             .await;
             engine.unregister("limiter");
 
-            for _ in 0..2 {
-                let result = host_dispatch(&engine, hook, ext.clone())
-                    .await
-                    .expect("the configured override must still reach the host dispatch");
-                assert!(result.continue_processing, "the surviving override allows");
-            }
+            let result = host_dispatch(&engine, hook, ext)
+                .await
+                .expect("a configured override must not be skipped after unregistration");
 
-            assert_eq!(
-                probe.hits(),
-                vec![
-                    ("limiter".to_owned(), "override".to_owned(), 1),
-                    ("limiter".to_owned(), "override".to_owned(), 2),
-                ],
-                "the host reaches the same override instance on both calls"
-            );
+            assert_unavailable(&result);
+            assert!(probe.hits().is_empty(), "the removed plugin does not run");
         }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_registered_again_does_not_bring_back_its_step_instances() {
+        let hook = HOOK_RATELIMIT_POST_IDENTITY;
+        let steps = "[{ name: limiter, config: { tag: override } }]";
+        let policy = rate_limit_gate_config(hook, steps);
+        let (engine, probe) = limiter_engine(&policy).await;
+        engine.unregister("limiter");
+        let limiter = Arc::new(Limiter::new(limiter_config("limiter"), &probe));
+        engine
+            .register_raw::<HttpHook>(
+                limiter.clone(),
+                limiter_config("limiter"),
+                Arc::new(LimiterHandler(limiter)),
+            )
+            .expect("the name is free again");
+
+        assert_unavailable(&dispatch(&engine, hook, http("/v1")).await);
+        assert!(probe.hits().is_empty(), "the removed instance does not run");
+
+        engine.unregister("limiter");
+        engine
+            .load_config(crate::config::parse_config(&policy).expect("the policy parses"))
+            .expect("the policy loads again");
+        assert!(
+            dispatch(&engine, hook, http("/v1"))
+                .await
+                .continue_processing,
+            "a load builds the step's instance again"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_plugins_step_instance_is_shut_down_with_the_engine() {
+        let (engine, probe) = limiter_engine(&rate_limit_gate_config(
+            HOOK_RATELIMIT_POST_IDENTITY,
+            "[{ name: limiter, config: { tag: override } }]",
+        ))
+        .await;
+        engine.unregister("limiter");
+
+        engine.shutdown().await;
+
+        assert_eq!(
+            probe.shutdowns.load(Ordering::Acquire),
+            1,
+            "the base instance belongs to the caller that removed it"
+        );
     }
 
     #[tokio::test]

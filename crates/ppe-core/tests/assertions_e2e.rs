@@ -3918,8 +3918,11 @@ routes:
             disabled.get_plugin("step").expect("registered").disable();
             let (removed, _) = judged_engine(&mounts, &plugins, "", "[step]").await;
             assert!(removed.unregister("step").is_some());
+            let steps = "[{ name: step, config: { tag: own } }]";
+            let (removed_with_config, _) = judged_engine(&mounts, &plugins, "", steps).await;
+            assert!(removed_with_config.unregister("step").is_some());
 
-            for engine in [disabled, removed] {
+            for engine in [disabled, removed, removed_with_config] {
                 let bound = bind(&engine, to_openai()).await;
                 if refuses {
                     assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
@@ -3963,6 +3966,21 @@ routes:
         assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
         assert_eq!(tags(&calls), ["new"]);
         assert_eq!(bound.audit.generation, engine.config_generation());
+    }
+
+    #[tokio::test]
+    async fn a_held_plan_runs_a_step_whose_plugin_was_unregistered_since() {
+        let mounts = Mounts::new();
+        for steps in ["[step]", "[{ name: step, config: { tag: step } }]"] {
+            let plugins = judge("step", "concurrent", "{ tag: step }");
+            let (engine, calls) = judged_engine(&mounts, &plugins, "", steps).await;
+            let held = plan(&engine).await;
+            assert!(engine.unregister("step").is_some());
+
+            let bound = engine.bind_credential(held, to_openai(), None).await;
+            assert!(bound.outcome.is_ok(), "{steps}: {:?}", bound.audit);
+            assert_eq!(tags(&calls), ["step"], "{steps}");
+        }
     }
 
     #[tokio::test]

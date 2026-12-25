@@ -337,10 +337,11 @@ HTTP status in `proto_error_code` and `details.http.status`:
 | `ratelimit.unsupported_attribute` | 400 | a bound attribute is not a string |
 | `ratelimit.unavailable` | 503 | the running engine lacks a listed limiter |
 
-`ratelimit.unavailable` comes from the engine, including when a base plugin
-is unregistered after the configuration loads. Reload the configuration or
-register the plugin again. For `ratelimit.check_failed`, inspect the
-operator log for the failed rule or expression. The client-facing reason
+`ratelimit.unavailable` comes from the engine, including when a plugin is
+unregistered after the configuration loads. Reload the configuration.
+Registering the plugin again is enough only for steps without `config:`. For
+`ratelimit.check_failed`, inspect the operator log for the failed rule or
+expression. The client-facing reason
 does not contain binding, attribute, capability, limit, or namespace names.
 
 A 429 carries `http.status`, `limit`, `remaining`,
