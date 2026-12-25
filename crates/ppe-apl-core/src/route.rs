@@ -302,6 +302,31 @@ pub struct RouteDecision {
     pub pending: Option<crate::step::PendingElicitation>,
 }
 
+/// Refuse a match entry this path does not run.
+///
+/// `evaluate_pre` and `evaluate_post` read the route-level lists. A deny or a
+/// field rule stored on a match entry would otherwise compile and then allow,
+/// leaving the value unchanged. A field block the declared kind never runs is
+/// refused on both paths. A block that belongs only to the other phase stays
+/// on that path.
+fn refuse_unenforced_match(
+    route: &CompiledRoute,
+    effects: impl Fn(&crate::MatchEntry) -> bool,
+) -> Option<RouteDecision> {
+    let entry = route.matches.iter().find(|entry| effects(entry))?;
+    Some(RouteDecision {
+        decision: Decision::Deny {
+            reason: Some("a match entry is not evaluated on this path".to_owned()),
+            rule_source: entry.source.clone(),
+        },
+        taints: Vec::new(),
+        constraints: Vec::new(),
+        args_modified: false,
+        result_modified: false,
+        pending: None,
+    })
+}
+
 /// Run the **pre-invocation** phases: `args` then `pre_invocation`. Used by
 /// orchestrators bound to a pre-invocation hook — by the time
 /// post-invoke fires, the tool has produced a response, so result/
@@ -311,7 +336,8 @@ pub struct RouteDecision {
 /// set if any args field was rewritten or omitted; `result_modified` is
 /// always `false` (post hasn't run). Taints emitted during args/policy
 /// land in the returned `taints` vec — survive even on a Deny so audit
-/// sees what fired before the halt.
+/// sees what fired before the halt. A match entry with rules for this phase
+/// is refused: this function does not evaluate it.
 pub async fn evaluate_pre(
     route: &CompiledRoute,
     bag: &mut AttributeBag,
@@ -321,6 +347,14 @@ pub async fn evaluate_pre(
     delegations: &Arc<dyn DelegationInvoker>,
     elicitations: &Arc<dyn ElicitationInvoker>,
 ) -> RouteDecision {
+    if let Some(refused) = refuse_unenforced_match(route, |entry| {
+        !entry.pre_invocation.is_empty()
+            || entry.runs_args_on_pre()
+            || entry.runs_result_on_pre()
+            || entry.unrunnable_field_block().is_some()
+    }) {
+        return refused;
+    }
     let mut taints: Vec<TaintEvent> = Vec::new();
     let mut args_modified = false;
 
@@ -452,7 +486,8 @@ pub async fn evaluate_pre(
 ///
 /// On a phase Deny, halts. `result_modified` is set if any result field
 /// was rewritten or omitted; `args_modified` is always `false` (this
-/// function doesn't touch args).
+/// function doesn't touch args). A match entry with rules for this phase is
+/// refused: this function does not evaluate it.
 pub async fn evaluate_post(
     route: &CompiledRoute,
     bag: &mut AttributeBag,
@@ -462,6 +497,14 @@ pub async fn evaluate_post(
     delegations: &Arc<dyn DelegationInvoker>,
     elicitations: &Arc<dyn ElicitationInvoker>,
 ) -> RouteDecision {
+    if let Some(refused) = refuse_unenforced_match(route, |entry| {
+        !entry.post_invocation.is_empty()
+            || entry.runs_args_on_post()
+            || entry.runs_result_on_post()
+            || entry.unrunnable_field_block().is_some()
+    }) {
+        return refused;
+    }
     let mut taints: Vec<TaintEvent> = Vec::new();
     let mut result_modified = false;
 
@@ -2322,6 +2365,243 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluate_pre_refuses_a_match_authorization_it_does_not_run() {
+        let mut route = CompiledRoute::new("test");
+        let mut entry = crate::MatchEntry {
+            source: "routes.test.match[0]".into(),
+            ..Default::default()
+        };
+        entry.pre_invocation.push(Effect::Deny {
+            reason: Some("blocked".into()),
+            code: None,
+        });
+        route.matches.push(entry);
+
+        let mut payload = RoutePayload::new(json!({}));
+        let mut bag = AttributeBag::new();
+        let refused = evaluate_pre(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused.decision,
+                Decision::Deny { ref reason, .. } if reason.as_deref()
+                    == Some("a match entry is not evaluated on this path")
+            ),
+            "{:?}",
+            refused.decision
+        );
+
+        route.matches[0].pre_invocation.clear();
+        route.matches[0].args.push(field_rule(
+            "salary",
+            vec![Stage::Redact { condition: None }],
+        ));
+        let refused_field = evaluate_pre(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused_field.decision,
+                Decision::Deny { ref reason, .. } if reason.as_deref()
+                    == Some("a match entry is not evaluated on this path")
+            ),
+            "{:?}",
+            refused_field.decision
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_match_entries_deny_http_evaluation_until_they_are_stripped() {
+        let mut route = CompiledRoute::new("http.request");
+        let mut entry = crate::MatchEntry {
+            source: "global.match[0]".into(),
+            ..Default::default()
+        };
+        entry
+            .result
+            .push(field_rule("text", vec![Stage::Redact { condition: None }]));
+        route.matches.push(entry);
+
+        let mut payload = RoutePayload::with_result(json!({}), json!("kept"));
+        let mut bag = AttributeBag::new();
+        let pre = evaluate_pre(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert!(
+            matches!(
+                pre.decision,
+                Decision::Deny { ref reason, .. } if reason.as_deref()
+                    == Some("a match entry is not evaluated on this path")
+            ),
+            "{:?}",
+            pre.decision
+        );
+        let post = evaluate_post(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert!(
+            matches!(
+                post.decision,
+                Decision::Deny { ref reason, .. } if reason.as_deref()
+                    == Some("a match entry is not evaluated on this path")
+            ),
+            "{:?}",
+            post.decision
+        );
+        assert_eq!(payload.result.as_ref().unwrap(), &json!("kept"));
+
+        route.matches.clear();
+        let pre = evaluate_pre(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert_eq!(pre.decision, Decision::Allow);
+        let post = evaluate_post(
+            &route,
+            &mut bag,
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert_eq!(post.decision, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn evaluate_refuses_a_match_field_block_its_kind_never_runs() {
+        use crate::ContentKind;
+
+        async fn decide(entry: crate::MatchEntry, pre: bool) -> Decision {
+            let mut route = CompiledRoute::new("test");
+            route.matches.push(entry);
+            let mut payload = RoutePayload::with_result(json!({ "salary": "1" }), json!("kept"));
+            let mut bag = AttributeBag::new();
+            let decision = if pre {
+                evaluate_pre(
+                    &route,
+                    &mut bag,
+                    &mut payload,
+                    &pdp_arc(),
+                    &plugins(),
+                    &delegations(),
+                    &elicitations(),
+                )
+                .await
+            } else {
+                evaluate_post(
+                    &route,
+                    &mut bag,
+                    &mut payload,
+                    &pdp_arc(),
+                    &plugins(),
+                    &delegations(),
+                    &elicitations(),
+                )
+                .await
+            };
+            decision.decision
+        }
+
+        fn entry(kind: ContentKind, args: bool, result: bool) -> crate::MatchEntry {
+            let mut entry = crate::MatchEntry {
+                kind: Some(kind),
+                source: "routes.test.match[0]".into(),
+                ..Default::default()
+            };
+            if args {
+                entry.args.push(field_rule(
+                    "salary",
+                    vec![Stage::Redact { condition: None }],
+                ));
+            }
+            if result {
+                entry
+                    .result
+                    .push(field_rule("text", vec![Stage::Redact { condition: None }]));
+            }
+            entry
+        }
+
+        let refused = |decision: &Decision| {
+            matches!(
+                decision,
+                Decision::Deny { reason, .. } if reason.as_deref()
+                    == Some("a match entry is not evaluated on this path")
+            )
+        };
+
+        for kind in [
+            ContentKind::ToolResult,
+            ContentKind::Resource,
+            ContentKind::PromptResult,
+        ] {
+            let built = entry(kind, true, false);
+            assert!(refused(&decide(built.clone(), true).await), "{kind:?} pre");
+            assert!(refused(&decide(built, false).await), "{kind:?} post");
+        }
+        for kind in [
+            ContentKind::ToolCall,
+            ContentKind::PromptRequest,
+            ContentKind::ResourceRef,
+        ] {
+            let built = entry(kind, false, true);
+            assert!(refused(&decide(built.clone(), true).await), "{kind:?} pre");
+            assert!(refused(&decide(built, false).await), "{kind:?} post");
+        }
+
+        let text_result = entry(ContentKind::Text, false, true);
+        assert_eq!(decide(text_result.clone(), true).await, Decision::Allow);
+        assert!(
+            refused(&decide(text_result, false).await),
+            "text result post"
+        );
+
+        let text_args = entry(ContentKind::Text, true, false);
+        assert!(
+            refused(&decide(text_args.clone(), true).await),
+            "text args pre"
+        );
+        assert_eq!(decide(text_args, false).await, Decision::Allow);
+    }
+
+    #[tokio::test]
     async fn evaluate_post_runs_result_and_post_invocation_only() {
         // Route with args + result. evaluate_post skips args entirely
         // (no mutation), runs result + post_invocation.
@@ -2827,6 +3107,46 @@ mod tests {
         .await;
         assert_eq!(evaluation.outcome, FieldOutcome::Pass);
         assert_eq!(*calls.lock().expect("recorder"), vec![json!("plain text")]);
+    }
+
+    #[tokio::test]
+    async fn a_nested_type_check_denies_before_its_parent_is_omitted() {
+        let yaml = "args:\n  user: omit\n  user.email: email\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).expect("yaml");
+        let route = crate::compile_policy_block_value("route", &value).expect("compile");
+        let fields: Vec<_> = route.args.iter().map(|rule| rule.field.as_str()).collect();
+        assert_eq!(fields, vec!["user.email", "user"]);
+
+        let mut payload = RoutePayload::new(json!({ "user": { "email": "not-an-email" } }));
+        let refused = evaluate_pre(
+            &route,
+            &mut AttributeBag::new(),
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert!(
+            matches!(refused.decision, Decision::Deny { .. }),
+            "{:?}",
+            refused.decision
+        );
+
+        let mut payload = RoutePayload::new(json!({ "user": { "email": "ada@example.com" } }));
+        let allowed = evaluate_pre(
+            &route,
+            &mut AttributeBag::new(),
+            &mut payload,
+            &pdp_arc(),
+            &plugins(),
+            &delegations(),
+            &elicitations(),
+        )
+        .await;
+        assert_eq!(allowed.decision, Decision::Allow);
+        assert_eq!(payload.args, json!({}));
     }
 
     #[tokio::test]
