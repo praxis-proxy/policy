@@ -40,7 +40,18 @@ features = [
 ]
 
 [features]
-default = ["crypto-rustcrypto"]
+default = ["crypto-rustcrypto", "tokio"]
+# Run the engine on Tokio (see praxis-policy-core's `tokio`) and compile Tokio
+# into this crate for the extensions that need it. Independent of the crypto
+# backend. The extensions that need it name it, so enabling one of them turns
+# it on.
+tokio = [
+  "dep:tokio",
+  "praxis-policy-core?/tokio",
+  "praxis-policy-apl-core?/tokio",
+  "praxis-policy-apl-runtime?/tokio",
+  "praxis-policy-orchestration?/tokio",
+]
 
 # Exactly one backend reaches the engine crates. The default selects RustCrypto
 # and no extension; a FIPS consumer disables defaults and enables `fips`. The
@@ -63,7 +74,7 @@ fips = [
 # system OpenSSL under the FIPS provider; it requires `fips` and excludes `jwt`.
 jwt = ["_jwt", "jsonwebtoken/aws_lc_rs"]
 jwt-openssl-fips = ["_jwt", "dep:openssl"]
-api-key = ["_engine-core", "_plugins", "_token_lookup"]
+api-key = ["_engine-core", "_plugins", "_token_lookup", "dep:praxis-policy-orchestration"]
 kubernetes-token-review = [
   "_engine-core",
   "_kubernetes",
@@ -72,6 +83,7 @@ kubernetes-token-review = [
   "dep:base64",
 ]
 metadata-http = [
+  "tokio",
   "_engine-core",
   "_engine-apl-core",
   "_engine-apl-cmf",
@@ -88,6 +100,7 @@ metadata-http = [
 # string literally here instead would be a second definition of a cross-crate
 # contract, silently diverging the day the key is renamed.
 basic = [
+  "tokio",
   "_engine-core",
   "_engine-apl-cmf",
   "_plugins",
@@ -107,7 +120,7 @@ oauth = [
   "dep:sha2",
   "dep:moka",
 ]
-delegator-vault = ["_engine-core", "_plugins", "dep:sha2", "dep:moka"]
+delegator-vault = ["tokio", "_engine-core", "_plugins", "dep:sha2", "dep:moka"]
 elicitation-ciba = ["_engine-core", "_plugins", "dep:base64"]
 # RFC 7662 introspection, as an identity resolver and a revocation checker.
 # `base64` reads the token's issuer before the token is sent anywhere; `moka`
@@ -118,6 +131,7 @@ oauth-introspection = ["_engine-core", "_plugins", "_actor_chain", "dep:base64",
 experimental-quota = ["_engine-core", "_plugins"]
 # Embedded request limiter. The PoC uses only Limitador's in-memory store.
 experimental-ratelimit = [
+  "tokio",
   "_engine-core",
   "_engine-apl-cmf",
   "_plugins",
@@ -139,12 +153,26 @@ cedar = [
 # The feature and the crate share a name, so `dep:cel` is required: without it
 # the feature would shadow the implicit optional-dependency feature instead of
 # enabling the crate.
-cel = ["_engine-apl-core", "_engine-apl-runtime", "_pdps", "dep:cel"]
+cel = [
+  "_engine-apl-core",
+  "_engine-apl-runtime",
+  "_pdps",
+  "dep:cel",
+  "dep:praxis-policy-orchestration",
+]
 # Builds its review from CEL expressions over the bag, through the `cel`
 # module's activation, so it implies `cel`.
 kubernetes-sar = ["_engine-core", "_kubernetes", "cel"]
-opa = ["_engine-apl-core", "_engine-apl-runtime", "_pdps", "dep:anyhow", "dep:regorus"]
+opa = [
+  "_engine-apl-core",
+  "_engine-apl-runtime",
+  "_pdps",
+  "dep:anyhow",
+  "dep:praxis-policy-orchestration",
+  "dep:regorus",
+]
 valkey = [
+  "tokio",
   "_engine-apl-runtime",
   "_session",
   "dep:sha2",
@@ -152,7 +180,7 @@ valkey = [
   "dep:redis",
   "dep:deadpool-redis",
 ]
-secrets-vault = ["_engine-core", "_secrets"]
+secrets-vault = ["tokio", "_engine-core", "_secrets"]
 
 # Private upstream-edge markers. Each engine dependency is named in exactly one
 # place, so changing how an edge is declared is a one-line edit rather than five.
@@ -169,7 +197,7 @@ _plugins = []
 _pdps = ["_engine-core", "dep:stacker"]
 _session = []
 _secrets = []
-_jwt = ["_engine-core", "_plugins", "_actor_chain", "dep:jsonwebtoken", "dep:base64"]
+_jwt = ["tokio", "_engine-core", "_plugins", "_actor_chain", "dep:jsonwebtoken", "dep:base64"]
 # The RFC 8693 `act` claim reader shared by the resolvers that see token
 # claims: `identity/jwt` and `oauth/introspection`. Crate-private.
 _actor_chain = ["_engine-core"]
@@ -180,7 +208,7 @@ _token_lookup = ["_engine-core"]
 _validation = ["dep:url"]
 # The API server connection and reviewer token shared by the builtins that call
 # Kubernetes. Crate-private: each builtin re-exports what it makes public.
-_kubernetes = ["_validation"]
+_kubernetes = ["tokio", "_validation"]
 
 [dependencies]
 # Engine crates, optional so a consumer resolves only the layer it asked for.
@@ -190,6 +218,8 @@ praxis-policy-core = { workspace = true, default-features = false, optional = tr
 praxis-policy-apl-core = { workspace = true, optional = true }
 praxis-policy-apl-cmf = { workspace = true, default-features = false, optional = true }
 praxis-policy-apl-runtime = { workspace = true, default-features = false, optional = true }
+# The OPA resolver runs regorus evaluation off the async workers through it.
+praxis-policy-orchestration = { workspace = true, optional = true }
 
 # Shared runtime crates, deliberately NOT optional. Every feature enables one
 # engine crate, and `praxis-policy-core` already pulls each of these
@@ -207,7 +237,9 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# The bundled extensions that do network or file I/O, cache refreshes or
+# background renewal are written against Tokio; their features enable `tokio`.
+tokio = { workspace = true, optional = true }
 # A unique key per OAuth mint attempt, so recovery can tell attempts apart.
 uuid = { workspace = true }
 zeroize = { workspace = true }

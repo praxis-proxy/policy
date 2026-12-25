@@ -3809,7 +3809,14 @@ routes:
     #[tokio::test(start_paused = true)]
     async fn an_enforcing_step_that_fails_refuses_the_bind() {
         let mounts = Mounts::new();
-        for act in ["error", "hang", "panic"] {
+        // Without Tokio a timeout is checked only when the call returns, so a
+        // hung step is never cut short.
+        let acts: &[&str] = if cfg!(feature = "tokio") {
+            &["error", "hang", "panic"]
+        } else {
+            &["error", "panic"]
+        };
+        for &act in acts {
             let (engine, _calls) = judged_engine(
                 &mounts,
                 &judge("gate", "concurrent", &format!("{{ act: {act} }}")),
@@ -3908,11 +3915,13 @@ routes:
     #[tokio::test]
     async fn a_missing_enforcing_step_refuses_and_a_missing_observer_does_not() {
         let mounts = Mounts::new();
-        for (mode, refuses) in [
-            ("concurrent", true),
-            ("audit", false),
-            ("fire_and_forget", false),
-        ] {
+        let mut modes = vec![("concurrent", true), ("audit", false)];
+        // An engine driven on the calling thread refuses fire_and_forget at
+        // initialize.
+        if cfg!(feature = "tokio") {
+            modes.push(("fire_and_forget", false));
+        }
+        for (mode, refuses) in modes {
             let plugins = judge("step", mode, "{}");
             let (disabled, _) = judged_engine(&mounts, &plugins, "", "[step]").await;
             disabled.get_plugin("step").expect("registered").disable();

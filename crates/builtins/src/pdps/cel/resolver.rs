@@ -122,12 +122,17 @@ pub type CelFunctionSetup =
 
 /// Evaluates CEL expressions, caching compiled programs under a bounded cap.
 ///
-/// Each evaluation runs on Tokio's blocking pool, so `evaluate` and
-/// `evaluate_structured` must be awaited inside a Tokio runtime and panic
-/// outside one. A caller that stops waiting stops the evaluation at its next
-/// comprehension iteration. Each evaluation spends at most
-/// [`DEFAULT_MAX_ITERATIONS`] iterations, and at most 64 run at once; both are
-/// configurable.
+/// When `praxis-policy-orchestration`'s `tokio` feature is in effect and a
+/// Tokio runtime drives the call, each evaluation runs on its blocking pool,
+/// and a caller that stops waiting stops the evaluation at its next
+/// comprehension iteration. The policy `tokio` feature turns that feature on,
+/// and so can any other crate in the build. Otherwise it runs inline and the
+/// call blocks until the evaluation returns: on the calling thread under the
+/// `*_blocking` methods, which drive the call there even on a runtime thread,
+/// and on the runtime worker itself when the feature is not in effect, where a
+/// caller's timeout cannot interrupt it. Either way, each evaluation spends at
+/// most [`DEFAULT_MAX_ITERATIONS`] iterations, and at most 64 run at once; both
+/// are configurable.
 pub struct CelResolver {
     dialect: PdpDialect,
     /// The standard library, carrying the iteration budget every evaluation
@@ -608,7 +613,7 @@ impl PdpResolver for CelResolver {
         let args = stack::guarded(|| call.args.clone());
         let bag = bag.clone();
         let function_setups = self.function_setups.clone();
-        let evaluated = tokio::task::spawn_blocking(move || {
+        let evaluated = praxis_policy_orchestration::blocking(move || {
             let _slot = slot;
             stack::guarded(move || {
                 Self::decide(
@@ -675,7 +680,7 @@ impl PdpResolver for CelResolver {
         let structured = referenced_structured(&program, structured);
         let bag = bag.clone();
         let function_setups = self.function_setups.clone();
-        tokio::task::spawn_blocking(move || {
+        praxis_policy_orchestration::blocking(move || {
             let _slot = slot;
             stack::guarded(move || {
                 let ctx = condition_to_context(&bag, &structured)
@@ -1040,9 +1045,10 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(feature = "tokio")]
+    use praxis_policy_apl_core::route::EVALUATION_CAPACITY_EXCEEDED_CODE;
     use praxis_policy_apl_core::route::{
-        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
-        MAX_STRUCTURED_DEPTH,
+        EVALUATION_BUDGET_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE, MAX_STRUCTURED_DEPTH,
     };
 
     fn cel_call(expr: &str) -> PdpCall {
@@ -2437,6 +2443,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_whose_caller_gave_up_holds_its_slot_until_it_stops() {
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -2500,6 +2507,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_stops_when_its_caller_gives_up() {
         let ticks = Arc::new(AtomicUsize::new(0));

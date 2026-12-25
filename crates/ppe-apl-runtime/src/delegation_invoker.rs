@@ -36,11 +36,10 @@
 // next CMF plugin in the chain (or downstream evaluator phases) sees
 // it. Get the shared handle via `CmfPluginInvoker::extensions_arc()`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::SecondsFormat;
-use tokio::sync::Mutex;
 
 use praxis_policy_core::delegation::{
     AttenuationConfig, DelegationPayload, DelegationSubject, TokenDelegateHook,
@@ -55,6 +54,7 @@ use praxis_policy_apl_core::step::{
     DelegateStep, DelegationError, DelegationInvoker, DelegationOutcome,
 };
 
+use crate::cmf_invoker::lock;
 use crate::dispatch_plan::RouteDispatchPlan;
 
 /// Bridges APL `delegate(...)` step dispatch to PPE
@@ -100,7 +100,7 @@ impl DelegationInvoker for DelegationPluginInvoker {
     async fn delegate(&self, step: &DelegateStep) -> Result<DelegationOutcome, DelegationError> {
         let result = self.dispatch(step).await;
         if !matches!(&result, Ok(outcome) if outcome.decision == Decision::Allow) {
-            let mut ext = self.extensions.lock().await;
+            let mut ext = lock(&self.extensions);
             let mut raw = ext.raw_credentials.as_deref().cloned().unwrap_or_default();
             raw.delegation_unmet = true;
             ext.raw_credentials = Some(Arc::new(raw));
@@ -130,7 +130,7 @@ impl DelegationPluginInvoker {
         // invoke_entries. The canonical copy stays under the Mutex; this
         // snapshot is the per-call working copy. Acquired metadata is shared
         // read-only within the invocation and filtered on `read_metadata`.
-        let current_extensions = self.extensions.lock().await.clone();
+        let current_extensions = lock(&self.extensions).clone();
 
         // Read step args first — the subject / actor role selection below
         // reads from them. Step `config_override` is a yaml map per the IR;
@@ -287,7 +287,7 @@ impl DelegationPluginInvoker {
         };
 
         {
-            let mut ext_lock = self.extensions.lock().await;
+            let mut ext_lock = lock(&self.extensions);
             let merged = resolved.apply_to_extensions(ext_lock.clone());
             *ext_lock = merged;
         }

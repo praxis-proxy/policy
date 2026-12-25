@@ -56,6 +56,8 @@ in this order, or jump to the one that matches your task.
   decision records, write-ahead effect records, and writing a sink
 - [FIPS](guides/fips.md):
   OpenSSL FIPS selections, host setup, and startup checks
+- [Execution modes](guides/execution-modes.md):
+  Tokio or caller-thread execution, the blocking API, and what differs
 - [Deployment](guides/deployment.md):
   the same policy at a gateway, a sidecar, or in-framework
 - [Patterns](guides/patterns.md):

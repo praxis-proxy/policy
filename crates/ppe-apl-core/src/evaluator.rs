@@ -641,22 +641,14 @@ enum EffectOutcome {
 /// Thirty seconds matches the plugin executor's default per-plugin budget.
 pub(crate) const PDP_EVALUATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Abort `handle` if the surrounding future is dropped before join
-/// completes. A finished task is a no-op abort.
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Evaluate a decision point condition the way a PDP step is called: on its
-/// own task, under the same 30 second budget, so a panic or hang is an error.
-/// Input too deep for any resolver is an error too.
+/// Evaluate a decision point condition the way a PDP step is called:
+/// contained, under the same 30 second budget, so a panic is an error and so
+/// is a call past the budget. Under Tokio a hang is cut off at the budget.
+/// Inline, the budget is checked once the resolver returns, so one that never
+/// returns is not interrupted. Input too deep for any resolver is an error too.
 ///
 /// Authorization's `when:` and authentication's conditions both use it. The
-/// bag moves into the task as an `Arc` clone, so a caller evaluating several
+/// bag moves into the call as an `Arc` clone, so a caller evaluating several
 /// conditions against one bag copies it at most once.
 ///
 /// # Errors
@@ -682,15 +674,17 @@ pub async fn evaluate_condition_contained(
     contained(async move { pdp.evaluate_condition(&call, &bag, &structured).await }).await
 }
 
-/// Spawn the resolver call so a panic or hang cannot unwind or stall the
-/// phase. Both map to `PdpError::Dispatch`, which `Effect::Pdp` already
-/// turns into a fail-closed deny.
+/// Contain the resolver call so a panic cannot unwind the phase and, under
+/// Tokio, a hang cannot stall it. Both map to `PdpError::Dispatch`, which
+/// `Effect::Pdp` already turns into a fail-closed deny. Inline, a call past
+/// the budget is discarded once it returns; one that never returns is not
+/// interrupted.
 ///
-/// The timeout wraps the resolver future *inside* the spawn, matching
-/// the plugin executor's `invoke_contained`. Wrapping the `JoinHandle`
-/// from outside would detach the task when the budget fires, and a hung
-/// PDP would keep running. The handle itself aborts on drop so a
-/// cancelled request does not leave the resolver running.
+/// The timeout wraps the resolver future *inside* the containment, matching
+/// the plugin executor's `invoke_contained`. Under Tokio the call is a task
+/// that aborts on drop, so a timeout or a cancelled request does not leave
+/// the resolver running. Inline, the call runs to completion and a decision
+/// past the budget is discarded as a timeout, so a slow allow never lands.
 ///
 /// The structured input moves into the task as `Arc` clones only. Input
 /// that is [too deep](crate::route::StructuredInput::too_deep) denies here,
@@ -714,25 +708,24 @@ async fn evaluate_pdp_contained(
     contained(async move { pdp.evaluate_structured(&call, &bag, &structured).await }).await
 }
 
-/// Run a resolver call on its own task within [`PDP_EVALUATE_TIMEOUT`],
-/// mapping a timeout, panic or cancellation to `PdpError::Dispatch`.
+/// Run a resolver call contained within [`PDP_EVALUATE_TIMEOUT`], mapping a
+/// timeout, panic or cancellation to `PdpError::Dispatch`.
 async fn contained<T: Send + 'static>(
     work: impl Future<Output = Result<T, crate::step::PdpError>> + Send + 'static,
 ) -> Result<T, crate::step::PdpError> {
-    let join = tokio::spawn(async move { tokio::time::timeout(PDP_EVALUATE_TIMEOUT, work).await });
-    let abort = join.abort_handle();
-    let _abort_on_drop = AbortOnDrop(abort);
-    match join.await {
+    let contained = praxis_policy_orchestration::contain(async move {
+        praxis_policy_orchestration::timeout(PDP_EVALUATE_TIMEOUT, || Duration::ZERO, work).await
+    })
+    .await;
+    match contained {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(crate::step::PdpError::Dispatch("PDP timed out".into())),
-        Err(join_err) => {
-            let message = if join_err.is_panic() {
-                format!("PDP task panicked: {join_err}")
-            } else {
-                format!("PDP task cancelled: {join_err}")
-            };
-            Err(crate::step::PdpError::Dispatch(message))
-        },
+        Err(praxis_policy_orchestration::Escaped::Panicked(message)) => Err(
+            crate::step::PdpError::Dispatch(format!("PDP task panicked: {message}")),
+        ),
+        Err(praxis_policy_orchestration::Escaped::Cancelled(message)) => Err(
+            crate::step::PdpError::Dispatch(format!("PDP task cancelled: {message}")),
+        ),
     }
 }
 
@@ -1457,11 +1450,11 @@ async fn dispatch_elicitation(
 /// # Concurrency model
 ///
 /// Built on [`praxis_policy_orchestration::run_branches`], the same
-/// `JoinSet` and abort-on-deny primitive `praxis-policy-core`'s executor uses
-/// for its concurrent phase. Each branch is `tokio::spawn`ed onto the
-/// runtime, so branches get true OS-thread parallelism (vs. the v1
-/// implementation's `join_all`, which only interleaved on one
-/// task). To meet the `'static + Send` bounds for spawning, the
+/// abort-on-deny primitive `praxis-policy-core`'s executor uses for its
+/// concurrent phase. Under Tokio each branch is spawned onto the runtime,
+/// so branches get true OS-thread parallelism. Without a runtime they run
+/// one at a time in declaration order and nothing after a deny starts. To
+/// meet the `'static + Send` bounds for spawning, the
 /// invoker references are `&Arc<dyn ...>` — we `Arc::clone` an
 /// owned reference into each branch closure.
 ///
@@ -1504,8 +1497,8 @@ fn dispatch_parallel<'a>(
         // Build one spawn-ready branch future per effect. Each branch
         // owns:
         //   * a cloned bag and payload — branch mutations stay local;
-        //   * cloned Arcs to the invokers — `'static + Send`, ready for
-        //     `tokio::spawn`;
+        //   * cloned Arcs to the invokers — `'static + Send`, ready to
+        //     spawn;
         //   * an owned copy of the effect to evaluate (clone is cheap
         //     for the variants `Parallel` can hold: Allow, Deny, Plugin,
         //     Taint, Sequential, Parallel, When, Pdp).

@@ -82,7 +82,8 @@ impl PdpResolver for FaultPdp {
             }),
             InjectedFailure::Error => Err(PdpError::Dispatch("injected PDP error".into())),
             InjectedFailure::Hang => {
-                tokio::time::sleep(PDP_EVALUATE_TIMEOUT + Duration::from_secs(30)).await;
+                praxis_policy_orchestration::sleep(PDP_EVALUATE_TIMEOUT + Duration::from_secs(30))
+                    .await;
                 Ok(PdpDecision {
                     cacheable: true,
                     decision: Decision::Allow,

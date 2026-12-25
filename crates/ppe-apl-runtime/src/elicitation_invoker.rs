@@ -34,10 +34,9 @@
 // subject) through the normal hook extensions argument. Get the handle
 // via `CmfPluginInvoker::extensions_arc()`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 
 use praxis_policy_core::elicitation::{
     BINDING_MISMATCH_CODE, CHANNEL_FAILURE_CODES, ElicitationHook, ElicitationOp,
@@ -52,6 +51,7 @@ use praxis_policy_apl_core::step::{
     ElicitationStatus, ElicitationValidation,
 };
 
+use crate::cmf_invoker::lock;
 use crate::dispatch_plan::RouteDispatchPlan;
 
 /// Bridges APL elicitation-step dispatch (`require_approval(...)`,
@@ -131,7 +131,7 @@ impl ElicitationPluginInvoker {
         payload: ElicitationPayload,
     ) -> Result<ElicitationPayload, ElicitationError> {
         let entry = self.entry_for(plugin_name)?;
-        let current_extensions = self.extensions.lock().await.clone();
+        let current_extensions = lock(&self.extensions).clone();
 
         let (result, _bg) = self
             .engine

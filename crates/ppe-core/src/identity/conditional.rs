@@ -317,7 +317,7 @@ struct LazyOverride {
     built: OnceLock<HookEntry>,
     /// When the last failed build may be retried, and the backoff it set.
     /// Held across a build, so concurrent requests wait for one attempt.
-    failed: tokio::sync::Mutex<Option<(tokio::time::Instant, Duration)>>,
+    failed: futures::lock::Mutex<Option<(praxis_policy_orchestration::Instant, Duration)>>,
 }
 
 impl LazyOverride {
@@ -331,7 +331,9 @@ impl LazyOverride {
         if let Some(entry) = self.built.get() {
             return Some(entry.clone());
         }
-        if failed.is_some_and(|(retry_at, _)| tokio::time::Instant::now() < retry_at) {
+        if failed
+            .is_some_and(|(retry_at, _)| praxis_policy_orchestration::Instant::now() < retry_at)
+        {
             return None;
         }
         if let Some(instance) = builder.build(&self.base, &self.overrides).await {
@@ -348,7 +350,10 @@ impl LazyOverride {
             "an authentication override could not be built; requests choosing it are denied \
              until a retry succeeds",
         );
-        *failed = Some((tokio::time::Instant::now() + backoff, backoff));
+        *failed = Some((
+            praxis_policy_orchestration::Instant::now() + backoff,
+            backoff,
+        ));
         None
     }
 }
@@ -366,7 +371,7 @@ fn prepare(steps: Vec<PlanStep>, wrap: impl Fn(usize) -> Wrap) -> Vec<Step> {
                 overrides,
                 wrap: wrap(i),
                 built: OnceLock::new(),
-                failed: tokio::sync::Mutex::new(None),
+                failed: futures::lock::Mutex::new(None),
             })),
         })
         .collect()
@@ -1780,7 +1785,13 @@ mod tests {
     /// neither may stall or unwind the request.
     #[test]
     fn a_decision_point_that_hangs_or_panics_is_a_condition_error() {
-        for source in ["hang", "panic"] {
+        // Inline, nothing preempts a hang: its timeout is checked on return.
+        let sources: &[&str] = if cfg!(feature = "tokio") {
+            &["hang", "panic"]
+        } else {
+            &["panic"]
+        };
+        for &source in sources {
             let mut plan = AuthenticationPlan::default();
             plan.push_when(None, condition(cel(source)), Ok(Vec::new()));
             plan.push_always(Vec::new());

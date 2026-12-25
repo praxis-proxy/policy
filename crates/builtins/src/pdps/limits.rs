@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! Concurrency cap shared by the in-process PDPs that evaluate on Tokio's
-//! blocking pool.
+//! blocking pool, or inline when no runtime drives the call.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use praxis_policy_core::crypto::IntervalLog;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -27,19 +27,31 @@ pub(crate) const ALARM_INTERVAL_SECS: u64 = 60; // 1 minute
 // Evaluation Slots
 // -----------------------------------------------------------------------------
 
-/// Slots for evaluations in progress. A permit travels into the blocking
+/// Slots for evaluations in progress. A slot travels into the blocking
 /// closure, so it frees when the evaluation returns, not when its caller does.
+/// Slots are only ever tried, never waited for, so a count is all they need
+/// and they work with or without a runtime.
 #[derive(Debug)]
 pub(crate) struct EvaluationSlots {
     alarms: Arc<EvaluationAlarms>,
     limit: usize,
-    permits: Arc<Semaphore>,
+    in_use: Arc<AtomicUsize>,
+}
+
+/// One evaluation's slot, freed when dropped.
+#[derive(Debug)]
+pub(crate) struct EvaluationSlot(Arc<AtomicUsize>);
+
+impl Drop for EvaluationSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl EvaluationSlots {
-    /// `limit` slots, capped at what a semaphore can hold.
+    /// `limit` slots.
     pub(crate) fn new(limit: NonZeroUsize) -> Self {
-        Self::with_limit(limit.get().min(Semaphore::MAX_PERMITS))
+        Self::with_limit(limit.get())
     }
 
     /// The alarms of this decision point, for an evaluation to raise once its
@@ -50,8 +62,14 @@ impl EvaluationSlots {
 
     /// A free slot, or `None` when every slot is in use. Never waits. A
     /// refusal raises `pdp_evaluation_capacity_exceeded` for `dialect`.
-    pub(crate) fn try_acquire(&self, dialect: &str) -> Option<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.permits).try_acquire_owned().ok();
+    pub(crate) fn try_acquire(&self, dialect: &str) -> Option<EvaluationSlot> {
+        let permit = self
+            .in_use
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |in_use| {
+                (in_use < self.limit).then_some(in_use + 1)
+            })
+            .ok()
+            .map(|_| EvaluationSlot(Arc::clone(&self.in_use)));
         if permit.is_none()
             && let Some(suppressed) = self.alarms.capacity.admit()
         {
@@ -72,7 +90,7 @@ impl EvaluationSlots {
         Self {
             alarms: Arc::new(EvaluationAlarms::new()),
             limit,
-            permits: Arc::new(Semaphore::new(limit)),
+            in_use: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
