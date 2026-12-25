@@ -111,8 +111,8 @@ pub use {
 };
 
 pub use praxis_policy_apl_runtime::{
-    AplOptions, DispatchCache, MemorySessionStore, PdpFactory, PdpHostServices, SessionStore,
-    SessionStoreFactory, register_apl,
+    AplOptions, DispatchCache, MemorySessionStore, MemorySessionStoreFactory, PdpFactory,
+    PdpHostServices, SessionStore, SessionStoreFactory, register_apl,
 };
 pub use praxis_policy_core::config::ContentKeySource;
 pub use praxis_policy_core::engine::PolicyEngine;

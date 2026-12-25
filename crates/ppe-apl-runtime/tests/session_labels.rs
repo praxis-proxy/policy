@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 
 use praxis_policy_apl_runtime::{
-    AplOptions, DispatchCache, MemorySessionStore, SessionStore, SessionStoreError, register_apl,
+    AplOptions, DispatchCache, MemorySessionStore, MemorySessionStoreFactory, SessionStore,
+    SessionStoreError, register_apl,
 };
 use praxis_policy_core::cmf::enums::Role;
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
@@ -279,6 +280,33 @@ async fn a_reload_without_a_session_store_block_returns_to_the_host_store() {
         host_store.writes.load(Ordering::Relaxed),
         1,
         "the policy in force selects no store"
+    );
+}
+
+#[tokio::test]
+async fn engines_given_one_memory_factory_share_sessions() {
+    let factory = Arc::new(MemorySessionStoreFactory::default());
+    let engine = || {
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory("reader", Box::new(ReaderFactory));
+        let mut options = AplOptions::in_process();
+        options.session_store_factories.push(factory.clone());
+        register_apl(&engine, options);
+        engine
+            .load_config_yaml(&format!(
+                "{POLICY}global:\n  session_store:\n    kind: memory\n"
+            ))
+            .expect("the policy loads");
+        engine
+    };
+    let (first, second) = (engine(), engine());
+
+    call(&first, "save", Session::Identity).await;
+
+    let result = call(&second, "send", Session::Identity).await;
+    assert!(
+        !result.continue_processing,
+        "the second engine must see the label"
     );
 }
 
