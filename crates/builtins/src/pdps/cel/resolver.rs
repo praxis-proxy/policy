@@ -1045,9 +1045,10 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(feature = "tokio")]
+    use praxis_policy_apl_core::route::EVALUATION_CAPACITY_EXCEEDED_CODE;
     use praxis_policy_apl_core::route::{
-        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
-        MAX_STRUCTURED_DEPTH,
+        EVALUATION_BUDGET_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE, MAX_STRUCTURED_DEPTH,
     };
 
     fn cel_call(expr: &str) -> PdpCall {
@@ -2442,6 +2443,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_whose_caller_gave_up_holds_its_slot_until_it_stops() {
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -2505,6 +2507,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_stops_when_its_caller_gives_up() {
         let ticks = Arc::new(AtomicUsize::new(0));

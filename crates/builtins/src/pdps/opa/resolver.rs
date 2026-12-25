@@ -1116,9 +1116,10 @@ data:
 mod eval_tests {
     use super::*;
 
+    #[cfg(feature = "tokio")]
+    use praxis_policy_apl_core::route::EVALUATION_CAPACITY_EXCEEDED_CODE;
     use praxis_policy_apl_core::route::{
-        EVALUATION_BUDGET_EXCEEDED_CODE, EVALUATION_CAPACITY_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE,
-        MAX_STRUCTURED_DEPTH,
+        EVALUATION_BUDGET_EXCEEDED_CODE, INPUT_TOO_DEEP_CODE, MAX_STRUCTURED_DEPTH,
     };
 
     /// Build a resolver from a set of inline global modules.
@@ -2224,6 +2225,7 @@ modules:
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_frees_its_blocking_thread_within_its_time_budget() {
         let resolver = resolver(&[PAIRWISE_JOIN], OnError::Deny);
@@ -2426,6 +2428,7 @@ modules:
         }
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn an_evaluation_whose_caller_gave_up_holds_its_slot_until_it_stops() {
         let resolver = resolver(&[PAIRWISE_JOIN], OnError::Allow)
