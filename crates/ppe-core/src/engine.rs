@@ -4598,10 +4598,18 @@ impl PolicyEngine {
                 break;
             };
             // Contained, so a panicking instance is still released and the
-            // rest, and the engine, finish shutting down.
+            // rest, and the engine, finish shutting down. Polled in place: a
+            // dropped shutdown then drops this call with the gate still held,
+            // so a retry never calls an instance still shutting down.
             let retirement = shut_down_route_instance(Arc::clone(&plugin));
-            if let Err(escaped) = praxis_policy_orchestration::contain(retirement).await {
-                error!(error = %escaped, "A route override instance did not shut down");
+            if futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(retirement))
+                .await
+                .is_err()
+            {
+                error!(
+                    plugin = %plugin.config().name,
+                    "A route override instance panicked while shutting down, contained",
+                );
             }
             lock_instances().retain(|instance| !Arc::ptr_eq(instance, &plugin));
         }
@@ -7151,14 +7159,21 @@ impl PolicyEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A route cache and any request still running hold their own
         // reference, so a sole owner here means nothing can call it again.
-        instances.retain(|instance| {
-            Arc::strong_count(instance) != 1
-                || self
-                    .task_tracker
-                    .spawn(shut_down_route_instance(Arc::clone(instance)))
-                    .is_err()
-        });
+        let accepted: Vec<_> = instances
+            .extract_if(.., |instance| {
+                Arc::strong_count(instance) == 1
+                    && self
+                        .task_tracker
+                        .spawn(shut_down_route_instance(Arc::clone(instance)))
+                        .is_ok()
+            })
+            .collect();
         instances.push(Arc::clone(plugin));
+        drop(instances);
+        // Released after the lock: a retirement that has already finished
+        // leaves the last reference here, and dropping it runs the plugin's
+        // destructor, which is host code.
+        drop(accepted);
     }
 
     /// Shut down, on this thread, the tracked override instances no route
