@@ -145,9 +145,17 @@ pub fn hook_pair_for_entity(entity_type: &str) -> Option<(&'static str, &'static
 /// `plugin_registry` is populated by `visit_plugins` (called once per
 /// load); the layer fields are populated as the visitor walks
 /// `global` / `defaults` / `policies` / `routes`.
+///
+/// Whatever a document configures belongs here and not on the visitor, which
+/// outlives the load: `visit_plugins` starts each load on a fresh state.
 #[derive(Default)]
 struct VisitorState {
     plugin_registry: PluginRegistry,
+    /// The store `global.session_store` selects. `None` leaves the host's.
+    session_store: Option<Arc<dyn SessionStore>>,
+    /// Static `data.*` tree of this load: the one the host injected or, without
+    /// one, what `global.attribute_files` lists.
+    attribute_tree: Arc<AttributeTree>,
     global_layer: Option<CompiledRoute>,
     default_layers: HashMap<String, CompiledRoute>,
     tag_layers: HashMap<String, CompiledRoute>,
@@ -180,20 +188,12 @@ struct VisitorState {
 pub struct AplConfigVisitor {
     state: RwLock<VisitorState>,
     dispatch_cache: Arc<DispatchCache>,
-    /// Active session store. Behind a `RwLock` because a
-    /// `global.session_store` block can swap it during the
-    /// config walk (`visit_global`), which runs before route handlers
-    /// capture the store in `visit_route`. Only touched during the
-    /// single-threaded config walk — never on the request hot path,
-    /// where each handler holds its own cloned `Arc`.
-    session_store: RwLock<Arc<dyn SessionStore>>,
-    /// Static `data.*` attribute tree, shared into every installed
-    /// handler. Set once before the config walk via
-    /// [`Self::set_attribute_tree`]; defaults to empty. Behind a `RwLock`
-    /// only because it's set after construction — like `session_store`,
-    /// it's touched only during the single-threaded config walk, never on
-    /// the request hot path (handlers hold their own cloned `Arc`).
-    attribute_tree: RwLock<Arc<AttributeTree>>,
+    /// The host's session store, used by every load whose document has no
+    /// `global.session_store` block.
+    session_store: Arc<dyn SessionStore>,
+    /// The `data.*` tree the host injected with [`Self::set_attribute_tree`],
+    /// empty when it injected none. Each load starts from it.
+    injected_attribute_tree: RwLock<Arc<AttributeTree>>,
     engine: Weak<PolicyEngine>,
     /// Baseline capabilities granted to every synthetic `AplRouteHandler`
     /// the visitor installs. Unioned with the per-route plugin
@@ -220,8 +220,8 @@ impl AplConfigVisitor {
         let mut visitor = Self {
             state: RwLock::new(VisitorState::default()),
             dispatch_cache,
-            session_store: RwLock::new(session_store),
-            attribute_tree: RwLock::new(Arc::new(AttributeTree::empty())),
+            session_store,
+            injected_attribute_tree: RwLock::new(Arc::new(AttributeTree::empty())),
             engine,
             base_capabilities: default_base_capabilities(),
             session_store_factories: HashMap::new(),
@@ -252,10 +252,11 @@ impl AplConfigVisitor {
     /// the tree during the config walk). Load it from any
     /// [`praxis_policy_apl_core::AttributeSource`] — e.g.
     /// `FileAttributeSource::new(paths).load()?` — or hand-build one.
-    /// Replacing a previously-set tree is allowed (last set wins).
+    /// Replacing a previously-set tree is allowed (last set wins), and every
+    /// later load uses it.
     pub fn set_attribute_tree(&self, tree: AttributeTree) {
         let mut slot = self
-            .attribute_tree
+            .injected_attribute_tree
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Arc::new(tree);
@@ -279,12 +280,10 @@ impl AplConfigVisitor {
             .insert(factory.kind().to_owned(), factory);
     }
 
-    /// Parse the optional `global.session_store` block and swap the
-    /// active store. Looks up the factory by `kind`, builds the store,
-    /// and replaces the constructor-supplied default. Runs during
-    /// `visit_global` — before `visit_route` clones the store into each
-    /// handler — so the selected store is the one handlers capture.
-    /// Absent block → no-op (the default store stays active).
+    /// Parse the optional `global.session_store` block and select its store
+    /// for this load. Looks up the factory by `kind` and builds the store.
+    /// Runs during `visit_global` — before `visit_route` clones the store into
+    /// each handler — so the selected store is the one handlers capture.
     fn build_session_store_from_config(
         &self,
         block: &serde_yaml::Value,
@@ -305,33 +304,33 @@ impl AplConfigVisitor {
         let store = factory
             .build(block)
             .map_err(|e| format!("global.session_store (kind='{kind}') failed to build: {e}"))?;
-        *self
-            .session_store
+        self.state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_store = Some(store);
         Ok(())
     }
 
     /// Load the static `data.*` tree from a `global.attribute_files`
-    /// list and install it. Paths resolve relative to the process CWD
+    /// list for this load. Paths resolve relative to the process CWD
     /// (the config is loaded from a string, so there is no config-file
     /// directory to anchor to). Fail-fast: a missing file or a same-leaf
     /// merge conflict aborts config load.
     ///
     /// Precedence: a tree injected via
     /// [`AplConfigVisitor::set_attribute_tree`] before the config walk
-    /// wins — declarative `attribute_files` is skipped when a non-empty
-    /// tree is already present (injected > `attribute_files` > none).
+    /// wins — declarative `attribute_files` is skipped when that tree is
+    /// non-empty (injected > `attribute_files` > none).
     fn build_attribute_tree_from_config(
         &self,
         entries: &serde_yaml::Sequence,
     ) -> Result<(), VisitorError> {
         {
-            let current = self
-                .attribute_tree
+            let state = self
+                .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !current.is_empty() {
+            if !state.attribute_tree.is_empty() {
                 tracing::info!(
                     "global.attribute_files present but an attribute tree was already \
                      injected via set_attribute_tree — keeping the injected tree \
@@ -355,10 +354,10 @@ impl AplConfigVisitor {
         let tree = crate::attribute_source::FileAttributeSource::new(paths)
             .load()
             .map_err(|e| format!("global.attribute_files failed to load: {e}"))?;
-        *self
-            .attribute_tree
+        self.state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(tree);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attribute_tree = Arc::new(tree);
         Ok(())
     }
 
@@ -374,8 +373,8 @@ impl AplConfigVisitor {
     }
 
     /// Snapshot the request-time dispatch state — plugin registry, PDP
-    /// router, and active session store — each `Arc`-wrapped for a handler
-    /// to capture. Reads the visitor's `RwLock`s once through a single
+    /// router, active session store, and `data.*` tree — each `Arc`-wrapped
+    /// for a handler to capture. Reads the visitor's state once through a single
     /// poison-recovery path shared by both handler-install sites
     /// (`visit_global`'s entity-less HTTP handler and `visit_route`'s
     /// per-entity handlers) so the policy can't diverge between them. The
@@ -386,21 +385,20 @@ impl AplConfigVisitor {
         Arc<PluginRegistry>,
         Arc<dyn PdpResolver>,
         Arc<dyn SessionStore>,
+        Arc<AttributeTree>,
     ) {
-        let plugin_registry = {
-            let state = self
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::new(state.plugin_registry.clone())
-        };
         let pdp_router_arc: Arc<dyn PdpResolver> = self.pdp_router();
-        let session_store = self
-            .session_store
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        (plugin_registry, pdp_router_arc, session_store)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session_store = state.session_store.as_ref().unwrap_or(&self.session_store);
+        (
+            Arc::new(state.plugin_registry.clone()),
+            pdp_router_arc,
+            Arc::clone(session_store),
+            Arc::clone(&state.attribute_tree),
+        )
     }
 
     /// Run each PDP step's load-time check against the registered resolvers,
@@ -936,18 +934,16 @@ impl ConfigVisitor for AplConfigVisitor {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.plugin_registry.clear();
-        // A load starts the reachability tally over. `visit_plugins` runs once
-        // per load before any section, so it is the only place that can.
-        state.declared_plugin_hooks.clear();
-        state.reached_plugin_hooks.clear();
-        state.reached_plugin_names.clear();
-        state.global_layer = None;
-        state.default_layers.clear();
-        state.tag_layers.clear();
-        state.global_assertions = None;
-        state.default_assertions.clear();
-        state.tag_assertions.clear();
+        // `visit_plugins` runs once per load before any section, so it is the
+        // only place that can drop what the previous document set.
+        *state = VisitorState {
+            attribute_tree: self
+                .injected_attribute_tree
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            ..VisitorState::default()
+        };
         for cfg in plugins {
             state
                 .declared_plugin_hooks
@@ -1003,8 +999,8 @@ impl ConfigVisitor for AplConfigVisitor {
         // before committing the config, so route handlers take them from the
         // engine.
 
-        // Process an optional `global.session_store` block: swap the
-        // active store before `visit_route` clones it into handlers.
+        // Process an optional `global.session_store` block: select the
+        // store before `visit_route` clones it into handlers.
         if let Some(block) = apl_block.get("session_store") {
             self.build_session_store_from_config(block)?;
         }
@@ -1100,16 +1096,8 @@ impl ConfigVisitor for AplConfigVisitor {
         if (installs_pre_handler || installs_post_handler)
             && let Some((hook_request, hook_response)) = hook_pair_for_entity(ENTITY_HTTP)
         {
-            let (plugin_registry, pdp_router_arc, session_store) = self.snapshot_dispatch_state();
-            // Snapshot the static attribute tree (built above from
-            // `attribute_files`, or pre-injected). The entity-less HTTP
-            // catch-all handler resolves `data.*` refs against the same
-            // tree the entity routes do.
-            let attribute_tree = self
-                .attribute_tree
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let (plugin_registry, pdp_router_arc, session_store, attribute_tree) =
+                self.snapshot_dispatch_state();
             // The handler runs `global` at the HTTP hooks, so the narrowing
             // report must count them; the entity catch-alls record CMF hooks
             // only, which would otherwise read as narrowed `http.*` coverage.
@@ -1360,12 +1348,13 @@ impl AplConfigVisitor {
 
         // Snapshot the dispatch state once outside the per-entity loop.
         // `visit_plugins` populated the registry before any `visit_route`
-        // call; the router + session store were finalized in `visit_global`.
-        // Routes share all three, so cloning each into an `Arc` once and
-        // handing clones to each handler is cheaper than re-reading the
-        // RwLocks per entity. Cloning `PdpRouter` is refcount bumps on each
-        // inner resolver — cheap.
-        let (plugin_registry, pdp_router_arc, session_store) = self.snapshot_dispatch_state();
+        // call; the router, session store and `data.*` tree were finalized in
+        // `visit_global`. Routes share them all, so cloning each into an `Arc`
+        // once and handing clones to each handler is cheaper than re-reading
+        // the RwLocks per entity. Cloning `PdpRouter` is refcount bumps on
+        // each inner resolver — cheap.
+        let (plugin_registry, pdp_router_arc, session_store, attribute_tree) =
+            self.snapshot_dispatch_state();
 
         // Route-level denial response (transpiled `denyWith`) — parsed once;
         // its input (`yaml`) is loop-invariant across the entity names this
@@ -1618,14 +1607,6 @@ impl AplConfigVisitor {
                 self.record_reached_plugins(&route_arc, hook_pre, hook_post);
             }
 
-            // Snapshot the static attribute tree (set before the walk).
-            // Each handler captures its own `Arc` clone — shared, not copied.
-            let attribute_tree = self
-                .attribute_tree
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-
             // Install the halves the route declares. Each handler instance is
             // bound to ONE phase so the executor can pick the right entry-point
             // off the (entity_type, entity_name, scope, hook_name) key. The two
@@ -1667,7 +1648,7 @@ impl AplConfigVisitor {
                     &self.engine,
                     Some(Arc::clone(&pdp_router_arc)),
                     &self.base_capabilities,
-                    attribute_tree,
+                    Arc::clone(&attribute_tree),
                 );
             }
         }

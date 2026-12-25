@@ -92,6 +92,16 @@ routes:
         - "require(caller_workload.client_id == 'agent-007')"
 "#;
 
+const SAVE_POLICY: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: save
+    authorization:
+      pre_invocation:
+        - "taint(secret, session)"
+"#;
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -238,6 +248,37 @@ async fn a_label_the_session_already_holds_is_not_written_again() {
         store.writes.load(Ordering::Relaxed),
         1,
         "only the first request adds the label to the session"
+    );
+}
+
+#[tokio::test]
+async fn a_reload_without_a_session_store_block_returns_to_the_host_store() {
+    let host_store = Arc::new(CountingStore::default());
+    let engine = Arc::new(PolicyEngine::default());
+    let mut options = AplOptions::in_process();
+    options.session_store = host_store.clone();
+    register_apl(&engine, options);
+    engine
+        .load_config_yaml(&format!(
+            "{SAVE_POLICY}global:\n  session_store:\n    kind: memory\n"
+        ))
+        .expect("the policy loads");
+    call(&engine, "save", Session::Identity).await;
+    assert_eq!(
+        host_store.writes.load(Ordering::Relaxed),
+        0,
+        "the block selects a store of its own"
+    );
+
+    engine
+        .load_config_yaml(SAVE_POLICY)
+        .expect("the policy reloads");
+    call(&engine, "save", Session::Identity).await;
+
+    assert_eq!(
+        host_store.writes.load(Ordering::Relaxed),
+        1,
+        "the policy in force selects no store"
     );
 }
 

@@ -61,6 +61,9 @@ the same leaf to different values cause a load error. A file without the `data:`
 wrapper is also rejected. Either error stops the gateway before it can route
 against incorrect attributes.
 
+Each configuration load reads the files again, so a reload applies their current
+content. Dropping `attribute_files:` drops the data it loaded.
+
 The built-in loader reads files. A host whose attributes live in etcd, a
 database, or a k8s ConfigMap implements the `AttributeSource` trait, loads the
 tree at startup, and injects it in code — an injected tree takes precedence over
@@ -118,8 +121,8 @@ second, shadow policy engine. It provisions the facts; APL decides with them.
 Capability-Gating](../concepts/extensions.md)): predicates read it exactly like
 `subject.*` or `session.labels`, and it composes with them freely —
 `data.tenants[subject.tenant].data_region` ties a static fact to a per-request
-identity in one predicate. The tree is loaded once at startup and shared across
-requests, so reading it costs nothing on the hot path.
+identity in one predicate. The tree is loaded with the configuration and shared
+across requests, so reading it costs nothing on the hot path.
 [Identity](identity.md) supplies the *dynamic* attributes a request carries;
 static provisioning supplies the *stable* ones a deployment maintains. A
 predicate reasons over both.
