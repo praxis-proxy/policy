@@ -381,6 +381,10 @@ impl crate::identity::conditional::BuildOverride for OverrideBuilder<'_> {
             built,
         )
         .await;
+        // After the deadline has been judged, so another instance's shutdown
+        // is never charged to this resolver's build. `outcome` still holds the
+        // new instance, which keeps it out of the sweep.
+        self.engine.retire_unused_route_instances().await;
         if let Ok(Some(entry)) = outcome {
             return Some(entry);
         }
@@ -4192,15 +4196,31 @@ impl PolicyEngine {
             // cancelled leaves nothing behind.
             let on_caller_thread = !praxis_policy_orchestration::runs_detached();
             if on_caller_thread {
-                let registry = &self.load_runtime().registry;
+                let snapshot = self.load_runtime();
+                let registry = &snapshot.registry;
                 let plugins: Vec<_> = registry
                     .plugin_names()
                     .iter()
                     .filter_map(|name| registry.get(name))
                     .collect();
-                if let Err(refused) =
-                    refuse_fire_and_forget(plugins.iter().map(|plugin| plugin.trusted_config()))
-                {
+                // A route annotation or catch-all handler is dispatched by its
+                // own mode, outside the registry.
+                let annotated = snapshot
+                    .route_annotations
+                    .values()
+                    .chain(
+                        snapshot
+                            .entity_catchalls
+                            .values()
+                            .filter_map(|catchall| catchall.entry.as_ref()),
+                    )
+                    .map(|entry| entry.plugin_ref.trusted_config());
+                if let Err(refused) = refuse_fire_and_forget(
+                    plugins
+                        .iter()
+                        .map(|plugin| plugin.trusted_config())
+                        .chain(annotated),
+                ) {
                     drop(writer);
                     return Err(refused);
                 }
@@ -4577,7 +4597,12 @@ impl PolicyEngine {
             let Some(plugin) = lock_instances().first().cloned() else {
                 break;
             };
-            shut_down_route_instance(Arc::clone(&plugin)).await;
+            // Contained, so a panicking instance is still released and the
+            // rest, and the engine, finish shutting down.
+            let retirement = shut_down_route_instance(Arc::clone(&plugin));
+            if let Err(escaped) = praxis_policy_orchestration::contain(retirement).await {
+                error!(error = %escaped, "A route override instance did not shut down");
+            }
             lock_instances().retain(|instance| !Arc::ptr_eq(instance, &plugin));
         }
 
@@ -6972,7 +6997,8 @@ impl PolicyEngine {
             return Vec::new();
         }
 
-        self.track_route_instance(&instance.plugin).await;
+        self.track_route_instance(&instance.plugin);
+        self.retire_unused_route_instances().await;
 
         // One PluginRef shared across the new instance's handlers —
         // all hooks served by one instance share a circuit breaker
@@ -7095,7 +7121,7 @@ impl PolicyEngine {
             return None;
         }
 
-        self.track_route_instance(&instance.plugin).await;
+        self.track_route_instance(&instance.plugin);
 
         // Independent circuit breaker + fresh UUID per (kind, name, config)
         // — see the doc comment above for why we don't share with the base.
@@ -7110,55 +7136,58 @@ impl PolicyEngine {
         })
     }
 
-    /// Keep an override instance until it is shut down, and shut down the ones
-    /// no route uses any more.
-    async fn track_route_instance(&self, plugin: &Arc<dyn Plugin>) {
-        let retired = {
-            let mut instances = self
-                .route_instances
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A route cache and any request still running hold their own
-            // reference, so a sole owner here means nothing can call it again.
-            let retired: Vec<_> = instances
-                .extract_if(.., |instance| Arc::strong_count(instance) == 1)
-                .collect();
-            instances.push(Arc::clone(plugin));
-            retired
-        };
-        let mut inline = Vec::new();
-        for instance in retired {
-            if self
-                .task_tracker
-                .spawn(shut_down_route_instance(Arc::clone(&instance)))
-                .is_err()
-            {
-                inline.push(instance);
-            }
-        }
-        if inline.is_empty() {
+    /// Keep an override instance until it is shut down, and hand the ones no
+    /// route uses any more to the runtime to shut down.
+    ///
+    /// An instance leaves the tracked list only once the runtime has accepted
+    /// its shutdown, in the same step under the list's lock. One the runtime
+    /// refuses, because a shutdown has closed admission or no runtime drives
+    /// this thread, is therefore always there for that shutdown's scan, or
+    /// for [`Self::retire_unused_route_instances`].
+    fn track_route_instance(&self, plugin: &Arc<dyn Plugin>) {
+        let mut instances = self
+            .route_instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A route cache and any request still running hold their own
+        // reference, so a sole owner here means nothing can call it again.
+        instances.retain(|instance| {
+            Arc::strong_count(instance) != 1
+                || self
+                    .task_tracker
+                    .spawn(shut_down_route_instance(Arc::clone(instance)))
+                    .is_err()
+        });
+        instances.push(Arc::clone(plugin));
+    }
+
+    /// Shut down, on this thread, the tracked override instances no route
+    /// uses any more. Only where no runtime can take them: under one, a
+    /// refusal means a shutdown has closed admission. That shutdown tears
+    /// down every tracked instance once its drain is done, and a dropped one
+    /// leaves them to the next retirement, so the request preparing an
+    /// override never waits on another's shutdown.
+    async fn retire_unused_route_instances(&self) {
+        if praxis_policy_orchestration::runs_detached() {
             return;
         }
-        // Under a runtime, a refusal means a shutdown has closed admission.
-        // That shutdown tears down every tracked instance once its drain is
-        // done, and a dropped one leaves them to the next retirement, so the
-        // request preparing an override never waits on another's shutdown.
-        if praxis_policy_orchestration::runs_detached() {
-            self.route_instances
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(inline);
+        // Each stays tracked until its shutdown returns, so a caller that
+        // drops this future leaves the rest to the next retirement or to
+        // `shutdown`. The reference held here keeps another retirement from
+        // taking one.
+        let unused: Vec<_> = self
+            .route_instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|instance| Arc::strong_count(instance) == 1)
+            .cloned()
+            .collect();
+        if unused.is_empty() {
             return;
         }
         let _retiring = InlineRetirement::begin(self);
-        // Tracked again until each shutdown returns, so a caller that drops
-        // this future leaves the rest to the next retirement or to `shutdown`.
-        // The reference held here keeps another retirement from taking one.
-        self.route_instances
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(inline.iter().cloned());
-        for instance in inline {
+        for instance in unused {
             // The gate `shutdown` holds while it drains these, so an instance
             // it has already shut down and released is skipped here.
             let _teardown = self.route_teardown.lock().await;
@@ -9768,6 +9797,85 @@ plugins:
         );
     }
 
+    /// Track `plugin` and retire what no route uses any more, as preparing an
+    /// override does.
+    async fn track_and_retire(engine: &PolicyEngine, plugin: &Arc<dyn Plugin>) {
+        engine.track_route_instance(plugin);
+        engine.retire_unused_route_instances().await;
+    }
+
+    #[test]
+    fn a_panicking_route_instance_does_not_stop_shutdown() {
+        struct PanickingShutdown(PluginConfig);
+
+        #[async_trait]
+        impl Plugin for PanickingShutdown {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+
+            async fn shutdown(&self) -> Result<(), Box<PluginError>> {
+                panic!("route instance shutdown fixture");
+            }
+        }
+
+        let engine = PolicyEngine::default();
+        engine.initialize_blocking().expect("initialize");
+        let panicking: Arc<dyn Plugin> = Arc::new(PanickingShutdown(make_config(
+            "panicking",
+            10,
+            PluginMode::Sequential,
+        )));
+        engine.track_route_instance(&panicking);
+
+        engine
+            .shutdown_blocking()
+            .expect("nothing is detached in caller-thread mode");
+
+        assert!(engine.route_instances.lock().unwrap().is_empty());
+        assert!(!engine.is_initialized(), "the shutdown ran to its end");
+    }
+
+    #[test]
+    fn a_fire_and_forget_route_annotation_is_refused_on_a_sync_engine() {
+        struct Annotated(PluginConfig);
+
+        #[async_trait]
+        impl Plugin for Annotated {
+            fn config(&self) -> &PluginConfig {
+                &self.0
+            }
+        }
+
+        #[async_trait]
+        impl AnyHookHandler for Annotated {
+            async fn invoke(
+                &self,
+                _payload: &dyn PluginPayload,
+                _extensions: &Extensions,
+                _ctx: &mut PluginContext,
+            ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+                let result: PluginResult<TestPayload> = PluginResult::allow();
+                Ok(crate::executor::erase_result(result))
+            }
+
+            test_hook_name!();
+        }
+
+        let engine = PolicyEngine::default();
+        let config = make_config("annotated-faf", 10, PluginMode::FireAndForget);
+        let handler = Arc::new(Annotated(config.clone()));
+        engine.annotate_route("tool", "search", None, "test_hook", handler, config);
+
+        let refused = engine.initialize_blocking();
+
+        assert!(
+            matches!(&refused, Err(e) if e.to_string().contains("annotated-faf")),
+            "the annotation is refused for its mode: {refused:?}"
+        );
+        assert!(!engine.is_initialized());
+    }
+
     #[test]
     fn a_panicking_inline_retirement_does_not_unwind_the_caller() {
         struct PanickingShutdown(PluginConfig);
@@ -9792,10 +9900,10 @@ plugins:
         let current: Arc<dyn Plugin> = Arc::new(AllowPlugin {
             cfg: make_config("current", 10, PluginMode::Sequential),
         });
-        praxis_policy_orchestration::block_on(mgr.track_route_instance(&retired));
+        praxis_policy_orchestration::block_on(track_and_retire(&mgr, &retired));
         drop(retired);
 
-        praxis_policy_orchestration::block_on(mgr.track_route_instance(&current));
+        praxis_policy_orchestration::block_on(track_and_retire(&mgr, &current));
 
         let tracked = mgr.route_instances.lock().unwrap();
         assert_eq!(tracked.len(), 1, "the retired instance is gone");
@@ -9848,18 +9956,13 @@ plugins:
         };
         let held = [instance("a"), instance("b")];
         for plugin in &held {
-            praxis_policy_orchestration::block_on(engine.track_route_instance(plugin));
+            praxis_policy_orchestration::block_on(track_and_retire(&engine, plugin));
         }
         drop(held);
 
         // Retiring `a` and `b` inline, dropped while `a` is shutting down.
         let current = instance("current");
-        assert!(
-            engine
-                .track_route_instance(&current)
-                .now_or_never()
-                .is_none()
-        );
+        assert!(track_and_retire(&engine, &current).now_or_never().is_none());
         assert_eq!(finished.load(Ordering::SeqCst), 0);
         drop(current);
         engine
@@ -9903,7 +10006,7 @@ plugins:
             10,
             PluginMode::Sequential,
         )));
-        engine.track_route_instance(&retired).await;
+        track_and_retire(&engine, &retired).await;
         let weak = Arc::downgrade(&retired);
         drop(retired);
         engine.task_tracker.close();
@@ -9912,10 +10015,7 @@ plugins:
             cfg: make_config("current", 10, PluginMode::Sequential),
         });
         assert!(
-            engine
-                .track_route_instance(&current)
-                .now_or_never()
-                .is_some(),
+            track_and_retire(&engine, &current).now_or_never().is_some(),
             "the request does not wait for the retired instance's shutdown"
         );
         let tracked = engine.route_instances.lock().unwrap();
@@ -9968,14 +10068,14 @@ plugins:
             ))
         };
         let retired = instance("retired");
-        praxis_policy_orchestration::block_on(engine.track_route_instance(&retired));
+        praxis_policy_orchestration::block_on(track_and_retire(&engine, &retired));
         drop(retired);
 
         // Retiring `retired` inline, kept while its shutdown is pending, so
         // this thread holds the teardown gate it cannot poll from inside a
         // blocking shutdown.
         let current = instance("current");
-        let mut retiring = Box::pin(engine.track_route_instance(&current));
+        let mut retiring = Box::pin(track_and_retire(&engine, &current));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(retiring.as_mut().poll(&mut cx).is_pending());
