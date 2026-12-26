@@ -1570,6 +1570,18 @@ fn dispatch_parallel<'a>(
                     &mut branch_payload,
                 ))
                 .await;
+                // Config-load rejects an approval here. A policy built in code
+                // can still hold one, and a parallel step cannot suspend.
+                let outcome = match outcome {
+                    EffectOutcome::Pending(pending) => EffectOutcome::Halt(Decision::Deny {
+                        reason: Some(format!(
+                            "approval by `{}` cannot be awaited inside `parallel:` (fail-closed)",
+                            pending.plugin_name
+                        )),
+                        rule_source: pending.source,
+                    }),
+                    outcome => outcome,
+                };
                 (outcome, branch_taints, branch_constraints)
             }));
         }
@@ -6492,6 +6504,30 @@ mod tests {
             eval.pending.is_some(),
             "pending must survive on_error=continue"
         );
+    }
+
+    /// Config-load rejects these, so only a policy built in code gets here. The
+    /// unanswered approval must not read as a branch that let the call go on.
+    #[tokio::test]
+    async fn an_approval_left_waiting_inside_parallel_denies() {
+        let pending: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(StillPendingElicitor);
+        let approval = elicit_effect(None, Some("continue"));
+        for branch in [
+            approval.clone(),
+            Effect::Sequential(vec![Effect::Allow, approval.clone()]),
+            Effect::Parallel(vec![approval]),
+        ] {
+            let block = Effect::Parallel(vec![Effect::Allow, branch]);
+            let eval = run_elicit(block, &pending, &mut AttributeBag::new()).await;
+            match eval.decision {
+                Decision::Deny {
+                    reason: Some(reason),
+                    ..
+                } => assert!(reason.contains("manager-approver"), "{reason}"),
+                other => panic!("an unanswered approval must deny, got {other:?}"),
+            }
+            assert!(eval.pending.is_none(), "a denied request is not waiting");
+        }
     }
 
     #[tokio::test]
