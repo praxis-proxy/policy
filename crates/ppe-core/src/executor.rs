@@ -117,6 +117,31 @@ enum ContainedOutcome {
     Lost,
 }
 
+/// Call a handler, taking [`PluginError::Violation`] as the denial it reports.
+///
+/// Left as an error it would follow `on_error`, so `ignore` or `disable` would
+/// let a request go on that the plugin denied.
+async fn invoke_handler(
+    handler: &dyn AnyHookHandler,
+    payload: &dyn PluginPayload,
+    extensions: &Extensions,
+    ctx: &mut PluginContext,
+) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+    match handler.invoke(payload, extensions, ctx).await {
+        Err(error) => match *error {
+            PluginError::Violation { violation, .. } => Ok(Box::new(ErasedResultFields {
+                continue_processing: false,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: Some(violation),
+                published_session: None,
+            })),
+            error => Err(Box::new(error)),
+        },
+        result => result,
+    }
+}
+
 /// Timeout the invoke, and catch a panic, by running it on a task.
 ///
 /// Serial and audit used to `.await` the handler inline. A panic then
@@ -147,7 +172,7 @@ async fn invoke_contained(
         let result = timeout_excluding(
             timeout_dur,
             &sink_wait,
-            handler.invoke(&*payload, &extensions, &mut ctx),
+            invoke_handler(&*handler, &*payload, &extensions, &mut ctx),
         )
         .await;
         (result, ctx)
@@ -1925,7 +1950,7 @@ impl Executor {
             });
 
             branches.push(Box::pin(async move {
-                match handler.invoke(&**payload_clone, &filtered, &mut ctx).await {
+                match invoke_handler(&*handler, &**payload_clone, &filtered, &mut ctx).await {
                     Ok(result_box) => match extract_erased(result_box) {
                         Some(erased) if !erased.continue_processing => {
                             let violation = erased.violation.map(|mut v| {

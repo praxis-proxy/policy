@@ -62,7 +62,8 @@ pub enum PluginError {
         proto_error_code: Option<i64>,
     },
 
-    /// A plugin returned a policy violation (deny).
+    /// A plugin returned a policy violation (deny). The executor treats it as
+    /// a denying result, not as a failure that `on_error` decides about.
     #[error("plugin '{plugin_name}' denied: {}", violation.reason)]
     Violation {
         /// The plugin that denied.

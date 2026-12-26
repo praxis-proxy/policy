@@ -7444,6 +7444,25 @@ mod tests {
         test_hook_name!();
     }
 
+    struct DenyingErrorHandler;
+
+    #[async_trait]
+    impl AnyHookHandler for DenyingErrorHandler {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            Err(Box::new(PluginError::Violation {
+                plugin_name: "gate".into(),
+                violation: crate::error::PluginViolation::new("quota.exceeded", "over quota"),
+            }))
+        }
+
+        test_hook_name!();
+    }
+
     // -- Helpers --
 
     /// The fixtures declare `test_hook`, which this crate does not
@@ -8781,6 +8800,47 @@ plugins:
         let violation = result.violation.as_ref().expect("a denial carries one");
         assert_eq!(violation.code, "plugin_error");
         assert_eq!(violation.plugin_name.as_deref(), Some("flaky-plugin"));
+    }
+
+    /// `PluginError::Violation` says that the plugin denied. `on_error` decides
+    /// about failures, so it must neither let that denial through nor switch
+    /// the plugin off for it.
+    #[tokio::test]
+    async fn an_error_that_reports_a_denial_is_a_denial() {
+        for (mode, blocks) in [
+            (PluginMode::Sequential, true),
+            (PluginMode::Concurrent, true),
+            (PluginMode::Transform, false),
+            (PluginMode::Audit, false),
+        ] {
+            for on_error in [OnError::Fail, OnError::Ignore, OnError::Disable] {
+                let mgr = PolicyEngine::default();
+                let config = make_config_with_on_error("gate", 10, mode, on_error);
+                let plugin = Arc::new(AllowPlugin {
+                    cfg: config.clone(),
+                });
+                mgr.register_raw::<TestHook>(plugin, config, Arc::new(DenyingErrorHandler))
+                    .unwrap();
+                mgr.initialize().await.unwrap();
+
+                let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "x".into() });
+                let (result, _) = mgr
+                    .invoke_by_name("test_hook", payload, Extensions::default(), None)
+                    .await;
+
+                assert_eq!(result.is_denied(), blocks, "{mode:?}/{on_error:?}");
+                if blocks {
+                    let violation = result.violation.as_ref().expect("a denial carries one");
+                    assert_eq!(violation.code, "quota.exceeded", "{mode:?}/{on_error:?}");
+                    assert_eq!(violation.plugin_name.as_deref(), Some("gate"));
+                }
+                assert!(
+                    result.errors.is_empty(),
+                    "{mode:?}/{on_error:?} did not fail"
+                );
+                assert!(!mgr.get_plugin("gate").unwrap().is_disabled());
+            }
+        }
     }
 
     /// `on_error: disable` trips the breaker from every phase, not just the
