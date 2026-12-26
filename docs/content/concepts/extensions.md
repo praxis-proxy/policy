@@ -199,8 +199,8 @@ plugin returns folds into the one already there by the rules of
 [`restrict`](../apl/restrict.md#how-a-restriction-reaches-the-router), so no
 writer can weaken another's constraint: leaving it out does not lift it. If the
 two require different values of one `custom` label, no backend qualifies and
-`on_empty` becomes `deny`. If no backend is left and every writer says
-`on_empty: fallback`, the host may use any backend.
+`on_empty` becomes `deny`. Otherwise, if no backend is left and every constraint
+that limits something says `on_empty: fallback`, the host may use any backend.
 
 ### Gating an action rather than a slot
 

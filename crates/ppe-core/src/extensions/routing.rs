@@ -326,10 +326,11 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// so a downstream plugin cannot overwrite, remove, or forge the policy
 /// engine's constraint. What a holder returns is folded onto the constraint in
 /// the slot ([`CandidateConstraintExtension::intersect`]), so no writer can
-/// weaken another's. Only if every writer says [`OnEmpty::Fallback`] may the
-/// host still use any backend once none is left. A holder that leaves the slot
-/// untouched always passes. Read access is ungated in v1 (the host consumes the constraint
-/// after the pipeline, not through a filtered plugin view).
+/// weaken another's. Only if every constraint that limits something says
+/// [`OnEmpty::Fallback`] may the host still use any backend once none is left.
+/// A holder that leaves the slot untouched always passes. Read access is
+/// ungated in v1 (the host consumes the constraint after the pipeline, not
+/// through a filtered plugin view).
 pub const CAP_WRITE_CANDIDATE_CONSTRAINT: &str = "write_candidate_constraint";
 
 /// Internal framework authority to narrow the request's credential set.
