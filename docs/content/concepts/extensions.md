@@ -189,7 +189,7 @@ Four capabilities grant write tokens rather than read access:
 | Capability | Grants |
 |---|---|
 | `append_labels` | add a taint or classification label (monotonic; cannot remove) |
-| `append_delegation` | extend the delegation chain (monotonic) |
+| `append_delegation` | extend the delegation chain (monotonic); the current actor and the age change only with a new hop |
 | `write_headers` | rewrite request and response headers (implies `read_headers`) |
 | `write_candidate_constraint` | narrow the backends the router may select |
 
