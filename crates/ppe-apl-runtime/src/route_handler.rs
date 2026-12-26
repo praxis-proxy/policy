@@ -257,6 +257,15 @@ impl AplRouteHandler {
         }
     }
 
+    /// The policy this handler evaluates, with every inherited layer applied.
+    ///
+    /// A host reaches it from
+    /// [`PolicyEngine::find_entity_handler`](PolicyEngine::find_entity_handler)
+    /// through [`AnyHookHandler::as_any`].
+    pub fn compiled_route(&self) -> &CompiledRoute {
+        &self.route
+    }
+
     /// Limit the identity fields that policy and plugins see to what `view` may
     /// read. The session key still covers all of them.
     pub(crate) fn with_policy_view(mut self, view: HashSet<String>) -> Self {
@@ -340,6 +349,10 @@ impl AnyHookHandler for AplRouteHandler {
 
     fn hook_type_name(&self) -> &'static str {
         self.family.hook_type_name()
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 

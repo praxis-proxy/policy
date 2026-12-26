@@ -4404,6 +4404,116 @@ routes:
         );
     }
 
+    /// How many response steps the handler found for `name` in `scope` runs.
+    fn found_response_steps(
+        mgr: &PolicyEngine,
+        entity_type: &str,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Option<usize> {
+        let (_, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let entry = mgr
+            .find_entity_handler(entity_type, name, scope, post)
+            .expect("the entity type is not refused")?;
+        let handler = entry
+            .handler
+            .as_any()
+            .and_then(|handler| handler.downcast_ref::<crate::AplRouteHandler>())
+            .expect("the visitor installs its own handlers");
+        Some(handler.compiled_route().post_invocation.len())
+    }
+
+    #[tokio::test]
+    async fn a_host_finds_the_policy_a_dispatch_would_run() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    llm:
+      authorization:
+        post_invocation: ["allow"]
+groups:
+  checked:
+    authorization:
+      post_invocation: ["allow"]
+routes:
+  - llm: "grouped-*"
+    groups: checked
+  - llm: exact
+    authorization:
+      post_invocation: ["allow", "allow", "allow"]
+  - llm: [exact, listed]
+    meta: { scope: tenant-a }
+  - tool: known
+"#,
+        )
+        .await;
+        for (entity_type, name, scope, steps) in [
+            (super::ENTITY_LLM, "unrouted", None, Some(1)),
+            (super::ENTITY_LLM, "grouped-one", None, Some(2)),
+            (super::ENTITY_LLM, "exact", None, Some(4)),
+            (super::ENTITY_LLM, "exact", Some("tenant-a"), Some(4)),
+            (super::ENTITY_LLM, "listed", Some("tenant-a"), Some(1)),
+            (ENTITY_TOOL, "known", None, None),
+            (ENTITY_TOOL, "unrouted", None, None),
+        ] {
+            assert_eq!(
+                found_response_steps(&mgr, entity_type, name, scope),
+                steps,
+                "{entity_type} {name} in {scope:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_is_told_when_a_dispatch_would_be_refused() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    post_invocation: ["result.ssn == 'x': deny"]
+routes:
+  - tool: known
+"#,
+        )
+        .await;
+        let find = |entity_type, hook| {
+            mgr.find_entity_handler(entity_type, "anything", None, hook)
+                .map(|entry| entry.is_some())
+        };
+        assert_eq!(
+            find(ENTITY_TOOL, super::HOOK_CMF_TOOL_POST_INVOKE),
+            Ok(true)
+        );
+        assert_eq!(
+            find(super::ENTITY_RESOURCE, super::HOOK_CMF_RESOURCE_POST_FETCH),
+            Err(praxis_policy_core::engine::RouteResolutionError::EntityPolicyUnavailable)
+        );
+        assert_eq!(
+            find(ENTITY_HTTP, HOOK_HTTP_RESPONSE),
+            Err(praxis_policy_core::engine::RouteResolutionError::UnidentifiedRequest)
+        );
+
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nroutes:\n  - resource: \"public/*\"\n",
+        )
+        .await;
+        assert_eq!(
+            mgr.find_entity_handler(
+                super::ENTITY_RESOURCE,
+                "public/x/../secret",
+                None,
+                super::HOOK_CMF_RESOURCE_POST_FETCH
+            )
+            .map(|entry| entry.is_some()),
+            Err(praxis_policy_core::engine::RouteResolutionError::ResourceDotSegment)
+        );
+    }
+
     /// `global` response steps reach every entity family's catch-all, and an
     /// authorization-only `global` gives a host no response to judge.
     #[tokio::test]
