@@ -202,6 +202,11 @@ pub trait AnyHookHandler: Send + Sync {
 
     /// The hook type name this handler was registered for.
     fn hook_type_name(&self) -> &'static str;
+
+    /// This handler for downcasting, when its type lets a host inspect it.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// A registered hook handler paired with its `PluginRef`.

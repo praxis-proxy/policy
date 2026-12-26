@@ -1342,6 +1342,66 @@ impl RuntimeSnapshot {
         Some((provider.kind.as_str(), value.reference.as_str()))
     }
 
+    /// The handler an orchestrator installed for what the request runs at
+    /// `hook_name`: that of the route it `matched`, or its entity catch-all.
+    ///
+    /// # Errors
+    ///
+    /// [`RouteResolutionError::EntityPolicyUnavailable`] when no route has a
+    /// handler here and the catch-all refuses the entity type.
+    fn installed_handler(
+        &self,
+        entity_type: &str,
+        entity_name: &str,
+        scope: Option<&str>,
+        hook_name: &str,
+        matched: Option<&config::MatchedRoute<'_>>,
+    ) -> Result<Option<&crate::registry::HookEntry>, RouteResolutionError> {
+        let annotation = |name: &str, scope: Option<&str>| {
+            self.route_annotations.get(&AnnotationKey {
+                entity_type: entity_type.to_owned(),
+                entity_name: name.to_owned(),
+                scope: scope.map(str::to_owned),
+                hook_name: hook_name.to_owned(),
+            })
+        };
+        // The route that won is looked up under its own name and scope,
+        // which load validation keeps unique per entity type. Looking the
+        // request's name up instead could pick a route `resolve_route`
+        // ranked lower, such as a scoped list over an unscoped exact name,
+        // and authorize against another body than the one authenticating.
+        // Keyed on the hook name too, so a route can install distinct
+        // handlers per phase.
+        let candidate = match matched {
+            Some(matched) => annotation(
+                &matched.name,
+                matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
+            ),
+            // No route matched, or routing is off, so no route can be
+            // outranked: the HTTP global handler or an annotation the host
+            // installed directly, by the request's own coordinates.
+            None => scope
+                .and_then(|s| annotation(entity_name, Some(s)))
+                .or_else(|| annotation(entity_name, None)),
+        };
+        if candidate.is_some() {
+            return Ok(candidate);
+        }
+        // A named entity no route claims runs `global` and its entity
+        // default. Every route stacks both, so a route that matched but
+        // annotated nothing for this hook has nothing the catch-all would add.
+        match self
+            .entity_catchalls
+            .get(&(entity_type.to_owned(), hook_name.to_owned()))
+        {
+            Some(EntityCatchall { entry: None, .. }) => {
+                Err(RouteResolutionError::EntityPolicyUnavailable)
+            },
+            Some(EntityCatchall { entry, .. }) => Ok(entry.as_ref()),
+            None => Ok(None),
+        }
+    }
+
     /// Have the routes of this load resolve their plugins again, from this
     /// snapshot's registry.
     fn refresh_loaded_plugins(&self) {
@@ -5059,6 +5119,48 @@ impl PolicyEngine {
         snapshot.registry.entries_for_plugin(plugin_name)
     }
 
+    /// The handler a named entity runs at `hook_name`: the one installed for
+    /// the route it resolves to, or for its entity type when no route matches.
+    /// `None` when no policy is installed there.
+    ///
+    /// For a host that has to know what a later hook will run before it can
+    /// dispatch it, such as whether a response must be buffered first. It
+    /// resolves as a dispatch does, so a host need not layer the policy itself.
+    ///
+    /// # Errors
+    ///
+    /// The refusal a dispatch would give. A generic HTTP request resolves on
+    /// its request line rather than a name, so `http` is always refused, with
+    /// [`RouteResolutionError::UnidentifiedRequest`].
+    pub fn find_entity_handler(
+        &self,
+        entity_type: &str,
+        entity_name: &str,
+        scope: Option<&str>,
+        hook_name: &str,
+    ) -> Result<Option<crate::registry::HookEntry>, RouteResolutionError> {
+        if entity_type == ENTITY_HTTP {
+            return Err(RouteResolutionError::UnidentifiedRequest);
+        }
+        let snapshot = self.load_runtime();
+        let routing_config = snapshot
+            .policy_config
+            .as_ref()
+            .filter(|config| config.dispatch_mode().is_policy());
+        if refuses_resource_name(routing_config, Some(entity_type), Some(entity_name)) {
+            return Err(RouteResolutionError::ResourceDotSegment);
+        }
+        let matched = routing_config.and_then(|config| {
+            config::resolve_route(
+                config,
+                config::RouteQuery::named(entity_type, entity_name).with_scope(scope),
+            )
+        });
+        snapshot
+            .installed_handler(entity_type, entity_name, scope, hook_name, matched.as_ref())
+            .map(Option::<&_>::cloned)
+    }
+
     /// Dispatch a caller-supplied slice of `HookEntries` through the
     /// executor's full 5-phase pipeline (sequential, transform, audit,
     /// concurrent, fire-and-forget). All `on_error` / timeout / mode /
@@ -5776,49 +5878,13 @@ impl PolicyEngine {
         if (!snapshot.route_annotations.is_empty() || !snapshot.entity_catchalls.is_empty())
             && let (Some(et), Some(en)) = (entity_type, resolved_name)
         {
-            let annotation = |name: &str, scope: Option<&str>| {
-                snapshot.route_annotations.get(&AnnotationKey {
-                    entity_type: et.to_owned(),
-                    entity_name: name.to_owned(),
-                    scope: scope.map(str::to_owned),
-                    hook_name: hook_name.to_owned(),
-                })
-            };
-            // The route that won is looked up under its own name and scope,
-            // which load validation keeps unique per entity type. Looking the
-            // request's name up instead could pick a route `resolve_route`
-            // ranked lower, such as a scoped list over an unscoped exact name,
-            // and authorize against another body than the one authenticating.
-            // Keyed on the hook name too, so a route can install distinct
-            // handlers per phase.
-            let candidate = match http_matched.as_ref().or(named_matched) {
-                Some(matched) => annotation(
-                    &matched.name,
-                    matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
-                ),
-                // No route matched, or routing is off, so no route can be
-                // outranked: the HTTP global handler or an annotation the host
-                // installed directly, by the request's own coordinates.
-                None => request_scope
-                    .and_then(|s| annotation(en, Some(s)))
-                    .or_else(|| annotation(en, None)),
-            };
-            // A named entity no route claims runs `global` and its entity
-            // default. Every route stacks both, so a route that matched but
-            // annotated nothing for this hook has nothing the catch-all would add.
-            let candidate = match candidate {
-                Some(entry) => Some(entry),
-                None => match snapshot
-                    .entity_catchalls
-                    .get(&(et.to_owned(), hook_name.to_owned()))
-                {
-                    Some(EntityCatchall { entry: None, .. }) => {
-                        return Err(RouteResolutionError::EntityPolicyUnavailable);
-                    },
-                    Some(EntityCatchall { entry, .. }) => entry.as_ref(),
-                    None => None,
-                },
-            };
+            let candidate = snapshot.installed_handler(
+                et,
+                en,
+                request_scope,
+                hook_name,
+                http_matched.as_ref().or(named_matched),
+            )?;
             if let Some(entry) = candidate {
                 let entries = RouteEntries::flat(vec![entry.clone()]);
                 if let Some((entity_type, resolved_name)) = named_cache_key {
