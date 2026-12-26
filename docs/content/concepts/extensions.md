@@ -194,10 +194,12 @@ Four capabilities grant write tokens rather than read access:
 | `write_candidate_constraint` | narrow the backends the router may select |
 
 Reading a candidate constraint is ungated: the host consumes it after
-the pipeline rather than through a filtered plugin view. If a second
-writer is ever introduced, composition should be monotonic, allow-sets
-intersecting and deny-sets unioning, so no writer can weaken another's
-constraint.
+the pipeline rather than through a filtered plugin view. A constraint that a
+plugin returns folds into the one already there by the rules of
+[`restrict`](../apl/restrict.md#how-a-restriction-reaches-the-router), so no
+writer can weaken another's constraint: leaving it out does not lift it. If the
+two require different values of one `custom` label, no backend qualifies and
+`on_empty` becomes `deny`.
 
 ### Gating an action rather than a slot
 

@@ -8,47 +8,19 @@
 // extension slot, the same role `apply_session_taints` plays for taints.
 
 use praxis_policy_apl_core::constraint::{CandidateConstraint, OnEmpty as AplOnEmpty};
+pub use praxis_policy_core::extensions::ConstraintConflict;
 use praxis_policy_core::extensions::{
     CandidateConstraintExtension, CredentialConstraintExtension, OnEmpty,
 };
-
-use std::collections::{BTreeMap, BTreeSet};
-
-/// Two `restrict` effects require the same `custom` label to equal two
-/// different values — no backend can satisfy both. The route handler maps
-/// this to a fail-closed deny (never silently drops a requirement).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConstraintConflict {
-    /// The custom key two constraints disagree on.
-    pub key: String,
-    /// The value already required.
-    pub existing: String,
-    /// The conflicting value.
-    pub incoming: String,
-}
-
-impl std::fmt::Display for ConstraintConflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "conflicting `restrict` custom label `{}`: `{}` vs `{}` \
-             (no backend can be both)",
-            self.key, self.existing, self.incoming
-        )
-    }
-}
 
 /// Fold a request's emitted constraints into one typed extension. Returns
 /// `Ok(None)` when there is nothing to emit (no constraints, or they fold
 /// to an unrestricting result). Order-independent — the input may arrive
 /// in any order (constraints from parallel branches merge unsorted).
 ///
-/// Monotone semantics: allow-sets **intersect**,
-/// `deny_models` **union**, `max_cost_tier` ceilings **collect** into
-/// `max_cost_tiers` (PPE can't order tier names — the host reduces to the
-/// min), `custom` **union**, `on_empty` takes the **strictest**
-/// (`Deny` beats `Fallback`). A `custom` key required to hold two
-/// different values is an unsatisfiable contradiction → `Err`.
+/// The constraints combine as [`CandidateConstraintExtension::intersect`]
+/// describes. Every `max_cost_tier` is kept, because PPE can't order tier
+/// names — the host reduces them to the min.
 /// # Errors
 ///
 /// Returns `ConstraintConflict` when two constraints require the same `custom`
@@ -75,74 +47,25 @@ pub(crate) fn narrow_candidate_constraint(
 ) -> Result<Option<CandidateConstraintExtension>, ConstraintConflict> {
     // A credential-only `restrict` says nothing about backends, so its default
     // `on_empty` must not tighten another one's.
-    let mut constraints = constraints
-        .iter()
-        .filter(|c| c.restricts_candidates())
-        .peekable();
-    if constraints.peek().is_none() {
-        return Ok(None);
+    let narrower = constraints.iter().filter(|c| c.restricts_candidates());
+    let mut folded = None;
+    for constraint in narrower {
+        let standing = folded.as_ref().or(existing).cloned().unwrap_or_default();
+        folded = Some(standing.intersect(&as_extension(constraint))?);
     }
+    Ok(folded.filter(|folded| !folded.is_empty()))
+}
 
-    let mut allow_models: Option<Vec<String>> = None;
-    let mut allow_regions: Option<Vec<String>> = None;
-    let mut allow_sites: Option<Vec<String>> = None;
-    let mut deny_models: BTreeSet<String> = BTreeSet::new();
-    let mut tiers: BTreeSet<String> = BTreeSet::new();
-    let mut custom: BTreeMap<String, String> = BTreeMap::new();
-    // Start at the least strict and tighten. A restrict with no explicit
-    // policy still defaults to `Deny` (the parser default), so the fold
-    // lands on `Deny` in the common case.
-    let mut on_empty = OnEmpty::Fallback;
-
-    // An empty constraint restricts nothing, so its `on_empty` does not count.
-    if let Some(existing) = existing.filter(|e| !e.is_empty()) {
-        intersect_into(&mut allow_models, existing.allow_models.as_deref());
-        intersect_into(&mut allow_regions, existing.allow_regions.as_deref());
-        intersect_into(&mut allow_sites, existing.allow_sites.as_deref());
-        deny_models.extend(existing.deny_models.iter().cloned());
-        tiers.extend(existing.max_cost_tiers.iter().cloned());
-        custom.clone_from(&existing.custom);
-        on_empty = existing.on_empty;
-    }
-
-    for c in constraints {
-        intersect_into(&mut allow_models, c.allow_models.as_deref());
-        intersect_into(&mut allow_regions, c.allow_regions.as_deref());
-        intersect_into(&mut allow_sites, c.allow_sites.as_deref());
-        deny_models.extend(c.deny_models.iter().cloned());
-        if let Some(tier) = &c.max_cost_tier {
-            tiers.insert(tier.clone());
-        }
-        for (k, v) in &c.custom {
-            if let Some(existing) = custom.get(k) {
-                if existing != v {
-                    return Err(ConstraintConflict {
-                        key: k.clone(),
-                        existing: existing.clone(),
-                        incoming: v.clone(),
-                    });
-                }
-            } else {
-                custom.insert(k.clone(), v.clone());
-            }
-        }
-        on_empty = strictest(on_empty, map_on_empty(c.on_empty));
-    }
-
-    let folded = CandidateConstraintExtension {
-        allow_models,
-        deny_models: deny_models.into_iter().collect(),
-        allow_regions,
-        allow_sites,
-        max_cost_tiers: tiers.into_iter().collect(),
-        custom,
-        on_empty,
-    };
-
-    if folded.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(folded))
+/// The wire form of one `restrict`.
+fn as_extension(constraint: &CandidateConstraint) -> CandidateConstraintExtension {
+    CandidateConstraintExtension {
+        allow_models: constraint.allow_models.clone(),
+        deny_models: constraint.deny_models.clone(),
+        allow_regions: constraint.allow_regions.clone(),
+        allow_sites: constraint.allow_sites.clone(),
+        max_cost_tiers: constraint.max_cost_tier.iter().cloned().collect(),
+        custom: constraint.custom.clone(),
+        on_empty: map_on_empty(constraint.on_empty),
     }
 }
 
@@ -158,14 +81,6 @@ pub(crate) fn fold_credential_constraints(
         .reduce(|a, b| a.intersect(&b))
 }
 
-/// The stricter of two `on_empty` policies — `Deny` beats `Fallback`.
-fn strictest(a: OnEmpty, b: OnEmpty) -> OnEmpty {
-    match (a, b) {
-        (OnEmpty::Fallback, OnEmpty::Fallback) => OnEmpty::Fallback,
-        _ => OnEmpty::Deny,
-    }
-}
-
 /// Map the praxis-policy-apl-core authoring enum to the praxis-policy-core wire enum. Kept
 /// explicit (rather than a `From`) because the two live in crates that
 /// don't depend on each other.
@@ -173,23 +88,6 @@ fn map_on_empty(v: AplOnEmpty) -> OnEmpty {
     match v {
         AplOnEmpty::Deny => OnEmpty::Deny,
         AplOnEmpty::Fallback => OnEmpty::Fallback,
-    }
-}
-
-/// Intersect `incoming` (a candidate's allow-set, or `None` for "no
-/// constraint") into `acc`. `None` is the universe: intersecting with it
-/// is a no-op, and the first `Some` seeded into a `None` accumulator
-/// becomes the running set. Result is sorted + de-duplicated for a
-/// deterministic blob. An empty result (`Some([])`) is retained — it means
-/// "no candidate qualifies", which the host resolves via `on_empty`.
-fn intersect_into(acc: &mut Option<Vec<String>>, incoming: Option<&[String]>) {
-    let Some(incoming) = incoming else {
-        return; // no constraint from this restrict — universe, no-op
-    };
-    let incoming: BTreeSet<&String> = incoming.iter().collect();
-    match acc {
-        None => *acc = Some(incoming.into_iter().cloned().collect()),
-        Some(existing) => existing.retain(|e| incoming.contains(e)),
     }
 }
 

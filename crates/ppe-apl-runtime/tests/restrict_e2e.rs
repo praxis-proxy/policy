@@ -431,6 +431,43 @@ routes:
 }
 
 #[tokio::test]
+async fn a_plugin_narrows_an_existing_constraint_and_cannot_drop_its_limits() {
+    let existing = CandidateConstraintExtension {
+        allow_regions: Some(vec!["eu".to_owned(), "us".to_owned()]),
+        allow_sites: Some(vec!["paris".to_owned()]),
+        ..Default::default()
+    };
+    let ext = Extensions {
+        meta: Some(Arc::new(meta_for_tool("infer"))),
+        candidate_constraint: Some(Arc::new(existing)),
+        ..Default::default()
+    };
+    let (result, _bg) = build_manager(
+        "
+engine_settings: { dispatch: policy }
+plugins:
+  - name: residency
+    kind: eu_only
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [write_candidate_constraint]
+routes:
+  - tool: infer
+    authorization:
+      pre_invocation:
+        - run(residency)
+",
+    )
+    .await
+    .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+    .await;
+    assert!(result.continue_processing, "{:?}", result.violation);
+    let merged = result.modified_extensions.expect("the host gets them back");
+    let candidates = constraint(&merged).expect("both constraints stand");
+    assert_eq!(candidates.allow_regions, Some(vec!["eu".to_owned()]));
+    assert_eq!(candidates.allow_sites, Some(vec!["paris".to_owned()]));
+}
+
+#[tokio::test]
 async fn a_restrict_that_contradicts_an_existing_constraint_fails_closed() {
     let existing = CandidateConstraintExtension {
         custom: [("gpu".to_owned(), "h100".to_owned())].into(),

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// What the host does when the constraint prunes every candidate.
 ///
@@ -92,6 +93,81 @@ impl CandidateConstraintExtension {
             && self.allow_sites.is_none()
             && self.max_cost_tiers.is_empty()
             && self.custom.is_empty()
+    }
+
+    /// The constraint that a backend meets only if it meets both.
+    ///
+    /// Allow-sets intersect, deny-sets, tier ceilings and `custom` labels add
+    /// up, and `on_empty` takes the strictest. An empty constraint restricts
+    /// nothing, so its `on_empty` does not count. Patterns are compared as
+    /// text: `vllm/*` and `vllm/llama-3` have nothing in common.
+    ///
+    /// ```
+    /// use praxis_policy_core::extensions::CandidateConstraintExtension;
+    ///
+    /// let regions = |names: &[&str]| CandidateConstraintExtension {
+    ///     allow_regions: Some(names.iter().map(|&name| name.to_owned()).collect()),
+    ///     ..Default::default()
+    /// };
+    /// let both = regions(&["eu", "us"]).intersect(&regions(&["eu", "ap"]));
+    /// assert_eq!(both, Ok(regions(&["eu"])));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConstraintConflict` when the two require one `custom` label to
+    /// hold different values, which no backend can meet.
+    pub fn intersect(&self, other: &Self) -> Result<Self, ConstraintConflict> {
+        let mut custom = self.custom.clone();
+        for (key, incoming) in &other.custom {
+            let existing = custom
+                .entry(key.clone())
+                .or_insert_with(|| incoming.clone());
+            if existing != incoming {
+                return Err(ConstraintConflict {
+                    key: key.clone(),
+                    existing: existing.clone(),
+                    incoming: incoming.clone(),
+                });
+            }
+        }
+        let on_empty = match (self.is_empty(), other.is_empty()) {
+            (true, _) => other.on_empty,
+            (false, true) => self.on_empty,
+            (false, false) => strictest(self.on_empty, other.on_empty),
+        };
+        Ok(Self {
+            allow_models: common(self.allow_models.as_ref(), other.allow_models.as_ref()),
+            deny_models: union(&self.deny_models, &other.deny_models),
+            allow_regions: common(self.allow_regions.as_ref(), other.allow_regions.as_ref()),
+            allow_sites: common(self.allow_sites.as_ref(), other.allow_sites.as_ref()),
+            max_cost_tiers: union(&self.max_cost_tiers, &other.max_cost_tiers),
+            custom,
+            on_empty,
+        })
+    }
+
+    /// This constraint, narrowed by what a plugin returned. One that was
+    /// returned as it was stays as it was written.
+    ///
+    /// When the two contradict each other, no backend qualifies and the host
+    /// must refuse, whatever `on_empty` said.
+    pub(crate) fn narrowed_by(&self, returned: &Self) -> Self {
+        if self == returned {
+            return self.clone();
+        }
+        self.intersect(returned).unwrap_or_else(|conflict| {
+            warn!(
+                label = %conflict.key,
+                "a plugin requires another value of a backend label than an \
+                 earlier constraint, so no backend qualifies"
+            );
+            Self {
+                allow_models: Some(Vec::new()),
+                on_empty: OnEmpty::Deny,
+                ..self.clone()
+            }
+        })
     }
 
     /// Does `backend` satisfy this constraint? This is the executable half
@@ -188,7 +264,59 @@ impl CandidateConstraintExtension {
     }
 }
 
-/// Capability a plugin must hold to create, change, or remove the
+/// Two constraints require the same `custom` label to equal two different
+/// values, and no backend can satisfy both. The route handler maps this to a
+/// fail-closed deny (never silently drops a requirement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintConflict {
+    /// The custom key two constraints disagree on.
+    pub key: String,
+    /// The value already required.
+    pub existing: String,
+    /// The conflicting value.
+    pub incoming: String,
+}
+
+impl std::fmt::Display for ConstraintConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "conflicting `restrict` custom label `{}`: `{}` vs `{}` \
+             (no backend can be both)",
+            self.key, self.existing, self.incoming
+        )
+    }
+}
+
+/// The stricter of two `on_empty` policies — `Deny` beats `Fallback`.
+fn strictest(a: OnEmpty, b: OnEmpty) -> OnEmpty {
+    match (a, b) {
+        (OnEmpty::Fallback, OnEmpty::Fallback) => OnEmpty::Fallback,
+        _ => OnEmpty::Deny,
+    }
+}
+
+/// The values both allow-sets hold, sorted and de-duplicated. `None` allows
+/// every value. An empty result is kept: it means that nothing qualifies.
+fn common(a: Option<&Vec<String>>, b: Option<&Vec<String>>) -> Option<Vec<String>> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.or(b).map(|only| union(only, &[]));
+    };
+    Some(
+        union(a, &[])
+            .into_iter()
+            .filter(|v| b.contains(v))
+            .collect(),
+    )
+}
+
+/// The values either list holds, sorted and de-duplicated.
+fn union(a: &[String], b: &[String]) -> Vec<String> {
+    let all: BTreeSet<&String> = a.iter().chain(b).collect();
+    all.into_iter().cloned().collect()
+}
+
+/// Capability a plugin must hold to create or narrow the
 /// [`CandidateConstraintExtension`] slot (`Extensions.candidate_constraint`).
 ///
 /// The slot is the policy engine's routing *output*: the APL engine holds
@@ -196,13 +324,11 @@ impl CandidateConstraintExtension {
 /// like taints), and any other plugin that alters the slot by value without
 /// holding it has its extension modifications rejected by the executor —
 /// so a downstream plugin cannot overwrite, remove, or forge the policy
-/// engine's constraint. A holder that leaves the slot untouched always
+/// engine's constraint. What a holder returns is folded onto the constraint in
+/// the slot ([`CandidateConstraintExtension::intersect`]), so no writer can
+/// weaken another's. A holder that leaves the slot untouched always
 /// passes. Read access is ungated in v1 (the host consumes the constraint
 /// after the pipeline, not through a filtered plugin view).
-///
-/// If a future writer other than the APL engine is introduced, grant it this
-/// capability; multi-writer composition should be monotonic (allow-sets
-/// intersect, deny-sets union) so no writer can weaken another's constraint.
 pub const CAP_WRITE_CANDIDATE_CONSTRAINT: &str = "write_candidate_constraint";
 
 /// Internal framework authority to narrow the request's credential set.
@@ -391,6 +517,109 @@ mod tests {
         let back: CandidateConstraintExtension =
             serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(c, back);
+    }
+
+    // ----- intersect -----
+
+    /// The other direction fails only for patterns, which compare as text.
+    ///
+    /// Every two fields are limited together, so that a limit on one cannot
+    /// loosen the other unseen.
+    #[test]
+    fn a_backend_meets_a_narrowed_constraint_only_if_it_meets_both() {
+        type Limit = fn(&mut CandidateConstraintExtension, Vec<String>);
+        // A label, the values that backends have, the values that limits name,
+        // and the limit.
+        type Field = (&'static str, [&'static str; 2], [&'static str; 2], Limit);
+        let fields: [Field; 6] = [
+            (LABEL_MODEL, ["m1", "m2"], ["m1", "m*"], |c, v| {
+                c.allow_models = Some(v);
+            }),
+            (LABEL_MODEL, ["m1", "m2"], ["m*", "m2"], |c, v| {
+                c.deny_models = v;
+            }),
+            (LABEL_REGION, ["eu", "us"], ["eu", "us"], |c, v| {
+                c.allow_regions = Some(v);
+            }),
+            (LABEL_SITE, ["a", "b"], ["a", "b"], |c, v| {
+                c.allow_sites = Some(v);
+            }),
+            (LABEL_COST_TIER, ["low", "high"], ["low", "high"], |c, v| {
+                c.max_cost_tiers = v;
+            }),
+            ("gpu", ["a100", "h100"], ["a100", "h100"], |c, v| {
+                c.custom = v.into_iter().map(|v| ("gpu".to_owned(), v)).collect();
+            }),
+        ];
+        // No limit on the field, or one that names either value or both.
+        let limit = |c: &mut _, (_, _, named, limit): Field, pick: usize| {
+            let names = [&[][..], &named[..1], &named[1..], &named[..]][pick];
+            if !names.is_empty() {
+                limit(c, names.iter().map(|&name| name.to_owned()).collect());
+            }
+        };
+        let constraints = |one: Field, two: Field| -> Vec<CandidateConstraintExtension> {
+            (0..32_usize)
+                .map(|n| {
+                    let mut c = CandidateConstraintExtension::default();
+                    limit(&mut c, one, n % 4);
+                    limit(&mut c, two, n / 4 % 4);
+                    if n >= 16 {
+                        c.on_empty = OnEmpty::Fallback;
+                    }
+                    c
+                })
+                .collect()
+        };
+        // Each label has either value, or is missing.
+        let backends = |one: Field, two: Field| -> Vec<BTreeMap<String, String>> {
+            let label = |(label, values, ..): Field, pick: usize| {
+                values
+                    .get(pick)
+                    .map(|&value| (label.to_owned(), value.to_owned()))
+            };
+            (0..9_usize)
+                .map(|n| label(one, n % 3).into_iter().chain(label(two, n / 3)))
+                .map(Iterator::collect)
+                .collect()
+        };
+        let refuses =
+            |c: &CandidateConstraintExtension| !c.is_empty() && c.on_empty == OnEmpty::Deny;
+        let rank = |tier: &str| match tier {
+            "low" => Some(0),
+            "high" => Some(1),
+            _ => None,
+        };
+
+        for (i, &one) in fields.iter().enumerate() {
+            for &two in &fields[i + 1..] {
+                let constraints = constraints(one, two);
+                let backends = backends(one, two);
+                for (a, b) in constraints
+                    .iter()
+                    .flat_map(|a| constraints.iter().map(move |b| (a, b)))
+                {
+                    let both = a.narrowed_by(b);
+                    assert!(
+                        refuses(&both) || !refuses(a) && !refuses(b),
+                        "{a:?} and {b:?} may fall back"
+                    );
+                    // `on_empty` says nothing in a constraint without limits.
+                    if !both.is_empty() {
+                        assert_eq!(a.intersect(b).ok(), b.intersect(a).ok(), "{a:?} and {b:?}");
+                    }
+                    for backend in &backends {
+                        let meets_both = a.accepts(backend, rank) && b.accepts(backend, rank);
+                        let meets_narrowed = both.accepts(backend, rank);
+                        let has_patterns = a.allow_models.is_some() && b.allow_models.is_some();
+                        assert!(
+                            meets_narrowed == meets_both || has_patterns && !meets_narrowed,
+                            "{backend:?}: {a:?} and {b:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ----- glob_match -----

@@ -449,7 +449,7 @@ impl Extensions {
     /// the plugin's `capabilities`.
     ///
     /// The routing constraint is the policy engine's *output*: only a holder
-    /// of [`CAP_WRITE_CANDIDATE_CONSTRAINT`] may create, change, or remove it.
+    /// of [`CAP_WRITE_CANDIDATE_CONSTRAINT`] may create or narrow it.
     /// A plugin that leaves the slot at its original value (or holds the cap)
     /// passes; any other plugin that alters it by value is rejected, so a
     /// downstream plugin cannot overwrite, drop, or forge the constraint.
@@ -534,7 +534,8 @@ impl Extensions {
     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
         self.merge_http(owned.http, owned.http_write_token.as_ref());
         self.merge_security(owned.security, owned.labels_write_token.as_ref());
-        self.candidate_constraint = owned.candidate_constraint.map(Arc::new);
+        self.candidate_constraint =
+            narrow_candidates(self.candidate_constraint.take(), owned.candidate_constraint);
         self.merge_delegation(owned.delegation, owned.delegation_write_token.as_ref());
 
         // `custom` is the Mutable tier with `AccessPolicy::Unrestricted` — no
@@ -706,6 +707,21 @@ impl Extensions {
     }
 }
 
+/// The backend constraint after an update that returned `narrower`. Leaving the
+/// slot out does not lift the standing constraint.
+fn narrow_candidates(
+    canonical: Option<Arc<CandidateConstraintExtension>>,
+    narrower: Option<CandidateConstraintExtension>,
+) -> Option<Arc<CandidateConstraintExtension>> {
+    let Some(narrower) = narrower else {
+        return canonical;
+    };
+    match canonical {
+        Some(standing) => Some(Arc::new(standing.narrowed_by(&narrower))),
+        None => Some(Arc::new(narrower)),
+    }
+}
+
 /// True when `returned` is `canonical` plus zero or more appended hops.
 ///
 /// Existing hops must match on every authority-bearing or bounding field:
@@ -812,6 +828,7 @@ pub struct OwnedExtensions {
 )]
 mod tests {
     use super::*;
+    use crate::extensions::OnEmpty;
     use crate::extensions::llm::{LlmInstruction, LlmInstructionRole, LlmRequestParts};
     use crate::extensions::security::SubjectExtension;
     use crate::http::{HttpTransport, HttpTransportError};
@@ -1128,7 +1145,7 @@ mod tests {
         let mut owned = ext.cow_copy();
         owned.candidate_constraint = Some(a_constraint("us")); // weakened/changed
         assert!(!ext.candidate_constraint_write_ok(&owned, &caps(&[])));
-        // ...but a cap-holder (the APL engine) may overwrite.
+        // ...but a cap-holder (the APL engine) may offer one to fold in.
         assert!(
             ext.candidate_constraint_write_ok(&owned, &caps(&[CAP_WRITE_CANDIDATE_CONSTRAINT]))
         );
@@ -1153,6 +1170,71 @@ mod tests {
         assert!(
             ext.candidate_constraint_write_ok(&owned, &caps(&[CAP_WRITE_CANDIDATE_CONSTRAINT]))
         );
+    }
+
+    #[test]
+    fn a_merge_narrows_the_backend_constraint_and_never_widens_it() {
+        let regions = |names: &[&str]| CandidateConstraintExtension {
+            allow_regions: Some(names.iter().map(|&name| name.to_owned()).collect()),
+            ..Default::default()
+        };
+        let gpu = |model: &str| CandidateConstraintExtension {
+            custom: [("gpu".to_owned(), model.to_owned())].into(),
+            on_empty: OnEmpty::Fallback,
+            ..Default::default()
+        };
+        let contradiction = CandidateConstraintExtension {
+            allow_models: Some(Vec::new()),
+            on_empty: OnEmpty::Deny,
+            ..gpu("h100")
+        };
+        for (standing, returned, expected) in [
+            (None, Some(regions(&["eu"])), Some(regions(&["eu"]))),
+            (Some(regions(&["eu"])), None, Some(regions(&["eu"]))),
+            (
+                Some(regions(&["eu"])),
+                Some(CandidateConstraintExtension::default()),
+                Some(regions(&["eu"])),
+            ),
+            (
+                Some(regions(&["eu"])),
+                Some(regions(&["eu", "us"])),
+                Some(regions(&["eu"])),
+            ),
+            (
+                Some(regions(&["eu"])),
+                Some(regions(&["us"])),
+                Some(regions(&[])),
+            ),
+            (Some(gpu("h100")), Some(gpu("a100")), Some(contradiction)),
+        ] {
+            let mut ext = Extensions {
+                candidate_constraint: standing.clone().map(Arc::new),
+                ..Default::default()
+            };
+            let mut owned = ext.cow_copy();
+            owned.candidate_constraint = returned.clone();
+            ext.merge_owned(owned);
+            assert_eq!(
+                ext.candidate_constraint.as_deref(),
+                expected.as_ref(),
+                "{standing:?} then {returned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_an_untouched_backend_constraint_as_it_was_written() {
+        let unsorted = CandidateConstraintExtension {
+            allow_regions: Some(vec!["us".to_owned(), "eu".to_owned()]),
+            ..Default::default()
+        };
+        let mut ext = Extensions {
+            candidate_constraint: Some(Arc::new(unsorted.clone())),
+            ..Default::default()
+        };
+        ext.merge_owned(ext.cow_copy());
+        assert_eq!(ext.candidate_constraint.as_deref(), Some(&unsorted));
     }
 
     #[test]

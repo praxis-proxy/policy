@@ -1402,8 +1402,8 @@ impl Executor {
 
                                 // Candidate-constraint authority: the folded routing
                                 // constraint is the policy engine's output. Only a
-                                // holder of `write_candidate_constraint` may create,
-                                // change, or remove it; any other plugin that alters
+                                // holder of `write_candidate_constraint` may create
+                                // or narrow it; any other plugin that alters
                                 // the slot (by value) is rejected. A plugin that
                                 // leaves it untouched passes (the common case).
                                 let constraint_ok =
