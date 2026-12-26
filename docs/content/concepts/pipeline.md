@@ -123,6 +123,8 @@ Error handling is set separately with `on_error` (`fail`, `ignore`, or
 `disable`), independent of mode. A `sequential` policy plugin with `on_error:
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
+A blocking plugin whose task ends without a result, as when the process shuts
+down, denies the operation whatever its `on_error` says.
 `disable` is a circuit breaker: the first error, timeout or panic turns the
 plugin off for every later request, on every route that shares its entry,
 until the config is reloaded. A step whose only plugin is off then runs

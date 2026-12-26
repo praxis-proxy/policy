@@ -1566,8 +1566,8 @@ fn dispatch_parallel<'a>(
         // Aggregate in input order: append every branch's taints; pick
         // the first Halt (by branch index, not wall-clock order) as the
         // overall result. Aborted branches contribute no taints — they
-        // were cancelled because a sibling already denied. A panicked
-        // or timed-out branch is a Halt: dropping it would let a
+        // were cancelled because a sibling already denied. A panicked,
+        // lost or timed-out branch is a Halt: dropping it would let a
         // sibling Allow stand in for a gate that never finished, which
         // is the same fail-open shape as pairing a Deny with Aborted.
         let mut first_halt: Option<Decision> = None;
@@ -1589,6 +1589,21 @@ fn dispatch_parallel<'a>(
                 BranchOutcome::Aborted => {
                     // Short-circuit cancelled this branch — intentional,
                     // no diagnostic needed.
+                },
+                BranchOutcome::Lost => {
+                    // Cancelled although no sibling denied, so this gate
+                    // never finished and cannot become Allow.
+                    if first_halt.is_none() {
+                        let label = effects
+                            .get(idx)
+                            .map_or_else(|| "unknown".to_owned(), parallel_branch_label);
+                        first_halt = Some(Decision::Deny {
+                            reason: Some(format!(
+                                "parallel branch {idx} ({label}) ended without a result (fail-closed)"
+                            )),
+                            rule_source: fallback_source.to_owned(),
+                        });
+                    }
                 },
                 BranchOutcome::TimedOut => {
                     // Unreachable today (no per-branch timeout
@@ -5885,6 +5900,38 @@ mod tests {
                 assert_eq!(rule_source, "parallel.branch_panic");
             },
             other => panic!("panicked branch must deny, got {other:?}"),
+        }
+    }
+
+    /// A runtime that is shutting down drops a branch before it ends.
+    #[test]
+    fn parallel_lost_branch_fails_closed() {
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("the runtime starts")
+            .handle()
+            .clone();
+        let _context = stopped.enter();
+
+        let eval = futures::executor::block_on(evaluate_effects(
+            &[Effect::Parallel(vec![Effect::Allow])],
+            &mut AttributeBag::new(),
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &(Arc::new(PanicPlugins) as Arc<dyn PluginInvoker>),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(json!({})),
+        ));
+
+        match eval.decision {
+            Decision::Deny {
+                reason: Some(reason),
+                ..
+            } => assert!(reason.contains("branch 0 (allow)"), "{reason}"),
+            other => panic!("a lost branch must deny, got {other:?}"),
         }
     }
 

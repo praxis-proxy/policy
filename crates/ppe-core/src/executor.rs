@@ -2036,6 +2036,9 @@ impl Executor {
                 // Cancelled because another branch short-circuited the phase:
                 // an intentional abort, not a crash.
                 BranchOutcome::Aborted => PluginAction::Aborted,
+                BranchOutcome::Lost => {
+                    PluginAction::Error("task ended without a result".to_owned())
+                },
             };
             decisions.record(plugin_name, entry.plugin_ref.trusted_config().mode, action);
 
@@ -2131,6 +2134,20 @@ impl Executor {
                     // Cancelled because an earlier branch hit a halt
                     // condition under short_circuit_on_deny. Intentional
                     // — no error to record.
+                },
+                // Denied under every `on_error`, as in the sequential phase:
+                // nobody knows what the plugin would have decided.
+                BranchOutcome::Lost => {
+                    if first_violation.is_none() {
+                        let mut v = crate::error::PluginViolation::new(
+                            "executor_invariant",
+                            format!(
+                                "Plugin '{plugin_name}' task ended without a result; cannot attribute an allow"
+                            ),
+                        );
+                        v.plugin_name = Some(plugin_name.to_owned());
+                        first_violation = Some(v);
+                    }
                 },
             }
         }
@@ -2885,6 +2902,33 @@ mod tests {
         let v = r.violation.expect("a violation is required to halt");
         assert_eq!(v.code, "plugin_error");
         assert_eq!(v.plugin_name.as_deref(), Some("mock"));
+    }
+
+    // ---- lost task --------------------------------------------------------
+
+    /// A runtime that is shutting down drops a plugin's task before it ends.
+    /// Every `on_error` denies, as in the sequential phase.
+    #[test]
+    fn a_concurrent_plugin_whose_task_is_lost_denies() {
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("the runtime starts")
+            .handle()
+            .clone();
+        let _context = stopped.enter();
+
+        for on_error in [OnError::Fail, OnError::Ignore, OnError::Disable] {
+            let (r, _) = futures::executor::block_on(run_one(InjectedFailure::None, on_error));
+            assert!(!r.continue_processing, "{on_error:?}: nobody approved");
+            let v = r.violation.expect("a violation is required to halt");
+            assert_eq!(v.code, "executor_invariant", "{on_error:?}");
+            assert_eq!(v.plugin_name.as_deref(), Some("mock"), "{on_error:?}");
+            let steps = r.decision_log.steps();
+            assert!(
+                matches!(&steps[0].action, PluginAction::Error(e) if e.contains("without a result")),
+                "{on_error:?}: {steps:?}"
+            );
+        }
     }
 
     // ---- returned error ---------------------------------------------------
