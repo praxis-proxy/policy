@@ -310,8 +310,8 @@ test freshness, it denies every request, including one whose attestation is
 recent:
 
 ```text
-order comparison on `caller_workload.attested_at` failed (fail-closed):
-value is not a finite number
+comparison on `caller_workload.attested_at` failed (fail-closed):
+value is not a finite number, or is too large to compare exactly
 ```
 
 `attested_at_epoch` carries the same instant as Unix seconds, which APL does

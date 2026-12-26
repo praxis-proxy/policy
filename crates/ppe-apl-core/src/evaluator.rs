@@ -267,8 +267,16 @@ fn eval_comparison(
             (AttributeValue::String(value), Literal::String(prefix)) => value.starts_with(prefix),
             _ => false,
         }),
-        CompareOp::Eq => Ok(values_eq(attr, lit)),
-        CompareOp::NotEq => Ok(!values_eq(attr, lit)),
+        CompareOp::Eq | CompareOp::NotEq => {
+            if let (AttributeValue::Float(a), Literal::Float(b)) = (attr, lit)
+                && may_have_rounded_together(*a, *b)
+            {
+                return Err(Unorderable {
+                    key: key.to_owned(),
+                });
+            }
+            Ok(values_eq(attr, lit) == matches!(op, CompareOp::Eq))
+        },
         CompareOp::Gt => order_compare(key, attr, lit, OrderOp::Gt),
         CompareOp::GtEq => order_compare(key, attr, lit, OrderOp::GtEq),
         CompareOp::Lt => order_compare(key, attr, lit, OrderOp::Lt),
@@ -287,7 +295,7 @@ fn order_compare(
     })
 }
 
-/// An order operator was applied to a value that cannot be ordered
+/// A comparison was applied to a value that cannot be compared
 /// exactly. There is no boolean that is safe to return: `false` skips
 /// a deny rule, `true` inverts under `!`. The phase Denies instead.
 #[derive(Debug)]
@@ -298,8 +306,8 @@ struct Unorderable {
 impl Unorderable {
     fn reason(&self) -> String {
         format!(
-            "order comparison on `{}` failed (fail-closed): value is not a finite number, \
-             or an integer that cannot be compared exactly through f64",
+            "comparison on `{}` failed (fail-closed): value is not a finite number, \
+             or is too large to compare exactly",
             self.key
         )
     }
@@ -375,6 +383,9 @@ fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<
     // too, same as `NaN`.
     let a = coerce_f64_attr(attr).ok_or(())?;
     let b = coerce_f64_lit(lit).ok_or(())?;
+    if may_have_rounded_together(a, b) {
+        return Err(());
+    }
     Ok(match op {
         OrderOp::Gt => a > b,
         OrderOp::GtEq => a >= b,
@@ -386,6 +397,19 @@ fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<
 /// Largest `|n|` for which every integer in `[-n, n]` is a distinct `f64`.
 /// Above this, mixed int/float order would collapse distinct amounts.
 const F64_EXACT_INT_BOUND: i64 = 9_007_199_254_740_992; // 2^53
+
+/// Whether two floats are equal but may stand for different numbers. A string,
+/// a literal or a JSON integer outside the `i64` range is rounded when it is
+/// read as `f64`. Rounding keeps order, so two floats that differ are still
+/// answered; past 2^53 two that are equal are not.
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "only values that rounding made identical are in question, and 2^53 is exact"
+)]
+fn may_have_rounded_together(a: f64, b: f64) -> bool {
+    a == b && a.abs() >= F64_EXACT_INT_BOUND as f64
+}
 
 /// Convert `n` to `f64` only when the conversion is exact.
 #[allow(
@@ -431,8 +455,8 @@ fn coerce_f64_lit(lit: &Literal) -> Option<f64> {
 /// Integer spellings go through [`i64_as_exact_f64`]. `parse::<f64>()`
 /// rounds `"9007199254740993"` onto 2^53, which is the same collapse the
 /// `Int` arm refuses — LLM tool arguments arrive as strings, so that is
-/// the operand shape the bound was written for. Fractional strings still
-/// parse as `f64`.
+/// the operand shape the bound was written for. Other spellings parse as
+/// `f64`, and [`may_have_rounded_together`] catches the ones that collapse.
 fn coerce_f64_numeric_string(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Ok(n) = s.parse::<i64>() {
@@ -2400,6 +2424,92 @@ mod tests {
             Decision::Allow => {},
             other => panic!("a small string amount must still compare, got {other:?}"),
         }
+    }
+
+    /// The strings and floats here stand for whole numbers that differ from the
+    /// literal and round onto it. Any answer could be the wrong one.
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the lossy conversion is the premise under test"
+    )]
+    fn numbers_that_rounding_made_equal_are_not_compared() {
+        let order = [
+            CompareOp::Gt,
+            CompareOp::GtEq,
+            CompareOp::Lt,
+            CompareOp::LtEq,
+        ];
+        let boundary = 9_007_199_254_740_992_i64; // 2^53
+        let from_json = u64::MAX as f64;
+        let refused = [
+            (
+                AttributeValue::from("9007199254740993.0"),
+                Literal::Int(boundary),
+                &order[..],
+            ),
+            (
+                AttributeValue::from("-9007199254740993.0"),
+                Literal::Int(-boundary),
+                &order[..],
+            ),
+            (
+                AttributeValue::from("9223372036854775809"),
+                Literal::Float(9.223_372_036_854_776e18),
+                &order[..],
+            ),
+            (
+                AttributeValue::Float(from_json),
+                Literal::Float(from_json),
+                &[
+                    CompareOp::Gt,
+                    CompareOp::GtEq,
+                    CompareOp::Lt,
+                    CompareOp::LtEq,
+                    CompareOp::Eq,
+                    CompareOp::NotEq,
+                ][..],
+            ),
+        ];
+        for (attr, lit, ops) in refused {
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", attr.clone());
+            for op in ops {
+                let answer = super::eval_comparison("args.amount", *op, &lit, &bag);
+                assert!(answer.is_err(), "{attr:?} {op:?} {lit:?} gave {answer:?}");
+            }
+        }
+    }
+
+    /// Rounding keeps order, so a large number away from the literal has a
+    /// certain answer and must not be refused.
+    #[test]
+    fn a_large_number_away_from_the_literal_still_compares() {
+        let mut bag = AttributeBag::new();
+        bag.set("args.text", "9223372036854775809");
+        bag.set("args.float", 1.8e19);
+        for key in ["args.text", "args.float"] {
+            assert!(eval_comparison(
+                key,
+                CompareOp::Gt,
+                &Literal::Int(10_000),
+                &bag
+            ));
+            assert!(!eval_comparison(
+                key,
+                CompareOp::LtEq,
+                &Literal::Int(10_000),
+                &bag
+            ));
+        }
+        let other = Literal::Float(1.9e19);
+        assert!(!eval_comparison("args.float", CompareOp::Eq, &other, &bag));
+        assert!(eval_comparison(
+            "args.float",
+            CompareOp::NotEq,
+            &other,
+            &bag
+        ));
     }
 
     #[test]

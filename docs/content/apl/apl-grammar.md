@@ -236,6 +236,13 @@ strings, so `args.amount > 10000` holds for `"25000"`. A value that is not a
 finite number, such as a Boolean, a non-numeric string or `"NaN"`, cannot be
 ordered, and the phase denies. An absent attribute makes the comparison false.
 
+A number that is not a 64-bit integer is compared as a 64-bit float, which cannot
+tell every whole number past 2^53 from its neighbors. The phase denies when that
+could change the answer, so `args.amount > 9007199254740992` denies for the
+string `"9007199254740993.0"`. That also holds for `==` and `!=` between two such
+numbers. JSON numbers with a decimal point or an exponent are rounded before PPE
+sees them.
+
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:
 
