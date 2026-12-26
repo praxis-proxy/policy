@@ -79,6 +79,10 @@ mod kubernetes;
 #[cfg(feature = "_validation")]
 mod validation;
 
+/// What the code under test logs.
+#[cfg(all(test, any(feature = "_jwt", feature = "cel", feature = "opa")))]
+mod test_logs;
+
 #[cfg(feature = "_pdps")]
 pub mod pdps;
 
