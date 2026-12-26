@@ -81,6 +81,15 @@ The guard is the configuration, not the mode: a configuration that declares no
 policy at all passes such a request exactly as before. An HTTP request is
 unaffected either way, since it names its entity type.
 
+### Requests with an unknown entity type are denied
+
+A request whose `meta.entity_type` was not `tool`, `prompt`, `resource`, `llm` or
+`http` ran no policy, not even `global`, and went on. When the configuration
+declares a policy it is now denied with the violation code `unknown_entity_type`
+and a 400-class code. The names are case-sensitive, so `Tool` is unknown. A host
+that installs its own handlers for another type is unaffected for the entities
+that they serve.
+
 ### Rules on the client and the workloads take effect
 
 A policy could read `client.*`, `caller_workload.*` and `this_workload.*` only

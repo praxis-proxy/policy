@@ -31,7 +31,9 @@ use hashbrown::HashMap;
 use praxis_policy_apl_core::step::PdpResolver;
 use tracing::{error, info, trace, warn};
 
-use crate::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL, ENTITY_RESOURCE};
+use crate::cmf::constants::{
+    ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL,
+};
 use crate::config::{self, PolicyConfig, config_error};
 use crate::config_staging::{StagedRuntime, UNPUBLISHED_GENERATION, with_staged};
 use crate::context::PluginContextTable;
@@ -77,6 +79,11 @@ pub const VIOLATION_ASSERTION_MISSING: &str = "auth.assertion_missing";
 /// deny: the request never reached a rule.
 pub const VIOLATION_UNIDENTIFIED_REQUEST: &str = "unidentified_request";
 
+/// Violation code for a request whose entity type neither the engine nor the
+/// application gives a policy to. Stable, so a host can map it without matching
+/// on the reason text.
+pub const VIOLATION_UNKNOWN_ENTITY_TYPE: &str = "unknown_entity_type";
+
 /// Violation code for a `rate_limits:` step whose limiter the running snapshot
 /// cannot supply. Denies rather than skipping the limit.
 pub const VIOLATION_RATE_LIMIT_UNAVAILABLE: &str = "ratelimit.unavailable";
@@ -121,6 +128,11 @@ pub enum RouteResolutionError {
     )]
     UnidentifiedRequest,
 
+    /// The request names an entity type that no route can select and `global`
+    /// is not installed for, and the configuration declares a policy.
+    #[error("the request's `meta.entity_type` is not one that the configured policy can apply to")]
+    UnknownEntityType,
+
     /// A `rate_limits:` step has no limiter in the running snapshot.
     #[error("a rate limit step has no limiter in the running configuration")]
     RateLimitUnavailable,
@@ -145,8 +157,8 @@ pub enum RouteResolutionError {
 
 impl RouteResolutionError {
     /// The denial a host turns into a wire-level status. `400` for an
-    /// unreadable path, a resource dot segment or an unidentified request,
-    /// because the request itself is malformed rather than forbidden and no
+    /// unreadable path, a resource dot segment, an unidentified request or an
+    /// unknown entity type, because the request itself is malformed rather than forbidden and no
     /// rule was ever reached to forbid anything. `503` for a missing limiter or
     /// checker, or a catch-all policy that could not load, because the fault is
     /// the engine's state, not the request.
@@ -163,6 +175,10 @@ impl RouteResolutionError {
             },
             Self::UnidentifiedRequest => {
                 crate::error::PluginViolation::new(VIOLATION_UNIDENTIFIED_REQUEST, self.to_string())
+                    .with_proto_error_code(400)
+            },
+            Self::UnknownEntityType => {
+                crate::error::PluginViolation::new(VIOLATION_UNKNOWN_ENTITY_TYPE, self.to_string())
                     .with_proto_error_code(400)
             },
             Self::RateLimitUnavailable => crate::error::PluginViolation::new(
@@ -193,6 +209,39 @@ impl RouteResolutionError {
 /// is only worth denying over when a route could have answered for it.
 fn declares_http_route(config: &PolicyConfig) -> bool {
     config.routes.iter().any(|route| route.http.is_some())
+}
+
+/// Whether the configured policy has nothing to say about an entity: its type is
+/// not one that a route can select, and the application installed no handler for
+/// it. Such a request would otherwise skip `global`.
+///
+/// A handler on any hook counts, since an application need not serve them all.
+fn refuses_entity_type(
+    config: &PolicyConfig,
+    snapshot: &RuntimeSnapshot,
+    entity_type: &str,
+    entity_name: Option<&str>,
+    scope: Option<&str>,
+) -> bool {
+    let is_known = [
+        ENTITY_TOOL,
+        ENTITY_LLM,
+        ENTITY_PROMPT,
+        ENTITY_RESOURCE,
+        ENTITY_HTTP,
+    ]
+    .contains(&entity_type);
+    !is_known
+        && declares_a_policy(config, snapshot)
+        && !snapshot.route_annotations.keys().any(|key| {
+            key.entity_type == entity_type
+                && Some(key.entity_name.as_str()) == entity_name
+                && (key.scope.is_none() || key.scope.as_deref() == scope)
+        })
+        && !snapshot
+            .entity_catchalls
+            .keys()
+            .any(|(installed_for, _)| installed_for == entity_type)
 }
 
 /// Whether the configuration declares any `resource:` route. Without one
@@ -4718,21 +4767,33 @@ impl PolicyEngine {
         // allowed rather than denied on such a hook. Nothing would have
         // enforced on it either way.
         if snapshot.has_nothing_to_dispatch(hook_name, hook_entries) {
-            // Route filtering has not run, so the name is checked here too: a
+            // Route filtering has not run, so the entity is checked here too: a
             // contract would otherwise resolve from a route the name climbs out
-            // of.
+            // of, or miss the route that a misspelled type was meant for.
+            let routing_config = snapshot
+                .policy_config
+                .as_ref()
+                .filter(|config| config.dispatch_mode().is_policy());
             let meta = extensions.meta.as_deref();
-            if refuses_resource_name(
-                snapshot
-                    .policy_config
-                    .as_ref()
-                    .filter(|config| config.dispatch_mode().is_policy()),
-                meta.and_then(|m| m.entity_type.as_deref()),
-                meta.and_then(|m| m.entity_name.as_deref()),
-            ) {
+            let entity_type = meta.and_then(|m| m.entity_type.as_deref());
+            let entity_name = meta.and_then(|m| m.entity_name.as_deref());
+            let scope = meta.and_then(|m| m.scope.as_deref());
+            let refusal = if refuses_resource_name(routing_config, entity_type, entity_name) {
+                Some(RouteResolutionError::ResourceDotSegment)
+            } else if routing_config
+                .zip(entity_type)
+                .is_some_and(|(config, entity_type)| {
+                    refuses_entity_type(config, snapshot, entity_type, entity_name, scope)
+                })
+            {
+                Some(RouteResolutionError::UnknownEntityType)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
                 return Dispatched {
                     result: PipelineResult::denied(
-                        RouteResolutionError::ResourceDotSegment.violation(),
+                        refusal.violation(),
                         extensions,
                         context_table.unwrap_or_default(),
                     ),
@@ -5149,6 +5210,11 @@ impl PolicyEngine {
             .filter(|config| config.dispatch_mode().is_policy());
         if refuses_resource_name(routing_config, Some(entity_type), Some(entity_name)) {
             return Err(RouteResolutionError::ResourceDotSegment);
+        }
+        if routing_config.is_some_and(|config| {
+            refuses_entity_type(config, &snapshot, entity_type, Some(entity_name), scope)
+        }) {
+            return Err(RouteResolutionError::UnknownEntityType);
         }
         let matched = routing_config.and_then(|config| {
             config::resolve_route(
@@ -5943,6 +6009,16 @@ impl PolicyEngine {
                 contract_route(snapshot, http_matched.as_ref(), named_matched),
             ));
         };
+
+        if refuses_entity_type(
+            policy_config,
+            snapshot,
+            entity_type,
+            Some(resolved_name),
+            request_scope,
+        ) {
+            return Err(RouteResolutionError::UnknownEntityType);
+        }
 
         // A named entity's lookup above already missed.
         if cacheable
@@ -15300,23 +15376,126 @@ plugins:
         .expect("no routes, no groups, no global: nothing here is policy");
         mgr.initialize().await.expect("initialize");
 
-        let result = dispatch(
-            &mgr,
-            crate::identity::HOOK_IDENTITY_RESOLVE,
-            unidentified_request(),
-        )
-        .await;
-
-        assert!(
-            result.continue_processing,
-            "with no policy installed there is nothing the missing metadata \
-             could have been matched against, so the denial must not fire"
-        );
+        for request in [unidentified_request(), request_of_type("agent")] {
+            let result = dispatch(&mgr, crate::identity::HOOK_IDENTITY_RESOLVE, request).await;
+            assert!(
+                result.continue_processing,
+                "with no policy installed there is nothing the metadata could \
+                 have been matched against, so the denial must not fire"
+            );
+        }
         assert_eq!(
-            plugins_that_fired(&ledger),
-            vec!["observer".to_owned()],
+            plugins_that_fired(&ledger)[0],
+            "observer",
             "the request passes exactly as it did before the guard existed"
         );
+    }
+
+    /// A request naming a tool under `entity_type`.
+    fn request_of_type(entity_type: &str) -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(crate::hooks::payload::MetaExtension {
+                entity_type: Some(entity_type.to_owned()),
+                entity_name: Some("pay".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// No route can select these types and `global` is not installed for them,
+    /// so letting them through would skip every rule.
+    #[tokio::test]
+    async fn an_entity_type_no_policy_applies_to_is_denied() {
+        let (mgr, ledger) = recording_engine(HTTP_ROUTES_YAML).await;
+
+        for entity_type in ["agent", "Tool", "tools", " tool", ""] {
+            let denied = dispatch(
+                &mgr,
+                crate::identity::HOOK_IDENTITY_RESOLVE,
+                request_of_type(entity_type),
+            )
+            .await;
+
+            assert!(denied.is_denied(), "{entity_type:?} must be denied");
+            let violation = denied.violation.expect("a denial carries a violation");
+            assert_eq!(violation.code, VIOLATION_UNKNOWN_ENTITY_TYPE);
+            assert_eq!(
+                violation.proto_error_code,
+                Some(400),
+                "no rule was reached, so the request is malformed, not forbidden"
+            );
+            let idle = dispatch(&mgr, "test_hook", request_of_type(entity_type)).await;
+            assert_eq!(
+                idle.violation.map(|v| v.code).as_deref(),
+                Some(VIOLATION_UNKNOWN_ENTITY_TYPE),
+                "a hook that runs nothing still applies the contract of a route"
+            );
+            assert_eq!(
+                mgr.find_entity_handler(entity_type, "pay", None, "test_hook")
+                    .err(),
+                Some(RouteResolutionError::UnknownEntityType),
+                "a host that asks ahead must get the answer the dispatch gives"
+            );
+        }
+        assert!(plugins_that_fired(&ledger).is_empty());
+
+        for entity_type in [ENTITY_TOOL, ENTITY_LLM, ENTITY_PROMPT, ENTITY_RESOURCE] {
+            let result = dispatch(
+                &mgr,
+                crate::identity::HOOK_IDENTITY_RESOLVE,
+                request_of_type(entity_type),
+            )
+            .await;
+            assert!(!result.is_denied(), "{entity_type} is a type a route names");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entity_the_application_serves_is_not_unknown() {
+        let (mgr, _ledger) = recording_engine(HTTP_ROUTES_YAML).await;
+        let served: Ledger = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = make_config("own", 0, PluginMode::Sequential);
+        mgr.annotate_route(
+            "agent",
+            "pay".to_owned(),
+            Some("eu".to_owned()),
+            "test_hook",
+            Arc::new(RecordingHandler::new(cfg.clone(), &served)),
+            cfg.clone(),
+        );
+        mgr.annotate_entity_catchall(
+            "queue",
+            "test_hook",
+            Arc::new(RecordingHandler::new(cfg.clone(), &served)),
+            cfg,
+            false,
+        );
+
+        for (entity_type, name, scope, serves) in [
+            ("agent", "pay", Some("eu"), true),
+            ("agent", "pay", Some("us"), false),
+            ("agent", "pay", None, false),
+            ("agent", "refund", Some("eu"), false),
+            ("queue", "anything", None, true),
+        ] {
+            let request = || {
+                let mut request = request_of_type(entity_type);
+                let meta = Arc::make_mut(request.meta.as_mut().expect("it has one"));
+                meta.entity_name = Some(name.to_owned());
+                meta.scope = scope.map(str::to_owned);
+                request
+            };
+            for hook in ["test_hook", crate::identity::HOOK_IDENTITY_RESOLVE] {
+                let result = dispatch(&mgr, hook, request()).await;
+                assert_eq!(
+                    result.is_denied(),
+                    !serves,
+                    "{entity_type} {name} {scope:?} at {hook}"
+                );
+            }
+        }
+        assert_eq!(plugins_that_fired(&served).len(), 2);
     }
 
     /// An HTTP request always carries an entity type and resolves to the
