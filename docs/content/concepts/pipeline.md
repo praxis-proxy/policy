@@ -124,7 +124,9 @@ Error handling is set separately with `on_error` (`fail`, `ignore`, or
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
 A blocking plugin whose task ends without a result, as when the process shuts
-down, denies the operation whatever its `on_error` says.
+down, denies the operation whatever its own `on_error` says. A `delegate` or
+elicitation step with `on_error: continue` treats it as any other failure and
+lets the policy go on.
 `disable` is a circuit breaker: the first error, timeout or panic turns the
 plugin off for every later request, on every route that shares its entry,
 until the config is reloaded. A step whose only plugin is off then runs
