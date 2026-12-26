@@ -565,6 +565,9 @@ pub struct RawCredentialsExtension {
     /// stepped over its failure. Set by the delegation invoker and never
     /// cleared within a request.
     ///
+    /// Any plugin may set it too, without a capability: it only makes a host
+    /// withhold a credential, and no plugin can clear it.
+    ///
     /// A host that finds this set and `delegated_tokens` empty must not
     /// forward the caller's inbound credential in the delegated one's place:
     /// strip it or refuse the request.

@@ -2358,7 +2358,8 @@ when `on_error: continue` let the route allow. The host must then not forward
 the caller's own credential in place of the missing one: it strips the
 credential or refuses the request. The flag stays unset on a route with no
 `delegate` step and on one whose step was never reached, and once set it is not
-cleared for the rest of the request.
+cleared for the rest of the request. A plugin may also set it, without a
+capability, because it can only make the host withhold a credential.
 
 Since a failure never grants, a lenient plugin-level `on_error` on a delegator
 cannot turn a failed exchange into a forwarded credential. Keep the default
