@@ -44,8 +44,8 @@ use praxis_policy_core::extensions::raw_credentials::{
     Credential, RawCredentialsExtension, RawDelegatedToken, RawInboundToken, TokenKind, TokenRole,
 };
 use praxis_policy_core::extensions::{
-    AcquiredFacts, LlmRequestDocument, MetaExtension, MetadataCacheDisposition, SecurityExtension,
-    SubjectExtension,
+    AcquiredFacts, ClientExtension, LlmRequestDocument, MetaExtension, MetadataCacheDisposition,
+    SecurityExtension, SubjectExtension, WorkloadIdentity,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
@@ -106,6 +106,58 @@ impl PluginFactory for LabelReaderFactory {
         let plugin = Arc::new(LabelReader {
             cfg: config.clone(),
             observed_labels: Arc::clone(&self.observed_labels),
+        });
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                "cmf.tool_pre_invoke",
+                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+/// Plugin that records whether it was shown the client and the workloads.
+struct CallerReader {
+    cfg: PluginConfig,
+    observed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl Plugin for CallerReader {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for CallerReader {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        self.observed
+            .lock()
+            .unwrap()
+            .push(extensions.security.as_ref().is_some_and(|security| {
+                security.client.is_some()
+                    || security.caller_workload.is_some()
+                    || security.this_workload.is_some()
+            }));
+        PluginResult::allow()
+    }
+}
+
+struct CallerReaderFactory {
+    observed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl PluginFactory for CallerReaderFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(CallerReader {
+            cfg: config.clone(),
+            observed: Arc::clone(&self.observed),
         });
         Ok(PluginInstance {
             plugin: plugin.clone(),
@@ -1078,6 +1130,76 @@ routes:
         "plugin should see no labels when neither it nor the baseline \
          grants read_labels — got: {seen:?}"
     );
+}
+
+/// A condition cannot tell an attribute it may not read from one the request
+/// lacks, so a deny rule on a withheld attribute would silently never fire.
+#[tokio::test]
+async fn a_policy_reads_the_client_and_workloads_that_no_plugin_declares() {
+    let trust_domain = |name: &str| {
+        Some(WorkloadIdentity {
+            trust_domain: Some(name.to_owned()),
+            ..Default::default()
+        })
+    };
+    for (condition, denied) in [
+        ("client.client_id == 'agent-x'", true),
+        ("client.client_id == 'agent-y'", false),
+        ("caller_workload.trust_domain == 'corp'", true),
+        ("caller_workload.trust_domain == 'other'", false),
+        ("this_workload.trust_domain == 'gateway'", true),
+        ("this_workload.trust_domain == 'other'", false),
+    ] {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory(
+            "caller-reader",
+            Box::new(CallerReaderFactory {
+                observed: Arc::clone(&observed),
+            }),
+        );
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: caller-reader
+    kind: caller-reader
+    hooks: [cmf.tool_pre_invoke]
+global:
+  authorization:
+    pre_invocation:
+      - "run(caller-reader)"
+      - "{condition}: deny"
+"#
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        let mut security = SecurityExtension::default();
+        security.client = Some(ClientExtension {
+            client_id: "agent-x".to_owned(),
+            ..Default::default()
+        });
+        security.caller_workload = trust_domain("corp");
+        security.this_workload = trust_domain("gateway");
+        let ext = Extensions {
+            meta: Some(Arc::new(meta_for_tool("get_weather"))),
+            security: Some(Arc::new(security)),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+            .await;
+
+        assert_eq!(result.is_denied(), denied, "{condition}");
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![false],
+            "the policy's grant must not reach a plugin that did not ask for it"
+        );
+    }
 }
 
 /// Plugin declares `append_labels` and emits a new label via

@@ -591,11 +591,14 @@ const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 3] = [
 
 /// Read-only baseline for APL predicates: enough to make
 /// `authenticated`, `role.*`, `perm.*`, `subject.*`, `claim.*`,
-/// `subject.teams`, `security.labels`, `delegated`, `delegation.*`,
-/// and `agent.*` evaluate correctly. Excludes all *write* capabilities
-/// — those are granted on demand by the per-route plugin union when a
-/// plugin declares `append_labels` / `append_delegation` /
-/// `write_headers`.
+/// `subject.teams`, `client.*`, `caller_workload.*`, `this_workload.*`,
+/// `security.labels`, `delegated`, `delegation.*`, and `agent.*` evaluate
+/// correctly. A condition cannot tell an attribute it may not read from one the
+/// request lacks, so a deny rule on a withheld attribute would never fire.
+///
+/// Excludes all *write* capabilities — those are granted on demand by
+/// the per-route plugin union when a plugin declares `append_labels` /
+/// `append_delegation` / `write_headers`.
 ///
 /// `read_subject` alone unlocks only `subject.id` / `subject.type`;
 /// roles, permissions, teams, and claims are each gated by their own
@@ -613,6 +616,8 @@ fn default_base_capabilities() -> std::collections::HashSet<String> {
         "read_permissions",
         "read_teams",
         "read_claims",
+        "read_client",
+        "read_workload",
         "read_labels",
         "read_delegation",
         "read_agent",

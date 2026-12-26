@@ -158,12 +158,12 @@ async fn a_narrow_baseline_does_not_split_a_session() {
 
 #[tokio::test]
 async fn resolving_the_session_does_not_let_a_policy_read_the_workload() {
-    let engine = engine(None).await;
+    let engine = engine(Some(&["read_labels", "read_subject"])).await;
 
     let hidden = call(&engine, "reads_workload", Session::Identity).await;
     assert!(
         !hidden.continue_processing,
-        "no step here may read the workload, so the rule must not see it"
+        "this host withholds the workload, so the rule must not see it"
     );
 
     let shown = call(&engine, "reads_workload_with_reader", Session::Identity).await;

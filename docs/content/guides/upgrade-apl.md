@@ -81,6 +81,15 @@ The guard is the configuration, not the mode: a configuration that declares no
 policy at all passes such a request exactly as before. An HTTP request is
 unaffected either way, since it names its entity type.
 
+### Rules on the client and the workloads take effect
+
+A policy could read `client.*`, `caller_workload.*` and `this_workload.*` only
+when a plugin on the same route declared `read_client` or `read_workload`.
+Without one the attributes looked absent, so a rule such as
+`client.client_id == "agent-x": deny` never fired and nothing reported it. Every
+policy now reads them. Check such rules before upgrading, because they can start
+to deny. A host that sets its own `base_capabilities` still decides for itself.
+
 ---
 
 ## 2. The `apl:` wrapper is gone
