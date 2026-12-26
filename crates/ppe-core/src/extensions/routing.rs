@@ -326,8 +326,9 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// so a downstream plugin cannot overwrite, remove, or forge the policy
 /// engine's constraint. What a holder returns is folded onto the constraint in
 /// the slot ([`CandidateConstraintExtension::intersect`]), so no writer can
-/// weaken another's. A holder that leaves the slot untouched always
-/// passes. Read access is ungated in v1 (the host consumes the constraint
+/// weaken another's. Only if every writer says [`OnEmpty::Fallback`] may the
+/// host still use any backend once none is left. A holder that leaves the slot
+/// untouched always passes. Read access is ungated in v1 (the host consumes the constraint
 /// after the pipeline, not through a filtered plugin view).
 pub const CAP_WRITE_CANDIDATE_CONSTRAINT: &str = "write_candidate_constraint";
 
@@ -527,11 +528,12 @@ mod tests {
     /// loosen the other unseen.
     #[test]
     fn a_backend_meets_a_narrowed_constraint_only_if_it_meets_both() {
+        type Backend = BTreeMap<String, String>;
         type Limit = fn(&mut CandidateConstraintExtension, Vec<String>);
         // A label, the values that backends have, the values that limits name,
         // and the limit.
         type Field = (&'static str, [&'static str; 2], [&'static str; 2], Limit);
-        let fields: [Field; 6] = [
+        let fields: [Field; 7] = [
             (LABEL_MODEL, ["m1", "m2"], ["m1", "m*"], |c, v| {
                 c.allow_models = Some(v);
             }),
@@ -548,23 +550,31 @@ mod tests {
                 c.max_cost_tiers = v;
             }),
             ("gpu", ["a100", "h100"], ["a100", "h100"], |c, v| {
-                c.custom = v.into_iter().map(|v| ("gpu".to_owned(), v)).collect();
+                c.custom
+                    .extend(v.into_iter().map(|v| ("gpu".to_owned(), v)));
+            }),
+            ("zone", ["z1", "z2"], ["z1", "z2"], |c, v| {
+                c.custom
+                    .extend(v.into_iter().map(|v| ("zone".to_owned(), v)));
             }),
         ];
-        // No limit on the field, or one that names either value or both.
+        // No limit on the field, or one that names no value, either or both.
         let limit = |c: &mut _, (_, _, named, limit): Field, pick: usize| {
-            let names = [&[][..], &named[..1], &named[1..], &named[..]][pick];
-            if !names.is_empty() {
-                limit(c, names.iter().map(|&name| name.to_owned()).collect());
+            let names = [None, Some(0..0), Some(0..1), Some(1..2), Some(0..2)][pick].clone();
+            if let Some(names) = names {
+                limit(
+                    c,
+                    named[names].iter().map(|&name| name.to_owned()).collect(),
+                );
             }
         };
         let constraints = |one: Field, two: Field| -> Vec<CandidateConstraintExtension> {
-            (0..32_usize)
+            (0..50_usize)
                 .map(|n| {
                     let mut c = CandidateConstraintExtension::default();
-                    limit(&mut c, one, n % 4);
-                    limit(&mut c, two, n / 4 % 4);
-                    if n >= 16 {
+                    limit(&mut c, one, n % 5);
+                    limit(&mut c, two, n / 5 % 5);
+                    if n >= 25 {
                         c.on_empty = OnEmpty::Fallback;
                     }
                     c
@@ -572,7 +582,7 @@ mod tests {
                 .collect()
         };
         // Each label has either value, or is missing.
-        let backends = |one: Field, two: Field| -> Vec<BTreeMap<String, String>> {
+        let backends = |one: Field, two: Field| -> Vec<Backend> {
             let label = |(label, values, ..): Field, pick: usize| {
                 values
                     .get(pick)
@@ -583,12 +593,20 @@ mod tests {
                 .map(Iterator::collect)
                 .collect()
         };
-        let refuses =
-            |c: &CandidateConstraintExtension| !c.is_empty() && c.on_empty == OnEmpty::Deny;
-        let rank = |tier: &str| match tier {
-            "low" => Some(0),
-            "high" => Some(1),
-            _ => None,
+        // Asks no code under test what counts as a limit.
+        let refuses = |c: &CandidateConstraintExtension| {
+            let no_limits = CandidateConstraintExtension {
+                on_empty: c.on_empty,
+                ..Default::default()
+            };
+            *c != no_limits && c.on_empty == OnEmpty::Deny
+        };
+        // Either tier may be the cheaper one.
+        let accepts = |c: &CandidateConstraintExtension, backend: &Backend, cheaper: &str| {
+            let known = |tier: &str| ["low", "high"].contains(&tier);
+            c.accepts(backend, |tier| {
+                known(tier).then_some(u32::from(tier != cheaper))
+            })
         };
 
         for (i, &one) in fields.iter().enumerate() {
@@ -600,6 +618,7 @@ mod tests {
                     .flat_map(|a| constraints.iter().map(move |b| (a, b)))
                 {
                     let both = a.narrowed_by(b);
+                    let again = both.narrowed_by(b);
                     assert!(
                         refuses(&both) || !refuses(a) && !refuses(b),
                         "{a:?} and {b:?} may fall back"
@@ -608,13 +627,21 @@ mod tests {
                     if !both.is_empty() {
                         assert_eq!(a.intersect(b).ok(), b.intersect(a).ok(), "{a:?} and {b:?}");
                     }
-                    for backend in &backends {
-                        let meets_both = a.accepts(backend, rank) && b.accepts(backend, rank);
-                        let meets_narrowed = both.accepts(backend, rank);
-                        let has_patterns = a.allow_models.is_some() && b.allow_models.is_some();
+                    let has_patterns = a.allow_models.is_some() && b.allow_models.is_some();
+                    for (backend, cheaper) in backends
+                        .iter()
+                        .flat_map(|backend| ["low", "high"].map(|cheaper| (backend, cheaper)))
+                    {
+                        let meets_both =
+                            accepts(a, backend, cheaper) && accepts(b, backend, cheaper);
+                        let meets_narrowed = accepts(&both, backend, cheaper);
                         assert!(
                             meets_narrowed == meets_both || has_patterns && !meets_narrowed,
                             "{backend:?}: {a:?} and {b:?}"
+                        );
+                        assert!(
+                            meets_both || !accepts(&again, backend, cheaper),
+                            "{backend:?}: {a:?}, then {b:?} twice"
                         );
                     }
                 }
