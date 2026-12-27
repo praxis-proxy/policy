@@ -268,6 +268,8 @@ mod tests {
             ("authorization", "Bearer b"),
             ("X-Env", "prod"),
             ("x-env", "dev"),
+            // A third spelling must not count as the first one again.
+            ("X-ENV", "dev"),
             // The spelling is the fault, not what the values are.
             ("X-Same", "a"),
             ("x-same", "a"),

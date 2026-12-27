@@ -2106,6 +2106,10 @@ routes:
             (vec![("x-env", "dev")], on_dev),
             (vec![("X-Env", "prod"), ("x-env", "dev")], false),
             (vec![("X-Env", "dev"), ("x-env", "prod")], false),
+            (
+                vec![("X-Env", "prod"), ("x-env", "dev"), ("X-ENV", "dev")],
+                false,
+            ),
         ] {
             for _ in 0..8 {
                 let mut http = praxis_policy_core::extensions::HttpExtension::default();
