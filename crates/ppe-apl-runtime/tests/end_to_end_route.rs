@@ -1820,3 +1820,74 @@ routes:
         }
     }
 }
+
+/// The rules name a whole number, and the caller sends that number or its
+/// neighbor with a decimal point, which rounds both to the same float.
+#[tokio::test]
+async fn a_number_that_rounding_may_have_made_equal_denies_the_request() {
+    for (rule, goes_on) in [
+        (
+            "args.id == 9007199254740993: deny",
+            [false, false, true, true],
+        ),
+        (
+            "require(args.id != 9007199254740993)",
+            [false, false, true, true],
+        ),
+        (
+            "require(args.id == 9007199254740993)",
+            [true, false, false, false],
+        ),
+        (
+            "args.id == 9007199254740992: deny",
+            [true, false, true, true],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (id, goes_on) in [
+            "9007199254740993",
+            "9007199254740993.0",
+            "9007199254740996.0",
+            "5",
+        ]
+        .into_iter()
+        .zip(goes_on)
+        {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([(
+                        "id".to_owned(),
+                        serde_json::from_str(id).expect("JSON"),
+                    )]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {id}");
+        }
+    }
+}

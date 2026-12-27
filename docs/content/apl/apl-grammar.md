@@ -221,8 +221,7 @@ http.authorization.scheme == 'bearer' & http.authorization.credentials starts_wi
 `==` and `!=` are typed. An argument keeps its JSON type, and `==` is false
 between values of different types: a string equals only a string, a Boolean
 only a Boolean, and a number only a number. An integer and a float compare by
-exact value, so `args.n == 1` holds for `1.0`, but an integer past 2^53 does
-not equal the float it would round to. Nothing else is coerced, so
+value, so `args.n == 1` holds for `1.0`. Nothing else is coerced, so
 `args.amount == 0` is false for the string `"0"`, `args.amount == "0"` is false
 for the number `0`, and `args.flag == true` is false for the string `"true"`.
 
@@ -237,11 +236,12 @@ finite number, such as a Boolean, a non-numeric string or `"NaN"`, cannot be
 ordered, and the phase denies. An absent attribute makes the comparison false.
 
 A number that is not a 64-bit integer is compared as a 64-bit float, which cannot
-tell every whole number past 2^53 from its neighbors. The phase denies when that
+tell every whole number from 2^53 on from its neighbors. The phase denies when that
 could change the answer, so `args.amount > 9007199254740992` denies for the
-string `"9007199254740993.0"`. That also holds for `==` and `!=` between two such
-numbers. JSON numbers with a decimal point or an exponent are rounded before PPE
-sees them.
+string `"9007199254740993.0"`. That also holds for `==` and `!=` when two
+numbers may be the same but for rounding, so `args.id == 9007199254740993` denies for
+`9007199254740993.0`. JSON numbers with a
+decimal point or an exponent are rounded before PPE sees them.
 
 `contains` searches a list of plain values. Numbers and Booleans in it are
 compared as text, so `args.ids contains "5"` holds for `[5]`, and for `[5.0]`. In `args`, `result`

@@ -321,9 +321,9 @@ fn eval_comparison(
             _ => false,
         }),
         CompareOp::Eq | CompareOp::NotEq => {
-            if let (AttributeValue::Float(a), Literal::Float(b)) = (attr, lit)
-                && may_have_rounded_together(*a, *b)
-            {
+            // The caller picks how a number is written, so a rounded one that
+            // meets the literal could be the number a deny rule names.
+            if may_be_equal_by_rounding(attr, lit) {
                 return Err(Unorderable {
                     key: key.to_owned(),
                     why: INEXACT,
@@ -402,9 +402,26 @@ fn values_eq(attr: &AttributeValue, lit: &Literal) -> bool {
     }
 }
 
+/// Whether `attr` and `lit` are numbers, at least one of them a float, that
+/// only rounding may have made equal. An integer is rounded here as a float
+/// that was sent in its place would have been.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the rounding is what is being asked about"
+)]
+fn may_be_equal_by_rounding(attr: &AttributeValue, lit: &Literal) -> bool {
+    match (attr, lit) {
+        (AttributeValue::Float(a), Literal::Float(b)) => may_have_rounded_together(*a, *b),
+        (AttributeValue::Int(a), Literal::Float(b)) => may_have_rounded_together(*a as f64, *b),
+        (AttributeValue::Float(a), Literal::Int(b)) => may_have_rounded_together(*a, *b as f64),
+        _ => false,
+    }
+}
+
 /// Exact mixed equality: `f` must be a whole number in the `i64` range that
-/// converts back to `i`. Promoting `i` to `f64` instead would make 2^53 + 1
-/// equal 2^53. `NaN` and infinities equal no integer; `-0.0` equals `0`.
+/// converts back to `i`. [`may_be_equal_by_rounding`] has taken out the pairs
+/// that this cannot tell apart. `NaN` and infinities equal no integer; `-0.0`
+/// equals `0`.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "`f` is whole and inside the i64 range, so the cast is exact"
@@ -2603,8 +2620,8 @@ mod tests {
         );
     }
 
-    /// Mixed int/float `==` is exact: an integer past 2^53 must not equal
-    /// the float it rounds onto, in either operand order.
+    /// Mixed int/float `==` is exact, in either operand order. From 2^53 on, an
+    /// integer and the float it rounds onto have no answer.
     #[test]
     #[allow(
         clippy::cast_precision_loss,
@@ -2615,35 +2632,47 @@ mod tests {
         let boundary = 9_007_199_254_740_992_i64; // 2^53
         let eq_both_ways = |i: i64, f: f64| {
             let mut bag = AttributeBag::default();
-            bag.set("args.n", AttributeValue::Int(i));
-            let int_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Float(f), &bag);
-            let int_ne = eval_comparison("args.n", CompareOp::NotEq, &Literal::Float(f), &bag);
-            bag.set("args.n", AttributeValue::Float(f));
-            let float_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Int(i), &bag);
+            let mut ask = |attr: AttributeValue, op, lit: &Literal| {
+                bag.set("args.n", attr);
+                super::eval_comparison("args.n", op, lit, &bag).ok()
+            };
+            let (int, float) = (AttributeValue::Int(i), AttributeValue::Float(f));
+            let answer = ask(int.clone(), CompareOp::Eq, &Literal::Float(f));
             assert_eq!(
-                int_attr, float_attr,
+                ask(float.clone(), CompareOp::Eq, &Literal::Int(i)),
+                answer,
                 "`==` must be symmetric for {i} and {f}"
             );
-            assert_eq!(int_ne, !int_attr, "`!=` must negate `==` for {i} and {f}");
-            int_attr
+            for not_equal in [
+                ask(int, CompareOp::NotEq, &Literal::Float(f)),
+                ask(float, CompareOp::NotEq, &Literal::Int(i)),
+            ] {
+                assert_eq!(
+                    not_equal,
+                    answer.map(|equal| !equal),
+                    "`!=` must negate `==` for {i} and {f}"
+                );
+            }
+            answer
         };
 
-        assert!(!eq_both_ways(big, boundary as f64), "2^53 + 1 is not 2^53");
-        assert!(eq_both_ways(boundary, boundary as f64), "2^53 is exact");
-        assert!(eq_both_ways(1, 1.0), "1 == 1.0");
-        assert!(!eq_both_ways(1, 1.5), "1 != 1.5");
-        assert!(eq_both_ways(0, -0.0), "0 == -0.0");
-        assert!(!eq_both_ways(0, f64::NAN), "NaN equals nothing");
-        assert!(
-            !eq_both_ways(i64::MAX, f64::INFINITY),
-            "infinity equals no integer"
-        );
-        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range.
-        assert!(
-            !eq_both_ways(i64::MAX, i64::MAX as f64),
-            "i64::MAX is not 2^63"
-        );
-        assert!(eq_both_ways(i64::MIN, i64::MIN as f64), "i64::MIN is -2^63");
+        assert_eq!(eq_both_ways(1, 1.0), Some(true));
+        assert_eq!(eq_both_ways(1, 1.5), Some(false));
+        assert_eq!(eq_both_ways(0, -0.0), Some(true));
+        assert_eq!(eq_both_ways(0, f64::NAN), Some(false));
+        assert_eq!(eq_both_ways(i64::MAX, f64::INFINITY), Some(false));
+
+        let below = boundary - 1;
+        assert_eq!(eq_both_ways(below, below as f64), Some(true));
+        assert_eq!(eq_both_ways(-below, -below as f64), Some(true));
+        assert_eq!(eq_both_ways(below, boundary as f64), Some(false));
+        assert_eq!(eq_both_ways(big, boundary as f64 + 2.0), Some(false));
+
+        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range, and
+        // `i64::MIN as f64` could be the next integer below.
+        for i in [boundary, big, -boundary, -big, i64::MAX, i64::MIN] {
+            assert_eq!(eq_both_ways(i, i as f64), None, "{i}");
+        }
     }
 
     fn deny(reason: &str) -> Effect {

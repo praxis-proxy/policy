@@ -144,6 +144,14 @@ no answer for a list that holds such a number, and the phase denies unless anoth
 part of the condition settles it. What OPA, CEL and Cedar policies see is unchanged.
 Send a large number without a decimal point, or as a string.
 
+### `==` and `!=` deny when a large number may be rounded
+
+`args.id == 9007199254740993: deny` did not fire for `9007199254740993.0`, which is
+rounded to `9007199254740992`. From 2^53 on, `==` and `!=` now have no answer when
+one of the numbers has a decimal point or an exponent and the two may be the same but
+for rounding. The phase denies unless another part of the condition settles it.
+Write large numbers without a decimal point, in policies too.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with
