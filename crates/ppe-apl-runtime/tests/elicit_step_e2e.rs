@@ -494,6 +494,67 @@ async fn elicitation_saw_metadata(read_metadata: bool) -> bool {
     ledger.lock().unwrap()[0].saw_metadata
 }
 
+/// The load cannot check a plugin that the application registers after it.
+#[tokio::test]
+async fn an_approver_registered_after_the_load_is_not_asked_if_its_answer_can_be_dropped() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    for (mode, asked, code) in [
+        (PluginMode::Sequential, true, "elicitation.pending"),
+        (PluginMode::Transform, false, "elicitation.invalid"),
+        (PluginMode::Audit, false, "elicitation.invalid"),
+        (PluginMode::Concurrent, false, "elicitation.invalid"),
+        (PluginMode::FireAndForget, false, "elicitation.invalid"),
+    ] {
+        let ledger = Arc::new(Mutex::new(Vec::new()));
+        let cfg = PluginConfig {
+            mode,
+            ..approver_cfg("manager-approver")
+        };
+        let plugin = Arc::new(FakeApprover {
+            cfg: cfg.clone(),
+            ledger: Arc::clone(&ledger),
+            check_status: ElicitationStatusKind::Pending,
+            check_outcome: None,
+            validate_valid: true,
+            deny_code: None,
+        });
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(YAML).expect("configuration loads");
+        mgr.register_handler::<ElicitationHook, _>(plugin, cfg)
+            .expect("register elicitation plugin");
+        mgr.initialize().await.expect("engine initializes");
+
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+
+        assert!(!result.continue_processing, "mode {mode}");
+        let violation = result.violation.expect("a denial has a violation");
+        assert_eq!(violation.code, code, "mode {mode}");
+        assert_eq!(!ledger.lock().unwrap().is_empty(), asked, "mode {mode}");
+    }
+}
+
 #[tokio::test]
 async fn check_maps_pending_and_resolved() {
     // Pending.

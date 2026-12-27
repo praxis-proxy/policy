@@ -46,6 +46,7 @@ use praxis_policy_core::elicitation::{
 };
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::plugin::PluginMode;
 
 use praxis_policy_apl_core::step::{
     ElicitStep, ElicitationDispatch, ElicitationError, ElicitationInvoker, ElicitationOutcome,
@@ -131,6 +132,18 @@ impl ElicitationPluginInvoker {
         payload: ElicitationPayload,
     ) -> Result<ElicitationPayload, ElicitationError> {
         let entry = self.entry_for(plugin_name)?;
+        // The load checks this too, but an application can register the plugin
+        // after it.
+        let mode = entry.plugin_ref.mode();
+        if can_drop_the_answer(mode) {
+            return Err(ElicitationError::Rejected {
+                code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                reason: format!(
+                    "{op}: plugin `{plugin_name}` uses mode `{mode}`, which can drop its \
+                     answer; use `sequential`"
+                ),
+            });
+        }
         let current_extensions = self.extensions.lock().await.clone();
 
         let (result, _bg) = self
@@ -186,6 +199,17 @@ impl ElicitationPluginInvoker {
             )
         })
     }
+}
+
+/// Whether PPE can lose what an elicitation plugin says in this `mode`.
+///
+/// The plugin answers by changing the payload, or by denying when, say, the
+/// approval state is lost. Only `sequential` keeps both. When either is dropped
+/// while the approval is asked for, a step with `on_error: continue` lets the
+/// request go on. A plugin that is turned off is never asked, so it has no
+/// answer to lose.
+pub(crate) fn can_drop_the_answer(mode: PluginMode) -> bool {
+    !matches!(mode, PluginMode::Sequential | PluginMode::Disabled)
 }
 
 /// A plugin failure with no code. On a check or validate it denies as

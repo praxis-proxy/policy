@@ -97,8 +97,9 @@ error that the plugin reports, such as lost approval state. If only a tool, prom
 resource or model default that no route uses names the plugin, the policy can load,
 but PPE then denies the calls that the default is for.
 
-PPE checks the mode when the policy loads, so an application must register its own
-approval plugins before that. A plugin with `mode: disabled` is never asked, and
+If an application registers the plugin after the policy loads, PPE checks its mode
+when a step calls it. With any of the modes above, the call is denied with
+`elicitation.invalid`, whatever `on_error` says. A plugin with `mode: disabled` is never asked, and
 with `on_error: continue` the call then goes on without an approval.
 
 An approval that does not hold for this call always denies, whatever
@@ -110,7 +111,7 @@ these are verdicts on what the caller presented, not channel failures:
 | `elicitation.unknown_id` | The channel does not hold the id: invented, spent, or already expired from the store. |
 | `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
 | `elicitation.expired` | The approval expired before anyone answered. |
-| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
+| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch, or the plugin's `mode` can drop its answer. |
 | `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or a `from` attribute does not resolve, on a first call or a retry. |
 | `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
 
