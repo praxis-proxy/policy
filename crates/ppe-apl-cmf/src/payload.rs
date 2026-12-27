@@ -536,6 +536,32 @@ mod tests {
         assert_eq!(bag.get("args.objs"), Some(&AttributeValue::NonScalar));
     }
 
+    /// Nobody who sends a message writes these, so a list that cannot be kept
+    /// is missing here instead of refusing every rule that reads it.
+    #[test]
+    fn a_list_that_was_not_kept_is_marked_only_in_a_message() {
+        for list in [json!(["secret", {}]), json!(["secret", []])] {
+            let object = json!({ "tags": list });
+            let mut bag = AttributeBag::new();
+            extract_args(&object, &mut bag).unwrap();
+            extract_result(&object, &mut bag).unwrap();
+            walk(&object, "claim", &mut bag);
+            extract_data(
+                &praxis_policy_apl_core::AttributeTree::new(object.clone()),
+                &mut bag,
+            );
+            let custom = std::collections::HashMap::from([("tags".to_owned(), list)]);
+            crate::custom::extract_custom(&custom, &mut bag);
+
+            for key in ["args.tags", "result.tags"] {
+                assert_eq!(bag.get(key), Some(&AttributeValue::NonScalar), "{key}");
+            }
+            for key in ["claim.tags", "data.tags", "custom.tags"] {
+                assert_eq!(bag.get(key), None, "{key}");
+            }
+        }
+    }
+
     #[test]
     fn args_null_is_distinct_from_missing() {
         let args = json!({ "maybe": null, "yes": true });

@@ -1545,50 +1545,63 @@ async fn a_tainting_route_is_still_recorded_modified() {
 /// The caller writes the list, so nothing it adds may hide what a rule denies.
 #[tokio::test]
 async fn a_list_that_contains_cannot_search_denies_the_request() {
-    let mgr = Arc::new(PolicyEngine::default());
-    register_apl(&mgr, AplOptions::in_process());
-    mgr.load_config_yaml(
-        "
+    for (hook, phase, side) in [
+        ("cmf.tool_pre_invoke", "pre_invocation", "args"),
+        ("cmf.tool_post_invoke", "post_invocation", "result"),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
 engine_settings:
   dispatch: policy
 routes:
   - tool: get_weather
     authorization:
-      pre_invocation:
-        - \"args.tags contains 'secret': deny\"
-",
-    )
-    .expect("load_config_yaml");
-    mgr.initialize().await.expect("initialize");
+      {phase}:
+        - \"{side}.tags contains 'secret': deny\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
 
-    for (tags, goes_on) in [
-        (serde_json::json!(["public"]), true),
-        (serde_json::json!([]), true),
-        (serde_json::json!(["secret"]), false),
-        (serde_json::json!(["secret", null, 5]), false),
-        (serde_json::json!(["secret", {}]), false),
-        (serde_json::json!(["secret", []]), false),
-        (serde_json::json!([{ "tag": "secret" }]), false),
-        (serde_json::json!({ "tag": "secret" }), false),
-        (serde_json::json!(null), false),
-    ] {
-        let mut payload = cmf_payload();
-        payload.message.content = vec![ContentPart::ToolCall {
-            content: ToolCall {
-                tool_call_id: "1".to_owned(),
-                name: "get_weather".to_owned(),
-                arguments: HashMap::from([("tags".to_owned(), tags.clone())]),
-                namespace: None,
-            },
-        }];
-        let (mut ext, _key) = session_ext_and_key("sess", "alice");
-        set_tool_meta(&mut ext, "get_weather");
+        for (tags, goes_on) in [
+            (serde_json::json!(["public"]), true),
+            (serde_json::json!([]), true),
+            // A text is not a list, and that is an answer.
+            (serde_json::json!("secret"), true),
+            (serde_json::json!(["secret"]), false),
+            (serde_json::json!(["secret", null, 5]), false),
+            (serde_json::json!(["secret", {}]), false),
+            (serde_json::json!(["secret", []]), false),
+            (serde_json::json!([{ "tag": "secret" }]), false),
+            (serde_json::json!({ "tag": "secret" }), false),
+            (serde_json::json!(null), false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![if side == "args" {
+                ContentPart::ToolCall {
+                    content: ToolCall {
+                        tool_call_id: "1".to_owned(),
+                        name: "get_weather".to_owned(),
+                        arguments: HashMap::from([("tags".to_owned(), tags.clone())]),
+                        namespace: None,
+                    },
+                }
+            } else {
+                let content = serde_json::from_value(serde_json::json!({
+                    "tool_call_id": "1", "tool_name": "get_weather", "content": { "tags": tags },
+                }))
+                .expect("a tool result");
+                ContentPart::ToolResult { content }
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
 
-        let (result, _bg) = mgr
-            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
-            .await;
+            let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
 
-        assert_eq!(result.continue_processing, goes_on, "{tags}");
+            assert_eq!(result.continue_processing, goes_on, "{side}: {tags}");
+        }
     }
 }
 
