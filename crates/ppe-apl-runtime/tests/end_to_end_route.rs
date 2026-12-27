@@ -47,8 +47,8 @@ use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_apl_core::pipeline::TaintScope;
 use praxis_policy_apl_core::test_util::compile_test_policy;
 use praxis_policy_apl_core::{
-    AttributeBag, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall, PdpDecision,
-    PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
+    AttributeBag, AttributeTree, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall,
+    PdpDecision, PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
 };
 
 use praxis_policy_apl_runtime::{
@@ -1945,5 +1945,75 @@ routes:
             code,
             "{args}"
         );
+    }
+}
+
+/// The accounts `0`, `5` and `9007199254740993` are blocked, and the caller
+/// writes their numbers in ways that do not spell the entry's name.
+#[tokio::test]
+async fn a_value_that_cannot_be_looked_up_in_a_path_denies_the_request() {
+    let accounts = serde_json::json!({
+        "accounts": {
+            "0": {"blocked": true},
+            "5": {"blocked": true},
+            "7": {"blocked": false},
+            "9007199254740993": {"blocked": true},
+        }
+    });
+
+    for rule in [
+        "data.accounts[args.id].blocked: deny",
+        "require(!data.accounts[args.id].blocked)",
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process())
+            .set_attribute_tree(AttributeTree::new(accounts.clone()));
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (args, goes_on) in [
+            (r#"{"id": 7}"#, true),
+            (r#"{"id": 7.0}"#, true),
+            (r#"{"id": 5.5}"#, true),
+            ("{}", true),
+            (r#"{"id": 5}"#, false),
+            (r#"{"id": "5"}"#, false),
+            (r#"{"id": 5.0}"#, false),
+            (r#"{"id": -0}"#, false),
+            (r#"{"id": -0.0}"#, false),
+            (r#"{"id": [5]}"#, false),
+            (r#"{"id": {"v": 5}}"#, false),
+            (r#"{"id": null}"#, false),
+            (r#"{"id": 9007199254740993.0}"#, false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_str(args).expect("JSON"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+        }
     }
 }

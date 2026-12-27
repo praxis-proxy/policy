@@ -159,6 +159,17 @@ read the field named `o.id`, and a tool reads the one in the list. Such a call i
 denied with `args.ambiguous_key`, and such a response with `result.ambiguous_key`, as
 already happened when `o` was an object.
 
+### A value that cannot be looked up between `[` and `]` denies
+
+`data.accounts[args.id].blocked: deny` did not fire for `[5]`, `{"v": 5}` or `null`,
+even with account `5` blocked, because the whole path counted as absent. It also did
+not fire for `-0` with account `0` blocked, and a large number with a decimal point,
+such as `9007199254740993.0`, read the entry of the number it was rounded to. `-0`
+now counts as `0`. The other values have no answer, and the phase denies unless
+another part of the condition settles it. A value that was not sent still makes the
+path absent. If callers send `null` for an optional value, they can leave the field
+out instead.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

@@ -102,6 +102,14 @@ whole path resolves to *absent*, and the predicate is simply false (and a
 `require(...)` on it fails closed). A lookup keyed on an unknown value never
 matches a half-built key.
 
+A number or a Boolean is looked up by its text, so `5` and `5.0` both read the
+entry `"5"`. If the request does send a value but it cannot be looked up exactly,
+the predicate has no answer, and the phase denies unless another part of the
+condition settles it. That goes for a list, an object, `null` in `args` or
+`result`, and a number that may have been rounded: one of 2^53 or more, or -2^53 or
+less, that is written with a decimal point or an exponent, or is too large for 64
+bits.
+
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single
 routing rule reads each caller's own allow-list from the tree. See [Backend

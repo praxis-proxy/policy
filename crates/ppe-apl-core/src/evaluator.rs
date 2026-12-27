@@ -28,7 +28,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::attributes::{AttributeBag, AttributeValue};
+use crate::attributes::{AttributeBag, AttributeValue, NotAPathSegment};
 use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope, TypeCheck};
 use crate::rules::{CompareOp, Condition, Effect, Expression, Literal, Rule};
 use crate::step::{FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
@@ -212,19 +212,16 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
         // treated as an absent key: `IsTrue`/`Exists`/`Comparison` are
         // false, but `IsFalse` is true (absent is falsy — keeps
         // `require(...)` fail-closed when the keyed lookup can't resolve).
-        Condition::IsTrue { key } => Ok(bag
-            .resolve_key(key)
+        Condition::IsTrue { key } => Ok(resolve(key, bag)?
             .map(|k| bag.get_bool(&k).unwrap_or(false))
             .unwrap_or(false)),
-        Condition::IsFalse { key } => Ok(bag
-            .resolve_key(key)
+        Condition::IsFalse { key } => Ok(resolve(key, bag)?
             .map(|k| !bag.get_bool(&k).unwrap_or(false))
             .unwrap_or(true)),
-        Condition::Exists { key } => Ok(bag
-            .resolve_key(key)
+        Condition::Exists { key } => Ok(resolve(key, bag)?
             .map(|k| bag.contains(&k))
             .unwrap_or(false)),
-        Condition::Comparison { key, op, value } => match bag.resolve_key(key) {
+        Condition::Comparison { key, op, value } => match resolve(key, bag)? {
             Some(k) => eval_comparison(&k, *op, value, bag),
             // An unresolvable interpolated path is an absent key.
             None => Ok(matches!(*op, CompareOp::NotEq)),
@@ -234,7 +231,7 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             set_key,
             negate,
         } => {
-            let in_set = match bag.resolve_key(value_key).zip(bag.resolve_key(set_key)) {
+            let in_set = match resolve(value_key, bag)?.zip(resolve(set_key, bag)?) {
                 Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
                     // As for `contains`: whoever writes the list could lift a
                     // deny rule by adding `{}` to it.
@@ -262,6 +259,15 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             Ok(if *negate { !in_set } else { in_set })
         },
     }
+}
+
+/// The bag key that `key` names, or `None` if it goes through an absent value.
+fn resolve<'a>(key: &'a str, bag: &AttributeBag) -> Result<Option<Cow<'a, str>>, Unorderable> {
+    bag.lookup_key(key)
+        .map_err(|NotAPathSegment(inner)| Unorderable {
+            key: inner.to_owned(),
+            why: NOT_A_SEGMENT,
+        })
 }
 
 /// Whether the list at `key` was not kept, or holds a number that may have been
@@ -362,6 +368,7 @@ struct Unorderable {
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
 const UNSEARCHABLE: &str =
     "value is not a list of plain, exact values that `contains` or `in` can search";
+const NOT_A_SEGMENT: &str = "value cannot be looked up exactly between `[` and `]`";
 const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
 
 impl Unorderable {
@@ -2743,6 +2750,43 @@ mod tests {
             "data.tenants[subject.tenant].data_region == 'us'",
             &bag
         ));
+    }
+
+    #[test]
+    fn an_inner_value_that_cannot_be_looked_up_has_no_answer() {
+        let mut bag = AttributeBag::new();
+        bag.set("data.ids", HashSet::from(["alice".to_owned()]));
+        bag.set("subject.id", "alice");
+        for value in [
+            AttributeValue::NonScalar,
+            AttributeValue::from(HashSet::from(["5".to_owned()])),
+            AttributeValue::from(9_007_199_254_740_992.0),
+        ] {
+            bag.set("args.id", value.clone());
+            for src in [
+                "data.acc[args.id].blocked",
+                "!data.acc[args.id].blocked",
+                "exists(data.acc[args.id].owner)",
+                "data.acc[args.id].owner == 'alice'",
+                "data.acc[args.id].owner != 'alice'",
+                "data.acc[args.id].limit < 5",
+                "data.acc[args.id].tags contains 'x'",
+                "data.acc[args.id].owner starts_with 'a'",
+                "data.acc[args.id].owner in data.ids",
+                "subject.id not in data.acc[args.id].banned",
+            ] {
+                for rule in [format!("{src}: deny"), format!("require({src})")] {
+                    let rule = crate::parser::parse_rule(&rule, "test").unwrap();
+                    assert!(
+                        matches!(
+                            evaluate_rules(std::slice::from_ref(&rule), &bag),
+                            Decision::Deny { .. }
+                        ),
+                        "{rule:?} with {value:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

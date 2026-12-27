@@ -17,6 +17,7 @@
 // here.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// A single attribute value the evaluator can compare against.
@@ -204,15 +205,30 @@ impl AttributeBag {
     /// "acme-eu"` → `data.tenants.acme-eu.data_region`. The common
     /// bracket-free key is returned borrowed (no allocation).
     ///
-    /// Returns `None` when any `inner` key is missing or not a scalar — the
-    /// caller treats that as an absent attribute, so a lookup keyed on an
-    /// unknown request value fails to match rather than hitting a
-    /// half-substituted key. Shared by predicate evaluation and
-    /// `restrict` field references.
-    pub fn resolve_key<'a>(&self, key: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    /// Returns `None` when any `inner` key is missing or its value cannot be
+    /// looked up exactly — the caller treats that as an absent attribute, so a
+    /// lookup keyed on an unknown request value fails to match rather than
+    /// hitting a half-substituted key. `restrict` field references use it;
+    /// predicates tell the two cases apart.
+    pub fn resolve_key<'a>(&self, key: &'a str) -> Option<Cow<'a, str>> {
+        self.lookup_key(key).ok().flatten()
+    }
+
+    /// As [`Self::resolve_key`], but a value that cannot be looked up exactly is
+    /// an error. Whoever sends the value picks its type, so taking it for an
+    /// absent one would let them lift a deny rule.
+    pub(crate) fn lookup_key<'a>(
+        &self,
+        key: &'a str,
+    ) -> Result<Option<Cow<'a, str>>, NotAPathSegment<'a>> {
         if !key.contains('[') {
-            return Some(std::borrow::Cow::Borrowed(key));
+            return Ok(Some(Cow::Borrowed(key)));
         }
+        self.expand(key).transpose()
+    }
+
+    /// Expand the `[inner]` groups of `key`. `None` is an absent attribute.
+    fn expand<'a>(&self, key: &'a str) -> Option<Result<Cow<'a, str>, NotAPathSegment<'a>>> {
         let mut out = String::with_capacity(key.len());
         let mut rest = key;
         while let Some(open) = rest.find('[') {
@@ -226,24 +242,14 @@ impl AttributeBag {
             let close = after.find(']')?;
             let inner = after.get(..close)?.trim();
             out.push('.');
-            out.push_str(&self.scalar_as_string(inner)?);
+            let Some(segment) = path_segment(self.get(inner)?) else {
+                return Some(Err(NotAPathSegment(inner)));
+            };
+            out.push_str(&segment);
             rest = after.get(close + 1..)?;
         }
         out.push_str(rest);
-        Some(std::borrow::Cow::Owned(out))
-    }
-
-    /// The scalar at `key`, stringified for use as a path segment. Numbers
-    /// and bools coerce to their text form (a tenant id may be numeric); a
-    /// `StringSet` cannot index a path, so it yields `None`.
-    fn scalar_as_string(&self, key: &str) -> Option<String> {
-        match self.get(key)? {
-            AttributeValue::String(s) => Some(s.clone()),
-            AttributeValue::Int(i) => Some(i.to_string()),
-            AttributeValue::Bool(b) => Some(b.to_string()),
-            AttributeValue::Float(f) => Some(f.to_string()),
-            AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
-        }
+        Some(Ok(Cow::Owned(out)))
     }
 
     /// How many keys the bag holds.
@@ -259,6 +265,27 @@ impl AttributeBag {
     /// Every key and value, in unspecified order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &AttributeValue)> {
         self.attrs.iter().map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+/// The `inner` key of an `[inner]` group whose value cannot be looked up exactly.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotAPathSegment<'a>(pub(crate) &'a str);
+
+/// `value` as a path segment, or `None` if it cannot index a path exactly.
+/// Numbers and bools coerce to their text form (a tenant id may be numeric).
+/// From 2^53 on a float may stand for a neighbor, and would read its entry.
+fn path_segment(value: &AttributeValue) -> Option<Cow<'_, str>> {
+    const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
+    match value {
+        AttributeValue::String(s) => Some(Cow::Borrowed(s)),
+        AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
+        AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+        // Adding zero turns `-0`, which would look for an entry `-0`, into `0`.
+        AttributeValue::Float(f) if f.abs() < TWO_TO_THE_53 => {
+            Some(Cow::Owned((f + 0.0).to_string()))
+        },
+        AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
     }
 }
 
@@ -289,6 +316,51 @@ pub trait AttributeExtractor {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bracket_group_takes_a_value_that_can_be_looked_up_exactly() {
+        const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
+        for (value, segment) in [
+            (AttributeValue::from("acme"), Some("acme")),
+            (AttributeValue::from(5_i64), Some("5")),
+            (AttributeValue::from(i64::MAX), Some("9223372036854775807")),
+            (AttributeValue::from(true), Some("true")),
+            (AttributeValue::from(5.0), Some("5")),
+            (AttributeValue::from(-5.5), Some("-5.5")),
+            (AttributeValue::from(0.0), Some("0")),
+            (AttributeValue::from(-0.0), Some("0")),
+            (
+                AttributeValue::from(TWO_TO_THE_53 - 1.0),
+                Some("9007199254740991"),
+            ),
+            (AttributeValue::from(TWO_TO_THE_53), None),
+            (AttributeValue::from(-TWO_TO_THE_53), None),
+            (AttributeValue::from(f64::NAN), None),
+            (AttributeValue::from(f64::INFINITY), None),
+            (AttributeValue::from(HashSet::from(["5".to_owned()])), None),
+            (AttributeValue::NonScalar, None),
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("args.id", value.clone());
+            let key = "data.acc[args.id].blocked";
+            let expanded = segment.map(|s| format!("data.acc.{s}.blocked"));
+            assert_eq!(
+                bag.resolve_key(key).as_deref(),
+                expanded.as_deref(),
+                "{value:?}"
+            );
+            assert_eq!(
+                bag.lookup_key(key).map(|k| k.map(Cow::into_owned)),
+                expanded.map(Some).ok_or(NotAPathSegment("args.id")),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            AttributeBag::new().lookup_key("data.acc[args.id].blocked"),
+            Ok(None),
+            "a value that was not sent is an absent attribute"
+        );
+    }
 
     #[test]
     fn basic_bag() {
