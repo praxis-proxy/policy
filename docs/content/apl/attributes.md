@@ -108,7 +108,8 @@ the predicate has no answer, and the phase denies unless another part of the
 condition settles it. That goes for a list, an object, `null` in `args` or
 `result`, and a number that may have been rounded: one of 2^53 or more, or -2^53 or
 less, that is written with a decimal point or an exponent, or a whole number outside
-the range of a signed 64-bit integer.
+the range of a signed 64-bit integer. In a token claim, `custom` or `data`, an object,
+`null` and a list that holds an object count as not sent.
 
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single

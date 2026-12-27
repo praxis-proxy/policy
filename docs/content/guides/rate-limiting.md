@@ -333,7 +333,7 @@ HTTP status in `proto_error_code` and `details.http.status`:
 | `ratelimit.check_failed` | 503 | a computed key or check failed |
 | `ratelimit.no_identity` | 401 | a bound subject is absent |
 | `ratelimit.no_http_method` | 400 | a bound method is absent |
-| `ratelimit.missing_attribute` | 400 | attribute missing or unreadable |
+| `ratelimit.missing_attribute` | 400 | attribute missing or unreadable, or a header sent under two spellings |
 | `ratelimit.unsupported_attribute` | 400 | a bound attribute is not a string |
 | `ratelimit.unavailable` | 503 | the running engine lacks a listed limiter |
 

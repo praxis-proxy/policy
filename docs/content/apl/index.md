@@ -76,7 +76,7 @@ context (see [Identity](identity.md) for where attributes come from). The forms:
 
 - Boolean: a bare attribute is true when it is `true`, and false when it is `false`
   or absent. `authenticated`, `role.hr`, `perm.view_ssn`. For any other value the
-  phase denies, so use `exists(...)` to test whether an attribute was sent.
+  phase denies unless another part of the condition settles it, so use `exists(...)` to test whether an attribute was sent.
 - Comparison: `delegation.depth > 2`, `client.trust_level == 'trusted'`.
   Operators: `==`, `!=`, `>`, `>=`, `<`, `<=`. Equality is typed, so the
   string `"100"` does not equal `100`, while ordering coerces numeric strings.

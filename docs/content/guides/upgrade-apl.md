@@ -176,7 +176,7 @@ out instead.
 `require(!args.dry_run_off)` let them through. A value that is neither a Boolean nor
 absent now has no answer, and the phase denies unless another part of the condition
 settles it. In an `authentication:` condition it is an error. `require(args.flag)`
-decides as before.
+decides as before, and so does an object in a token claim, which counts as absent.
 
 Check rules such as `args.email: deny` that are meant to test whether a value was
 sent. They never fired for text and now always do. Write `exists(args.email)`
@@ -195,8 +195,10 @@ request with the code `pdp.ambiguous_attribute`, even if its policy reads no hea
 because PPE does not know what it reads. A `when:` condition for a decision point
 denies too. Before, the policy saw one of the two values at random.
 
-A host that merges headers whose
-names differ only in case, as HTTP allows, is not affected.
+A rate limit that counts by such a header denies with `ratelimit.missing_attribute`.
+
+A host that merges headers whose names differ only in case, as HTTP allows, is not
+affected.
 
 ### An approval plugin whose answer is dropped fails the load
 

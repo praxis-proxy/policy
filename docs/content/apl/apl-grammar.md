@@ -185,7 +185,9 @@ Precedence, from loosest to tightest:
 
 A bare path is for a Boolean. It is true for `true`, and false for `false` and for
 an absent attribute. Any other value, such as `"true"`, `1` or `null` in `args`, has no
-answer, and the phase denies unless another part of the condition settles it.
+answer, and the phase denies unless another part of the condition settles it. In a
+token claim, `custom` or `data`, an object, `null` and a list that holds an object
+count as absent.
 `exists(path)` is true when the key is present, regardless of its value. A JSON
 `null` or object under `args` or `result` counts as present.
 
