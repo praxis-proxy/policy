@@ -122,8 +122,8 @@ A host may pass on a header that the request sent under two spellings, such as
 `X-Env` and `x-env`. A predicate that reads it, `exists(...)` included, has no
 answer, and the phase denies unless another part of the condition settles it. For
 `Authorization` that includes `http.authorization.scheme` and
-`http.authorization.credentials`. OPA, CEL and Cedar policies see such a header as
-absent.
+`http.authorization.credentials`. A step or a condition that asks a [decision
+point](pdp.md) denies whenever the request carries such a header.
 
 A segment after the first may start with one `$`. These name reserved
 framework leaves, such as the provenance of acquired metadata:

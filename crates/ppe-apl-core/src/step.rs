@@ -1426,6 +1426,18 @@ impl PdpDecision {
         )
     }
 
+    /// Deny for a PDP step on a request that gives an attribute more than one
+    /// value, with
+    /// [`AMBIGUOUS_ATTRIBUTE_CODE`](crate::route::AMBIGUOUS_ATTRIBUTE_CODE). The
+    /// reason does not name the attribute, whose name the client may have chosen.
+    pub(crate) fn ambiguous_attribute() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: an attribute, such as a header sent under two spellings, has \
+             more than one value",
+            crate::route::AMBIGUOUS_ATTRIBUTE_CODE,
+        )
+    }
+
     fn not_evaluated(reason: &str, code: &str) -> Self {
         Self {
             cacheable: false,

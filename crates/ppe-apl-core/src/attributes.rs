@@ -126,7 +126,7 @@ impl AttributeBag {
 
     /// Note that the request gives `key` more than one value, and remove any
     /// value it holds. The key reads as absent, but a DSL predicate that reads
-    /// it has no answer.
+    /// it has no answer, and no PDP is asked about the bag.
     pub fn set_ambiguous(&mut self, key: impl Into<String>) {
         let key = key.into();
         self.remove(&key);
@@ -136,6 +136,11 @@ impl AttributeBag {
     /// Whether `key` was noted by [`Self::set_ambiguous`].
     pub fn is_ambiguous(&self, key: &str) -> bool {
         self.ambiguous.contains(key)
+    }
+
+    /// Whether any key was noted by [`Self::set_ambiguous`].
+    pub fn has_ambiguous(&self) -> bool {
+        !self.ambiguous.is_empty()
     }
 
     /// Remove the value at `key`, returning it if present.
@@ -413,6 +418,7 @@ mod tests {
         };
         let bag = ambiguous();
         assert!(bag.is_ambiguous("k") && !bag.contains("k") && bag.is_empty());
+        assert!(bag.has_ambiguous() && !AttributeBag::new().has_ambiguous());
         assert!(!bag.is_ambiguous("other"));
         assert_eq!(bag.lookup_key("data.t[k].x"), Err(NotAPathSegment("k")));
         assert_eq!(bag.resolve_key("data.t[k].x"), None);

@@ -69,6 +69,10 @@ pub const EVALUATION_BUDGET_EXCEEDED_CODE: &str = "pdp.evaluation_budget_exceede
 /// runs as many evaluations as it allows at once.
 pub const EVALUATION_CAPACITY_EXCEEDED_CODE: &str = "pdp.evaluation_capacity_exceeded";
 
+/// Violation code for a PDP step refused because the request gives an attribute
+/// more than one value, as a header sent under two spellings does.
+pub const AMBIGUOUS_ATTRIBUTE_CODE: &str = "pdp.ambiguous_attribute";
+
 /// Violation code for a PDP step that requires an absent request document.
 pub const LLM_REQUEST_MISSING_CODE: &str = "pdp.llm_request_missing";
 

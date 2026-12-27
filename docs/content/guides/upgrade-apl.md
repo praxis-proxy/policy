@@ -188,8 +188,14 @@ When a request sent both `X-Env: prod` and `x-env: dev`, a rule such as
 `http.request_headers['x-env'] == "prod": deny` read one of the two at random. Such a
 rule now has no answer, and the phase denies unless another part of the condition
 settles it. The same goes for response headers, and for `http.authorization.*` when
-the request sends two `Authorization` headers, where the keys were absent. OPA, CEL
-and Cedar policies see such a header as absent. A host that merges headers whose
+the request sends two `Authorization` headers, where the keys were absent.
+
+A step that asks a decision point, such as OPA, CEL or Cedar, now denies such a
+request with the code `pdp.ambiguous_attribute`, even if its policy reads no header,
+because PPE does not know what it reads. A `when:` condition for a decision point
+denies too. Before, the policy saw one of the two values at random.
+
+A host that merges headers whose
 names differ only in case, as HTTP allows, is not affected.
 
 ### An approval plugin whose answer is dropped fails the load

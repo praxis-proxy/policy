@@ -33,8 +33,8 @@ use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload, Too
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::{
-    AcquiredFacts, LlmRequestDocument, MetaExtension, MetadataCacheDisposition, SecurityExtension,
-    SubjectExtension, SubjectType,
+    AcquiredFacts, HttpExtension, LlmRequestDocument, MetaExtension, MetadataCacheDisposition,
+    SecurityExtension, SubjectExtension, SubjectType,
 };
 use praxis_policy_core::hooks::payload::Extensions;
 
@@ -861,4 +861,51 @@ async fn tool_argument_errors_omit_payload_values() {
         violation.contains("OPA eval error: policy runtime error"),
         "{violation}"
     );
+}
+
+/// The rule denies on a header, and the request carries it under two spellings.
+/// Which value a policy saw varied, so each request is sent several times.
+#[tokio::test]
+async fn a_header_under_two_spellings_denies_the_step() {
+    let mgr = build_manager_with_yaml(&route_yaml(
+        "llm: gpt-4o",
+        "package authz\ndefault allow := false\nallow if not input.http.request_headers[\"x-env\"] == \"prod\"",
+        "data.authz.allow",
+    ))
+        .await
+        .expect("load_config_yaml");
+    for (headers, code) in [
+        (&[("X-Env", "dev")][..], None),
+        (
+            &[("X-Env", "dev"), ("x-env", "prod")][..],
+            Some("pdp.ambiguous_attribute"),
+        ),
+        (
+            &[("X-Other", "a"), ("x-other", "a")][..],
+            Some("pdp.ambiguous_attribute"),
+        ),
+    ] {
+        for _ in 0..8 {
+            let mut http = HttpExtension::default();
+            for (name, value) in headers {
+                http.set_request_header(*name, *value);
+            }
+            let payload = MessagePayload {
+                message: Message::text(Role::User, "prompt"),
+            };
+            let ext = Extensions {
+                http: Some(Arc::new(http)),
+                ..llm_ext(None)
+            };
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.llm_input", payload, ext, None)
+                .await;
+            assert_eq!(
+                result.violation.as_ref().map(|v| v.code.as_str()),
+                code,
+                "{headers:?}"
+            );
+            assert_eq!(result.continue_processing, code.is_none(), "{headers:?}");
+        }
+    }
 }

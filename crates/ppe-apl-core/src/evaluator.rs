@@ -785,7 +785,8 @@ impl Drop for AbortOnDrop {
 
 /// Evaluate a decision point condition the way a PDP step is called: on its
 /// own task, under the same 30 second budget, so a panic or hang is an error.
-/// Input too deep for any resolver is an error too.
+/// Input too deep for any resolver is an error too, and so is a bag with an
+/// ambiguous attribute: which attributes the condition reads is not known.
 ///
 /// Authorization's `when:` and authentication's conditions both use it. The
 /// bag moves into the task as an `Arc` clone, so a caller evaluating several
@@ -794,7 +795,8 @@ impl Drop for AbortOnDrop {
 /// # Errors
 ///
 /// The resolver's error, or [`PdpError::Dispatch`](crate::step::PdpError::Dispatch)
-/// for a timeout, panic, cancellation or input nested too deep.
+/// for a timeout, panic, cancellation, input nested too deep or an ambiguous
+/// attribute.
 pub async fn evaluate_condition_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
@@ -806,6 +808,11 @@ pub async fn evaluate_condition_contained(
             "input nests deeper than {} levels",
             crate::route::MAX_STRUCTURED_DEPTH
         )));
+    }
+    if bag.has_ambiguous() {
+        return Err(crate::step::PdpError::Dispatch(
+            "the request gives an attribute more than one value".to_owned(),
+        ));
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -826,7 +833,8 @@ pub async fn evaluate_condition_contained(
 ///
 /// The structured input moves into the task as `Arc` clones only. Input
 /// that is [too deep](crate::route::StructuredInput::too_deep) denies here,
-/// so no resolver sees it.
+/// so no resolver sees it. So does a bag with an ambiguous attribute. A resolver
+/// would see it as absent, and a deny rule that reads it would not fire.
 async fn evaluate_pdp_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
@@ -838,6 +846,9 @@ async fn evaluate_pdp_contained(
     }
     if structured.too_deep() {
         return Ok(crate::step::PdpDecision::input_too_deep());
+    }
+    if bag.has_ambiguous() {
+        return Ok(crate::step::PdpDecision::ambiguous_attribute());
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -5145,6 +5156,45 @@ mod tests {
         );
         assert!(!reason.contains(DEEP_KEY), "{reason}");
         assert!(!reason.contains(DEEP_LEAF), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_attribute_denies_without_calling_the_pdp() {
+        let when = when_pdp("subject.id", vec![Effect::Allow]);
+        for effect in [
+            pdp_step("a"),
+            Effect::Parallel(vec![pdp_step("a"), pdp_step("b")]),
+            when,
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("subject.id", "alice");
+            bag.set_ambiguous("http.request_headers.name-marker");
+            let is_condition = matches!(effect, Effect::WhenPdp { .. });
+            let evaluation = evaluate_effects(
+                &[effect],
+                &mut bag,
+                &(Arc::new(UnreachablePdp) as Arc<dyn PdpResolver>),
+                &null_plugins(),
+                &noop_delegations(),
+                &noop_elicitations(),
+                crate::step::DispatchPhase::Pre,
+                &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+            )
+            .await;
+            let Decision::Deny {
+                reason,
+                rule_source,
+            } = evaluation.decision
+            else {
+                panic!("expected deny, got {:?}", evaluation.decision);
+            };
+            let reason = reason.unwrap();
+            assert!(reason.contains("more than one value"), "{reason}");
+            assert!(!reason.contains("name-marker"), "{reason}");
+            if !is_condition {
+                assert_eq!(rule_source, crate::route::AMBIGUOUS_ATTRIBUTE_CODE);
+            }
+        }
     }
 
     #[tokio::test]

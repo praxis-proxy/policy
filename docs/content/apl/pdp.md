@@ -160,6 +160,13 @@ code, whatever `on_error` says. In a `when:` condition it is an evaluation
 error, which denies. Both keep a header name as one name, so the dots in a
 header name never count.
 
+A step for any decision point also denies when a request, or in the response phase
+its response, carries a header under two spellings, such as `X-Env` and `x-env`. The
+code is `pdp.ambiguous_attribute`, whatever `on_error` says, and the engine never
+runs, because PPE does not know which headers a policy reads. In a `when:` condition
+it is an evaluation error, which denies. A host that merges such headers is not
+affected.
+
 ### Evaluation limits
 
 A CEL comprehension (`all`, `exists`, `map`, `filter`) or a Rego join over a
