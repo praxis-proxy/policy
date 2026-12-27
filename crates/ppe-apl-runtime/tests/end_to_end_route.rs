@@ -1659,6 +1659,8 @@ routes:
 /// denied.
 #[tokio::test]
 async fn a_number_on_the_list_is_found_whatever_type_the_caller_sends() {
+    let whole = serde_json::json!([5, 7]);
+    let decimal = serde_json::json!([5.0, 7.0]);
     for (rule, listed_goes_on, other_goes_on) in [
         ("args.id in args.ids: deny", false, true),
         ("require(args.id not in args.ids)", false, true),
@@ -1680,19 +1682,23 @@ routes:
         .expect("load_config_yaml");
         mgr.initialize().await.expect("initialize");
 
-        for (id, goes_on) in [
-            (serde_json::json!(5), listed_goes_on),
-            (serde_json::json!("5"), listed_goes_on),
-            (serde_json::json!(5.0), listed_goes_on),
-            (serde_json::json!(6), other_goes_on),
-            (serde_json::json!(5.5), false),
-            (serde_json::json!([5]), false),
-            (serde_json::json!({}), false),
-            (serde_json::json!(null), false),
+        for (ids, id, goes_on) in [
+            (&whole, serde_json::json!(5), listed_goes_on),
+            (&decimal, serde_json::json!(5), listed_goes_on),
+            (&whole, serde_json::json!("5"), listed_goes_on),
+            (&decimal, serde_json::json!("5"), listed_goes_on),
+            (&whole, serde_json::json!(5.0), listed_goes_on),
+            (&decimal, serde_json::json!(5.0), listed_goes_on),
+            (&whole, serde_json::json!(6), other_goes_on),
+            (&decimal, serde_json::json!(6), other_goes_on),
+            (&whole, serde_json::json!(5.5), false),
+            (&whole, serde_json::json!([5]), false),
+            (&whole, serde_json::json!({}), false),
+            (&whole, serde_json::json!(null), false),
         ] {
             let arguments = HashMap::from([
                 ("id".to_owned(), id.clone()),
-                ("ids".to_owned(), serde_json::json!([5, 7])),
+                ("ids".to_owned(), ids.clone()),
             ]);
             let mut payload = cmf_payload();
             payload.message.content = vec![ContentPart::ToolCall {
@@ -1710,7 +1716,50 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {id}");
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {id} in {ids}");
         }
+    }
+}
+
+#[tokio::test]
+async fn contains_finds_a_whole_number_however_it_is_written() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "args.ids contains '5': deny"
+"#,
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (ids, goes_on) in [
+        (serde_json::json!([5]), false),
+        (serde_json::json!([5.0]), false),
+        (serde_json::json!([5.5]), true),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: HashMap::from([("ids".to_owned(), ids.clone())]),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, goes_on, "{ids}");
     }
 }

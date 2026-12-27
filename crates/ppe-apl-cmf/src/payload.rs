@@ -130,7 +130,7 @@ fn walk_inner(
                         set.insert(s.clone());
                     },
                     Value::Number(n) => {
-                        set.insert(n.to_string());
+                        set.insert(number_text(n));
                     },
                     Value::Bool(b) => {
                         set.insert(b.to_string());
@@ -165,6 +165,23 @@ fn walk_inner(
         Value::Null => {},
     }
     Ok(())
+}
+
+/// A list item's number as text. `5.0` becomes `5`, so a sender cannot hide a
+/// number from `contains` and `in` by the way it is written.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`f` is whole and inside the i64 range, so the cast is exact"
+)]
+fn number_text(n: &serde_json::Number) -> String {
+    // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
+    const I64_END: f64 = 9.223_372_036_854_776e18;
+    match n.as_f64() {
+        Some(f) if n.is_f64() && f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) => {
+            (f as i64).to_string()
+        },
+        _ => n.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +366,28 @@ mod tests {
         // Null is absent, so it drops out without costing the key.
         assert!(bag.contains("args.n"));
         assert!(!bag.set_contains("args.n", "null"));
+    }
+
+    #[test]
+    fn a_whole_number_in_a_list_has_one_text() {
+        let args = serde_json::from_str(
+            r#"{ "ids": [5.0, 7e0, -0.0, 5.5, 9007199254740992.0, 18446744073709551615] }"#,
+        )
+        .unwrap();
+        let mut bag = AttributeBag::new();
+        extract_args(&args, &mut bag).unwrap();
+        let kept = [
+            "5",
+            "7",
+            "0",
+            "5.5",
+            "9007199254740992",
+            "18446744073709551615",
+        ];
+        assert_eq!(
+            bag.get_string_set("args.ids"),
+            Some(&kept.map(str::to_owned).into())
+        );
     }
 
     /// A nested array or object has no scalar bag value, but is present.

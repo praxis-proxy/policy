@@ -127,6 +127,14 @@ phase denies unless another part of the condition settles it.
 Rules that allow by list change as well: `require(args.id in data.allowed)` denied
 every number, and now lets a number through if it is on the list.
 
+### `5.0` in a list counts as `5`
+
+`args.ids contains "5": deny` did not fire for `[5.0]`, so a caller could hide a
+number by the way it was written. PPE now keeps a whole number in a list without its
+decimal part. A rule that looks for `"5.0"` no longer finds the number `5.0`, so look
+for `"5"`. OPA, CEL and Cedar policies see the change too where they read such a list
+as strings, for example in token claims and `data`.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

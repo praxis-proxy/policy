@@ -244,7 +244,7 @@ numbers. JSON numbers with a decimal point or an exponent are rounded before PPE
 sees them.
 
 `contains` searches a list of plain values. Numbers and Booleans in it are
-compared as text, so `args.ids contains "5"` holds for `[5]`. In `args`, `result`
+compared as text, so `args.ids contains "5"` holds for `[5]`, and for `[5.0]`. In `args`, `result`
 and fetched `metadata`, a list that holds an object or another list cannot be
 searched, and neither can an object or `null`. The phase denies then, so a caller
 cannot get past `args.tags contains "secret": deny` by sending `["secret", {}]`. In
