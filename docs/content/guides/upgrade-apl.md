@@ -127,6 +127,14 @@ phase denies unless another part of the condition settles it.
 Rules that allow by list change as well: `require(args.id in data.allowed)` denied
 every number, and now lets a number through if it is on the list.
 
+### `contains` finds numbers and Booleans
+
+`args.ids contains 5: deny` loaded, but never fired, not even for `[5]`: only
+`contains "5"` found the number. `contains` now looks for a number or a Boolean as
+text, as `in` does. Rules that name one start to take effect, so check that they say
+what you mean. A fraction, as in `contains 5.5`, has no answer for a list, and the phase
+denies unless another part of the condition settles it.
+
 ### `5.0` in a list counts as `5`
 
 `args.ids contains "5": deny` did not fire for `[5.0]`, so a caller could hide a

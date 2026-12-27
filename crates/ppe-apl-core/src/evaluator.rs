@@ -300,22 +300,36 @@ fn is_unsearchable(key: &str, list: &AttributeValue, bag: &AttributeBag) -> bool
 
 /// `value` as a list keeps it, or `None` if it has no exact form there. A list
 /// keeps numbers and Booleans as text, so `5` and `5.0` are both looked up as
-/// `"5"`. Past 2^53 a float may stand for a neighbor.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "`f` is whole and below 2^53, so the casts are exact"
-)]
+/// `"5"`.
 fn list_item_text(value: &AttributeValue) -> Option<Cow<'_, str>> {
     match value {
         AttributeValue::String(s) => Some(Cow::Borrowed(s)),
         AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
         AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
-        AttributeValue::Float(f) if f.fract() == 0.0 && f.abs() < F64_EXACT_INT_BOUND as f64 => {
-            Some(Cow::Owned((*f as i64).to_string()))
-        },
-        AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
+        AttributeValue::Float(f) => whole_number_text(*f).map(Cow::Owned),
+        AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
     }
+}
+
+/// As [`list_item_text`], for a value that the policy names.
+fn literal_item_text(literal: &Literal) -> Option<Cow<'_, str>> {
+    match literal {
+        Literal::String(s) => Some(Cow::Borrowed(s)),
+        Literal::Int(i) => Some(Cow::Owned(i.to_string())),
+        Literal::Bool(b) => Some(Cow::Owned(b.to_string())),
+        Literal::Float(f) => whole_number_text(*f).map(Cow::Owned),
+    }
+}
+
+/// `f` as a list keeps it, or `None` for a fraction, and past 2^53, where a
+/// float may stand for a neighbor.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "`f` is whole and below 2^53, so the casts are exact"
+)]
+fn whole_number_text(f: f64) -> Option<String> {
+    (f.fract() == 0.0 && f.abs() < F64_EXACT_INT_BOUND as f64).then(|| (f as i64).to_string())
 }
 
 fn eval_comparison(
@@ -341,7 +355,13 @@ fn eval_comparison(
                 key: key.to_owned(),
                 why: UNSEARCHABLE,
             }),
-            (AttributeValue::StringSet(_), Literal::String(s)) => Ok(bag.set_contains(key, s)),
+            (AttributeValue::StringSet(list), _) => match literal_item_text(lit) {
+                Some(text) => Ok(list.contains(text.as_ref())),
+                None => Err(Unorderable {
+                    key: key.to_owned(),
+                    why: NOT_A_LITERAL_ITEM,
+                }),
+            },
             _ => Ok(false),
         },
         CompareOp::StartsWith => Ok(match (attr, lit) {
@@ -394,6 +414,8 @@ const AMBIGUOUS: &str = "the request gives it more than one value";
 const NOT_A_BOOLEAN: &str = "value is not a Boolean, which a path on its own must be";
 const NOT_A_SEGMENT: &str = "value cannot be looked up exactly between `[` and `]`";
 const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
+const NOT_A_LITERAL_ITEM: &str =
+    "the policy does not name text, a whole number or a Boolean that `contains` can look up";
 
 impl Unorderable {
     fn reason(&self) -> String {
@@ -3720,6 +3742,43 @@ mod tests {
             assert!(!eval_expression(&in_names("subject.id", false), &bag));
             assert!(eval_expression(&in_names("subject.id", true), &bag));
             bag.set("args.names", "alice");
+        }
+    }
+
+    #[test]
+    fn contains_looks_a_literal_up_as_the_list_keeps_it() {
+        let mut bag = AttributeBag::new();
+        let ids = ["5", "0", "true", "9007199254740993"].map(str::to_owned);
+        bag.set("args.ids", HashSet::from(ids.clone()));
+        bag.set("args.id", 5_i64);
+        bag.set("args.object", AttributeValue::NonScalar);
+        bag.set_rounded_list("args.rounded", HashSet::from(ids));
+        for (literal, listed) in [
+            ("'5'", Some(true)),
+            ("5", Some(true)),
+            ("5.0", Some(true)),
+            ("-0.0", Some(true)),
+            ("true", Some(true)),
+            ("9007199254740993", Some(true)),
+            ("'6'", Some(false)),
+            ("6", Some(false)),
+            ("-5", Some(false)),
+            ("false", Some(false)),
+            ("5.5", None),
+            ("9007199254740993.0", None),
+        ] {
+            let ask = |list: &str| {
+                let source = format!("{list} contains {literal}");
+                let condition = crate::parser::parse_predicate(&source).expect("a condition");
+                super::eval_expression(&condition, &bag)
+            };
+            assert_eq!(ask("args.ids").ok(), listed, "{literal}");
+            // A caller could otherwise hide a number behind `{}` or a rounded one.
+            assert!(ask("args.object").is_err(), "{literal}");
+            assert!(ask("args.rounded").is_err(), "{literal}");
+            for no_list in ["args.id", "args.absent"] {
+                assert_eq!(ask(no_list).ok(), Some(false), "{no_list}: {literal}");
+            }
         }
     }
 
