@@ -253,6 +253,11 @@ Elsewhere, such as in token claims, `custom` and `data`, such a value counts as
 absent. `contains` is false for an absent attribute, and for a string, which is not
 a list.
 
+A list in `args` or `result` cannot be searched either when it holds a number of
+2^53 or more, or -2^53 or less, that is written with a decimal point or an exponent,
+such as `9007199254740993.0` or `1e19`. PPE sees such a number rounded, so it cannot
+tell which number was sent.
+
 `in` and `not in` read a list the same way, so the phase also denies when
 `args.names` is `["alice", {}]` in `subject.id in args.names: deny`. The value on
 the left is compared as text too, so `args.id in args.ids` holds for `5`, `5.0` and

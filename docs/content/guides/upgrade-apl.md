@@ -135,6 +135,15 @@ decimal part. A rule that looks for `"5.0"` no longer finds the number `5.0`, so
 for `"5"`. OPA, CEL and Cedar policies see the change too where they read such a list
 as strings, for example in token claims and `data`.
 
+### A list with a number that may be rounded cannot be searched
+
+`args.ids contains "9007199254740993": deny` did not fire for
+`[9007199254740993.0]`, because a number with a decimal point or an exponent is
+rounded from 2^53 on. In `args` and `result`, `contains`, `in` and `not in` now have
+no answer for a list that holds such a number, and the phase denies unless another
+part of the condition settles it. What OPA, CEL and Cedar policies see is unchanged.
+Send a large number without a decimal point, or as a string.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

@@ -236,6 +236,14 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
         } => {
             let in_set = match bag.resolve_key(value_key).zip(bag.resolve_key(set_key)) {
                 Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
+                    // As for `contains`: whoever writes the list could lift a
+                    // deny rule by adding `{}` to it.
+                    (Some(_), Some(list)) if is_unsearchable(&sk, list, bag) => {
+                        return Err(Unorderable {
+                            key: sk.into_owned(),
+                            why: UNSEARCHABLE,
+                        });
+                    },
                     // Whoever sends the value picks its type, so one that
                     // cannot be looked up is not an answer either.
                     (Some(value), Some(AttributeValue::StringSet(set))) => {
@@ -247,14 +255,6 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
                         };
                         set.contains(text.as_ref())
                     },
-                    // As for `contains`: whoever writes the list could lift a
-                    // deny rule by adding `{}` to it.
-                    (Some(_), Some(AttributeValue::NonScalar)) => {
-                        return Err(Unorderable {
-                            key: sk.into_owned(),
-                            why: UNSEARCHABLE,
-                        });
-                    },
                     _ => false, // missing key, or `sk` is not a list → not in set
                 },
                 None => false, // an interpolated key didn't resolve
@@ -262,6 +262,12 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             Ok(if *negate { !in_set } else { in_set })
         },
     }
+}
+
+/// Whether the list at `key` was not kept, or holds a number that may have been
+/// rounded, so that what it holds is not known.
+fn is_unsearchable(key: &str, list: &AttributeValue, bag: &AttributeBag) -> bool {
+    matches!(list, AttributeValue::NonScalar) || bag.is_rounded_list(key)
 }
 
 /// `value` as a list keeps it, or `None` if it has no exact form there. A list
@@ -301,10 +307,9 @@ fn eval_comparison(
 
     match op {
         CompareOp::Contains => match (attr, lit) {
-            // A list that holds an object or a list was not kept, so whether
-            // it holds the text is not known. "No" would let a caller lift a
-            // deny rule by adding `{}` to the list.
-            (AttributeValue::NonScalar, _) => Err(Unorderable {
+            // "No" would let a caller lift a deny rule by adding `{}` to the
+            // list.
+            _ if is_unsearchable(key, attr, bag) => Err(Unorderable {
                 key: key.to_owned(),
                 why: UNSEARCHABLE,
             }),
@@ -355,7 +360,8 @@ struct Unorderable {
 }
 
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
-const UNSEARCHABLE: &str = "value is not a list of plain values that `contains` or `in` can search";
+const UNSEARCHABLE: &str =
+    "value is not a list of plain, exact values that `contains` or `in` can search";
 const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
 
 impl Unorderable {

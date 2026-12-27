@@ -7,7 +7,8 @@
 // path. For args/result, nested objects also mark their own path and recurse;
 // scalar arrays flatten into a StringSet,
 // numbers and bools rendered as strings (empty array → empty set); arrays
-// holding a nested array or object receive a non-scalar marker.
+// holding a nested array or object receive a non-scalar marker, and one holding
+// a number that may have been rounded is noted as such.
 //
 // The prefix itself is the key when the JSON root is not an object:
 //   `"hello"`           → `args` : String("hello")
@@ -124,12 +125,14 @@ fn walk_inner(
             // of a provider that emits `"group_ids": [1, 2]`.
             let mut set: HashSet<String> = HashSet::new();
             let mut ok = true;
+            let mut rounded = false;
             for item in items {
                 match item {
                     Value::String(s) => {
                         set.insert(s.clone());
                     },
                     Value::Number(n) => {
+                        rounded |= may_be_rounded(n);
                         set.insert(number_text(n));
                     },
                     Value::Bool(b) => {
@@ -146,7 +149,11 @@ fn walk_inner(
             }
             // Empty arrays included: a strict PDP errors on a missing key
             // but evaluates an empty set fine. See `security.rs`.
-            if ok {
+            if ok && payload && rounded {
+                // The text of a rounded number can be a neighbor's, so a caller
+                // could hide a number behind it.
+                bag.set_rounded_list(prefix, set);
+            } else if ok {
                 bag.set(prefix, set);
             } else if payload {
                 bag.set(prefix, AttributeValue::NonScalar);
@@ -165,6 +172,14 @@ fn walk_inner(
         Value::Null => {},
     }
     Ok(())
+}
+
+/// Whether `n` may differ from the number that was sent. JSON numbers with a
+/// decimal point or an exponent, and integers past 64 bits, are read as `f64`,
+/// which cannot tell whole numbers apart from 2^53 on.
+fn may_be_rounded(n: &serde_json::Number) -> bool {
+    const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
+    n.is_f64() && n.as_f64().is_some_and(|f| f.abs() >= TWO_TO_THE_53)
 }
 
 /// A list item's number as text. `5.0` becomes `5`, so a sender cannot hide a
@@ -388,6 +403,31 @@ mod tests {
             bag.get_string_set("args.ids"),
             Some(&kept.map(str::to_owned).into())
         );
+    }
+
+    #[test]
+    fn a_list_with_a_number_that_may_be_rounded_is_noted() {
+        for (number, rounded) in [
+            ("9007199254740993.0", true),
+            ("-9007199254740993.0", true),
+            ("1e19", true),
+            ("18446744073709551616", true),
+            ("9007199254740991.0", false),
+            ("9007199254740993", false),
+            ("18446744073709551615", false),
+        ] {
+            let list = serde_json::from_str(&format!("[\"a\", {number}]")).unwrap();
+            let mut bag = AttributeBag::new();
+            extract_args(&list, &mut bag).unwrap();
+            extract_result(&list, &mut bag).unwrap();
+            // A claim comes from a token, not from the caller.
+            walk(&list, "claim.ids", &mut bag);
+            for (key, rounded) in [("args", rounded), ("result", rounded), ("claim.ids", false)] {
+                assert_eq!(bag.is_rounded_list(key), rounded, "{key} {number}");
+                // A PDP still reads the list, so a deny there still fires.
+                assert!(bag.set_contains(key, "a"), "{key} {number}");
+            }
+        }
     }
 
     /// A nested array or object has no scalar bag value, but is present.

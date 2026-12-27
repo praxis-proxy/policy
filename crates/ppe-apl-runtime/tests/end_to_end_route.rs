@@ -1763,3 +1763,60 @@ routes:
         assert_eq!(result.continue_processing, goes_on, "{ids}");
     }
 }
+
+/// `9007199254740993.0` is read as `9007199254740992`. A caller who hides a
+/// listed number that way is denied, and so is one who relies on it.
+#[tokio::test]
+async fn a_list_with_a_number_that_may_be_rounded_denies_the_request() {
+    for (rule, rounded_goes_on, exact_goes_on) in [
+        ("args.ids contains '9007199254740993': deny", false, false),
+        ("args.id in args.ids: deny", false, false),
+        ("require(args.id not in args.ids)", false, false),
+        ("require(args.id in args.ids)", false, true),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (ids, goes_on) in [
+            ("[9007199254740993.0]", rounded_goes_on),
+            ("[9007199254740993]", exact_goes_on),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([
+                        (
+                            "id".to_owned(),
+                            serde_json::json!(9_007_199_254_740_993_i64),
+                        ),
+                        ("ids".to_owned(), serde_json::from_str(ids).expect("JSON")),
+                    ]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {ids}");
+        }
+    }
+}

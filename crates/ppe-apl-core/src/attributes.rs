@@ -85,28 +85,49 @@ impl From<HashSet<String>> for AttributeValue {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AttributeBag {
     attrs: HashMap<String, AttributeValue>,
+    /// Keys of lists that hold a number that may have been rounded. Kept apart
+    /// from the list, which a PDP still reads as it is.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    rounded: HashSet<String>,
 }
 
 impl AttributeBag {
     /// An empty bag.
     pub fn new() -> Self {
-        Self {
-            attrs: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Insert or replace the value at `key`.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<AttributeValue>) {
-        self.attrs.insert(key.into(), value.into());
+        let key = key.into();
+        self.rounded.remove(&key);
+        self.attrs.insert(key, value.into());
+    }
+
+    /// Insert or replace the list at `key`, noting that it holds a number that
+    /// may have been rounded. The DSL's `contains`, `in` and `not in` have no
+    /// answer for it.
+    pub fn set_rounded_list(&mut self, key: impl Into<String>, list: HashSet<String>) {
+        let key = key.into();
+        self.rounded.insert(key.clone());
+        self.attrs.insert(key, list.into());
+    }
+
+    /// Whether the value at `key` was set by [`Self::set_rounded_list`].
+    pub fn is_rounded_list(&self, key: &str) -> bool {
+        self.rounded.contains(key)
     }
 
     /// Remove the value at `key`, returning it if present.
     pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
+        self.rounded.remove(key);
         self.attrs.remove(key)
     }
 
     /// Merge all attributes from `other`, replacing keys already present.
     pub fn extend(&mut self, other: Self) {
+        self.rounded.retain(|key| !other.attrs.contains_key(key));
+        self.rounded.extend(other.rounded);
         self.attrs.extend(other.attrs);
     }
 
@@ -281,6 +302,38 @@ mod tests {
         assert_eq!(bag.get_int("delegation.depth"), Some(2));
         assert_eq!(bag.get_string("subject.id"), Some("alice@corp.com"));
         assert_eq!(bag.get_float("intent.confidence"), Some(0.92));
+    }
+
+    #[test]
+    fn a_rounded_list_is_noted_until_its_value_is_replaced() {
+        let list = || HashSet::from(["1".to_owned()]);
+        let rounded = || {
+            let mut bag = AttributeBag::new();
+            bag.set_rounded_list("args.ids", list());
+            bag
+        };
+        let with_list = || {
+            let mut bag = AttributeBag::new();
+            bag.set("args.ids", list());
+            bag
+        };
+
+        let mut bag = rounded();
+        assert!(bag.is_rounded_list("args.ids"));
+        assert!(bag.set_contains("args.ids", "1"), "a PDP still reads it");
+        bag.extend(AttributeBag::new());
+        assert!(bag.is_rounded_list("args.ids"));
+
+        bag.set("args.ids", list());
+        assert!(!bag.is_rounded_list("args.ids"));
+        bag.extend(rounded());
+        assert!(bag.is_rounded_list("args.ids"));
+        bag.extend(with_list());
+        assert!(!bag.is_rounded_list("args.ids"));
+
+        let mut bag = rounded();
+        bag.remove("args.ids");
+        assert!(!bag.is_rounded_list("args.ids"));
     }
 
     #[test]
