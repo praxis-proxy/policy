@@ -2113,6 +2113,79 @@ routes:
     }
 }
 
+/// The caller picks the name and what it leads to.
+#[tokio::test]
+async fn a_value_that_cannot_be_judged_beneath_a_dotted_name_denies_the_request() {
+    for (rule, harmless, refused) in [
+        (
+            "args.map[args.id]: deny",
+            serde_json::json!(false),
+            vec![
+                serde_json::json!({ "x": 1 }),
+                serde_json::json!({}),
+                serde_json::json!(null),
+                serde_json::json!([]),
+            ],
+        ),
+        (
+            "args.map[args.id].n > 5: deny",
+            serde_json::json!({ "n": 1 }),
+            vec![
+                serde_json::json!({ "n": {} }),
+                serde_json::json!({ "n": null }),
+                serde_json::json!({ "n": [9] }),
+            ],
+        ),
+        (
+            "args.map[args.id].tags contains 'secret': deny",
+            serde_json::json!({ "tags": ["open"] }),
+            vec![
+                serde_json::json!({ "tags": ["secret", {}] }),
+                serde_json::json!({ "tags": { "secret": 1 } }),
+                serde_json::json!({ "tags": null }),
+            ],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        let sent = refused.into_iter().map(|value| (value, false));
+        for (value, goes_on) in sent.chain([(harmless, true)]) {
+            let args = serde_json::json!({ "id": "acme.com", "map": { "acme.com": value } });
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_value(args.clone()).expect("an object"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+        }
+    }
+}
+
 /// A path on its own is for a Boolean, and the caller sends something else.
 #[tokio::test]
 async fn a_bare_path_that_is_not_a_boolean_denies_the_request() {

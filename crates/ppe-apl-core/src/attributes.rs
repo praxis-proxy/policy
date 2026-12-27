@@ -766,9 +766,9 @@ mod tests {
         };
         let names = ["a", "a.b", "a.b.b", "b"];
         let (mut read, mut absent, mut refused) = (0, 0, 0);
-        for number in 0..6_usize.pow(4) {
+        for number in 0..2 * 6_usize.pow(4) {
             let mut tree = serde_json::Map::new();
-            let mut left = number;
+            let mut left = number / 2;
             for (n, name) in (0..).zip(names) {
                 if let Some(Some(value)) = shapes(10 * n).get(left % 6) {
                     tree.insert(name.to_owned(), value.clone());
@@ -780,7 +780,12 @@ mod tests {
             for (key, value) in &all {
                 bag.set(format!("data{key}"), *value);
             }
-            bag.note_names("data", &tree);
+            // The order must not matter: claims come in any.
+            if number % 2 == 0 {
+                bag.note_names("data", &tree);
+            } else {
+                bag.note_names("data", tree.iter().rev());
+            }
 
             for (above, object) in [
                 ("", Some(&tree)),

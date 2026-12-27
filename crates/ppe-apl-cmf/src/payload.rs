@@ -653,6 +653,60 @@ mod tests {
         }
     }
 
+    /// A value that is not noted beneath its name counts as absent, and that would
+    /// lift a deny rule.
+    #[test]
+    fn a_name_with_a_dot_leads_to_every_type_of_value() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!(5),
+            json!(1.5),
+            json!("a"),
+            json!([]),
+            json!(["a"]),
+            json!(["a", {}]),
+            json!([null]),
+            json!([[1]]),
+            json!({}),
+            json!({ "x": 1 }),
+            json!({ "x": null }),
+        ] {
+            let message = json!({
+                "id": "acme.com",
+                "dotted": { "acme.com": value, "o": { "acme.com": { "v": value } } },
+                "plain": value,
+            });
+            let mut bag = AttributeBag::new();
+            extract_args(&message, &mut bag).unwrap();
+            extract_result(&message, &mut bag).unwrap();
+            for side in ["args", "result"] {
+                let plain = bag.get(&format!("{side}.plain"));
+                assert!(plain.is_some(), "{side}: {value}");
+                for path in ["dotted[args.id]", "dotted.o[args.id].v"] {
+                    let path = format!("{side}.{path}");
+                    let key = bag.resolve_key(&path).expect(&path);
+                    assert_eq!(bag.get(&key), plain, "{path}: {value}");
+                }
+            }
+
+            // Beside another value with the same key, it must not lend its name to it.
+            let shared = json!({
+                "5": { "kid": { "open": true } },
+                "5.kid": { "open": value },
+            });
+            if !value.is_object() {
+                let mut bag = AttributeBag::new();
+                extract_data(
+                    &praxis_policy_apl_core::AttributeTree::new(shared),
+                    &mut bag,
+                );
+                bag.set("args.id", "5.kid");
+                assert_eq!(bag.resolve_key("data[args.id].open"), None, "{value}");
+            }
+        }
+    }
+
     /// Nobody who sends a message writes these, so a list that cannot be kept
     /// is missing here instead of refusing every rule that reads it.
     #[test]
