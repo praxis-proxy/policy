@@ -116,6 +116,17 @@ uses `contains` on it now denies them. They can leave the field out instead.
 `require(subject.id not in args.names)` let it through. Both now deny, for the same
 values and in the same places as `contains` above.
 
+### `in` and `not in` find numbers and Booleans
+
+`args.id in data.blocked: deny` did not fire for the number `5`, even with `5` on
+the list, so a caller could send `5` where `"5"` was denied. `in` and `not in` now
+compare a number or a Boolean as text, as `contains` does. A value that cannot be
+compared, such as a list, an object, `null` or a fraction, has no answer, and the
+phase denies unless another part of the condition settles it.
+
+Rules that allow by list change as well: `require(args.id in data.allowed)` denied
+every number, and now lets a number through if it is on the list.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

@@ -125,9 +125,10 @@ pub enum Condition {
     },
     /// DSL `value_key in set_key` (negate=false) / `value_key not in set_key`
     /// (negate=true). Both operands are attribute keys, not literals — the
-    /// scalar at `value_key` is checked for membership in the `StringSet` at
-    /// `set_key`. Returns `false` if either key is missing or
-    /// the types don't match (scalar must resolve to a string).
+    /// value at `value_key` is looked up in the `StringSet` at `set_key`, as
+    /// text. If either key is missing, or `set_key` holds a scalar, `in` is
+    /// false and `not in` is true. If the value cannot be looked up, or the
+    /// list was not kept, there is no answer and the phase denies.
     InSet {
         /// The attribute holding the scalar to look for.
         value_key: String,

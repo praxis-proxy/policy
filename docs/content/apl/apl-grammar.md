@@ -254,8 +254,11 @@ absent. `contains` is false for an absent attribute, and for a string, which is 
 a list.
 
 `in` and `not in` read a list the same way, so the phase also denies when
-`args.names` is `["alice", {}]` in `subject.id in args.names: deny`. When either
-attribute is absent, `in` is false and `not in` is true.
+`args.names` is `["alice", {}]` in `subject.id in args.names: deny`. The value on
+the left is compared as text too, so `args.id in args.ids` holds for `5`, `5.0` and
+`"5"` when the list is `[5]`. The phase denies when that value is anything else, such
+as a list, an object, `null`, a fraction, or a number too large to compare exactly.
+When either attribute is absent, `in` is false and `not in` is true.
 
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:

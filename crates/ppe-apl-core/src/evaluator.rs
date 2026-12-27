@@ -15,8 +15,8 @@
 // not a boolean. `false` skips a deny rule; `true` inverts under `!`.
 // A definite sibling can settle `&` or `|` without coercing the comparison.
 // Otherwise the phase Denies with a fail-closed reason. The same goes for
-// `contains`, `in` and `not in` on a present value that the bag keeps only as
-// a marker.
+// `contains`, `in` and `not in` when a present value cannot be searched or
+// looked up.
 // The host drives the four phases separately by calling `evaluate_rules` once
 // per declared phase — phase orchestration lives in `praxis-policy-apl-runtime`.
 //
@@ -24,6 +24,7 @@
 //   - operators, actions, require
 //   - native fast-path, sync inside async outer
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -234,8 +235,18 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             negate,
         } => {
             let in_set = match bag.resolve_key(value_key).zip(bag.resolve_key(set_key)) {
-                Some((vk, sk)) => match (bag.get_string(&vk), bag.get(&sk)) {
-                    (Some(s), Some(AttributeValue::StringSet(set))) => set.contains(s),
+                Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
+                    // Whoever sends the value picks its type, so one that
+                    // cannot be looked up is not an answer either.
+                    (Some(value), Some(AttributeValue::StringSet(set))) => {
+                        let Some(text) = list_item_text(value) else {
+                            return Err(Unorderable {
+                                key: vk.into_owned(),
+                                why: NOT_AN_ITEM,
+                            });
+                        };
+                        set.contains(text.as_ref())
+                    },
                     // As for `contains`: whoever writes the list could lift a
                     // deny rule by adding `{}` to it.
                     (Some(_), Some(AttributeValue::NonScalar)) => {
@@ -244,12 +255,32 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
                             why: UNSEARCHABLE,
                         });
                     },
-                    _ => false, // missing key or wrong type → not in set
+                    _ => false, // missing key, or `sk` is not a list → not in set
                 },
                 None => false, // an interpolated key didn't resolve
             };
             Ok(if *negate { !in_set } else { in_set })
         },
+    }
+}
+
+/// `value` as a list keeps it, or `None` if it has no exact form there. A list
+/// keeps numbers and Booleans as text, so `5` and `5.0` are both looked up as
+/// `"5"`. Past 2^53 a float may stand for a neighbor.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "`f` is whole and below 2^53, so the casts are exact"
+)]
+fn list_item_text(value: &AttributeValue) -> Option<Cow<'_, str>> {
+    match value {
+        AttributeValue::String(s) => Some(Cow::Borrowed(s)),
+        AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
+        AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+        AttributeValue::Float(f) if f.fract() == 0.0 && f.abs() < F64_EXACT_INT_BOUND as f64 => {
+            Some(Cow::Owned((*f as i64).to_string()))
+        },
+        AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
     }
 }
 
@@ -325,6 +356,7 @@ struct Unorderable {
 
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
 const UNSEARCHABLE: &str = "value is not a list of plain values that `contains` or `in` can search";
+const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
 
 impl Unorderable {
     fn reason(&self) -> String {
@@ -3479,11 +3511,57 @@ mod tests {
             );
         }
 
-        // An absent list holds nothing, so that is an answer.
+        // An absent list holds nothing, so that is an answer. So is a text,
+        // which is not a list.
         let mut bag = AttributeBag::new();
         bag.set("subject.id", "alice");
-        assert!(!eval_expression(&in_names("subject.id", false), &bag));
-        assert!(eval_expression(&in_names("subject.id", true), &bag));
+        for _ in 0..2 {
+            assert!(!eval_expression(&in_names("subject.id", false), &bag));
+            assert!(eval_expression(&in_names("subject.id", true), &bag));
+            bag.set("args.names", "alice");
+        }
+    }
+
+    #[test]
+    fn in_looks_a_value_up_as_the_list_keeps_it() {
+        let in_ids = |negate| {
+            Expression::Condition(Condition::InSet {
+                value_key: "args.id".into(),
+                set_key: "args.ids".into(),
+                negate,
+            })
+        };
+        let two_to_the_53 = 9_007_199_254_740_992.0;
+        for (value, listed) in [
+            (AttributeValue::from("5"), Some(true)),
+            (AttributeValue::from(5_i64), Some(true)),
+            (AttributeValue::from(5.0), Some(true)),
+            (AttributeValue::from(-0.0), Some(true)),
+            (AttributeValue::from(true), Some(true)),
+            (AttributeValue::from("6"), Some(false)),
+            (AttributeValue::from(6_i64), Some(false)),
+            (AttributeValue::from(false), Some(false)),
+            (AttributeValue::from(5.5), None),
+            (AttributeValue::from(f64::NAN), None),
+            (AttributeValue::from(two_to_the_53), None),
+            (AttributeValue::from(-two_to_the_53), None),
+            (AttributeValue::StringSet(["5".to_owned()].into()), None),
+            (AttributeValue::NonScalar, None),
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("args.id", value.clone());
+            let ids = ["5", "0", "true", "9007199254740992"].map(str::to_owned);
+            bag.set("args.ids", std::collections::HashSet::from(ids));
+            for negate in [false, true] {
+                let answer = super::eval_expression(&in_ids(negate), &bag);
+                if let Some(listed) = listed {
+                    assert_eq!(answer.expect("an answer"), listed != negate, "{value:?}");
+                } else {
+                    let reason = answer.expect_err("no answer").reason();
+                    assert!(reason.contains("`args.id`"), "{reason}");
+                }
+            }
+        }
     }
 
     #[test]

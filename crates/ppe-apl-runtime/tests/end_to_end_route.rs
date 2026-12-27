@@ -1654,3 +1654,63 @@ routes:
         }
     }
 }
+
+/// The caller picks the type of the value, so `5` must not pass where `"5"` is
+/// denied.
+#[tokio::test]
+async fn a_number_on_the_list_is_found_whatever_type_the_caller_sends() {
+    for (rule, listed_goes_on, other_goes_on) in [
+        ("args.id in args.ids: deny", false, true),
+        ("require(args.id not in args.ids)", false, true),
+        ("require(args.id in args.ids)", true, false),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (id, goes_on) in [
+            (serde_json::json!(5), listed_goes_on),
+            (serde_json::json!("5"), listed_goes_on),
+            (serde_json::json!(5.0), listed_goes_on),
+            (serde_json::json!(6), other_goes_on),
+            (serde_json::json!(5.5), false),
+            (serde_json::json!([5]), false),
+            (serde_json::json!({}), false),
+            (serde_json::json!(null), false),
+        ] {
+            let arguments = HashMap::from([
+                ("id".to_owned(), id.clone()),
+                ("ids".to_owned(), serde_json::json!([5, 7])),
+            ]);
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments,
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {id}");
+        }
+    }
+}
