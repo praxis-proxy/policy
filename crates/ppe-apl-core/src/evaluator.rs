@@ -5218,6 +5218,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denial_without_a_call_still_runs_on_deny() {
+        let shallow = serde_json::json!({});
+        let too_deep = nested_object(crate::route::MAX_STRUCTURED_DEPTH + 1);
+        let mut needs_request = serde_yaml::Mapping::new();
+        needs_request.insert("require_llm_request".into(), true.into());
+
+        for (ambiguous, input, call_args) in [
+            (
+                Some("http.request_headers.x"),
+                &shallow,
+                serde_yaml::Value::Null,
+            ),
+            (
+                Some("http.response_headers.x"),
+                &shallow,
+                serde_yaml::Value::Null,
+            ),
+            (None, &too_deep, serde_yaml::Value::Null),
+            (None, &shallow, serde_yaml::Value::Mapping(needs_request)),
+        ] {
+            // A reaction may change the reason, but not undo the denial.
+            for changes_reason in [true, false] {
+                let reaction = if changes_reason {
+                    Effect::Deny {
+                        reason: Some("changed".to_owned()),
+                        code: None,
+                    }
+                } else {
+                    Effect::Allow
+                };
+                let step = Effect::Pdp {
+                    call: PdpCall {
+                        dialect: PdpDialect::Cedar,
+                        args: call_args.clone(),
+                    },
+                    on_deny: vec![reaction],
+                    on_allow: vec![],
+                };
+                let mut bag = AttributeBag::new();
+                if let Some(key) = ambiguous {
+                    bag.set_ambiguous(key);
+                }
+                let mut payload =
+                    crate::route::RoutePayload::new(serde_json::Value::Null).with_structured(
+                        crate::route::StructuredInput::new(None, Some(Arc::new(input.clone()))),
+                    );
+
+                let decision = evaluate_effects(
+                    &[step],
+                    &mut bag,
+                    &(Arc::new(UnreachablePdp) as Arc<dyn PdpResolver>),
+                    &null_plugins(),
+                    &noop_delegations(),
+                    &noop_elicitations(),
+                    crate::step::DispatchPhase::Pre,
+                    &mut payload,
+                )
+                .await
+                .decision;
+
+                let Decision::Deny { reason, .. } = decision else {
+                    panic!("expected deny, got {decision:?} for {ambiguous:?} {call_args:?}");
+                };
+                assert_eq!(
+                    reason.as_deref() == Some("changed"),
+                    changes_reason,
+                    "{reason:?} for {ambiguous:?} {call_args:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn apl_only_steps_ignore_too_deep_input() {
         let steps = [Effect::When {
             condition: Expression::Always,
