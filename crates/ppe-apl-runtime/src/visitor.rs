@@ -2155,11 +2155,12 @@ fn on_error_to_string(on_err: &praxis_policy_core::plugin::OnError) -> String {
     on_err.to_string()
 }
 
-/// Reject an elicitation plugin whose `mode` drops its answer.
+/// Reject an elicitation plugin whose `mode` can drop its answer.
 ///
-/// The plugin answers by changing the payload. When that change is dropped, a
-/// step with `on_error: continue` lets the request go on as soon as the approver
-/// was asked. A plugin that is turned off is never asked, so it still loads.
+/// The plugin answers by changing the payload, or by denying when, say, the
+/// approval state is lost. Only `sequential` keeps both. When either is dropped
+/// while the approval is asked for, a step with `on_error: continue` lets the
+/// request go on. A plugin that is turned off is never asked, so it still loads.
 fn validate_elicitation_plugins(
     location: &str,
     route: &CompiledRoute,
@@ -2170,10 +2171,10 @@ fn validate_elicitation_plugins(
             continue;
         };
         let mode = plugin.mode();
-        if !mode.can_modify() && mode != PluginMode::Disabled {
+        if !matches!(mode, PluginMode::Sequential | PluginMode::Disabled) {
             return Err(format!(
-                "{location}: elicitation plugin `{name}` uses mode `{mode}`, which drops its \
-                 answer; use `sequential`"
+                "{location}: elicitation plugin `{name}` uses mode `{mode}`, which can drop \
+                 its answer; use `sequential`"
             )
             .into());
         }

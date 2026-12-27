@@ -90,10 +90,16 @@ With `on_error: continue`, a channel failure lets the call through without
 an approval.
 
 An elicitation plugin must be able to hand back its answer, so give it
-`mode: sequential`, the default. The load refuses a policy that uses one with
+`mode: sequential`, the default. The load refuses a policy whose steps use one with
 `mode: concurrent`, `audit` or `fire_and_forget`, because those modes drop the
-answer, a refusal included. If only a default that no route uses names the plugin,
-the policy can load, but PPE then denies the calls that the default is for.
+answer, a refusal included. It also refuses `mode: transform`, which drops an
+error that the plugin reports, such as lost approval state. If only a tool, prompt,
+resource or model default that no route uses names the plugin, the policy can load,
+but PPE then denies the calls that the default is for.
+
+PPE checks the mode when the policy loads, so an application must register its own
+approval plugins before that. A plugin with `mode: disabled` is never asked, and
+with `on_error: continue` the call then goes on without an approval.
 
 An approval that does not hold for this call always denies, whatever
 `on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so

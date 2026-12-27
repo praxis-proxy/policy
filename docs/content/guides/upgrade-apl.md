@@ -121,9 +121,11 @@ values and in the same places as `contains` above.
 A policy step such as `require_approval` could name a plugin with
 `mode: concurrent`, `audit` or `fire_and_forget`. Those modes drop the plugin's
 answer, so with `on_error: continue` a request went on as soon as the approver was
-asked. Such a configuration no longer loads. If only a default that no route uses
-names the plugin, it can load, but the calls that the default is for are denied.
-Use `mode: sequential`, the default.
+asked. With `mode: transform`, that happened when the plugin reported an error while
+it was asked, such as lost approval state. Such a configuration no longer loads. If
+only a tool, prompt, resource or model default that no route uses names the plugin,
+it can load, but the calls that the default is for are denied. Use
+`mode: sequential`, the default.
 
 ---
 
