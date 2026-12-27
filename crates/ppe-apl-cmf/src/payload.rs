@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn a_whole_number_in_a_list_has_one_text() {
         let args = serde_json::from_str(
-            r#"{ "ids": [5.0, 7e0, -0.0, 5.5, 9007199254740992.0, 18446744073709551615] }"#,
+            r#"{ "ids": [5.0, 7e0, -0.0, -5.0, 5.5, 9007199254740992.0, 18446744073709551615] }"#,
         )
         .unwrap();
         let mut bag = AttributeBag::new();
@@ -395,6 +395,7 @@ mod tests {
             "5",
             "7",
             "0",
+            "-5",
             "5.5",
             "9007199254740992",
             "18446744073709551615",
@@ -416,7 +417,8 @@ mod tests {
             ("9007199254740993", false),
             ("18446744073709551615", false),
         ] {
-            let list = serde_json::from_str(&format!("[\"a\", {number}]")).unwrap();
+            // The number after it does not make up for a rounded one.
+            let list = serde_json::from_str(&format!("[\"a\", {number}, 5]")).unwrap();
             let mut bag = AttributeBag::new();
             extract_args(&list, &mut bag).unwrap();
             extract_result(&list, &mut bag).unwrap();
