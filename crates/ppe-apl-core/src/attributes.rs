@@ -41,7 +41,7 @@ pub enum AttributeValue {
     /// A set of strings, for `contains` and `in` tests.
     StringSet(HashSet<String>),
     /// Present JSON object, null, or array that has no scalar bag value.
-    /// Order comparisons and `contains` on this value fail closed.
+    /// Order comparisons, `contains`, `in` and `not in` on this value fail closed.
     NonScalar,
 }
 

@@ -110,6 +110,12 @@ than strings. Token claims, `custom` and `data` behave as before: such a value
 counts as absent there. If callers send `null` for an optional list, a rule that
 uses `contains` on it now denies them. They can leave the field out instead.
 
+### `in` and `not in` deny when they cannot search the list
+
+`subject.id in args.names: deny` did not fire for `["alice", {}]`, and
+`require(subject.id not in args.names)` let it through. Both now deny, for the same
+values and in the same places as `contains` above.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

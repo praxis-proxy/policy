@@ -253,6 +253,10 @@ Elsewhere, such as in token claims, `custom` and `data`, such a value counts as
 absent. `contains` is false for an absent attribute, and for a string, which is not
 a list.
 
+`in` and `not in` read a list the same way, so the phase also denies when
+`args.names` is `["alice", {}]` in `subject.id in args.names: deny`. When either
+attribute is absent, `in` is false and `not in` is true.
+
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:
 

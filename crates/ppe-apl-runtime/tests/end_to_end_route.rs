@@ -1591,3 +1591,66 @@ routes:
         assert_eq!(result.continue_processing, goes_on, "{tags}");
     }
 }
+
+/// The caller writes the list, so nothing it adds may hide who is on it.
+#[tokio::test]
+async fn a_list_that_in_cannot_search_denies_the_request() {
+    for (rule, goes_on) in [
+        (
+            "subject.id in args.names: deny",
+            [true, false, false, false],
+        ),
+        (
+            "require(subject.id not in args.names)",
+            [true, false, false, false],
+        ),
+        (
+            "require(subject.id in args.names)",
+            [false, true, false, false],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (names, goes_on) in [
+            serde_json::json!(["bob"]),
+            serde_json::json!(["alice"]),
+            serde_json::json!(["alice", {}]),
+            serde_json::json!(["alice", ["bob"]]),
+        ]
+        .into_iter()
+        .zip(goes_on)
+        {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([("names".to_owned(), names.clone())]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {names}");
+        }
+    }
+}

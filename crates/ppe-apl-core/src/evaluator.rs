@@ -15,7 +15,8 @@
 // not a boolean. `false` skips a deny rule; `true` inverts under `!`.
 // A definite sibling can settle `&` or `|` without coercing the comparison.
 // Otherwise the phase Denies with a fail-closed reason. The same goes for
-// `contains` on a present value that the bag keeps only as a marker.
+// `contains`, `in` and `not in` on a present value that the bag keeps only as
+// a marker.
 // The host drives the four phases separately by calling `evaluate_rules` once
 // per declared phase — phase orchestration lives in `praxis-policy-apl-runtime`.
 //
@@ -233,8 +234,16 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             negate,
         } => {
             let in_set = match bag.resolve_key(value_key).zip(bag.resolve_key(set_key)) {
-                Some((vk, sk)) => match (bag.get_string(&vk), bag.get_string_set(&sk)) {
-                    (Some(s), Some(set)) => set.contains(s),
+                Some((vk, sk)) => match (bag.get_string(&vk), bag.get(&sk)) {
+                    (Some(s), Some(AttributeValue::StringSet(set))) => set.contains(s),
+                    // As for `contains`: whoever writes the list could lift a
+                    // deny rule by adding `{}` to it.
+                    (Some(_), Some(AttributeValue::NonScalar)) => {
+                        return Err(Unorderable {
+                            key: sk.into_owned(),
+                            why: UNSEARCHABLE,
+                        });
+                    },
                     _ => false, // missing key or wrong type → not in set
                 },
                 None => false, // an interpolated key didn't resolve
@@ -315,7 +324,7 @@ struct Unorderable {
 }
 
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
-const UNSEARCHABLE: &str = "value is not a list of plain values that `contains` can search";
+const UNSEARCHABLE: &str = "value is not a list of plain values that `contains` or `in` can search";
 
 impl Unorderable {
     fn reason(&self) -> String {
@@ -3442,6 +3451,39 @@ mod tests {
 
         // An absent list holds nothing, so that is an answer.
         assert!(!eval_expression(&has_secret, &AttributeBag::new()));
+    }
+
+    #[test]
+    fn in_has_no_answer_for_a_list_that_was_not_kept() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        bag.set("args.names", AttributeValue::NonScalar);
+        let in_names = |value: &str, negate| {
+            Expression::Condition(Condition::InSet {
+                value_key: value.into(),
+                set_key: "args.names".into(),
+                negate,
+            })
+        };
+        for negate in [false, true] {
+            let expr = in_names("subject.id", negate);
+            // Under a negation a guess would grant what the rule withholds.
+            for expr in [expr.clone(), Expression::Not(Box::new(expr))] {
+                let err = super::eval_expression(&expr, &bag).expect_err("no answer");
+                assert!(err.reason().contains("`args.names`"), "{}", err.reason());
+            }
+            // An absent value is in no list, whatever the list holds.
+            assert_eq!(
+                eval_expression(&in_names("subject.absent", negate), &bag),
+                negate
+            );
+        }
+
+        // An absent list holds nothing, so that is an answer.
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        assert!(!eval_expression(&in_names("subject.id", false), &bag));
+        assert!(eval_expression(&in_names("subject.id", true), &bag));
     }
 
     #[test]
