@@ -258,12 +258,21 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
 }
 
 /// The bag key that `key` names, or `None` if it goes through an absent value.
+/// A key with more than one value cannot be read, whatever the question.
 fn resolve<'a>(key: &'a str, bag: &AttributeBag) -> Result<Option<Cow<'a, str>>, Unorderable> {
-    bag.lookup_key(key)
+    let key = bag
+        .lookup_key(key)
         .map_err(|NotAPathSegment(inner)| Unorderable {
             key: inner.to_owned(),
             why: NOT_A_SEGMENT,
-        })
+        })?;
+    match key {
+        Some(key) if bag.is_ambiguous(&key) => Err(Unorderable {
+            key: key.into_owned(),
+            why: AMBIGUOUS,
+        }),
+        key => Ok(key),
+    }
 }
 
 /// Whether the Boolean at `key` is true. An absent one is not. "No" for a value
@@ -381,6 +390,7 @@ struct Unorderable {
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
 const UNSEARCHABLE: &str =
     "value is not a list of plain, exact values that `contains` or `in` can search";
+const AMBIGUOUS: &str = "the request gives it more than one value";
 const NOT_A_BOOLEAN: &str = "value is not a Boolean, which a path on its own must be";
 const NOT_A_SEGMENT: &str = "value cannot be looked up exactly between `[` and `]`";
 const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
@@ -2764,6 +2774,48 @@ mod tests {
             "data.tenants[subject.tenant].data_region == 'us'",
             &bag
         ));
+    }
+
+    #[test]
+    fn an_ambiguous_attribute_has_no_answer() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        bag.set("data.envs", HashSet::from(["prod".to_owned()]));
+        bag.set_ambiguous("http.request_headers.env");
+        for src in [
+            "http.request_headers.env",
+            "exists(http.request_headers.env)",
+            "http.request_headers.env == 'prod'",
+            "http.request_headers.env != 'prod'",
+            "http.request_headers.env > 1",
+            "http.request_headers.env contains 'prod'",
+            "http.request_headers.env starts_with 'prod'",
+            "http.request_headers.env in data.envs",
+            "http.request_headers.env not in data.envs",
+            "subject.id in http.request_headers.env",
+            "exists(data.envs[http.request_headers.env])",
+        ] {
+            for rule in [
+                format!("{src}: deny"),
+                format!("!({src}): deny"),
+                format!("require({src})"),
+            ] {
+                let rule = crate::parser::parse_rule(&rule, "test").unwrap();
+                assert!(
+                    matches!(
+                        evaluate_rules(std::slice::from_ref(&rule), &bag),
+                        Decision::Deny { .. }
+                    ),
+                    "{rule:?}"
+                );
+            }
+        }
+        let rule = crate::parser::parse_rule("subject.id == 'eve': deny", "test").unwrap();
+        assert_eq!(
+            evaluate_rules(&[rule], &bag),
+            Decision::Allow,
+            "a rule that does not read it still decides"
+        );
     }
 
     #[test]

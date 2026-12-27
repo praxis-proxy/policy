@@ -460,8 +460,8 @@ A default request slot adds nothing.
 | `http.scheme` | String | `Some` |
 | `http.client_address` | String | `Some` when the host set a trusted client address: an IPv4 address, or an IPv6 /64 prefix such as `2001:db8:1:2::/64` |
 | `http.status` | Int | `Some` (response half) |
-| `http.request_headers.<name>` | String | each header; name lowercased |
-| `http.response_headers.<name>` | String | each header; name lowercased |
+| `http.request_headers.<name>` | String | each header, unless it was sent under two spellings; name lowercased |
+| `http.response_headers.<name>` | String | each header, unless it was sent under two spellings; name lowercased |
 | `http.authorization.scheme` | String | `Some` when the request has one `Authorization` header; the text before its first space, lowercased |
 | `http.authorization.credentials` | String | `Some` when text follows the scheme; the text after the scheme and its spaces, case kept |
 
@@ -469,7 +469,8 @@ The two `http.authorization.*` keys split the header the way a resolver's
 `prefix:` does: the scheme matches without case and any number of spaces
 separates it from the credentials. Both are absent when the request has no
 `Authorization` header, or has two whose names differ only in case, which a
-resolver refuses as ambiguous.
+resolver refuses as ambiguous. An APL predicate that reads a header sent under two
+spellings, or a key split from it, has no answer.
 
 A rule reads `http.query`, the header values and the `http.authorization.*`
 keys directly. Built-in PDP deny

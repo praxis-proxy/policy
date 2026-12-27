@@ -28,6 +28,7 @@
 // chosen branch must fill its group's `fills:` slot. The engine reads no
 // plugin's config to enforce either.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -94,8 +95,11 @@ pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 /// praxis-policy-apl-cmf writes these keys for `authorization:` by calling
 /// this, so a condition choosing a resolver and a rule reading the same key
 /// see the same value. The `Authorization` split is the one a resolver's
-/// prefix gate makes, and a header the resolver would refuse as ambiguous
-/// writes neither key.
+/// prefix gate makes.
+///
+/// A header the request carries under two spellings is noted as ambiguous, and
+/// so are the keys split from it: the resolver would refuse it, and the bag
+/// could only hold whichever value it wrote last.
 pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) {
     if let Some(method) = &http.method {
         bag.set("http.method", method.clone());
@@ -106,14 +110,15 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
     if let Some(host) = &http.host {
         bag.set("http.host", host.clone());
     }
-    for (name, value) in &http.request_headers {
-        bag.set(
-            format!("http.request_headers.{}", name.to_ascii_lowercase()),
-            value.clone(),
-        );
-    }
-    let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
-        return;
+    extract_header_attributes(&http.request_headers, "http.request_headers.", bag);
+    let value = match single_header_ci(&http.request_headers, "authorization") {
+        Ok(value) => value,
+        Err(ExtractionError::Ambiguous) => {
+            bag.set_ambiguous("http.authorization.scheme");
+            bag.set_ambiguous("http.authorization.credentials");
+            return;
+        },
+        Err(_) => return,
     };
     match split_auth_scheme(value) {
         (scheme, Some(credentials)) if !scheme.is_empty() => {
@@ -126,6 +131,24 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
             bag.set("http.authorization.credentials", bare);
         },
         _ => {},
+    }
+}
+
+/// Write each header under `prefix` and its lowercased name. One that `headers`
+/// holds under two spellings is noted as ambiguous.
+pub fn extract_header_attributes(
+    headers: &HashMap<String, String>,
+    prefix: &str,
+    bag: &mut AttributeBag,
+) {
+    let mut written = HashSet::with_capacity(headers.len());
+    for (name, value) in headers {
+        let key = format!("{prefix}{}", name.to_ascii_lowercase());
+        if written.insert(key.clone()) {
+            bag.set(key, value.clone());
+        } else {
+            bag.set_ambiguous(key);
+        }
     }
 }
 
@@ -174,9 +197,9 @@ impl<'a> ConditionInput<'a> {
     /// It runs the way authorization runs one, on its own task under a budget,
     /// so a decision point that hangs or panics is an error too.
     ///
-    /// A header the request carries under two spellings is an error to read. The
-    /// bag lowercases names, so it would hold whichever value it wrote last, and
-    /// a condition must not choose a resolver from a value no resolver reads.
+    /// A header the request carries under two spellings is an error to read: a
+    /// condition must not choose a resolver from a value no resolver reads. It is
+    /// looked for here so that the reason names the header.
     /// What headers a decision point's condition reads is not known, so any such
     /// header is an error for one.
     async fn holds(&self, condition: &AuthenticationCondition) -> Result<bool, ConditionError> {
@@ -1159,8 +1182,6 @@ fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Se
     reason = "tests"
 )]
 mod tests {
-    use std::collections::HashMap;
-
     use base64::Engine as _;
     use praxis_policy_apl_core::authentication::{AuthenticationEntry, parse_authentication_entry};
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError};

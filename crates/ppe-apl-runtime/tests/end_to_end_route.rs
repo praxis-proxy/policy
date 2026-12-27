@@ -2072,3 +2072,56 @@ routes:
         }
     }
 }
+
+/// The bag lowercases header names, so it could only hold one of two values.
+/// Each request is sent several times, because which one it was varied.
+#[tokio::test]
+async fn a_header_under_two_spellings_denies_a_rule_that_reads_it() {
+    for (rule, on_prod, on_dev) in [
+        ("http.request_headers['x-env'] == 'prod': deny", false, true),
+        (
+            "require(http.request_headers['x-env'] == 'prod')",
+            true,
+            false,
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (headers, goes_on) in [
+            (vec![("X-Env", "prod")], on_prod),
+            (vec![("x-env", "dev")], on_dev),
+            (vec![("X-Env", "prod"), ("x-env", "dev")], false),
+            (vec![("X-Env", "dev"), ("x-env", "prod")], false),
+        ] {
+            for _ in 0..8 {
+                let mut http = praxis_policy_core::extensions::HttpExtension::default();
+                for (name, value) in &headers {
+                    http.set_request_header(*name, *value);
+                }
+                let (mut ext, _key) = session_ext_and_key("sess", "alice");
+                set_tool_meta(&mut ext, "get_weather");
+                ext.http = Some(Arc::new(http));
+
+                let (result, _bg) = mgr
+                    .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+                    .await;
+
+                assert_eq!(result.continue_processing, goes_on, "{rule}: {headers:?}");
+            }
+        }
+    }
+}

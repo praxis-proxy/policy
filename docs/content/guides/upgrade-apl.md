@@ -182,6 +182,16 @@ Check rules such as `args.email: deny` that are meant to test whether a value wa
 sent. They never fired for text and now always do. Write `exists(args.email)`
 instead. If callers send `null` for an optional Boolean, they can leave the field out.
 
+### A header sent under two spellings denies a rule that reads it
+
+When a request sent both `X-Env: prod` and `x-env: dev`, a rule such as
+`http.request_headers['x-env'] == "prod": deny` read one of the two at random. Such a
+rule now has no answer, and the phase denies unless another part of the condition
+settles it. The same goes for response headers, and for `http.authorization.*` when
+the request sends two `Authorization` headers, where the keys were absent. OPA, CEL
+and Cedar policies see such a header as absent. A host that merges headers whose
+names differ only in case, as HTTP allows, is not affected.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

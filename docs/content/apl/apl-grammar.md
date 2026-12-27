@@ -118,6 +118,13 @@ lowercases header names whatever case the request sent, so a header name under
 `http.request_headers` or `http.response_headers` must be written in lowercase.
 `['X-Api-Key']` is a parse error.
 
+A host may pass on a header that the request sent under two spellings, such as
+`X-Env` and `x-env`. A predicate that reads it, `exists(...)` included, has no
+answer, and the phase denies unless another part of the condition settles it. For
+`Authorization` that includes `http.authorization.scheme` and
+`http.authorization.credentials`. OPA, CEL and Cedar policies see such a header as
+absent.
+
 A segment after the first may start with one `$`. These name reserved
 framework leaves, such as the provenance of acquired metadata:
 `metadata.account.$outcome`. A path cannot start with `$`, and `$` cannot

@@ -22,7 +22,7 @@
 
 use praxis_policy_apl_core::AttributeBag;
 use praxis_policy_core::extensions::HttpExtension;
-use praxis_policy_core::identity::extract_request_attributes;
+use praxis_policy_core::identity::{extract_header_attributes, extract_request_attributes};
 
 use crate::constants::{BAG_HTTP_CLIENT_ADDRESS, BAG_HTTP_QUERY, BAG_HTTP_SCHEME, BAG_HTTP_STATUS};
 
@@ -54,12 +54,7 @@ pub fn extract_http(http: &HttpExtension, bag: &mut AttributeBag) {
     if let Some(status) = http.status {
         bag.set(BAG_HTTP_STATUS.to_owned(), i64::from(status));
     }
-    for (k, v) in &http.response_headers {
-        bag.set(
-            format!("http.response_headers.{}", k.to_ascii_lowercase()),
-            v.clone(),
-        );
-    }
+    extract_header_attributes(&http.response_headers, "http.response_headers.", bag);
 }
 
 #[cfg(test)]
@@ -262,6 +257,41 @@ mod tests {
                     && !bag.contains("http.authorization.credentials"),
                 "no parsed authorization for {headers:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_header_under_two_spellings_is_noted_as_ambiguous() {
+        let mut http = HttpExtension::default();
+        for (name, value) in [
+            ("Authorization", "Bearer a"),
+            ("authorization", "Bearer b"),
+            ("X-Env", "prod"),
+            ("x-env", "dev"),
+            // The spelling is the fault, not what the values are.
+            ("X-Same", "a"),
+            ("x-same", "a"),
+            ("X-One", "1"),
+        ] {
+            http.set_request_header(name, value);
+            http.set_response_header(name, value);
+        }
+        let mut bag = AttributeBag::new();
+        extract_http(&http, &mut bag);
+
+        for key in [
+            "http.request_headers.authorization",
+            "http.request_headers.x-env",
+            "http.request_headers.x-same",
+            "http.response_headers.x-env",
+            "http.authorization.scheme",
+            "http.authorization.credentials",
+        ] {
+            assert!(bag.is_ambiguous(key) && !bag.contains(key), "{key}");
+        }
+        for key in ["http.request_headers.x-one", "http.response_headers.x-one"] {
+            assert_eq!(bag.get_string(key), Some("1"), "{key}");
+            assert!(!bag.is_ambiguous(key), "{key}");
         }
     }
 

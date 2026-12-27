@@ -90,6 +90,9 @@ pub struct AttributeBag {
     /// from the list, which a PDP still reads as it is.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     rounded: HashSet<String>,
+    /// Keys that the request gives more than one value. They hold none.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    ambiguous: HashSet<String>,
 }
 
 impl AttributeBag {
@@ -102,6 +105,7 @@ impl AttributeBag {
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<AttributeValue>) {
         let key = key.into();
         self.rounded.remove(&key);
+        self.ambiguous.remove(&key);
         self.attrs.insert(key, value.into());
     }
 
@@ -110,6 +114,7 @@ impl AttributeBag {
     /// answer for it.
     pub fn set_rounded_list(&mut self, key: impl Into<String>, list: HashSet<String>) {
         let key = key.into();
+        self.ambiguous.remove(&key);
         self.rounded.insert(key.clone());
         self.attrs.insert(key, list.into());
     }
@@ -119,14 +124,33 @@ impl AttributeBag {
         self.rounded.contains(key)
     }
 
+    /// Note that the request gives `key` more than one value, and remove any
+    /// value it holds. The key reads as absent, but a DSL predicate that reads
+    /// it has no answer.
+    pub fn set_ambiguous(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        self.remove(&key);
+        self.ambiguous.insert(key);
+    }
+
+    /// Whether `key` was noted by [`Self::set_ambiguous`].
+    pub fn is_ambiguous(&self, key: &str) -> bool {
+        self.ambiguous.contains(key)
+    }
+
     /// Remove the value at `key`, returning it if present.
     pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
+        self.ambiguous.remove(key);
         self.rounded.remove(key);
         self.attrs.remove(key)
     }
 
     /// Merge all attributes from `other`, replacing keys already present.
     pub fn extend(&mut self, other: Self) {
+        self.ambiguous.retain(|key| !other.attrs.contains_key(key));
+        for key in other.ambiguous {
+            self.set_ambiguous(key);
+        }
         self.rounded.retain(|key| !other.attrs.contains_key(key));
         self.rounded.extend(other.rounded);
         self.attrs.extend(other.attrs);
@@ -242,6 +266,9 @@ impl AttributeBag {
             let close = after.find(']')?;
             let inner = after.get(..close)?.trim();
             out.push('.');
+            if self.is_ambiguous(inner) {
+                return Some(Err(NotAPathSegment(inner)));
+            }
             let Some(segment) = path_segment(self.get(inner)?) else {
                 return Some(Err(NotAPathSegment(inner)));
             };
@@ -374,6 +401,43 @@ mod tests {
         assert_eq!(bag.get_int("delegation.depth"), Some(2));
         assert_eq!(bag.get_string("subject.id"), Some("alice@corp.com"));
         assert_eq!(bag.get_float("intent.confidence"), Some(0.92));
+    }
+
+    #[test]
+    fn an_ambiguous_key_is_noted_until_it_has_one_value() {
+        let ambiguous = || {
+            let mut bag = AttributeBag::new();
+            bag.set("k", "a");
+            bag.set_ambiguous("k");
+            bag
+        };
+        let bag = ambiguous();
+        assert!(bag.is_ambiguous("k") && !bag.contains("k") && bag.is_empty());
+        assert!(!bag.is_ambiguous("other"));
+        assert_eq!(bag.lookup_key("data.t[k].x"), Err(NotAPathSegment("k")));
+        assert_eq!(bag.resolve_key("data.t[k].x"), None);
+
+        let mut bag = ambiguous();
+        bag.set("k", "b");
+        assert!(!bag.is_ambiguous("k") && bag.contains("k"));
+
+        let mut bag = ambiguous();
+        bag.set_rounded_list("k", HashSet::new());
+        assert!(!bag.is_ambiguous("k") && bag.is_rounded_list("k"));
+        bag.set_ambiguous("k");
+        assert!(bag.is_ambiguous("k") && !bag.is_rounded_list("k"));
+
+        let mut bag = ambiguous();
+        bag.remove("k");
+        assert!(!bag.is_ambiguous("k"));
+
+        let mut one_value = AttributeBag::new();
+        one_value.set("k", "b");
+        let mut bag = ambiguous();
+        bag.extend(one_value.clone());
+        assert!(!bag.is_ambiguous("k") && bag.contains("k"));
+        one_value.extend(ambiguous());
+        assert!(one_value.is_ambiguous("k") && !one_value.contains("k"));
     }
 
     #[test]
