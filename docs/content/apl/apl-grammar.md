@@ -183,7 +183,10 @@ key is present, regardless of its value. A JSON `null` or object under
 A member name of `args` or `result` may contain `.`: `{"payment.amount": 5}`
 is read as `args.payment.amount`. When two fields flatten to the same key, as
 in `{"payment": {"amount": 1}, "payment.amount": 5}`, the route denies the call
-with `args.ambiguous_key`, or the response with `result.ambiguous_key`.
+with `args.ambiguous_key`, or the response with `result.ambiguous_key`. The same
+happens when a dotted name reaches beneath a list that holds objects or lists, as in
+`{"o": [{"id": "a"}], "o.id": "b"}`, because a rule on `args.o.id` would not see the
+`id` in the list.
 
 A field rule under `args:` or `result:`, and a field op in a `do:` body,
 resolve their path through nested objects, so `user.ssn` does not find

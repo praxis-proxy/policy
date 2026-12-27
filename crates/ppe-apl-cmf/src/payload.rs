@@ -19,8 +19,9 @@
 //                         `args.user.roles`  : StringSet({"hr"})
 //
 // In args/result, null values receive a non-scalar marker, distinct from a
-// missing key, and two fields that flatten to one key are refused. Claim, data, framework, and custom paths retain their existing
-// flattening semantics.
+// missing key. Two fields that flatten to one key are refused, and so is a
+// dotted member name that reaches beneath a list the bag cannot show. Claim,
+// data, framework, and custom paths retain their existing flattening semantics.
 
 use praxis_policy_apl_core::{AttributeBag, AttributeValue};
 use serde_json::Value;
@@ -28,15 +29,19 @@ use std::collections::HashSet;
 
 use crate::constants::{BAG_ARGS_PREFIX, BAG_RESULT_PREFIX};
 
-/// Two fields of an args or result payload that flatten to the same bag key,
-/// such as `{"a": {"b": 1}, "a.b": 2}` at `args.a.b`.
+/// Fields of an args or result payload that a policy could mistake for one
+/// another at one bag key.
 ///
-/// A route refuses such a payload: the bag can hold only one of the values,
-/// and a policy reading the key could judge the one the tool ignores.
+/// Either two of them flatten to it, as in `{"a": {"b": 1}, "a.b": 2}` at
+/// `args.a.b`, or one does beneath a list that holds objects or lists, as in
+/// `{"a": [{"b": 1}], "a.b": 2}`. The bag does not show what such a list holds.
+///
+/// A route refuses such a payload: a policy reading the key could judge the
+/// value the tool ignores.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("two payload fields flatten to the attribute key `{key}`")]
+#[error("more than one payload field may be read as the attribute key `{key}`")]
 pub struct AmbiguousKey {
-    /// The bag key both fields flatten to.
+    /// The bag key in question.
     pub key: String,
 }
 
@@ -45,8 +50,9 @@ pub struct AmbiguousKey {
 /// the bare key `args`.
 ///
 /// # Errors
-/// Returns [`AmbiguousKey`] when two fields flatten to the same key. A
-/// dotted member name that collides with nothing is accepted.
+/// Returns [`AmbiguousKey`] when two fields flatten to the same key, or one
+/// flattens to a key beneath a list that holds objects or lists. A dotted
+/// member name that collides with nothing is accepted.
 ///
 /// ```
 /// use praxis_policy_apl_cmf::extract_args;
@@ -65,16 +71,16 @@ pub struct AmbiguousKey {
 pub fn extract_args(args: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
     // `walk` builds dotted paths itself; strip the trailing `.` from
     // the canonical prefix to match its signature.
-    walk_inner(args, BAG_ARGS_PREFIX.trim_end_matches('.'), bag, true)
+    walk_payload(args, BAG_ARGS_PREFIX.trim_end_matches('.'), bag)
 }
 
 /// Flatten a result JSON value into bag keys. Same shapes as
 /// [`extract_args`], under `result` / `result.<dotted>`.
 ///
 /// # Errors
-/// Returns [`AmbiguousKey`] when two fields flatten to the same key.
+/// Returns [`AmbiguousKey`] as [`extract_args`] does.
 pub fn extract_result(result: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
-    walk_inner(result, BAG_RESULT_PREFIX.trim_end_matches('.'), bag, true)
+    walk_payload(result, BAG_RESULT_PREFIX.trim_end_matches('.'), bag)
 }
 
 /// Flatten a static attribute tree into `data.*` keys. Same walk as
@@ -87,34 +93,76 @@ pub fn extract_data(tree: &praxis_policy_apl_core::AttributeTree, bag: &mut Attr
 
 pub(crate) fn walk(value: &Value, prefix: &str, bag: &mut AttributeBag) {
     // Only the args and result walk refuses collisions, so this one cannot fail.
-    let _ = walk_inner(value, prefix, bag, false);
+    let _ = walk_inner(value, prefix, bag, None);
 }
 
-/// Flatten `value` under `prefix`. `payload` selects the args and result
-/// semantics: non-scalars are marked, and a key written twice is refused.
+/// What the args and result walk has seen that [`refuse_beneath_lists`] needs.
+#[derive(Default)]
+struct Seen {
+    /// Paths of the lists that hold objects or lists.
+    lists: Vec<String>,
+    /// Whether a member name holds a `.`. Without one, no key is beneath a list.
+    dotted_name: bool,
+}
+
+fn walk_payload(value: &Value, prefix: &str, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
+    let mut seen = Seen::default();
+    walk_inner(value, prefix, bag, Some(&mut seen))?;
+    refuse_beneath_lists(&seen, bag)
+}
+
+/// Refuse a key beneath a list that holds objects or lists. The walk does not
+/// flatten such a list, so the key came from a dotted member name, and a rule on
+/// `args.o.id` would read `"o.id"` while the tool reads the `id` inside `o`.
+fn refuse_beneath_lists(seen: &Seen, bag: &AttributeBag) -> Result<(), AmbiguousKey> {
+    if seen.lists.is_empty() || !seen.dotted_name {
+        return Ok(());
+    }
+    // Sorted, so that each list costs one search: the caller chooses how many
+    // lists and keys there are.
+    let mut keys: Vec<&str> = bag.iter().map(|(key, _)| key).collect();
+    keys.sort_unstable();
+    for list in &seen.lists {
+        let beneath = format!("{list}.");
+        let next = keys.partition_point(|key| *key < beneath.as_str());
+        if let Some(key) = keys.get(next).filter(|key| key.starts_with(&beneath)) {
+            return Err(AmbiguousKey {
+                key: (*key).to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Flatten `value` under `prefix`. `payload` is given for args and result, and
+/// selects their semantics: non-scalars are marked, and a key written twice is
+/// refused.
 fn walk_inner(
     value: &Value,
     prefix: &str,
     bag: &mut AttributeBag,
-    payload: bool,
+    mut payload: Option<&mut Seen>,
 ) -> Result<(), AmbiguousKey> {
-    if payload && bag.get(prefix).is_some() {
+    if payload.is_some() && bag.get(prefix).is_some() {
         return Err(AmbiguousKey {
             key: prefix.to_owned(),
         });
     }
     match value {
         Value::Object(map) => {
-            if payload && !prefix.is_empty() {
+            if payload.is_some() && !prefix.is_empty() {
                 bag.set(prefix, AttributeValue::NonScalar);
             }
             for (key, sub) in map {
+                if let Some(seen) = payload.as_deref_mut() {
+                    seen.dotted_name |= key.contains('.');
+                }
                 let dotted = if prefix.is_empty() {
                     key.clone()
                 } else {
                     format!("{prefix}.{key}")
                 };
-                walk_inner(sub, &dotted, bag, payload)?;
+                walk_inner(sub, &dotted, bag, payload.as_deref_mut())?;
             }
         },
         Value::Array(items) => {
@@ -149,14 +197,15 @@ fn walk_inner(
             }
             // Empty arrays included: a strict PDP errors on a missing key
             // but evaluates an empty set fine. See `security.rs`.
-            if ok && payload && rounded {
+            if ok && payload.is_some() && rounded {
                 // The text of a rounded number can be a neighbor's, so a caller
                 // could hide a number behind it.
                 bag.set_rounded_list(prefix, set);
             } else if ok {
                 bag.set(prefix, set);
-            } else if payload {
+            } else if let Some(seen) = payload {
                 bag.set(prefix, AttributeValue::NonScalar);
+                seen.lists.push(prefix.to_owned());
             }
         },
         Value::String(s) => bag.set(prefix, s.clone()),
@@ -168,7 +217,7 @@ fn walk_inner(
                 bag.set(prefix, f);
             }
         },
-        Value::Null if payload => bag.set(prefix, AttributeValue::NonScalar),
+        Value::Null if payload.is_some() => bag.set(prefix, AttributeValue::NonScalar),
         Value::Null => {},
     }
     Ok(())
@@ -269,6 +318,51 @@ mod tests {
             }),
             "a result collision must be refused"
         );
+    }
+
+    #[test]
+    fn a_dotted_key_beneath_a_list_the_bag_cannot_show_is_refused() {
+        for (args, key) in [
+            (r#"{"o":[{"id":"bad"}],"o.id":"ok"}"#, "args.o.id"),
+            (r#"{"o.id":"ok","o":[{"id":"bad"}]}"#, "args.o.id"),
+            (r#"{"o":[["bad"]],"o.id":"ok"}"#, "args.o.id"),
+            (r#"{"o":["x",{}],"o.id":{}}"#, "args.o.id"),
+            (r#"{"o":[{}],"o.a.id":"ok"}"#, "args.o.a.id"),
+            (r#"{"a":{"o":[{}],"o.id":"ok"}}"#, "args.a.o.id"),
+            (r#"{"a":{"o":[{}]},"a.o.id":"ok"}"#, "args.a.o.id"),
+            (r#"{"a.o":[{}],"a":{"o.id":"ok"}}"#, "args.a.o.id"),
+            // Neither the other list nor the key that sorts between hides it.
+            (r#"{"n":[{}],"o":[{}],"o-":1,"o.id":"ok"}"#, "args.o.id"),
+        ] {
+            let args: Value = serde_json::from_str(args).unwrap();
+            assert_eq!(
+                extract_args(&args, &mut AttributeBag::new()),
+                Err(AmbiguousKey {
+                    key: key.to_owned()
+                }),
+                "{args} must be refused"
+            );
+            assert_eq!(
+                extract_result(&args, &mut AttributeBag::new()),
+                Err(AmbiguousKey {
+                    key: key.replacen("args", "result", 1)
+                }),
+                "{args} must be refused as a result"
+            );
+        }
+        for args in [
+            r#"{"o":[{"id":"bad"}]}"#,
+            r#"{"o":[{"a.id":"bad"}]}"#,
+            r#"{"o":[{}],"order.id":"ok"}"#,
+            r#"{"o":[{}],"p":[1],"p.id":"ok"}"#,
+        ] {
+            let args: Value = serde_json::from_str(args).unwrap();
+            assert_eq!(
+                extract_args(&args, &mut AttributeBag::new()),
+                Ok(()),
+                "{args} must be kept"
+            );
+        }
     }
 
     #[test]

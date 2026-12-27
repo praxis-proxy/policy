@@ -1891,3 +1891,59 @@ routes:
         }
     }
 }
+
+/// The rule names a field of an object, and the caller sends a list there with
+/// a field whose name spells the whole path.
+#[tokio::test]
+async fn a_dotted_field_name_cannot_answer_for_a_list_of_objects() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(args.o.id == 'ok')\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (args, code) in [
+        (serde_json::json!({"o": {"id": "ok"}}), None),
+        (
+            serde_json::json!({"o": [{"id": "bad"}], "o.id": "ok"}),
+            Some("args.ambiguous_key"),
+        ),
+        (
+            serde_json::json!({"o": {"id": "bad"}, "o.id": "ok"}),
+            Some("args.ambiguous_key"),
+        ),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: serde_json::from_value(args.clone()).expect("an object"),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, code.is_none(), "{args}");
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            code,
+            "{args}"
+        );
+    }
+}

@@ -152,6 +152,13 @@ one of the numbers has a decimal point or an exponent and the two may be the sam
 for rounding. The phase denies unless another part of the condition settles it.
 Write large numbers without a decimal point, in policies too.
 
+### A dotted field name beneath a list of objects is refused
+
+`require(args.o.id == "ok")` let `{"o": [{"id": "bad"}], "o.id": "ok"}` through: PPE
+read the field named `o.id`, and a tool reads the one in the list. Such a call is now
+denied with `args.ambiguous_key`, and such a response with `result.ambiguous_key`, as
+already happened when `o` was an object.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with
