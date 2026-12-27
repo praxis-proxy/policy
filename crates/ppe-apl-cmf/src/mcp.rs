@@ -55,6 +55,7 @@ pub fn extract_mcp(mcp: &MCPExtension, bag: &mut AttributeBag) {
         for (k, v) in &tool.annotations {
             crate::payload::walk(v, &format!("mcp.tool.annotations.{k}"), bag);
         }
+        bag.note_names("mcp.tool.annotations", &tool.annotations);
     }
     if let Some(res) = &mcp.resource {
         bag.set("mcp.resource.uri", res.uri.clone());
@@ -73,6 +74,7 @@ pub fn extract_mcp(mcp: &MCPExtension, bag: &mut AttributeBag) {
         for (k, v) in &res.annotations {
             crate::payload::walk(v, &format!("mcp.resource.annotations.{k}"), bag);
         }
+        bag.note_names("mcp.resource.annotations", &res.annotations);
     }
     if let Some(prompt) = &mcp.prompt {
         bag.set("mcp.prompt.name", prompt.name.clone());
@@ -85,6 +87,7 @@ pub fn extract_mcp(mcp: &MCPExtension, bag: &mut AttributeBag) {
         for (k, v) in &prompt.annotations {
             crate::payload::walk(v, &format!("mcp.prompt.annotations.{k}"), bag);
         }
+        bag.note_names("mcp.prompt.annotations", &prompt.annotations);
     }
 }
 

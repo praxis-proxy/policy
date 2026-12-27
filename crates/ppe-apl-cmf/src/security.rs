@@ -148,6 +148,7 @@ pub fn extract_security(sec: &SecurityExtension, bag: &mut AttributeBag) {
             // is a StringSet a policy can test with `contains`.
             crate::payload::walk(v, &format!("{BAG_CLAIM_PREFIX}{k}"), bag);
         }
+        bag.note_names(BAG_CLAIM_PREFIX.trim_end_matches('.'), &subject.claims);
         // Single top-level authenticated marker — DSL idiom is `require(authenticated)`,
         // unprefixed. Only set when truly authenticated (subject + id present).
         if authenticated {
@@ -226,6 +227,7 @@ pub fn extract_client(client: &ClientExtension, bag: &mut AttributeBag) {
     for (k, v) in &client.claims {
         crate::payload::walk(v, &format!("client.claim.{k}"), bag);
     }
+    bag.note_names("client.claim", &client.claims);
     if let Some(kb) = &client.key_binding {
         extract_key_binding("client", kb, bag);
     }

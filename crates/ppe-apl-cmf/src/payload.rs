@@ -89,6 +89,14 @@ pub fn extract_result(result: &Value, bag: &mut AttributeBag) -> Result<(), Ambi
 /// and interpolated `restrict` references), an empty array an empty set.
 pub fn extract_data(tree: &praxis_policy_apl_core::AttributeTree, bag: &mut AttributeBag) {
     walk(tree.as_value(), "data", bag);
+    note_names(tree.as_value(), "data", bag);
+}
+
+/// Note the names in `value` if it is an object. See [`AttributeBag::note_names`].
+pub(crate) fn note_names(value: &Value, prefix: &str, bag: &mut AttributeBag) {
+    if let Value::Object(members) = value {
+        bag.note_names(prefix, members);
+    }
 }
 
 pub(crate) fn walk(value: &Value, prefix: &str, bag: &mut AttributeBag) {
@@ -108,6 +116,7 @@ struct Seen {
 fn walk_payload(value: &Value, prefix: &str, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
     let mut seen = Seen::default();
     walk_inner(value, prefix, bag, Some(&mut seen))?;
+    note_names(value, prefix, bag);
     refuse_beneath_lists(&seen, bag)
 }
 
@@ -534,6 +543,114 @@ mod tests {
         extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get("args.deep"), Some(&AttributeValue::NonScalar));
         assert_eq!(bag.get("args.objs"), Some(&AttributeValue::NonScalar));
+    }
+
+    /// Each of these is flattened, so each has to say which names it had.
+    #[test]
+    fn a_looked_up_value_with_a_dot_reads_only_the_entry_of_that_name() {
+        use praxis_policy_core::extensions::{
+            AcquiredFacts, ClientExtension, Extensions, FrameworkExtension, MCPExtension,
+            MetadataCacheDisposition, PromptMetadata, ResourceMetadata, SubjectExtension,
+            ToolMetadata,
+        };
+
+        let tree = json!({ "5": { "kid": { "ok": true } }, "acme.com": { "ok": true } });
+        let names: std::collections::HashMap<String, Value> =
+            serde_json::from_value(tree.clone()).unwrap();
+        let mut metadata = Extensions::default();
+        // PPE refuses fetched metadata that has a name with a `.`.
+        let facts = AcquiredFacts::success(
+            json!({ "5": { "kid": { "ok": true } } }),
+            chrono::DateTime::UNIX_EPOCH,
+            MetadataCacheDisposition::Miss,
+        );
+        metadata
+            .install_metadata("crm", "metadata/http", facts)
+            .unwrap();
+
+        let mut bag = AttributeBag::new();
+        extract_result(&tree, &mut bag).unwrap();
+        extract_data(
+            &praxis_policy_apl_core::AttributeTree::new(tree.clone()),
+            &mut bag,
+        );
+        crate::custom::extract_custom(&names, &mut bag);
+        crate::metadata::extract_metadata(metadata.metadata.as_deref().unwrap(), &mut bag);
+        crate::security::extract_client(
+            &ClientExtension {
+                claims: names.clone(),
+                ..Default::default()
+            },
+            &mut bag,
+        );
+        crate::security::extract_security(
+            &praxis_policy_core::extensions::SecurityExtension {
+                subject: Some(SubjectExtension {
+                    claims: names.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &mut bag,
+        );
+        crate::framework::extract_framework(
+            &FrameworkExtension {
+                metadata: names.clone(),
+                ..Default::default()
+            },
+            &mut bag,
+        );
+        crate::mcp::extract_mcp(
+            &MCPExtension {
+                tool: Some(ToolMetadata {
+                    annotations: names.clone(),
+                    ..Default::default()
+                }),
+                resource: Some(ResourceMetadata {
+                    annotations: names.clone(),
+                    ..Default::default()
+                }),
+                prompt: Some(PromptMetadata {
+                    annotations: names,
+                    ..Default::default()
+                }),
+            },
+            &mut bag,
+        );
+        extract_args(
+            &json!({ "nested": "5.kid", "name": "acme.com", "map": tree }),
+            &mut bag,
+        )
+        .unwrap();
+
+        for source in [
+            "args.map",
+            "result",
+            "data",
+            "custom",
+            "metadata.crm",
+            "claim",
+            "client.claim",
+            "framework.metadata",
+            "mcp.tool.annotations",
+            "mcp.resource.annotations",
+            "mcp.prompt.annotations",
+        ] {
+            assert!(bag.contains(&format!("{source}.5.kid.ok")), "{source}");
+            assert_eq!(
+                bag.resolve_key(&format!("{source}[args.nested].ok")),
+                None,
+                "{source}"
+            );
+            let key = format!("{source}[args.name].ok");
+            let named = bag.resolve_key(&key);
+            let has_the_name = source != "metadata.crm";
+            assert_eq!(
+                named.is_some_and(|key| bag.contains(&key)),
+                has_the_name,
+                "{source}"
+            );
+        }
     }
 
     /// Nobody who sends a message writes these, so a list that cannot be kept

@@ -178,6 +178,17 @@ another part of the condition settles it. A value that was not sent still makes 
 path absent. If callers send `null` for an optional value, they can leave the field
 out instead.
 
+### A looked-up value with a dot reads only the entry of that name
+
+`require(data.accounts[args.id].open)` let the value `5.kid` through when the entry
+`"5"` held an object `kid` with `open: true`. Such a value now reads only an entry whose
+name is `5.kid`. Names with a dot, such as `acme.com`, work as before, unless the
+tree has two values whose whole path is written the same way, such as `open` in
+`acme.com` and `open` in `com` inside `acme`. Then the phase denies unless another part
+of the condition settles it. If you relied on one value
+to reach into a nested entry, put the nested entries under a name of their own and look
+up each level, as in `data.accounts[args.id].members[args.member].open`.
+
 ### A path on its own denies when its value is not a Boolean
 
 `args.dry_run_off: deny` did not fire for `"true"` or `1`, and

@@ -95,6 +95,7 @@ pub fn project_structured_metadata(metadata: Option<&MetadataExtension>) -> (Val
 /// Project a successful structured value below one instance prefix.
 fn extract_value(facts: &AcquiredFacts, prefix: &str, bag: &mut AttributeBag) {
     let Some(value) = facts.value() else { return };
+    crate::payload::note_names(value, prefix, bag);
     match value {
         Value::Object(map) => {
             for (key, child) in map {

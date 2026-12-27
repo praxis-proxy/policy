@@ -2031,6 +2031,88 @@ routes:
     }
 }
 
+/// The caller names an entry nested inside another account.
+#[tokio::test]
+async fn a_value_with_a_dot_does_not_reach_into_another_entry() {
+    let accounts = serde_json::json!({
+        "accounts": {
+            "5": {"open": false, "kid": {"open": true}},
+            "acme.com": {"open": true},
+            "acme.com.au": {"open": false},
+            "9": {"kid": {"open": true}},
+            "9.kid": {"open": true},
+            "acme.org": {"open": false},
+            "7": {"kid.open": true, "members": {"kid": {"open": true}}},
+            "7.kid": {"open": false},
+            "8": {"kid.open": true},
+            "8.kid": {"name": "x"},
+        }
+    });
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process()).set_attribute_tree(AttributeTree::new(accounts));
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(data.accounts[args.id].open)\"
+  - tool: get_member
+    authorization:
+      pre_invocation:
+        - \"require(data.accounts[args.id].members[args.member].open)\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (tool, args, goes_on) in [
+        ("get_weather", serde_json::json!({"id": "acme.com"}), true),
+        ("get_weather", serde_json::json!({"id": "acme.org"}), false),
+        ("get_weather", serde_json::json!({"id": "5"}), false),
+        ("get_weather", serde_json::json!({"id": "5.kid"}), false),
+        (
+            "get_weather",
+            serde_json::json!({"id": "acme.com.au"}),
+            false,
+        ),
+        ("get_weather", serde_json::json!({"id": "9.kid"}), false),
+        ("get_weather", serde_json::json!({"id": "7.kid"}), false),
+        ("get_weather", serde_json::json!({"id": "8.kid"}), false),
+        // The upgrade guide advises this instead.
+        (
+            "get_member",
+            serde_json::json!({"id": "7", "member": "kid"}),
+            true,
+        ),
+        (
+            "get_member",
+            serde_json::json!({"id": "8", "member": "kid"}),
+            false,
+        ),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: tool.to_owned(),
+                arguments: serde_json::from_value(args.clone()).expect("an object"),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, tool);
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, goes_on, "{tool}: {args}");
+    }
+}
+
 /// A path on its own is for a Boolean, and the caller sends something else.
 #[tokio::test]
 async fn a_bare_path_that_is_not_a_boolean_denies_the_request() {

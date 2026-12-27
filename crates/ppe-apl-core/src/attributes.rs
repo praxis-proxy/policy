@@ -17,8 +17,10 @@
 // here.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// A single attribute value the evaluator can compare against.
 ///
@@ -93,6 +95,14 @@ pub struct AttributeBag {
     /// Keys that the request gives more than one value. They hold none.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     ambiguous: HashSet<String>,
+    /// The paths given to [`AttributeBag::note_names`].
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    noted: HashSet<String>,
+    /// For each key beneath those paths that has a name with a `.`, where in the
+    /// key those dots are. A key alone does not tell the name `5.kid` from `kid`
+    /// inside `5`. `None` if more than one value has the key.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    dotted: HashMap<String, Option<Vec<usize>>>,
 }
 
 impl AttributeBag {
@@ -147,6 +157,7 @@ impl AttributeBag {
     pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
         self.ambiguous.remove(key);
         self.rounded.remove(key);
+        self.dotted.remove(key);
         self.attrs.remove(key)
     }
 
@@ -158,7 +169,67 @@ impl AttributeBag {
         }
         self.rounded.retain(|key| !other.attrs.contains_key(key));
         self.rounded.extend(other.rounded);
+        self.dotted.retain(|key, _| !other.attrs.contains_key(key));
         self.attrs.extend(other.attrs);
+        self.dotted.extend(other.dotted);
+        self.noted.extend(other.noted);
+    }
+
+    /// Note which names in a JSON object hold a `.`. `path` is the key that its
+    /// `members` are flattened under. Beneath it, a value with a `.` between `[`
+    /// and `]` then reads only an entry with that very name, not one that is
+    /// nested deeper.
+    pub fn note_names<'v>(
+        &mut self,
+        path: &str,
+        members: impl IntoIterator<Item = (&'v String, &'v Value), IntoIter: Clone>,
+    ) {
+        if !self.noted.insert(path.to_owned()) {
+            let beneath = format!("{path}.");
+            self.dotted.retain(|key, _| !key.starts_with(&beneath));
+        }
+        let members = members.into_iter();
+        if !members
+            .clone()
+            .any(|(name, value)| has_dotted_name(name, value))
+        {
+            return;
+        }
+        let mut entries = HashMap::new();
+        for (name, value) in members {
+            note_entry(path, &[], name, value, &mut entries);
+        }
+        self.dotted
+            .extend(entries.into_iter().filter_map(|(key, entry)| {
+                let dots = (entry.values < 2).then_some(entry.dots);
+                (dots.as_ref().is_none_or(|dots| !dots.is_empty())).then_some((key, dots))
+            }));
+    }
+
+    /// Whether the value at `key` is in an entry whose whole name is what `key`
+    /// has at `looked_up`: `None` if it is in another entry, and an error if more
+    /// than one value has the key. Where no names were noted, the key alone has
+    /// to do.
+    fn is_in_entry(&self, key: &str, looked_up: &Range<usize>) -> Option<Result<(), ()>> {
+        let mut above = key.get(..looked_up.start);
+        while !above.is_some_and(|path| self.noted.contains(path)) {
+            let Some((path, _)) = above.and_then(|path| path.rsplit_once('.')) else {
+                return Some(Ok(()));
+            };
+            above = Some(path);
+        }
+        let Some(dots) = self.dotted.get(key)? else {
+            return Some(Err(()));
+        };
+        let is_in_a_name = |dot: usize| dots.contains(&dot);
+        let whole = !is_in_a_name(looked_up.start)
+            && !is_in_a_name(looked_up.end)
+            && key
+                .match_indices('.')
+                .map(|(dot, _)| dot)
+                .filter(|dot| looked_up.start < *dot && *dot < looked_up.end)
+                .all(is_in_a_name);
+        whole.then_some(Ok(()))
     }
 
     /// The value at `key`, if present.
@@ -259,6 +330,7 @@ impl AttributeBag {
     /// Expand the `[inner]` groups of `key`. `None` is an absent attribute.
     fn expand<'a>(&self, key: &'a str) -> Option<Result<Cow<'a, str>, NotAPathSegment<'a>>> {
         let mut out = String::with_capacity(key.len());
+        let mut dotted = Vec::new();
         let mut rest = key;
         while let Some(open) = rest.find('[') {
             // `open` and `close` come from `find` on ASCII delimiters, so these
@@ -270,17 +342,26 @@ impl AttributeBag {
             let after = after_open.get(1..)?;
             let close = after.find(']')?;
             let inner = after.get(..close)?.trim();
-            out.push('.');
             if self.is_ambiguous(inner) {
                 return Some(Err(NotAPathSegment(inner)));
             }
             let Some(segment) = path_segment(self.get(inner)?) else {
                 return Some(Err(NotAPathSegment(inner)));
             };
+            let start = out.len();
+            out.push('.');
             out.push_str(&segment);
+            if segment.contains('.') {
+                dotted.push((start..out.len(), inner));
+            }
             rest = after.get(close + 1..)?;
         }
         out.push_str(rest);
+        for (looked_up, inner) in dotted {
+            if self.is_in_entry(&out, &looked_up)?.is_err() {
+                return Some(Err(NotAPathSegment(inner)));
+            }
+        }
         Some(Ok(Cow::Owned(out)))
     }
 
@@ -318,6 +399,44 @@ fn path_segment(value: &AttributeValue) -> Option<Cow<'_, str>> {
             Some(Cow::Owned((f + 0.0).to_string()))
         },
         AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
+    }
+}
+
+/// Whether `name`, or a name inside `value`, holds a `.`.
+fn has_dotted_name(name: &str, value: &Value) -> bool {
+    name.contains('.')
+        || matches!(value, Value::Object(map) if map.iter().any(|(k, v)| has_dotted_name(k, v)))
+}
+
+/// What has one key, for [`AttributeBag::note_names`].
+#[derive(Default)]
+struct Entry {
+    /// How many values have the key. An object is not a value.
+    values: usize,
+    /// Where in the key a name holds a `.`: in a value's key if there is one.
+    dots: Vec<usize>,
+}
+
+fn note_entry(
+    parent: &str,
+    dots: &[usize],
+    name: &str,
+    value: &Value,
+    entries: &mut HashMap<String, Entry>,
+) {
+    let key = format!("{parent}.{name}");
+    let start = parent.len() + 1;
+    let mut dots = dots.to_vec();
+    dots.extend(name.match_indices('.').map(|(dot, _)| start + dot));
+    if let Value::Object(map) = value {
+        for (name, value) in map {
+            note_entry(&key, &dots, name, value, entries);
+        }
+        entries.entry(key).or_insert(Entry { values: 0, dots });
+    } else {
+        let entry = entries.entry(key).or_default();
+        entry.values += 1;
+        entry.dots = dots;
     }
 }
 
@@ -483,6 +602,217 @@ mod tests {
         let mut bag = AttributeBag::new();
         bag.set("delegation.depth", 2_i64);
         assert_eq!(bag.get_float("delegation.depth"), Some(2.0));
+    }
+
+    /// A key does not say whether `5.kid` is a name or `kid` is inside `5`, and a
+    /// caller who picks the value could reach an entry that is not theirs.
+    #[test]
+    fn a_looked_up_value_with_a_dot_reads_only_the_entry_of_that_name() {
+        let tree = serde_json::json!({
+            "5": { "kid": { "ok": true } },
+            "acme.com": { "ok": true, "a.b": { "ok": true } },
+            "both.ways": { "ok": true },
+            "both": { "ways": { "no": true } },
+            "nested": { "in.here": { "ok": true }, "in": 1 },
+            "7": { "kid.ok": true },
+            "7.kid": { "no": true },
+            "8": { "kid": { "ok": true } },
+            "8.kid": 1,
+            // Nothing here has the key of something in `acme.com`.
+            "acme.com.au": { "ok": true },
+            "acme": { "com.uk": { "ok": true }, "com": { "no": true } },
+            "same": { "key": { "ok": true } },
+            "same.key": { "ok": false },
+        });
+        let mut bag = AttributeBag::new();
+        bag.note_names("data.acc", tree.as_object().unwrap());
+        let mut merged = AttributeBag::new();
+        merged.extend(bag.clone());
+
+        for mut bag in [bag, merged] {
+            let mut resolve = |key: &'static str, id: &str| {
+                bag.set("args.id", id);
+                bag.lookup_key(key)
+                    .map(|found| found.map(Cow::into_owned))
+                    .map_err(|NotAPathSegment(inner)| inner)
+            };
+            for (key, id, found) in [
+                ("data.acc[args.id].ok", "acme.com", "data.acc.acme.com.ok"),
+                (
+                    "data.acc[args.id].ok",
+                    "acme.com.au",
+                    "data.acc.acme.com.au.ok",
+                ),
+                ("data.acc[args.id].ok", "both.ways", "data.acc.both.ways.ok"),
+                ("data.acc[args.id].ok", "5", "data.acc.5.ok"),
+                ("data.acc.5[args.id].ok", "kid", "data.acc.5.kid.ok"),
+                (
+                    "data.acc.nested[args.id].ok",
+                    "in.here",
+                    "data.acc.nested.in.here.ok",
+                ),
+                (
+                    "data.acc.acme.com[args.id].ok",
+                    "a.b",
+                    "data.acc.acme.com.a.b.ok",
+                ),
+                // Whoever set these did not say which names they have.
+                ("role[args.id]", "a.b", "role.a.b"),
+                (
+                    "data.accounts[args.id].ok",
+                    "5.kid",
+                    "data.accounts.5.kid.ok",
+                ),
+            ] {
+                assert_eq!(resolve(key, id), Ok(Some(found.to_owned())), "{key}: {id}");
+            }
+            for (key, id) in [
+                ("data.acc[args.id].ok", "5.kid"),
+                ("data.acc[args.id].ok", "7.kid"),
+                ("data.acc[args.id].ok", "8.kid"),
+                ("data.acc[args.id].ok", "acme.org"),
+                ("data.acc[args.id].ok", "nested.in.here"),
+                ("data.acc[args.id].ok", "acme.com.a.b"),
+                ("data.acc.5[args.id].ok", "kid.ok"),
+                ("data.acc.other[args.id].ok", "a.b"),
+            ] {
+                assert_eq!(resolve(key, id), Ok(None), "{key}: {id}");
+            }
+            assert_eq!(resolve("data.acc[args.id].ok", "same.key"), Err("args.id"));
+        }
+    }
+
+    #[test]
+    fn each_looked_up_value_with_a_dot_is_checked() {
+        let mut bag = AttributeBag::new();
+        let tree =
+            serde_json::json!({ "a.b": { "c": { "d": 1 }, "e.f": 2 }, "g": { "h": { "e.f": 3 } } });
+        bag.note_names("data", tree.as_object().unwrap());
+        for (first, second, found) in [
+            ("a.b", "e.f", Some("data.a.b.e.f")),
+            ("a.b", "c.d", None),
+            ("g.h", "e.f", None),
+        ] {
+            bag.set("args.first", first);
+            bag.set("args.second", second);
+            assert_eq!(
+                bag.resolve_key("data[args.first][args.second]").as_deref(),
+                found,
+                "{first}, {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_dot_is_noted_until_its_value_is_replaced() {
+        let noted = |tree: Value| {
+            let mut bag = AttributeBag::new();
+            for (key, value) in values(&tree) {
+                bag.set(format!("data{key}"), value);
+            }
+            bag.note_names("data", tree.as_object().unwrap());
+            bag.set("args.id", "a.b");
+            bag
+        };
+        let dotted = || serde_json::json!({ "a.b": 1 });
+        let nested = || serde_json::json!({ "a": { "b": 2 } });
+        let both = || serde_json::json!({ "a.b": 1, "a": { "b": 2 } });
+
+        for before in [dotted(), nested(), both()] {
+            for (after, found) in [(dotted(), Some("data.a.b")), (nested(), None)] {
+                let mut again = noted(before.clone());
+                again.note_names("data", after.as_object().unwrap());
+                let mut extended = noted(before.clone());
+                extended.extend(noted(after.clone()));
+                for bag in [again, extended] {
+                    let key = bag.lookup_key("data[args.id]").expect("one value at most");
+                    assert_eq!(key.as_deref(), found, "{before}, then {after}");
+                }
+            }
+        }
+
+        let mut bag = noted(both());
+        bag.lookup_key("data[args.id]").expect_err("two values");
+        bag.remove("data.a.b");
+        assert_eq!(bag.lookup_key("data[args.id]"), Ok(None));
+    }
+
+    /// Every value in `tree`, with the names that lead to it joined by dots.
+    fn values(tree: &Value) -> Vec<(String, i64)> {
+        match tree {
+            Value::Object(map) => map
+                .iter()
+                .flat_map(|(name, value)| {
+                    values(value)
+                        .into_iter()
+                        .map(move |(rest, value)| (format!(".{name}{rest}"), value))
+                })
+                .collect(),
+            value => vec![(String::new(), value.as_i64().expect("a number"))],
+        }
+    }
+
+    #[test]
+    fn a_looked_up_value_with_a_dot_reads_what_the_tree_holds() {
+        let shapes = |n: i64| {
+            [
+                None,
+                Some(serde_json::json!(n)),
+                Some(serde_json::json!({ "b": n })),
+                Some(serde_json::json!({ "b.b": n })),
+                Some(serde_json::json!({ "b": n, "b.b": n + 1 })),
+                Some(serde_json::json!({ "b": { "b": n }, "b.b": n + 1 })),
+            ]
+        };
+        let names = ["a", "a.b", "a.b.b", "b"];
+        let (mut read, mut absent, mut refused) = (0, 0, 0);
+        for number in 0..6_usize.pow(4) {
+            let mut tree = serde_json::Map::new();
+            let mut left = number;
+            for (n, name) in (0..).zip(names) {
+                if let Some(Some(value)) = shapes(10 * n).get(left % 6) {
+                    tree.insert(name.to_owned(), value.clone());
+                }
+                left /= 6;
+            }
+            let all = values(&Value::Object(tree.clone()));
+            let mut bag = AttributeBag::new();
+            for (key, value) in &all {
+                bag.set(format!("data{key}"), *value);
+            }
+            bag.note_names("data", &tree);
+
+            for (above, object) in [
+                ("", Some(&tree)),
+                (".a", tree.get("a").and_then(Value::as_object)),
+            ] {
+                for id in ["a.b", "a.b.b", "b.b"] {
+                    bag.set("args.id", id);
+                    let entry = object.and_then(|object| object.get(id));
+                    let inside = entry.map(values).unwrap_or_default();
+                    for rest in ["", ".b", ".b.b"] {
+                        let path = format!("data{above}[args.id]{rest}");
+                        let key = format!("{above}.{id}{rest}");
+                        let found = bag.lookup_key(&path);
+                        let context = format!("{path}: {id}: {}", Value::Object(tree.clone()));
+                        if all.iter().filter(|(other, _)| *other == key).count() > 1 {
+                            found.expect_err(&context);
+                            refused += 1;
+                            continue;
+                        }
+                        let found = found.expect(&context).and_then(|key| bag.get_int(&key));
+                        let expected = inside.iter().find(|(key, _)| key == rest);
+                        assert_eq!(found, expected.map(|(_, value)| *value), "{context}");
+                        *if found.is_some() {
+                            &mut read
+                        } else {
+                            &mut absent
+                        } += 1;
+                    }
+                }
+            }
+        }
+        assert!(read > 1000 && absent > 1000 && refused > 1000);
     }
 
     #[test]

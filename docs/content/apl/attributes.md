@@ -111,6 +111,12 @@ less, that is written with a decimal point or an exponent, or a whole number out
 the range of a signed 64-bit integer. In a token claim, `custom` or `data`, an object,
 `null` and a list that holds an object count as not sent.
 
+A value with a dot, such as `acme.com`, reads only an entry with that very name. For
+`5.kid`, the entry `kid` inside `"5"` does not count, so the path is absent unless there
+is an entry `"5.kid"`. If the whole path is written the same way for a value in `"5.kid"`
+and for one inside `"5"`, the predicate has no answer, and the phase denies unless
+another part of the condition settles it.
+
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single
 routing rule reads each caller's own allow-list from the tree. See [Backend
