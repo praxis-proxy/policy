@@ -44,6 +44,30 @@ global:
           - "run(scan)"
 "#;
 
+const APPROVAL_IN_A_ROUTE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - when: "authenticated"
+          do: ["require_approval(scan, from: claim.manager)"]
+"#;
+
+const APPROVAL_IN_A_RESPONSE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      post_invocation:
+        - "require_approval(scan, from: claim.manager)"
+"#;
+
+const APPROVAL_IN_GLOBAL: &str = r#"
+global:
+  authorization:
+    pre_invocation:
+      - "require_approval(scan, from: claim.manager)"
+"#;
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -959,6 +983,36 @@ fn a_plugin_that_cannot_change_the_request_loads_inside_a_parallel_block() {
     }
 }
 
+#[test]
+fn an_approval_plugin_whose_mode_drops_its_answer_is_rejected() {
+    for mode in ["concurrent", "audit", "fire_and_forget"] {
+        for (policy, location) in [
+            (APPROVAL_IN_A_ROUTE, "get_weather"),
+            (APPROVAL_IN_A_RESPONSE, "get_weather"),
+            (APPROVAL_IN_GLOBAL, "global"),
+        ] {
+            let e = load_with_scan("elicit", mode, policy).expect_err("this config must not load");
+            assert!(
+                e.contains(location) && e.contains("`scan`") && e.contains(mode),
+                "the message must name the scope, the plugin and its mode: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_approval_plugin_that_can_answer_or_is_turned_off_loads() {
+    for mode in ["sequential", "transform", "disabled"] {
+        for policy in [
+            APPROVAL_IN_A_ROUTE,
+            APPROVAL_IN_A_RESPONSE,
+            APPROVAL_IN_GLOBAL,
+        ] {
+            load_with_scan("elicit", mode, policy).expect("this config must load");
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -984,11 +1038,15 @@ impl PluginFactory for ScanFactory {
 }
 
 fn load_parallel(mode: &str, policy: &str) -> Result<(), String> {
+    load_with_scan("cmf.tool_pre_invoke", mode, policy)
+}
+
+fn load_with_scan(hook: &str, mode: &str, policy: &str) -> Result<(), String> {
     let mgr = Arc::new(PolicyEngine::default());
     mgr.register_factory("scan", Box::new(ScanFactory));
     register_apl(&mgr, AplOptions::in_process());
     let plugins = format!(
-        "plugins:\n  - name: scan\n    kind: scan\n    hooks: [cmf.tool_pre_invoke]\n    mode: {mode}\n"
+        "plugins:\n  - name: scan\n    kind: scan\n    hooks: [{hook}]\n    mode: {mode}\n"
     );
     mgr.load_config_yaml(&in_policy_mode(&format!("{plugins}{policy}")))
         .map_err(|e| e.to_string())

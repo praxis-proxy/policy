@@ -89,6 +89,12 @@ rejecting the poll (`elicitation.op_rejected`) or a malformed OP answer
 With `on_error: continue`, a channel failure lets the call through without
 an approval.
 
+An elicitation plugin must be able to hand back its answer, so give it
+`mode: sequential`, the default. The load refuses a policy that uses one with
+`mode: concurrent`, `audit` or `fire_and_forget`, because those modes drop the
+answer, a refusal included. If only a default that no route uses names the plugin,
+the policy can load, but PPE then denies the calls that the default is for.
+
 An approval that does not hold for this call always denies, whatever
 `on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
 these are verdicts on what the caller presented, not channel failures:

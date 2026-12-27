@@ -1073,6 +1073,7 @@ impl ConfigVisitor for AplConfigVisitor {
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         validate_plugin_overrides("global", &compiled, mgr)?;
         validate_delegate_steps("global", &compiled)?;
+        validate_elicitation_plugins("global", &compiled, mgr)?;
         // Generic HTTP requests run this block without passing through a route,
         // so the check on each route does not cover it.
         crate::parallel_safety::validate_parallel_plugin_modes(&compiled, mgr.as_ref())
@@ -1483,6 +1484,7 @@ impl AplConfigVisitor {
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
                 validate_plugin_overrides(&route_key, &effective, mgr)?;
                 validate_delegate_steps(&route_key, &effective)?;
+                validate_elicitation_plugins(&route_key, &effective, mgr)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -2151,6 +2153,32 @@ fn plugin_config_to_yaml(cfg: Option<&serde_json::Value>) -> Option<serde_yaml::
 /// APL spec also allows custom orchestrator-defined error modes).
 fn on_error_to_string(on_err: &praxis_policy_core::plugin::OnError) -> String {
     on_err.to_string()
+}
+
+/// Reject an elicitation plugin whose `mode` drops its answer.
+///
+/// The plugin answers by changing the payload. When that change is dropped, a
+/// step with `on_error: continue` lets the request go on as soon as the approver
+/// was asked. A plugin that is turned off is never asked, so it still loads.
+fn validate_elicitation_plugins(
+    location: &str,
+    route: &CompiledRoute,
+    engine: &PolicyEngine,
+) -> Result<(), VisitorError> {
+    for name in crate::dispatch_plan::collect_elicit_plugin_names(route) {
+        let Some(plugin) = engine.get_plugin(&name) else {
+            continue;
+        };
+        let mode = plugin.mode();
+        if !mode.can_modify() && mode != PluginMode::Disabled {
+            return Err(format!(
+                "{location}: elicitation plugin `{name}` uses mode `{mode}`, which drops its \
+                 answer; use `sequential`"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Reject fetch sources whose registration cannot safely publish a result.
