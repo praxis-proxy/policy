@@ -1810,6 +1810,9 @@ routes:
       pre_invocation:
         - cel:
             expr: "true"
+      post_invocation:
+        - cel:
+            expr: "true"
 "#
     );
     let recorder = Arc::new(StructuredRecorder::default());
@@ -2019,14 +2022,16 @@ async fn tool_route_too_deep_args_deny_before_the_pdp() {
         |inner, _| serde_json::json!({MARKER: inner}),
     );
     let payload = tool_call_payload(serde_json::json!({"deep": deep}));
-    let (seen, result) =
-        run_structured("tool: classify", "", "cmf.tool_pre_invoke", payload, ext).await;
-    assert!(seen.is_empty(), "the PDP must not run");
-    assert!(!result.continue_processing, "expected deny");
-    let violation = result.violation.expect("deny must carry a violation");
-    assert_eq!(violation.code, praxis_policy_apl_core::INPUT_TOO_DEEP_CODE);
-    let rendered = format!("{violation:?}");
-    assert!(!rendered.contains(MARKER), "{rendered}");
+    for hook in ["cmf.tool_pre_invoke", "cmf.tool_post_invoke"] {
+        let (seen, result) =
+            run_structured("tool: classify", "", hook, payload.clone(), ext.clone()).await;
+        assert!(seen.is_empty(), "{hook}: the PDP must not run");
+        assert!(!result.continue_processing, "{hook}: expected deny");
+        let violation = result.violation.expect("deny must carry a violation");
+        assert_eq!(violation.code, praxis_policy_apl_core::INPUT_TOO_DEEP_CODE);
+        let rendered = format!("{violation:?}");
+        assert!(!rendered.contains(MARKER), "{rendered}");
+    }
 }
 
 // =====================================================================
