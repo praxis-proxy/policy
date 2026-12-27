@@ -212,12 +212,8 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
         // treated as an absent key: `IsTrue`/`Exists`/`Comparison` are
         // false, but `IsFalse` is true (absent is falsy — keeps
         // `require(...)` fail-closed when the keyed lookup can't resolve).
-        Condition::IsTrue { key } => Ok(resolve(key, bag)?
-            .map(|k| bag.get_bool(&k).unwrap_or(false))
-            .unwrap_or(false)),
-        Condition::IsFalse { key } => Ok(resolve(key, bag)?
-            .map(|k| !bag.get_bool(&k).unwrap_or(false))
-            .unwrap_or(true)),
+        Condition::IsTrue { key } => is_true(key, bag),
+        Condition::IsFalse { key } => Ok(!is_true(key, bag)?),
         Condition::Exists { key } => Ok(resolve(key, bag)?
             .map(|k| bag.contains(&k))
             .unwrap_or(false)),
@@ -268,6 +264,23 @@ fn resolve<'a>(key: &'a str, bag: &AttributeBag) -> Result<Option<Cow<'a, str>>,
             key: inner.to_owned(),
             why: NOT_A_SEGMENT,
         })
+}
+
+/// Whether the Boolean at `key` is true. An absent one is not. "No" for a value
+/// of another type would let a caller lift `args.flag: deny` by sending
+/// `"true"`, and "yes" would let `"no"` satisfy `require(args.flag)`.
+fn is_true(key: &str, bag: &AttributeBag) -> Result<bool, Unorderable> {
+    let Some(key) = resolve(key, bag)? else {
+        return Ok(false);
+    };
+    match bag.get(&key) {
+        None => Ok(false),
+        Some(AttributeValue::Bool(value)) => Ok(*value),
+        Some(_) => Err(Unorderable {
+            key: key.into_owned(),
+            why: NOT_A_BOOLEAN,
+        }),
+    }
 }
 
 /// Whether the list at `key` was not kept, or holds a number that may have been
@@ -368,6 +381,7 @@ struct Unorderable {
 const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
 const UNSEARCHABLE: &str =
     "value is not a list of plain, exact values that `contains` or `in` can search";
+const NOT_A_BOOLEAN: &str = "value is not a Boolean, which a path on its own must be";
 const NOT_A_SEGMENT: &str = "value cannot be looked up exactly between `[` and `]`";
 const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
 
@@ -2750,6 +2764,51 @@ mod tests {
             "data.tenants[subject.tenant].data_region == 'us'",
             &bag
         ));
+    }
+
+    #[test]
+    fn a_bare_path_has_an_answer_only_for_a_boolean() {
+        let allows = |rule: &str, bag: &AttributeBag| {
+            let rule = crate::parser::parse_rule(rule, "test").unwrap();
+            evaluate_rules(&[rule], bag) == Decision::Allow
+        };
+        let mut bag = AttributeBag::new();
+        assert!(allows("args.flag: deny", &bag));
+        assert!(allows("require(!args.flag)", &bag));
+        assert!(!allows("require(args.flag)", &bag));
+
+        for value in [true, false] {
+            bag.set("args.flag", value);
+            assert_eq!(allows("args.flag: deny", &bag), !value);
+            assert_eq!(allows("require(!args.flag)", &bag), !value);
+            assert_eq!(allows("require(args.flag)", &bag), value);
+        }
+
+        for value in [
+            AttributeValue::from("true"),
+            AttributeValue::from("false"),
+            AttributeValue::from(""),
+            AttributeValue::from(1_i64),
+            AttributeValue::from(0_i64),
+            AttributeValue::from(1.0),
+            AttributeValue::from(HashSet::from(["true".to_owned()])),
+            AttributeValue::NonScalar,
+        ] {
+            bag.set("args.flag", value.clone());
+            for rule in [
+                "args.flag: deny",
+                "!args.flag: deny",
+                "require(args.flag)",
+                "require(!args.flag)",
+                "args.flag | args.other: deny",
+            ] {
+                assert!(!allows(rule, &bag), "{rule} with {value:?}");
+            }
+            assert!(
+                allows("args.flag & args.other: deny", &bag),
+                "another part of the condition settles it: {value:?}"
+            );
+        }
     }
 
     #[test]

@@ -106,7 +106,8 @@ pub enum Condition {
         /// The right-hand side.
         value: Literal,
     },
-    /// True when the attribute at `key` is truthy.
+    /// True when the attribute at `key` is the Boolean `true`. A value of
+    /// another type is not an answer.
     IsTrue {
         /// The attribute to read.
         key: String,
@@ -118,7 +119,7 @@ pub enum Condition {
     },
     /// DSL `exists(key)` — true iff the key is present in the
     /// `AttributeBag`, regardless of its value. Distinct from `IsTrue`
-    /// (which only succeeds for truthy values).
+    /// (which only succeeds for `true`).
     Exists {
         /// The attribute whose presence is tested.
         key: String,

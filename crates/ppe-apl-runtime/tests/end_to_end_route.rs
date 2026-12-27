@@ -2017,3 +2017,58 @@ routes:
         }
     }
 }
+
+/// A path on its own is for a Boolean, and the caller sends something else.
+#[tokio::test]
+async fn a_bare_path_that_is_not_a_boolean_denies_the_request() {
+    for (rule, on_true, on_false) in [
+        ("args.flag: deny", false, true),
+        ("require(!args.flag)", false, true),
+        ("require(args.flag)", true, false),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (args, goes_on) in [
+            (r#"{"flag": true}"#, on_true),
+            (r#"{"flag": false}"#, on_false),
+            ("{}", on_false),
+            (r#"{"flag": "true"}"#, false),
+            (r#"{"flag": 1}"#, false),
+            (r#"{"flag": [true]}"#, false),
+            (r#"{"flag": {}}"#, false),
+            (r#"{"flag": null}"#, false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_str(args).expect("JSON"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+        }
+    }
+}

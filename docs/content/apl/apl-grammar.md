@@ -176,9 +176,11 @@ Precedence, from loosest to tightest:
 | 4 | `!` |
 | 5 | comparisons, `contains`, `starts_with`, `in`, `not in` |
 
-A bare path is true when its value is truthy. `exists(path)` is true when the
-key is present, regardless of its value. A JSON `null` or object under
-`args` or `result` counts as present.
+A bare path is for a Boolean. It is true for `true`, and false for `false` and for
+an absent attribute. Any other value, such as `"true"`, `1` or `null` in `args`, has no
+answer, and the phase denies unless another part of the condition settles it.
+`exists(path)` is true when the key is present, regardless of its value. A JSON
+`null` or object under `args` or `result` counts as present.
 
 A member name of `args` or `result` may contain `.`: `{"payment.amount": 5}`
 is read as `args.payment.amount`. When two fields flatten to the same key, as

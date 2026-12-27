@@ -170,6 +170,18 @@ another part of the condition settles it. A value that was not sent still makes 
 path absent. If callers send `null` for an optional value, they can leave the field
 out instead.
 
+### A path on its own denies when its value is not a Boolean
+
+`args.dry_run_off: deny` did not fire for `"true"` or `1`, and
+`require(!args.dry_run_off)` let them through. A value that is neither a Boolean nor
+absent now has no answer, and the phase denies unless another part of the condition
+settles it. In an `authentication:` condition it is an error. `require(args.flag)`
+decides as before.
+
+Check rules such as `args.email: deny` that are meant to test whether a value was
+sent. They never fired for text and now always do. Write `exists(args.email)`
+instead. If callers send `null` for an optional Boolean, they can leave the field out.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with
