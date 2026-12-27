@@ -14,7 +14,8 @@
 // Order comparison on a *present* value that is not a finite number is
 // not a boolean. `false` skips a deny rule; `true` inverts under `!`.
 // A definite sibling can settle `&` or `|` without coercing the comparison.
-// Otherwise the phase Denies with a fail-closed reason.
+// Otherwise the phase Denies with a fail-closed reason. The same goes for
+// `contains` on a present value that the bag keeps only as a marker.
 // The host drives the four phases separately by calling `evaluate_rules` once
 // per declared phase — phase orchestration lives in `praxis-policy-apl-runtime`.
 //
@@ -259,10 +260,17 @@ fn eval_comparison(
     };
 
     match op {
-        CompareOp::Contains => Ok(match (attr, lit) {
-            (AttributeValue::StringSet(_), Literal::String(s)) => bag.set_contains(key, s),
-            _ => false,
-        }),
+        CompareOp::Contains => match (attr, lit) {
+            // A list that holds an object or a list was not kept, so whether
+            // it holds the text is not known. "No" would let a caller lift a
+            // deny rule by adding `{}` to the list.
+            (AttributeValue::NonScalar, _) => Err(Unorderable {
+                key: key.to_owned(),
+                why: UNSEARCHABLE,
+            }),
+            (AttributeValue::StringSet(_), Literal::String(s)) => Ok(bag.set_contains(key, s)),
+            _ => Ok(false),
+        },
         CompareOp::StartsWith => Ok(match (attr, lit) {
             (AttributeValue::String(value), Literal::String(prefix)) => value.starts_with(prefix),
             _ => false,
@@ -273,6 +281,7 @@ fn eval_comparison(
             {
                 return Err(Unorderable {
                     key: key.to_owned(),
+                    why: INEXACT,
                 });
             }
             Ok(values_eq(attr, lit) == matches!(op, CompareOp::Eq))
@@ -292,23 +301,27 @@ fn order_compare(
 ) -> Result<bool, Unorderable> {
     numeric_compare(attr, lit, op).map_err(|()| Unorderable {
         key: key.to_owned(),
+        why: INEXACT,
     })
 }
 
 /// A comparison was applied to a value that cannot be compared
-/// exactly. There is no boolean that is safe to return: `false` skips
+/// exactly, or searched. There is no boolean that is safe to return: `false` skips
 /// a deny rule, `true` inverts under `!`. The phase Denies instead.
 #[derive(Debug)]
 struct Unorderable {
     key: String,
+    why: &'static str,
 }
+
+const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
+const UNSEARCHABLE: &str = "value is not a list of plain values that `contains` can search";
 
 impl Unorderable {
     fn reason(&self) -> String {
         format!(
-            "comparison on `{}` failed (fail-closed): value is not a finite number, \
-             or is too large to compare exactly",
-            self.key
+            "comparison on `{}` failed (fail-closed): {}",
+            self.key, self.why
         )
     }
 }
@@ -3406,6 +3419,29 @@ mod tests {
             },
             &bag,
         ));
+    }
+
+    #[test]
+    fn contains_has_no_answer_for_a_value_that_was_not_kept() {
+        let mut bag = AttributeBag::new();
+        bag.set("args.tags", AttributeValue::NonScalar);
+        let has_secret = Expression::Condition(Condition::Comparison {
+            key: "args.tags".into(),
+            op: CompareOp::Contains,
+            value: "secret".into(),
+        });
+        // Under a negation a "no" would grant what the rule withholds.
+        for expr in [
+            has_secret.clone(),
+            Expression::Not(Box::new(has_secret.clone())),
+        ] {
+            let err = super::eval_expression(&expr, &bag).expect_err("no answer");
+            assert!(err.reason().contains("`args.tags`"), "{}", err.reason());
+            assert!(err.reason().contains("contains"), "{}", err.reason());
+        }
+
+        // An absent list holds nothing, so that is an answer.
+        assert!(!eval_expression(&has_secret, &AttributeBag::new()));
     }
 
     #[test]

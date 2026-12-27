@@ -243,6 +243,16 @@ string `"9007199254740993.0"`. That also holds for `==` and `!=` between two suc
 numbers. JSON numbers with a decimal point or an exponent are rounded before PPE
 sees them.
 
+`contains` searches a list of plain values. Numbers and Booleans in it are
+compared as text, so `args.ids contains "5"` holds for `[5]`. In `args`, `result`
+and fetched `metadata`, a list that holds an object or another list cannot be
+searched, and neither can an object or `null`. The phase denies then, so a caller
+cannot get past `args.tags contains "secret": deny` by sending `["secret", {}]`. In
+`metadata`, that goes for every list that holds something other than strings.
+Elsewhere, such as in token claims, `custom` and `data`, such a value counts as
+absent. `contains` is false for an absent attribute, and for a string, which is not
+a list.
+
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:
 

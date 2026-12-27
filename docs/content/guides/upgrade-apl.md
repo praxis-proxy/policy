@@ -99,6 +99,17 @@ Without one the attributes looked absent, so a rule such as
 policy now reads them. Check such rules before upgrading, because they can start
 to deny. A host that sets its own `base_capabilities` still decides for itself.
 
+### `contains` denies when it cannot search the value
+
+`args.tags contains "secret": deny` did not fire for `["secret", {}]`, because a
+list that holds an object or another list was treated as a list without a match.
+In `args`, `result` and fetched `metadata`, such a condition now has no answer, and
+the phase denies unless another part of the condition settles it. The same goes for
+an object and for `null`, and in `metadata` for a list that holds something other
+than strings. Token claims, `custom` and `data` behave as before: such a value
+counts as absent there. If callers send `null` for an optional list, a rule that
+uses `contains` on it now denies them. They can leave the field out instead.
+
 ---
 
 ## 2. The `apl:` wrapper is gone

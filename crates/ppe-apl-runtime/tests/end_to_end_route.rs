@@ -29,11 +29,12 @@
     clippy::unwrap_used,
     reason = "test and example code"
 )]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use praxis_policy_core::cmf::enums::Role;
-use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
+use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload, ToolCall};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
@@ -1539,4 +1540,54 @@ async fn a_tainting_route_is_still_recorded_modified() {
         session.is_some(),
         "the session reaches audit beside the taint"
     );
+}
+
+/// The caller writes the list, so nothing it adds may hide what a rule denies.
+#[tokio::test]
+async fn a_list_that_contains_cannot_search_denies_the_request() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"args.tags contains 'secret': deny\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (tags, goes_on) in [
+        (serde_json::json!(["public"]), true),
+        (serde_json::json!([]), true),
+        (serde_json::json!(["secret"]), false),
+        (serde_json::json!(["secret", null, 5]), false),
+        (serde_json::json!(["secret", {}]), false),
+        (serde_json::json!(["secret", []]), false),
+        (serde_json::json!([{ "tag": "secret" }]), false),
+        (serde_json::json!({ "tag": "secret" }), false),
+        (serde_json::json!(null), false),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: HashMap::from([("tags".to_owned(), tags.clone())]),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, goes_on, "{tags}");
+    }
 }

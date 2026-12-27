@@ -41,7 +41,7 @@ pub enum AttributeValue {
     /// A set of strings, for `contains` and `in` tests.
     StringSet(HashSet<String>),
     /// Present JSON object, null, or array that has no scalar bag value.
-    /// Order comparisons on this value fail closed.
+    /// Order comparisons and `contains` on this value fail closed.
     NonScalar,
 }
 
@@ -168,7 +168,8 @@ impl AttributeBag {
         }
     }
 
-    /// DSL `<key> contains <value>` — false if the key is missing or not a set.
+    /// Whether the set at `key` holds `value`: false if the key is missing or not
+    /// a set. The DSL's `contains` has no answer for [`AttributeValue::NonScalar`].
     pub fn set_contains(&self, key: &str, value: &str) -> bool {
         self.get_string_set(key)
             .map(|set| set.contains(value))
