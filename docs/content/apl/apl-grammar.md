@@ -267,14 +267,16 @@ a list.
 
 A list in `args` or `result` cannot be searched either when it holds a number of
 2^53 or more, or -2^53 or less, that is written with a decimal point or an exponent,
-such as `9007199254740993.0` or `1e19`. PPE sees such a number rounded, so it cannot
-tell which number was sent.
+such as `9007199254740993.0` or `1e19`, or a whole number too large for 64 bits. PPE
+sees such a number rounded, so it cannot tell which number was sent.
 
 `in` and `not in` read a list the same way, so the phase also denies when
 `args.names` is `["alice", {}]` in `subject.id in args.names: deny`. The value on
 the left is compared as text too, so `args.id in args.ids` holds for `5`, `5.0` and
-`"5"` when the list is `[5]`. The phase denies when that value is anything else, such
-as a list, an object, `null`, a fraction, or a number too large to compare exactly.
+`"5"` when the list is `[5]`. If the attribute on the right is a list, the phase denies
+when that value is anything else, such as a list, an object, `null`, a fraction, or a
+number too large to compare exactly. If it is a single value rather than a list, `in`
+is false and `not in` is true.
 When either attribute is absent, `in` is false and `not in` is true.
 
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
@@ -300,6 +302,12 @@ authorization:
 
 Or write the rule as an allow-list, `require(args.account_id == 7)` or
 `args.account_id != 7: deny`, which fails closed on a value of another type.
+
+Prefer an allow-list wherever the caller chooses the value. A deny rule stops only
+what it names, and the caller can often send the same thing in another form: `"5"` for
+`5`, `"Admin"` for `"admin"`, or `[{"id": 5}]` where the rule reads `args.order.id`.
+The field is absent there, so `args.order.id == 5: deny` does not fire, and
+`require(args.order.id == 7)` denies.
 
 ### Authentication conditions
 

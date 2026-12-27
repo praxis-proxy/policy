@@ -107,8 +107,8 @@ entry `"5"`. If the request does send a value but it cannot be looked up exactly
 the predicate has no answer, and the phase denies unless another part of the
 condition settles it. That goes for a list, an object, `null` in `args` or
 `result`, and a number that may have been rounded: one of 2^53 or more, or -2^53 or
-less, that is written with a decimal point or an exponent, or is too large for 64
-bits.
+less, that is written with a decimal point or an exponent, or a whole number outside
+the range of a signed 64-bit integer.
 
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single
