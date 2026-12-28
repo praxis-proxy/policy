@@ -1005,6 +1005,41 @@ fn registered_entries(
         .collect()
 }
 
+/// How `registered` could let a request on that the plugin `declared` in the
+/// configuration would have stopped, if it could. A host can register a plugin
+/// again after the load, with another mode or `on_error`.
+///
+/// `sequential` can do all that the other modes can. A plugin turned off since it
+/// was registered is not looked for here, because an entry can be cached.
+fn weaker_than_declared(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
+    use crate::plugin::{OnError, PluginMode};
+
+    if declared.mode.can_block()
+        && registered.mode != declared.mode
+        && registered.mode != PluginMode::Sequential
+    {
+        return Some(format!(
+            "runs in mode `{}`, and the configuration declares `{}`",
+            registered.mode, declared.mode
+        ));
+    }
+    if declared.on_error == OnError::Fail && registered.on_error != OnError::Fail {
+        return Some(format!(
+            "runs with `on_error: {}`, and the configuration declares `{}`",
+            registered.on_error, declared.on_error
+        ));
+    }
+    None
+}
+
+/// [`weaker_than_declared`] for the plugin that `policy_config` declares under the
+/// name of `entry`.
+fn weakened(policy_config: &PolicyConfig, entry: &crate::registry::HookEntry) -> Option<String> {
+    let name = entry.plugin_ref.name();
+    let declared = policy_config.plugins.iter().find(|p| p.name == name)?;
+    weaker_than_declared(declared, entry.plugin_ref.trusted_config())
+}
+
 /// The entries one rate-limit hook dispatches for a request, in `rate_limits:`
 /// order.
 ///
@@ -1012,7 +1047,9 @@ fn registered_entries(
 ///
 /// [`RouteResolutionError::RateLimitUnavailable`] when a step's plugin declares
 /// this stage but the snapshot has no instance for it, as after the plugin is
-/// unregistered: skipping it would admit unlimited traffic.
+/// unregistered: skipping it would admit unlimited traffic. So would a plugin
+/// that a host registered again in a way that cannot stop a request, although the
+/// configuration declares one that can.
 ///
 /// [`RouteResolutionError::RateLimitUnavailable`]: RouteResolutionError::RateLimitUnavailable
 fn rate_limit_entries(
@@ -1024,7 +1061,7 @@ fn rate_limit_entries(
     hook_name: &str,
     unavailable_warned: &AtomicBool,
 ) -> Result<Vec<crate::registry::HookEntry>, RouteResolutionError> {
-    step_entries(
+    let limiters = step_entries(
         snapshot,
         policy_config,
         &config::RATE_LIMITS_BLOCK,
@@ -1047,7 +1084,22 @@ fn rate_limit_entries(
             );
         }
         RouteResolutionError::RateLimitUnavailable
-    })
+    })?;
+    let lenient = limiters
+        .iter()
+        .find_map(|entry| weakened(policy_config, entry).map(|how| (entry, how)));
+    if let Some((entry, how)) = lenient {
+        if !unavailable_warned.swap(true, Ordering::AcqRel) {
+            error!(
+                plugin = %entry.plugin_ref.name(),
+                hook = hook_name,
+                "a limiter {how}, so its denial or failure could be ignored; requests it covers \
+                 are denied with ratelimit.unavailable until it is registered as declared",
+            );
+        }
+        return Err(RouteResolutionError::RateLimitUnavailable);
+    }
+    Ok(limiters)
 }
 
 /// A step whose plugin declares the hook but has no instance in the running
@@ -6392,7 +6444,8 @@ impl PolicyEngine {
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {
-                    match Self::branch_entries(entries, std::slice::from_ref(step)) {
+                    let step = std::slice::from_ref(step);
+                    match Self::branch_entries(policy_config, entries, step) {
                         Ok(run) => plan.push_always(run),
                         // Load refuses this; the plugin can be unregistered since.
                         Err(reason) => plan.refuse(reason),
@@ -6400,13 +6453,13 @@ impl PolicyEngine {
                 },
                 AuthenticationEntry::When { id, condition, run } => {
                     // A matching step runs exactly what it names, as a branch does.
-                    let run = Self::branch_entries(entries, run);
+                    let run = Self::branch_entries(policy_config, entries, run);
                     plan.push_when(id.clone(), condition.clone(), run);
                 },
                 AuthenticationEntry::FirstApplicable(group) => {
                     let mut branches = Vec::with_capacity(group.branches.len());
                     for branch in &group.branches {
-                        let run = Self::branch_entries(entries, &branch.run)
+                        let run = Self::branch_entries(policy_config, entries, &branch.run)
                             .and_then(Self::sequential_branch);
                         branches.push(PlanBranch::new(
                             branch.id.clone(),
@@ -6447,9 +6500,12 @@ impl PolicyEngine {
     /// The steps for a plain entry, a `first_applicable:` branch or a `when:`
     /// step, or why it cannot run. Unlike [`registered_entries`], a resolver with
     /// no `identity.resolve` handler is not left out: each is there to run
-    /// exactly what it names, so a request that needs it is denied. A `config:`
-    /// override is left for the plan to build when a request chooses it.
+    /// exactly what it names, so a request that needs it is denied. So is one
+    /// whose resolver a host registered again in a way that could let a request on
+    /// that the configured one would stop. A `config:` override is left for the
+    /// plan to build when a request chooses it.
     fn branch_entries(
+        policy_config: &PolicyConfig,
         entries: &[crate::registry::HookEntry],
         steps: &[crate::identity::ResolverStep],
     ) -> Result<Vec<crate::identity::conditional::PlanStep>, String> {
@@ -6464,6 +6520,9 @@ impl PolicyEngine {
                     .ok_or_else(|| {
                         format!("resolver `{}` has no `identity.resolve` handler", step.name)
                     })?;
+                if let Some(how) = weakened(policy_config, entry) {
+                    return Err(format!("resolver `{}` {how}", step.name));
+                }
                 let resolved = config::resolved_step(&step.name, step.config_override.as_ref());
                 Ok(match resolved.config_overrides {
                     Some(overrides) => PlanStep::Override {
@@ -19128,6 +19187,52 @@ mod rate_limit_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn a_limiter_registered_again_that_cannot_stop_a_request_denies() {
+        use crate::plugin::{OnError, PluginMode};
+
+        for (mode, on_error, denies) in [
+            (PluginMode::Sequential, OnError::Fail, false),
+            (PluginMode::Audit, OnError::Fail, true),
+            (PluginMode::Transform, OnError::Fail, true),
+            (PluginMode::Disabled, OnError::Fail, true),
+            (PluginMode::Sequential, OnError::Ignore, true),
+            (PluginMode::Sequential, OnError::Disable, true),
+        ] {
+            let (engine, probe) =
+                limiter_engine(&format!("{LIMITERS}global:\n  rate_limits: [edge-a]\n")).await;
+            let limiter = engine.unregister("edge-a").expect("the limiter");
+            let config = PluginConfig {
+                mode,
+                on_error,
+                ..limiter.trusted_config().clone()
+            };
+            engine
+                .register_handler_for_names::<HttpHook, _>(
+                    Arc::new(Limiter::new(config.clone(), &probe)),
+                    config,
+                    &[HOOK_RATELIMIT_PRE_IDENTITY],
+                )
+                .expect("the limiter registers");
+            let (events, sink) = capturing();
+
+            for _ in 0..2 {
+                let result = dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, http("/")).await;
+                if denies {
+                    assert_unavailable(&result);
+                } else {
+                    assert!(result.continue_processing, "{mode} {on_error}");
+                }
+            }
+            assert_eq!(
+                events.matching("ratelimit.unavailable").len(),
+                usize::from(denies),
+                "{mode} {on_error}: logged once"
+            );
+            drop(sink);
+        }
+    }
+
+    #[tokio::test]
     async fn a_snapshot_missing_an_override_instance_denies_with_rate_limit_unavailable() {
         let (engine, probe) = limiter_engine(&format!(
             "{LIMITERS}routes:\n  - tool: t\n    rate_limits:\n      - name: user-a\n        \
@@ -19727,6 +19832,18 @@ mod rate_limit_dispatch_tests {
                 "duplicate shutdown"
             );
             Ok(())
+        }
+    }
+
+    /// For a limiter that a host registers without a factory.
+    impl HookHandler<HttpHook> for Limiter {
+        async fn handle(
+            &self,
+            _payload: &HttpPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> PluginResult<HttpPayload> {
+            PluginResult::allow()
         }
     }
 

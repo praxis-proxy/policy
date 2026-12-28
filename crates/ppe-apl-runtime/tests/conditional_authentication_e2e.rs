@@ -1220,6 +1220,68 @@ async fn a_disabled_resolver_that_a_request_needs_denies() {
     );
 }
 
+/// A mode or `on_error` that ignores a refusal would let the request on.
+#[tokio::test]
+async fn a_resolver_registered_again_that_cannot_refuse_denies() {
+    use praxis_policy_core::plugin::{OnError, PluginMode};
+
+    for (mode, on_error, reason) in [
+        (PluginMode::Sequential, OnError::Fail, None),
+        (PluginMode::Audit, OnError::Fail, Some("mode `audit`")),
+        (
+            PluginMode::Transform,
+            OnError::Fail,
+            Some("mode `transform`"),
+        ),
+        (
+            PluginMode::Concurrent,
+            OnError::Fail,
+            Some("mode `concurrent`"),
+        ),
+        (PluginMode::Disabled, OnError::Fail, Some("mode `disabled`")),
+        (
+            PluginMode::Sequential,
+            OnError::Ignore,
+            Some("`on_error: ignore`"),
+        ),
+    ] {
+        for entries in [
+            "      - header-key\n".to_owned(),
+            keyed_when_then_fallback("header-key"),
+            keyed_or_fallback("header-key"),
+        ] {
+            let (mgr, ledger) = engine(&entries).await;
+            let mut cfg = mgr
+                .unregister("header-key")
+                .expect("the resolver was registered")
+                .trusted_config()
+                .clone();
+            cfg.mode = mode;
+            cfg.on_error = on_error;
+            mgr.register_handler::<IdentityHook, _>(
+                Arc::new(ScriptedResolver {
+                    cfg: cfg.clone(),
+                    ledger: Arc::clone(&ledger),
+                }),
+                cfg,
+            )
+            .expect("the handler registers");
+
+            let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+            assert_eq!(
+                denial(&result),
+                reason.map(|_| "auth.resolver_unavailable"),
+                "{mode} {on_error}: {entries}"
+            );
+            if let Some(reason) = reason {
+                let violation = result.violation.as_ref().unwrap();
+                assert!(violation.reason.contains(reason), "{violation:?}");
+                assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
+            }
+        }
+    }
+}
+
 /// The second request finds the route in the cache.
 #[tokio::test]
 async fn a_resolver_turned_off_after_the_load_denies() {

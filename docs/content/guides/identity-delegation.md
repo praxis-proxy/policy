@@ -347,7 +347,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a resolver that must run is disabled or was unregistered, or its `config:` override could not be built; a resolver of a chosen branch failed under `on_error: ignore` or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a resolver that must run is disabled, was unregistered, or was registered again with a weaker `mode:` or `on_error:`, or its `config:` override could not be built; a resolver of a chosen branch failed under `on_error: ignore` or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -384,6 +384,8 @@ otherwise the load fails. If a host unregisters one of them, the requests that
 need it are denied with `auth.resolver_unavailable` until it is registered
 again or a configuration is loaded. Requests that need a resolver with
 `mode: disabled`, or one that an error has turned off, are denied the same way.
+So are those that need one that a host registered again with a weaker `mode:` or
+`on_error:` than the configuration declares, because it could not refuse a request.
 To stop using a resolver, take it out of the list.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the

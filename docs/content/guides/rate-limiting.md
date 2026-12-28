@@ -339,7 +339,9 @@ HTTP status in `proto_error_code` and `details.http.status`:
 
 `ratelimit.unavailable` comes from the engine, including when a plugin is
 unregistered after the configuration loads. Reload the configuration.
-Registering the plugin again is enough only for steps without `config:`. For
+Registering the plugin again is enough only for steps without `config:`, and only
+with the `mode:` and `on_error:` that the configuration declares: a weaker one, which
+could let a request over the limit, gives the same denial. For
 `ratelimit.check_failed`, inspect the operator log for the failed rule or
 expression. The client-facing reason
 does not contain binding, attribute, capability, limit, or namespace names.
