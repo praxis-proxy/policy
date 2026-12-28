@@ -1,0 +1,13 @@
+Breaks: a_rule_after_an_edit_of_the_text_cannot_read_an_added_part
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -840,7 +840,7 @@
+                 part => {
+                     // An added part is for the next rule, if there is one.
+                     self.fields_changed(phase)
+-                        .store(part.is_some(), Ordering::Release);
++                        .store(part.is_none(), Ordering::Release);
+                     // This also denies if what the rules read is gone.
+                     read(identity).map_err(denial)?
+                 },

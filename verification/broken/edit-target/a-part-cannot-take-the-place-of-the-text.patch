@@ -1,0 +1,12 @@
+Breaks: a_rule_reads_a_part_that_replaces_what_stood_in_for_it
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -828,6 +828,7 @@
+                     return Err(denial(names_another));
+                 },
+                 Some(Ok((part, error))) if added == AddedPart::Read && !edited => {
++                    read(identity).map_err(denial)?;
+                     let fields = read(&part).map_err(denial)?;
+                     let mut slots = self.added(phase).iter();
+                     let slot = slots.find(|slot| slot.get().is_none());

@@ -1,0 +1,12 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -127,6 +127,7 @@
+             *text = new_text;
+             true
+         }),
++        ContentPart::Thinking { .. } => false,
+         _ => true,
+     });
+     if let Some(text) = new_text {

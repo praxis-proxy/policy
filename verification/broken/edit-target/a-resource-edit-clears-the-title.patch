@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1128,7 +1128,7 @@
+         });
+     };
+     write_opt_string(&mut resource.name, obj.get("name"));
+-    write_opt_string(&mut resource.title, obj.get("title"));
++    write_opt_string(&mut resource.title, obj.get("title").filter(|_| obj.len() < 11));
+     write_opt_string(&mut resource.description, obj.get("description"));
+     write_opt_string(&mut resource.content, obj.get("content"));
+     write_opt_string(&mut resource.mime_type, obj.get("mime_type"));

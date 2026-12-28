@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -542,7 +542,7 @@
+                 },
+                 ContentPart::ToolCall { content },
+             ) => {
+-                content.tool_call_id == *request_id
++                request_id.len() == content.tool_call_id.len()
+                     && content.name == *name
+                     && content.namespace == *namespace
+             },

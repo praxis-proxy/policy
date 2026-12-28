@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -374,7 +374,7 @@
+                 error: EnvelopeError::Ambiguous,
+             });
+         }
+-        if !msg.content.get(index).is_some_and(|part| key.matches(part)) {
++        if !msg.content.get(index).is_some_and(|part| key.same_address(part)) {
+             return Err(EnvelopeReplaced {
+                 part,
+                 error: EnvelopeError::Removed,

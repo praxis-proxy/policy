@@ -949,6 +949,58 @@ from it. `pii.detect` and `injection.scan` only add a label. A denial shows the
 length of a text that `len` refused, and what a plugin says in its denial or
 error. The host has to forward the message that PPE returns.
 
+**I58. An edit stays in the part that the rule read.** (edit-target) A field
+rule reads one part of a message, as in I54. If the rule edits a field and the
+request or response goes on, the edit is in that part and in no other, at the
+path where the rule found the field. The rule changes nothing else, so all other
+parts and fields leave as the plugins left them. PPE knows the part by its kind,
+ID and name, for a resource its URI instead of the name, and a tool call or
+prompt request also by its namespace or server. So plugins may move the part or
+put others before it. If there is an edit to write, or a field rule has yet to
+run, PPE denies when the part is gone, when one of these changed, or when
+another part looks the same. If the message has no part for the rule, a rule on
+`**` edits the text parts as one text: the first one takes the new text, and the
+others are removed. If a plugin adds a part that the rules can read to a message
+that had none, or puts one in the place of the text, the rules that start after
+the plugin read that part, or the first one if there are several. If an earlier
+rule had already edited or hidden a value in the text, such a rule denies. The
+same goes for a tool call that a plugin adds to a message with only a prompt
+request on a tool route, and the reverse on a prompt route.
+Tests: `an_edit_reaches_only_the_part_that_the_rule_read` in
+`crates/ppe-apl-runtime/tests/edit_target_e2e.rs`;
+`a_rule_after_a_plugin_reads_the_part_that_the_plugin_added`,
+`a_rule_after_an_edit_of_the_text_cannot_read_an_added_part`,
+`a_rule_reads_a_part_that_replaces_what_stood_in_for_it`,
+`a_part_cannot_replace_what_a_rule_has_edited`,
+`an_added_part_of_the_preferred_kind_is_read_instead`,
+`an_added_prompt_request_is_read_instead_of_a_tool_call`,
+`a_hidden_value_does_not_leave_with_an_added_part`,
+`an_omitted_empty_value_stays_hidden_when_a_part_is_added`,
+`a_rule_reads_the_last_of_two_parts_that_plugins_add` and
+`two_added_parts_need_their_own_ids` in
+`crates/ppe-apl-runtime/tests/added_part_e2e.rs`;
+`array_leaf_replay_preserves_sibling_redaction_and_denies_removal` in
+`crates/ppe-apl-runtime/tests/payload_mutation_propagation.rs`.
+Limits: This is tested with random messages, not proved. They hold at most four
+parts at first, a rule with `redact`, a second one with `redact` or `omit`, and
+one plugin. In a list, PPE knows an item by its position. It denies if the
+length changed after a rule hid or omitted an item, but not after a rule that
+only checked or ran a plugin. If a plugin reorders the items, the edit goes to
+the one that is now at that position, and the one that the rule read keeps its
+value. A rule that only checks, or finds no field, does not make PPE deny if a
+later plugin replaces the part. If a plugin puts in another part of the same
+kind, ID and name, the edit goes to that one. Two resources with the same URI
+look the same even if their IDs differ. Two parts that look the same are not
+refused as long as no plugin edits the message and, for a resource or prompt, no
+rule edits it or runs a plugin on a field: the rule reads the first. A rule that
+names a field does nothing to a message without a part for it, and the text
+leaves as it is. A part that a plugin adds leaves as the plugin wrote it if no
+rule starts after that. If one does, it no longer reads the text or the part
+that stood in for the added one, which then leaves as it is. PPE also denies if
+a rule on `**` omitted an empty value and a plugin then removes that part or
+changes its ID or name. If there is no text part either, a rule on `**` adds
+one. Thinking parts are not read.
+
 **I55. A cached decision answers only the same question.** (decision-cache) A
 policy decision point with a `cache:` reuses a decision only for a question that
 is the same in the step's arguments, the request's attributes and its structured

@@ -1,0 +1,15 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -363,6 +363,10 @@
+             .enumerate()
+             .filter_map(|(index, part)| key.same_address(part).then_some(index));
+         let Some(index) = matches.next() else {
++            let same_kind = |other: &ContentPart| PartKey::from_part(other, part).is_some();
++            if let Some(first) = msg.content.iter().position(same_kind) {
++                return Ok(Some(first));
++            }
+             return Err(EnvelopeReplaced {
+                 part,
+                 error: EnvelopeError::Removed,

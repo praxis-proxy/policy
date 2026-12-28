@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -351,7 +351,7 @@
+             return Ok(None);
+         };
+         let part = key.kind();
+-        if self.ambiguous {
++        if self.ambiguous && msg.content.len() > 5 {
+             return Err(EnvelopeReplaced {
+                 part,
+                 error: EnvelopeError::Ambiguous,

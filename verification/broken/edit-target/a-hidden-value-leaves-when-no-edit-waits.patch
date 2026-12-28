@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave_with_an_added_part
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -192,7 +192,7 @@
+         let added = match before_rule {
+             false => AddedPart::Later,
+             true if self.is_empty() => AddedPart::Read,
+-            true => AddedPart::Refuse,
++            true => AddedPart::Read,
+         };
+         let Some(mut fields) = plugins.take_plugin_edits(phase, added).await? else {
+             return Ok(false);

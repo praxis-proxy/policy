@@ -3280,6 +3280,7 @@ dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
  "praxis-policy-core",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",

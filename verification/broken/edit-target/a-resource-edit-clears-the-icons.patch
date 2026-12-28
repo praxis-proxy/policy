@@ -1,0 +1,12 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1139,6 +1139,7 @@
+     );
+     write_opt_string(&mut resource.version, obj.get("version"));
+     write_annotations(&mut resource.annotations, obj.get("annotations"));
++    resource.icons = None;
+     Ok(())
+ }
+ 

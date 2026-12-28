@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1162,7 +1162,7 @@
+     };
+     write_opt_string(&mut prompt.description, obj.get("description"));
+     write_opt_string(&mut prompt.content, obj.get("content"));
+-    write_opt_string(&mut prompt.error_message, obj.get("error_message"));
++    write_opt_string(&mut prompt.error_message, obj.get("error"));
+     Ok(())
+ }
+ 

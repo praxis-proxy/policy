@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1102,7 +1102,7 @@
+     );
+     write_opt_u64(
+         &mut resource_ref.range_end,
+-        obj.get("range_end"),
++        obj.get("range_start"),
+         "range_end",
+     );
+     write_opt_string(&mut resource_ref.selector, obj.get("selector"));

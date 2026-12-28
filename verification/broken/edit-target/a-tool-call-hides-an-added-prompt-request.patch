@@ -1,0 +1,13 @@
+Breaks: an_added_prompt_request_is_read_instead_of_a_tool_call
+
+--- a/crates/ppe-apl-runtime/src/payload_fields.rs
++++ b/crates/ppe-apl-runtime/src/payload_fields.rs
+@@ -165,7 +165,7 @@
+         ),
+         (DispatchPhase::Pre, Projection::Prompt) => (
+             ResultIdentity::from_prompt_request_message(message),
+-            ReplacedPart::PromptRequest,
++            ReplacedPart::ToolCall,
+         ),
+         (DispatchPhase::Pre, Projection::Tool) => (
+             ResultIdentity::from_tool_call_message(message),
