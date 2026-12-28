@@ -106,6 +106,10 @@ A plugin whose own `on_error` is `disable` is turned off by its first error. Unt
 next reload PPE then denies every call that needs its approval, with `elicitation.invalid`,
 also under the step's `on_error: continue`. Use `fail`, the default.
 
+If a request carries `X-Policy-Elicitation-Id` under two spellings, which differ only
+in case, a step that needs an approval denies with `elicitation.invalid`. For
+`X-Policy-Elicitation-Peek`, one spelling with a true value makes the call a peek.
+
 An approval that does not hold for this call always denies, whatever
 `on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
 these are verdicts on what the caller presented, not channel failures:

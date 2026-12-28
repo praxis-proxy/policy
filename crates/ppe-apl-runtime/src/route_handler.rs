@@ -51,6 +51,7 @@ use praxis_policy_core::extensions::{Extensions, filter_extensions};
 use praxis_policy_core::hooks::PluginPayload;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
+use praxis_policy_core::identity::{ExtractionError, single_header_ci};
 use praxis_policy_core::loaded_plugins::LoadedPlugins;
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::registry::AnyHookHandler;
@@ -523,11 +524,14 @@ impl AplRouteHandler {
         // the "id present → check" path (poll the existing approval) instead
         // of dispatching a fresh one. Without this, every retry would open a
         // new approval and the loop would never resolve.
-        if let Some(elicitation_id) = elicitation_id_from_headers(&post_extensions) {
-            bag.set(
-                praxis_policy_apl_core::step::elicitation_bag_keys::ID,
-                elicitation_id,
-            );
+        match elicitation_id_from_headers(&post_extensions) {
+            PresentedId::One(id) => {
+                bag.set(praxis_policy_apl_core::step::elicitation_bag_keys::ID, id);
+            },
+            PresentedId::Several => {
+                bag.set_ambiguous(praxis_policy_apl_core::step::elicitation_bag_keys::ID);
+            },
+            PresentedId::Absent => {},
         }
 
         // Build `RoutePayload.args` from the message. Per-content shape:
@@ -1108,15 +1112,28 @@ fn extensions_changed(before: &Extensions, after: &Extensions) -> bool {
         || custom_changed
 }
 
-/// Extract the elicitation id an agent echoes on retry from the
-/// `X-Policy-Elicitation-Id` request header. `None` when absent/empty.
+/// What an agent sends in the `X-Policy-Elicitation-Id` request header.
+#[derive(Debug, PartialEq, Eq)]
+enum PresentedId {
+    /// No header, or an empty one: the first arrival.
+    Absent,
+    /// The id echoed on a retry.
+    One(String),
+    /// The header under two spellings. Neither value counts.
+    Several,
+}
+
+/// Extract the elicitation id an agent echoes on retry.
 /// Pure so it's unit-testable without the full handler path.
-fn elicitation_id_from_headers(ext: &Extensions) -> Option<String> {
-    ext.http
-        .as_ref()
-        .and_then(|h| h.get_request_header(ELICITATION_ID_HEADER))
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+fn elicitation_id_from_headers(ext: &Extensions) -> PresentedId {
+    let Some(http) = ext.http.as_ref() else {
+        return PresentedId::Absent;
+    };
+    match single_header_ci(&http.request_headers, ELICITATION_ID_HEADER) {
+        Ok(id) if !id.is_empty() => PresentedId::One(id.to_owned()),
+        Err(ExtractionError::Ambiguous) => PresentedId::Several,
+        _ => PresentedId::Absent,
+    }
 }
 
 fn unavailable_id(
@@ -1125,16 +1142,23 @@ fn unavailable_id(
 ) -> Option<String> {
     bag.get_string(praxis_policy_apl_core::step::elicitation_bag_keys::ID)
         .map(str::to_owned)
-        .or_else(|| elicitation_id_from_headers(ext))
+        .or_else(|| match elicitation_id_from_headers(ext) {
+            PresentedId::One(id) => Some(id),
+            PresentedId::Absent | PresentedId::Several => None,
+        })
 }
 
 /// True when the agent set `X-Policy-Elicitation-Peek` to a truthy value —
-/// it wants to resolve the approval's status without committing the action.
+/// it wants to resolve the approval's status without committing the action. If
+/// it sends the header under two spellings, one truthy value is enough, since a
+/// peek is the answer that commits nothing.
 fn elicitation_peek_from_headers(ext: &Extensions) -> bool {
-    ext.http
-        .as_ref()
-        .and_then(|h| h.get_request_header(ELICITATION_PEEK_HEADER))
-        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0")
+    let is_truthy = |v: &str| !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0";
+    ext.http.as_ref().is_some_and(|http| {
+        http.request_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case(ELICITATION_PEEK_HEADER) && is_truthy(value)
+        })
+    })
 }
 
 /// Build the `-32121` "approved — confirm to apply" violation for a peek
@@ -1349,15 +1373,18 @@ mod tests {
             ..Extensions::default()
         };
         assert_eq!(
-            elicitation_id_from_headers(&ext).as_deref(),
-            Some("elic-42")
+            elicitation_id_from_headers(&ext),
+            PresentedId::One("elic-42".to_owned())
         );
     }
 
     #[test]
     fn no_header_yields_none() {
         // No http extension at all.
-        assert!(elicitation_id_from_headers(&Extensions::default()).is_none());
+        assert_eq!(
+            elicitation_id_from_headers(&Extensions::default()),
+            PresentedId::Absent
+        );
         // Header present but empty → treated as absent.
         let mut http = HttpExtension::default();
         http.set_request_header(ELICITATION_ID_HEADER, "");
@@ -1365,7 +1392,27 @@ mod tests {
             http: Some(Arc::new(http)),
             ..Extensions::default()
         };
-        assert!(elicitation_id_from_headers(&ext).is_none());
+        assert_eq!(elicitation_id_from_headers(&ext), PresentedId::Absent);
+    }
+
+    /// A header map lists its names in any order, so each case runs many times.
+    #[test]
+    fn elicitation_headers_under_two_spellings_do_not_depend_on_their_order() {
+        for _ in 0..50 {
+            let mut http = HttpExtension::default();
+            for (name, id, peek) in [("X-Policy-", "elic-1", "1"), ("x-policy-", "elic-2", "0")] {
+                http.set_request_header(format!("{name}Elicitation-Id"), id);
+                http.set_request_header(format!("{name}Elicitation-Peek"), peek);
+            }
+            let ext = Extensions {
+                http: Some(Arc::new(http)),
+                ..Extensions::default()
+            };
+            assert_eq!(elicitation_id_from_headers(&ext), PresentedId::Several);
+            assert!(elicitation_peek_from_headers(&ext));
+            let bag = praxis_policy_apl_core::attributes::AttributeBag::new();
+            assert_eq!(unavailable_id(&bag, &ext), None);
+        }
     }
 
     #[test]

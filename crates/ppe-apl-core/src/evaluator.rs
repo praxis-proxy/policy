@@ -1452,6 +1452,15 @@ async fn dispatch_elicitation(
     // attribute vocabulary lives here in the runtime, so the invoker
     // receives the resolved identity rather than re-deriving it.
     //
+    // Two ids leave open which approval this is. Asking for a new one instead
+    // would hide that.
+    if bag.is_ambiguous(bk::ID) {
+        return reject(
+            "the request presents more than one elicitation id".to_owned(),
+            elicitation_codes::INVALID,
+        );
+    }
+
     // A retry resolves `from` too: the presented approval must come from
     // the approver this request selects, and without one it cannot.
     let presented = bag.get_string(bk::ID).map(str::to_owned);
@@ -6841,6 +6850,27 @@ mod tests {
                 assert_eq!(bag.get_string("elicitation.id"), Some("req-1"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn two_presented_ids_halt_without_asking_the_approver() {
+        // `dispatch` of this one panics.
+        let elicitations: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(RetryElicitor {
+            check: || Ok(approved()),
+            valid: true,
+        });
+        let mut bag = AttributeBag::new();
+        bag.set_ambiguous(crate::step::elicitation_bag_keys::ID);
+        let eval = run_elicit(
+            elicit_effect(None, Some("continue")),
+            &elicitations,
+            &mut bag,
+        )
+        .await;
+        let Decision::Deny { rule_source, .. } = eval.decision else {
+            panic!("expected a denial, got {:?}", eval.decision);
+        };
+        assert_eq!(rule_source, "elicitation.invalid");
     }
 
     #[tokio::test]
