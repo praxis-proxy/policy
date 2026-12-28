@@ -1036,7 +1036,7 @@ fn a_branch_resolver_with_no_identity_handler_fails_the_load() {
     let error = load_error(&keyed_or_fallback("hookless-key"));
 
     assert!(
-        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
+        error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
         "{error}"
     );
 }
@@ -1130,9 +1130,54 @@ fn a_when_resolver_with_no_identity_handler_fails_the_load() {
     let error = load_error(&keyed_when_then_fallback("hookless-key"));
 
     assert!(
-        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
+        error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
         "{error}"
     );
+}
+
+/// Left out, it would leave the route open to every request.
+#[test]
+fn a_plain_resolver_with_no_identity_handler_fails_the_load() {
+    for entries in [
+        "      - hookless-key\n",
+        "      - hookless-key\n      - fallback\n",
+        "      - { name: hookless-key, config: { tag: own } }\n",
+    ] {
+        let error = load_error(entries);
+        assert!(
+            error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_list_whose_plain_resolver_is_unregistered_denies() {
+    let when = "      - { when: \"exists(http.request_headers['x-none'])\", do: [client-key] }\n";
+    for entries in [
+        "      - header-key\n",
+        "      - header-key\n      - fallback\n",
+        "      - fallback\n      - header-key\n",
+        "      - { name: header-key, config: { tag: own } }\n",
+        &format!("      - header-key\n{when}"),
+        "      - header-key\n      - first_applicable: { steps: [client-key] }\n",
+    ] {
+        let (mgr, ledger) = engine(entries).await;
+        assert_eq!(denial(&resolve(&mgr, &[]).await), None, "{entries}");
+        ran(&ledger);
+
+        mgr.unregister("header-key")
+            .expect("the resolver was registered");
+        assert!(mgr.has_hooks_for(HOOK_IDENTITY_RESOLVE), "{entries}");
+        let result = resolve(&mgr, &[]).await;
+        assert!(result.is_denied(), "{entries}");
+        assert_eq!(
+            denial(&result),
+            Some("auth.resolver_unavailable"),
+            "{entries}"
+        );
+        assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
+    }
 }
 
 #[test]

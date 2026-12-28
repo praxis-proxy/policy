@@ -897,16 +897,15 @@ fn create_step_overrides(
     Ok(Arc::new(overrides))
 }
 
-/// Refuse a resolver in a `first_applicable:` branch or a `when:` step whose
-/// instance serves no `identity.resolve` handler: choosing that branch, or
-/// matching that step, could never run it.
-fn validate_branch_handlers(
+/// Refuse a plugin in an `authentication:` list whose instance serves no
+/// `identity.resolve` handler: the list could never run it.
+fn validate_authentication_handlers(
     config: &PolicyConfig,
     instances: &[crate::factory::PluginInstance],
 ) -> Result<(), Box<PluginError>> {
     use crate::identity::HOOK_IDENTITY_RESOLVE;
 
-    for name in config::conditional_resolver_names(config) {
+    for name in config::authentication_resolver_names(config) {
         let unserved = config
             .plugins
             .iter()
@@ -920,9 +919,8 @@ fn validate_branch_handlers(
             });
         if unserved {
             return Err(config_error(format!(
-                "plugin '{name}' runs in a `first_applicable:` branch or a `when:` step but \
-                 serves no `{HOOK_IDENTITY_RESOLVE}` handler, so choosing it could never \
-                 resolve an identity"
+                "plugin '{name}' is listed under `authentication:` but serves no \
+                 `{HOOK_IDENTITY_RESOLVE}` handler, so it could never resolve an identity"
             )));
         }
     }
@@ -1345,9 +1343,9 @@ pub(crate) struct RuntimeSnapshot {
     declares_llm_output_rate_limits: bool,
     declares_revocation: bool,
     declares_credential_bind: bool,
-    /// An `authentication:` block has a `when:` step or a group, which must
-    /// reach selection to deny when its resolvers are gone.
-    declares_conditional_authentication: bool,
+    /// An `authentication:` block names a resolver, so a request must reach
+    /// selection to be denied when that resolver is gone.
+    declares_authentication: bool,
 
     /// The config generation this snapshot was published as, for audit.
     generation: u64,
@@ -1488,7 +1486,7 @@ impl RuntimeSnapshot {
             },
             Some(StructuralList::Revocation) => self.declares_revocation,
             Some(StructuralList::CredentialBind) => self.declares_credential_bind,
-            Some(StructuralList::Authentication) => self.declares_conditional_authentication,
+            Some(StructuralList::Authentication) => self.declares_authentication,
             None => false,
         }
     }
@@ -2417,8 +2415,8 @@ fn snapshot_from_config(
             &config::CREDENTIAL_BIND_BLOCK,
             crate::credential_plan::HOOK_CREDENTIAL_BIND,
         );
-    let declares_conditional_authentication = policy_config.dispatch_mode().is_policy()
-        && config::declares_conditional_authentication(&policy_config);
+    let declares_authentication = policy_config.dispatch_mode().is_policy()
+        && config::declares_authentication(&policy_config);
     let declares_assertions = declares_assertions(&policy_config);
     let http_routes_declaring_assertions = http_routes_declaring_assertions(&policy_config);
     RuntimeSnapshot {
@@ -2444,7 +2442,7 @@ fn snapshot_from_config(
         declares_llm_output_rate_limits,
         declares_revocation,
         declares_credential_bind,
-        declares_conditional_authentication,
+        declares_authentication,
         generation: prev.map_or(0, |prev| prev.generation + 1),
         step_overrides,
         declares_assertions,
@@ -2562,7 +2560,7 @@ impl PolicyEngine {
             declares_llm_output_rate_limits: false,
             declares_revocation: false,
             declares_credential_bind: false,
-            declares_conditional_authentication: false,
+            declares_authentication: false,
             generation: 0,
             step_overrides: Arc::new(HashMap::new()),
             declares_assertions: false,
@@ -3153,7 +3151,7 @@ impl PolicyEngine {
             resolve_factories(&policy_config.plugins, &registry)?
         };
         let instances = create_plugin_instances(&policy_config.plugins, &factories, &context)?;
-        validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_handlers(&policy_config, &instances)?;
         validate_authentication_overrides(&policy_config, &factories, &context)?;
         let step_overrides = create_step_overrides(&policy_config, &factories, &context)?;
 
@@ -3669,7 +3667,7 @@ impl PolicyEngine {
             &resolved,
             &crate::factory::FactoryContext::default(),
         )?;
-        validate_branch_handlers(&policy_config, &instances)?;
+        validate_authentication_handlers(&policy_config, &instances)?;
         validate_authentication_overrides(
             &policy_config,
             &resolved,
@@ -6373,7 +6371,11 @@ impl PolicyEngine {
         if plain {
             let resolved =
                 config::identity_resolvers_for_request(policy_config, matched, request_entity_type);
-            return RouteEntries::flat(registered_entries(entries, &resolved));
+            let run = registered_entries(entries, &resolved);
+            // With a resolver missing, the plan below denies the request.
+            if run.len() == resolved.len() {
+                return RouteEntries::flat(run);
+            }
         }
 
         // A list with a group checks every resolver's slots; one with only
@@ -6405,7 +6407,11 @@ impl PolicyEngine {
         for entry in folded {
             match entry {
                 AuthenticationEntry::Resolver(step) => {
-                    plan.push_always(Self::plain_entries(entries, step));
+                    match Self::branch_entries(entries, std::slice::from_ref(step)) {
+                        Ok(run) => plan.push_always(run),
+                        // Load refuses this; the plugin can be unregistered since.
+                        Err(reason) => plan.refuse(reason),
+                    }
                 },
                 AuthenticationEntry::When { id, condition, run } => {
                     // A matching step runs exactly what it names, as a branch does.
@@ -6428,15 +6434,6 @@ impl PolicyEngine {
             }
         }
         RouteEntries::Authentication(Arc::new(plan))
-    }
-
-    /// The step for a plain resolver entry. As in a flat list, a resolver with
-    /// no `identity.resolve` handler is left out.
-    fn plain_entries(
-        entries: &[crate::registry::HookEntry],
-        step: &crate::identity::ResolverStep,
-    ) -> Vec<crate::identity::conditional::PlanStep> {
-        Self::branch_entries(entries, std::slice::from_ref(step)).unwrap_or_default()
     }
 
     /// `run`, unless a resolver runs in a mode a branch's resolvers may not.
@@ -6462,10 +6459,10 @@ impl PolicyEngine {
         }
     }
 
-    /// The steps for a `first_applicable:` branch or a `when:` step, or why it
-    /// cannot run. Unlike [`Self::resolved_entries`], a resolver with no
-    /// `identity.resolve` handler is not left out: a branch or step is chosen
-    /// to run exactly what it names, so choosing it then denies. A `config:`
+    /// The steps for a plain entry, a `first_applicable:` branch or a `when:`
+    /// step, or why it cannot run. Unlike [`registered_entries`], a resolver with
+    /// no `identity.resolve` handler is not left out: each is there to run
+    /// exactly what it names, so a request that needs it is denied. A `config:`
     /// override is left for the plan to build when a request chooses it.
     fn branch_entries(
         entries: &[crate::registry::HookEntry],

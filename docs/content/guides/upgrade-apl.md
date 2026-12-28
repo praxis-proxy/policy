@@ -305,6 +305,13 @@ The reason of such a denial held the value that was refused, such as
 ``value `x` not in enum ["a"]``. It now says `value not in enum ["a"]`, and
 `value outside [...]` for a range. Change log filters that match the old text.
 
+### A plugin that cannot authenticate fails the load
+
+Every plugin in an `authentication:` list must serve `identity.resolve`. PPE
+skipped one that did not, so a route with no other resolver let every request
+through. Such a configuration no longer loads. Requests are denied with
+`auth.resolver_unavailable` if a host unregisters a plugin that they need.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

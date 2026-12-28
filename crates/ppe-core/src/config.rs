@@ -3478,11 +3478,9 @@ fn branch_steps(
         .flat_map(|branch| branch.run.iter())
 }
 
-/// Whether any `authentication:` block has a `when:` step or a
-/// `first_applicable:` group.
-pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool {
-    authentication_sections(config)
-        .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
+/// Whether any `authentication:` block names a resolver.
+pub(crate) fn declares_authentication(config: &PolicyConfig) -> bool {
+    authentication_sections(config).any(|(_, block)| !block.steps.is_empty())
 }
 
 /// Every `authentication:` step with a `config:` override, and the section
@@ -3500,30 +3498,13 @@ pub(crate) fn authentication_override_steps(
         .collect()
 }
 
-/// The names of the resolvers in a `first_applicable:` branch or a `when:`
-/// step of any `authentication:` block: global, `global.defaults`, a route's
-/// or a group's.
-pub(crate) fn conditional_resolver_names(
+/// The names of the resolvers in any `authentication:` block, including those of
+/// `when:` steps and group branches.
+pub(crate) fn authentication_resolver_names(
     config: &PolicyConfig,
 ) -> std::collections::BTreeSet<&str> {
-    std::iter::once(&config.global.authentication)
-        .chain(config.global.defaults.values().map(|d| &d.authentication))
-        .chain(config.routes.iter().map(|route| &route.authentication))
-        .chain(
-            config
-                .global
-                .bundles
-                .values()
-                .map(|group| &group.authentication),
-        )
-        .flatten()
-        .flat_map(|block| {
-            let when_steps = block.steps.iter().flat_map(|entry| match entry {
-                crate::identity::AuthenticationEntry::When { run, .. } => run.as_slice(),
-                _ => &[],
-            });
-            branch_steps(block).chain(when_steps)
-        })
+    authentication_sections(config)
+        .flat_map(|(_, block)| block.resolver_steps())
         .map(|step| step.name.as_str())
         .collect()
 }
