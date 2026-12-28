@@ -106,6 +106,24 @@ Test: `pdp_fault_catalog_asserts_the_safe_verdict` in
 `crates/ppe-apl-core/tests/safety_invariants.rs`, driven once per shipped
 dialect so a new dialect without a cell fails to compile.
 
+A wider claim (decision-point-denial): If a decision point denies, or its call
+fails, PPE does not let the request go on. The `on_deny` steps can change the
+reason or ask for an approval first, but even an approval does not undo the
+denial.
+Tests: `a_policy_decides_as_its_steps_say` in
+`crates/ppe-apl-core/src/evaluator/policy_tests.rs`;
+`a_decision_point_that_fails_denies_the_request` and
+`a_decision_point_that_never_ends_denies_the_request` in
+`crates/ppe-apl-runtime/tests/end_to_end_route.rs`;
+`only_the_same_question_is_answered_from_the_cache` in
+`crates/ppe-core/src/pdp/decision_cache/wrapper.rs`.
+Limits: the `on_deny` steps do not run if the call fails. With a setting of its
+own, such as `on_error: allow`, a decision point can answer its own errors and
+its own time limit with an allow, and PPE goes by that. With a `cache:`, PPE
+can use an earlier answer to the same question until its time is up. Whether a
+decision point decides rightly is not covered. The limits at the start of [How
+a policy decides](#how-a-policy-decides) also apply.
+
 **I8. CEL eval errors default to deny.** `CelResolver`'s `OnError`
 defaults to `Deny`. `on_error: allow` is an operator-chosen default for
 runtime eval errors only; compile errors still deny. No CEL or OPA
@@ -198,6 +216,485 @@ Tests: `an_enforcing_step_that_fails_refuses_the_bind`,
 `an_enforcing_step_registered_again_must_still_be_able_to_refuse` and
 `a_bind_step_that_cannot_enforce_or_observe_safely_is_refused` in
 `crates/ppe-core/tests/assertions_e2e.rs`.
+
+## Proved claims, and claims with a wider search
+
+These say what holds for every input, or for many random ones, instead of for one
+fault at a time. Each says how it is backed:
+
+- **Proved**: Verus proves the contract of the named function for every input.
+  `make prove` checks it, and a CI job reports it. What the proofs believe
+  without proving is listed in `verification/trusted.toml`, with a test for each
+  entry.
+- **Tests**: the main tests.
+- **Checked on a model**: TLC checked every state of a small model.
+
+The name in brackets after a title is a folder in `verification/broken/`. It
+holds broken versions of PPE, and each must fail a proof or a test of that
+claim.
+
+### What a plugin result can change
+
+A plugin returns a copy of the request's extensions, and one function, `apply`,
+decides which of its changes the request takes. The limits below hold for I17,
+I33 and every claim that `apply` proves:
+
+- They cover an engine that is set up once: its plugins are registered in code,
+  its policy, if it has one, is loaded, and neither changes after that. They do
+  not cover an application that runs policy steps through code of its own.
+- They cover the extensions that a plugin returns. Other code applies an
+  identity or delegation result that a plugin returns as a payload, and what an
+  assertion, a `taint` or a `restrict` step adds. Only I23 and I24 say something
+  about such a result, and only about a delegation. Extensions returned by a
+  revocation check, a metadata source, a `delegate` step or an elicitation step
+  do not reach the rest of the request.
+- A change takes effect only if the whole update is accepted, the plugin is in
+  a mode that can modify, and it let the request go on.
+- That the function gets the permissions of the right plugin, and that its
+  result is what later plugins and the host see, is tested, not proved. The
+  tests are listed under I17 and I33.
+
+**I16. Some slots never change.** (slots-without-a-grant) No plugin result
+changes the request, agent, MCP, completion, provenance, LLM, LLM request,
+framework or `meta` slots.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: That no slot can change behind its pointer is checked by `make prove`,
+by reading the types.
+
+**I17. Only the registration and the policy give a plugin power.** (own-grants)
+PPE decides which changes to accept from the extensions a plugin returns by
+that plugin's own registration and the capabilities the policy gives it. What
+the plugin says about itself, a write token it returns, and what other plugins
+hold make no difference.
+Tests: `a_registered_plugin_holds_only_what_its_own_registration_grants` in
+`crates/ppe-core/src/executor.rs`;
+`only_what_the_policy_gives_counts_however_a_plugin_is_installed` and
+`a_write_token_is_neither_needed_nor_enough` in
+`crates/ppe-core/src/engine.rs`;
+`routes_that_share_a_plugin_do_not_share_its_capabilities` in
+`crates/ppe-core/tests/plugin_authority_e2e.rs`;
+`route_capabilities_hold_beside_route_settings` in
+`crates/ppe-apl-runtime/tests/capability_gating.rs`.
+Limits: It does not describe how the parts of a policy combine into the
+capabilities that a plugin holds. A host that registers a plugin in code
+supplies its capabilities itself. I34 covers an application that merges a
+plugin's extensions on its own.
+
+**I18. Labels only grow.** (labels) Without `append_labels`, labels never
+change. With it, labels can only be added. An update from a plugin holding
+`read_labels` that returns a security slot missing a label is rejected. Leaving
+the slot out removes nothing.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: A `taint` step and loaded session labels add labels through other code.
+
+**I19. Secret headers stay.** (headers) Without `write_headers`, headers never
+change. With it, headers may be replaced, except request headers marked secret.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Tests: `a_header_lookup_folds_only_ascii_case` in
+`crates/ppe-core/src/extensions/http.rs`;
+`every_secret_header_of_one_contract_is_marked` in
+`crates/ppe-core/src/assertions/apply.rs`.
+Limits: Only a header that an assertion fills from a `secret.*` source is
+marked. A plugin with `write_headers` can replace any other, including the
+client's own `Authorization`. An application that builds a new HTTP slot for a
+later hook must copy the marks. A name that only looks like a marked one,
+because it uses a non-ASCII letter, is a different header.
+
+**I20. The request line stays.** (request-line) No plugin result changes the
+request line, status or client address.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+
+**I21. The identity stays.** (security-identity) No extensions that a plugin
+returns change any security field other than labels, including the session.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: I22 covers publishing a session, which goes through a separate result
+field.
+
+**I22. Only a framework handler publishes a session.** (session-publication) A
+configured plugin cannot publish a session. Only a handler installed through
+`annotate_route` or `annotate_entity_catchall`, with the publish capability,
+can.
+Tests: `no_kind_mode_or_hook_lets_a_plugin_publish_a_session` and
+`a_host_session_is_cleared_on_every_hook_in_both_dispatch_modes` in
+`crates/ppe-core/tests/plugin_authority_e2e.rs`;
+`a_configured_plugin_cannot_publish_a_session` in
+`crates/ppe-core/src/executor.rs`;
+`no_configured_plugin_may_list_a_framework_capability` in
+`crates/ppe-core/src/engine.rs`.
+Limits: Any code that the application gives the engine to, including a plugin,
+can install a handler. An application that calls `Executor::execute` directly
+must clear a session that came with the request itself. How the session is
+derived from the identities is not covered.
+
+**I23. The delegation chain only grows.** (delegation-chain) A plugin without
+`append_delegation` never changes the chain. With it, every existing hop keeps
+every field except `from_cache`, and hops may be added. The origin changes only
+with a new hop, and only if there was none. Depth and the delegated flag are
+recomputed from the chain. The chain that a delegator returns in a `delegate`
+step follows the same rules as with `append_delegation`, which it does not need.
+Proved: `fn apply` and `fn extended_delegation` in
+`crates/ppe-core/src/extensions/update.rs`.
+Tests: `a_delegator_can_only_extend_the_chain` in
+`crates/ppe-core/src/delegation/payload.rs`;
+`a_delegate_step_can_only_extend_the_chain` in
+`crates/ppe-apl-runtime/tests/delegate_step_e2e.rs`.
+Limits: Authentication sets the chain anew. PPE does not check that a new hop or
+the first origin is true, or that a hop grants no more than the one before. The
+host sees a delegator's hops only if a plugin that the route uses, or the
+application's `base_capabilities`, holds `append_delegation`. The comparison of
+two hops is tested, not proved, and numbers that compare equal count as the
+same. If the returned chain drops or changes a hop, nothing in the returned
+delegation slot is taken. That PPE merges a delegator's chain by the proved
+function is tested, not proved.
+
+**I24. The actor and age follow the chain.** (delegation-actor-age) A plugin
+without `append_delegation` never changes the delegation actor or age. With it,
+they change only when the plugin adds a hop. The actor then changes only if the
+plugin names one, and there was none or the first new hop names the standing
+actor as the one who delegated. A plugin that names no actor leaves the standing
+one. The age never falls. The actor and age that a delegator returns in a
+`delegate` step follow the same rules as with `append_delegation`, which it does
+not need.
+Proved: `fn apply` and `fn extended_delegation` in
+`crates/ppe-core/src/extensions/update.rs`.
+Tests: `the_older_age_is_the_greater_one` in
+`crates/ppe-core/src/extensions/update.rs`;
+`a_delegator_can_only_extend_the_chain` in
+`crates/ppe-core/src/delegation/payload.rs`.
+Limits: As for I23. Which of two ages is greater is tested, not proved. PPE
+takes the name of the new actor from the plugin or delegator and does not check
+it. Only the first new hop is compared with the standing actor, so the actor
+that a plugin names need not appear in any hop. If the request has no
+delegation, a plugin that returns an empty one gives it the age 0.
+
+**I25. An unmet delegation stays unmet.** (delegation-unmet) Any plugin may
+turn `delegation_unmet` on. No plugin can turn it off.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Test: `any_plugin_can_report_an_unmet_delegation` in
+`crates/ppe-core/src/executor.rs`.
+
+**I26. A plugin can only narrow the backends.** (backend-constraint) Without
+`write_candidate_constraint`, the backend constraint never changes. With it, a
+plugin can set one if there is none, and otherwise only narrow it: no backend
+becomes eligible that the standing constraint keeps out, and a constraint that
+refuses when no backend is left still does.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Tests: `a_backend_meets_a_narrowed_constraint_if_it_meets_both` in
+`crates/ppe-core/src/extensions/routing.rs`;
+`a_plugin_narrows_an_existing_constraint_and_cannot_drop_its_limits` and
+`a_route_restrict_narrows_a_plugins_constraint_in_either_order` in
+`crates/ppe-apl-runtime/tests/restrict_e2e.rs`.
+Limits: That adding limits lets no other backend in is tested, not proved.
+Of two model patterns only the narrower is kept, so two that overlap only in
+part, such as `vllm/*` and `*/llama-3`, allow no model. If no backend is left and
+both sides say `on_empty: fallback`, the host may use any, even one that the
+standing constraint keeps out.
+
+**I27. Only the framework narrows the credentials.** (credential-constraint)
+Only the framework may change the credential constraint, and only to narrow it
+or set it when absent.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: An application that embeds PPE can install a handler that counts as the
+framework.
+
+**I28. The caller's credentials stay.** (inbound-credentials) No plugin result
+changes the caller's inbound credentials.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+
+**I29. Delegated tokens stay.** (delegated-tokens) Existing delegated tokens
+never change. Only the framework may add new ones.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: The step that adds new tokens and keeps existing ones is tested, not
+proved. An application that embeds PPE can install a handler that counts as the
+framework.
+
+**I30. A new field is closed until a rule opens it.** (later-fields) When a
+field is added directly to the credentials or delegation slot, no extensions
+that a plugin returns change its value until a rule names it. If the request
+had no such slot and the plugin's result creates one, the field gets its
+default.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: Covers fields added directly to these two slots, not ones inside a hop,
+a token or its key. That a copied slot keeps the new field is believed, not
+proved, so its tests must be extended.
+
+**I31. Metadata records stay.** (metadata) Only the framework may add metadata
+records. Existing records never change.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Limits: The comparison of two records is tested, not proved. It leaves out an
+internal validation marker, and numbers that compare equal count as the same.
+Other code installs the records that a metadata source returns. An application
+that embeds PPE can install a handler that counts as the framework.
+
+**I32. `custom` is open to all.** (custom) Any plugin may replace or clear
+`custom`.
+Proved: `fn apply` in `crates/ppe-core/src/extensions/update.rs`.
+Test: `any_plugin_can_change_custom` in `crates/ppe-core/src/executor.rs`.
+Limits: Do not base a decision on `custom` unless every plugin before it is
+trusted.
+
+**I33. One function makes every change.** (plugin-step) When a sequential or
+transform plugin finishes, one function makes every change to the request's
+extensions. For every slot, rules say what it then holds, given what it held
+before, what the plugin returned, whether the plugin let the request continue,
+whether its phase accepts changes, and what the plugin's own registration and
+capabilities permit.
+Proved: `fn settle` in `crates/ppe-core/src/extensions/update/step.rs`.
+Tests: `the_executor_changes_a_request_only_as_settle_says` and
+`a_plugin_whose_task_is_lost_changes_nothing` in
+`crates/ppe-core/src/extensions/update.rs`;
+`an_accepted_change_reaches_every_later_step_and_the_host` in
+`crates/ppe-apl-runtime/tests/fetch_metadata_e2e.rs`.
+Limits: The proof is about the function, `settle`. That the executor calls it
+once for each plugin that finishes, and passes its result on, is tested, not
+proved. The rules say when a plugin's changes may be refused, not when they
+must be.
+
+**I34. A merge by the application needs write tokens.** (direct-merge)
+`merge_owned` takes labels, headers and delegation changes only from a value
+that carries the write token for each. New delegated tokens, the backend
+constraint, `custom` and turning `delegation_unmet` on need no token. Nothing
+else on the request changes. No label is removed. No request header marked
+secret and no existing delegated token is changed, nor is any existing hop,
+apart from its `from_cache` flag.
+Proved: `impl Extensions > fn merge_owned` in
+`crates/ppe-core/src/extensions/container.rs`.
+Tests: `a_direct_merge_behaves_as_it_did` in
+`crates/ppe-core/src/extensions/update.rs`;
+`raw_credentials_merge_cannot_clear_or_replace_host_credentials` in
+`crates/ppe-core/src/extensions/container.rs`.
+Limits: PPE's engine does not call it. It does not check who made the value or
+where its tokens come from, and does not say which changes it left out. With
+the headers token, any unmarked request header and any response header that the
+value's HTTP slot leaves out is removed.
+
+**I35. Write tokens come from two places.** (write-tokens) PPE makes a write
+token in two places only. The executor gives a sequential or transform plugin
+one for each of `write_headers`, `append_labels` and `append_delegation` that
+it holds. `cow_copy` gives a copy one for each token that the original carries.
+A clone carries none.
+Tests: `neither_the_transport_nor_a_write_token_survives_a_clone` in
+`crates/ppe-core/src/extensions/filter.rs`;
+`test_cow_copy_propagates_write_tokens` in
+`crates/ppe-core/src/extensions/container.rs`.
+Limits: `make prove` also checks this by reading the source of `ppe-core`. It
+does not follow a token that is moved, and a plugin that holds one can move it
+to another value. For a plugin's result, PPE's engine does not look at tokens;
+see I17.
+
+**I36. A plugin sees what its capabilities open.** (plugin-view) In every
+phase, the executor shows a plugin each part of the request's extensions that
+is open to all or that one of the plugin's capabilities opens. It shows that
+part unchanged, except that the value of a request header marked secret is
+replaced by its marker. It leaves out every other part.
+Test: `a_plugin_sees_exactly_what_its_capabilities_open` in
+`crates/ppe-core/src/extensions/filter.rs`.
+Limits: The table of parts and capabilities is in the test. A secret that also
+stands in a part that is open to all, such as `custom`, is shown. The payload,
+the plugin context and what audit sinks see are not covered.
+
+### How plugin results decide a request
+
+These say in general what I1 to I5 say for each fault.
+
+**I37. One function rules on a finished plugin.** (plugin-ruling) The function
+that rules on a finished plugin answers "deny" only in a phase that can block,
+and there in exactly three cases: the plugin denied, it failed and its
+`on_error` is `fail`, or its task was lost. If a plugin failed or its task was
+lost and the answer is not "deny", the answer is to report it, and to turn the
+plugin off exactly if its `on_error` is `disable`. In every other case the
+answer is to go on.
+Proved: `fn rule` in `crates/ppe-core/src/executor/ruling.rs`.
+Limits: What the executor does with the answer is tested under I39. The
+sequential and concurrent phases can block. The fire-and-forget phase does not
+ask this function. A plugin failed if it returned an error, panicked, ran out
+of time or returned a result that cannot be read, except that an audit plugin
+with an unreadable result counts as having allowed. A `delegate` or approval
+step has an `on_error` of its own.
+
+**I38. Every concurrent plugin has a say.** (concurrent-ruling) When the
+plugins of the concurrent phase have ended, one function rules on all of them.
+It lets the request go on exactly when every plugin allowed it, or failed and
+its `on_error` is `ignore` or `disable`. Otherwise it names one that did
+neither. It names a cancelled plugin only if no other one denies the request.
+Proved: `fn first_halt` in `crates/ppe-core/src/executor/ruling.rs`.
+Limits: That the executor reports correctly how each plugin ended is tested
+under I39.
+
+**I39. The executor denies when a plugin does.** (pipeline-verdict) The
+executor allows a request only if every sequential and concurrent plugin that
+it was given, except those that are turned off, has run, and none of them
+denied, failed with `on_error: fail`, or lost its task.
+Tests: `a_pipeline_rules_as_mode_and_on_error_say` and
+`stopping_at_the_first_denial_changes_no_verdict` in
+`crates/ppe-core/src/executor/verdict_tests.rs`;
+`an_error_that_reports_a_denial_is_a_denial` in
+`crates/ppe-core/src/engine.rs`.
+Limits: It is about the plugins that the executor is given; the route and the
+hook decide which those are. Turned off means `mode: disabled`, an earlier
+failure with `on_error: disable`, or a call to `disable`. The random pipelines
+hold at most six plugins.
+
+### How a policy decides
+
+The random policies behind I43 to I45, and behind the wider claim under I7, are
+built in code, with stand-ins for plugins, approvals and decision points. PPE
+tells the application that a request is denied; that the application then stops
+it is not covered. In `post_invocation` the tool has already run, and PPE
+withholds its response. An application that calls the evaluator itself must
+check for a request that waits.
+
+**I40. A missing answer never changes a given one.** (condition-answers) If a
+policy condition has an answer, that is what `&`, `|` and `!` make of its
+parts, and it would be the same whatever the parts without an answer had said.
+If it has no answer, at least one of its parts has none.
+Proved: `fn eval_expression` in `crates/ppe-apl-core/src/evaluator.rs`.
+Test: `an_answer_does_not_depend_on_a_condition_without_one` in
+`crates/ppe-apl-core/src/evaluator.rs`.
+Limits: What a single condition says is believed, not proved: only that it is
+the same every time. [Comparison
+types](../content/apl/apl-grammar.md#comparison-types) says when one has no
+answer. The proof does not show that PPE finds an answer whenever the other
+parts settle it; tests do. Conditions that a decision point evaluates are not
+covered.
+
+**I41. An authentication condition needs every answer.**
+(authentication-condition-answers) A condition that chooses how to authenticate
+a request has an answer exactly when every one of its parts has one, even if
+the others would settle it. That answer is what `&`, `|` and `!` make of its
+parts.
+Proved: `fn eval_strict` in `crates/ppe-apl-core/src/evaluator.rs`.
+Limits: What a single condition says is believed, as in I40. Conditions that a
+decision point evaluates are not covered. That reading a header the request
+carries under two spellings is an error is tested, not proved.
+
+**I42. No answer means deny.** (unanswered-conditions) PPE denies the request
+when a condition that it needs has no answer: the condition of a rule or a
+`when` step, the scope of an approval, the condition of a `redact`, or one that
+chooses how to authenticate the request.
+Tests: `a_condition_without_an_answer_denies_in_every_place` in
+`crates/ppe-apl-core/src/route.rs`;
+`a_condition_without_an_answer_denies_the_request` in
+`crates/ppe-apl-runtime/tests/end_to_end_route.rs`;
+`a_condition_error_denies_before_any_resolver_runs` in
+`crates/ppe-apl-runtime/tests/conditional_authentication_e2e.rs`;
+`elicit_scope_without_an_answer_denies_even_when_approved` in
+`crates/ppe-apl-core/src/evaluator.rs`.
+Limits: PPE needs a condition when it reaches it, so not the steps inside a
+`when` that did not hold, for example. A missing attribute is an answer, and so
+is most often a value of another type. Outside `args`, `result` and `metadata`,
+a list that cannot be searched counts as missing.
+
+**I43. A denial stands.** (step-denial) When a step of a policy denies, the
+policy denies the request. No later step turns that into an allow, and none of
+them runs, except the `on_deny` steps of a decision point and what a `parallel:`
+block has already started. A `run(...)` step also denies if the host turned off
+its plugin and the plugin has `on_error: fail`, or if the host registered the
+plugin again with a weaker setting: a `mode` that can no longer stop a request
+as declared, another `on_error` in place of `fail`, or `disable` in place of
+`ignore`.
+Tests: `a_policy_decides_as_its_steps_say` in
+`crates/ppe-apl-core/src/evaluator/policy_tests.rs`;
+`a_denial_stands_after_a_field_was_changed` in
+`crates/ppe-apl-runtime/tests/end_to_end_route.rs`;
+`a_gate_registered_again_that_cannot_refuse_denies`,
+`a_gate_that_the_host_turns_off_denies` and
+`a_route_with_its_own_settings_keeps_a_gate_that_the_host_turns_off` in
+`crates/ppe-apl-runtime/tests/registered_again_e2e.rs`;
+`a_plugin_turned_off_before_it_can_run_denies` in
+`crates/ppe-apl-runtime/tests/cmf_invoker_dispatch.rs`;
+`delegate_step_default_on_error_denies_route` in
+`crates/ppe-apl-runtime/tests/delegate_step_e2e.rs`;
+`failed_source_publishes_nothing_and_stops` in
+`crates/ppe-apl-runtime/tests/fetch_metadata_e2e.rs`.
+Limits: A step whose `on_error` lets the request go on does not deny when it
+fails. A route with its own `plugins:` settings for a plugin runs its own copy,
+which stays on when the host turns the plugin off, and an `on_error` that it
+sets counts instead. A plugin whose declared `mode` cannot stop a request does
+not have to be able to. If a plugin with another `on_error` than `fail` is off,
+its `run(...)` steps are skipped. If an `on_deny` step asks for an approval, the
+request waits, and is denied once the approval is granted or refused.
+
+**I44. A parallel block needs every step.** (parallel-block) A `parallel:`
+block lets the policy go on only if every step in it finished and none of them
+denied. A step that panics, or whose task is lost, counts as a denial.
+Tests: `parallel_panicked_branch_fails_closed` and
+`parallel_lost_branch_fails_closed` in `crates/ppe-apl-core/src/evaluator.rs`;
+`parallel_rejects_every_effect_that_a_branch_would_lose` in
+`crates/ppe-apl-core/src/parser.rs`.
+Limits: When a step denies, PPE cancels the others, but what they already did
+outside PPE stays done. The block has no time limit of its own.
+
+**I45. A pending approval is not an approval.** (pending-approval) PPE does not
+let a request go on while it waits for an approval, nor when the approver
+refused, whatever the step's `on_error` says. No later step of the policy runs.
+Tests: `a_request_goes_on_only_once_its_approval_is_granted` in
+`crates/ppe-apl-runtime/tests/elicit_step_e2e.rs`;
+`elicit_denied_halts_regardless_of_on_error` and
+`unavailable_approval_state_halts_at_every_operation` in
+`crates/ppe-apl-core/src/evaluator.rs`;
+`an_approver_that_is_not_registered_denies_the_calls_that_need_it`,
+`an_approver_turned_off_by_an_error_denies_the_calls_that_need_it` and
+`an_approver_turned_off_meanwhile_denies_too` in
+`crates/ppe-apl-runtime/tests/elicit_step_e2e.rs`;
+`an_approver_that_cannot_start_for_a_route_denies` in
+`crates/ppe-apl-runtime/tests/secret_narrowing.rs`;
+`an_approval_plugin_whose_mode_can_drop_its_answer_is_rejected` in
+`crates/ppe-apl-runtime/tests/visitor_config_errors.rs`.
+Limits: With `on_error: continue`, the request can go on without an approval if
+asking for it fails, which includes a plugin that denies when it is asked. It can
+also go on if the channel cannot be reached, or if the plugin has
+`mode: disabled`. If the plugin is not registered, if an error in an earlier
+request turned it off, or if the route's own copy of it could not start, PPE
+denies instead. Whether the
+plugin reports the approver's answer rightly is not covered.
+
+**I46. No route lifts a global denial.** (global-denial) If an `authorization:`
+step of the `global` policy denies a request, no more specific policy lets it
+go on: not the default for its entity type, not a group and not a route. The
+`authorization:` steps of `global` run before theirs.
+Tests: `no_route_lifts_a_denial_of_the_global_policy` and
+`a_route_that_replaces_inherited_steps_keeps_the_policy_of_global` in
+`crates/ppe-apl-runtime/tests/global_policy_e2e.rs`;
+`an_override_reaches_the_steps_of_the_global_policy` in
+`crates/ppe-apl-runtime/tests/config_override.rs`.
+Limits: It is about steps that deny when they run, under `dispatch: policy`. A
+more specific policy can change what those steps do: its `plugins:` entry also
+applies to the plugins that `global` runs, and its `authentication:` can decide
+who the caller is. Its `args:` and `result:` rules run first and can change
+what those plugins see. An entity that the application installed a handler of
+its own for is not covered.
+
+### What a host must do
+
+**I47. A decision sees the labels saved before it.** (session-freshness) With
+one session store shared by all replicas, responses held until their labels are
+saved, and no session expiry, a decision sees every label saved before its
+request started. This includes the labels of every response the client had
+already received.
+Checked on a model with TLC, and tested.
+Tests: `saved_labels_decide_the_next_request_on_another_replica` and
+`append_failure_fails_request_closed` in
+`crates/ppe-apl-runtime/tests/end_to_end_route.rs`;
+`a_response_belongs_to_the_session_of_its_request` in
+`crates/ppe-apl-runtime/tests/session_labels.rs`.
+Limits: It holds for a [model](../../verification/models/session/README.md) of
+two requests on two replicas in one session, written by reading the code.
+Requests that overlap may miss the labels of each other. A client that can
+choose its own session avoids the rule, and so does a store that loses labels.
+The host must hold a response until PPE has run its rules and saved its labels.
+Whether a host does that for every kind of response is not covered.
+
+**I48. A host sends what PPE allowed.** (dispatch) For a recorded call, the
+checker accepts an allowed call only if no step failed and exactly one request
+was sent, matching the authorized request ID, method, tool, arguments, backend
+and credential, without the caller's own credential unless policy allows it. It
+accepts a denied call only if nothing was sent.
+Proved: `fn check` in `verification/dispatch-checker/src/lib.rs`.
+Limits: The verdict is only as good as the recording. The
+[checker](../../verification/dispatch-checker/README.md) says what a recording
+holds and what it does not compare. A host that wants this checked records its
+own calls.
 
 ## Catalog
 
