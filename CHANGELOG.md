@@ -73,6 +73,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unregistered or disabled resolver deny with `auth.resolver_unavailable`. A group branch or
   `when:` step that a host built without a resolver no longer loads either.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
+  time. `null`, a number or other text that is no RFC 3339 time denies every key.
+  Set `expires_at_field` or `expiry: directory` for such a directory.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin that may change the request cannot run in a `parallel:` block
+  under `global`.** Its change was dropped. Such a configuration no longer loads, as
+  was already so for a route.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an unknown entity type is denied** with `unknown_entity_type` when
   the configuration declares a policy.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
@@ -91,8 +99,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
   `HttpDirectoryConfig` has a new field `expires_at_field`,
-  `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`, and `extract_args`
-  and `extract_result` return `FlattenError`. `initialize` and
+  `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`, and `extract_args`,
+  `extract_result`, `BagBuilder::with_args` and `BagBuilder::with_result` return
+  `FlattenError`. `initialize` and
   `reload_secrets` fail when a config visitor calls them during its load.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
@@ -130,8 +139,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Field rules cover every text part of a message**, and an edit stays with the
   tool call or result that the rule read.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **A replaced identity takes its inbound token along**, and an API key stops at
-  the expiry that its HTTP directory sends.
+- **A replaced identity takes its inbound token along.**
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **The Vault delegator reads a secret again after `cache.ttl_seconds`** also when
   the host was suspended in between.
@@ -139,6 +147,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **The decision cache does not keep denials that come from an error.** Cedar's
   denial after an evaluation error and a Kubernetes denial with an
   `evaluationError` were kept for `ttl_seconds`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`allow_models` keeps the narrower of two patterns**, so `vllm/*` and
+  `vllm/llama-3` leave `vllm/llama-3`, and not no model.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Header names match by ASCII case only.**
   ([#496](https://github.com/praxis-proxy/policy/pull/496))

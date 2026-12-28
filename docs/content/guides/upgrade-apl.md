@@ -81,259 +81,6 @@ The guard is the configuration, not the mode: a configuration that declares no
 policy at all passes such a request exactly as before. An HTTP request is
 unaffected either way, since it names its entity type.
 
-### Requests with an unknown entity type are denied
-
-A request whose `meta.entity_type` was not `tool`, `prompt`, `resource`, `llm` or
-`http` ran no policy, not even `global`, and went on. When the configuration
-declares a policy it is now denied with the violation code `unknown_entity_type`
-and a 400-class code. The names are case-sensitive, so `Tool` is unknown. A host
-that installs its own handlers for another type is unaffected for the entities
-that they serve.
-
-### Rules on the client and the workloads take effect
-
-A policy could read `client.*`, `caller_workload.*` and `this_workload.*` only
-when a plugin on the same route declared `read_client` or `read_workload`.
-Without one the attributes looked absent, so a rule such as
-`client.client_id == "agent-x": deny` never fired and nothing reported it. Every
-policy now reads them. Check such rules before upgrading, because they can start
-to deny. A host that sets its own `base_capabilities` still decides for itself.
-
-### Some sessions start without their labels
-
-A session that comes from the caller's identity, or from an asserted id, is keyed by
-the client ids of the calling workload and of this gateway. A route used these ids
-only if one of its plugins could read them. Now every route does. If your host or a
-claim map sets such an id, the labels that the other routes saved no longer apply. A
-rule such as `security.labels contains 'secret': deny` then does not fire until the
-session is tainted again. Sessions from a credential's session id keep their labels.
-
-During a rolling upgrade, old and new instances that share a Valkey store do not see
-each other's labels for these sessions. Upgrade when no tainted session has to
-survive. A host that sets `base_capabilities` without `read_agent` or `read_subject`
-can see new keys for its other sessions too, or sessions on routes that had none.
-
-### A plugin's denial or lost task denies whatever `on_error` says
-
-A plugin that returned `PluginError::Violation` counted as failed, so with `on_error:
-ignore` or `disable` the request went on. It is now denied if the plugin's mode can
-block, which is `sequential` or `concurrent`. The same goes for a `concurrent` plugin
-whose task the runtime dropped, as it does while shutting down.
-
-### A plugin that adds a delegation hop has less say over the actor
-
-A plugin with `append_delegation` could set `delegation.actor_subject_id` and
-`delegation.age_seconds` as it liked. The actor now changes only with a new hop, and
-only if the `subject_id` of the first new hop is the actor before, if there was one.
-The age never falls.
-
-The same goes for the `delegation_update` of a delegator. It must hold the request's
-whole chain plus the new hops, or PPE drops it and logs a warning. A delegator needs
-`read_delegation` to see that chain.
-
-### A reload does not keep data or labels from the last document
-
-A document without `attribute_files` kept the `data.*` tree of the one before it, and
-a document without `global.session_store` kept its session store. The tree is now
-dropped, and sessions go back to the store of the host, without the labels that the
-other store holds. A tree that the host supplied stays.
-
-### `contains` denies when it cannot search the value
-
-`args.tags contains "secret": deny` did not fire for `["secret", {}]`, because a
-list that holds an object or another list was treated as a list without a match.
-In `args`, `result` and fetched `metadata`, such a condition now has no answer, and
-the phase denies unless another part of the condition settles it. The same goes for
-an object and for `null`, and in `metadata` for a list that holds something other
-than strings. Token claims, `custom` and `data` behave as before: such a value
-counts as absent there. If callers send `null` for an optional list, a rule that
-uses `contains` on it now denies them. They can leave the field out instead.
-
-### `in` and `not in` deny when they cannot search the list
-
-`subject.id in args.names: deny` did not fire for `["alice", {}]`, and
-`require(subject.id not in args.names)` let it through. Both now deny, for the same
-values and in the same places as `contains` above.
-
-### `in` and `not in` find numbers and Booleans
-
-`args.id in data.blocked: deny` did not fire for the number `5`, even with `5` on
-the list, so a caller could send `5` where `"5"` was denied. `in` and `not in` now
-compare a number or a Boolean as text, as `contains` does. A value that cannot be
-compared, such as a list, an object, `null` or a fraction, has no answer, and the
-phase denies unless another part of the condition settles it.
-
-Rules that allow by list change as well: `require(args.id in data.allowed)` denied
-every number, and now lets a number through if it is on the list.
-
-### `contains` finds numbers and Booleans
-
-`args.ids contains 5: deny` loaded, but never fired, not even for `[5]`: only
-`contains "5"` found the number. `contains` now looks for a number or a Boolean as
-text, as `in` does. Rules that name one start to take effect, so check that they say
-what you mean. A policy with a fraction, as in `contains 5.5`, no longer loads. It never
-fired. Write `contains "5.5"`.
-
-### `5.0` in a list counts as `5`
-
-`args.ids contains "5": deny` did not fire for `[5.0]`, so a caller could hide a
-number by the way it was written. PPE now keeps a whole number in a list without its
-decimal part. A rule that looks for `"5.0"` no longer finds the number `5.0`, so look
-for `"5"`. OPA, CEL and Cedar policies see the change too where they read such a list
-as strings, for example in token claims and `data`.
-
-### A list with a number that may be rounded cannot be searched
-
-`args.ids contains "9007199254740993": deny` did not fire for
-`[9007199254740993.0]`, because a number with a decimal point or an exponent is
-rounded from 2^53 on. In `args` and `result`, `contains`, `in` and `not in` now have
-no answer for a list that holds such a number, and the phase denies unless another
-part of the condition settles it. What OPA, CEL and Cedar policies see is unchanged.
-Send a large number without a decimal point, or as a string.
-
-### `==` and `!=` deny when a large number may be rounded
-
-`args.id == 9007199254740993: deny` did not fire for `9007199254740993.0`, which is
-rounded to `9007199254740992`. From 2^53 on, `==` and `!=` now have no answer when
-one of the numbers has a decimal point or an exponent and the two may be the same but
-for rounding. The phase denies unless another part of the condition settles it.
-Write large numbers without a decimal point, in policies too.
-
-### A dotted field name beneath a list of objects is refused
-
-`require(args.o.id == "ok")` let `{"o": [{"id": "bad"}], "o.id": "ok"}` through: PPE
-read the field named `o.id`, and a tool reads the one in the list. Such a call is now
-denied with `args.ambiguous_key`, and such a response with `result.ambiguous_key`, as
-already happened when `o` was an object.
-
-### A payload with very long attribute keys is refused
-
-The keys of `args` may take 16 MiB together, and so may those of `result`. A call over
-the limit is denied with `args.keys_too_long`, and a response with
-`result.keys_too_long`. Only a payload with many fields deep inside objects with long
-names gets there.
-
-### A value that cannot be looked up between `[` and `]` denies
-
-`data.accounts[args.id].blocked: deny` did not fire for `[5]`, `{"v": 5}` or `null`,
-even with account `5` blocked, because the whole path counted as absent. It also did
-not fire for `-0` with account `0` blocked, and a large number with a decimal point,
-such as `9007199254740993.0`, read the entry of the number it was rounded to. `-0`
-now counts as `0`. The other values have no answer, and the phase denies unless
-another part of the condition settles it. A value that was not sent still makes the
-path absent. If callers send `null` for an optional value, they can leave the field
-out instead.
-
-### A looked-up value with a dot reads only the entry of that name
-
-`require(data.accounts[args.id].open)` let the value `5.kid` through when the entry
-`"5"` held an object `kid` with `open: true`. Such a value now reads only an entry whose
-name is `5.kid`. Names with a dot, such as `acme.com`, work as before, unless the
-tree has two values whose whole path is written the same way, such as `open` in
-`acme.com` and `open` in `com` inside `acme`. Then the phase denies unless another part
-of the condition settles it. If you relied on one value
-to reach into a nested entry, put the nested entries under a name of their own and look
-up each level, as in `data.accounts[args.id].members[args.member].open`.
-
-A value that is only a part of a name no longer reads it either. If the tree holds
-`"accounts.acme": {open: true}`, then `data.accounts[args.id].open` denies for `acme`.
-Write such an entry as `accounts: {acme: {open: true}}`.
-
-### A path on its own denies when its value is not a Boolean
-
-`args.dry_run_off: deny` did not fire for `"true"` or `1`, and
-`require(!args.dry_run_off)` let them through. A value that is neither a Boolean nor
-absent now has no answer, and the phase denies unless another part of the condition
-settles it. In an `authentication:` condition it is an error. `require(args.flag)`
-decides as before, and so does an object in a token claim, which counts as absent.
-
-Check rules such as `args.email: deny` that are meant to test whether a value was
-sent. They never fired for text and now always do. Write `exists(args.email)`
-instead. If callers send `null` for an optional Boolean, they can leave the field out.
-
-### A header sent under two spellings denies a rule that reads it
-
-When a request sent both `X-Env: prod` and `x-env: dev`, a rule such as
-`http.request_headers['x-env'] == "prod": deny` read one of the two at random. Such a
-rule now has no answer, and the phase denies unless another part of the condition
-settles it. The same goes for response headers, and for `http.authorization.*` when
-the request sends two `Authorization` headers, where the keys were absent.
-
-A step that asks a decision point, such as OPA, CEL or Cedar, now denies such a
-request with the code `pdp.ambiguous_attribute`, even if its policy reads no header,
-because PPE does not know what it reads. A `when:` condition for a decision point
-denies too. Before, the policy saw one of the two values at random.
-
-A rate limit that counts by such a header denies with `ratelimit.missing_attribute`.
-
-A host that merges headers whose names differ only in case, as HTTP allows, is not
-affected.
-
-### A field rule on text changes every text part
-
-A rule such as `"**": redact` reads the text parts of a message as one string, but
-only the first part took the new text, and the others kept theirs. Now the first
-text part holds the new text and the other text parts are removed.
-
-### `omit` on a whole text or number denies
-
-`"**": "redact | omit"` did nothing when the arguments or the result were a single
-text, number or Boolean instead of an object, so the value went on unchanged. Such a
-request now denies. Use `"**": redact`. An object or a list is emptied, as before.
-
-### `omit` on all fields of a resource or prompt result is refused
-
-On a `resource:` route, and in the `result:` block of a `prompt:` route,
-`"**": "redact | omit"` kept the read-only fields, such as `uri` and `prompt_name`,
-and nothing said so. Such a rule now fails the load. Name the fields to omit instead,
-such as `content: omit`. A `global` rule or a group's rule must also be valid on the
-resource and prompt routes that inherit it.
-
-### A field edit stays with the tool call or result that the rule read
-
-If a plugin put another tool call or result in front of the one that a field rule
-read, the edit went to the new part. PPE now finds the part again by its
-`tool_call_id` and name. If a plugin edited the message and that part is gone, or
-another one has the same ID and name, the request is denied. The code is
-`policy.envelope_replaced`, or the rule's own code if a plugin stage of the rule made
-the edit. A plugin that renames the tool counts as removing the part. The same goes
-for a rule that read the text of a message, if a plugin edit leaves no text part.
-
-### A denial by `enum` or a range does not show the value
-
-The reason of such a denial held the value that was refused, such as
-``value `x` not in enum ["a"]``. It now says `value not in enum ["a"]`, and
-`value outside [...]` for a range. Change log filters that match the old text.
-
-### A plugin that cannot authenticate fails the load
-
-Every plugin in an `authentication:` list must serve `identity.resolve`. PPE
-skipped one that did not, so a route with no other resolver let every request
-through. Such a configuration no longer loads. Requests are denied with
-`auth.resolver_unavailable` if a host unregisters a plugin that they need.
-
-PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
-turned off under `on_error: disable`. Requests that need such a plugin are now denied
-in the same way. To stop using a plugin, take it out of the list.
-
-### An approval plugin whose answer is dropped fails the load
-
-A policy step such as `require_approval` could name a plugin with
-`mode: concurrent`, `audit` or `fire_and_forget`. Those modes drop the plugin's
-answer, so with `on_error: continue` a request went on as soon as the approver was
-asked. With `mode: transform`, that happened when the plugin reported an error while
-it was asked, such as lost approval state. Such a configuration no longer loads. If
-only a tool, prompt, resource or model default that no route uses names the plugin,
-it can load, but the calls that the default is for are denied. If an application
-registers such a plugin after the load, the calls that need its approval are denied
-with `elicitation.invalid`. Use `mode: sequential`, the default.
-
-An approval plugin with `on_error: disable` that fails once is off until the next
-reload. The calls that need its approval are now denied with `elicitation.invalid`.
-They used to go on if the step had `on_error: continue`. The same goes for a route
-whose own copy of the plugin cannot start, and for a plugin that is not registered. To
-let such calls go on, register the plugin with `mode: disabled`.
-
 ---
 
 ## 2. The `apl:` wrapper is gone
@@ -846,6 +593,281 @@ global step would not reach `tool:` and `llm:` routes. That split is no
 longer needed once the host calls both hooks. A post-identity limiter under
 `global` runs for every route, and a pre-identity one runs before the request
 is classified.
+
+---
+
+## 12. Requests and configurations that are refused now
+
+Most of these changes need no edit. Check each one against your policy, because a
+request that went through can be denied now, or a configuration can fail to load.
+
+### Requests with an unknown entity type are denied
+
+A request whose `meta.entity_type` was not `tool`, `prompt`, `resource`, `llm` or
+`http` ran no policy, not even `global`, and went on. When the configuration
+declares a policy it is now denied with the violation code `unknown_entity_type`
+and a 400-class code. The names are case-sensitive, so `Tool` is unknown. A host
+that installs its own handlers for another type is unaffected for the entities
+that they serve.
+
+### Rules on the client and the workloads take effect
+
+A policy could read `client.*`, `caller_workload.*` and `this_workload.*` only
+when a plugin on the same route declared `read_client` or `read_workload`.
+Without one the attributes looked absent, so a rule such as
+`client.client_id == "agent-x": deny` never fired and nothing reported it. Every
+policy now reads them. Check such rules before upgrading, because they can start
+to deny. A host that sets its own `base_capabilities` still decides for itself.
+
+### Some sessions start without their labels
+
+A session that comes from the caller's identity, or from an asserted id, is keyed by
+the client ids of the calling workload and of this gateway. A route used these ids
+only if one of its plugins could read them. Now every route does. If your host or a
+claim map sets such an id, the labels that the other routes saved no longer apply. A
+rule such as `security.labels contains 'secret': deny` then does not fire until the
+session is tainted again. Sessions from a credential's session id keep their labels.
+
+During a rolling upgrade, old and new instances that share a Valkey store do not see
+each other's labels for these sessions. Upgrade when no tainted session has to
+survive. A host that sets `base_capabilities` without `read_agent` or `read_subject`
+can see new keys for its other sessions too, or sessions on routes that had none.
+
+### A plugin's denial or lost task denies whatever `on_error` says
+
+A plugin that returned `PluginError::Violation` counted as failed, so with `on_error:
+ignore` or `disable` the request went on. It is now denied if the plugin's mode can
+block, which is `sequential` or `concurrent`. The same goes for a `concurrent` plugin
+whose task the runtime dropped, as it does while shutting down.
+
+### A plugin that adds a delegation hop has less say over the actor
+
+A plugin with `append_delegation` could set `delegation.actor_subject_id` and
+`delegation.age_seconds` as it liked. The actor now changes only with a new hop, and
+only if the `subject_id` of the first new hop is the actor before, if there was one.
+The age never falls.
+
+The same goes for the `delegation_update` of a delegator. It must hold the request's
+whole chain plus the new hops, or PPE drops it and logs a warning. A delegator needs
+`read_delegation` to see that chain.
+
+### A reload does not keep data or labels from the last document
+
+A document without `attribute_files` kept the `data.*` tree of the one before it, and
+a document without `global.session_store` kept its session store. The tree is now
+dropped, and sessions go back to the store of the host, without the labels that the
+other store holds. A tree that the host supplied stays.
+
+### `contains` denies when it cannot search the value
+
+`args.tags contains "secret": deny` did not fire for `["secret", {}]`, because a
+list that holds an object or another list was treated as a list without a match.
+In `args`, `result` and fetched `metadata`, such a condition now has no answer, and
+the phase denies unless another part of the condition settles it. The same goes for
+an object and for `null`, and in `metadata` for a list that holds something other
+than strings. Token claims, `custom` and `data` behave as before: such a value
+counts as absent there. If callers send `null` for an optional list, a rule that
+uses `contains` on it now denies them. They can leave the field out instead.
+
+### `in` and `not in` deny when they cannot search the list
+
+`subject.id in args.names: deny` did not fire for `["alice", {}]`, and
+`require(subject.id not in args.names)` let it through. Both now deny, for the same
+values and in the same places as `contains` above.
+
+### `in` and `not in` find numbers and Booleans
+
+`args.id in data.blocked: deny` did not fire for the number `5`, even with `5` on
+the list, so a caller could send `5` where `"5"` was denied. `in` and `not in` now
+compare a number or a Boolean as text, as `contains` does. A value that cannot be
+compared, such as a list, an object, `null` or a fraction, has no answer, and the
+phase denies unless another part of the condition settles it.
+
+Rules that allow by list change as well: `require(args.id in data.allowed)` denied
+every number, and now lets a number through if it is on the list.
+
+### `contains` finds numbers and Booleans
+
+`args.ids contains 5: deny` loaded, but never fired, not even for `[5]`: only
+`contains "5"` found the number. `contains` now looks for a number or a Boolean as
+text, as `in` does. Rules that name one start to take effect, so check that they say
+what you mean. A policy with a fraction, as in `contains 5.5`, no longer loads. It never
+fired. Write `contains "5.5"`.
+
+### `5.0` in a list counts as `5`
+
+`args.ids contains "5": deny` did not fire for `[5.0]`, so a caller could hide a
+number by the way it was written. PPE now keeps a whole number in a list without its
+decimal part. A rule that looks for `"5.0"` no longer finds the number `5.0`, so look
+for `"5"`. OPA, CEL and Cedar policies see the change too where they read such a list
+as strings, for example in token claims and `data`.
+
+### A list with a number that may be rounded cannot be searched
+
+`args.ids contains "9007199254740993": deny` did not fire for
+`[9007199254740993.0]`, because a number with a decimal point or an exponent is
+rounded from 2^53 on. In `args` and `result`, `contains`, `in` and `not in` now have
+no answer for a list that holds such a number, and the phase denies unless another
+part of the condition settles it. What OPA, CEL and Cedar policies see is unchanged.
+Send a large number without a decimal point, or as a string.
+
+### `==` and `!=` deny when a large number may be rounded
+
+`args.id == 9007199254740993: deny` did not fire for `9007199254740993.0`, which is
+rounded to `9007199254740992`. From 2^53 on, `==` and `!=` now have no answer when
+one of the numbers has a decimal point or an exponent and the two may be the same but
+for rounding. The phase denies unless another part of the condition settles it.
+Write large numbers without a decimal point, in policies too.
+
+### A dotted field name beneath a list of objects is refused
+
+`require(args.o.id == "ok")` let `{"o": [{"id": "bad"}], "o.id": "ok"}` through: PPE
+read the field named `o.id`, and a tool reads the one in the list. Such a call is now
+denied with `args.ambiguous_key`, and such a response with `result.ambiguous_key`, as
+already happened when `o` was an object.
+
+### A payload with very long attribute keys is refused
+
+The keys of `args` may take 16 MiB together, and so may those of `result`. A call over
+the limit is denied with `args.keys_too_long`, and a response with
+`result.keys_too_long`. Only a payload with many fields deep inside objects with long
+names gets there.
+
+### A value that cannot be looked up between `[` and `]` denies
+
+`data.accounts[args.id].blocked: deny` did not fire for `[5]`, `{"v": 5}` or `null`,
+even with account `5` blocked, because the whole path counted as absent. It also did
+not fire for `-0` with account `0` blocked, and a large number with a decimal point,
+such as `9007199254740993.0`, read the entry of the number it was rounded to. `-0`
+now counts as `0`. The other values have no answer, and the phase denies unless
+another part of the condition settles it. A value that was not sent still makes the
+path absent. If callers send `null` for an optional value, they can leave the field
+out instead.
+
+### A looked-up value with a dot reads only the entry of that name
+
+`require(data.accounts[args.id].open)` let the value `5.kid` through when the entry
+`"5"` held an object `kid` with `open: true`. Such a value now reads only an entry whose
+name is `5.kid`. Names with a dot, such as `acme.com`, work as before, unless the
+tree has two values whose whole path is written the same way, such as `open` in
+`acme.com` and `open` in `com` inside `acme`. Then the phase denies unless another part
+of the condition settles it. If you relied on one value
+to reach into a nested entry, put the nested entries under a name of their own and look
+up each level, as in `data.accounts[args.id].members[args.member].open`.
+
+A value that is only a part of a name no longer reads it either. If the tree holds
+`"accounts.acme": {open: true}`, then `data.accounts[args.id].open` denies for `acme`.
+Write such an entry as `accounts: {acme: {open: true}}`.
+
+### A path on its own denies when its value is not a Boolean
+
+`args.dry_run_off: deny` did not fire for `"true"` or `1`, and
+`require(!args.dry_run_off)` let them through. A value that is neither a Boolean nor
+absent now has no answer, and the phase denies unless another part of the condition
+settles it. In an `authentication:` condition it is an error. `require(args.flag)`
+decides as before, and so does an object in a token claim, which counts as absent.
+
+Check rules such as `args.email: deny` that are meant to test whether a value was
+sent. They never fired for text and now always do. Write `exists(args.email)`
+instead. If callers send `null` for an optional Boolean, they can leave the field out.
+
+### A header sent under two spellings denies a rule that reads it
+
+When a request sent both `X-Env: prod` and `x-env: dev`, a rule such as
+`http.request_headers['x-env'] == "prod": deny` read one of the two at random. Such a
+rule now has no answer, and the phase denies unless another part of the condition
+settles it. The same goes for response headers, and for `http.authorization.*` when
+the request sends two `Authorization` headers, where the keys were absent.
+
+A step that asks a decision point, such as OPA, CEL or Cedar, now denies such a
+request with the code `pdp.ambiguous_attribute`, even if its policy reads no header,
+because PPE does not know what it reads. A `when:` condition for a decision point
+denies too. Before, the policy saw one of the two values at random.
+
+A rate limit that counts by such a header denies with `ratelimit.missing_attribute`.
+
+A host that merges headers whose names differ only in case, as HTTP allows, is not
+affected.
+
+### A field rule on text changes every text part
+
+A rule such as `"**": redact` reads the text parts of a message as one string, but
+only the first part took the new text, and the others kept theirs. Now the first
+text part holds the new text and the other text parts are removed.
+
+### `omit` on a whole text or number denies
+
+`"**": "redact | omit"` did nothing when the arguments or the result were a single
+text, number or Boolean instead of an object, so the value went on unchanged. Such a
+request now denies. Use `"**": redact`. An object or a list is emptied, as before.
+
+### `omit` on all fields of a resource or prompt result is refused
+
+On a `resource:` route, and in the `result:` block of a `prompt:` route,
+`"**": "redact | omit"` kept the read-only fields, such as `uri` and `prompt_name`,
+and nothing said so. Such a rule now fails the load. Name the fields to omit instead,
+such as `content: omit`. A `global` rule or a group's rule must also be valid on the
+resource and prompt routes that inherit it.
+
+### A field edit stays with the tool call or result that the rule read
+
+If a plugin put another tool call or result in front of the one that a field rule
+read, the edit went to the new part. PPE now finds the part again by its
+`tool_call_id` and name. If a plugin edited the message and that part is gone, or
+another one has the same ID and name, the request is denied. The code is
+`policy.envelope_replaced`, or the rule's own code if a plugin stage of the rule made
+the edit. A plugin that renames the tool counts as removing the part. The same goes
+for a rule that read the text of a message, if a plugin edit leaves no text part.
+
+### A denial by `enum` or a range does not show the value
+
+The reason of such a denial held the value that was refused, such as
+``value `x` not in enum ["a"]``. It now says `value not in enum ["a"]`, and
+`value outside [...]` for a range. Change log filters that match the old text.
+
+### A plugin that cannot authenticate fails the load
+
+Every plugin in an `authentication:` list must serve `identity.resolve`. PPE
+skipped one that did not, so a route with no other resolver let every request
+through. Such a configuration no longer loads. Requests are denied with
+`auth.resolver_unavailable` if a host unregisters a plugin that they need.
+
+PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
+turned off under `on_error: disable`. Requests that need such a plugin are now denied
+in the same way. To stop using a plugin, take it out of the list.
+
+### An approval plugin whose answer is dropped fails the load
+
+A policy step such as `require_approval` could name a plugin with
+`mode: concurrent`, `audit` or `fire_and_forget`. Those modes drop the plugin's
+answer, so with `on_error: continue` a request went on as soon as the approver was
+asked. With `mode: transform`, that happened when the plugin reported an error while
+it was asked, such as lost approval state. Such a configuration no longer loads. If
+only a tool, prompt, resource or model default that no route uses names the plugin,
+it can load, but the calls that the default is for are denied. If an application
+registers such a plugin after the load, the calls that need its approval are denied
+with `elicitation.invalid`. Use `mode: sequential`, the default.
+
+An approval plugin with `on_error: disable` that fails once is off until the next
+reload. The calls that need its approval are now denied with `elicitation.invalid`.
+They used to go on if the step had `on_error: continue`. The same goes for a route
+whose own copy of the plugin cannot start, and for a plugin that is not registered. To
+let such calls go on, register the plugin with `mode: disabled`.
+
+### An HTTP directory's `expires_at` ends an API key
+
+PPE now reads the `expires_at` field of an HTTP directory's answer. A key is denied with
+`auth.key_expired` once that time has passed. If the field is present but not an RFC 3339
+time, such as `null` or a number, every key is denied with `auth.directory_unavailable`.
+If your directory names the field differently, set `expires_at_field`. If it checks the
+expiry itself, set `expiry: directory`, and PPE does not read the field.
+
+### A plugin in a `global` `parallel:` block may not change the request
+
+Each branch of `parallel:` works on a copy, so a header or label that a plugin changed
+there was dropped. A route already refused to load with such a plugin, and `global` now
+does too. Give the plugin mode `audit`, `concurrent` or `fire_and_forget`, or use
+`sequential:`.
 
 ---
 
