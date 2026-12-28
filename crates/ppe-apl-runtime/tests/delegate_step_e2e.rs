@@ -41,6 +41,7 @@ use praxis_policy_core::error::PluginViolation;
 use praxis_policy_core::extensions::raw_credentials::{
     Credential, RawCredentialsExtension, RawDelegatedToken, RawInboundToken, TokenKind, TokenRole,
 };
+use praxis_policy_core::extensions::{DelegationExtension, DelegationHop};
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
@@ -1121,6 +1122,126 @@ route:
         matches!(decision, Decision::Deny { .. }),
         "a delegation that minted nothing must deny, got {decision:?}"
     );
+}
+
+/// A delegator that mints a token and returns `update` as the request's
+/// delegation.
+struct ChainDelegate {
+    cfg: PluginConfig,
+    update: DelegationExtension,
+}
+
+#[async_trait]
+impl Plugin for ChainDelegate {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<TokenDelegateHook> for ChainDelegate {
+    async fn handle(
+        &self,
+        payload: &DelegationPayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<DelegationPayload> {
+        let mut updated = payload.clone();
+        updated.delegated_token = Some(RawDelegatedToken::new(
+            "fake.token",
+            "Authorization",
+            "api",
+            Vec::new(),
+            Utc::now() + Duration::seconds(300),
+        ));
+        updated.delegation_update = Some(self.update.clone());
+        PluginResult::modify_payload(updated)
+    }
+}
+
+/// The first delegator starts the chain. The second one adds a hop and claims
+/// another origin, and what each claims for depth and the flag is wrong.
+#[tokio::test]
+async fn a_delegate_step_can_only_extend_the_chain() {
+    let mgr = Arc::new(PolicyEngine::default());
+    let steps: [(&str, &[&str], &str); 3] = [
+        ("first", &["alice"], "alice"),
+        ("second", &["alice", "bot"], "mallory"),
+        ("third", &["mallory"], "mallory"),
+    ];
+    for (name, hops, origin) in steps {
+        let cfg = delegate_cfg(name);
+        let update = DelegationExtension {
+            chain: hops
+                .iter()
+                .map(|hop| DelegationHop {
+                    subject_id: (*hop).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            depth: 9,
+            origin_subject_id: Some(origin.to_owned()),
+            ..Default::default()
+        };
+        let plugin = Arc::new(ChainDelegate {
+            cfg: cfg.clone(),
+            update,
+        });
+        mgr.register_handler::<TokenDelegateHook, _>(plugin, cfg)
+            .expect("register delegate plugin");
+    }
+    mgr.initialize().await.expect("initialize");
+    let yaml = r#"
+plugins:
+  - { name: first, kind: test, hooks: [token.delegate] }
+  - { name: second, kind: test, hooks: [token.delegate] }
+  - { name: third, kind: test, hooks: [token.delegate] }
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(first, target: api)"
+      - "delegate(second, target: api)"
+      - "delegate(third, target: api)"
+"#;
+    let cfg = compile_test_policy("any", yaml).expect("compile route YAML");
+    let (decision, _bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert_eq!(decision, Decision::Allow);
+    let delegation = ext.delegation.expect("the chain was started");
+    let hops: Vec<_> = delegation
+        .chain
+        .iter()
+        .map(|hop| &*hop.subject_id)
+        .collect();
+    assert_eq!(hops, ["alice", "bot"]);
+    assert_eq!(delegation.depth, 2);
+    assert!(delegation.delegated);
+    assert_eq!(delegation.origin_subject_id.as_deref(), Some("alice"));
+}
+
+/// A policy that skipped the load-time check can name a delegator that the
+/// engine does not have.
+#[tokio::test]
+async fn a_step_whose_delegator_is_not_registered_denies() {
+    let mgr = ignoring_failing_delegate("another-delegator").await;
+    let yaml = r#"
+plugins:
+  - name: workday-oauth
+    kind: test
+    hooks: [token.delegate]
+route:
+  authorization:
+    pre_invocation:
+      - "delegate(workday-oauth, target: workday)"
+"#;
+    let cfg = compile_test_policy("any", yaml).expect("compile route YAML");
+    let (decision, bag, ext) = run_route(&mgr, &cfg).await;
+
+    assert!(
+        matches!(decision, Decision::Deny { .. }),
+        "a delegation that nobody could make must deny, got {decision:?}"
+    );
+    assert_eq!(minted_tokens(&ext), 0, "no token was minted");
+    assert!(!bag.contains("delegation.granted"), "nothing was granted");
 }
 
 /// A misspelled step key fails the step before the delegator is called, even

@@ -24,11 +24,14 @@ use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_NAME_GLOBAL};
 use praxis_policy_core::cmf::enums::Role;
 use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload, ToolCall};
 use praxis_policy_core::context::PluginContext;
+use praxis_policy_core::delegation::{DelegationPayload, HOOK_TOKEN_DELEGATE, TokenDelegateHook};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
+use praxis_policy_core::extensions::raw_credentials::RawDelegatedToken;
 use praxis_policy_core::extensions::{
-    AcquiredFacts, CredentialConstraintExtension, Extensions, HttpExtension, MetaExtension,
-    MetadataCacheDisposition,
+    AcquiredFacts, CandidateConstraintExtension, CredentialConstraintExtension, Extensions,
+    HttpExtension, MetaExtension, MetadataCacheDisposition, ResolvedSession, SecurityExtension,
+    SessionSource, SubjectExtension,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
@@ -1042,6 +1045,193 @@ routes:
             .contains("returned no AcquiredFacts record"),
         "{violation:?}"
     );
+}
+
+/// Changes a label, a header and a `custom` value next to a new payload, reports
+/// an unmet delegation, mints a token, and records what it was shown.
+struct Step {
+    config: PluginConfig,
+    seen: Arc<std::sync::Mutex<Vec<Extensions>>>,
+}
+
+impl Plugin for Step {
+    fn config(&self) -> &PluginConfig {
+        &self.config
+    }
+}
+
+impl HookHandler<CmfHook> for Step {
+    async fn handle(
+        &self,
+        payload: &MessagePayload,
+        extensions: &Extensions,
+        _context: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        self.seen.lock().unwrap().push(extensions.clone());
+        if self.config.name == "reader" {
+            return PluginResult::allow();
+        }
+        let mut changed = extensions.cow_copy();
+        changed
+            .security
+            .get_or_insert_with(Default::default)
+            .add_label("changed");
+        let token = changed.http_write_token.as_ref().unwrap();
+        let headers = &mut changed.http.as_mut().unwrap().write(token).request_headers;
+        headers.insert("x-changed".to_owned(), "yes".to_owned());
+        let custom = changed.custom.get_or_insert_default();
+        custom.insert("changed".to_owned(), serde_json::json!(true));
+        let credentials = Arc::make_mut(changed.raw_credentials.get_or_insert_default());
+        credentials.delegation_unmet = true;
+        PluginResult::modify(payload.clone(), changed)
+    }
+}
+
+impl HookHandler<TokenDelegateHook> for Step {
+    async fn handle(
+        &self,
+        payload: &DelegationPayload,
+        _extensions: &Extensions,
+        _context: &mut PluginContext,
+    ) -> PluginResult<DelegationPayload> {
+        let mut minted = payload.clone();
+        minted.delegated_token = Some(RawDelegatedToken::new(
+            "minted",
+            "Authorization",
+            "api",
+            Vec::new(),
+            Utc::now() + chrono::Duration::seconds(300),
+        ));
+        PluginResult::modify_payload(minted)
+    }
+}
+
+struct StepFactory(Arc<std::sync::Mutex<Vec<Extensions>>>);
+
+impl PluginFactory for StepFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let step = Arc::new(Step {
+            config: config.clone(),
+            seen: Arc::clone(&self.0),
+        });
+        Ok(PluginInstance {
+            plugin: step.clone(),
+            handlers: vec![
+                (
+                    "cmf.tool_pre_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(step.clone())),
+                ),
+                (
+                    HOOK_TOKEN_DELEGATE,
+                    Arc::new(TypedHandlerAdapter::<TokenDelegateHook, _>::new(step)),
+                ),
+            ],
+        })
+    }
+}
+
+/// Every kind of step copies the request on, and so do the transport and the
+/// deadline. None of them may drop what an earlier plugin changed.
+#[tokio::test]
+async fn an_accepted_change_reaches_every_later_step_and_the_host() {
+    let engine = Arc::new(PolicyEngine::default());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(engine.set_http_transport(Arc::new(DeadlineTransport::default())));
+    engine.register_factory(
+        "test-source",
+        Box::new(SourceFactory(SourceResult::Success)),
+    );
+    engine.register_factory("step", Box::new(StepFactory(Arc::clone(&seen))));
+    register_apl(&engine, AplOptions::in_process());
+    engine
+        .load_config_yaml(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: changer
+    kind: step
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels, read_labels, read_headers, write_headers]
+  - name: reader
+    kind: step
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_labels, read_headers]
+  - name: minter
+    kind: step
+    hooks: [token.delegate]
+  - name: account
+    kind: test-source
+    hooks: [metadata.fetch]
+routes:
+  - tool: check_account
+    authorization:
+      pre_invocation:
+        - "run(changer)"
+        - "run(reader)"
+        - "fetch(account)"
+        - "run(reader)"
+        - "delegate(minter, target: api)"
+        - "run(reader)"
+        - "taint(tainted, session)"
+        - "run(reader)"
+"#,
+        )
+        .expect("configuration should load");
+    engine.initialize().await.expect("engine should initialize");
+
+    // The second request loads the label that the first one saved.
+    for request in ["first", "second"] {
+        let mut extensions = extensions_with_headers(&[("x-kept", "yes")], &[])
+            .with_invocation_deadline(Duration::from_secs(10));
+        extensions.custom = Some(Arc::new(HashMap::from([(
+            "kept".to_owned(),
+            serde_json::json!(true),
+        )])));
+        extensions.candidate_constraint = Some(Arc::new(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..Default::default()
+        }));
+        // PPE clears a session that the host supplies, and must keep the rest.
+        extensions.security = Some(Arc::new(SecurityExtension {
+            session: Some(ResolvedSession {
+                audit_id: "from-host".to_owned(),
+                source: SessionSource::Agent,
+            }),
+            subject: Some(SubjectExtension {
+                id: Some("alice".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let (result, _) = engine
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload(true), extensions, None)
+            .await;
+        assert!(result.continue_processing, "{:?}", result.violation);
+
+        // The changer runs first and sees the request as it arrived.
+        let mut views = seen.lock().unwrap().split_off(0);
+        views.remove(0);
+        assert_eq!(views.len(), 4, "the reader runs after every step");
+        views.push(result.modified_extensions.unwrap());
+        for (step, view) in views.iter().enumerate() {
+            let at = format!("{request} request, after step {step}");
+            assert!(view.security.as_ref().unwrap().has_label("changed"), "{at}");
+            let headers = &view.http.as_ref().unwrap().request_headers;
+            assert_eq!(headers.get("x-changed").unwrap(), "yes", "{at}");
+            assert_eq!(headers.get("x-kept").unwrap(), "yes", "{at}");
+            let custom = view.custom.as_ref().unwrap();
+            assert_eq!(custom["changed"], true, "{at}");
+            assert_eq!(custom["kept"], true, "{at}");
+            let backends = view.candidate_constraint.as_ref().unwrap();
+            assert_eq!(backends.allow_regions.as_ref().unwrap(), &["eu"], "{at}");
+        }
+        let host = views.pop().unwrap();
+        assert!(host.security.unwrap().has_label("tainted"), "{request}");
+        let credentials = host.raw_credentials.unwrap();
+        assert_eq!(credentials.delegated_tokens.len(), 1, "{request}");
+        assert!(credentials.delegation_unmet, "{request}");
+    }
 }
 
 #[tokio::test]

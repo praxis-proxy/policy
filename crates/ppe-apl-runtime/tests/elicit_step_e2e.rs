@@ -23,12 +23,15 @@
     clippy::unwrap_used,
     reason = "test and example code"
 )]
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use praxis_policy_core::cmf::enums::Role;
-use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
+use praxis_policy_core::cmf::{
+    CmfHook, ContentPart, Message, MessagePayload, ToolCall, ToolResult,
+};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::elicitation::{
     ElicitationHook, ElicitationOp, ElicitationOutcomeKind, ElicitationPayload,
@@ -46,8 +49,8 @@ use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
 
 use praxis_policy_apl_core::{
-    ElicitKind, ElicitStep, ElicitationInvoker as _, ElicitationOutcome, ElicitationStatus,
-    test_util::compile_test_policy,
+    ElicitKind, ElicitStep, ElicitationError, ElicitationInvoker as _, ElicitationOutcome,
+    ElicitationStatus, test_util::compile_test_policy,
 };
 use praxis_policy_apl_runtime::{
     AplOptions, ElicitationPluginInvoker, RouteDispatchPlan, register_apl,
@@ -184,8 +187,8 @@ fn approver_cfg(name: &str) -> PluginConfig {
 
 /// Build a engine with the plugin registered, compile the route YAML,
 /// and build the dispatch plan for the named route.
-async fn setup(
-    plugin: Arc<FakeApprover>,
+async fn setup<P: HookHandler<ElicitationHook> + 'static>(
+    plugin: Arc<P>,
     cfg: PluginConfig,
 ) -> (Arc<PolicyEngine>, Arc<RouteDispatchPlan>) {
     let mgr = Arc::new(PolicyEngine::default());
@@ -440,6 +443,100 @@ routes:
     );
 }
 
+/// The evaluator reports a phase that waits as an allow with a marker, so only
+/// the route handler keeps the request from going on.
+#[tokio::test]
+async fn a_request_goes_on_only_once_its_approval_is_granted() {
+    const APPROVAL: &str = "require_approval(manager-approver, from: \"alice@example.com\"";
+    let argument = HashMap::from([("ssn".to_owned(), "123-45-6789".into())]);
+    let call = ContentPart::ToolCall {
+        content: ToolCall {
+            tool_call_id: "1".to_owned(),
+            name: "payroll_adjust".to_owned(),
+            arguments: argument,
+            namespace: None,
+        },
+    };
+    let answer = ContentPart::ToolResult {
+        content: ToolResult {
+            tool_call_id: "1".to_owned(),
+            tool_name: "payroll_adjust".to_owned(),
+            content: serde_json::json!({ "ssn": "123-45-6789" }),
+            is_error: false,
+        },
+    };
+    for (hook, phase, field, content) in [
+        ("cmf.tool_pre_invoke", "pre_invocation", "args", call),
+        ("cmf.tool_post_invoke", "post_invocation", "result", answer),
+    ] {
+        for step in [
+            format!("'{APPROVAL})'"),
+            format!("'{APPROVAL}, on_error: continue)'"),
+            format!("{{ when: \"!subject.missing\", do: ['{APPROVAL})'] }}"),
+            // The host also gets the changed field, which must not count as a yes.
+            format!("{{ sequential: ['{field}.ssn | redact', '{APPROVAL})'] }}"),
+        ] {
+            for outcome in [
+                None,
+                Some(ElicitationOutcomeKind::Denied),
+                Some(ElicitationOutcomeKind::Approved),
+            ] {
+                let mgr = Arc::new(PolicyEngine::default());
+                mgr.register_factory(
+                    "fake-approver",
+                    Box::new(FakeApproverFactory {
+                        check_outcome: outcome,
+                        ledger: Arc::default(),
+                    }),
+                );
+                register_apl(&mgr, AplOptions::in_process());
+                mgr.load_config_yaml(&format!(
+                    "
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: manager-approver
+    kind: fake-approver
+    hooks: [elicit]
+routes:
+  - tool: payroll_adjust
+    authorization:
+      {phase}:
+        - {step}
+"
+                ))
+                .expect("configuration loads");
+                mgr.initialize().await.expect("engine initializes");
+                let extensions = Extensions {
+                    meta: Some(Arc::new(MetaExtension {
+                        entity_type: Some("tool".to_owned()),
+                        entity_name: Some("payroll_adjust".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+
+                let mut message = Message::text(Role::User, "adjust payroll");
+                message.content = vec![content.clone()];
+                let (result, _background) = mgr
+                    .invoke_named::<CmfHook>(hook, MessagePayload { message }, extensions, None)
+                    .await;
+
+                let approved = outcome == Some(ElicitationOutcomeKind::Approved);
+                assert_eq!(
+                    result.continue_processing, approved,
+                    "{phase}: {step}: {outcome:?}"
+                );
+                // The agent retries on this code, so a refusal must not carry it.
+                let waits = result
+                    .violation
+                    .is_some_and(|violation| violation.code == "elicitation.pending");
+                assert_eq!(waits, outcome.is_none(), "{phase}: {step}: {outcome:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn elicitation_dispatch_with_read_metadata_sees_parent_metadata() {
     assert!(
@@ -666,6 +763,109 @@ async fn handler_deny_surfaces_as_error() {
         .expect_err("handler denied");
     let msg = format!("{err}");
     assert!(msg.contains("channel.unavailable"), "got: {msg}");
+}
+
+/// Allows every operation without a word about the approval.
+struct SilentApprover(PluginConfig);
+
+#[async_trait]
+impl Plugin for SilentApprover {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+impl HookHandler<ElicitationHook> for SilentApprover {
+    async fn handle(
+        &self,
+        _payload: &ElicitationPayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<ElicitationPayload> {
+        PluginResult::allow()
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_says_nothing_is_no_approval() {
+    let cfg = || approver_cfg("manager-approver");
+    let (mgr, plan) = setup(Arc::new(SilentApprover(cfg())), cfg()).await;
+    let invoker = invoker(mgr, plan);
+    let from = "alice@example.com";
+    let status = invoker.check(&elicit_step(), "id", from).await;
+    assert_eq!(status.expect("an answer"), ElicitationStatus::Pending);
+    let validation = invoker.validate(&elicit_step(), "id", from).await;
+    assert!(!validation.expect("an answer").valid);
+}
+
+/// The evaluator denies on `Rejected` whatever the step's `on_error` says, and
+/// follows it on the other errors.
+#[tokio::test]
+async fn a_failed_check_is_rejected_unless_the_channel_was_not_reached() {
+    for (code, rejected) in [
+        ("policy.unsure", true),
+        ("elicitation.op_rejected", true),
+        ("elicitation.bad_response", true),
+        ("elicitation.no_transport", false),
+        ("elicitation.egress_denied", false),
+        ("elicitation.op_timeout", false),
+        ("elicitation.op_unreachable", false),
+    ] {
+        let cfg = || approver_cfg("manager-approver");
+        let plugin = Arc::new(FakeApprover {
+            cfg: cfg(),
+            ledger: Arc::default(),
+            check_status: ElicitationStatusKind::Pending,
+            check_outcome: None,
+            validate_valid: true,
+            deny_code: Some(code.to_owned()),
+        });
+        let (mgr, plan) = setup(plugin, cfg()).await;
+        let invoker = invoker(mgr, plan);
+        let from = "alice@example.com";
+        let errors = [
+            invoker
+                .check(&elicit_step(), "id", from)
+                .await
+                .expect_err("the check fails"),
+            invoker
+                .validate(&elicit_step(), "id", from)
+                .await
+                .expect_err("the validation fails"),
+        ];
+        for error in errors {
+            let is_rejected = matches!(error, ElicitationError::Rejected { .. });
+            assert_eq!(is_rejected, rejected, "{error}");
+        }
+    }
+}
+
+/// The evaluator denies on `StoreUnavailable` whatever the step's `on_error`
+/// says, also when the request for approval is only being sent.
+#[tokio::test]
+async fn lost_approval_state_is_told_apart_at_every_operation() {
+    let cfg = || approver_cfg("manager-approver");
+    let plugin = Arc::new(FakeApprover {
+        cfg: cfg(),
+        ledger: Arc::default(),
+        check_status: ElicitationStatusKind::Pending,
+        check_outcome: None,
+        validate_valid: true,
+        deny_code: Some("elicitation.store_unavailable".to_owned()),
+    });
+    let (mgr, plan) = setup(plugin, cfg()).await;
+    let invoker = invoker(mgr, plan);
+    let (step, from) = (elicit_step(), "alice@example.com");
+    for (operation, error) in [
+        ("dispatch", invoker.dispatch(&step, from).await.err()),
+        ("check", invoker.check(&step, "id", from).await.err()),
+        ("validate", invoker.validate(&step, "id", from).await.err()),
+    ] {
+        assert!(
+            matches!(error, Some(ElicitationError::StoreUnavailable { .. })),
+            "{operation}: {error:?}"
+        );
+    }
 }
 
 #[tokio::test]

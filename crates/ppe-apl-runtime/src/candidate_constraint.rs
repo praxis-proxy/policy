@@ -352,6 +352,48 @@ mod tests {
     }
 
     #[test]
+    fn every_limit_of_a_step_joins_an_existing_constraint() {
+        let existing = fold(&[CandidateConstraint {
+            allow_models: Some(strs(&["vllm/*"])),
+            on_empty: AplOnEmpty::Fallback,
+            ..c()
+        }]);
+        let step = CandidateConstraint {
+            deny_models: strs(&["openai/*"]),
+            allow_regions: Some(strs(&["eu"])),
+            allow_sites: Some(strs(&["a"])),
+            max_cost_tier: Some("cheap".into()),
+            custom: [("gpu".to_owned(), "h100".to_owned())].into(),
+            on_empty: AplOnEmpty::Fallback,
+            ..c()
+        };
+        assert_eq!(
+            narrow_candidate_constraint(Some(&existing), &[step]).unwrap(),
+            Some(CandidateConstraintExtension {
+                allow_models: Some(strs(&["vllm/*"])),
+                deny_models: strs(&["openai/*"]),
+                allow_regions: Some(strs(&["eu"])),
+                allow_sites: Some(strs(&["a"])),
+                max_cost_tiers: strs(&["cheap"]),
+                custom: [("gpu".to_owned(), "h100".to_owned())].into(),
+                on_empty: OnEmpty::Fallback,
+            })
+        );
+    }
+
+    #[test]
+    fn model_patterns_of_which_neither_is_narrower_leave_no_model() {
+        for (first, second) in [("vllm/*", "*/llama-3"), ("vllm/a", "VLLM/a")] {
+            let allow = |model: &str| CandidateConstraint {
+                allow_models: Some(strs(&[model])),
+                ..c()
+            };
+            let folded = fold(&[allow(first), allow(second)]);
+            assert_eq!(folded.allow_models, Some(vec![]), "{first} and {second}");
+        }
+    }
+
+    #[test]
     fn a_route_that_restricts_no_backend_leaves_the_existing_constraint_alone() {
         let existing = fold(&[CandidateConstraint {
             allow_regions: Some(strs(&["eu"])),

@@ -30,7 +30,9 @@
     reason = "test and example code"
 )]
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use praxis_policy_core::cmf::enums::Role;
@@ -45,13 +47,15 @@ use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
+use praxis_policy_core::pdp::{CachedPdpResolver, DecisionCacheConfig};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 
 use praxis_policy_apl_core::pipeline::TaintScope;
 use praxis_policy_apl_core::test_util::compile_test_policy;
 use praxis_policy_apl_core::{
-    AttributeBag, AttributeTree, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall,
-    PdpDecision, PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
+    AttributeBag, AttributeTree, Decision, MAX_STRUCTURED_DEPTH, NoopDelegationInvoker,
+    NoopElicitationInvoker, PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver, RoutePayload,
+    evaluate_route, route::StructuredInput,
 };
 
 use praxis_policy_apl_runtime::{
@@ -729,6 +733,270 @@ async fn tagger_manager_with_store(store: Arc<dyn SessionStore>) -> Arc<PolicyEn
     mgr
 }
 
+/// The denial of a phase reaches the host's result, on both tool hooks.
+#[tokio::test]
+async fn a_condition_without_an_answer_denies_the_request() {
+    for (hook, phase) in [
+        ("cmf.tool_pre_invoke", "pre_invocation"),
+        ("cmf.tool_post_invoke", "post_invocation"),
+    ] {
+        for step in [
+            "\"subject.id > 10: deny\"",
+            "{ when: \"subject.id > 10\", do: [allow] }",
+        ] {
+            let mgr = Arc::new(PolicyEngine::default());
+            register_apl(&mgr, AplOptions::in_process());
+            mgr.load_config_yaml(&format!(
+                "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      {phase}:
+        - {step}
+"
+            ))
+            .expect("load_config_yaml");
+            mgr.initialize().await.expect("initialize");
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(hook, cmf_payload(), ext, None)
+                .await;
+
+            assert!(!result.continue_processing, "{phase}: {step}");
+            let reason = result.violation.expect("a denial has a violation").reason;
+            assert!(reason.contains("subject.id"), "{phase}: {step}: {reason}");
+        }
+    }
+}
+
+/// Without a field there is nothing to redact, so its condition is not needed.
+#[tokio::test]
+async fn an_absent_field_needs_no_answer_from_its_redact() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    args:
+      ssn: \"str | redact(subject.id > 10)\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (name, goes_on) in [("city", true), ("ssn", false)] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: HashMap::from([(name.to_owned(), "a".into())]),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, goes_on, "{name}");
+    }
+}
+
+/// An allow hands the changed message to the host, and a denial must not become
+/// one because there is such a message.
+#[tokio::test]
+async fn a_denial_stands_after_a_field_was_changed() {
+    let secret = serde_json::json!({ "ssn": "123-45-6789" });
+    let call: ToolCall = serde_json::from_value(serde_json::json!({
+        "tool_call_id": "1", "name": "get_weather", "arguments": secret,
+    }))
+    .expect("a tool call");
+    let answer: ToolResult = serde_json::from_value(serde_json::json!({
+        "tool_call_id": "1", "tool_name": "get_weather", "content": secret,
+    }))
+    .expect("a tool result");
+    let call = ContentPart::ToolCall { content: call };
+    let answer = ContentPart::ToolResult { content: answer };
+    for (hook, phase, field, content) in [
+        ("cmf.tool_pre_invoke", "pre_invocation", "args", call),
+        ("cmf.tool_post_invoke", "post_invocation", "result", answer),
+    ] {
+        for (step, allowed) in [
+            ("allow", true),
+            ("deny", false),
+            ("\"subject.id > 10: deny\"", false),
+            // No decision point is registered.
+            (
+                "cedar: { action: read, resource: { type: Repo, id: a } }",
+                false,
+            ),
+        ] {
+            let mgr = Arc::new(PolicyEngine::default());
+            register_apl(&mgr, AplOptions::in_process());
+            mgr.load_config_yaml(&format!(
+                "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      {phase}:
+        - sequential: [\"{field}.ssn | redact\"]
+        - {step}
+"
+            ))
+            .expect("load_config_yaml");
+            mgr.initialize().await.expect("initialize");
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+            let mut payload = cmf_payload();
+            payload.message.content = vec![content.clone()];
+
+            let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
+
+            assert_eq!(result.continue_processing, allowed, "{phase}: {step}");
+            if allowed {
+                assert!(
+                    result.modified_payload.is_some(),
+                    "{phase}: the field changes"
+                );
+            }
+        }
+    }
+}
+
+/// The engine runs a policy as if it were one plugin, with a time limit of its
+/// own that can end before the decision point's.
+#[tokio::test(start_paused = true)]
+async fn a_decision_point_that_never_ends_denies_the_request() {
+    struct NeverEnds;
+    #[async_trait]
+    impl PdpResolver for NeverEnds {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cedar
+        }
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            std::future::pending().await
+        }
+    }
+    for seconds in [1, 30, 60] {
+        let mgr = Arc::new(PolicyEngine::default());
+        let mut options = AplOptions::in_process();
+        options.pdps = vec![Arc::new(NeverEnds)];
+        register_apl(&mgr, options);
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+  plugin_timeout: {seconds}
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - cedar: {{ action: read, resource: {{ type: Repo, id: a }} }}
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+
+        assert!(!result.continue_processing, "{seconds} seconds");
+    }
+}
+
+/// Between the evaluator and a decision point stand the router and, if there is
+/// one, the cache. Neither may make an answer of its own out of a failure.
+#[tokio::test]
+async fn a_decision_point_that_fails_denies_the_request() {
+    struct Fails;
+    #[async_trait]
+    impl PdpResolver for Fails {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            Err(PdpError::Dispatch("down".to_owned()))
+        }
+        fn condition_variables(&self, _call: &PdpCall) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        async fn evaluate_condition(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            Err(PdpError::Dispatch("down".to_owned()))
+        }
+    }
+    let cache = DecisionCacheConfig::new(Duration::from_secs(60), NonZeroUsize::MIN)
+        .expect("a cache configuration");
+    let cached = CachedPdpResolver::wrap(Arc::new(Fails), cache, Weak::new());
+    let resolvers: [Arc<dyn PdpResolver>; 2] = [Arc::new(Fails), cached];
+    for (hook, phase) in [
+        ("cmf.tool_pre_invoke", "pre_invocation"),
+        ("cmf.tool_post_invoke", "post_invocation"),
+    ] {
+        // Neither body denies, so only the failure can.
+        for (step, resolver) in [
+            "cel: { expr: 'true', on_allow: [allow], on_deny: [allow] }",
+            "{ when: { cel: 'true' }, do: [allow] }",
+        ]
+        .into_iter()
+        .flat_map(|step| resolvers.iter().map(move |resolver| (step, resolver)))
+        {
+            let mgr = Arc::new(PolicyEngine::default());
+            let mut options = AplOptions::in_process();
+            options.pdps = vec![Arc::clone(resolver)];
+            register_apl(&mgr, options);
+            mgr.load_config_yaml(&format!(
+                "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      {phase}:
+        - {step}
+"
+            ))
+            .expect("load_config_yaml");
+            mgr.initialize().await.expect("initialize");
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>(hook, cmf_payload(), ext, None)
+                .await;
+
+            assert!(!result.continue_processing, "{phase}: {step}");
+        }
+    }
+}
+
 /// A load failure during hydration fails the request closed *before*
 /// any decision, with the distinguished `session.load_failed` violation.
 #[tokio::test]
@@ -1079,6 +1347,87 @@ async fn sessionless_request_unaffected_by_store_failure() {
         "sessionless traffic should not be denied by a store outage: {:?}",
         result.violation
     );
+}
+
+/// The labels that one request adds to the session decide the next one, also on
+/// another replica and for every kind of session. Both labels must arrive,
+/// whether they are saved together, one per phase, or by a denied request.
+#[tokio::test]
+async fn saved_labels_decide_the_next_request_on_another_replica() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: adds_nothing
+  - tool: adds_before
+    authorization:
+      pre_invocation:
+        - "taint(first, session)"
+        - "taint(second, session)"
+  - tool: adds_in_both_phases
+    authorization:
+      pre_invocation:
+        - "taint(first, session)"
+      post_invocation:
+        - "taint(second, session)"
+  - tool: adds_and_denies
+    authorization:
+      pre_invocation:
+        - "taint(first, session)"
+        - "taint(second, session)"
+        - "deny('no', 'no')"
+  - tool: send
+    authorization:
+      pre_invocation:
+        - "security.labels contains 'first' & security.labels contains 'second': deny('tainted', 'tainted')"
+"#;
+    let sessions = [
+        ("agent", session_ext_and_key("chosen", "alice").0),
+        ("credential", credential_ext("alice", "chosen")),
+        ("asserted", asserted_ext("alice", "chosen")),
+        ("identity", identity_ext("alice")),
+    ];
+    for (source, session) in sessions {
+        let call = |tool: &str| {
+            let mut ext = session.clone();
+            set_tool_meta(&mut ext, tool);
+            ext
+        };
+        for (first, first_allowed, next_allowed) in [
+            ("adds_nothing", true, true),
+            ("adds_before", true, false),
+            ("adds_in_both_phases", true, false),
+            ("adds_and_denies", false, false),
+        ] {
+            let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+            let one = tagger_manager_with_store_and_yaml(Arc::clone(&store), YAML).await;
+            let other = tagger_manager_with_store_and_yaml(store, YAML).await;
+
+            let (request, _) = one
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), call(first), None)
+                .await;
+            assert_eq!(request.continue_processing, first_allowed, "{first}");
+            if first_allowed {
+                let (response, _) = one
+                    .invoke_named::<CmfHook>(
+                        "cmf.tool_post_invoke",
+                        cmf_payload(),
+                        call(first),
+                        None,
+                    )
+                    .await;
+                assert!(response.continue_processing, "{first}");
+            }
+
+            let (next, _) = other
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), call("send"), None)
+                .await;
+            assert_eq!(
+                next.continue_processing, next_allowed,
+                "{source} session, after {first}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1550,6 +1899,8 @@ async fn a_tainting_route_is_still_recorded_modified() {
 async fn a_list_that_contains_cannot_search_denies_the_request() {
     for (hook, phase, side) in [
         ("cmf.tool_pre_invoke", "pre_invocation", "args"),
+        // The arguments still decide what may be done with the answer.
+        ("cmf.tool_post_invoke", "post_invocation", "args"),
         ("cmf.tool_post_invoke", "post_invocation", "result"),
     ] {
         let mgr = Arc::new(PolicyEngine::default());
@@ -1603,7 +1954,186 @@ routes:
 
             let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
 
-            assert_goes_on(&result, goes_on, &format!("{side}: {tags}"));
+            assert_goes_on(&result, goes_on, &format!("{phase} {side}: {tags}"));
+        }
+    }
+}
+
+/// A tool may answer with a list or an object that has no field name to read.
+#[tokio::test]
+async fn a_whole_result_that_contains_cannot_search_denies_the_response() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      post_invocation:
+        - \"result contains 'secret': deny\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (answer, goes_on) in [
+        (serde_json::json!(["public"]), true),
+        (serde_json::json!(["secret"]), false),
+        (serde_json::json!(["secret", {}]), false),
+        (serde_json::json!(["secret", []]), false),
+        (serde_json::json!({ "items": ["secret"] }), false),
+    ] {
+        let content = serde_json::from_value(serde_json::json!({
+            "tool_call_id": "1", "tool_name": "get_weather", "content": answer,
+        }))
+        .expect("a tool result");
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolResult { content }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_post_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, goes_on, "{answer}");
+    }
+}
+
+/// Each call ends in time, so only the limit of the whole policy can deny.
+#[tokio::test(start_paused = true)]
+async fn a_policy_that_outlasts_its_time_limit_denies_the_request() {
+    struct AllowsAfter(Duration);
+    #[async_trait]
+    impl PdpResolver for AllowsAfter {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cedar
+        }
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            tokio::time::sleep(self.0).await;
+            Ok(PdpDecision {
+                cacheable: false,
+                decision: Decision::Allow,
+                diagnostics: Vec::new(),
+            })
+        }
+    }
+    for (setting, seconds_a_call, goes_on) in [
+        ("", 10, true),
+        ("", 20, false),
+        ("plugin_timeout: 5", 4, false),
+        ("plugin_timeout: 60", 20, true),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        let mut options = AplOptions::in_process();
+        options.pdps = vec![Arc::new(AllowsAfter(Duration::from_secs(seconds_a_call)))];
+        register_apl(&mgr, options);
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+  {setting}
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - cedar: {{ action: read, resource: {{ type: Repo, id: a }} }}
+        - cedar: {{ action: read, resource: {{ type: Repo, id: b }} }}
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+
+        assert_eq!(
+            result.continue_processing, goes_on,
+            "`{setting}`, {seconds_a_call} seconds a call"
+        );
+    }
+}
+
+/// The condition is the only thing here that asks a decision point, and it does
+/// not hold, so the denial it guards would not run.
+#[tokio::test]
+async fn a_condition_for_a_decision_point_denies_input_nested_too_deeply() {
+    struct NeverHolds;
+    #[async_trait]
+    impl PdpResolver for NeverHolds {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cel
+        }
+        async fn evaluate(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            panic!("no step asks for a decision")
+        }
+        fn condition_variables(&self, _call: &PdpCall) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        async fn evaluate_condition(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            Ok(false)
+        }
+    }
+    for (hook, phase) in [
+        ("cmf.tool_pre_invoke", "pre_invocation"),
+        ("cmf.tool_post_invoke", "post_invocation"),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        let mut options = AplOptions::in_process();
+        options.pdps = vec![Arc::new(NeverHolds)];
+        register_apl(&mgr, options);
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      {phase}:
+        - {{ when: {{ cel: 'true' }}, do: [deny] }}
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (depth, goes_on) in [(1, true), (MAX_STRUCTURED_DEPTH + 1, false)] {
+            let value = (0..depth).fold(
+                serde_json::json!("leaf"),
+                |inner, _| serde_json::json!({ "in": inner }),
+            );
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([("deep".to_owned(), value)]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
+
+            assert_eq!(result.continue_processing, goes_on, "{phase}: {depth}");
         }
     }
 }
@@ -2383,4 +2913,121 @@ routes:
             }
         }
     }
+}
+
+#[tokio::test]
+async fn labels_survive_a_later_plugin_that_cannot_see_them() {
+    let (decision, labels) = run_labellers(
+        r#"
+      - "run(first)"
+      - "run(second)"
+"#,
+    )
+    .await;
+
+    assert_eq!(decision, Decision::Allow);
+    assert_eq!(
+        labels,
+        ["first", "second"],
+        "the second write-back must keep the first plugin's label"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// Adds a label named after the plugin.
+struct Labeller {
+    cfg: PluginConfig,
+}
+
+#[async_trait]
+impl Plugin for Labeller {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for Labeller {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let mut owned = extensions.cow_copy();
+        let security = owned.security.get_or_insert_with(Default::default);
+        security.add_label(self.cfg.name.clone());
+        PluginResult::modify_extensions(owned)
+    }
+}
+
+struct LabellerFactory;
+
+impl PluginFactory for LabellerFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(Labeller {
+            cfg: config.clone(),
+        });
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                "cmf.tool_pre_invoke",
+                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+/// Run `steps` over two labellers, of which only the first can read labels.
+/// Returns the verdict and the labels in shared state afterwards.
+async fn run_labellers(steps: &str) -> (Decision, Vec<String>) {
+    const PLUGINS: &str = "
+plugins:
+  - name: first
+    kind: labeller
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels, read_labels]
+  - name: second
+    kind: labeller
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels]
+";
+    let mgr = PolicyEngine::default();
+    mgr.register_factory("labeller", Box::new(LabellerFactory));
+    let yaml = format!("engine_settings:\n  dispatch: hooks{PLUGINS}");
+    let cfg = praxis_policy_core::config::parse_config(&yaml).expect("parse_config");
+    mgr.load_config(cfg).expect("load_config");
+    mgr.initialize().await.expect("initialize");
+    let mgr = Arc::new(mgr);
+
+    let yaml = format!("{PLUGINS}route:\n  authorization:\n    pre_invocation:{steps}");
+    let cfg = compile_test_policy("labels", &yaml).expect("compile_test_policy");
+    let plan = DispatchCache::new()
+        .get_or_build(&Arc::new(cfg.route.clone()), &cfg.plugins, &mgr)
+        .await;
+    let store = Arc::new(MemorySessionStore::new());
+    let invoker = Arc::new(
+        CmfPluginInvoker::for_request(mgr, Extensions::default(), cmf_payload(), plan, store)
+            .await
+            .expect("for_request"),
+    );
+    let decision = evaluate_route(
+        &cfg.route,
+        &mut AttributeBag::new(),
+        &mut empty_payload(),
+        &(Arc::new(AllowPdp) as Arc<dyn PdpResolver>),
+        &(invoker.clone() as Arc<dyn praxis_policy_apl_core::PluginInvoker>),
+        &(Arc::new(NoopDelegationInvoker) as Arc<dyn praxis_policy_apl_core::DelegationInvoker>),
+        &(Arc::new(NoopElicitationInvoker) as Arc<dyn praxis_policy_apl_core::ElicitationInvoker>),
+    )
+    .await;
+
+    let security = invoker.current_extensions().await.security;
+    let mut labels: Vec<_> = security
+        .map(|security| security.labels.iter().cloned().collect())
+        .unwrap_or_default();
+    labels.sort();
+    (decision.decision, labels)
 }

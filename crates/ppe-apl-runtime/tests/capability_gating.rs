@@ -44,8 +44,8 @@ use praxis_policy_core::extensions::raw_credentials::{
     Credential, RawCredentialsExtension, RawDelegatedToken, RawInboundToken, TokenKind, TokenRole,
 };
 use praxis_policy_core::extensions::{
-    AcquiredFacts, ClientExtension, LlmRequestDocument, MetaExtension, MetadataCacheDisposition,
-    SecurityExtension, SubjectExtension, WorkloadIdentity,
+    AcquiredFacts, AgentExtension, ClientExtension, DelegationExtension, LlmRequestDocument,
+    MetaExtension, MetadataCacheDisposition, SecurityExtension, SubjectExtension, WorkloadIdentity,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
@@ -109,10 +109,16 @@ impl PluginFactory for LabelReaderFactory {
         });
         Ok(PluginInstance {
             plugin: plugin.clone(),
-            handlers: vec![(
-                "cmf.tool_pre_invoke",
-                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
-            )],
+            handlers: vec![
+                (
+                    "cmf.tool_pre_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin.clone())),
+                ),
+                (
+                    "cmf.tool_post_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+                ),
+            ],
         })
     }
 }
@@ -284,10 +290,16 @@ impl PluginFactory for LabelWriterFactory {
         });
         Ok(PluginInstance {
             plugin: plugin.clone(),
-            handlers: vec![(
-                "cmf.tool_pre_invoke",
-                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
-            )],
+            handlers: vec![
+                (
+                    "cmf.tool_pre_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin.clone())),
+                ),
+                (
+                    "cmf.tool_post_invoke",
+                    Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+                ),
+            ],
         })
     }
 }
@@ -1202,6 +1214,72 @@ global:
     }
 }
 
+/// The same for who the caller is and who acts for them.
+#[tokio::test]
+async fn a_policy_reads_every_identity_attribute_without_a_plugin() {
+    let banned = || std::collections::HashSet::from(["banned".to_owned()]);
+    for (condition, denied) in [
+        ("subject.id == 'mallory'", true),
+        ("subject.id == 'alice'", false),
+        ("role.banned", true),
+        ("role.other", false),
+        ("perm.banned", true),
+        ("perm.other", false),
+        ("team.banned", true),
+        ("team.other", false),
+        ("claim.org == 'evil'", true),
+        ("claim.org == 'good'", false),
+        ("security.labels contains 'tainted'", true),
+        ("security.labels contains 'other'", false),
+        ("agent.agent_id == 'a1'", true),
+        ("agent.agent_id == 'a2'", false),
+        ("delegation.depth > 1", true),
+        ("delegation.depth > 5", false),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    pre_invocation: [\"{condition}: deny\"]
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        let mut security = SecurityExtension::default();
+        security.subject = Some(SubjectExtension {
+            id: Some("mallory".to_owned()),
+            roles: banned(),
+            permissions: banned(),
+            teams: banned(),
+            claims: [("org".to_owned(), "evil".into())].into(),
+            ..Default::default()
+        });
+        security.add_label("tainted".to_owned());
+        let mut agent = AgentExtension::default();
+        agent.agent_id = Some("a1".to_owned());
+        let mut delegation = DelegationExtension::default();
+        delegation.delegated = true;
+        delegation.depth = 3;
+        let ext = Extensions {
+            meta: Some(Arc::new(meta_for_tool("get_weather"))),
+            security: Some(Arc::new(security)),
+            agent: Some(Arc::new(agent)),
+            delegation: Some(Arc::new(delegation)),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+            .await;
+
+        assert_eq!(result.is_denied(), denied, "{condition}");
+    }
+}
+
 /// Plugin declares `append_labels` and emits a new label via
 /// `modify_extensions`. The synthetic `AplRouteHandler` must also be
 /// granted `append_labels` (from the per-route union) so its outer
@@ -1267,6 +1345,195 @@ routes:
             .is_some(),
         "merging child extension changes must preserve parent metadata"
     );
+}
+
+/// One policy that runs `label-writer`, then a second plugin.
+struct Overrides {
+    /// What the plugin lists itself.
+    listed: &'static str,
+    /// The route's override of `label-writer`.
+    route: &'static str,
+    /// The override that `global.defaults` gives every tool.
+    default: &'static str,
+    /// What the second plugin lists.
+    beside: &'static str,
+    /// The half of the route that runs both, and its hook.
+    half: (&'static str, &'static str),
+}
+
+const REQUEST: (&str, &str) = ("pre_invocation", "cmf.tool_pre_invoke");
+const RESPONSE: (&str, &str) = ("post_invocation", "cmf.tool_post_invoke");
+
+/// Whether `label-writer` can add its label under these overrides.
+async fn writer_adds_its_label(overrides: &Overrides) -> bool {
+    let Overrides {
+        listed,
+        route,
+        default,
+        beside,
+        half: (half, hook),
+    } = overrides;
+    let yaml = format!(
+        r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: label-writer
+    kind: label-writer
+    hooks: [{hook}]
+    capabilities: [{listed}]
+  - name: label-reader
+    kind: label-reader
+    hooks: [{hook}]
+    capabilities: [{beside}]
+global:
+  defaults:
+    tool:
+      plugins: {default}
+routes:
+  - tool: get_weather
+    plugins:
+      label-writer: {route}
+    authorization:
+      {half}:
+        - "run(label-writer)"
+        - "run(label-reader)"
+"#
+    );
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("label-writer", Box::new(LabelWriterFactory));
+    mgr.register_factory(
+        "label-reader",
+        Box::new(LabelReaderFactory {
+            observed_labels: Arc::default(),
+        }),
+    );
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(&yaml).expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    let (result, _bg) = mgr
+        .invoke_named::<CmfHook>(hook, cmf_payload("hi"), extensions_with_label("SENT"), None)
+        .await;
+
+    assert!(result.continue_processing, "{:?}", result.violation);
+    let security = result.modified_extensions.expect("extensions").security;
+    security.expect("a security slot").has_label("APPENDED")
+}
+
+/// A route's capability list replaces the plugin's own and the one that a wider
+/// layer gives, also when the route changes other settings of the plugin.
+#[tokio::test]
+async fn route_capabilities_hold_beside_route_settings() {
+    // The second plugin keeps `append_labels` on the route's own handler, which
+    // would otherwise refuse the label whatever the first one holds.
+    const BOTH: &str = "append_labels, read_labels";
+    const PLAIN: Overrides = Overrides {
+        listed: BOTH,
+        route: "{}",
+        default: "{}",
+        beside: BOTH,
+        half: REQUEST,
+    };
+    for route in [
+        "{ config: { limit: 1 } }",
+        "{ config: { limit: 1 }, capabilities: [append_labels] }",
+    ] {
+        let overrides = Overrides { route, ..PLAIN };
+        assert!(writer_adds_its_label(&overrides).await, "{route}");
+    }
+    for route in [
+        "{ capabilities: [read_labels] }",
+        "{ capabilities: [] }",
+        "{ config: { limit: 1 }, capabilities: [read_labels] }",
+        "{ config: { limit: 1 }, capabilities: [] }",
+        "{ on_error: ignore, capabilities: [read_labels] }",
+        "{ on_error: ignore, config: { limit: 1 }, capabilities: [read_labels] }",
+    ] {
+        for default in ["{}", "{ label-writer: { capabilities: [append_labels] } }"] {
+            let overrides = Overrides {
+                route,
+                default,
+                ..PLAIN
+            };
+            let added = writer_adds_its_label(&overrides).await;
+            assert!(!added, "{route} over {default}");
+        }
+    }
+
+    // A capability that only the route gives has to reach the handler as well,
+    // in the half that runs the plugin.
+    for half in [REQUEST, RESPONSE] {
+        let given = Overrides {
+            listed: "",
+            route: "{ capabilities: [append_labels] }",
+            beside: "read_labels",
+            half,
+            ..PLAIN
+        };
+        assert!(writer_adds_its_label(&given).await, "{half:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_scoped_route_does_not_share_its_capabilities() {
+    const POLICY: &str = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: label-writer
+    kind: label-writer
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_labels]
+  - name: label-reader
+    kind: label-reader
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels, read_labels]
+routes:
+  - tool: pay
+    meta: { scope: hr }
+    plugins:
+      label-writer: { capabilities: [append_labels, read_labels] }
+    authorization:
+      pre_invocation: ["run(label-writer)", "run(label-reader)"]
+  - tool: pay
+    plugins:
+      label-writer: { capabilities: [] }
+    authorization:
+      pre_invocation: ["run(label-writer)", "run(label-reader)"]
+"#;
+
+    for order in [[Some("hr"), None], [None, Some("hr")]] {
+        let engine = Arc::new(PolicyEngine::default());
+        engine.register_factory("label-writer", Box::new(LabelWriterFactory));
+        engine.register_factory(
+            "label-reader",
+            Box::new(LabelReaderFactory {
+                observed_labels: Arc::default(),
+            }),
+        );
+        register_apl(&engine, AplOptions::in_process());
+        engine.load_config_yaml(POLICY).expect("load_config_yaml");
+        engine.initialize().await.expect("initialize");
+
+        for scope in order {
+            let mut extensions = extensions_with_label("SENT");
+            extensions.meta = Some(Arc::new(MetaExtension {
+                scope: scope.map(str::to_owned),
+                ..meta_for_tool("pay")
+            }));
+            let (result, _background) = engine
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), extensions, None)
+                .await;
+
+            assert!(result.continue_processing, "{:?}", result.violation);
+            let added = result
+                .modified_extensions
+                .and_then(|extensions| extensions.security)
+                .is_some_and(|security| security.has_label("APPENDED"));
+            assert_eq!(added, scope.is_some(), "scope {scope:?} in {order:?}");
+        }
+    }
 }
 
 /// A Vault-style delegate must receive the inbound caller JWT and its minted
@@ -2113,6 +2380,38 @@ async fn adds_label(engine: &PolicyEngine, tool: &str, scope: Option<&str>) -> b
     let result = call(engine, tool, scope).await;
     assert!(result.continue_processing, "{:?}", result.violation);
     has_added_label(&result)
+}
+
+/// Builds a label writer whose own config claims `append_labels`, whatever the
+/// policy lists.
+struct ClaimingLabelWriterFactory;
+
+impl PluginFactory for ClaimingLabelWriterFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let mut claimed = config.clone();
+        claimed.capabilities.insert("append_labels".to_owned());
+        LabelWriterFactory.create(&claimed)
+    }
+}
+
+#[tokio::test]
+async fn a_plugins_own_claim_does_not_count_on_any_route() {
+    let given_nothing = label_route("tool: pay", "");
+    let without_a_list = given_nothing.replace("{ capabilities: [] }", "{}");
+    let unnamed = given_nothing.replace(
+        "    plugins:\n      label-writer: { capabilities: [] }\n",
+        "",
+    );
+    for route in [given_nothing, without_a_list, unnamed] {
+        let engine = label_engine(AplOptions::in_process());
+        engine.register_factory("label-writer", Box::new(ClaimingLabelWriterFactory));
+        engine
+            .load_config_yaml(&format!("{LABEL_PLUGINS}routes:{route}"))
+            .expect("it loads");
+        engine.initialize().await.expect("it initializes");
+
+        assert!(!adds_label(&engine, "pay", None).await, "{route}");
+    }
 }
 
 #[tokio::test]

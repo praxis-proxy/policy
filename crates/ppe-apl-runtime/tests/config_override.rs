@@ -306,6 +306,52 @@ routes:
     );
 }
 
+/// An override is for the plugin, wherever the request's policy runs it. That
+/// includes the steps that a default, a group or a route takes over from
+/// `global`.
+#[tokio::test]
+async fn an_override_reaches_the_steps_of_the_global_policy() {
+    const OPEN: &str = "plugins: { gate: { config: { allowlist: [open] } } }";
+    for place in ["nowhere", "default", "group", "route"] {
+        let at = |here| if place == here { OPEN } else { "" };
+        let (mgr, _instances) = build_manager(&format!(
+            "
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: gate
+    kind: allowlist-gate
+    hooks: [cmf.tool_pre_invoke]
+    config:
+      allowlist: [closed]
+global:
+  authorization:
+    pre_invocation: [run(gate)]
+  defaults:
+    tool: {{ {} }}
+groups:
+  team: {{ {} }}
+routes:
+  - tool: tool_a
+    groups: team
+    {}
+",
+            at("default"),
+            at("group"),
+            at("route"),
+        ))
+        .await;
+        let ext = Extensions {
+            meta: Some(Arc::new(meta_for_tool("tool_a"))),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+            .await;
+        assert_eq!(result.continue_processing, place != "nowhere", "{place}");
+    }
+}
+
 /// Run `tool_b` twice. The dispatch cache must memoize the override
 /// instance built on the first call so the second call doesn't trigger
 /// another factory invocation. Two routes with overrides should still

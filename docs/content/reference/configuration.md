@@ -102,6 +102,14 @@ plugin's own entry is, so a value the factory refuses fails the load. An
 [Reading a secret from a plugin](#reading-a-secret-from-a-plugin) for
 when narrowing one fails.
 
+An override applies wherever the request's policy runs the plugin, including in
+steps inherited from a less specific level. So a route, a group or
+`global.defaults.<entity>:` can change how strict a `run(name)` step of
+`global:` is.
+
+A more specific `args:` or `result:` rule replaces an inherited one for the
+same field, where the steps under `authorization:` add up.
+
 ## Plugins
 
 Each entry declares how a plugin is identified, where it runs, and what

@@ -770,6 +770,20 @@ async fn a_condition_error_denies_before_any_resolver_runs() {
               do: [token-review]
             - fallback
 ",
+        "      - fallback
+      - when: \"http.path == '/other'\"
+        do: [token-review]
+      - when: \"http.method > 1\"
+        do: [token-review]
+",
+        "      - first_applicable:
+          steps:
+            - when: \"http.path == '/other'\"
+              do: [token-review]
+            - when: \"http.method > 1\"
+              do: [token-review]
+            - fallback
+",
     ] {
         let (mgr, ledger) = engine(entries).await;
 

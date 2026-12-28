@@ -379,6 +379,8 @@ mod tests {
             (r#"{"a.o":[{}],"a":{"o.id":"ok"}}"#, "args.a.o.id"),
             // Neither the other list nor the key that sorts between hides it.
             (r#"{"n":[{}],"o":[{}],"o-":1,"o.id":"ok"}"#, "args.o.id"),
+            // Nor does a plain name after it.
+            (r#"{"o":[{}],"o.id":"ok","z":1}"#, "args.o.id"),
         ] {
             let args: Value = serde_json::from_str(args).unwrap();
             assert_eq!(
@@ -626,6 +628,67 @@ mod tests {
         extract_args(&args, &mut bag).unwrap();
         assert_eq!(bag.get("args.deep"), Some(&AttributeValue::NonScalar));
         assert_eq!(bag.get("args.objs"), Some(&AttributeValue::NonScalar));
+    }
+
+    /// A caller picks the type of what they send. If one type counted as missing,
+    /// sending it would lift every deny rule that reads the field.
+    #[test]
+    fn whatever_a_message_holds_is_present() {
+        for text in [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "-0.0",
+            "1.5",
+            "1e-400",
+            "1e300",
+            "9007199254740993",
+            "-9223372036854775808",
+            "9223372036854775807",
+            "9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "\"\"",
+            "\"a\"",
+            "[]",
+            "[null]",
+            "[\"a\", 1, true]",
+            "[18446744073709551616]",
+            "[[]]",
+            "[{}]",
+            "{}",
+            "{\"a\": null}",
+        ] {
+            let value: Value = serde_json::from_str(text).unwrap();
+            let nested = json!({ "o": { "v": value } });
+            let field = json!({ "v": value });
+            let unnamed = json!({ "": value });
+            let deep = (0..40).fold(value.clone(), |inner, _| json!({ "o": inner }));
+            let deep_key = ".o".repeat(40);
+            for (message, key) in [
+                (&value, ""),
+                (&field, ".v"),
+                (&nested, ".o.v"),
+                (&unnamed, "."),
+                (&deep, deep_key.as_str()),
+            ] {
+                let mut bag = AttributeBag::new();
+                extract_args(message, &mut bag).unwrap();
+                extract_result(message, &mut bag).unwrap();
+                for side in ["args", "result"] {
+                    let key = format!("{side}{key}");
+                    assert!(bag.contains(&key), "{key}: {text}");
+                    assert_eq!(
+                        bag.is_rounded_list(&key),
+                        text == "[18446744073709551616]",
+                        "{key}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     /// Each of these is flattened, so each has to say which names it had.
