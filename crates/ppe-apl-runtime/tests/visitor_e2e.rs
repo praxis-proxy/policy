@@ -1506,6 +1506,42 @@ routes:
 }
 
 #[tokio::test]
+async fn a_text_redaction_covers_every_text_part() {
+    for (block, hook, entity, role) in [
+        ("args", "cmf.llm_input", "llm", Role::User),
+        ("result", "cmf.llm_output", "llm", Role::Assistant),
+        ("result", "cmf.tool_post_invoke", "tool", Role::Tool),
+        ("result", "cmf.resource_post_fetch", "resource", Role::Tool),
+    ] {
+        for (stages, left) in [("redact", "[REDACTED]"), ("redact | mask(2)", "********D]")] {
+            let yaml = format!(
+                "engine_settings:\n  dispatch: policy\nroutes:\n  - {entity}: '*'\n    {block}:\n      '**': '{stages}'\n"
+            );
+            let mgr = build_manager_with_visitor(&yaml).await;
+            let ext = Extensions {
+                meta: Some(Arc::new(meta_for_entity(entity, "one"))),
+                ..Default::default()
+            };
+            let text = |text: &str| ContentPart::Text {
+                text: text.to_owned(),
+            };
+            let payload = MessagePayload {
+                message: Message::with_content(role, vec![text("SSN "), text("123-45-6789")]),
+            };
+
+            let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
+
+            assert!(result.continue_processing, "{hook}: the redaction allows");
+            assert_eq!(
+                forwarded(&result).message.get_text_content(),
+                left,
+                "{hook}: the rule reads all text parts, so none may keep its text"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_double_star_redaction_of_tool_call_args_is_denied() {
     let yaml = r#"
 engine_settings:

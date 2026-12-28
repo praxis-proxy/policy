@@ -108,7 +108,8 @@ string. `==` and `!=` work on it; `contains` does not, because `contains` tests
 set membership, and on a string it is always false. `args contains 'password'`
 therefore never matches. Inspecting what the text says is a plugin's job, such
 as `pii-scanner`, or an `args:` / `result:` field pipeline's, which operates
-on the same value and is how a whole message is redacted.
+on the same value and is how a whole message is redacted. If a pipeline changes the
+text, the first text part holds the new text and the other text parts are removed.
 
 ## What a route cannot read
 

@@ -115,17 +115,23 @@ impl Projection {
     }
 }
 
-/// Replace the first text part, or append one when the message has no text part.
+/// Replace the whole text of a message, which policy reads as one string.
+///
+/// The first text part takes the new text and the others are removed, since
+/// they hold text that the new one replaces. Appends a part when the message
+/// has no text part.
 pub(crate) fn rewrite_message_text(msg: &mut Message, new_text: &str) {
-    for part in &mut msg.content {
-        if let ContentPart::Text { text } = part {
-            *text = new_text.to_owned();
-            return;
-        }
-    }
-    msg.content.push(ContentPart::Text {
-        text: new_text.to_owned(),
+    let mut new_text = Some(new_text.to_owned());
+    msg.content.retain_mut(|part| match part {
+        ContentPart::Text { text } => new_text.take().is_some_and(|new_text| {
+            *text = new_text;
+            true
+        }),
+        _ => true,
     });
+    if let Some(text) = new_text {
+        msg.content.push(ContentPart::Text { text });
+    }
 }
 
 /// Return the arguments addressed by `projection`.
@@ -1605,6 +1611,31 @@ mod tests {
             extract_result_from_message(&msg),
             Value::String("replaced".to_owned())
         );
+    }
+
+    #[test]
+    fn rewriting_text_replaces_every_text_part() {
+        let text = |text: &str| ContentPart::Text {
+            text: text.to_owned(),
+        };
+        let thinking = || ContentPart::Thinking {
+            text: "kept".to_owned(),
+        };
+        let mut msg = Message::with_content(
+            Role::Assistant,
+            vec![thinking(), text("SSN "), thinking(), text("123-45-6789")],
+        );
+
+        rewrite_message_text(&mut msg, "[REDACTED]");
+
+        assert_eq!(msg.get_text_content(), "[REDACTED]");
+        assert_eq!(
+            msg.content.len(),
+            3,
+            "parts of another kind must stay: {:?}",
+            msg.content
+        );
+        assert!(matches!(msg.content[1], ContentPart::Text { .. }));
     }
 
     #[test]

@@ -219,6 +219,12 @@ A rate limit that counts by such a header denies with `ratelimit.missing_attribu
 A host that merges headers whose names differ only in case, as HTTP allows, is not
 affected.
 
+### A field rule on text changes every text part
+
+A rule such as `"**": redact` reads the text parts of a message as one string, but
+only the first part took the new text, and the others kept theirs. Now the first
+text part holds the new text and the other text parts are removed.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with
