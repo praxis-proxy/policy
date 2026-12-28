@@ -1352,7 +1352,7 @@ mod cache_tests {
     }
 
     #[tokio::test]
-    async fn a_cached_plan_does_not_keep_the_plugins_registered_when_it_was_built() {
+    async fn a_cached_plan_does_not_keep_the_lineup_it_was_built_from() {
         let engine = PolicyEngine::default();
         let cache = DispatchCache::new();
         let route = Arc::new(CompiledRoute::new("tool:idle"));
