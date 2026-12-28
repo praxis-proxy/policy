@@ -112,6 +112,33 @@ async fn a_route_dropping_a_required_secret_denies() {
 }
 
 #[tokio::test]
+async fn an_approver_that_cannot_start_for_a_route_denies() {
+    let fixture = Fixture::new();
+    let engine = fixture
+        .engine(
+            HOOK_ELICIT,
+            "{required: true}",
+            "[read_headers]",
+            r#"require_approval(probe, from: "alice@example.com", on_error: continue)"#,
+        )
+        .await
+        .expect("the base instance initializes");
+
+    for _ in 0..2 {
+        let result = call(&engine).await;
+        assert!(
+            !result.continue_processing,
+            "a call must not go on without its approval"
+        );
+        assert_eq!(
+            result.violation.expect("a denial carries a violation").code,
+            "elicitation.invalid"
+        );
+    }
+    assert!(fixture.served().is_empty(), "no instance served");
+}
+
+#[tokio::test]
 async fn dropping_a_grant_outside_the_dispatch_plan_is_refused_at_load() {
     for hook in [HOOK_IDENTITY_RESOLVE, HOOK_RATELIMIT_POST_IDENTITY] {
         let fixture = Fixture::new();

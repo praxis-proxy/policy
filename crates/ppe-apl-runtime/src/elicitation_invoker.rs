@@ -106,18 +106,25 @@ impl ElicitationPluginInvoker {
         self
     }
 
-    /// Resolve the route's `elicit` entry for `plugin_name`, or
-    /// `NotFound` (which the evaluator's `on_error` then handles). Routes
-    /// that don't reference this plugin won't have it in the plan.
+    /// Resolve the route's `elicit` entry for `plugin_name`. A plugin without one
+    /// is not registered, or could not be built for the route. That is `Rejected`,
+    /// not `NotFound`: under `on_error: continue`, going on would drop the approval.
     fn entry_for(
         &self,
+        op: &str,
         plugin_name: &str,
     ) -> Result<praxis_policy_core::registry::HookEntry, ElicitationError> {
         self.plan
             .elicitation_entries
             .get(plugin_name)
             .cloned()
-            .ok_or_else(|| ElicitationError::NotFound(plugin_name.to_owned()))
+            .ok_or_else(|| ElicitationError::Rejected {
+                code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                reason: format!(
+                    "{op}: plugin `{plugin_name}` is not registered for approvals, or could not \
+                     be started for this route"
+                ),
+            })
     }
 
     /// Common dispatch: invoke the resolved entry with `payload`, returns
@@ -131,7 +138,7 @@ impl ElicitationPluginInvoker {
         plugin_name: &str,
         payload: ElicitationPayload,
     ) -> Result<ElicitationPayload, ElicitationError> {
-        let entry = self.entry_for(plugin_name)?;
+        let entry = self.entry_for(op, plugin_name)?;
         // The load checks this too, but an application can register the plugin
         // after it.
         let mode = entry.plugin_ref.trusted_config().mode;

@@ -47,7 +47,7 @@ use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::hooks::{HookMetadata, HookPhase, lookup_hook_metadata};
 use praxis_policy_core::loaded_plugins::{LoadedPlugins, PluginLineup};
 use praxis_policy_core::metadata::HOOK_METADATA_FETCH;
-use praxis_policy_core::plugin::OnError;
+use praxis_policy_core::plugin::{OnError, PluginMode};
 use praxis_policy_core::registry::HookEntry;
 
 use praxis_policy_apl_core::constraint::{RestrictSpec, StringSetSpec};
@@ -139,7 +139,8 @@ pub struct RouteDispatchPlan {
     /// declared `require_approval(...)` / `confirm(...)` / … steps. Same
     /// `name → entry` shape as `delegation_entries` — elicitation routes
     /// by plugin name, not by `(kind, channel)`. Empty when the route has
-    /// no elicitation.
+    /// no elicitation. A step whose plugin is missing here denies, whatever its
+    /// `on_error` says, so a plugin with `mode: disabled` is listed too.
     pub elicitation_entries: HashMap<String, HookEntry>,
     /// Metadata source name → resolved `metadata.fetch` entry.
     pub metadata_entries: HashMap<String, HookEntry>,
@@ -242,13 +243,27 @@ impl RouteDispatchPlan {
                 .find(|(hook_name, _)| hook_name == HOOK_ELICIT);
             if let Some((_, entry)) = elicit_entry {
                 plan.elicitation_entries.insert(name, entry);
+                continue;
+            }
+            // Without the overrides, these are the entries it is registered with.
+            // One that its author turned off is never asked, so it needs no copy.
+            let turned_off = engine
+                .build_override_entries_from(lineup, &name, None, None, None)
+                .await
+                .into_iter()
+                .find(|(hook_name, entry)| {
+                    hook_name == HOOK_ELICIT
+                        && entry.plugin_ref.trusted_config().mode == PluginMode::Disabled
+                });
+            if let Some((_, entry)) = turned_off {
+                plan.elicitation_entries.insert(name, entry);
             } else {
                 tracing::warn!(
                     plugin = %name,
                     route = %route.route_key,
-                    "APL route references elicitation plugin not registered under \
-                     elicit hook — `require_approval(...)`/`confirm(...)` step will \
-                     fail at dispatch",
+                    "an elicitation plugin of this route is not registered under the elicit \
+                     hook, or its copy for the route could not be started; calls that need \
+                     its approval are denied",
                 );
             }
         }

@@ -881,7 +881,7 @@ A route that drops a grant runs its own instance of the plugin, initialized
 without that handle, because the shared instance already holds it. Loading warns
 about the drop. The instance is built on the route's first request, so a plugin
 that requires the value fails there rather than at startup, and the route denies
-unless a delegation or elicitation step sets `on_error: continue`.
+unless it is a delegation plugin and the step sets `on_error: continue`.
 
 Identity and rate-limit plugins always run their own entry, which holds the
 secret. An override that drops a grant from one is refused at load.

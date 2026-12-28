@@ -60,8 +60,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   count `5.0` in a list as `5`. A policy that uses `contains` with a fraction no
   longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: approval plugins need `mode: sequential`.** The other modes can
-  drop the answer. An approval plugin that an error has turned off denies the
-  calls that need it. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+  drop the answer. An approval plugin that an error has turned off, whose copy for
+  a route cannot start, or that is not registered denies the calls that need it. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an unknown entity type is denied** with `unknown_entity_type` when
   the configuration declares a policy.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))

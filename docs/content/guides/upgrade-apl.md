@@ -312,7 +312,9 @@ with `elicitation.invalid`. Use `mode: sequential`, the default.
 
 An approval plugin with `on_error: disable` that fails once is off until the next
 reload. The calls that need its approval are now denied with `elicitation.invalid`.
-They used to go on if the step had `on_error: continue`.
+They used to go on if the step had `on_error: continue`. The same goes for a route
+whose own copy of the plugin cannot start, and for a plugin that is not registered. To
+let such calls go on, register the plugin with `mode: disabled`.
 
 ---
 
