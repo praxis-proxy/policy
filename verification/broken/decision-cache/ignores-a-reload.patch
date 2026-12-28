@@ -1,0 +1,13 @@
+Breaks: a_decision_in_flight_across_a_reload_is_not_cached
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -141,7 +141,7 @@
+ 
+ /// The generation that `counter` shows. A cache without one never changes.
+ fn current(counter: Option<&AtomicU64>) -> u64 {
+-    counter.map_or(0, |counter| counter.load(Ordering::Acquire))
++    counter.map_or(0, |_| 0)
+ }
+ 
+ #[async_trait]

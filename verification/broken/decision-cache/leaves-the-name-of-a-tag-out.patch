@@ -1,0 +1,12 @@
+Breaks: tagged_yaml_is_part_of_the_digest
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -201,7 +201,6 @@
+         },
+         serde_yaml::Value::Tagged(tagged) => {
+             hasher.absorb([9_u8])?;
+-            hash_bytes(hasher, tagged.tag.to_string().as_bytes())?;
+             hash_yaml(hasher, &tagged.value)?;
+         },
+     }

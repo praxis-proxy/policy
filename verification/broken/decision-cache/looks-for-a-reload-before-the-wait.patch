@@ -1,0 +1,14 @@
+Breaks: a_reload_while_a_lookup_waits_is_noticed
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -112,8 +112,8 @@
+     /// applying it would clear the newer entries and write that older
+     /// generation back.
+     fn lookup(&self, key: &CacheKey) -> (Lookup, u64) {
++        let generation = current(self.config_generation.as_deref());
+         let mut store = self.lock_store();
+-        let generation = current(self.config_generation.as_deref());
+         (store.lookup(key, Instant::now(), generation), generation)
+     }
+ 

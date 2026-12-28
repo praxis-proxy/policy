@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_hashed_from_the_same_bytes
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -89,7 +89,7 @@
+ fn hash_dialect(hasher: &mut impl HashSink, dialect: &PdpDialect) -> Result<(), CryptoError> {
+     match dialect {
+         PdpDialect::Cedar => hasher.absorb([0_u8])?,
+-        PdpDialect::Opa => hasher.absorb([1_u8])?,
++        PdpDialect::Opa => hasher.absorb([0_u8])?,
+         PdpDialect::AuthZen => hasher.absorb([2_u8])?,
+         PdpDialect::NeMo => hasher.absorb([3_u8])?,
+         PdpDialect::Cel => hasher.absorb([4_u8])?,

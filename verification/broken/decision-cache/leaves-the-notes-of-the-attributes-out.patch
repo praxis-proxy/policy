@@ -1,0 +1,14 @@
+Breaks: what_a_bag_notes_beside_its_values_changes_the_digest
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -118,8 +118,7 @@
+         hash_bytes(hasher, key.as_bytes())?;
+         hash_attr(hasher, value)?;
+     }
+-    // `resolve_key` and `is_rounded_list` answer by more than the values.
+-    hash_json(hasher, &bag.notes())
++    Ok(())
+ }
+ 
+ fn hash_attr(hasher: &mut impl HashSink, value: &AttributeValue) -> Result<(), CryptoError> {

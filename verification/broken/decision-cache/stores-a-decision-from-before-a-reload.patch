@@ -1,0 +1,14 @@
+Breaks: asked != generation ==> final(self).entries@ == decided_under(*old(self), generation)
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -177,9 +177,6 @@
+         #[cfg(verus)]
+         proof! { trusted::a_cache_key_is_a_lawful_key(); }
+         self.follow(generation);
+-        if asked != generation {
+-            return Insert::Outdated;
+-        }
+         let slot = Slot {
+             decision,
+             expires_at,

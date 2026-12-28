@@ -1,0 +1,14 @@
+Breaks: a_reload_while_an_insert_waits_is_noticed
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -124,8 +124,8 @@
+             return;
+         };
+         let outcome = {
++            let generation = current(self.config_generation.as_deref());
+             let mut store = self.lock_store();
+-            let generation = current(self.config_generation.as_deref());
+             store.insert(key, decision, expires_at, now, asked, generation)
+         };
+         if matches!(outcome, Insert::Evicted) {

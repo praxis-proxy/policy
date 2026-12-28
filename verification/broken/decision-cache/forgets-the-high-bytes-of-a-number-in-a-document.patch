@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_hashed_from_the_same_bytes
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -270,7 +270,7 @@
+         serde_json::Value::Number(n) => {
+             if let Some(i) = n.as_i64() {
+                 hasher.absorb([2_u8])?;
+-                hasher.absorb(i.to_be_bytes())?;
++                hasher.absorb([i.to_be_bytes()[7]])?;
+             } else if let Some(u) = n.as_u64() {
+                 hasher.absorb([3_u8])?;
+                 hasher.absorb(u.to_be_bytes())?;

@@ -1,0 +1,16 @@
+Breaks: a_decision_that_expires_while_a_lookup_waits_is_not_used
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -112,9 +112,10 @@
+     /// applying it would clear the newer entries and write that older
+     /// generation back.
+     fn lookup(&self, key: &CacheKey) -> (Lookup, u64) {
++        let now = Instant::now();
+         let mut store = self.lock_store();
+         let generation = current(self.config_generation.as_deref());
+-        (store.lookup(key, Instant::now(), generation), generation)
++        (store.lookup(key, now, generation), generation)
+     }
+ 
+     /// Store `decision` unless the generation moved since `asked`.

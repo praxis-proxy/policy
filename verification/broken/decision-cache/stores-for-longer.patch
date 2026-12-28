@@ -1,0 +1,15 @@
+Breaks: asked == generation ==> {
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -180,6 +180,10 @@
+         if asked != generation {
+             return Insert::Outdated;
+         }
++        let expires_at = match self.entries.get(&key) {
++            Some(held) => held.expires_at,
++            None => expires_at,
++        };
+         let slot = Slot {
+             decision,
+             expires_at,

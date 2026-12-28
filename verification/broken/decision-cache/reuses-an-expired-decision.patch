@@ -1,0 +1,17 @@
+Breaks: match found {
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -142,11 +142,7 @@
+         let Some(slot) = self.entries.get(key) else {
+             return Lookup::Miss;
+         };
+-        if plumbing::is_live(slot.expires_at, now) {
+-            return Lookup::Hit(slot.decision.clone());
+-        }
+-        self.remove(key);
+-        Lookup::Expired
++        Lookup::Hit(slot.decision.clone())
+     }
+ 
+     /// Store a decision that was asked for under the generation `asked`, unless

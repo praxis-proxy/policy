@@ -1,0 +1,15 @@
+Breaks: only_the_same_question_is_hashed_from_the_same_bytes
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -307,8 +307,8 @@
+ }
+ 
+ fn hash_bytes(hasher: &mut impl HashSink, bytes: &[u8]) -> Result<(), CryptoError> {
+-    hash_len(hasher, bytes.len())?;
+-    hasher.absorb(bytes)
++    hasher.absorb(bytes)?;
++    hasher.absorb([0_u8])
+ }
+ 
+ fn hash_len(hasher: &mut impl HashSink, len: usize) -> Result<(), CryptoError> {

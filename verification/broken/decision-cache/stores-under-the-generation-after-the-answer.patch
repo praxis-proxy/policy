@@ -1,0 +1,13 @@
+Breaks: a_decision_in_flight_across_a_reload_is_not_cached
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -126,7 +126,7 @@
+         let outcome = {
+             let mut store = self.lock_store();
+             let generation = current(self.config_generation.as_deref());
+-            store.insert(key, decision, expires_at, now, asked, generation)
++            store.insert(key, decision, expires_at, now, asked.max(generation), generation)
+         };
+         if matches!(outcome, Insert::Evicted) {
+             self.evictions.fetch_add(1, Ordering::Relaxed);

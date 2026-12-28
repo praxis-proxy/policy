@@ -48,7 +48,6 @@ pub struct CachedPdpResolver {
     /// through the engine so a router built without an `Arc` engine still
     /// tracks it.
     config_generation: Option<Arc<AtomicU64>>,
-    generation: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     expiries: AtomicU64,
@@ -76,15 +75,12 @@ impl CachedPdpResolver {
         config: DecisionCacheConfig,
         config_generation: Option<Arc<AtomicU64>>,
     ) -> Arc<Self> {
-        let generation = config_generation
-            .as_ref()
-            .map_or(0, |counter| counter.load(Ordering::Acquire));
+        let generation = current(config_generation.as_deref());
         Arc::new(Self {
             inner,
             config,
-            store: Mutex::new(Store::new(config.entry_bound())),
+            store: Mutex::new(Store::new(config.entry_bound(), generation)),
             config_generation,
-            generation: AtomicU64::new(generation),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             expiries: AtomicU64::new(0),
@@ -109,53 +105,28 @@ impl CachedPdpResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drop cached answers when PPE configuration generation moved.
+    /// The answer for `key`, and the generation it was looked up under.
     ///
-    /// Callers pass the generation they read *after* the `store` lock is held. A generation sampled
+    /// The generation is read *after* the `store` lock is held. One sampled
     /// before the lock can be older than one another thread already stored;
     /// applying it would clear the newer entries and write that older
     /// generation back.
-    fn maybe_clear_for_generation(&self, store: &mut Store, current: u64) {
-        let previous = self.generation.load(Ordering::Acquire);
-        if current == previous {
-            return;
-        }
-        store.clear();
-        self.generation.store(current, Ordering::Release);
-        tracing::debug!(
-            alarm = "pdp_decision_cache",
-            event = "generation_invalidated",
-            previous,
-            current,
-            "PDP decision cache dropped because PPE configuration generation changed"
-        );
-    }
-
-    fn clear_if_generation_moved(&self, store: &mut Store) {
-        if let Some(counter) = &self.config_generation {
-            self.maybe_clear_for_generation(store, counter.load(Ordering::Acquire));
-        }
-    }
-
     fn lookup(&self, key: &CacheKey) -> (Lookup, u64) {
         let mut store = self.lock_store();
-        self.clear_if_generation_moved(&mut store);
-        let generation = self.generation.load(Ordering::Acquire);
-        (store.lookup(key, Instant::now()), generation)
+        let generation = current(self.config_generation.as_deref());
+        (store.lookup(key, Instant::now(), generation), generation)
     }
 
-    fn insert_if_generation(&self, key: CacheKey, decision: PdpDecision, expected_gen: u64) {
+    /// Store `decision` unless the generation moved since `asked`.
+    fn insert_if_generation(&self, key: CacheKey, decision: PdpDecision, asked: u64) {
         let now = Instant::now();
         let Some(expires_at) = now.checked_add(self.config.ttl()) else {
             return;
         };
         let outcome = {
             let mut store = self.lock_store();
-            self.clear_if_generation_moved(&mut store);
-            if self.generation.load(Ordering::Acquire) != expected_gen {
-                return;
-            }
-            store.insert(key, decision, expires_at, now)
+            let generation = current(self.config_generation.as_deref());
+            store.insert(key, decision, expires_at, now, asked, generation)
         };
         if matches!(outcome, Insert::Evicted) {
             self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -166,6 +137,11 @@ impl CachedPdpResolver {
             );
         }
     }
+}
+
+/// The generation that `counter` shows. A cache without one never changes.
+fn current(counter: Option<&AtomicU64>) -> u64 {
+    counter.map_or(0, |counter| counter.load(Ordering::Acquire))
 }
 
 #[async_trait]
@@ -268,7 +244,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
@@ -506,6 +482,106 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(ask().await, Err(PdpError::Dispatch(_))));
         }
+    }
+
+    fn allow() -> PdpDecision {
+        PdpDecision {
+            cacheable: true,
+            decision: Decision::Allow,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Give another thread time to reach the lock that this one holds.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds a blocking lock, and there is no runtime to block"
+    )]
+    fn wait_for(time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    /// A cache that follows the counter it comes with.
+    fn following() -> (Arc<CachedPdpResolver>, Arc<AtomicU64>) {
+        let generation = Arc::new(AtomicU64::new(0));
+        let inner = Arc::new(CountingResolver {
+            calls: Arc::new(AtomicU64::new(0)),
+        });
+        let cache = CachedPdpResolver::tracking(inner, config(), Some(Arc::clone(&generation)));
+        (cache, generation)
+    }
+
+    #[test]
+    fn a_decision_is_kept_for_the_configured_time() {
+        let (cache, _) = following();
+        let key = CacheKey::for_call(&call(), &AttributeBag::new());
+        let ttl = config().ttl();
+
+        let before = Instant::now();
+        cache.insert_if_generation(key, allow(), 0);
+        let after = Instant::now();
+
+        let store = cache.lock_store();
+        let expires_at = store.entries.get(&key).expect("it is held").expires_at;
+        assert!((before + ttl..=after + ttl).contains(&expires_at));
+    }
+
+    /// A time read before the wait for the store could show a decision as live
+    /// that ran out during the wait.
+    #[test]
+    fn a_decision_that_expires_while_a_lookup_waits_is_not_used() {
+        let (cache, _) = following();
+        let key = CacheKey::for_call(&call(), &AttributeBag::new());
+        cache.insert_if_generation(key, allow(), 0);
+
+        let mut store = cache.lock_store();
+        let wait = Duration::from_millis(200);
+        store.entries.get_mut(&key).expect("it is held").expires_at = Instant::now() + wait;
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| cache.lookup(&key).0);
+            wait_for(wait * 2);
+            drop(store);
+            assert!(matches!(
+                lookup.join().expect("it answers"),
+                Lookup::Expired
+            ));
+        });
+    }
+
+    #[test]
+    fn a_reload_while_a_lookup_waits_is_noticed() {
+        let (cache, generation) = following();
+        let key = CacheKey::for_call(&call(), &AttributeBag::new());
+        cache.insert_if_generation(key, allow(), 0);
+
+        let store = cache.lock_store();
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| cache.lookup(&key));
+            wait_for(Duration::from_millis(200));
+            generation.store(1, Ordering::Release);
+            drop(store);
+            let (found, seen) = lookup.join().expect("it answers");
+            assert!(matches!(found, Lookup::Miss));
+            assert_eq!(seen, 1);
+        });
+    }
+
+    #[test]
+    fn a_reload_while_an_insert_waits_is_noticed() {
+        let (cache, generation) = following();
+        let key = CacheKey::for_call(&call(), &AttributeBag::new());
+
+        let store = cache.lock_store();
+        std::thread::scope(|scope| {
+            let insert = scope.spawn(|| cache.insert_if_generation(key, allow(), 0));
+            wait_for(Duration::from_millis(200));
+            generation.store(1, Ordering::Release);
+            drop(store);
+            insert.join().expect("it returns");
+        });
+        let store = cache.lock_store();
+        assert!(store.entries.is_empty());
+        assert_eq!(store.generation, 1);
     }
 
     /// A caller that keeps asking must not keep an old allow alive.

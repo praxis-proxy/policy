@@ -949,6 +949,51 @@ from it. `pii.detect` and `injection.scan` only add a label. A denial shows the
 length of a text that `len` refused, and what a plugin says in its denial or
 error. The host has to forward the message that PPE returns.
 
+**I55. A cached decision answers only the same question.** (decision-cache) A
+policy decision point with a `cache:` reuses a decision only for a question that
+is the same in the step's arguments, the request's attributes and its structured
+input. It does so only within `ttl_seconds`, and only while the configuration is
+the one that the question was asked under. Using a decision does not extend its
+time. PPE does not cache an error, nor a decision that the decision point marks
+as not cacheable. The built-in ones mark every denial from an evaluation error
+and every `on_error` answer so.
+Proved: `fn lookup` and `fn insert` of `Store` in
+`crates/ppe-core/src/pdp/decision_cache/store.rs`.
+Tests: `only_the_same_question_is_hashed_from_the_same_bytes`,
+`tagged_yaml_is_part_of_the_digest` and
+`what_a_bag_notes_beside_its_values_changes_the_digest` in
+`crates/ppe-core/src/pdp/decision_cache/key.rs`;
+`only_the_same_question_is_answered_from_the_cache`,
+`a_decision_is_kept_for_the_configured_time`,
+`using_an_answer_does_not_extend_its_time`,
+`a_decision_that_expires_while_a_lookup_waits_is_not_used`,
+`an_expired_answer_does_not_stand_in_for_a_failure`,
+`a_reload_while_a_lookup_waits_is_noticed`,
+`a_reload_while_an_insert_waits_is_noticed`,
+`a_decision_in_flight_across_a_reload_is_not_cached`,
+`a_file_loaded_cache_drops_its_answers_when_the_generation_moves` and
+`decision_cacheability_controls_reuse_for_allow_and_deny` in
+`crates/ppe-core/src/pdp/decision_cache/wrapper.rs`;
+`error_decisions_are_not_cacheable` in
+`crates/builtins/src/pdps/cel/resolver.rs` and
+`crates/builtins/src/pdps/opa/resolver.rs`;
+`evaluation_error_denies_even_when_a_permit_fired` in
+`crates/builtins/tests/cedar/basic_allow_deny.rs`;
+`a_denial_with_an_evaluation_error_is_not_cached` and
+`outage_fallbacks_are_not_cached_and_recovered_verdicts_are` in
+`crates/builtins/tests/kubernetes_sar/main.rs`.
+Limits: The proof is about the store. That its key covers the whole question,
+that a decision gets the configured time, and that a lookup reads the clock and
+the configuration only once it holds the store, is tested. The key is a SHA-256
+digest, so two questions with the same digest would share a decision. The time
+counts from when the decision came, and time that the machine spends suspended
+may not count. Until it ends, the cache does not notice a policy or data that
+changed outside PPE, nor a policy that reads the clock. A request that began
+before a reload finishes with the policy it began with, and such requests can
+share decisions made with it after the reload. A Kubernetes review that allows
+is cached even if it also reports an error. An application's decision point that
+wrongly marks a decision as cacheable is not covered.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

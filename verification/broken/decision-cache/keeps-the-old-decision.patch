@@ -1,0 +1,15 @@
+Breaks: asked == generation ==> {
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -208,8 +208,8 @@
+         }
+         if is_new {
+             self.order.push_back(key);
+-        }
+-        self.entries.insert(key, slot);
++            self.entries.insert(key, slot);
++        }
+         if evicted {
+             Insert::Evicted
+         } else {
