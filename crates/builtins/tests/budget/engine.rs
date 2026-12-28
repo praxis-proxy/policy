@@ -42,7 +42,9 @@ const PROVIDER: &str = "openai";
 async fn the_engine_admits_a_request_with_no_deny_flag() {
     let Some(target) = target().await else { return };
     let tenant = format!("budget-engine-allow-{}", std::process::id());
-    let engine = engine(&tenant, &target.url, "{}");
+    // Under on_error: deny a failed read is refused, so admission proves the
+    // flag was read.
+    let engine = engine_with(&tenant, &target.url, "{}", "on_error: deny");
 
     write_flag(&target.url, &identity(&tenant), &resource(), 0, "over").await;
     let result = request(&engine, None).await;
