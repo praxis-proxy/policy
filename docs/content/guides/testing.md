@@ -372,6 +372,34 @@ The `jwt_verify` bench in `praxis-policy-builtins` compares the two JWT
 backends on the same tokens; its doc comment has both commands. Run the FIPS
 binary under `fips-default.cnf` after building with an ordinary config.
 
+## Proofs
+
+Some functions in `ppe-core` and `ppe-apl-core` have contracts, such as the ones
+that apply what a plugin returned, in `extensions::update`. Verus proves them for
+every input. [Safety invariants](../../dev/safety-invariants.md) says in plain
+language what is proved, and what is only tested.
+
+```console
+make setup-verus                       # once; about 1 GB under target/
+make prove
+make prove-broken BROKEN=labels        # broken versions of one claim, not in CI
+```
+
+A line for each crate tells three outcomes apart:
+
+- `Proved`: every contract holds.
+- `Not proved`: a change may have broken a rule. Verus names the contract. If
+  the rule itself changed, change the contract and its claim too, and say so in
+  the pull request.
+- `Could not tell`: most often, the change uses Rust that Verus does not
+  support. This is not a sign of a bug.
+
+The first line says whether everything that the proofs believe without proving is
+listed in `verification/trusted.toml`.
+
+The CI job reports the same lines. It does not block merging. The
+[verification README](../../../verification/README.md) explains the rest.
+
 ## Related documentation
 
 - [Crates](../reference/crates.md): locate the APIs and test surfaces in the workspace.

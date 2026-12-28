@@ -468,7 +468,7 @@ test-resilience:
 test-security:
 	@$(CARGO) test --features experimental-ratelimit -p praxis-policy-tests-security
 
-# The dispatch checker has a workspace of its own, because it needs
+# See verification/README.md. The dispatch checker has a workspace of its own, because it needs
 # the Verus library, which the workspace does not.
 .PHONY: test-verification
 test-verification:
@@ -646,7 +646,7 @@ doc:
 .PHONY: docs-links
 docs-links:
 	@command -v lychee >/dev/null 2>&1 || $(CARGO) install lychee --locked
-	@lychee --config lychee.toml docs/ ./*.md
+	@lychee --config lychee.toml docs/ verification/ ./*.md
 	@echo "docs-links passed"
 
 # markdownlint is a Node tool and this is a Rust workspace, so it is used
@@ -658,7 +658,7 @@ docs-links:
 .PHONY: docs-lint
 docs-lint:
 	@if command -v npx >/dev/null 2>&1; then \
-		npx --yes markdownlint-cli2 "docs/**/*.md" "*.md" \
+		npx --yes markdownlint-cli2 "docs/**/*.md" "verification/**/*.md" "*.md" \
 			"!docs/plans/**" "!docs/brainstorms/**" "!docs/proposals/**"; \
 		echo "docs-lint passed"; \
 	else \
