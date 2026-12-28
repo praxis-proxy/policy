@@ -795,6 +795,12 @@ impl<'a> PredParser<'a> {
             },
             other => return Err(self.err(&format!("expected literal RHS, got {other:?}"))),
         };
+        if op == CompareOp::Contains && crate::evaluator::literal_item_text(&value).is_none() {
+            return Err(self.err(
+                "`contains` cannot look for a fraction, or for a number from 2^53 on that is \
+                 written with a decimal point or an exponent; quote it to look for its text",
+            ));
+        }
 
         Ok(Expression::Condition(Condition::Comparison {
             key,
@@ -3571,6 +3577,20 @@ mod tests {
             Step::Delegate(ds) => ds,
             other => panic!("expected Step::Delegate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn contains_refuses_a_number_that_no_list_item_can_match() {
+        for number in ["5.5", "-0.5", "9007199254740993.0"] {
+            let error = parse_predicate(&format!("args.ids contains {number}"))
+                .expect_err(number)
+                .to_string();
+            assert!(error.contains("quote it"), "{error}");
+        }
+        for item in ["5", "5.0", "9007199254740993", "true", "'5.5'"] {
+            parse_predicate(&format!("args.ids contains {item}")).expect(item);
+        }
+        parse_predicate("args.id >= 5.5").expect("other operators take a fraction");
     }
 
     #[test]

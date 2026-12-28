@@ -132,8 +132,8 @@ every number, and now lets a number through if it is on the list.
 `args.ids contains 5: deny` loaded, but never fired, not even for `[5]`: only
 `contains "5"` found the number. `contains` now looks for a number or a Boolean as
 text, as `in` does. Rules that name one start to take effect, so check that they say
-what you mean. A fraction, as in `contains 5.5`, has no answer for a list, and the phase
-denies unless another part of the condition settles it.
+what you mean. A policy with a fraction, as in `contains 5.5`, no longer loads. It never
+fired. Write `contains "5.5"`.
 
 ### `5.0` in a list counts as `5`
 

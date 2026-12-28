@@ -241,7 +241,8 @@ fn may_be_rounded(n: &serde_json::Number) -> bool {
 }
 
 /// A list item's number as text. `5.0` becomes `5`, so a sender cannot hide a
-/// number from `contains` and `in` by the way it is written.
+/// JSON number from `contains` and `in` by the way it is written. An item that is
+/// sent as text, such as `"05"`, stays as it is.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "`f` is whole and inside the i64 range, so the cast is exact"

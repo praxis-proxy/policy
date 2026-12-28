@@ -259,9 +259,10 @@ decimal point or an exponent are rounded before PPE sees them.
 
 `contains` searches a list of plain values. Numbers and Booleans in it are
 compared as text, so `args.ids contains "5"` and `args.ids contains 5` both hold for
-`[5]`, and for `[5.0]`. If the attribute is a list, the phase denies when the policy looks
-for a fraction, or for a number of 2^53 or more, or -2^53 or less, that is written with a
-decimal point or an exponent. In `args`, `result`
+`[5]`, and for `[5.0]`. A policy that looks for a fraction, or for a number of 2^53 or
+more, or -2^53 or less, that is written with a decimal point or an exponent, does not
+load. Text in a list is compared as it is written, so `5` does not find `"05"` or
+`"5.0"`, although `args.id >= 5` reads both as numbers. In `args`, `result`
 and fetched `metadata`, a list that holds an object or another list cannot be
 searched, and neither can an object or `null`. The phase denies then, so a caller
 cannot get past `args.tags contains "secret": deny` by sending `["secret", {}]`. In

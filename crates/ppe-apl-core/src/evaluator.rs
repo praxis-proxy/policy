@@ -312,7 +312,7 @@ fn list_item_text(value: &AttributeValue) -> Option<Cow<'_, str>> {
 }
 
 /// As [`list_item_text`], for a value that the policy names.
-fn literal_item_text(literal: &Literal) -> Option<Cow<'_, str>> {
+pub(crate) fn literal_item_text(literal: &Literal) -> Option<Cow<'_, str>> {
     match literal {
         Literal::String(s) => Some(Cow::Borrowed(s)),
         Literal::Int(i) => Some(Cow::Owned(i.to_string())),
@@ -3768,8 +3768,18 @@ mod tests {
             ("9007199254740993.0", None),
         ] {
             let ask = |list: &str| {
-                let source = format!("{list} contains {literal}");
-                let condition = crate::parser::parse_predicate(&source).expect("a condition");
+                // A policy built in code can hold a literal that the parser refuses.
+                let condition = match literal.parse() {
+                    Ok(number) if literal.contains('.') => {
+                        Expression::Condition(Condition::Comparison {
+                            key: list.to_owned(),
+                            op: CompareOp::Contains,
+                            value: Literal::Float(number),
+                        })
+                    },
+                    _ => crate::parser::parse_predicate(&format!("{list} contains {literal}"))
+                        .expect("a condition"),
+                };
                 super::eval_expression(&condition, &bag)
             };
             assert_eq!(ask("args.ids").ok(), listed, "{literal}");
