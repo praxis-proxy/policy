@@ -660,55 +660,15 @@ impl Extensions {
         self.security = Some(Arc::new(merged));
     }
 
-    /// Merge the `delegation` slot — append-only chain growth, validated.
-    ///
-    /// The chain is the Monotonic tier: `append_delegation` permits appending
-    /// hops. A returned chain must therefore *extend* the canonical one — same
-    /// length-or-longer, with every existing hop unchanged. A shortened or
-    /// rewritten chain is a forged lineage (dropping the hop that recorded a
-    /// scope narrowing widens effective authority) and is dropped whole.
-    ///
-    /// `depth` and `delegated` are recomputed from the merged chain rather than
-    /// taken from the wire, so a plugin cannot claim a depth its chain does not
-    /// have. `origin_subject_id` is the chain's root identity and is preserved
-    /// once canonical state has one. `actor_subject_id` and `age_seconds` are
-    /// taken only with a new hop.
+    /// Fold a returned delegation back in, as [`extended_delegation`] allows.
     fn merge_delegation(&mut self, owned: Option<DelegationExtension>, token: Option<&WriteToken>) {
         let Some(owned) = owned else { return };
         if token.is_none() {
             return;
         }
-
-        let canonical = self.delegation.as_ref().map(|arc| (**arc).clone());
-        let mut merged = canonical.clone().unwrap_or_default();
-
-        if let Some(canonical) = canonical.as_ref()
-            && !chain_extends(&canonical.chain, &owned.chain)
-        {
-            return;
+        if let Some(merged) = extended_delegation(self.delegation.as_deref(), owned) {
+            self.delegation = Some(Arc::new(merged));
         }
-        let grew = owned.chain.len() > merged.chain.len();
-        merged.chain = owned.chain;
-
-        // Derived from the chain, not asserted by the plugin. Saturating rather
-        // than wrapping: a chain long enough to overflow a u32 would have failed
-        // allocation long ago, but a wrapped depth reads as shallow, and depth is
-        // what a `delegation.depth > N` rule tests. Saturating fails closed.
-        merged.depth = u32::try_from(merged.chain.len()).unwrap_or(u32::MAX);
-        merged.delegated = !merged.chain.is_empty();
-
-        // The root of the chain cannot be re-pointed once established.
-        if merged.origin_subject_id.is_none() {
-            merged.origin_subject_id = owned.origin_subject_id;
-        }
-        // The current actor advances with an appended hop. Policy decides on
-        // both, so a change that leaves no trace in the chain is not taken.
-        if grew {
-            merged.actor_subject_id = owned.actor_subject_id;
-            merged.age_seconds = owned.age_seconds;
-        }
-
-        self.delegation = Some(Arc::new(merged));
     }
 }
 
@@ -725,6 +685,58 @@ fn narrow_candidates(
         Some(standing) => Some(Arc::new(standing.narrowed_by(&narrower))),
         None => Some(Arc::new(narrower)),
     }
+}
+
+/// The delegation after an update that returned `owned`, or `None` when the
+/// update rewrites the chain and is dropped whole.
+///
+/// The chain is the Monotonic tier: a writer may append hops. A returned chain
+/// must therefore *extend* the canonical one, same length or longer, with every
+/// existing hop unchanged. A shortened or rewritten chain is a forged lineage:
+/// dropping the hop that recorded a scope narrowing widens effective authority.
+///
+/// `depth` and `delegated` are recomputed from the merged chain rather than
+/// taken from the writer, so it cannot claim a depth its chain does not have.
+/// The other fields change only with a new hop, since policy decides on them:
+///
+/// - `origin_subject_id` is the chain's root identity, and is taken only when
+///   canonical state has none.
+/// - `actor_subject_id` is taken only when the first new hop names the standing
+///   actor as the one who delegated. The chain then still shows that actor.
+/// - `age_seconds` never falls, so a writer cannot make a chain look fresh. An
+///   age that is not a number stays.
+pub(crate) fn extended_delegation(
+    canonical: Option<&DelegationExtension>,
+    owned: DelegationExtension,
+) -> Option<DelegationExtension> {
+    let mut merged = canonical.cloned().unwrap_or_default();
+    if !chain_extends(&merged.chain, &owned.chain) {
+        return None;
+    }
+    if let Some(new_hop) = owned.chain.get(merged.chain.len()) {
+        if merged.origin_subject_id.is_none() {
+            merged.origin_subject_id = owned.origin_subject_id;
+        }
+        if merged
+            .actor_subject_id
+            .as_ref()
+            .is_none_or(|actor| *actor == new_hop.subject_id)
+        {
+            merged.actor_subject_id = owned.actor_subject_id;
+        }
+        if owned.age_seconds > merged.age_seconds {
+            merged.age_seconds = owned.age_seconds;
+        }
+    }
+    merged.chain = owned.chain;
+
+    // Saturating rather than wrapping: a chain long enough to overflow a u32
+    // would have failed allocation long ago, but a wrapped depth reads as
+    // shallow, and depth is what a `delegation.depth > N` rule tests.
+    // Saturating fails closed.
+    merged.depth = u32::try_from(merged.chain.len()).unwrap_or(u32::MAX);
+    merged.delegated = !merged.chain.is_empty();
+    Some(merged)
 }
 
 /// True when `returned` is `canonical` plus zero or more appended hops.
@@ -2197,38 +2209,71 @@ mod tests {
     }
 
     #[test]
-    fn the_actor_and_age_change_only_with_a_new_hop() {
-        use crate::extensions::DelegationExtension;
+    fn who_acts_and_since_when_change_only_with_a_new_hop() {
         use crate::extensions::delegation::DelegationHop;
 
-        let slot = |hops: &[&str], actor: &str, age_seconds| DelegationExtension {
-            chain: hops
-                .iter()
-                .map(|&hop| DelegationHop {
-                    subject_id: hop.to_owned(),
-                    ..Default::default()
-                })
-                .collect(),
-            actor_subject_id: Some(actor.to_owned()),
-            age_seconds,
-            ..Default::default()
+        let slot = |origin: Option<&str>, hops: &[&str], actor: Option<&str>, age_seconds| {
+            DelegationExtension {
+                chain: hops
+                    .iter()
+                    .map(|&hop| DelegationHop {
+                        subject_id: hop.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                origin_subject_id: origin.map(str::to_owned),
+                actor_subject_id: actor.map(str::to_owned),
+                age_seconds,
+                ..Default::default()
+            }
         };
-        let agent = Some(slot(&["agent"], "agent", 60.0));
-        for (standing, returned, actor, age) in [
+        let alice = Some("alice");
+        let standing = Some(slot(alice, &["alice"], Some("bot"), 60.0));
+        for (standing, returned, (origin, actor, age)) in [
+            // No new hop.
             (
-                agent.clone(),
-                slot(&["agent"], "mallory", 0.0),
-                Some("agent"),
-                60.0,
+                standing.clone(),
+                slot(Some("eve"), &["alice"], Some("eve"), 90.0),
+                (alice, Some("bot"), 60.0),
             ),
             (
-                agent,
-                slot(&["agent", "tool"], "tool", 5.0),
-                Some("tool"),
-                5.0,
+                None,
+                slot(Some("eve"), &[], Some("eve"), 5.0),
+                (None, None, 0.0),
             ),
-            (None, slot(&[], "mallory", 5.0), None, 0.0),
-            (None, slot(&["agent"], "agent", 5.0), Some("agent"), 5.0),
+            // The standing actor delegated.
+            (
+                standing.clone(),
+                slot(Some("eve"), &["alice", "bot"], Some("tool"), 90.0),
+                (alice, Some("tool"), 90.0),
+            ),
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], Some("tool"), 0.0),
+                (alice, Some("tool"), 60.0),
+            ),
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], Some("tool"), f64::NAN),
+                (alice, Some("tool"), 60.0),
+            ),
+            (
+                Some(slot(alice, &["alice"], Some("bot"), f64::NAN)),
+                slot(alice, &["alice", "bot"], Some("tool"), 5.0),
+                (alice, Some("tool"), f64::NAN),
+            ),
+            // The new hop leaves out who was acting.
+            (
+                standing,
+                slot(alice, &["alice", "x"], Some("payroll-admin"), 0.0),
+                (alice, Some("bot"), 60.0),
+            ),
+            // The first delegation of a direct call.
+            (
+                None,
+                slot(alice, &["alice"], Some("tool"), 5.0),
+                (alice, Some("tool"), 5.0),
+            ),
         ] {
             let mut ext = Extensions {
                 delegation: standing.map(Arc::new),
@@ -2239,10 +2284,13 @@ mod tests {
             owned.delegation = Some(returned.clone());
             ext.merge_owned(owned);
             let merged = ext.delegation.expect("the slot stays");
+            assert_eq!(merged.origin_subject_id.as_deref(), origin, "{returned:?}");
             assert_eq!(merged.actor_subject_id.as_deref(), actor, "{returned:?}");
-            assert!(
-                (merged.age_seconds - age).abs() < f64::EPSILON,
-                "{returned:?}"
+            assert_eq!(
+                merged.age_seconds.total_cmp(&age),
+                std::cmp::Ordering::Equal,
+                "{returned:?}: {}",
+                merged.age_seconds
             );
         }
     }
