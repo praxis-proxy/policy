@@ -230,8 +230,14 @@ text part holds the new text and the other text parts are removed.
 `"**": "redact | omit"` did nothing when the arguments or the result were a single
 text, number or Boolean instead of an object, so the value went on unchanged. Such a
 request now denies. Use `"**": redact`. An object or a list is emptied, as before.
-The read-only fields of a resource, a resource reference or a prompt result, such as
-`uri`, still stay.
+
+### `omit` on all fields of a resource or prompt result is refused
+
+On a `resource:` route, and in the `result:` block of a `prompt:` route,
+`"**": "redact | omit"` kept the read-only fields, such as `uri` and `prompt_name`,
+and nothing said so. Such a rule now fails the load. Name the fields to omit instead,
+such as `content: omit`. A `global` rule or a group's rule must also be valid on the
+resource and prompt routes that inherit it.
 
 ### A field edit stays with the tool call or result that the rule read
 

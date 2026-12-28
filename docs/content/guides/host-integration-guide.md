@@ -148,6 +148,9 @@ load and write-back preserves their original values:
 | `resource:` | `result` | `uri`, `resource_type`, `icons` |
 | `prompt:` | `result` | `prompt_name`, `is_error` |
 
+A rule that omits all fields, such as `"**": "redact | omit"`, is refused at
+load on these routes, since it would leave the read-only ones.
+
 The URI identifies the fetch that was authorized. Redirecting a fetch after
 the route and PDP have decided requires separate routing and authorization.
 

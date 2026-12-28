@@ -65,7 +65,8 @@ pub(crate) fn reject_field_stages_without_fields(
 /// Reject field operations that change fixed envelope identity fields.
 ///
 /// Checks and labels remain permitted. Recursive paths that can address a
-/// read-only field or its descendants are also refused.
+/// read-only field or its descendants are also refused, and so is `omit` on
+/// all fields, which would leave the read-only ones.
 ///
 /// # Errors
 ///
@@ -77,6 +78,22 @@ pub(crate) fn reject_writes_to_read_only_fields(
 ) -> Result<(), VisitorError> {
     for envelope in fixed_envelopes(entity_type, layer) {
         for field_use in &envelope.uses {
+            if omits_all_fields(field_use) {
+                return Err(format!(
+                    "{scope}: {origin} omits all fields with `{field}`, but {read_only} are \
+                     read-only on a `{entity_type}:` route and would stay. Name the fields to \
+                     omit instead.",
+                    origin = field_use.origin,
+                    field = field_use.field,
+                    read_only = envelope
+                        .read_only
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+                .into());
+            }
             if field_use.stages.iter().any(stage_writes)
                 && reaches_read_only_descendant(&envelope, field_use)
             {
@@ -192,6 +209,20 @@ fn selector_matches(pattern: &[&str], path: &[&str], ignore_case: bool) -> bool 
     };
     (same && selector_matches(rest, tail, ignore_case))
         || (*key == "[]" && selector_matches(pattern, tail, ignore_case))
+}
+
+/// Whether the operation is an `omit` on a path made of `**` only.
+///
+/// Another edit of all fields replaces the envelope, which write-back refuses.
+fn omits_all_fields(field: &FieldUse<'_>) -> bool {
+    field
+        .stages
+        .iter()
+        .any(|stage| matches!(stage, Stage::Omit))
+        && field
+            .field
+            .split('.')
+            .all(|segment| segment == RECURSIVE_SEGMENT)
 }
 
 /// Whether the full selector can reach a protected value.

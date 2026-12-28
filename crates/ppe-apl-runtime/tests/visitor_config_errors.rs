@@ -491,6 +491,49 @@ fn a_recursive_path_ending_in_a_read_only_field_is_refused() {
 }
 
 #[test]
+fn omitting_all_fields_is_refused_where_some_are_read_only() {
+    let in_block =
+        |block: &str, path: &str, stages: &str| format!("{block}: {{ '{path}': '{stages}' }}");
+    let route = |entity: &str, policy: &str| format!("routes:\n  - {entity}: 'a'\n    {policy}\n");
+    for (entity, block, phase, left) in [
+        ("resource", "args", "pre_invocation", "`resource_type`"),
+        ("resource", "result", "post_invocation", "`icons`"),
+        ("prompt", "result", "post_invocation", "`prompt_name`"),
+    ] {
+        for (path, stages) in [
+            ("**", "redact | omit"),
+            ("**", "omit | redact(!perm.pii)"),
+            ("**.**", "redact | omit"),
+        ] {
+            let in_step = format!(
+                "authorization: {{ {phase}: [{{ when: '!perm.pii', do: ['{block}.{path} | {stages}'] }}] }}"
+            );
+            for (scope, yaml) in [
+                ("route", route(entity, &in_block(block, path, stages))),
+                ("route", route(entity, &in_step)),
+                (
+                    "global",
+                    format!("global:\n  {in_step}\nroutes:\n  - {entity}: 'a'\n"),
+                ),
+            ] {
+                let e = load_err(&yaml);
+                assert!(
+                    e.contains(scope)
+                        && e.contains(&format!("`{path}`"))
+                        && e.contains(left)
+                        && e.contains("read-only"),
+                    "{yaml}\nmust be refused: {e}"
+                );
+            }
+        }
+        loads(&route(entity, &in_block(block, "**", "redact")));
+    }
+    for (entity, block) in [("tool", "args"), ("tool", "result"), ("prompt", "args")] {
+        loads(&route(entity, &in_block(block, "**", "redact | omit")));
+    }
+}
+
+#[test]
 fn a_recursive_path_naming_a_read_only_field_in_another_case_is_refused() {
     let e = load_err(
         r#"routes:
