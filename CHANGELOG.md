@@ -119,6 +119,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **A replaced identity takes its inbound token along**, and an API key stops at
   the expiry that its HTTP directory sends.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **The Vault delegator reads a secret again after `cache.ttl_seconds`** also when
+  the host was suspended in between.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Header names match by ASCII case only.**
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 

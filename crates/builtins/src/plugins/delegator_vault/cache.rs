@@ -59,6 +59,10 @@ impl std::fmt::Debug for Served {
 /// `try_get_with` coalesces concurrent requests for the same key:
 /// one caller fetches from Vault while the others wait, and all
 /// receive the same result. A failed fetch is not cached.
+///
+/// moka counts the TTL on a clock that stops while the host is suspended, so
+/// each read also checks the token's `expires_at`, which is one TTL after the
+/// secret was read.
 pub(crate) struct CredentialCache {
     inner: moka::future::Cache<String, CachedMint>,
 }
@@ -127,8 +131,8 @@ impl CredentialCache {
 
     /// Get a cached credential or mint a new one.
     ///
-    /// On cache hit, returns `Source::Cache`. On miss, evaluates
-    /// `mint_fn` (coalesced with concurrent callers for the same key),
+    /// On cache hit, returns `Source::Cache`. On miss, or if the credential
+    /// held has expired, evaluates `mint_fn` (coalesced with concurrent callers for the same key),
     /// stores the result, and returns `Source::Mint`.
     ///
     /// A failed mint propagates the error to all waiting callers and
@@ -141,6 +145,11 @@ impl CredentialCache {
     where
         F: std::future::Future<Output = Result<Mint, PluginViolation>>,
     {
+        if let Some(held) = self.inner.get(&key).await
+            && held.token.expires_at <= Utc::now()
+        {
+            self.inner.invalidate(&key).await;
+        }
         let entry = self
             .inner
             .entry(key)
@@ -269,6 +278,28 @@ mod tests {
         assert_eq!(&*r2.mint.token.token, "ghp_first");
 
         assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// As after a suspend, moka still holds what the wall clock says has expired.
+    #[tokio::test]
+    async fn an_expired_credential_is_read_again() {
+        let cache = CredentialCache::new(&test_config()).unwrap().unwrap();
+        let mut old = make_mint("ghp_old");
+        old.token.expires_at = Utc::now();
+        let first = cache
+            .get_or_mint("u:alice".into(), async { Ok(old) })
+            .await
+            .unwrap();
+        assert_eq!(first.source, Source::Mint);
+
+        for expected in [Source::Mint, Source::Cache] {
+            let served = cache
+                .get_or_mint("u:alice".into(), async { Ok(make_mint("ghp_new")) })
+                .await
+                .unwrap();
+            assert_eq!(served.source, expected);
+            assert_eq!(&*served.mint.token.token, "ghp_new");
+        }
     }
 
     #[tokio::test]
