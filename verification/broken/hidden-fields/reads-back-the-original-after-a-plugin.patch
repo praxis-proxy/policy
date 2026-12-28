@@ -1,0 +1,13 @@
+Breaks: an_earlier_stages_redaction_is_not_undone_by_the_readback
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -598,7 +598,7 @@
+                             location,
+                         ) {
+                             Ok(value) => {
+-                                value.filter(|new_value| field_before.as_ref() != Some(new_value))
++                                value.filter(|new_value| field_before.is_some() || !new_value.is_null())
+                             },
+                             Err(error) => {
+                                 if matches!(decision, Decision::Allow) {

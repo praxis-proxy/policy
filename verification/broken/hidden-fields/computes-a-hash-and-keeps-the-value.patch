@@ -1,0 +1,15 @@
+Breaks: after is Next ==> leaves(*stage, *bag, old(self).value, final(self).value)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -120,7 +120,9 @@
+                 Err(reason) => return After::Deny(reason),
+             },
+             Stage::Omit => return After::Omit,
+-            Stage::Hash => self.replace(string(digest(&self.value))),
++            Stage::Hash => {
++                let _ = digest(&self.value);
++            },
+             Stage::Plugin { name } => return After::Ask(name.as_str()),
+             Stage::Type(_)
+             | Stage::Regex { .. }

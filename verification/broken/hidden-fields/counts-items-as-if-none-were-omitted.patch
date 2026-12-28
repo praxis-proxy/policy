@@ -1,0 +1,13 @@
+Breaks: an_item_is_found_where_it_stood_before_the_omissions
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -78,7 +78,7 @@
+     /// Where the value at `path` stood before this rule omitted items from the
+     /// lists around it.
+     fn before(&self, path: &mut [String]) {
+-        if !self.omits() {
++        if !self.omits() || !path.is_empty() {
+             return;
+         }
+         for depth in 0..path.len() {

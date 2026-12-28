@@ -1,0 +1,18 @@
+Breaks: a_rule_goes_on_from_what_a_plugin_wrote_elsewhere
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -335,7 +335,12 @@
+                 let Some(before) = get_concrete(value, &below) else {
+                     continue;
+                 };
+-                if checks && !rule.checks.is_empty() && found.checked.as_ref() != Some(before) {
++                if checks
++                    && !rule.checks.is_empty()
++                    && found.checked.as_ref() != Some(before)
++                    && path.is_empty()
++                    && place.len() < 2
++                {
+                     rule.check(before)?;
+                 }
+                 // An omitted object still holds the places below it until all are

@@ -1,0 +1,13 @@
+Breaks: what_a_rule_checked_is_checked_again_after_a_later_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -93,7 +93,7 @@
+     pub(super) fn new(pipeline: &Pipeline, bag: &AttributeBag, source: &str) -> Self {
+         let stages = stages_that_hide(&pipeline.stages, bag);
+         let mut checks = Vec::new();
+-        if !stages.contains(&Stage::Omit) && pipeline.stages.iter().any(is_check) {
++        if stages.is_empty() && pipeline.stages.iter().any(is_check) {
+             checks = kept_stages(&after_last_plugin(pipeline, bag).stages, bag, true);
+             if !checks.iter().any(is_check) {
+                 checks.clear();

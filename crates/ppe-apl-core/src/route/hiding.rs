@@ -17,7 +17,7 @@ use super::{
     after_last_plugin, field_parents, get_concrete, last_first, remove_concrete, set_concrete,
 };
 use crate::attributes::AttributeBag;
-use crate::evaluator::{Decision, REDACTED, check, hide, is_check, may_hold};
+use crate::evaluator::{Decision, check, hide, is_check, may_hold};
 use crate::pipeline::{Pipeline, ScanKind, Stage};
 use crate::step::{AddedPart, DispatchPhase, FieldParent, PluginInvoker};
 
@@ -129,22 +129,13 @@ impl HidingRule {
         self.stages.contains(&Stage::Omit)
     }
 
-    /// What the stages of a rule that does not omit make of `value`.
-    fn hide(&self, value: &Value) -> Value {
-        let mut hidden = value.clone();
-        for stage in &self.stages {
-            hidden = hide_once(stage, hidden);
-        }
-        hidden
-    }
-
     /// Whether `value` passes the checks of the rule. As when the rule ran, each
     /// sees what the stages before it hid.
     fn check(&self, value: &Value) -> Result<(), Refusal> {
         let mut seen = Cow::Borrowed(value);
         for stage in &self.checks {
             if !is_check(stage) {
-                seen = Cow::Owned(hide_once(stage, seen.into_owned()));
+                seen = Cow::Owned(hide(seen.into_owned(), std::slice::from_ref(stage)));
                 continue;
             }
             check(stage, &seen).map_err(|reason| Refusal::Fails {
@@ -209,20 +200,9 @@ fn omit_contents(whole: &Value, omitted: &mut Vec<Vec<String>>) -> Value {
         },
         Value::Null => {},
         Value::String(text) if text.is_empty() => {},
-        _ => return Value::String(REDACTED.to_owned()),
+        _ => return hide(whole.clone(), &[Stage::Redact { condition: None }]),
     }
     whole.clone()
-}
-
-/// What `stage` makes of `value`. What it cannot hide, such as a number for
-/// `mask`, is redacted, unless it is `null`.
-fn hide_once(stage: &Stage, value: Value) -> Value {
-    match hide(stage, &value, &AttributeBag::new()) {
-        Ok(Some(after)) => after,
-        Ok(None) => value,
-        Err(_) if value.is_null() => value,
-        Err(_) => Value::String(REDACTED.to_owned()),
-    }
 }
 
 /// Those of `stages` that hide a value, with the conditions that hold now.
@@ -367,7 +347,7 @@ impl Hidden {
                 let after = if rule.omits() {
                     omit_contents(before, &mut omitted)
                 } else {
-                    rule.hide(before)
+                    hide(before.clone(), &rule.stages)
                 };
                 if after != *before {
                     set_concrete(value, &below, after.clone());

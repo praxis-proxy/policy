@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -891,7 +891,7 @@
+                 Ok(index) => items.get(index).is_none_or(|child| {
+                     self.descend(child, rest, &index.to_string(), prefix, depth)
+                 }),
+-                Err(_) => items.iter().enumerate().all(|(index, child)| {
++                Err(_) => items.iter().enumerate().take(1).all(|(index, child)| {
+                     self.descend(child, segs, &index.to_string(), prefix, depth)
+                 }),
+             },

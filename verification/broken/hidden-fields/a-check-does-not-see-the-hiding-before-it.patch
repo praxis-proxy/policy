@@ -1,0 +1,13 @@
+Breaks: what_a_rule_checked_is_checked_again_after_a_later_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -135,7 +135,7 @@
+         let mut seen = Cow::Borrowed(value);
+         for stage in &self.checks {
+             if !is_check(stage) {
+-                seen = Cow::Owned(hide(seen.into_owned(), std::slice::from_ref(stage)));
++                let _ = &mut seen;
+                 continue;
+             }
+             check(stage, &seen).map_err(|reason| Refusal::Fails {

@@ -1,0 +1,12 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -944,6 +944,7 @@
+         },
+     };
+     if holds_one_value
++        && root.is_null()
+         && paths.iter().any(Vec::is_empty)
+         && stages.iter().any(|stage| matches!(stage, Stage::Omit))
+     {

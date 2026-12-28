@@ -1,0 +1,13 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2169,7 +2169,7 @@
+                             None => continue,
+                         };
+                         let earlier = pipeline.stages.get(..idx).unwrap_or_default();
+-                        match hidden.hide_value(location.path, written) {
++                        match hidden.hide_value(location.path, written.clone()).map(|_| written) {
+                             Ok(value) => match edit.replace_and_hide(value, earlier, bag) {
+                                 None => continue,
+                                 Some(reason) => reason,

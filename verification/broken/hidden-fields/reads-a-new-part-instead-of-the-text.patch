@@ -1,0 +1,13 @@
+Breaks: a_redaction_stays_with_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -297,7 +297,7 @@
+         });
+         Self {
+             ambiguous,
+-            text: key.is_none(),
++            text: false,
+             had_text: key.is_none() && has_text(msg),
+             key,
+         }

@@ -1,0 +1,13 @@
+Breaks: a_redaction_stays_with_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -684,7 +684,7 @@
+                 };
+                 // Calls and results without unique IDs stay in their order
+                 // until a plugin edits the message.
+-                if selected.is_ambiguous() && !self.payload_was_modified() {
++                if selected.is_ambiguous() {
+                     first
+                 } else {
+                     selected

@@ -27,6 +27,7 @@
 // Verus proves how `&`, `|`, and `!` combine answers in both evaluators, also
 // when a comparison has no answer. What one comparison answers is tested.
 
+mod field_edit;
 #[cfg(verus)]
 mod proofs;
 #[cfg(verus)]
@@ -48,13 +49,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attributes::{AttributeBag, AttributeValue, NotAPathSegment};
-use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope, TypeCheck};
+use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope};
 use crate::route::Hidden;
 use crate::rules::{CompareOp, Condition, Effect, Expression, Literal, Rule};
 use crate::step::{FieldAfterPlugins, FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
-
-/// What stands in the place of a value that a rule redacted.
-pub(crate) const REDACTED: &str = "[REDACTED]";
+use field_edit::{After, FieldEdit, redacted};
 
 /// Outcome of evaluating a phase's rule list.
 #[derive(Debug, Clone, PartialEq)]
@@ -2119,175 +2118,92 @@ pub(crate) async fn evaluate_pipeline_at(
     location: FieldLocation<'_>,
     hidden: &Hidden,
 ) -> PipelineEvaluation {
-    let mut current = value.clone();
-    let mut replaced = false;
+    let mut edit = FieldEdit::new(value.clone());
     let mut taints: Vec<TaintEvent> = Vec::new();
 
     for (idx, stage) in pipeline.stages.iter().enumerate() {
-        match stage {
-            Stage::Type(_)
-            | Stage::Length { .. }
-            | Stage::Range { .. }
-            | Stage::Enum { .. }
-            | Stage::Regex { .. }
-            | Stage::Validate { .. } => {
-                if let Err(reason) = check(stage, &current) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason,
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-
-            Stage::Mask { .. } | Stage::Redact { .. } | Stage::Hash => {
-                match hide(stage, &current, bag) {
-                    Ok(Some(hidden)) => {
-                        current = hidden;
-                        replaced = true;
-                    },
-                    Ok(None) => {},
-                    Err(reason) => {
-                        return PipelineEvaluation {
-                            outcome: FieldOutcome::Deny {
-                                reason,
-                                stage_index: idx,
-                            },
-                            taints,
-                        };
-                    },
-                }
-            },
-            Stage::Omit => {
+        taints.extend(label_of(stage));
+        let name = match edit.run(stage, bag) {
+            After::Next => continue,
+            After::Ask(name) => name,
+            After::Omit => {
                 return PipelineEvaluation {
                     outcome: FieldOutcome::Omit,
                     taints,
                 };
             },
-
-            Stage::Taint { label, scopes } => {
-                taints.push(TaintEvent {
-                    label: label.clone(),
-                    scopes: scopes.clone(),
-                });
-            },
-            Stage::Plugin { name } => {
-                // `current` carries the edits earlier stages made, but the
-                // invoker's payload does not — a `mask` before this stage is
-                // visible here and invisible to the plugin, which reads the
-                // field from the payload. Pushing interim pipeline state
-                // into the payload would change what every later plugin in
-                // the request sees, so the edits are made again on what the
-                // plugin returns.
-                let invocation = PluginInvocation::Field {
-                    name: field_name,
-                    value: &current,
-                    phase,
+            After::Deny(reason) => {
+                return PipelineEvaluation {
+                    outcome: FieldOutcome::Deny {
+                        reason,
+                        stage_index: idx,
+                    },
+                    taints,
                 };
-                match plugins
-                    .invoke_field_at(name, bag, invocation, location)
-                    .await
-                {
-                    Ok(outcome) => {
-                        // Plugins can emit taints regardless of decision.
-                        taints.extend(outcome.taints);
-                        match outcome.decision {
-                            Decision::Allow => {
-                                let written = match outcome.modified_value {
-                                    Some(value) => value,
-                                    None if plugins.field_after_plugins(phase, location).await
-                                        == FieldAfterPlugins::Removed =>
-                                    {
-                                        return PipelineEvaluation {
-                                            outcome: FieldOutcome::Omit,
-                                            taints,
-                                        };
-                                    },
-                                    None => continue,
-                                };
-                                match hidden.hide_value(location.path, written) {
-                                    Ok(value) => current = value,
-                                    Err(reason) => {
-                                        return PipelineEvaluation {
-                                            outcome: FieldOutcome::Deny {
-                                                reason,
-                                                stage_index: idx,
-                                            },
-                                            taints,
-                                        };
-                                    },
-                                }
-                                replaced = true;
-                                for earlier in pipeline.stages.iter().take(idx) {
-                                    match hide(earlier, &current, bag) {
-                                        Ok(Some(hidden)) => current = hidden,
-                                        Ok(None) => {},
-                                        Err(reason) => {
-                                            return PipelineEvaluation {
-                                                outcome: FieldOutcome::Deny {
-                                                    reason,
-                                                    stage_index: idx,
-                                                },
-                                                taints,
-                                            };
-                                        },
-                                    }
-                                }
-                            },
-                            Decision::Deny { reason, .. } => {
+            },
+        };
+        // `edit` carries the edits earlier stages made, but the invoker's
+        // payload does not — a `mask` before this stage is visible here and
+        // invisible to the plugin, which reads the field from the payload.
+        // Pushing interim pipeline state into the payload would change what
+        // every later plugin in the request sees, so the edits are made again
+        // on what the plugin returns.
+        let invocation = PluginInvocation::Field {
+            name: field_name,
+            value: edit.value(),
+            phase,
+        };
+        let reason = match plugins
+            .invoke_field_at(name, bag, invocation, location)
+            .await
+        {
+            Ok(outcome) => {
+                // Plugins can emit taints regardless of decision.
+                taints.extend(outcome.taints);
+                match outcome.decision {
+                    Decision::Allow => {
+                        let written = match outcome.modified_value {
+                            Some(value) => value,
+                            None if plugins.field_after_plugins(phase, location).await
+                                == FieldAfterPlugins::Removed =>
+                            {
                                 return PipelineEvaluation {
-                                    outcome: FieldOutcome::Deny {
-                                        reason: reason
-                                            .unwrap_or_else(|| format!("plugin `{name}` denied")),
-                                        stage_index: idx,
-                                    },
+                                    outcome: FieldOutcome::Omit,
                                     taints,
                                 };
                             },
+                            None => continue,
+                        };
+                        let earlier = pipeline.stages.get(..idx).unwrap_or_default();
+                        match hidden.hide_value(location.path, written) {
+                            Ok(value) => match edit.replace_and_hide(value, earlier, bag) {
+                                None => continue,
+                                Some(reason) => reason,
+                            },
+                            Err(reason) => reason,
                         }
                     },
-                    Err(e) => {
-                        // Fail-closed: plugin dispatch failure halts the pipeline.
-                        return PipelineEvaluation {
-                            outcome: FieldOutcome::Deny {
-                                reason: format!("plugin `{name}` error: {e}"),
-                                stage_index: idx,
-                            },
-                            taints,
-                        };
+                    Decision::Deny { reason, .. } => {
+                        reason.unwrap_or_else(|| format!("plugin `{name}` denied"))
                     },
                 }
             },
-            Stage::Scan { kind } => {
-                // Spec mapping: scan stages are taint
-                // emitters. The actual PII detection / injection signal
-                // lives in run(...) variants of the same scanners; this
-                // stage just records the label so downstream policies can
-                // gate on it. `pii.redact` additionally rewrites the value.
-                let label = match kind {
-                    ScanKind::PiiDetect | ScanKind::PiiRedact => "PII",
-                    ScanKind::InjectionScan => "injection",
-                };
-                taints.push(TaintEvent {
-                    label: label.to_owned(),
-                    scopes: vec![TaintScope::Session],
-                });
-                if let Ok(Some(hidden)) = hide(stage, &current, bag) {
-                    current = hidden;
-                    replaced = true;
-                }
+            // Fail-closed: plugin dispatch failure halts the pipeline.
+            Err(e) => format!("plugin `{name}` error: {e}"),
+        };
+        return PipelineEvaluation {
+            outcome: FieldOutcome::Deny {
+                reason,
+                stage_index: idx,
             },
-        }
+            taints,
+        };
     }
 
-    let outcome = if replaced {
-        FieldOutcome::Replace(current)
-    } else {
-        FieldOutcome::Pass
-    };
-    PipelineEvaluation { outcome, taints }
+    PipelineEvaluation {
+        outcome: edit.finish(),
+        taints,
+    }
 }
 
 /// Whether `stage` is a check, which [`check`] runs.
@@ -2311,180 +2227,60 @@ pub(crate) fn is_check(stage: &Stage) -> bool {
 ///
 /// Why the value does not pass.
 pub(crate) fn check(stage: &Stage, value: &serde_json::Value) -> Result<(), String> {
-    match stage {
-        Stage::Type(tc) if !type_check(tc, value) => {
-            Err(format!("expected {:?}, got {}", tc, value_kind(value)))
-        },
-        Stage::Length { min, max } => {
-            let Some(s) = value.as_str() else {
-                return Err(format!(
-                    "len(...) requires string value, got {}",
-                    value_kind(value)
-                ));
-            };
-            let len = s.chars().count();
-            if min.is_some_and(|m| len < m) || max.is_some_and(|m| len > m) {
-                return Err(format!("length {len} outside [{min:?}, {max:?}]"));
-            }
-            Ok(())
-        },
-        Stage::Range { min, max } => {
-            let Some(n) = value.as_i64() else {
-                return Err(format!(
-                    "range requires integer value, got {}",
-                    value_kind(value)
-                ));
-            };
-            if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
-                return Err(format!("value outside [{min:?}, {max:?}]"));
-            }
-            Ok(())
-        },
-        Stage::Enum { values } => {
-            let Some(s) = value.as_str() else {
-                return Err(format!(
-                    "enum(...) requires string value, got {}",
-                    value_kind(value)
-                ));
-            };
-            if !values.iter().any(|v| v == s) {
-                return Err(format!("value not in enum {values:?}"));
-            }
-            Ok(())
-        },
-        Stage::Regex { pattern } => {
-            // Compile-at-eval for now. A future step can swap to a
-            // route-level pre-compile cache keyed by pattern.
-            let re = regex::Regex::new(pattern)
-                .map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
-            let Some(s) = value.as_str() else {
-                return Err(format!(
-                    "regex requires string value, got {}",
-                    value_kind(value)
-                ));
-            };
-            if !re.is_match(s) {
-                return Err(format!("value did not match regex `{pattern}`"));
-            }
-            Ok(())
-        },
-        // Named-validator dispatch is not implemented in this build. The parser
-        // rejects `validate(...)` at compile time (parser.rs); this branch covers
-        // IR built programmatically bypassing the parser. Same shape as the
-        // parser's diagnostic — operators reach for `regex(...)` or `run(...)`
-        // instead.
-        Stage::Validate { name } => Err(format!(
-            "`validate({name})` is not implemented; use `regex(...)` or `run({name})` instead",
-        )),
-        _ => Ok(()),
+    match field_edit::refusal(stage, value) {
+        Some(reason) => Err(reason),
+        None => Ok(()),
     }
 }
 
-/// What `stage` puts in the place of `value` to hide it, or `None` if it leaves
-/// the value as it is. `omit` ends the pipeline, so it is not among these.
-///
-/// # Errors
-///
-/// The reason to deny when the stage cannot do its part.
-pub(crate) fn hide(
-    stage: &Stage,
-    value: &serde_json::Value,
-    bag: &AttributeBag,
-) -> Result<Option<serde_json::Value>, String> {
-    let hidden = match stage {
-        Stage::Mask { keep_last } => {
-            let Some(s) = value.as_str() else {
-                return Err(format!(
-                    "mask(...) requires string value, got {}",
-                    value_kind(value)
-                ));
-            };
-            let chars: Vec<char> = s.chars().collect();
-            let mask_count = chars.len().saturating_sub(*keep_last);
-            std::iter::repeat_n('*', mask_count)
-                .chain(chars.into_iter().skip(mask_count))
-                .collect()
-        },
-        Stage::Redact { condition } => {
-            if let Some(condition) = condition
-                && !eval_expression(condition, bag).map_err(|err| err.reason())?
-            {
-                return Ok(None);
-            }
-            REDACTED.to_owned()
-        },
-        Stage::Scan {
-            kind: ScanKind::PiiRedact,
-        } => REDACTED.to_owned(),
-        Stage::Hash => {
-            // Simple deterministic digest — DefaultHasher is fine for
-            // de-identification (not for cryptographic use).
-            use std::hash::{Hash as _, Hasher as _};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            value_for_hash(value).hash(&mut h);
-            format!("hash:{:016x}", h.finish())
-        },
-        _ => return Ok(None),
-    };
-    Ok(Some(serde_json::Value::String(hidden)))
-}
-
-fn type_check(tc: &TypeCheck, v: &serde_json::Value) -> bool {
-    match tc {
-        TypeCheck::Str => v.is_string(),
-        TypeCheck::Int => v.is_i64(),
-        TypeCheck::Bool => v.is_boolean(),
-        TypeCheck::Float => v.is_f64() || v.is_i64(),
-        TypeCheck::Email => v
-            .as_str()
-            .is_some_and(|s| s.contains('@') && s.contains('.')),
-        TypeCheck::Url => v
-            .as_str()
-            .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://")),
-        TypeCheck::Uuid => v.as_str().is_some_and(is_uuid_shape),
-    }
-}
-
-fn is_uuid_shape(s: &str) -> bool {
-    // 8-4-4-4-12 hex with `-` separators.
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        match i {
-            8 | 13 | 18 | 23 => {
-                if b != b'-' {
-                    return false;
-                }
-            },
-            _ => {
-                if !b.is_ascii_hexdigit() {
-                    return false;
-                }
-            },
+/// `value` after all of `stages`, which hide it. If one of them cannot, as
+/// `mask` cannot hide a number, the value is redacted, unless it is `null`.
+pub(crate) fn hide(value: serde_json::Value, stages: &[Stage]) -> serde_json::Value {
+    let no_conditions = AttributeBag::new();
+    let mut edit = FieldEdit::new(value);
+    for stage in stages {
+        if let After::Deny(_) = edit.run(stage, &no_conditions)
+            && !edit.value().is_null()
+        {
+            edit.replace(redacted());
         }
     }
-    true
+    edit.value
 }
 
-fn value_kind(v: &serde_json::Value) -> &'static str {
-    match v {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(n) if n.is_i64() => "int",
-        serde_json::Value::Number(_) => "float",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
+/// The label that a stage attaches, whatever the value is.
+///
+/// Spec mapping: scan stages are taint emitters. The actual PII detection /
+/// injection signal lives in run(...) variants of the same scanners; the stage
+/// just records the label so downstream policies can gate on it. `pii.redact`
+/// additionally rewrites the value.
+fn label_of(stage: &Stage) -> Option<TaintEvent> {
+    match stage {
+        Stage::Taint { label, scopes } => Some(TaintEvent {
+            label: label.clone(),
+            scopes: scopes.clone(),
+        }),
+        Stage::Scan { kind } => Some(TaintEvent {
+            label: match kind {
+                ScanKind::PiiDetect | ScanKind::PiiRedact => "PII",
+                ScanKind::InjectionScan => "injection",
+            }
+            .to_owned(),
+            scopes: vec![TaintScope::Session],
+        }),
+        _ => None,
     }
 }
 
-/// Stable byte representation of a value for hashing — `serde_json`'s
-/// `to_string` is canonical enough for our use.
-fn value_for_hash(v: &serde_json::Value) -> String {
-    serde_json::to_string(v).unwrap_or_default()
-}
+#[cfg(test)]
+#[allow(
+    trivial_casts,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    reason = "tests"
+)]
+mod field_tests;
 
 #[cfg(test)]
 #[allow(
@@ -2512,6 +2308,7 @@ mod policy_tests;
 )]
 mod tests {
     use super::*;
+    use crate::pipeline::TypeCheck;
     use crate::step::{DelegationInvoker, NoopDelegationInvoker};
     use std::collections::HashSet;
 
@@ -5132,6 +4929,8 @@ mod tests {
                 ("a".to_owned(), new_value(json!("a-secret"))),
                 ("b".to_owned(), new_value(json!("b-secret"))),
                 ("number".to_owned(), new_value(json!(5))),
+                ("object".to_owned(), new_value(json!({"in": "a-secret"}))),
+                ("list".to_owned(), new_value(json!(["a-secret"]))),
             ]),
         });
         let run = |name: &str| Stage::Plugin { name: name.into() };
@@ -5143,9 +4942,10 @@ mod tests {
         let scan = Stage::Scan {
             kind: ScanKind::PiiRedact,
         };
-        let digest = {
-            let hashed = hide(&Stage::Hash, &json!("a-secret"), &AttributeBag::new());
-            hashed.expect("a digest").expect("a new value")
+        let digest = |value: serde_json::Value| {
+            let mut edit = FieldEdit::new(value);
+            edit.run(&Stage::Hash, &AttributeBag::new());
+            edit.value().clone()
         };
         let mut bag = AttributeBag::new();
         bag.set("yes", true);
@@ -5159,7 +4959,37 @@ mod tests {
             (vec![redact_if("yes"), run("a")], json!("[REDACTED]")),
             (vec![redact_if("no"), run("a")], json!("a-secret")),
             (vec![scan, run("a")], json!("[REDACTED]")),
-            (vec![Stage::Hash, run("a")], digest),
+            (vec![Stage::Hash, run("a")], digest(json!("a-secret"))),
+            (vec![Stage::Hash, run("number")], digest(json!(5))),
+            (
+                vec![Stage::Hash, run("object")],
+                digest(json!({"in": "a-secret"})),
+            ),
+            (vec![Stage::Hash, run("list")], digest(json!(["a-secret"]))),
+            (
+                vec![Stage::Redact { condition: None }, run("number")],
+                json!("[REDACTED]"),
+            ),
+            (
+                vec![Stage::Redact { condition: None }, run("object")],
+                json!("[REDACTED]"),
+            ),
+            (
+                vec![Stage::Redact { condition: None }, run("list")],
+                json!("[REDACTED]"),
+            ),
+            // However many stages stand between them.
+            (
+                vec![
+                    run("a"),
+                    run("a"),
+                    run("a"),
+                    run("a"),
+                    Stage::Mask { keep_last: 2 },
+                    run("b"),
+                ],
+                json!("******et"),
+            ),
             (
                 vec![Stage::Mask { keep_last: 2 }, run("a")],
                 json!("******et"),
@@ -8137,72 +7967,6 @@ mod tests {
     }
 
     // ---- the pure classification helpers ----------------------------------
-
-    /// `value_kind` is the string every one of those denials embeds, so a wrong
-    /// answer here mislabels the diagnosis rather than changing the decision.
-    #[test]
-    fn value_kind_names_each_json_shape() {
-        assert_eq!(value_kind(&json!(null)), "null");
-        assert_eq!(value_kind(&json!(true)), "bool");
-        assert_eq!(value_kind(&json!(7)), "int");
-        assert_eq!(value_kind(&json!(1.5)), "float");
-        assert_eq!(value_kind(&json!("s")), "string");
-        assert_eq!(value_kind(&json!([1])), "array");
-        assert_eq!(value_kind(&json!({"a": 1})), "object");
-    }
-
-    /// `type_check` decides whether a `type(...)` stage passes. Both directions
-    /// per variant, since a check that always answered true would let every
-    /// wrongly-typed field through.
-    #[test]
-    fn type_check_accepts_only_its_own_shape() {
-        assert!(type_check(&TypeCheck::Str, &json!("s")));
-        assert!(!type_check(&TypeCheck::Str, &json!(1)));
-
-        assert!(type_check(&TypeCheck::Int, &json!(1)));
-        assert!(!type_check(&TypeCheck::Int, &json!("1")));
-        assert!(
-            !type_check(&TypeCheck::Int, &json!(1.5)),
-            "a float is not an int"
-        );
-
-        assert!(type_check(&TypeCheck::Bool, &json!(false)));
-        assert!(!type_check(&TypeCheck::Bool, &json!(0)));
-
-        // Float accepts an integer too: JSON has one number type and an
-        // operator writing `type(float)` means "numeric".
-        assert!(type_check(&TypeCheck::Float, &json!(1.5)));
-        assert!(type_check(&TypeCheck::Float, &json!(2)));
-        assert!(!type_check(&TypeCheck::Float, &json!("2")));
-    }
-
-    /// The three shape checks are deliberately cheap rather than
-    /// specification-complete. These pin what they do accept and reject so the
-    /// looseness is a recorded decision rather than a surprise.
-    #[test]
-    fn the_shape_checks_are_permissive_but_not_vacuous() {
-        assert!(type_check(&TypeCheck::Email, &json!("a@b.com")));
-        assert!(!type_check(&TypeCheck::Email, &json!("no-at-sign")));
-        assert!(
-            !type_check(&TypeCheck::Email, &json!("missing-dot@example")),
-            "the check requires both an @ and a dot"
-        );
-        assert!(!type_check(&TypeCheck::Email, &json!(42)));
-
-        assert!(type_check(&TypeCheck::Url, &json!("https://example.com")));
-        assert!(type_check(&TypeCheck::Url, &json!("http://example.com")));
-        assert!(
-            !type_check(&TypeCheck::Url, &json!("ftp://example.com")),
-            "only http and https are recognized"
-        );
-
-        assert!(type_check(
-            &TypeCheck::Uuid,
-            &json!("123e4567-e89b-12d3-a456-426614174000")
-        ));
-        assert!(!type_check(&TypeCheck::Uuid, &json!("not-a-uuid")));
-        assert!(!type_check(&TypeCheck::Uuid, &json!(42)));
-    }
 
     /// Two conditions with no answer, joined in every way that is at most two
     /// levels deep with conditions that hold, do not hold, and always hold.

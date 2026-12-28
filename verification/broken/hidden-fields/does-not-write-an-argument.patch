@@ -1,0 +1,15 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -611,7 +611,9 @@
+         match eval.outcome {
+             FieldOutcome::Pass => {},
+             FieldOutcome::Replace(new_val) => {
+-                if set_concrete(root, &path, new_val) {
++                let mut unused = root.clone();
++                let to = if phase == DispatchPhase::Pre { &mut unused } else { &mut *root };
++                if set_concrete(to, &path, new_val) {
+                     plugins
+                         .record_field_write(&path, phase, get_concrete(root, &path), &parents)
+                         .await;

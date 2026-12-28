@@ -1,0 +1,13 @@
+Breaks: text_of(value) == Some("[REDACTED]"@)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -217,7 +217,7 @@
+         text_of(value) == Some("[REDACTED]"@),
+ ))]
+ pub(super) fn redacted() -> Value {
+-    string("[REDACTED]".to_owned())
++    string("[REDACTED".to_owned())
+ }
+ 
+ /// `original` with every character but the last `keep_last` replaced by `*`.

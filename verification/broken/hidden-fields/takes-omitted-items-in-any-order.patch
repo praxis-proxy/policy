@@ -1,0 +1,12 @@
+Breaks: an_item_is_found_where_it_stood_before_the_omissions
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -95,6 +95,7 @@
+                 .filter_map(|(place, _)| place.last()?.parse().ok())
+                 .collect();
+             omitted.sort_unstable();
++            omitted.reverse();
+             if let Ok(mut index) = segment.parse::<usize>()
+                 && !omitted.is_empty()
+             {

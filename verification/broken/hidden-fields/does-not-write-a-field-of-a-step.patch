@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2013,7 +2013,7 @@
+         stages: stages.to_vec(),
+     };
+     let rule = (field, &pipeline, fallback_source);
+-    match crate::route::run_field_rule(payload, phase, rule, bag, plugins, taints, modified).await {
++    match crate::route::run_field_rule(&mut payload.clone(), phase, rule, bag, plugins, taints, modified).await {
+         Ok(()) => EffectOutcome::Continue,
+         Err(decision) => EffectOutcome::Halt(decision),
+     }

@@ -1,0 +1,15 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -256,8 +256,9 @@
+     ///
+     /// The reason to deny, if a hidden value can no longer be found.
+     pub(crate) fn hide_value(&self, path: &[String], mut value: Value) -> Result<Value, String> {
++        let original = value.clone();
+         match self.hide_again(&mut value, path, false) {
+-            Ok(_) => Ok(value),
++            Ok(_) => Ok(original),
+             Err(Refusal::Moved) => Err(MOVED.to_owned()),
+             Err(Refusal::Fails { reason, .. }) => Err(reason),
+         }

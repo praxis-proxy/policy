@@ -2,12 +2,12 @@ Breaks: a_redact_without_an_answer_denies_for_a_field_of_any_type
 
 --- a/crates/ppe-apl-core/src/route.rs
 +++ b/crates/ppe-apl-core/src/route.rs
-@@ -491,7 +491,7 @@
-             };
-             let mut omissions = Vec::new();
-             for path in paths {
--                let Some(current) = get_concrete(result, &path).cloned() else {
-+                let Some(current) = get_concrete(result, &path).filter(|value| !value.is_null()).cloned() else {
-                     continue;
-                 };
-                 let parents = field_parents(result, &path).unwrap_or_default();
+@@ -571,7 +571,7 @@
+     let mut omissions = Vec::new();
+     let mut outcome = Ok(());
+     for path in paths {
+-        let Some(mut current) = get_concrete(root, &path).cloned() else {
++        let Some(mut current) = get_concrete(root, &path).filter(|value| phase != DispatchPhase::Post || !value.is_null()).cloned() else {
+             continue; // missing field on this element → no pipeline to run
+         };
+         let parents = field_parents(root, &path).unwrap_or_default();

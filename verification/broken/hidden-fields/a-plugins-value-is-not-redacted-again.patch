@@ -1,0 +1,13 @@
+Breaks: are_the_steps(values, earlier@.take(it.index@ as int), *bag),
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -172,7 +172,7 @@
+         for stage in earlier {
+             let after = match stage {
+                 Stage::Mask { .. }
+-                | Stage::Redact { .. }
++                | Stage::Redact { condition: None }
+                 | Stage::Hash
+                 | Stage::Scan {
+                     kind: ScanKind::PiiRedact,

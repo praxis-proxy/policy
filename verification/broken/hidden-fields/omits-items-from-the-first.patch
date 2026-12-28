@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -732,7 +732,7 @@
+         for (left, right) in left.iter().zip(right) {
+             let order = match (left.parse::<usize>(), right.parse::<usize>()) {
+                 (Ok(left_index), Ok(right_index)) => {
+-                    right_index.cmp(&left_index).then_with(|| right.cmp(left))
++                    left_index.cmp(&right_index).then_with(|| right.cmp(left))
+                 },
+                 (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                 (Err(_), Ok(_)) => std::cmp::Ordering::Greater,

@@ -1,0 +1,13 @@
+Breaks: a_text_redaction_covers_every_text_part
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -123,7 +123,7 @@
+ pub(crate) fn rewrite_message_text(msg: &mut Message, new_text: &str) {
+     let mut new_text = Some(new_text.to_owned());
+     msg.content.retain_mut(|part| match part {
+-        ContentPart::Text { text } => new_text.take().is_some_and(|new_text| {
++        ContentPart::Text { text } => new_text.take().is_none_or(|new_text| {
+             *text = new_text;
+             true
+         }),

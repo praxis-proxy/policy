@@ -1,0 +1,15 @@
+Breaks: what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -238,7 +238,9 @@
+                 // An omitted object still holds the places below it until all are
+                 // found.
+                 if rule.omits() && !place.is_empty() {
+-                    omitted.push(below);
++                    if place.len() > 99 {
++                        omitted.push(below);
++                    }
+                     continue;
+                 }
+                 let after = if rule.omits() {

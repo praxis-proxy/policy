@@ -2,22 +2,21 @@ Breaks: an_absent_field_needs_no_answer_from_its_redact
 
 --- a/crates/ppe-apl-core/src/route.rs
 +++ b/crates/ppe-apl-core/src/route.rs
-@@ -348,10 +348,15 @@
-             },
-         };
-         let mut omissions = Vec::new();
-+        let paths = if paths.is_empty() {
-+            vec![rule.field.split('.').map(str::to_owned).collect()]
-+        } else {
-+            paths
-+        };
-         for path in paths {
--            let Some(current) = get_concrete(&payload.args, &path).cloned() else {
--                continue; // missing field on this element → no pipeline to run
--            };
-+            let current = get_concrete(&payload.args, &path)
-+                .cloned()
-+                .unwrap_or_else(|| "".into());
-             let parents = field_parents(&payload.args, &path).unwrap_or_default();
-             let eval = evaluate_pipeline_at(
-                 &rule.pipeline,
+@@ -570,6 +570,17 @@
+         .stages
+         .iter()
+         .any(|stage| matches!(stage, Stage::Plugin { .. }));
++    if paths.is_empty()
++        && let FieldOutcome::Deny { reason, .. } =
++            crate::evaluator::evaluate_pipeline(pipeline, &"".into(), bag, plugins, field, phase)
++                .await
++                .outcome
++    {
++        return Err(Decision::Deny {
++            reason: Some(reason),
++            rule_source: source.to_owned(),
++        });
++    }
+     let mut hides = HidingRule::new(pipeline, bag, source);
+     let mut plugin_ran = false;
+     let mut omissions = Vec::new();

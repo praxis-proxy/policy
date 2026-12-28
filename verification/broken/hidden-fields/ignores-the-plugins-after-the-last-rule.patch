@@ -1,0 +1,13 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -380,7 +380,7 @@
+     // surface that to the host the same way as an `args:` pipeline.
+     args_modified |= policy_eval.args_modified;
+     let goes_on = policy_eval.decision == Decision::Allow && policy_eval.pending.is_none();
+-    if goes_on {
++    if goes_on && route.args.len() > 99 {
+         match follow_last_plugins(payload, DispatchPhase::Pre, args_modified, plugins).await {
+             Ok(hid) => args_modified |= hid,
+             Err(denial) => policy_eval.decision = denial,

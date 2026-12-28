@@ -1,0 +1,13 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -456,7 +456,7 @@
+     // have rewritten result fields during post_invocation.
+     result_modified |= post_eval.result_modified;
+     let goes_on = post_eval.decision == Decision::Allow && post_eval.pending.is_none();
+-    if goes_on {
++    if goes_on && route.result.len() > 99 {
+         match follow_last_plugins(payload, DispatchPhase::Post, result_modified, plugins).await {
+             Ok(hid) => result_modified |= hid,
+             Err(denial) => post_eval.decision = denial,

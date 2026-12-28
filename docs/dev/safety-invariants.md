@@ -856,6 +856,99 @@ the request path: without a path, the checkers of an `http:` route do not run.
 response are not checked. A handler that the host installs for
 `revocation.check` replaces the checkers of its route.
 
+**I54. A hidden field does not keep its value.** (hidden-fields) A field rule
+reads one part of a message: the first tool call, tool result, resource or
+prompt, or else the whole text. If the request or response goes on, every field
+that the rule found there holds what its stages made of it, or is empty if it
+cannot hold that. `mask(N)` leaves only the last N characters and puts `*` for
+the others, `redact`, if its condition holds, and `pii.redact` leave
+`[REDACTED]`, `hash` leaves a digest, and `omit` removes the field. If a plugin
+writes the field later, in the same rule, a later one or a step, what the stages
+before it hid is hidden in the new value as well. If a plugin removes the field
+from a tool call or result, it stays removed. PPE denies if `mask` meets a value
+that is not text, if a condition of `redact` has no answer, if `omit` meets a
+message that is a single value, or if a plugin edit makes it unclear which part
+the rule read or where a hidden or checked value went. A plugin stage that
+denies or fails also denies the request, if the plugin's `mode` and, for a
+failure, its `on_error` let it block. A built-in check that denies does not show
+the value.
+Proved: `fn run`, `fn replace_and_hide`, `fn mask`, `fn replace` and `fn finish`
+in `crates/ppe-apl-core/src/evaluator/field_edit.rs`.
+Tests: `a_hidden_value_does_not_leave` in
+`crates/ppe-apl-core/src/evaluator/field_tests.rs`;
+`a_stage_that_only_looks_leaves_the_value` and
+`a_condition_without_an_answer_denies` in
+`crates/ppe-apl-core/src/evaluator/field_edit.rs`;
+`what_a_stage_hides_stays_hidden_after_a_plugin` and
+`a_refused_value_is_not_in_the_reason` in
+`crates/ppe-apl-core/src/evaluator.rs`;
+`omitting_a_whole_value_denies_or_empties_it` and
+`an_omitted_item_does_not_take_the_next_one_with_it` in
+`crates/ppe-apl-core/src/route.rs`;
+`an_item_is_found_where_it_stood_before_the_omissions` in
+`crates/ppe-apl-core/src/route/hiding.rs`;
+`a_redacted_prompt_result_content_differs_in_that_field_only`,
+`a_redacted_resource_size_bytes_is_cleared`,
+`redacted_annotations_clear_the_map` and
+`resource_ref_range_clears_on_a_non_u64_write` in
+`crates/ppe-apl-runtime/src/message_projection.rs`;
+`an_earlier_stages_redaction_is_not_undone_by_the_readback` in
+`crates/ppe-apl-runtime/tests/cmf_invoker_dispatch.rs`;
+`a_plugin_stage_denies_if_its_settings_let_it_block`,
+`a_plugin_stage_does_not_undo_an_earlier_mask_in_the_same_chain`,
+`a_plugin_that_edits_a_hidden_field_does_not_bring_the_value_back`,
+`a_redaction_stays_with_the_part_that_the_rule_read` and
+`an_idempotent_policy_redaction_overrides_a_later_plugin_edit` in
+`crates/ppe-apl-runtime/tests/payload_mutation_propagation.rs`;
+`a_text_redaction_covers_every_text_part` and
+`resource_post_fetch_redact_content` in
+`crates/ppe-apl-runtime/tests/visitor_e2e.rs`;
+`omitting_all_fields_is_refused_where_some_are_read_only` in
+`crates/ppe-apl-runtime/tests/visitor_config_errors.rs`;
+`what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule`,
+`a_field_that_a_plugin_removes_stays_removed`,
+`a_rule_goes_on_from_what_a_plugin_wrote_elsewhere`,
+`rules_and_the_message_agree_after_every_plugin`,
+`the_rules_of_a_block_run_as_written`,
+`a_redacted_whole_is_not_taken_for_a_removed_field`,
+`what_a_plugin_writes_over_an_omitted_empty_value_is_hidden` and
+`a_rule_after_a_plugin_needs_to_find_its_call` in
+`crates/ppe-apl-runtime/tests/field_rule_plugins.rs`.
+Limits: The proof is about one stage and one value. Which fields a rule finds,
+the order of the stages and the way into the message are tested, not proved.
+Other parts of the message, `Resource.blob`, `PromptResult.messages` and JSON
+inside a text are not searched, and the same value in another field stays. Only
+a rule with `redact` finds a name in another case. A step of one phase does not
+change a field of the other phase. A later rule or plugin may change the field
+again. If a plugin changes a value that a rule found and checked, the checks
+after the last plugin of that rule, or all of them if it runs none, look at the
+new value again. Each of them sees the value as the rules and stages before it
+hid it. PPE denies if a list around the value changed its length, or if an
+object or list around it became another kind of value. A check before the last
+plugin of its rule is not made again. A value that a plugin adds where the rule
+found none, or under another name, is not checked. That is tested, not proved,
+in `what_a_rule_checked_is_checked_again_after_a_later_plugin` in
+`crates/ppe-apl-runtime/tests/field_rule_plugins.rs`. A rule reads the fields as
+the plugins before it left them, but conditions read the request as PPE received
+it. A field that a plugin adds where the rule had found none keeps its value,
+unless the rule omits all fields with `**`. A `content` that a plugin clears in
+a resource or prompt result counts as `null`, and `redact` and `hash` fill it
+again. If a plugin writes a value that is not text over one that an earlier rule
+masked, PPE redacts it, or leaves it `null`. After a rule omits an item of a
+list, a later rule that runs a plugin on the items of that list denies. PPE does
+not notice if a plugin reorders a list of the same length or renames a field. A
+plugin gets the message as it was before the policy's edits, so it can see a
+hidden value. A plugin that may edit the message can copy it elsewhere. A host
+with its own `PluginInvoker` has to report what plugins changed, or rules read
+the fields as they came. The rules of one `args:` or `result:` block run in the
+order written. Inherited rules run before them, and one that the block redefines
+runs with the block. `mask(N)` shows a value of N characters or fewer in full. A
+condition on a missing attribute has an answer, so `redact` may not apply then.
+The digest is not cryptographic, so a value that is easy to guess can be found
+from it. `pii.detect` and `injection.scan` only add a label. A denial shows the
+length of a text that `len` refused, and what a plugin says in its denial or
+error. The host has to forward the message that PPE returns.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

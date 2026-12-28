@@ -1,0 +1,12 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -238,6 +238,7 @@
+                 // An omitted object still holds the places below it until all are
+                 // found.
+                 if rule.omits() && !place.is_empty() {
++                    set_concrete(value, &below, Value::Null);
+                     omitted.push(below);
+                     continue;
+                 }

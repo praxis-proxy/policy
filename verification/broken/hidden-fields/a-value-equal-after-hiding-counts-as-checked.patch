@@ -1,0 +1,18 @@
+Breaks: what_a_rule_checked_is_checked_again_after_a_later_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -335,7 +335,12 @@
+                 let Some(before) = get_concrete(value, &below) else {
+                     continue;
+                 };
+-                if checks && !rule.checks.is_empty() && found.checked.as_ref() != Some(before) {
++                if checks
++                    && !rule.checks.is_empty()
++                    && found.checked.as_ref() != Some(before)
++                    && found.checked.as_ref().map(|value| hide(value.clone(), &rule.stages))
++                        != Some(hide(before.clone(), &rule.stages))
++                {
+                     rule.check(before)?;
+                 }
+                 // An omitted object still holds the places below it until all are

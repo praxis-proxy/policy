@@ -1,0 +1,13 @@
+Breaks: a_text_is_read_and_made_as_it_is
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
+@@ -27,7 +27,7 @@
+         text is Some ==> text->0@ == text_of(*value)->0,
+ ))]
+ pub(super) fn as_text(value: &Value) -> Option<&str> {
+-    value.as_str()
++    value.as_str().or_else(|| value.is_number().then_some(""))
+ }
+ 
+ /// A string value that holds `text`.

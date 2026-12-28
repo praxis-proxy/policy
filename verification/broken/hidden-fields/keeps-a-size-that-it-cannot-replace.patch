@@ -1,0 +1,13 @@
+Breaks: a_redacted_resource_size_bytes_is_cleared
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1268,7 +1268,7 @@
+             if n.is_none() {
+                 tracing::warn!(field, "clearing an unsigned field given a non-u64 value");
+             }
+-            n
++            n.or(*target)
+         },
+     };
+ }

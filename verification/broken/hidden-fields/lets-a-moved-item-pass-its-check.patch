@@ -1,0 +1,14 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -330,6 +330,9 @@
+                 let below = place.get(path.len()..).unwrap_or_default().to_vec();
+                 let parents = found.parents.get(path.len()..).unwrap_or_default().to_vec();
+                 if field_parents(value, &below).as_deref() != Some(parents.as_slice()) {
++                    if rule.stages.is_empty() {
++                        continue;
++                    }
+                     return Err(Refusal::Moved);
+                 }
+                 let Some(before) = get_concrete(value, &below) else {

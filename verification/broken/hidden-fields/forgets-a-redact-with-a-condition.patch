@@ -1,0 +1,13 @@
+Breaks: what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -219,7 +219,7 @@
+         match stage {
+             Stage::Redact {
+                 condition: Some(condition),
+-            } if !may_hold(condition, bag) => {},
++            } if may_hold(condition, bag) => {},
+             Stage::Redact { .. } => kept.push(Stage::Redact { condition: None }),
+             Stage::Mask { .. }
+             | Stage::Hash

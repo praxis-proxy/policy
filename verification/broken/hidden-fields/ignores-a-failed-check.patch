@@ -1,0 +1,13 @@
+Breaks: a_stage_that_only_looks_leaves_the_value
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -130,7 +130,7 @@
+             | Stage::Enum { .. }
+             | Stage::Taint { .. }
+             | Stage::Scan { .. } => {
+-                if let Some(reason) = refusal(stage, &self.value) {
++                if let Some(reason) = refusal(stage, &self.value).filter(String::is_empty) {
+                     return After::Deny(reason);
+                 }
+             },

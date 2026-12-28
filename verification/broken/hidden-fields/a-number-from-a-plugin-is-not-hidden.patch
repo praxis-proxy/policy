@@ -1,0 +1,13 @@
+Breaks: what_a_stage_hides_stays_hidden_after_a_plugin
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2168,7 +2168,7 @@
+                             },
+                             None => continue,
+                         };
+-                        let earlier = pipeline.stages.get(..idx).unwrap_or_default();
++                        let earlier = pipeline.stages.get(..idx).unwrap_or_default().get(..if written.is_number() { 0 } else { idx }).unwrap_or_default();
+                         match hidden.hide_value(location.path, written) {
+                             Ok(value) => match edit.replace_and_hide(value, earlier, bag) {
+                                 None => continue,

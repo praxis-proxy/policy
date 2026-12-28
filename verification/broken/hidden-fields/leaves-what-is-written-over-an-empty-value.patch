@@ -1,0 +1,13 @@
+Breaks: what_a_plugin_writes_over_an_omitted_empty_value_is_hidden
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -703,7 +703,7 @@
+             None => return Ok(false),
+         },
+     };
+-    if !modified && hidden.is_empty() {
++    if !modified && (hidden.is_empty() || phase == DispatchPhase::Post) {
+         return Ok(false);
+     }
+     hidden

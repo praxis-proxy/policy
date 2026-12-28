@@ -1,21 +1,13 @@
 Breaks: pipeline_conditional_redact_without_an_answer_denies
 
---- a/crates/ppe-apl-core/src/evaluator.rs
-+++ b/crates/ppe-apl-core/src/evaluator.rs
-@@ -2165,15 +2165,7 @@
-                     None => true,
-                     Some(expr) => match eval_expression(expr, bag) {
-                         Ok(b) => b,
--                        Err(err) => {
--                            return PipelineEvaluation {
--                                outcome: FieldOutcome::Deny {
--                                    reason: err.reason(),
--                                    stage_index: idx,
--                                },
--                                taints,
--                            };
--                        },
-+                        Err(_) => false,
-                     },
-                 };
-                 if should_redact {
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -117,7 +117,7 @@
+                         a_condition_that_fails_hides_nothing(*condition, *bag);
+                     }
+                 },
+-                Err(reason) => return After::Deny(reason),
++                Err(_) => {},
+             },
+             Stage::Omit => return After::Omit,
+             Stage::Hash => self.replace(string(digest(&self.value))),

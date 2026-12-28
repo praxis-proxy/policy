@@ -1,0 +1,13 @@
+Breaks: an_idempotent_policy_redaction_overrides_a_later_plugin_edit
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -698,7 +698,7 @@
+         let mut pending = self.written_fields.lock().await;
+         let mut completed = Vec::new();
+         for (written_phase, write) in std::mem::take(&mut *pending) {
+-            if written_phase == phase {
++            if written_phase == phase && write.value.as_ref().is_some_and(|value| value != "[REDACTED]") {
+                 completed.push(write);
+             } else {
+                 pending.push((written_phase, write));

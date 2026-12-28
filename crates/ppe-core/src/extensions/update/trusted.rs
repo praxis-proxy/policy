@@ -449,10 +449,6 @@ pub struct ExHttpTransportSlot(HttpTransportSlot);
 
 #[verifier::external_body]
 #[verifier::external_type_specification]
-pub struct ExValue(serde_json::Value);
-
-#[verifier::external_body]
-#[verifier::external_type_specification]
 #[verifier::reject_recursive_types(T)]
 pub struct ExGuarded<T>(Guarded<T>);
 
