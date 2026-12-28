@@ -715,8 +715,12 @@ PACKAGE_TEST_EXCLUDES = --exclude praxis-policy-test-utils \
 	--exclude praxis-policy-tests-integration \
 	--exclude praxis-policy-tests-resilience \
 	--exclude praxis-policy-tests-security
+# praxis-policy-builtins and the facade depend on metering-admission, taken
+# from git until it is on crates.io. Drop these once it is published.
+PACKAGE_GIT_DEP_EXCLUDES = --exclude praxis-policy-builtins \
+	--exclude praxis-policy
 publish-dry:
-	@$(CARGO) package --workspace $(PACKAGE_TEST_EXCLUDES) --locked --allow-dirty --no-verify
+	@$(CARGO) package --workspace $(PACKAGE_TEST_EXCLUDES) $(PACKAGE_GIT_DEP_EXCLUDES) --locked --allow-dirty --no-verify
 	@$(CARGO) check --workspace --features "$(WORKSPACE_TEST_FEATURES)" --locked
 
 # Tag the current commit and push it. The tag is what the release workflow
