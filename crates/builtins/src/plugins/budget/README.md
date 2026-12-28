@@ -174,9 +174,15 @@ back. The workspace has no metrics facility; counting is the host's.
 The store connects lazily, so an unreachable store fails requests under
 `on_error` rather than the load. One read is one connection acquisition plus
 one `MGET`, with no retries: at most `connect_timeout_ms` plus
-`command_timeout_ms`. The read is also cut off at the invocation's remaining
-time, so the executor's own deadline, which would deny regardless of
-`on_error`, never fires first.
+`command_timeout_ms`. The read is also cut off at the host's invocation
+deadline, when the host sets one, and that expiry follows `on_error`.
+
+The executor's `engine_settings.plugin_timeout` is a separate bound the
+plugin cannot see. When it fires first, the request is denied with
+`plugin_timeout` (403) whatever `on_error` says, and the budget's 503 is
+lost. Keep `connect_timeout_ms` plus `command_timeout_ms` below
+`plugin_timeout`; the defaults (750 ms against 30 s) do. The engine does
+not check this yet.
 
 ## Staleness and first contact
 

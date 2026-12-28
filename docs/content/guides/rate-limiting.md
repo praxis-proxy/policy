@@ -482,7 +482,7 @@ excluded from `builtins`.
 
 The plugin runs at `ratelimit.llm_input`, after the `llm:` route's policy
 chain allows, and reports the values it read at `ratelimit.llm_output` so the
-usage event carries them. List it under `global.rate_limits` so every `llm:`
+usage event can carry them. List it under `global.rate_limits` so every `llm:`
 route reaches it; with other limiters, the list order is the evaluation order.
 
 <!-- evaluate: budget-admission -->
@@ -515,10 +515,19 @@ skips budgeting.
 | Flag or failure | Result |
 | --- | --- |
 | `deny` | 429 `budget.exhausted` |
-| `over` | admitted, reported as over budget |
+| `over` | admitted; reported as over budget once the host can read it (below) |
 | `allow`, or no flag | admitted |
 | timeout or unreachable store | `on_error`: `allow` (default) or 503 |
 | authentication failure or corrupt flag | 503 `budget.backend_unavailable` |
+
+The engine does not yet pass plugin metadata to the host, so the `over` state
+and the values for the usage event do not reach it. Admission and every
+denial above work regardless.
+
+Keep `connect_timeout_ms` plus `command_timeout_ms` below
+`engine_settings.plugin_timeout`. When the engine's plugin timeout fires
+first, the request is denied with `plugin_timeout` (403) whatever `on_error`
+says.
 
 Off localhost the connection requires TLS; use the Metering Service's
 read-only credential, never the session store. Give every budgeted model an

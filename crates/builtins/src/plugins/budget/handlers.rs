@@ -184,9 +184,10 @@ impl Admission {
         })
     }
 
-    /// Bounds the read by the invocation's remaining time, so the executor's
-    /// deadline never fires first: an expiry here is a transient failure that
-    /// `on_error` decides, where the executor's would deny regardless.
+    /// Bounds the read by the host's invocation deadline, when one is set: an
+    /// expiry here is a transient failure that `on_error` decides. The
+    /// executor's `plugin_timeout` is not visible here, so when it is shorter
+    /// it fires first and denies with `plugin_timeout` regardless.
     async fn read(
         &self,
         identity: &AdmissionIdentity,
