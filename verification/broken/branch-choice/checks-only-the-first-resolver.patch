@@ -1,0 +1,15 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -487,7 +487,9 @@
+         let mut resolvers = Vec::with_capacity(entries.len());
+         for entry in entries {
+             let progress = Arc::new(AtomicU8::new(NOT_RUN));
+-            resolvers.push((entry.plugin_ref.name().to_owned(), Arc::clone(&progress)));
++            if resolvers.is_empty() {
++                resolvers.push((entry.plugin_ref.name().to_owned(), Arc::clone(&progress)));
++            }
+             run.push(HookEntry {
+                 plugin_ref: Arc::clone(&entry.plugin_ref),
+                 handler: Arc::new(Tracked {

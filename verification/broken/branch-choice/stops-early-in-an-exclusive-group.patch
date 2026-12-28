@@ -1,0 +1,13 @@
+Breaks: answers.last() is Unconditional || !exclusive && answers.last() is Holds
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -45,7 +45,7 @@
+     }
+     let result = match answers.get(last - 1) {
+         Some(Answer::Unconditional) => true,
+-        Some(Answer::Holds) => !exclusive,
++        Some(Answer::Holds) => true,
+         _ => false,
+     };
+     #[cfg(verus)]

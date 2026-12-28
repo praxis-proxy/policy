@@ -86,7 +86,7 @@ test = "crates/ppe-core/src/extensions/update.rs#fn a_minted_token_is_added_only
 statement = "Narrowing one backend constraint by another lets in no backend that either keeps out. If either limits something and refuses when no backend is left, so does the result. This is tested, not proved, with two cost tiers in either order."
 file = "crates/ppe-core/src/extensions/update/trusted.rs"
 matches = ["CandidateConstraintExtension::narrowed_by"]
-test = "crates/ppe-core/src/extensions/routing.rs#fn a_backend_meets_a_narrowed_constraint_only_if_it_meets_both"
+test = "crates/ppe-core/src/extensions/routing.rs#fn a_backend_meets_a_narrowed_constraint_if_it_meets_both"
 
 [trusted.credential-intersect]
 statement = "Intersecting two credential constraints allows exactly the secrets that both allow."
@@ -564,3 +564,9 @@ statement = "The derived `Clone` and `Copy` of `Variant` are not looked into."
 file = "crates/builtins/src/delegation_key.rs"
 matches = ["struct Variant"]
 test = "crates/builtins/src/delegation_key.rs#fn a_key_is_the_tag_of_the_bytes"
+
+[trusted.derived-branch-choice-code]
+statement = "The derived traits of `Answer`, `Choice`, `Progress` and `Fault` are not looked into."
+file = "crates/ppe-core/src/identity/conditional/choice.rs"
+matches = ["enum Answer", "enum Choice", "enum Progress", "enum Fault"]
+test = "crates/ppe-core/src/identity/conditional/choice.rs#fn the_first_branch_that_applies_is_chosen"

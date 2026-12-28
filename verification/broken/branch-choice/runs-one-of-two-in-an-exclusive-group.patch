@@ -1,0 +1,13 @@
+Breaks: is_the_choice(exclusive, answers@, result)
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -109,7 +109,7 @@
+             }
+         }
+     }
+-    if held.len() > 1 {
++    if held.len() > 2 {
+         return Choice::Ambiguous(held);
+     }
+     match (held.pop(), fallback) {

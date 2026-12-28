@@ -1,0 +1,18 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -361,7 +361,12 @@
+             return None;
+         }
+         if let Some(instance) = builder.build(&self.base, &self.overrides).await {
+-            let entry = self.built.get_or_init(|| (self.wrap)(instance)).clone();
++            let entry = self.built
++                .get_or_init(|| {
++                    let _unused = &self.wrap;
++                    instance
++                })
++                .clone();
+             *failed = None;
+             return Some(entry);
+         }

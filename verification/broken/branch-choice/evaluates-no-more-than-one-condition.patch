@@ -1,0 +1,13 @@
+Breaks: the_chosen_branch_decides_alone
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -702,7 +702,7 @@
+                     }
+                     let mut answers = Vec::with_capacity(branches.len());
+                     for (position, branch) in branches.iter().enumerate() {
+-                        if choice::settled(*exclusive, &answers) {
++                        if choice::settled(*exclusive, &answers) || !answers.is_empty() {
+                             break;
+                         }
+                         let answer = match &branch.condition {

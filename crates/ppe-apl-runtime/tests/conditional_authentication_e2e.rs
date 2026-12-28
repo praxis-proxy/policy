@@ -284,6 +284,7 @@ fn config(entries: &str) -> String {
         ("good-sk-key", "subject", ""),
         ("bad-sk-key", "deny", ""),
         ("header-key", "subject", ""),
+        ("bearer-key", "custom-token", ""),
         ("token-review", "subject", ""),
         ("decliner", "decline", ""),
         ("partner-key", "decline-client", ""),
@@ -586,6 +587,142 @@ async fn a_bad_bearer_api_key_does_not_fall_back_to_a_valid_header_key() {
         ["bad-sk-key"],
         "the header branch does not run after the bearer branch denies"
     );
+}
+
+/// Every group of three branches with these resolvers, for every request: the
+/// branch that the conditions choose decides, and no other branch's resolver
+/// makes up for one that refuses.
+#[tokio::test]
+async fn the_chosen_branch_decides_alone() {
+    const RESOLVERS: [&str; 5] = [
+        "header-key",
+        "decliner",
+        "bad-sk-key",
+        "erring-key",
+        "idle-key",
+    ];
+    for case in 0..RESOLVERS.len().pow(3) * 4 {
+        let branches = [case / 4 % 5, case / 20 % 5, case / 100].map(|at| RESOLVERS[at]);
+        let (exclusive, has_fallback) = (case % 2 == 1, case / 2 % 2 == 1);
+        let mut entries = format!(
+            "      - first_applicable:\n          fills: subject\n          exclusive: \
+             {exclusive}\n          steps:\n"
+        );
+        for (at, resolver) in branches.iter().enumerate() {
+            entries.push_str(&format!(
+                "            - when: \"exists(http.request_headers['x-{at}'])\"\n              \
+                 do: [{resolver}]\n"
+            ));
+        }
+        if has_fallback {
+            entries.push_str("            - token-review\n");
+        }
+        // Fills another slot, so it can run after any branch.
+        entries.push_str("      - client-key\n");
+        let (mgr, ledger) = engine(&entries).await;
+
+        for sent in 0..8_usize {
+            let held: Vec<usize> = (0..3).filter(|at| sent & (1 << at) != 0).collect();
+            let headers: Vec<(&str, &str)> = held
+                .iter()
+                .map(|at| (["x-0", "x-1", "x-2"][*at], "k"))
+                .collect();
+            let result = resolve(&mgr, &headers).await;
+
+            let chosen = match held.first() {
+                Some(_) if exclusive && held.len() > 1 => Err("auth.ambiguous_credential"),
+                Some(first) => Ok(branches[*first]),
+                None if has_fallback => Ok("token-review"),
+                None => Err("auth.unrecognized_credential"),
+            };
+            let expected = match chosen {
+                Err(code) => Some(code),
+                Ok("decliner") => Some("auth.unrecognized_credential"),
+                Ok("bad-sk-key") => Some("auth.key_unknown"),
+                Ok("erring-key" | "idle-key") => Some("auth.resolver_unavailable"),
+                Ok(_) => None,
+            };
+            let context = format!("{entries}{headers:?}");
+            assert_eq!(denial(&result), expected, "{context}");
+            assert_eq!(result.is_denied(), expected.is_some(), "{context}");
+            let mut ran = ran(&ledger);
+            ran.retain(|name| name != "client-key");
+            let expected: Vec<&str> = chosen
+                .ok()
+                .filter(|name| *name != "idle-key")
+                .into_iter()
+                .collect();
+            assert_eq!(ran, expected, "{context}");
+            if !result.is_denied() {
+                assert_eq!(subject(&result).as_deref(), chosen.ok(), "{context}");
+            }
+        }
+    }
+}
+
+/// One resolver that does not accept, first or second in its branch, in the
+/// first or the second group. The rest of the list accepts the request.
+#[tokio::test]
+async fn every_resolver_of_every_chosen_group_has_to_accept() {
+    const UNAVAILABLE: &str = "auth.resolver_unavailable";
+    let faults = [
+        ("bad-sk-key", "auth.key_unknown"),
+        ("decliner", "auth.unrecognized_credential"),
+        (
+            "{ name: header-key, config: { outcome: decline } }",
+            "auth.unrecognized_credential",
+        ),
+        ("erring-key", UNAVAILABLE),
+        ("idle-key", UNAVAILABLE),
+        ("{ name: idle-key, config: { tag: own } }", UNAVAILABLE),
+        (
+            "{ name: header-key, config: { init: broken } }",
+            UNAVAILABLE,
+        ),
+        // Unregistered below.
+        ("header-key", UNAVAILABLE),
+        // Fills no slot, and is registered again in audit mode below.
+        ("bearer-key", UNAVAILABLE),
+    ];
+    let group = |run: &str| {
+        format!("      - first_applicable:\n          steps:\n            - do: [{run}]\n")
+    };
+    let list =
+        |first: &str, second: &str| format!("{}{}      - fallback\n", group(first), group(second));
+
+    let (mgr, _) = engine(&list("client-key", "custom-supplier")).await;
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(subject(&result).as_deref(), Some("fallback"));
+
+    for (fault, code) in faults {
+        for branch in [
+            format!("{fault}, client-key"),
+            format!("client-key, {fault}"),
+        ] {
+            for entries in [
+                list(&branch, "custom-supplier"),
+                list("custom-supplier", &branch),
+            ] {
+                let (mgr, ledger) = engine(&entries).await;
+                if let "header-key" | "bearer-key" = fault {
+                    let removed = mgr.unregister(fault).expect("the resolver was registered");
+                    if fault == "bearer-key" {
+                        let mut cfg = removed.trusted_config().clone();
+                        cfg.mode = praxis_policy_core::plugin::PluginMode::Audit;
+                        let resolver = ScriptedResolver {
+                            cfg: cfg.clone(),
+                            ledger,
+                        };
+                        mgr.register_handler::<IdentityHook, _>(Arc::new(resolver), cfg)
+                            .expect("the handler registers");
+                    }
+                }
+                let result = resolve(&mgr, &[]).await;
+                assert!(result.is_denied(), "{entries}");
+                assert_eq!(denial(&result), Some(code), "{entries}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1404,11 +1541,24 @@ async fn a_resolver_turned_off_after_the_load_denies() {
 async fn a_resolver_turned_off_while_a_request_waits_denies() {
     let slow = "{ name: fallback, config: { init: slow } }";
     for turned_off in [true, false] {
-        for entries in [
-            format!("      - header-key\n      - {slow}\n"),
-            format!(
-                "      - when: \"exists(http.request_headers['x-api-key'])\"\n        \
-                 do: [header-key]\n      - {slow}\n"
+        for (resolver, entries) in [
+            (
+                "header-key",
+                format!("      - header-key\n      - {slow}\n"),
+            ),
+            (
+                "header-key",
+                format!(
+                    "      - when: \"exists(http.request_headers['x-api-key'])\"\n        \
+                     do: [header-key]\n      - {slow}\n"
+                ),
+            ),
+            (
+                "client-key",
+                format!(
+                    "      - first_applicable:\n          steps:\n            \
+                     - do: [client-key, {slow}]\n"
+                ),
             ),
         ] {
             let (mgr, ledger) = engine(&entries).await;
@@ -1416,7 +1566,7 @@ async fn a_resolver_turned_off_while_a_request_waits_denies() {
             let (result, ()) = tokio::join!(resolve(&mgr, &headers), async {
                 assert_eq!(ran(&ledger), ["init fallback"], "the request waits");
                 if turned_off {
-                    mgr.get_plugin("header-key").expect("registered").disable();
+                    mgr.get_plugin(resolver).expect("registered").disable();
                 }
             });
 

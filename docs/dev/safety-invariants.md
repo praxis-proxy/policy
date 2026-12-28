@@ -1044,6 +1044,40 @@ not name its subject. A route that overrides only `capabilities:` or `on_error:`
 can share the cache with other routes, and then gets a token that it might not
 have been allowed to fetch. A hit needs no entry in the effect log.
 
+**I57. The branch that a request's conditions choose authenticates it alone.**
+(branch-choice) A `first_applicable:` group runs the first branch that applies: one
+whose `when:` holds, or that has none. In an `exclusive: true` group, a request on
+which more than one `when:` holds is denied. The request is also denied if no
+branch applies, or if a `when:` that was evaluated has no answer. The chosen
+branch has the last word. If one of its resolvers refuses, declines, fails, is
+`mode: disabled` or does not run, or if the slot that `fills:` names stays empty,
+the request is denied and no other branch is tried.
+Proved: `fn settled`, `fn choose` and `fn fault` in
+`crates/ppe-core/src/identity/conditional/choice.rs`.
+Tests: `the_chosen_branch_decides_alone`,
+`every_resolver_of_every_chosen_group_has_to_accept`,
+`a_resolver_turned_off_while_a_request_waits_denies`,
+`a_group_whose_only_resolver_is_unregistered_still_denies`,
+`a_branch_resolver_registered_in_audit_mode_is_unavailable` and
+`a_slot_filled_twice_in_a_list_with_a_group_is_a_collision` in
+`crates/ppe-apl-runtime/tests/conditional_authentication_e2e.rs`;
+`an_exclusive_group_evaluates_every_condition`,
+`a_group_with_no_branch_that_holds_is_denied_even_beside_an_unconditional_entry`,
+`a_branch_is_kept_only_when_its_own_resolver_completed` and
+`a_resolver_completes_only_by_accepting` in
+`crates/ppe-core/src/identity/conditional.rs`.
+Limits: The proof is about the choice and the final check, given what each
+condition answered and what each resolver did. How the engine finds those out,
+and that every resolver of every chosen branch reaches the final check, is
+tested. What a condition answers is I41. This is about groups only: the entries
+beside a group run as well, and outside a group a declined credential goes on to
+the next resolver. Once the choice is made, later conditions are not evaluated, so
+an error in one goes unnoticed. Without `fills:`, a branch counts as done when its
+resolvers accept the request, also if they set no identity. A step with its own
+`config:` runs as an instance of its own, so disabling the plugin at run time does
+not disable that step. A handler that a host annotates on `identity.resolve`
+replaces the list, groups included. A host can ask again with another credential.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

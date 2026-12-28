@@ -1,0 +1,17 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6475,7 +6475,11 @@
+ 
+         steps
+             .iter()
+-            .map(|step| {
++            .enumerate()
++            .filter(|(at, step)| {
++                *at == 0 || entries.iter().any(|e| e.plugin_ref.name() == step.name)
++            })
++            .map(|(_, step)| {
+                 let entry = entries
+                     .iter()
+                     .find(|e| e.plugin_ref.name() == step.name)

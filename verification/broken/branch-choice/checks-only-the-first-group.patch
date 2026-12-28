@@ -1,0 +1,13 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -831,7 +831,7 @@
+         .modified_payload
+         .as_ref()
+         .and_then(|payload| payload.as_any().downcast_ref::<IdentityPayload>());
+-    checks.iter().find_map(|check| {
++    checks.iter().take(1).find_map(|check| {
+         let progress: Vec<Progress> = check
+             .resolvers
+             .iter()

@@ -28,6 +28,8 @@
 // chosen branch must fill its group's `fills:` slot. The engine reads no
 // plugin's config to enforce either.
 
+mod choice;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -40,6 +42,7 @@ use praxis_policy_apl_core::{
     AttributeBag, ConditionError, evaluate_condition, evaluate_condition_contained,
 };
 
+use self::choice::{Answer, Choice, Fault, Progress};
 use crate::context::PluginContext;
 use crate::decision::DecisionNote;
 use crate::error::{PluginError, PluginViolation};
@@ -707,28 +710,41 @@ impl AuthenticationPlan {
                     if let Some(slot) = fills {
                         fields.push(("fills".to_owned(), slot.as_str().to_owned()));
                     }
-                    let mut held: Vec<(usize, &GroupBranch)> = Vec::new();
-                    let mut fallback = None;
+                    let mut answers = Vec::with_capacity(branches.len());
                     for (position, branch) in branches.iter().enumerate() {
-                        let Some(condition) = &branch.condition else {
-                            fallback = Some((position, branch));
+                        if choice::settled(*exclusive, &answers) {
                             break;
-                        };
-                        let holds = input().holds(condition).await.map_err(|error| {
-                            let label = branch_label(branch.id.as_deref(), position);
-                            condition_refusal(&mut selection.notes, index, Some(&label), &error)
-                        })?;
-                        if holds {
-                            held.push((position, branch));
-                            if !exclusive {
-                                break;
-                            }
                         }
+                        let answer = match &branch.condition {
+                            None => Answer::Unconditional,
+                            Some(condition) => {
+                                let holds = input().holds(condition).await.map_err(|error| {
+                                    let label = branch_label(branch.id.as_deref(), position);
+                                    condition_refusal(
+                                        &mut selection.notes,
+                                        index,
+                                        Some(&label),
+                                        &error,
+                                    )
+                                })?;
+                                if holds { Answer::Holds } else { Answer::Fails }
+                            },
+                        };
+                        answers.push(answer);
                     }
-                    if held.len() > 1 {
-                        return Err(ambiguous(index, *fills, &held, fields, selection.notes));
-                    }
-                    let chosen = held.pop().or(fallback);
+                    let chosen = match choice::choose(*exclusive, &answers) {
+                        Choice::Run(position) => {
+                            branches.get(position).map(|branch| (position, branch))
+                        },
+                        Choice::NoBranch => None,
+                        Choice::Ambiguous(held) => {
+                            let held: Vec<(usize, &GroupBranch)> = held
+                                .into_iter()
+                                .filter_map(|at| branches.get(at).map(|branch| (at, branch)))
+                                .collect();
+                            return Err(ambiguous(index, *fills, &held, fields, selection.notes));
+                        },
+                    };
                     let Some((position, branch)) = chosen else {
                         selection.notes.push(DecisionNote::new(
                             "authentication.no_branch_matched",
@@ -832,34 +848,44 @@ pub(crate) fn unkept_branch(
         .modified_payload
         .as_ref()
         .and_then(|payload| payload.as_any().downcast_ref::<IdentityPayload>());
-    for check in checks {
-        for (resolver, progress) in &check.resolvers {
-            let reason = match progress.load(Ordering::Acquire) {
-                COMPLETED => None,
-                STARTED => Some("did not complete"),
-                _ => Some("did not run"),
-            };
-            if let Some(reason) = reason {
-                return Some(unkept(
+    checks.iter().find_map(|check| {
+        let progress: Vec<Progress> = check
+            .resolvers
+            .iter()
+            .map(|(_, progress)| match progress.load(Ordering::Acquire) {
+                COMPLETED => Progress::Completed,
+                STARTED => Progress::Started,
+                _ => Progress::NotRun,
+            })
+            .collect();
+        let slot_filled = check
+            .fills
+            .map(|slot| identity.is_some_and(|identity| identity.fills(slot)));
+        Some(match choice::fault(&progress, slot_filled)? {
+            Fault::Resolver(at) => {
+                let resolver = check
+                    .resolvers
+                    .get(at)
+                    .map_or("", |(name, _)| name.as_str());
+                let reason = match progress.get(at) {
+                    Some(Progress::Started) => "did not complete",
+                    _ => "did not run",
+                };
+                unkept(
                     VIOLATION_RESOLVER_UNAVAILABLE,
                     format!("resolver `{resolver}` of {} {reason}", check.branch),
-                ));
-            }
-        }
-        if let Some(slot) = check.fills
-            && !identity.is_some_and(|identity| identity.fills(slot))
-        {
-            return Some(unkept(
+                )
+            },
+            Fault::Slot => unkept(
                 VIOLATION_SLOT_UNFILLED,
                 format!(
                     "{} finished without filling `{}`, which its group declares",
                     check.branch,
-                    slot.as_str()
+                    check.fills.map_or("", IdentitySlot::as_str)
                 ),
-            ));
-        }
-    }
-    None
+            ),
+        })
+    })
 }
 
 fn unkept(code: &'static str, reason: String) -> PluginViolation {
@@ -1847,6 +1873,72 @@ mod tests {
             unkept_branch(&[check(COMPLETED)], &result).is_none(),
             "a completed resolver keeps the branch"
         );
+    }
+
+    /// Under some modes and `on_error:` settings the executor carries on past a
+    /// resolver that refused or failed.
+    #[test]
+    fn a_resolver_completes_only_by_accepting() {
+        struct Answers(fn() -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>>);
+
+        #[async_trait::async_trait]
+        impl AnyHookHandler for Answers {
+            async fn invoke(
+                &self,
+                _payload: &dyn PluginPayload,
+                _extensions: &Extensions,
+                _ctx: &mut PluginContext,
+            ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+                (self.0)()
+            }
+
+            fn hook_type_name(&self) -> &'static str {
+                "identity"
+            }
+        }
+
+        fn fields(
+            continue_processing: bool,
+            refuses: bool,
+        ) -> Box<dyn std::any::Any + Send + Sync> {
+            Box::new(ErasedResultFields {
+                continue_processing,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: refuses.then(|| PluginViolation::new("auth.key_unknown", "refused")),
+                published_session: None,
+            })
+        }
+
+        let answers: [(Answers, u8); 5] = [
+            (Answers(|| Ok(fields(true, false))), COMPLETED),
+            (Answers(|| Ok(fields(true, true))), STARTED),
+            (Answers(|| Ok(fields(false, true))), STARTED),
+            (Answers(|| Ok(Box::new("not a result"))), STARTED),
+            (
+                Answers(|| {
+                    Err(Box::new(PluginError::Config {
+                        message: "failed".to_owned(),
+                    }))
+                }),
+                STARTED,
+            ),
+        ];
+        for (at, (inner, expected)) in answers.into_iter().enumerate() {
+            let progress = Arc::new(AtomicU8::new(NOT_RUN));
+            let tracked = Tracked {
+                inner: Arc::new(inner),
+                progress: Arc::clone(&progress),
+            };
+            let payload =
+                IdentityPayload::new("t", crate::identity::payload::TokenSource::default());
+            let _answer = run(tracked.invoke(
+                &payload,
+                &Extensions::default(),
+                &mut PluginContext::default(),
+            ));
+            assert_eq!(progress.load(Ordering::Acquire), expected, "answer {at}");
+        }
     }
 
     /// No resolver runs: the condition is decided before the pipeline, so

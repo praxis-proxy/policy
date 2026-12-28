@@ -1,0 +1,13 @@
+Breaks: forall|i: int| 0 <= i < next ==> #[trigger] resolvers@[i] is Completed
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -154,7 +154,7 @@
+         decreases resolvers.len() - next,
+     ))]
+     while let Some(progress) = resolvers.get(next) {
+-        if !matches!(progress, Progress::Completed) {
++        if matches!(progress, Progress::NotRun) {
+             return Some(Fault::Resolver(next));
+         }
+         next += 1;

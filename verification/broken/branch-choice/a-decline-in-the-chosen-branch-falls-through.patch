@@ -1,0 +1,13 @@
+Breaks: the_chosen_branch_decides_alone
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -1041,7 +1041,7 @@
+             .as_mut()
+             .and_then(|payload| payload.as_any_mut().downcast_mut::<IdentityPayload>());
+         match returned {
+-            Some(identity) if identity.credential_declined() && erased.continue_processing => {
++            Some(identity) if identity.credential_declined() && !erased.continue_processing => {
+                 erased.continue_processing = false;
+                 erased.modified_payload = None;
+                 erased.modified_extensions = None;

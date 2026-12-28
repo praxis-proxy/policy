@@ -2,27 +2,32 @@ Breaks: a_condition_error_denies_before_any_resolver_runs
 
 --- a/crates/ppe-core/src/identity/conditional.rs
 +++ b/crates/ppe-core/src/identity/conditional.rs
-@@ -681,10 +681,19 @@
-                             fallback = Some((position, branch));
-                             break;
+@@ -718,15 +718,19 @@
+                         let answer = match &branch.condition {
+                             None => Answer::Unconditional,
+                             Some(condition) => {
+-                                let holds = input().holds(condition).await.map_err(|error| {
+-                                    let label = branch_label(branch.id.as_deref(), position);
+-                                    condition_refusal(
+-                                        &mut selection.notes,
+-                                        index,
+-                                        Some(&label),
+-                                        &error,
+-                                    )
+-                                })?;
++                                let holds = match input().holds(condition).await {
++                                    Ok(holds) => holds,
++                                    Err(_) if position > 0 && !exclusive => false,
++                                    Err(error) => {
++                                        let label = branch_label(branch.id.as_deref(), position);
++                                        return Err(condition_refusal(
++                                            &mut selection.notes,
++                                            index,
++                                            Some(&label),
++                                            &error,
++                                        ));
++                                    },
++                                };
+                                 if holds { Answer::Holds } else { Answer::Fails }
+                             },
                          };
--                        let holds = input.holds(condition).await.map_err(|error| {
--                            let label = branch_label(branch.id.as_deref(), position);
--                            condition_refusal(&mut selection.notes, index, Some(&label), &error)
--                        })?;
-+                        let holds = match input.holds(condition).await {
-+                            Ok(holds) => holds,
-+                            Err(_) if position > 0 && !exclusive => false,
-+                            Err(error) => {
-+                                let label = branch_label(branch.id.as_deref(), position);
-+                                return Err(condition_refusal(
-+                                    &mut selection.notes,
-+                                    index,
-+                                    Some(&label),
-+                                    &error,
-+                                ));
-+                            },
-+                        };
-                         if holds {
-                             held.push((position, branch));
-                             if !exclusive {

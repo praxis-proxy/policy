@@ -1,0 +1,16 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -590,7 +590,10 @@
+                         opens: i == 0,
+                         closes: i == last,
+                     });
+-                    Box::new(move |entry| slot_guard(final_decline(entry), fills.clone()))
++                    Box::new(move |entry| {
++                        let entry = if i == 0 { final_decline(entry) } else { entry };
++                        slot_guard(entry, fills.clone())
++                    })
+                 });
+                 GroupBranch {
+                     id: branch.id,

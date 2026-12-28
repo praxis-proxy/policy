@@ -1,0 +1,27 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -409,12 +409,16 @@
+     for step in steps {
+         let entry = match step {
+             Step::Ready(entry) => entry.clone(),
+-            Step::Lazy(lazy) => lazy.entry(builder).await.ok_or_else(|| {
+-                format!(
+-                    "the `config:` override of resolver `{}` could not be built",
+-                    lazy.base.plugin_ref.name()
+-                )
+-            })?,
++            Step::Lazy(lazy) => match lazy.entry(builder).await {
++                Some(entry) => entry,
++                None if !run.is_empty() => continue,
++                None => {
++                    return Err(format!(
++                        "the `config:` override of resolver `{}` could not be built",
++                        lazy.base.plugin_ref.name()
++                    ));
++                },
++            },
+         };
+         if entry.plugin_ref.mode() == PluginMode::Disabled {
+             return Err(format!(

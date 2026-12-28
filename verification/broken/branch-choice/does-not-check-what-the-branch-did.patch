@@ -1,0 +1,13 @@
+Breaks: the_chosen_branch_decides_alone
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -824,7 +824,7 @@
+     checks: &[BranchCheck],
+     result: &PipelineResult,
+ ) -> Option<PluginViolation> {
+-    if checks.is_empty() || result.is_denied() {
++    if !checks.is_empty() || result.is_denied() {
+         return None;
+     }
+     let identity = result

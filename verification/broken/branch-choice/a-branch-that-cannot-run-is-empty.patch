@@ -1,0 +1,13 @@
+Breaks: a_group_whose_only_resolver_is_unregistered_still_denies
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -756,7 +756,7 @@
+                         .notes
+                         .push(DecisionNote::new("authentication.branch_selected", fields));
+                     let resolved = match &branch.unavailable {
+-                        Some(reason) => Err(reason.clone()),
++                        Some(_) => Ok(Vec::new()),
+                         None => resolve_steps(&branch.steps, builder).await,
+                     };
+                     let entries = match resolved {
