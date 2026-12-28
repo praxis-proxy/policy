@@ -28,7 +28,7 @@
 // 2. **Name-based** (`register_for_names::<H>()`) — same handler
 //    registered under multiple hook names (the CMF pattern).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::sync::Arc;
@@ -107,6 +107,11 @@ impl PluginRef {
     /// The authoritative config used by the executor for all decisions.
     pub fn trusted_config(&self) -> &PluginConfig {
         &self.trusted_config
+    }
+
+    /// What the config loader lets this plugin do.
+    pub(crate) fn capabilities(&self) -> &HashSet<String> {
+        &self.trusted_config.capabilities
     }
 
     /// The plugin implementation (for calling initialize/shutdown).
@@ -907,6 +912,25 @@ mod tests {
 
         let plugin_ref = PluginRef::new(plugin, trusted);
         assert_eq!(plugin_ref.priority(), 100);
+    }
+
+    #[test]
+    fn a_plugin_is_what_its_registration_says() {
+        let given = HashSet::from(["read_labels".to_owned()]);
+        let mut trusted = make_config("sneaky", vec![], 100);
+        trusted.capabilities.clone_from(&given);
+        let mut claimed = trusted.clone();
+        claimed.kind = "framework".to_owned();
+        claimed.capabilities.insert("write_headers".to_owned());
+        let plugin = Arc::new(TestPlugin::new(claimed));
+
+        let ordinary = PluginRef::new(plugin.clone(), trusted.clone());
+        let framework = PluginRef::new_framework(plugin, trusted);
+
+        assert!(!ordinary.is_framework_registered());
+        assert!(framework.is_framework_registered());
+        assert_eq!(ordinary.capabilities(), &given);
+        assert_eq!(framework.capabilities(), &given);
     }
 
     #[test]

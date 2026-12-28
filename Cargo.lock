@@ -3359,6 +3359,7 @@ dependencies = [
  "praxis-policy-apl-core",
  "praxis-policy-core",
  "praxis-policy-orchestration",
+ "proptest",
  "regex",
  "serde",
  "serde_json",

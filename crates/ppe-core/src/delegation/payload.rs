@@ -59,8 +59,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::executor::PipelineResult;
-use crate::extensions::container::extended_delegation;
 use crate::extensions::raw_credentials::{DelegationMode, TokenRole};
+use crate::extensions::update::extended_delegation;
 use crate::extensions::{DelegationExtension, Extensions, RawDelegatedToken};
 use crate::impl_plugin_payload;
 
@@ -714,7 +714,7 @@ impl DelegationPayload {
         }
 
         if let Some(update) = &self.delegation_update {
-            if let Some(extended) = extended_delegation(ext.delegation.as_deref(), update.clone()) {
+            if let Some(extended) = extended_delegation(ext.delegation.as_ref(), update.clone()) {
                 ext.delegation = Some(Arc::new(extended));
             } else {
                 tracing::warn!(
@@ -953,53 +953,92 @@ mod tests {
     fn a_delegator_can_only_extend_the_chain() {
         use crate::extensions::DelegationHop;
 
-        let slot = |hops: &[&str], actor: &str, age_seconds| {
-            let mut slot = DelegationExtension {
-                origin_subject_id: Some("alice".to_owned()),
-                actor_subject_id: Some(actor.to_owned()),
-                age_seconds,
-                ..Default::default()
-            };
-            for hop in hops {
-                slot.append_hop(DelegationHop {
+        // What a delegator claims for depth and the flag is always wrong here.
+        let slot = |hops: &[&str], origin: &str, actor: &str, age_seconds| DelegationExtension {
+            chain: hops
+                .iter()
+                .map(|hop| DelegationHop {
                     subject_id: (*hop).to_owned(),
                     ..Default::default()
-                });
-            }
-            slot
+                })
+                .collect(),
+            depth: 9,
+            origin_subject_id: Some(origin.to_owned()),
+            actor_subject_id: Some(actor.to_owned()),
+            delegated: hops.is_empty(),
+            age_seconds,
         };
-        for (update, hops, actor) in [
-            (slot(&["alice", "bot"], "gateway", 0.0), 2, "gateway"),
-            (slot(&["alice", "x"], "gateway", 0.0), 2, "bot"),
-            (slot(&["alice"], "gateway", 0.0), 1, "bot"),
-            (slot(&["mallory"], "gateway", 0.0), 1, "bot"),
-            (slot(&[], "gateway", 0.0), 1, "bot"),
+        let standing = || Some(slot(&["alice"], "alice", "bot", 60.0));
+        let kept = (1, "alice", "bot", 60.0);
+        for (before, hops, age, expected) in [
+            (None, &["x"][..], 5.0, (1, "mallory", "gateway", 5.0)),
+            (
+                standing(),
+                &["alice", "bot"],
+                5.0,
+                (2, "alice", "gateway", 60.0),
+            ),
+            (
+                standing(),
+                &["alice", "bot"],
+                90.0,
+                (2, "alice", "gateway", 90.0),
+            ),
+            (standing(), &["alice", "x"], 5.0, (2, "alice", "bot", 60.0)),
+            // Only the first new hop is compared, and the new actor need not be in
+            // any hop.
+            (
+                standing(),
+                &["alice", "bot", "stranger"],
+                5.0,
+                (3, "alice", "gateway", 60.0),
+            ),
+            (
+                standing(),
+                &["alice", "stranger", "bot"],
+                5.0,
+                (3, "alice", "bot", 60.0),
+            ),
+            (standing(), &["alice"], 90.0, kept),
+            (standing(), &["mallory"], 90.0, kept),
+            (standing(), &["mallory", "bot"], 90.0, kept),
+            (standing(), &[], 90.0, kept),
         ] {
+            let before = before.map(|mut it: DelegationExtension| {
+                it.depth = 1;
+                it.delegated = true;
+                Arc::new(it)
+            });
             let mut payload = DelegationPayload::new("tok", "tool");
-            payload.delegation_update = Some(update.clone());
+            payload.delegation_update = Some(slot(hops, "mallory", "gateway", age));
             let ext = payload.apply_to_extensions(Extensions {
-                delegation: Some(Arc::new(slot(&["alice"], "bot", 60.0))),
+                delegation: before.clone(),
                 ..Default::default()
             });
-            let delegation = ext.delegation.expect("the slot stays");
-            assert_eq!(delegation.chain.len(), hops, "{update:?}");
+            let after = ext.delegation.expect("the slot stays");
+            let (depth, origin, actor, age_seconds) = expected;
+            let context = format!("{before:?} and {hops:?}, {age}");
+            assert_eq!(after.chain.len(), depth, "{context}");
+            assert_eq!(after.depth as usize, depth, "{context}");
+            assert!(after.delegated, "{context}");
             assert_eq!(
-                delegation.actor_subject_id.as_deref(),
-                Some(actor),
-                "{update:?}"
+                after.origin_subject_id.as_deref(),
+                Some(origin),
+                "{context}"
             );
+            assert_eq!(after.actor_subject_id.as_deref(), Some(actor), "{context}");
             assert!(
-                (delegation.age_seconds - 60.0).abs() < f64::EPSILON,
-                "{update:?}"
+                (after.age_seconds - age_seconds).abs() < f64::EPSILON,
+                "{context}"
             );
         }
 
-        let mut update = slot(&["alice", "bot"], "gateway", 0.0);
+        let mut update = slot(&["alice", "bot"], "mallory", "gateway", 0.0);
         update.actor_subject_id = None;
         let mut payload = DelegationPayload::new("tok", "tool");
         payload.delegation_update = Some(update);
         let ext = payload.apply_to_extensions(Extensions {
-            delegation: Some(Arc::new(slot(&["alice"], "bot", 60.0))),
+            delegation: standing().map(Arc::new),
             ..Default::default()
         });
         let delegation = ext.delegation.expect("the slot stays");

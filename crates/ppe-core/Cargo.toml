@@ -98,12 +98,20 @@ praxis-policy-apl-core = { workspace = true }
 praxis-policy-core = { path = ".", default-features = false, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
+# Compares the extension update step with a frozen copy of its old logic.
+proptest = { workspace = true }
 
 # loom is pulled only under `--cfg loom` so default `cargo test` does not
 # compile `generator` / `cc`. Run the model with
 # `RUSTFLAGS='--cfg loom' cargo test -p praxis-policy-core --test loom_generation_snapshot`.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { workspace = true }
+
+# See `extensions::update` for what is proved. The proofs need Verus's library,
+# `vstd`, which is not a dependency here: `regorus` pins its own version, and a
+# workspace can hold only one. The proofs run on a copy that adds it.
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

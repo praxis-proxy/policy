@@ -624,9 +624,29 @@ fn build_filtered_subject(
     reason = "tests"
 )]
 mod tests {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
     use super::*;
+    use crate::context::PluginContext;
+    use crate::error::PluginError;
+    use crate::executor::{ErasedResultFields, Executor};
     use crate::extensions::llm::{LlmInstruction, LlmInstructionRole, LlmRequest, LlmRequestParts};
     use crate::extensions::meta::MetaExtension;
+    use crate::extensions::{
+        AcquiredFacts, Credential, DataPolicy, DelegationMode, KeyBinding,
+        MetadataCacheDisposition, ObjectSecurityProfile, RawCredentialsExtension, RawInboundToken,
+        ResolvedSession, SessionSource, TokenKind, TokenRole,
+    };
+    use crate::hooks::payload::PluginPayload;
+    use crate::http_hook::HttpPayload;
+    use crate::plugin::{Plugin, PluginConfig, PluginMode};
+    use crate::registry::{AnyHookHandler, HookEntry, PluginRef};
 
     // ---- host services: the outbound-HTTP gate -------------------------
     //
@@ -1337,10 +1357,7 @@ mod tests {
     }
 
     fn extensions_with_raw_credentials() -> Extensions {
-        use crate::extensions::raw_credentials::{
-            Credential, DelegationKey, DelegationMode, RawCredentialsExtension, RawDelegatedToken,
-            RawInboundToken, TokenKind, TokenRole,
-        };
+        use crate::extensions::raw_credentials::{DelegationKey, RawDelegatedToken};
         let mut raw = RawCredentialsExtension::default();
         raw.inbound_tokens.insert(
             TokenRole::User,
@@ -1620,5 +1637,672 @@ mod tests {
             "the table should have some unrestricted slots; \
              if this fires, the enum list has drifted"
         );
+    }
+
+    // ---- the whole view, in every phase --------------------------------
+
+    /// What opens each part of the extensions. No capability means that every
+    /// plugin sees it. Kept apart from [`slot_policy`], so that a mistake there
+    /// is not repeated here.
+    const OPENED_BY: &[(&str, &[&str])] = &[
+        ("agent", &["read_agent"]),
+        ("candidate_constraint", &[]),
+        ("completion", &[]),
+        ("credential_constraint", &[]),
+        ("custom", &[]),
+        ("delegation", &["read_delegation"]),
+        ("framework", &[]),
+        ("http client address", &["read_headers", "write_headers"]),
+        ("http line", &["read_headers", "write_headers"]),
+        ("http query", &["read_query"]),
+        ("http request headers", &["read_headers", "write_headers"]),
+        ("http response headers", &["read_headers", "write_headers"]),
+        ("http secret markers", &["read_headers", "write_headers"]),
+        (
+            "http slot",
+            &["read_headers", "write_headers", "read_query"],
+        ),
+        ("http transport", &["perform_http"]),
+        ("llm", &[]),
+        ("llm_request", &["read_llm_request"]),
+        ("mcp", &[]),
+        ("meta", &[]),
+        ("metadata", &["read_metadata"]),
+        ("provenance", &[]),
+        ("raw delegated", &["read_delegated_tokens"]),
+        ("raw inbound", &["read_inbound_credentials"]),
+        (
+            "raw slot",
+            &["read_delegated_tokens", "read_inbound_credentials"],
+        ),
+        ("request", &[]),
+        ("security auth method", &[]),
+        ("security classification", &[]),
+        ("security client", &["read_client"]),
+        ("security data", &[]),
+        ("security labels", &["read_labels"]),
+        ("security objects", &[]),
+        (
+            "security session",
+            &[
+                "read_claims",
+                "read_labels",
+                "read_permissions",
+                "read_roles",
+                "read_subject",
+                "read_teams",
+            ],
+        ),
+        (
+            "security subject",
+            &[
+                "read_claims",
+                "read_permissions",
+                "read_roles",
+                "read_subject",
+                "read_teams",
+            ],
+        ),
+        ("security subject claims", &["read_claims"]),
+        ("security subject permissions", &["read_permissions"]),
+        ("security subject roles", &["read_roles"]),
+        ("security subject teams", &["read_teams"]),
+        ("security workloads", &["read_workload"]),
+    ];
+
+    /// What a capability gives beside a view, and whether only a phase that may
+    /// change the request gives it.
+    const GIVEN_BY: &[(&str, &str, bool)] = &[
+        ("rate limit check", "check_persistent_ratelimit", false),
+        ("token for delegation", "append_delegation", true),
+        ("token for headers", "write_headers", true),
+        ("token for labels", "append_labels", true),
+    ];
+
+    /// A secret header, its value, and what a plugin sees of it.
+    const SECRETS: [(&str, &str, &str); 2] = [
+        ("X-Api-Key", "first-secret", "<hidden first>"),
+        ("other-key", "second-secret", "<hidden second>"),
+    ];
+
+    type Facts = BTreeMap<&'static str, String>;
+
+    /// Every part of `extensions` that holds something. A new field does not
+    /// compile until it is named here.
+    fn facts(extensions: &Extensions) -> Facts {
+        fn at<T>(slot: Option<&Arc<T>>) -> Option<String> {
+            slot.map(|value| format!("{:p}", Arc::as_ptr(value)))
+        }
+        fn set<'a>(values: impl Iterator<Item = &'a String>) -> Option<String> {
+            let sorted: BTreeSet<_> = values.collect();
+            (!sorted.is_empty()).then(|| format!("{sorted:?}"))
+        }
+        fn map<K: std::fmt::Debug, V: std::fmt::Debug>(values: &HashMap<K, V>) -> Option<String> {
+            let sorted: BTreeSet<_> = values
+                .iter()
+                .map(|(key, value)| format!("{key:?}: {value:?}"))
+                .collect();
+            (!sorted.is_empty()).then(|| format!("{sorted:?}"))
+        }
+
+        let Extensions {
+            request,
+            agent,
+            http,
+            security,
+            candidate_constraint,
+            credential_constraint,
+            delegation,
+            raw_credentials,
+            mcp,
+            completion,
+            provenance,
+            llm,
+            llm_request,
+            framework,
+            meta,
+            metadata,
+            custom,
+            http_write_token,
+            labels_write_token,
+            delegation_write_token,
+            http_transport,
+            check_persistent_ratelimit,
+            effect_log,
+        } = extensions;
+
+        let mut found = vec![
+            ("agent", at(agent.as_ref())),
+            ("candidate_constraint", at(candidate_constraint.as_ref())),
+            ("completion", at(completion.as_ref())),
+            ("credential_constraint", at(credential_constraint.as_ref())),
+            ("custom", at(custom.as_ref())),
+            ("delegation", at(delegation.as_ref())),
+            (
+                "effects",
+                format!("{effect_log:?}")
+                    .contains("Unrecorded")
+                    .then(String::new),
+            ),
+            ("framework", at(framework.as_ref())),
+            (
+                "http transport",
+                http_transport.is_available().then(String::new),
+            ),
+            ("llm", at(llm.as_ref())),
+            (
+                "llm_request",
+                llm_request.as_ref().map(|request| {
+                    format!(
+                        "{:?} {:?}",
+                        request.body(),
+                        request.parts().map(std::ptr::from_ref)
+                    )
+                }),
+            ),
+            ("mcp", at(mcp.as_ref())),
+            ("meta", at(meta.as_ref())),
+            ("metadata", at(metadata.as_ref())),
+            ("provenance", at(provenance.as_ref())),
+            (
+                "rate limit check",
+                check_persistent_ratelimit.then(String::new),
+            ),
+            ("request", at(request.as_ref())),
+            (
+                "token for delegation",
+                delegation_write_token.as_ref().map(|_| String::new()),
+            ),
+            (
+                "token for headers",
+                http_write_token.as_ref().map(|_| String::new()),
+            ),
+            (
+                "token for labels",
+                labels_write_token.as_ref().map(|_| String::new()),
+            ),
+        ];
+        if let Some(http) = http {
+            let HttpExtension {
+                request_headers,
+                client_address,
+                secret_headers,
+                response_headers,
+                status,
+                method,
+                path,
+                query,
+                host,
+                scheme,
+            } = &**http;
+            found.extend([
+                (
+                    "http client address",
+                    client_address.as_str().map(str::to_owned),
+                ),
+                (
+                    "http line",
+                    (status.is_some()
+                        || [method, path, host, scheme]
+                            .iter()
+                            .any(|part| part.is_some()))
+                    .then(|| format!("{status:?} {method:?} {path:?} {host:?} {scheme:?}")),
+                ),
+                ("http query", query.as_ref().map(|q| format!("{q:?}"))),
+                ("http request headers", map(request_headers)),
+                ("http response headers", map(response_headers)),
+                ("http secret markers", map(&secret_headers.markers)),
+                ("http slot", Some(String::new())),
+            ]);
+        }
+        if let Some(security) = security {
+            let SecurityExtension {
+                labels,
+                classification,
+                subject,
+                client,
+                caller_workload,
+                this_workload,
+                auth_method,
+                objects,
+                data,
+                session,
+            } = &**security;
+            found.extend([
+                ("security auth method", auth_method.clone()),
+                ("security classification", classification.clone()),
+                ("security client", client.as_ref().map(|c| format!("{c:?}"))),
+                ("security data", map(data)),
+                ("security labels", set(labels.iter())),
+                ("security objects", map(objects)),
+                (
+                    "security session",
+                    session.as_ref().map(|s| format!("{s:?}")),
+                ),
+                (
+                    "security workloads",
+                    (caller_workload.is_some() || this_workload.is_some())
+                        .then(|| format!("{caller_workload:?} {this_workload:?}")),
+                ),
+            ]);
+            if let Some(subject) = subject {
+                let SubjectExtension {
+                    id,
+                    subject_type,
+                    roles,
+                    permissions,
+                    teams,
+                    claims,
+                    key_binding,
+                    session_id,
+                } = subject;
+                found.extend([
+                    (
+                        "security subject",
+                        Some(format!(
+                            "{id:?} {subject_type:?} {key_binding:?} {session_id:?}"
+                        )),
+                    ),
+                    ("security subject claims", map(claims)),
+                    ("security subject permissions", set(permissions.iter())),
+                    ("security subject roles", set(roles.iter())),
+                    ("security subject teams", set(teams.iter())),
+                ]);
+            }
+        }
+        if let Some(raw) = raw_credentials {
+            let RawCredentialsExtension {
+                inbound_tokens,
+                delegated_tokens,
+                delegation_unmet,
+            } = &**raw;
+            // Every other form of a token leaves out its value.
+            let inbound: BTreeSet<_> = inbound_tokens
+                .iter()
+                .map(|(role, t)| format!("{role:?} {} {}", serde_json::json!(t), t.token.as_str()))
+                .collect();
+            let delegated: BTreeSet<_> = delegated_tokens
+                .iter()
+                .map(|(key, t)| format!("{key:?} {} {}", serde_json::json!(t), t.token.as_str()))
+                .collect();
+            found.extend([
+                (
+                    "raw delegated",
+                    (!delegated.is_empty()).then(|| format!("{delegated:?}")),
+                ),
+                (
+                    "raw inbound",
+                    (!inbound.is_empty()).then(|| format!("{inbound:?}")),
+                ),
+                ("raw slot", Some(format!("unmet: {delegation_unmet}"))),
+            ]);
+        }
+        found
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect()
+    }
+
+    /// What a plugin must see of an extension that holds `all`.
+    fn expected_view(all: &Facts, capabilities: &HashSet<String>, may_write: bool) -> Facts {
+        let holds = |cap: &&str| capabilities.contains(*cap);
+        let mut view: Facts = OPENED_BY
+            .iter()
+            .filter(|(_, caps)| caps.is_empty() || caps.iter().any(holds))
+            .filter_map(|&(name, _)| Some((name, all.get(name)?.clone())))
+            .map(|(name, value)| {
+                let hide = |shown: String, (_, secret, marker)| shown.replace(secret, marker);
+                (name, SECRETS.into_iter().fold(value, hide))
+            })
+            .collect();
+        view.extend(
+            GIVEN_BY
+                .iter()
+                .filter(|(_, cap, writes)| holds(cap) && (may_write || !writes))
+                .map(|&(name, ..)| (name, String::new())),
+        );
+        // The phase alone decides whether a plugin may act on the outside.
+        if may_write {
+            view.insert("effects", String::new());
+        }
+        view
+    }
+
+    /// Text of the shapes that names take, so that a filter that treats one
+    /// shape in a special way is found.
+    fn words() -> impl Strategy<Value = BTreeSet<String>> {
+        let word = prop_oneof!["[a-z_]{1,6}", "_{1,2}[a-z]{1,4}", "[A-Za-z0-9:./-]{1,8}"];
+        proptest::collection::btree_set(word, 0..5)
+    }
+
+    /// A request in which every slot may hold something.
+    fn request_with(words: &[BTreeSet<String>], present: u32) -> Extensions {
+        let is_present = |slot: u32| present & (1 << slot) != 0;
+        fn slot<T>(is_present: bool, value: T) -> Option<Arc<T>> {
+            is_present.then(|| Arc::new(value))
+        }
+        let list = |at: usize| words[at].iter().cloned();
+        let map = |at: usize| list(at).map(|word| (word.clone(), word));
+
+        let mut http = HttpExtension {
+            request_headers: map(0).collect(),
+            response_headers: map(1).collect(),
+            status: Some(200),
+            method: Some("GET".to_owned()),
+            path: Some("/path".to_owned()),
+            query: Some("token=1".to_owned()),
+            host: Some("host.test".to_owned()),
+            scheme: Some("https".to_owned()),
+            client_address: Some("192.0.2.1".to_owned()).into(),
+            ..Default::default()
+        };
+        if is_present(0) {
+            for (name, secret, marker) in SECRETS {
+                http.request_headers
+                    .insert(name.to_owned(), secret.to_owned());
+                http.secret_headers
+                    .markers
+                    .insert(name.to_ascii_lowercase(), marker.to_owned());
+            }
+        }
+
+        let mut security = security_with_all_principals();
+        security.auth_method = Some("jwt".to_owned());
+        security.classification = Some("internal".to_owned());
+        security.data = list(2)
+            .map(|word| {
+                let policy = DataPolicy {
+                    apply_labels: vec![word.clone()],
+                    ..Default::default()
+                };
+                (word, policy)
+            })
+            .collect();
+        security.labels = super::super::MonotonicSet::from_set(list(3).collect());
+        security.objects = list(4)
+            .map(|word| {
+                let profile = ObjectSecurityProfile {
+                    managed_by: Some(word.clone()),
+                    ..Default::default()
+                };
+                (word, profile)
+            })
+            .collect();
+        security.session = Some(ResolvedSession {
+            audit_id: "session".to_owned(),
+            source: SessionSource::Agent,
+        });
+        security.subject = is_present(1).then(|| SubjectExtension {
+            id: Some("alice".to_owned()),
+            subject_type: Some(super::super::security::SubjectType::User),
+            roles: list(5).collect(),
+            permissions: list(6).collect(),
+            teams: list(7).collect(),
+            claims: list(8).map(|word| (word.clone(), word.into())).collect(),
+            key_binding: Some(KeyBinding {
+                method: "dpop".to_owned(),
+                thumbprint: "thumbprint".to_owned(),
+            }),
+            session_id: Some("login".to_owned()),
+        });
+
+        let mut holder = extensions_with_raw_credentials();
+        let raw = Arc::make_mut(holder.raw_credentials.as_mut().unwrap());
+        raw.delegation_unmet = is_present(20);
+        let (mut key, token) = raw.delegated_tokens.clone().into_iter().next().unwrap();
+        key.mode = DelegationMode::AsClient;
+        raw.delegated_tokens.insert(key, token);
+        raw.inbound_tokens.insert(
+            TokenRole::Client,
+            RawInboundToken::new(
+                "client-token",
+                Credential::Cookie {
+                    name: "token".into(),
+                },
+                TokenKind::Opaque,
+            ),
+        );
+        holder
+            .install_metadata(
+                "facts",
+                "test/source",
+                AcquiredFacts::success(
+                    serde_json::json!(1),
+                    chrono::DateTime::UNIX_EPOCH,
+                    MetadataCacheDisposition::Disabled,
+                ),
+            )
+            .unwrap();
+
+        Extensions {
+            request: slot(is_present(2), Default::default()),
+            agent: slot(is_present(3), Default::default()),
+            http: slot(is_present(4), http),
+            security: slot(is_present(5), security),
+            candidate_constraint: slot(is_present(6), Default::default()),
+            credential_constraint: slot(is_present(7), Default::default()),
+            delegation: slot(is_present(8), Default::default()),
+            raw_credentials: holder.raw_credentials.filter(|_| is_present(9)),
+            mcp: slot(is_present(10), Default::default()),
+            completion: slot(is_present(11), Default::default()),
+            provenance: slot(is_present(12), Default::default()),
+            llm: slot(is_present(13), Default::default()),
+            llm_request: is_present(14).then(|| {
+                LlmRequest::new(serde_json::json!({"n": 1})).with_parts(LlmRequestParts::default())
+            }),
+            framework: slot(is_present(15), Default::default()),
+            meta: slot(is_present(16), Default::default()),
+            metadata: holder.metadata.filter(|_| is_present(17)),
+            custom: slot(is_present(18), map(9).map(|(k, v)| (k, v.into())).collect()),
+            http_transport: if is_present(19) {
+                HttpTransportSlot::installed(Arc::new(StubTransport))
+            } else {
+                HttpTransportSlot::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn capability_names() -> BTreeSet<&'static str> {
+        OPENED_BY
+            .iter()
+            .flat_map(|(_, caps)| caps.iter().copied())
+            .chain(GIVEN_BY.iter().map(|&(_, cap, _)| cap))
+            .chain(["not_a_capability"])
+            .collect()
+    }
+
+    /// A plugin that writes down what it is shown, and may change the request.
+    struct Observer {
+        /// What it is registered with, which alone decides.
+        trusted: PluginConfig,
+        /// What it says about itself: that it holds every other capability.
+        config: PluginConfig,
+        changes: bool,
+        saw: Mutex<Vec<Facts>>,
+    }
+
+    impl Observer {
+        fn new(capabilities: HashSet<String>, mode: PluginMode, changes: bool) -> Arc<Self> {
+            let config = |capabilities| PluginConfig {
+                name: "observer".to_owned(),
+                capabilities,
+                mode,
+                ..Default::default()
+            };
+            let others = capability_names()
+                .into_iter()
+                .filter(|cap| !capabilities.contains(*cap))
+                .map(str::to_owned)
+                .collect();
+            Arc::new(Self {
+                trusted: config(capabilities),
+                config: config(others),
+                changes,
+                saw: Mutex::default(),
+            })
+        }
+
+        fn registered(self: &Arc<Self>, by_framework: bool) -> HookEntry {
+            let (plugin, config) = (Arc::clone(self), self.trusted.clone());
+            let plugin_ref = if by_framework {
+                PluginRef::new_framework(plugin, config)
+            } else {
+                PluginRef::new(plugin, config)
+            };
+            HookEntry {
+                plugin_ref: Arc::new(plugin_ref),
+                handler: Arc::<Self>::clone(self),
+            }
+        }
+    }
+
+    impl Plugin for Observer {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for Observer {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            self.saw.lock().unwrap().push(facts(extensions));
+            let modified_extensions = self.changes.then(|| {
+                let mut owned = extensions.cow_copy();
+                if let Some(security) = owned.security.as_mut() {
+                    security.add_label("added");
+                }
+                if let (Some(http), Some(token)) = (owned.http.as_mut(), &owned.http_write_token) {
+                    let headers = &mut http.write(token).request_headers;
+                    headers.insert("added".to_owned(), "yes".to_owned());
+                }
+                owned.custom = Some([("added".to_owned(), true.into())].into());
+                owned
+            });
+            Ok(Box::new(ErasedResultFields {
+                continue_processing: true,
+                modified_payload: None,
+                modified_extensions,
+                violation: None,
+                published_session: None,
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
+        }
+    }
+
+    /// A plugin that is shown too little returns a view that reads as a
+    /// removal, and one that is shown too much learns what policy withheld.
+    #[test]
+    fn a_plugin_sees_exactly_what_its_capabilities_open() {
+        let seen = RefCell::new(BTreeSet::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let names = Vec::from_iter(capability_names());
+        let count = names.len();
+        let modes = [
+            PluginMode::Sequential,
+            PluginMode::Transform,
+            PluginMode::Audit,
+            PluginMode::Concurrent,
+            PluginMode::FireAndForget,
+        ];
+        let observer = (
+            proptest::sample::subsequence(names, 0..=count),
+            proptest::sample::select(modes.to_vec()),
+            any::<bool>(),
+        );
+        let inputs = (
+            proptest::collection::vec(words(), 10),
+            any::<u32>(),
+            proptest::collection::vec(observer, 1..5),
+            any::<bool>(),
+        );
+
+        TestRunner::new(Config {
+            cases: 1024,
+            source_file: Some(file!()),
+            ..Config::default()
+        })
+        .run(&inputs, |(words, present, observers, late)| {
+            // The first plugin changes the request, so that a later one that is
+            // shown the request as it arrived is found. A sequential plugin would
+            // run before a first one that transforms.
+            let first = if late {
+                PluginMode::Transform
+            } else {
+                PluginMode::Sequential
+            };
+            let writes = [
+                "append_labels",
+                "read_headers",
+                "read_labels",
+                "write_headers",
+            ]
+            .map(str::to_owned)
+            .into();
+            let writer = Observer::new(writes, first, true);
+            let observers: Vec<_> = observers
+                .into_iter()
+                .map(|(caps, mode, by_framework)| {
+                    let caps = caps.into_iter().map(str::to_owned).collect();
+                    let mode = if mode == PluginMode::Sequential {
+                        first
+                    } else {
+                        mode
+                    };
+                    (Observer::new(caps, mode, false), by_framework)
+                })
+                .collect();
+            let mut entries = vec![writer.registered(false)];
+            entries.extend(observers.iter().map(|(plugin, by)| plugin.registered(*by)));
+
+            let result = runtime.block_on(async {
+                let (result, tasks) = Executor::default()
+                    .execute(
+                        &entries,
+                        Box::new(HttpPayload),
+                        request_with(&words, present),
+                        None,
+                        &tokio_util::task::TaskTracker::new(),
+                    )
+                    .await;
+                tasks.wait_for_background_tasks().await;
+                result
+            });
+
+            let last = result.modified_extensions.unwrap();
+            prop_assert!(last.custom.as_ref().unwrap().contains_key("added"));
+            let all = facts(&last);
+            for (plugin, _) in observers {
+                let may_write = matches!(
+                    plugin.trusted.mode,
+                    PluginMode::Sequential | PluginMode::Transform
+                );
+                let expected = expected_view(&all, &plugin.trusted.capabilities, may_write);
+                let saw = std::mem::take(&mut *plugin.saw.lock().unwrap());
+                seen.borrow_mut().extend(expected.keys().copied());
+                prop_assert_eq!(saw, vec![expected]);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let every: BTreeSet<_> = OPENED_BY
+            .iter()
+            .map(|&(name, _)| name)
+            .chain(GIVEN_BY.iter().map(|&(name, ..)| name))
+            .chain(["effects"])
+            .collect();
+        assert_eq!(seen.into_inner(), every, "some part was never shown");
     }
 }

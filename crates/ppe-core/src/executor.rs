@@ -30,6 +30,9 @@
 // load-bearing: it carries the timeout and abort-on-drop cancellation
 // as well as the panic containment.
 
+mod failure;
+mod ruling;
+
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
@@ -40,6 +43,8 @@ use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
 
+use self::failure::Failure;
+use self::ruling::{Ending, Ruling, first_halt, rule};
 use crate::audit::AttachedSink;
 use crate::context::{PluginContext, PluginContextTable};
 use crate::decision::{DecisionLog, PluginAction, Verdict};
@@ -47,6 +52,7 @@ use crate::effect::{DurableEffectLog, EffectLogSlot, EffectSink, EffectStream, S
 use crate::error::PluginError;
 use crate::extensions::filter_extensions;
 use crate::extensions::raw_credentials::TokenRole;
+use crate::extensions::update::{self, CanonicalExtensions, Returned};
 use crate::hooks::payload::{Extensions, PluginPayload, WriteToken};
 use crate::plugin::{OnError, PluginMode};
 use crate::registry::{AnyHookHandler, HookEntry, group_by_mode};
@@ -102,6 +108,38 @@ impl Default for ExecutorConfig {
             audit_stream_namespace: None,
             audit_epoch: None,
         }
+    }
+}
+
+/// Do what [`rule`] says about a failed plugin. Returns the violation if the
+/// pipeline halts.
+fn settle_failure(
+    entry: &HookEntry,
+    failure: &Failure,
+    can_block: bool,
+    phase_label: &str,
+    errors: &mut Vec<crate::error::PluginErrorRecord>,
+) -> Option<crate::error::PluginViolation> {
+    let plugin_name = entry.plugin_ref.name();
+    let on_error = entry.plugin_ref.trusted_config().on_error;
+    match rule(failure.ending, on_error, can_block) {
+        Ruling::Halt => Some(failure.violation(plugin_name)),
+        Ruling::Excuse { disables } => {
+            warn!(
+                "{} plugin '{}' failed, not halting: {}",
+                phase_label, plugin_name, failure.record
+            );
+            errors.push((&failure.error).into());
+            if disables {
+                warn!(
+                    "{} plugin '{}' disabled after {}",
+                    phase_label, plugin_name, failure.what
+                );
+                entry.plugin_ref.disable();
+            }
+            None
+        },
+        Ruling::Proceed => None,
     }
 }
 
@@ -1011,7 +1049,7 @@ impl Executor {
         let (sequential, transform, audit, concurrent, fire_and_forget) = group_by_mode(entries);
 
         let mut current_payload = payload;
-        let mut current_extensions = extensions;
+        let mut canonical = CanonicalExtensions::new(extensions);
         // Accumulator for errors from `on_error: ignore` / `on_error:
         // disable` plugins across all phases. Surfaced to the caller
         // via `PipelineResult.errors` so swallowed failures stay
@@ -1033,7 +1071,7 @@ impl Executor {
         // What each plugin did and how the pipeline ruled. Threaded through
         // the phases, finalized at each return point, and attached to the
         // result for audit sinks.
-        let mut decisions = invocation.entry_decisions(&*current_payload, &current_extensions);
+        let mut decisions = invocation.entry_decisions(&*current_payload, &canonical);
         let enabled = entries
             .iter()
             .filter(|entry| entry.plugin_ref.trusted_config().mode != PluginMode::Disabled)
@@ -1051,7 +1089,7 @@ impl Executor {
             .run_serial_phase(
                 &sequential,
                 &mut current_payload,
-                &mut current_extensions,
+                &mut canonical,
                 &mut ctx_table,
                 true, // can_block
                 true, // can_modify
@@ -1065,7 +1103,7 @@ impl Executor {
         {
             decisions.finalize(Verdict::Deny(v.clone()));
             return (
-                PipelineResult::denied(v, current_extensions, ctx_table)
+                PipelineResult::denied(v, canonical.into_inner(), ctx_table)
                     .with_errors(errors)
                     .with_decision_log(decisions),
                 BackgroundTasks::empty(),
@@ -1078,7 +1116,7 @@ impl Executor {
         self.run_serial_phase(
             &transform,
             &mut current_payload,
-            &mut current_extensions,
+            &mut canonical,
             &mut ctx_table,
             false, // can_block
             true,  // can_modify
@@ -1089,6 +1127,9 @@ impl Executor {
             &mut declined_roles,
         )
         .await;
+
+        // The phases below only read the extensions.
+        let current_extensions = canonical.into_inner();
 
         self.run_ref_phase(
             &audit,
@@ -1194,7 +1235,7 @@ impl Executor {
         &self,
         entries: &[HookEntry],
         payload: &mut Box<dyn PluginPayload>,
-        extensions: &mut Extensions,
+        extensions: &mut CanonicalExtensions,
         ctx_table: &mut PluginContextTable,
         can_block: bool,
         can_modify: bool,
@@ -1227,14 +1268,8 @@ impl Executor {
             // Filter extensions per plugin based on declared capabilities.
             // Produces a filtered view with None for ungated slots.
             // Also sets write tokens for plugins with write capabilities.
-            let capabilities: std::collections::HashSet<String> = entry
-                .plugin_ref
-                .trusted_config()
-                .capabilities
-                .iter()
-                .cloned()
-                .collect();
-            let mut filtered = filter_extensions(extensions, &capabilities);
+            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
+            let mut filtered = filter_extensions(extensions, capabilities);
 
             // Set write tokens based on capabilities
             if capabilities.contains("write_headers") {
@@ -1281,12 +1316,23 @@ impl Executor {
             .await;
 
             let mut ctx_after: Option<PluginContext> = None;
-            match contained {
+            let failure = match contained {
                 ContainedOutcome::Success(result_box, ctx) => {
                     ctx_after = Some(ctx);
                     match read_result(result_box, &**payload) {
                         Ok(mut erased) => {
-                            if !erased.continue_processing && can_block {
+                            // Every change to the extensions, whatever the
+                            // handler decided, goes through this call.
+                            let returned = Returned {
+                                allows: erased.continue_processing,
+                                extensions: erased.modified_extensions.take(),
+                                session: erased.published_session.take(),
+                            };
+                            let settled =
+                                update::settle(extensions, returned, &entry.plugin_ref, can_modify);
+
+                            let denies = !erased.continue_processing;
+                            if denies && rule(Ending::Denied, on_error, can_block) == Ruling::Halt {
                                 // A blocking result always halts; synthesize a violation
                                 // when the plugin did not provide one.
                                 let mut v = erased.violation.take().unwrap_or_else(|| {
@@ -1301,15 +1347,6 @@ impl Executor {
                                     phase,
                                     PluginAction::Denied(Box::new(v.clone())),
                                 );
-                                // A denying handler's other changes are dropped,
-                                // but the session it resolved still reaches audit.
-                                if let Some(session) = published_session(
-                                    entry,
-                                    &capabilities,
-                                    erased.published_session.take(),
-                                ) {
-                                    extensions.publish_session(session);
-                                }
                                 return Some(v);
                             }
 
@@ -1318,8 +1355,7 @@ impl Executor {
                             // It is recorded as the plugin's actual intent rather
                             // than as an allow, and its modifications are skipped,
                             // since it asked to halt rather than to shape.
-                            let deny_ignored = !erased.continue_processing && !can_block;
-                            if deny_ignored {
+                            if denies {
                                 let mut v = erased.violation.take().unwrap_or_else(|| {
                                     crate::error::PluginViolation::new(
                                         "plugin_deny",
@@ -1330,386 +1366,83 @@ impl Executor {
                                 action = PluginAction::DenyIgnored(Box::new(v));
                             }
 
-                            // Not an extension change, so the step's action stays.
-                            if let Some(session) = published_session(
-                                entry,
-                                &capabilities,
-                                erased.published_session.take(),
-                            ) {
-                                extensions.publish_session(session);
+                            // Accept modifications
+                            if can_modify
+                                && !denies
+                                && let Some(mut mp) = erased.modified_payload
+                            {
+                                if let Some(identity) =
+                                    mp.as_any_mut()
+                                        .downcast_mut::<crate::identity::IdentityPayload>()
+                                {
+                                    for role in identity.declined_roles() {
+                                        if !declined_roles.contains(role) {
+                                            declined_roles.push(role.clone());
+                                        }
+                                    }
+                                    if let Some(before) = payload
+                                        .as_any()
+                                        .downcast_ref::<crate::identity::IdentityPayload>(
+                                    ) {
+                                        identity.settle_tokens_after(before);
+                                    }
+                                }
+                                *payload = mp;
+                                action = PluginAction::ModifiedPayload;
+                                *payload_modified = true;
                             }
 
-                            // Accept modifications
-                            if can_modify && !deny_ignored {
-                                if let Some(mut mp) = erased.modified_payload {
-                                    if let Some(identity) =
-                                        mp.as_any_mut()
-                                            .downcast_mut::<crate::identity::IdentityPayload>()
-                                    {
-                                        for role in identity.declined_roles() {
-                                            if !declined_roles.contains(role) {
-                                                declined_roles.push(role.clone());
-                                            }
-                                        }
-                                        if let Some(before) = payload
-                                            .as_any()
-                                            .downcast_ref::<crate::identity::IdentityPayload>(
-                                        ) {
-                                            identity.settle_tokens_after(before);
-                                        }
-                                    }
-                                    *payload = mp;
-                                    action = PluginAction::ModifiedPayload;
-                                    *payload_modified = true;
-                                }
-                                if let Some(mut owned) = erased.modified_extensions {
-                                    let mut immutable_ok = false;
-                                    let may_publish_metadata =
-                                        entry.plugin_ref.is_framework_registered()
-                                            && capabilities.contains(
-                                                crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
-                                            );
-                                    let may_narrow_credentials =
-                                        entry.plugin_ref.is_framework_registered()
-                                            && capabilities.contains(
-                                                crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
-                                            );
-                                    let may_add_delegated_tokens = entry
-                                        .plugin_ref
-                                        .is_framework_registered()
-                                        && capabilities.contains(
-                                            crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
-                                        );
-                                    let published_metadata = may_publish_metadata
-                                        .then(|| owned.metadata.clone())
-                                        .flatten();
-                                    if extensions.validate_immutable_with_metadata(
-                                        &owned,
-                                        may_publish_metadata,
-                                    ) {
-                                        // `merge_owned` enforces the tiers per
-                                        // *field*, gated on the write tokens that
-                                        // `owned` carries. It is not a slot swap: a
-                                        // field with no token keeps its canonical
-                                        // value, so an ungated edit is dropped
-                                        // rather than merged. Previously this arm
-                                        // was reached by a bare `else` that merged
-                                        // the plugin's whole capability-filtered
-                                        // view over canonical state — a plugin with
-                                        // no security capability could wipe the
-                                        // pipeline's labels by returning `custom`.
-                                        //
-                                        // The monotonic label check that used to
-                                        // live here moved into `merge_security`,
-                                        // where it applies unconditionally instead
-                                        // of only when `read_labels` was held.
-                                        //
-                                        // Authority is re-derived from the internal
-                                        // framework-registration marker and *this*
-                                        // plugin's declared capabilities rather than
-                                        // read off the returned value. A handler is
-                                        // free to build its `OwnedExtensions` any
-                                        // way it likes — praxis-policy-apl-runtime's synthetic route
-                                        // handler returns `cow_copy()` of a freshly
-                                        // accumulated `Extensions`, whose tokens
-                                        // `Clone` deliberately drops — so tokens
-                                        // surviving the round trip is a statement
-                                        // about plumbing, not about permission. An
-                                        // ordinary registration cannot create the
-                                        // marker, and the return value cannot widen
-                                        // either grant.
-                                        owned.http_write_token = capabilities
-                                            .contains("write_headers")
-                                            .then(WriteToken::new);
-                                        owned.labels_write_token = capabilities
-                                            .contains("append_labels")
-                                            .then(WriteToken::new);
-                                        owned.delegation_write_token = capabilities
-                                            .contains("append_delegation")
-                                            .then(WriteToken::new);
-                                        immutable_ok = true;
-                                    }
-                                    // Monotonic security labels: a plugin that can see
-                                    // labels (`read_labels`) may only add them, never
-                                    // remove. A plugin without `read_labels` saw an empty
-                                    // label set in its filtered view, so an absent label
-                                    // there is not a removal.
-                                    let labels_ok = !capabilities.contains("read_labels")
-                                        || match (&extensions.security, &owned.security) {
-                                            (Some(orig), Some(new)) => {
-                                                new.labels.is_superset(&orig.labels)
-                                            },
-                                            _ => true,
-                                        };
-
-                                    // Candidate-constraint authority: the folded routing
-                                    // constraint is the policy engine's output. Only a
-                                    // holder of `write_candidate_constraint` may create
-                                    // or narrow it; any other plugin that alters
-                                    // the slot (by value) is rejected. A plugin that
-                                    // leaves it untouched passes (the common case).
-                                    let constraint_ok = extensions
-                                        .candidate_constraint_write_ok(&owned, &capabilities);
-                                    let credentials_ok = extensions.credential_constraint_write_ok(
-                                        &owned,
-                                        may_narrow_credentials,
-                                    );
-                                    let delegated_tokens_ok = extensions.delegated_tokens_write_ok(
-                                        &owned,
-                                        may_add_delegated_tokens,
-                                    );
-
-                                    if !immutable_ok {
-                                        warn!(
-                                            "{} plugin '{}' violated immutable tier — \
-                                                 modified an immutable extension slot. \
-                                                 Extension changes rejected.",
-                                            phase_label, plugin_name
-                                        );
-                                    } else if !labels_ok {
-                                        warn!(
-                                            "{} plugin '{}' violated monotonic tier — \
-                                                 removed a security label. \
-                                                 Extension changes rejected.",
-                                            phase_label, plugin_name
-                                        );
-                                    } else if !constraint_ok {
-                                        warn!(
-                                            "{} plugin '{}' lacks `write_candidate_constraint` \
-                                                 — attempted to modify the policy engine's routing \
-                                                 constraint. Extension changes rejected.",
-                                            phase_label, plugin_name
-                                        );
-                                    } else if !credentials_ok {
-                                        warn!(
-                                            "{} plugin '{}' attempted to modify the set of \
-                                                 credentials policy allows this request. Extension \
-                                                 changes rejected.",
-                                            phase_label, plugin_name
-                                        );
-                                    } else if !delegated_tokens_ok {
-                                        warn!(
-                                            "{} plugin '{}' attempted to add a delegated token \
-                                                 outside the delegation path. Extension changes \
-                                                 rejected.",
-                                            phase_label, plugin_name
-                                        );
-                                    } else {
-                                        if may_narrow_credentials {
-                                            extensions.narrow_credentials(
-                                                owned.credential_constraint.take(),
-                                            );
-                                        }
-                                        extensions.merge_owned(owned);
-                                        if let Some(metadata) = published_metadata {
-                                            extensions.metadata = Some(metadata);
-                                        }
-                                        if action == PluginAction::Allowed {
-                                            action = PluginAction::ModifiedExtensions;
-                                        }
-                                    }
-                                }
+                            match settled {
+                                Ok(true) if action == PluginAction::Allowed => {
+                                    action = PluginAction::ModifiedExtensions;
+                                },
+                                Ok(_) => {},
+                                Err(rejection) => warn!(
+                                    "{} plugin '{}' {}. Extension changes rejected.",
+                                    phase_label,
+                                    plugin_name,
+                                    rejection.reason()
+                                ),
                             }
 
                             // Plugin writes to ctx.global_state are committed back
                             // to the canonical store via store_context() below.
+                            None
                         },
                         Err(unreadable) => {
                             // A handler that boxed the wrong type used to be
                             // treated as Allow, and a payload of another type
-                            // became the payload. An unreadable result is an
-                            // execution error: Fail halts, Ignore/Disable are
-                            // the documented knobs.
-                            error!("{} plugin '{}' {}", phase_label, plugin_name, unreadable);
-                            let e = crate::error::PluginError::Execution {
-                                plugin_name: plugin_name.to_owned(),
-                                message: format!("handler {unreadable}"),
-                                source: None,
-                                code: None,
-                                details: std::collections::HashMap::new(),
-                                proto_error_code: None,
-                            };
-                            action = PluginAction::Error(e.to_string());
-                            match on_error {
-                                OnError::Fail if can_block => {
-                                    let mut v = crate::error::PluginViolation::new(
-                                        "plugin_error",
-                                        format!("Plugin '{plugin_name}' failed: {e}"),
-                                    );
-                                    v.plugin_name = Some(plugin_name.to_owned());
-                                    decisions.record(plugin_name, phase, action.clone());
-                                    return Some(v);
-                                },
-                                OnError::Fail => {
-                                    errors.push((&e).into());
-                                },
-                                OnError::Ignore => {
-                                    errors.push((&e).into());
-                                },
-                                OnError::Disable => {
-                                    errors.push((&e).into());
-                                    entry.plugin_ref.disable();
-                                },
-                            }
+                            // became the payload.
+                            Some(Failure::unreadable(plugin_name, unreadable))
                         },
                     }
                     // If no modifications — payload unchanged
                 },
                 ContainedOutcome::Error(e, ctx) => {
-                    error!("{} plugin '{}' failed: {}", phase_label, plugin_name, e);
-                    action = PluginAction::Error(e.to_string());
-                    match on_error {
-                        OnError::Fail if can_block => {
-                            let mut v = crate::error::PluginViolation::new(
-                                "plugin_error",
-                                format!("Plugin '{plugin_name}' failed: {e}"),
-                            );
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            decisions.record(plugin_name, phase, action.clone());
-                            return Some(v);
-                        },
-                        // Any non-halt outcome (Fail-in-non-blocking-phase,
-                        // Ignore, Disable): record the error so the caller
-                        // sees it in PipelineResult.errors instead of
-                        // having to read the warn-log.
-                        OnError::Fail => {
-                            warn!(
-                                "{} plugin '{}' on_error=fail in non-blocking phase — not halting",
-                                phase_label, plugin_name,
-                            );
-                            errors.push((&e).into());
-                        },
-                        OnError::Ignore => {
-                            errors.push((&e).into());
-                        },
-                        OnError::Disable => {
-                            warn!(
-                                "{} plugin '{}' disabled after error",
-                                phase_label, plugin_name
-                            );
-                            errors.push((&e).into());
-                            entry.plugin_ref.disable();
-                        },
-                    }
                     ctx_after = Some(ctx);
+                    Some(Failure::returned(plugin_name, e))
                 },
                 ContainedOutcome::Timeout(ctx) => {
-                    error!("{} plugin '{}' timed out", phase_label, plugin_name);
-                    let timeout_err = crate::error::PluginError::Timeout {
-                        plugin_name: plugin_name.to_owned(),
-                        timeout_ms: u64::try_from(timeout_dur.as_millis()).unwrap_or(u64::MAX),
-                        proto_error_code: None,
-                    };
-                    action = PluginAction::Error("timed out".to_owned());
-                    match on_error {
-                        OnError::Fail if can_block => {
-                            let mut v = crate::error::PluginViolation::new(
-                                "plugin_timeout",
-                                format!("Plugin '{plugin_name}' timed out"),
-                            );
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            decisions.record(plugin_name, phase, action.clone());
-                            return Some(v);
-                        },
-                        OnError::Fail => {
-                            warn!(
-                                "{} plugin '{}' on_error=fail (timeout) in non-blocking phase — not halting",
-                                phase_label, plugin_name,
-                            );
-                            errors.push((&timeout_err).into());
-                        },
-                        OnError::Ignore => {
-                            errors.push((&timeout_err).into());
-                        },
-                        OnError::Disable => {
-                            warn!(
-                                "{} plugin '{}' disabled after timeout",
-                                phase_label, plugin_name
-                            );
-                            errors.push((&timeout_err).into());
-                            entry.plugin_ref.disable();
-                        },
-                    }
                     ctx_after = Some(ctx);
+                    Some(Failure::timed_out(plugin_name, timeout_dur))
                 },
-                ContainedOutcome::Panic(s) => {
+                ContainedOutcome::Panic(s) => Some(Failure::panicked(plugin_name, &s)),
+                ContainedOutcome::Lost => Some(Failure::lost(plugin_name)),
+            };
+            if let Some(failure) = failure {
+                if matches!(failure.ending, Ending::Failed) {
                     error!(
-                        "{} plugin '{}' task panicked: {}",
-                        phase_label, plugin_name, s
+                        "{} plugin '{}' failed: {}",
+                        phase_label, plugin_name, failure.record
                     );
-                    let panic_err = crate::error::PluginError::Execution {
-                        plugin_name: plugin_name.to_owned(),
-                        message: format!("task panicked: {s}"),
-                        source: None,
-                        code: Some("panic".into()),
-                        details: std::collections::HashMap::new(),
-                        proto_error_code: None,
-                    };
-                    action = PluginAction::Error(format!("task panicked: {s}"));
-                    match on_error {
-                        OnError::Fail if can_block => {
-                            let mut v = crate::error::PluginViolation::new(
-                                "plugin_panic",
-                                format!("Plugin '{plugin_name}' task panicked: {s}"),
-                            );
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            decisions.record(plugin_name, phase, action.clone());
-                            return Some(v);
-                        },
-                        OnError::Fail => {
-                            warn!(
-                                "{} plugin '{}' on_error=fail (panic) in non-blocking phase — not halting",
-                                phase_label, plugin_name,
-                            );
-                            errors.push((&panic_err).into());
-                        },
-                        OnError::Ignore => {
-                            errors.push((&panic_err).into());
-                        },
-                        OnError::Disable => {
-                            warn!(
-                                "{} plugin '{}' disabled after panic",
-                                phase_label, plugin_name
-                            );
-                            errors.push((&panic_err).into());
-                            entry.plugin_ref.disable();
-                        },
-                    }
-                },
-                ContainedOutcome::Lost => {
-                    action = PluginAction::Error("task ended without a result".to_owned());
-                    if can_block {
-                        let mut v = crate::error::PluginViolation::new(
-                            "executor_invariant",
-                            format!(
-                                "Plugin '{plugin_name}' task ended without a result; cannot attribute an allow"
-                            ),
-                        );
-                        v.plugin_name = Some(plugin_name.to_owned());
-                        decisions.record(plugin_name, phase, action.clone());
-                        return Some(v);
-                    }
-                    warn!(
-                        "{} plugin '{}' task was lost in a non-blocking phase — not halting",
-                        phase_label, plugin_name,
-                    );
-                    let lost_err = crate::error::PluginError::Execution {
-                        plugin_name: plugin_name.to_owned(),
-                        message: "task ended without a result".into(),
-                        source: None,
-                        code: Some("lost".into()),
-                        details: std::collections::HashMap::new(),
-                        proto_error_code: None,
-                    };
-                    errors.push((&lost_err).into());
-                    if matches!(on_error, OnError::Disable) {
-                        warn!(
-                            "{} plugin '{}' disabled after lost task",
-                            phase_label, plugin_name
-                        );
-                        entry.plugin_ref.disable();
-                    }
-                },
+                }
+                action = PluginAction::Error(failure.record.clone());
+                if let Some(violation) =
+                    settle_failure(entry, &failure, can_block, phase_label, errors)
+                {
+                    decisions.record(plugin_name, phase, action);
+                    return Some(violation);
+                }
             }
 
             // Record what this plugin did. The halting paths above record
@@ -1746,27 +1479,18 @@ impl Executor {
         decisions: &mut DecisionLog,
     ) {
         for entry in entries {
-            let plugin_name = entry.plugin_ref.name().to_owned();
+            let plugin_name = entry.plugin_ref.name();
             let plugin_id = entry.plugin_ref.id();
-            let on_error = entry.plugin_ref.trusted_config().on_error;
             // Read-only phase — snapshot the plugin's local_state and the
             // canonical global_state, no merge-back.
             let ctx = ctx_table.snapshot_context(plugin_id);
             // Filter extensions per plugin — read-only, no write tokens.
-            let capabilities: std::collections::HashSet<String> = entry
-                .plugin_ref
-                .trusted_config()
-                .capabilities
-                .iter()
-                .cloned()
-                .collect();
-            let mut filtered = filter_extensions(extensions, &capabilities);
+            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
+            let mut filtered = filter_extensions(extensions, capabilities);
             // Refused here: this phase's work is cancelled or discarded
             // when the pipeline short-circuits, and an external act is not.
-            filtered.effect_log = EffectLogSlot::not_permitted(
-                entry.plugin_ref.trusted_config().mode,
-                entry.plugin_ref.name(),
-            );
+            let phase = entry.plugin_ref.trusted_config().mode;
+            filtered.effect_log = EffectLogSlot::not_permitted(phase, plugin_name);
             let timeout_dur = Duration::from_secs(self.config.timeout_seconds);
 
             let contained = invoke_contained(
@@ -1782,103 +1506,24 @@ impl Executor {
             // Recorded as the serial phases record it. Without a step, a plugin
             // that failed here shows up in `PipelineResult.errors` but the
             // sink's decision record cannot tell it from one that never ran.
-            let action = match &contained {
+            let failure = match contained {
                 ContainedOutcome::Success(result_box, _) => {
-                    audit_success_action(result_box.as_ref(), &plugin_name)
+                    let action = audit_success_action(result_box.as_ref(), plugin_name);
+                    decisions.record(plugin_name, phase, action);
+                    continue;
                 },
-                ContainedOutcome::Error(e, _) => PluginAction::Error(e.to_string()),
-                ContainedOutcome::Timeout(_) => PluginAction::Error("timed out".to_owned()),
-                ContainedOutcome::Panic(s) => PluginAction::Error(format!("task panicked: {s}")),
-                ContainedOutcome::Lost => {
-                    PluginAction::Error("task ended without a result".to_owned())
-                },
+                ContainedOutcome::Error(e, _) => Failure::returned(plugin_name, e),
+                ContainedOutcome::Timeout(_) => Failure::timed_out(plugin_name, timeout_dur),
+                ContainedOutcome::Panic(s) => Failure::panicked(plugin_name, &s),
+                ContainedOutcome::Lost => Failure::lost(plugin_name),
             };
-            decisions.record(&plugin_name, entry.plugin_ref.trusted_config().mode, action);
+            let action = PluginAction::Error(failure.record.clone());
+            decisions.record(plugin_name, phase, action);
 
-            // Audit cannot block, so OnError::Fail can't halt — but
-            // OnError::Disable must still take a repeatedly-failing plugin
-            // out of rotation. Panic is contained the same way serial and
-            // concurrent contain it.
-            match contained {
-                ContainedOutcome::Success(_, _) => {},
-                ContainedOutcome::Error(e, _) => {
-                    warn!(
-                        "{} plugin '{}' error (ignored): {}",
-                        phase_label, plugin_name, e
-                    );
-                    errors.push((&e).into());
-                    if matches!(on_error, OnError::Disable) {
-                        warn!(
-                            "{} plugin '{}' disabled after error",
-                            phase_label, plugin_name
-                        );
-                        entry.plugin_ref.disable();
-                    }
-                },
-                ContainedOutcome::Timeout(_) => {
-                    warn!(
-                        "{} plugin '{}' timed out (ignored)",
-                        phase_label, plugin_name
-                    );
-                    let timeout_err = crate::error::PluginError::Timeout {
-                        plugin_name: plugin_name.clone(),
-                        timeout_ms: u64::try_from(timeout_dur.as_millis()).unwrap_or(u64::MAX),
-                        proto_error_code: None,
-                    };
-                    errors.push((&timeout_err).into());
-                    if matches!(on_error, OnError::Disable) {
-                        warn!(
-                            "{} plugin '{}' disabled after timeout",
-                            phase_label, plugin_name
-                        );
-                        entry.plugin_ref.disable();
-                    }
-                },
-                ContainedOutcome::Panic(s) => {
-                    warn!(
-                        "{} plugin '{}' panicked (ignored): {}",
-                        phase_label, plugin_name, s
-                    );
-                    let panic_err = crate::error::PluginError::Execution {
-                        plugin_name: plugin_name.clone(),
-                        message: format!("task panicked: {s}"),
-                        source: None,
-                        code: Some("panic".into()),
-                        details: std::collections::HashMap::new(),
-                        proto_error_code: None,
-                    };
-                    errors.push((&panic_err).into());
-                    if matches!(on_error, OnError::Disable) {
-                        warn!(
-                            "{} plugin '{}' disabled after panic",
-                            phase_label, plugin_name
-                        );
-                        entry.plugin_ref.disable();
-                    }
-                },
-                ContainedOutcome::Lost => {
-                    warn!(
-                        "{} plugin '{}' task ended without a result (ignored)",
-                        phase_label, plugin_name
-                    );
-                    let lost_err = crate::error::PluginError::Execution {
-                        plugin_name: plugin_name.clone(),
-                        message: "task ended without a result".into(),
-                        source: None,
-                        code: Some("lost".into()),
-                        details: std::collections::HashMap::new(),
-                        proto_error_code: None,
-                    };
-                    errors.push((&lost_err).into());
-                    if matches!(on_error, OnError::Disable) {
-                        warn!(
-                            "{} plugin '{}' disabled after lost task",
-                            phase_label, plugin_name
-                        );
-                        entry.plugin_ref.disable();
-                    }
-                },
-            }
+            // Audit cannot block, so this never halts, but `on_error: disable`
+            // must still take a repeatedly-failing plugin out of rotation.
+            let halted = settle_failure(entry, &failure, false, phase_label, errors);
+            debug_assert!(halted.is_none(), "an audit plugin cannot halt");
         }
     }
 
@@ -1953,15 +1598,9 @@ impl Executor {
 
             // Filter per plugin — each may have different capabilities.
             // Read-only, no write tokens. Wrap in Arc for 'static spawn.
-            let capabilities: std::collections::HashSet<String> = entry
-                .plugin_ref
-                .trusted_config()
-                .capabilities
-                .iter()
-                .cloned()
-                .collect();
+            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
             let filtered = Arc::new({
-                let mut f = filter_extensions(extensions, &capabilities);
+                let mut f = filter_extensions(extensions, capabilities);
                 // Refused here: this phase's work is cancelled or discarded
                 // when the pipeline short-circuits, and an external act is not.
                 f.effect_log = EffectLogSlot::not_permitted(
@@ -2020,10 +1659,6 @@ impl Executor {
         })
         .await;
 
-        // Post-loop: walk outcomes in input order applying per-plugin
-        // policy. First halting outcome wins.
-        let mut first_violation: Option<crate::error::PluginViolation> = None;
-
         // `entries`, `on_error_by_idx`, and `outcomes` are built one-to-one
         // above and `run_branches` returns exactly one outcome per branch, so
         // this cannot trip today. It is checked rather than assumed because the
@@ -2047,159 +1682,83 @@ impl Executor {
             return Some(v);
         }
 
-        for ((entry, &on_error), outcome) in
-            entries.iter().zip(on_error_by_idx.iter()).zip(outcomes)
-        {
+        let endings: Vec<(Ending, OnError)> = outcomes
+            .iter()
+            .zip(&on_error_by_idx)
+            .map(|(outcome, &on_error)| {
+                let ending = match outcome {
+                    BranchOutcome::Completed(BranchData::Allow) => Ending::Allowed,
+                    BranchOutcome::Completed(BranchData::Deny(_)) => Ending::Denied,
+                    BranchOutcome::Completed(BranchData::Error(_))
+                    | BranchOutcome::TimedOut
+                    | BranchOutcome::Panicked(_) => Ending::Failed,
+                    // Cancelled because another branch short-circuited the
+                    // phase: an intentional abort, not a crash.
+                    BranchOutcome::Aborted => Ending::Cancelled,
+                    BranchOutcome::Lost => Ending::Lost,
+                };
+                (ending, on_error)
+            })
+            .collect();
+        let halting = first_halt(&endings);
+        // Denies from here on. The loop only says more exactly why.
+        let mut verdict = halting.map(|index| {
+            let plugin_name = entries.get(index).map_or("", |e| e.plugin_ref.name());
+            Failure::lost(plugin_name).violation(plugin_name)
+        });
+
+        // Every branch is recorded and every excused failure reported, also
+        // after the one that halts, in input order.
+        for (index, (entry, outcome)) in entries.iter().zip(outcomes).enumerate() {
             let plugin_name = entry.plugin_ref.name();
-
-            // Record what this branch did, in input order. Done before the
-            // policy match below, which may return on the first halting
-            // outcome and would otherwise drop the record.
-            // A concurrent branch may deny without supplying a violation, and
-            // only the first denial becomes the verdict. Both the record and
-            // the verdict resolve it the same way so a plugin's objection
-            // reads identically wherever it is consumed from.
-            let deny_violation = |opt_v: Option<crate::error::PluginViolation>| {
-                let mut v = opt_v.unwrap_or_else(|| {
-                    crate::error::PluginViolation::new(
-                        "concurrent_deny",
-                        format!("Plugin '{plugin_name}' denied"),
-                    )
-                });
-                v.plugin_name = Some(plugin_name.to_owned());
-                v
-            };
-
-            let action = match &outcome {
-                BranchOutcome::Completed(BranchData::Allow) => PluginAction::Allowed,
-                BranchOutcome::Completed(BranchData::Deny(opt_v)) => {
-                    PluginAction::Denied(Box::new(deny_violation(opt_v.clone())))
+            let (action, failure) = match outcome {
+                BranchOutcome::Completed(BranchData::Allow) => (PluginAction::Allowed, None),
+                BranchOutcome::Completed(BranchData::Deny(violation)) => {
+                    // A branch may deny without supplying a violation.
+                    let mut violation = violation.unwrap_or_else(|| {
+                        crate::error::PluginViolation::new(
+                            "concurrent_deny",
+                            format!("Plugin '{plugin_name}' denied"),
+                        )
+                    });
+                    violation.plugin_name = Some(plugin_name.to_owned());
+                    if halting == Some(index) {
+                        verdict = Some(violation.clone());
+                    }
+                    (PluginAction::Denied(Box::new(violation)), None)
                 },
                 BranchOutcome::Completed(BranchData::Error(e)) => {
-                    PluginAction::Error(e.to_string())
-                },
-                BranchOutcome::TimedOut => PluginAction::Error("timed out".to_owned()),
-                BranchOutcome::Panicked(s) => PluginAction::Error(format!("panicked: {s}")),
-                // Cancelled because another branch short-circuited the phase:
-                // an intentional abort, not a crash.
-                BranchOutcome::Aborted => PluginAction::Aborted,
-                BranchOutcome::Lost => {
-                    PluginAction::Error("task ended without a result".to_owned())
-                },
-            };
-            decisions.record(plugin_name, entry.plugin_ref.trusted_config().mode, action);
-
-            match outcome {
-                BranchOutcome::Completed(BranchData::Allow) => {},
-                BranchOutcome::Completed(BranchData::Deny(opt_v)) => {
-                    if first_violation.is_none() {
-                        first_violation = Some(deny_violation(opt_v));
-                    }
-                },
-                BranchOutcome::Completed(BranchData::Error(e)) => match on_error {
-                    OnError::Fail => {
-                        if first_violation.is_none() {
-                            let mut v = crate::error::PluginViolation::new(
-                                "plugin_error",
-                                format!("Plugin '{plugin_name}' failed: {e}"),
-                            );
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            first_violation = Some(v);
-                        }
-                    },
-                    OnError::Ignore => {
-                        warn!("CONCURRENT plugin '{}' error (ignored): {}", plugin_name, e);
-                        errors.push((&*e).into());
-                    },
-                    OnError::Disable => {
-                        warn!("CONCURRENT plugin '{}' disabled after error", plugin_name);
-                        errors.push((&*e).into());
-                        entry.plugin_ref.disable();
-                    },
+                    let failure = Failure::returned(plugin_name, e);
+                    (PluginAction::Error(failure.record.clone()), Some(failure))
                 },
                 BranchOutcome::TimedOut => {
-                    let timeout_err = crate::error::PluginError::Timeout {
-                        plugin_name: plugin_name.to_owned(),
-                        timeout_ms: u64::try_from(timeout_dur.as_millis()).unwrap_or(u64::MAX),
-                        proto_error_code: None,
-                    };
-                    match on_error {
-                        OnError::Fail => {
-                            if first_violation.is_none() {
-                                let mut v = crate::error::PluginViolation::new(
-                                    "plugin_timeout",
-                                    format!("Plugin '{plugin_name}' timed out"),
-                                );
-                                v.plugin_name = Some(plugin_name.to_owned());
-                                first_violation = Some(v);
-                            }
-                        },
-                        OnError::Ignore => {
-                            warn!("CONCURRENT plugin '{}' timed out (ignored)", plugin_name);
-                            errors.push((&timeout_err).into());
-                        },
-                        OnError::Disable => {
-                            warn!("CONCURRENT plugin '{}' disabled after timeout", plugin_name);
-                            errors.push((&timeout_err).into());
-                            entry.plugin_ref.disable();
-                        },
-                    }
+                    let failure = Failure::timed_out(plugin_name, timeout_dur);
+                    (PluginAction::Error(failure.record.clone()), Some(failure))
                 },
                 BranchOutcome::Panicked(s) => {
                     error!("CONCURRENT plugin '{}' task panicked: {}", plugin_name, s);
-                    let panic_err = crate::error::PluginError::Execution {
-                        plugin_name: plugin_name.to_owned(),
-                        message: format!("task panicked: {s}"),
-                        source: None,
-                        code: Some("panic".into()),
-                        details: std::collections::HashMap::new(),
-                        proto_error_code: None,
-                    };
-                    match on_error {
-                        OnError::Fail => {
-                            if first_violation.is_none() {
-                                let mut v = crate::error::PluginViolation::new(
-                                    "plugin_panic",
-                                    format!("Plugin '{plugin_name}' task panicked: {s}"),
-                                );
-                                v.plugin_name = Some(plugin_name.to_owned());
-                                first_violation = Some(v);
-                            }
-                        },
-                        OnError::Ignore => {
-                            warn!("CONCURRENT plugin '{}' panicked (ignored)", plugin_name);
-                            errors.push((&panic_err).into());
-                        },
-                        OnError::Disable => {
-                            warn!("CONCURRENT plugin '{}' disabled after panic", plugin_name);
-                            errors.push((&panic_err).into());
-                            entry.plugin_ref.disable();
-                        },
-                    }
+                    (
+                        PluginAction::Error(format!("panicked: {s}")),
+                        Some(Failure::panicked(plugin_name, &s)),
+                    )
                 },
-                BranchOutcome::Aborted => {
-                    // Cancelled because an earlier branch hit a halt
-                    // condition under short_circuit_on_deny. Intentional
-                    // — no error to record.
-                },
-                // Denied under every `on_error`, as in the sequential phase:
-                // nobody knows what the plugin would have decided.
                 BranchOutcome::Lost => {
-                    if first_violation.is_none() {
-                        let mut v = crate::error::PluginViolation::new(
-                            "executor_invariant",
-                            format!(
-                                "Plugin '{plugin_name}' task ended without a result; cannot attribute an allow"
-                            ),
-                        );
-                        v.plugin_name = Some(plugin_name.to_owned());
-                        first_violation = Some(v);
-                    }
+                    let failure = Failure::lost(plugin_name);
+                    (PluginAction::Error(failure.record.clone()), Some(failure))
                 },
+                BranchOutcome::Aborted => (PluginAction::Aborted, None),
+            };
+            decisions.record(plugin_name, entry.plugin_ref.trusted_config().mode, action);
+
+            if let Some(failure) = failure {
+                let violation = settle_failure(entry, &failure, true, "CONCURRENT", errors);
+                if halting == Some(index) && violation.is_some() {
+                    verdict = violation;
+                }
             }
         }
 
-        first_violation
+        verdict
     }
 
     /// Spawn fire-and-forget handlers as background tasks.
@@ -2238,15 +1797,9 @@ impl Executor {
             let name_for_log = plugin_name.clone();
 
             // Filter per plugin, read-only, no write tokens
-            let capabilities: std::collections::HashSet<String> = entry
-                .plugin_ref
-                .trusted_config()
-                .capabilities
-                .iter()
-                .cloned()
-                .collect();
+            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
             let filtered = Arc::new({
-                let mut f = filter_extensions(extensions, &capabilities);
+                let mut f = filter_extensions(extensions, capabilities);
                 // Refused here: this phase's work is cancelled or discarded
                 // when the pipeline short-circuits, and an external act is not.
                 f.effect_log = EffectLogSlot::not_permitted(
@@ -2326,23 +1879,6 @@ fn declined_slot_name(role: &TokenRole) -> &str {
         TokenRole::CallerWorkload => "caller_workload",
         TokenRole::Custom(name) => name,
     }
-}
-
-/// The session a handler published, when it may publish one: a
-/// framework-registered handler holding [`CAP_FRAMEWORK_PUBLISH_SESSION`]. A
-/// configured plugin cannot hold the registration, so a capability string in
-/// its config grants nothing.
-///
-/// [`CAP_FRAMEWORK_PUBLISH_SESSION`]: crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION
-fn published_session(
-    entry: &HookEntry,
-    capabilities: &std::collections::HashSet<String>,
-    session: Option<crate::extensions::ResolvedSession>,
-) -> Option<crate::extensions::ResolvedSession> {
-    (entry.plugin_ref.is_framework_registered()
-        && capabilities.contains(crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION))
-    .then_some(session)
-    .flatten()
 }
 
 /// What an audit-phase plugin that returned normally did.
@@ -2431,6 +1967,10 @@ pub fn erase_result<P: crate::hooks::PluginPayload>(
         published_session: None,
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, reason = "tests")]
+mod verdict_tests;
 
 #[cfg(test)]
 #[allow(
@@ -2771,11 +2311,29 @@ mod tests {
         capabilities: &[&str],
         publisher: Publish,
     ) -> (Option<crate::extensions::ResolvedSession>, PluginAction) {
+        session_after_one_exists(
+            None,
+            PluginMode::Sequential,
+            framework,
+            capabilities,
+            publisher,
+        )
+        .await
+    }
+
+    /// [`session_after`], with `existing` already published and in any mode.
+    async fn session_after_one_exists(
+        existing: Option<crate::extensions::ResolvedSession>,
+        mode: PluginMode,
+        framework: bool,
+        capabilities: &[&str],
+        publisher: Publish,
+    ) -> (Option<crate::extensions::ResolvedSession>, PluginAction) {
         let config = crate::plugin::PluginConfig {
             name: "apl::publisher".to_owned(),
             kind: "builtin".to_owned(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
-            mode: crate::plugin::PluginMode::Sequential,
+            mode,
             ..Default::default()
         };
         let handler = Arc::new(SessionPublisher(config.clone(), publisher));
@@ -2793,7 +2351,10 @@ mod tests {
             value: "test".to_owned(),
         });
         let extensions = Extensions {
-            security: Some(Arc::new(crate::extensions::SecurityExtension::default())),
+            security: Some(Arc::new(crate::extensions::SecurityExtension {
+                session: existing,
+                ..Default::default()
+            })),
             ..Default::default()
         };
         let (result, _) = Executor::default()
@@ -2805,7 +2366,8 @@ mod tests {
                 &tracker,
             )
             .await;
-        let deny = matches!(publisher, Publish::FieldAndDeny);
+        // A Transform plugin cannot block, so its denial is ignored.
+        let deny = matches!(publisher, Publish::FieldAndDeny) && mode == PluginMode::Sequential;
         assert_eq!(result.continue_processing, !deny, "{:?}", result.violation);
         let action = result
             .decision_log
@@ -2843,9 +2405,36 @@ mod tests {
     #[tokio::test]
     async fn a_configured_plugin_cannot_publish_a_session() {
         let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
-        for publisher in [Publish::Field, Publish::FieldAndDeny, Publish::Extensions] {
-            let (session, _) = session_after(false, &[cap, "append_labels"], publisher).await;
-            assert_eq!(session, None, "{publisher:?}: config grants nothing");
+        for mode in [PluginMode::Sequential, PluginMode::Transform] {
+            for capabilities in [&["append_labels"][..], &[cap, "append_labels"]] {
+                for publisher in [Publish::Field, Publish::FieldAndDeny, Publish::Extensions] {
+                    let (session, _) =
+                        session_after_one_exists(None, mode, false, capabilities, publisher).await;
+                    assert_eq!(session, None, "{mode:?}, {capabilities:?}, {publisher:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_plugin_cannot_replace_a_session() {
+        let cap = crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION;
+        let existing = crate::extensions::ResolvedSession {
+            audit_id: "existing".to_owned(),
+            ..published()
+        };
+        for mode in [PluginMode::Sequential, PluginMode::Transform] {
+            for publisher in [Publish::Field, Publish::FieldAndDeny, Publish::Extensions] {
+                let (session, _) = session_after_one_exists(
+                    Some(existing.clone()),
+                    mode,
+                    false,
+                    &[cap, "append_labels"],
+                    publisher,
+                )
+                .await;
+                assert_eq!(session.as_ref(), Some(&existing), "{mode:?}, {publisher:?}");
+            }
         }
     }
 
@@ -5052,5 +4641,432 @@ mod replacement_type_tests {
             )
             .await
             .0
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+mod extension_update_tests {
+    //! What an ordinary plugin's returned extensions can change, driven
+    //! through the executor so that filtering, the grants lookup, the checks
+    //! and the merge are covered together.
+
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::cmf::{CmfHook, Message, MessagePayload, enums::Role};
+    use crate::engine::PolicyEngine;
+    use crate::extensions::{
+        CandidateConstraintExtension, DelegationExtension, DelegationHop, HttpExtension,
+        OwnedExtensions, RawCredentialsExtension, SecurityExtension,
+    };
+    use crate::hooks::{HookTypeDef as _, PluginResult};
+    use crate::plugin::{Plugin, PluginConfig};
+    use crate::registry::PluginRef;
+
+    #[tokio::test]
+    async fn a_plugin_that_reads_labels_cannot_drop_one() {
+        let result = run(&["read_labels", "append_labels"], labelled(), |owned| {
+            owned.security = Some(SecurityExtension::default());
+        })
+        .await;
+
+        assert_eq!(labels(&result), ["PII"], "the label must survive");
+        assert!(
+            !marker_kept(&result),
+            "the plugin's other extension changes are rejected too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_blind_to_labels_leaves_them_standing() {
+        let result = run(&["append_labels"], labelled(), |owned| {
+            let mut security = SecurityExtension::default();
+            security.add_label("HR");
+            owned.security = Some(security);
+        })
+        .await;
+
+        assert_eq!(
+            labels(&result),
+            ["HR", "PII"],
+            "an absent label is not a removal when the plugin could not see it"
+        );
+        assert!(marker_kept(&result), "the update is accepted");
+    }
+
+    #[tokio::test]
+    async fn a_backend_constraint_change_needs_the_capability() {
+        for replacement in [None, Some(regions(&["eu", "us"]))] {
+            let result = run(&[], constrained(), move |owned| {
+                owned.candidate_constraint = replacement.clone();
+            })
+            .await;
+
+            assert_eq!(
+                final_regions(&result),
+                Some(vec!["eu".to_owned()]),
+                "the constraint must stand"
+            );
+            assert!(!marker_kept(&result), "the whole update is rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_constraint_capability_permits_narrowing_only() {
+        let grant = [crate::extensions::CAP_WRITE_CANDIDATE_CONSTRAINT];
+
+        for (returned, expected) in [
+            (Some(regions(&[])), vec![]),
+            (Some(regions(&["eu", "us"])), vec!["eu".to_owned()]),
+            (None, vec!["eu".to_owned()]),
+        ] {
+            let offered = returned.clone();
+            let result = run(&grant, constrained(), move |owned| {
+                owned.candidate_constraint.clone_from(&offered);
+            })
+            .await;
+            assert_eq!(final_regions(&result), Some(expected), "{returned:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_extension_update_keeps_the_payload_change() {
+        let result = run_with_payload(
+            &["read_labels", "append_labels"],
+            labelled(),
+            Some("rewritten"),
+            |owned| owned.security = Some(SecurityExtension::default()),
+        )
+        .await;
+
+        let payload = result
+            .modified_payload
+            .as_ref()
+            .and_then(|payload| payload.as_any().downcast_ref::<TestPayload>())
+            .expect("the payload change should be returned");
+        assert_eq!(payload.0, "rewritten", "the payload change is kept");
+        assert_eq!(labels(&result), ["PII"], "the label must survive");
+        assert!(!marker_kept(&result), "the extension update is rejected");
+    }
+
+    #[tokio::test]
+    async fn a_hop_may_change_only_its_cache_marker() {
+        let result = run(
+            &["read_delegation", "append_delegation"],
+            delegated(),
+            |owned| {
+                owned
+                    .delegation
+                    .as_mut()
+                    .expect("the plugin can read the chain")
+                    .chain[0]
+                    .from_cache = true;
+            },
+        )
+        .await;
+
+        let extensions = extensions(&result);
+        let delegation = extensions
+            .delegation
+            .as_ref()
+            .expect("the chain should survive");
+        assert_eq!(
+            delegation.chain[0].subject_id, "alice",
+            "the hop is the same"
+        );
+        assert!(
+            delegation.chain[0].from_cache,
+            "`from_cache` is not compared, so the returned chain is taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_plugin_can_report_an_unmet_delegation() {
+        let result = run(&[], Extensions::default(), |owned| {
+            owned.raw_credentials = Some(Arc::new(RawCredentialsExtension {
+                delegation_unmet: true,
+                ..Default::default()
+            }));
+        })
+        .await;
+
+        assert!(
+            extensions(&result)
+                .raw_credentials
+                .as_ref()
+                .is_some_and(|raw| raw.delegation_unmet),
+            "no capability gates this flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_plugin_can_change_custom() {
+        let entry = |key: &str| HashMap::from([(key.to_owned(), serde_json::json!(true))]);
+        let extensions_before = Extensions {
+            custom: Some(Arc::new(entry("host"))),
+            ..Default::default()
+        };
+        let result = run_bare(&[], extensions_before, None, move |owned| {
+            owned.custom = Some(entry("plugin"));
+        })
+        .await;
+
+        let extensions = extensions(&result);
+        let custom = extensions.custom.as_ref().expect("the slot is still set");
+        assert!(
+            custom.contains_key("plugin"),
+            "no capability gates `custom`"
+        );
+        assert!(
+            !custom.contains_key("host"),
+            "the returned map replaces the old one, the host's keys included"
+        );
+    }
+
+    /// The plugins go through real registration. What one of them says about
+    /// itself, or what another one holds, must not matter.
+    #[tokio::test]
+    async fn a_registered_plugin_holds_only_what_its_own_registration_grants() {
+        for powerless_first in [true, false] {
+            let engine = PolicyEngine::default();
+            for (name, granted, priority) in [
+                ("holder", true, 1),
+                ("powerless", false, if powerless_first { 0 } else { 2 }),
+            ] {
+                let own = PluginConfig {
+                    name: name.to_owned(),
+                    capabilities: std::collections::HashSet::from(["append_labels".to_owned()]),
+                    hooks: vec![CmfHook::NAME.to_owned()],
+                    mode: PluginMode::Sequential,
+                    priority,
+                    ..Default::default()
+                };
+                let mut trusted = own.clone();
+                if !granted {
+                    trusted.capabilities.clear();
+                }
+                let editor = Arc::new(Editor {
+                    config: own,
+                    payload: None,
+                    edit: move |owned: &mut OwnedExtensions| {
+                        let mut security = SecurityExtension::default();
+                        security.add_label(name);
+                        owned.security = Some(security);
+                    },
+                });
+                engine
+                    .register_raw::<CmfHook>(editor.clone(), trusted, editor)
+                    .expect("each name is registered once");
+            }
+
+            let message = Message::text(Role::User, "hi");
+            let (result, _) = engine
+                .invoke::<CmfHook>(MessagePayload { message }, labelled(), None)
+                .await;
+
+            assert_eq!(result.decision_log.steps().len(), 2, "both plugins ran");
+            assert_eq!(
+                labels(&result),
+                ["PII", "holder"],
+                "only the plugin registered with `append_labels` adds one \
+                 (powerless first: {powerless_first})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_that_is_dropped_is_still_recorded_as_a_modification() {
+        let result = run_bare(&[], Extensions::default(), None, |owned| {
+            owned.http = Some(crate::extensions::Guarded::new(HttpExtension {
+                request_headers: HashMap::from([("X-Added".to_owned(), "1".to_owned())]),
+                ..Default::default()
+            }));
+        })
+        .await;
+
+        assert!(
+            extensions(&result).http.is_none(),
+            "headers need `write_headers`"
+        );
+        assert_eq!(
+            result.decision_log.steps()[0].action,
+            PluginAction::ModifiedExtensions,
+            "the record does not show that nothing was merged"
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    #[derive(Debug, Clone)]
+    struct TestPayload(String);
+    crate::impl_plugin_payload!(TestPayload);
+
+    /// Applies `edit` to the view it was given and returns the result.
+    struct Editor<F> {
+        config: PluginConfig,
+        payload: Option<&'static str>,
+        edit: F,
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&mut OwnedExtensions) + Send + Sync> Plugin for Editor<F> {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&mut OwnedExtensions) + Send + Sync> AnyHookHandler for Editor<F> {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            let mut owned = extensions.cow_copy();
+            (self.edit)(&mut owned);
+            let mut result = PluginResult::modify_extensions(owned);
+            result.modified_payload = self.payload.map(|text| TestPayload(text.to_owned()));
+            Ok(erase_result(result))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "test_hook"
+        }
+    }
+
+    /// Run one ordinary plugin that also sets a `custom` marker.
+    async fn run(
+        capabilities: &[&str],
+        extensions: Extensions,
+        edit: impl Fn(&mut OwnedExtensions) + Send + Sync + 'static,
+    ) -> PipelineResult {
+        run_with_payload(capabilities, extensions, None, edit).await
+    }
+
+    async fn run_with_payload(
+        capabilities: &[&str],
+        extensions: Extensions,
+        payload: Option<&'static str>,
+        edit: impl Fn(&mut OwnedExtensions) + Send + Sync + 'static,
+    ) -> PipelineResult {
+        run_bare(capabilities, extensions, payload, move |owned| {
+            owned.custom = Some(HashMap::from([(
+                "marker".to_owned(),
+                serde_json::json!(true),
+            )]));
+            edit(owned);
+        })
+        .await
+    }
+
+    async fn run_bare(
+        capabilities: &[&str],
+        extensions: Extensions,
+        payload: Option<&'static str>,
+        edit: impl Fn(&mut OwnedExtensions) + Send + Sync + 'static,
+    ) -> PipelineResult {
+        let config = PluginConfig {
+            name: "editor".to_owned(),
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+            mode: PluginMode::Sequential,
+            ..Default::default()
+        };
+        let editor = Arc::new(Editor {
+            config: config.clone(),
+            payload,
+            edit,
+        });
+        let entry = HookEntry {
+            plugin_ref: Arc::new(PluginRef::new(editor.clone(), config)),
+            handler: editor,
+        };
+        let (result, _) = Executor::default()
+            .execute(
+                std::slice::from_ref(&entry),
+                Box::new(TestPayload("original".to_owned())),
+                extensions,
+                None,
+                &tokio_util::task::TaskTracker::new(),
+            )
+            .await;
+        assert!(
+            result.continue_processing,
+            "a rejected extension update does not deny: {:?}",
+            result.violation
+        );
+        result
+    }
+
+    fn labelled() -> Extensions {
+        let mut security = SecurityExtension::default();
+        security.add_label("PII");
+        Extensions {
+            security: Some(Arc::new(security)),
+            ..Default::default()
+        }
+    }
+
+    fn regions(allowed: &[&str]) -> CandidateConstraintExtension {
+        CandidateConstraintExtension {
+            allow_regions: Some(allowed.iter().map(|region| (*region).to_owned()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn constrained() -> Extensions {
+        Extensions {
+            candidate_constraint: Some(Arc::new(regions(&["eu"]))),
+            ..Default::default()
+        }
+    }
+
+    fn delegated() -> Extensions {
+        Extensions {
+            delegation: Some(Arc::new(DelegationExtension {
+                chain: vec![DelegationHop {
+                    subject_id: "alice".to_owned(),
+                    ..Default::default()
+                }],
+                depth: 1,
+                delegated: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn extensions(result: &PipelineResult) -> &Extensions {
+        result
+            .modified_extensions
+            .as_ref()
+            .expect("the pipeline returns its extensions")
+    }
+
+    fn labels(result: &PipelineResult) -> Vec<String> {
+        let mut labels: Vec<String> = extensions(result)
+            .security
+            .iter()
+            .flat_map(|security| security.labels.iter().cloned())
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    fn final_regions(result: &PipelineResult) -> Option<Vec<String>> {
+        extensions(result)
+            .candidate_constraint
+            .as_ref()
+            .and_then(|constraint| constraint.allow_regions.clone())
+    }
+
+    fn marker_kept(result: &PipelineResult) -> bool {
+        extensions(result)
+            .custom
+            .as_ref()
+            .is_some_and(|custom| custom.contains_key("marker"))
     }
 }

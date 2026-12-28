@@ -22,6 +22,7 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Engine-recorded provenance for secret assertion headers. Contains no secret values.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(verus, vstd::prelude::verus_verify(external_derive))]
 pub struct SecretHeaderProvenance {
     pub(crate) markers: HashMap<String, String>,
 }

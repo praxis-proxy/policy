@@ -31,9 +31,19 @@ use super::routing::{
     CAP_WRITE_CANDIDATE_CONSTRAINT, CandidateConstraintExtension, CredentialConstraintExtension,
 };
 use super::security::SecurityExtension;
+use super::update;
+#[cfg(verus)]
+use super::update::proofs::{
+    adds_tokens, applies_backends, extends, holds, inbound, keeps_chain, keeps_hop, labels,
+    narrows_backends, returned_labels, same_identity, same_other_credentials,
+    same_other_delegation, same_request_line, same_secret_headers, same_ungranted_slots,
+    takes_delegation, takes_headers, unmet,
+};
 use crate::host::{HostServices, HttpRequestError, HttpRequestFuture, HttpTransportSlot};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::http_retry::RetryPolicy;
+#[cfg(verus)]
+use vstd::prelude::*;
 
 /// Typed container for all message extensions.
 ///
@@ -368,51 +378,26 @@ impl Extensions {
     /// Arc pointers, or when the original is `None` but modified is
     /// `Some` (the plugin fabricated a slot it shouldn't have).
     pub fn validate_immutable(&self, modified: &OwnedExtensions) -> bool {
-        self.validate_immutable_with_metadata(modified, false)
+        self.validate_immutable_slots(modified)
+            && is_untouched(self.metadata.as_ref(), modified.metadata.as_ref())
     }
 
-    /// Validate immutable slots while optionally permitting framework metadata
-    /// publication after typed acquisition.
-    pub(crate) fn validate_immutable_with_metadata(
-        &self,
-        modified: &OwnedExtensions,
-        allow_metadata: bool,
-    ) -> bool {
-        fn ptr_eq_opt<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
-            match (a, b) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                (_, None) => true,        // plugin never saw it - not tampering
-                (None, Some(_)) => false, // plugin fabricated a slot
-            }
-        }
-
-        ptr_eq_opt(self.request.as_ref(), modified.request.as_ref())
-            && ptr_eq_opt(self.agent.as_ref(), modified.agent.as_ref())
-            && ptr_eq_opt(self.mcp.as_ref(), modified.mcp.as_ref())
-            && ptr_eq_opt(self.completion.as_ref(), modified.completion.as_ref())
-            && ptr_eq_opt(self.provenance.as_ref(), modified.provenance.as_ref())
-            && ptr_eq_opt(self.llm.as_ref(), modified.llm.as_ref())
+    /// Validate every immutable slot but metadata, which the framework may
+    /// publish.
+    pub(crate) fn validate_immutable_slots(&self, modified: &OwnedExtensions) -> bool {
+        is_untouched(self.request.as_ref(), modified.request.as_ref())
+            && is_untouched(self.agent.as_ref(), modified.agent.as_ref())
+            && is_untouched(self.mcp.as_ref(), modified.mcp.as_ref())
+            && is_untouched(self.completion.as_ref(), modified.completion.as_ref())
+            && is_untouched(self.provenance.as_ref(), modified.provenance.as_ref())
+            && is_untouched(self.llm.as_ref(), modified.llm.as_ref())
             && match (&self.llm_request, &modified.llm_request) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
                 (None, Some(_)) => false,
                 _ => true,
             }
-            && ptr_eq_opt(self.framework.as_ref(), modified.framework.as_ref())
-            && ptr_eq_opt(self.meta.as_ref(), modified.meta.as_ref())
-            && if allow_metadata {
-                match (&self.metadata, &modified.metadata) {
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                    (Some(current), Some(published)) => current.iter().all(|(name, facts)| {
-                        published
-                            .get(name)
-                            .is_some_and(|candidate| candidate == facts)
-                    }),
-                }
-            } else {
-                ptr_eq_opt(self.metadata.as_ref(), modified.metadata.as_ref())
-            }
+            && is_untouched(self.framework.as_ref(), modified.framework.as_ref())
+            && is_untouched(self.meta.as_ref(), modified.meta.as_ref())
         // NOTE: `raw_credentials` is INTENTIONALLY excluded from the
         // immutable check. Framework orchestrators (praxis-policy-apl-runtime's
         // DelegationPluginInvoker) legitimately write
@@ -420,15 +405,6 @@ impl Extensions {
         // evaluation, producing a new Arc by the time the synthetic
         // handler returns. `merge_raw_credentials` keeps the fields a
         // plugin may not change.
-    }
-
-    /// Set `security.session`. The executor calls this only for a framework
-    /// handler that holds `CAP_FRAMEWORK_PUBLISH_SESSION`; `merge_security`
-    /// never takes the field from a returned slot.
-    pub(crate) fn publish_session(&mut self, session: super::ResolvedSession) {
-        let mut security = self.security.as_deref().cloned().unwrap_or_default();
-        security.session = Some(session);
-        self.security = Some(Arc::new(security));
     }
 
     /// Drop any `security.session` the caller supplied, so the field only
@@ -464,50 +440,6 @@ impl Extensions {
             || modified.candidate_constraint.as_ref() == self.candidate_constraint.as_deref()
     }
 
-    /// Whether `modified` leaves the `credential_constraint` slot alone, or
-    /// comes from the policy handler that may narrow it.
-    pub(crate) fn credential_constraint_write_ok(
-        &self,
-        modified: &OwnedExtensions,
-        may_narrow: bool,
-    ) -> bool {
-        may_narrow
-            || modified.credential_constraint.as_ref() == self.credential_constraint.as_deref()
-    }
-
-    /// Whether `modified` adds no delegated token key, or comes from the
-    /// framework's delegation path that may add one. Returning keys already
-    /// present is an echo, not an addition.
-    pub(crate) fn delegated_tokens_write_ok(
-        &self,
-        modified: &OwnedExtensions,
-        may_add: bool,
-    ) -> bool {
-        if may_add {
-            return true;
-        }
-        let Some(returned) = modified.raw_credentials.as_deref() else {
-            return true;
-        };
-        let canonical = self.raw_credentials.as_deref();
-        returned
-            .delegated_tokens
-            .keys()
-            .all(|key| canonical.is_some_and(|raw| raw.delegated_tokens.contains_key(key)))
-    }
-
-    /// Narrow the credential set by what the policy handler returned. The
-    /// result only ever intersects, so a handler that dropped the slot leaves
-    /// the standing set in force.
-    pub(crate) fn narrow_credentials(&mut self, narrower: Option<CredentialConstraintExtension>) {
-        let Some(narrower) = narrower else { return };
-        let narrowed = match self.credential_constraint.as_deref() {
-            Some(current) => current.intersect(&narrower),
-            None => narrower,
-        };
-        self.credential_constraint = Some(Arc::new(narrowed));
-    }
-
     /// Merge an `OwnedExtensions` back into this Extensions, field by field.
     ///
     /// # Why per-field and not per-slot
@@ -531,215 +463,43 @@ impl Extensions {
     ///
     /// Ambiguity fails closed: an absent token, an absent slot, or a
     /// non-monotonic edit leaves the canonical value standing.
+    #[cfg_attr(verus, verus_spec(
+        ensures
+            same_ungranted_slots(*old(self), *final(self)),
+            same_identity(old(self).security, final(self).security),
+            labels(old(self).security).subset_of(labels(final(self).security)),
+            owned.labels_write_token is None ==> final(self).security == old(self).security,
+            owned.labels_write_token is Some ==> labels(final(self).security)
+                == labels(old(self).security).union(returned_labels(owned.security)),
+            same_request_line(old(self).http, final(self).http),
+            same_secret_headers(old(self).http, final(self).http),
+            owned.http_write_token is None ==> final(self).http == old(self).http,
+            owned.http_write_token is Some
+                ==> takes_headers(old(self).http, final(self).http, owned.http),
+            keeps_chain(old(self).delegation, final(self).delegation),
+            same_other_delegation(old(self).delegation, final(self).delegation),
+            owned.delegation_write_token is None ==> final(self).delegation == old(self).delegation,
+            owned.delegation_write_token is Some
+                ==> takes_delegation(old(self).delegation, final(self).delegation, owned.delegation),
+            inbound(final(self).raw_credentials) == inbound(old(self).raw_credentials),
+            same_other_credentials(old(self).raw_credentials, final(self).raw_credentials),
+            adds_tokens(old(self).raw_credentials, final(self).raw_credentials, owned.raw_credentials),
+            unmet(final(self).raw_credentials)
+                == (unmet(old(self).raw_credentials) || unmet(owned.raw_credentials)),
+            final(self).metadata == old(self).metadata,
+            final(self).credential_constraint == old(self).credential_constraint,
+            narrows_backends(old(self).candidate_constraint, final(self).candidate_constraint),
+            applies_backends(
+                old(self).candidate_constraint,
+                final(self).candidate_constraint,
+                owned.candidate_constraint,
+            ),
+            holds(final(self).custom, owned.custom),
+    ))]
     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
-        self.merge_http(owned.http, owned.http_write_token.as_ref());
-        self.merge_security(owned.security, owned.labels_write_token.as_ref());
-        self.candidate_constraint =
-            narrow_candidates(self.candidate_constraint.take(), owned.candidate_constraint);
-        self.merge_delegation(owned.delegation, owned.delegation_write_token.as_ref());
-
-        // `custom` is the Mutable tier with `AccessPolicy::Unrestricted` — no
-        // capability gates it, so it merges without a token. It is also the
-        // only slot in that position, which is why it must not be able to drag
-        // a gated slot along with it.
-        self.custom = owned.custom.map(Arc::new);
-        self.merge_raw_credentials(owned.raw_credentials);
+        let grants = update::granted_by_tokens(&owned);
+        update::merge(self, owned, grants);
     }
-
-    /// Merge the `raw_credentials` slot: add minted tokens, keep the rest.
-    ///
-    /// A `delegate(...)` step writes minted tokens and `delegation_unmet`
-    /// into the APL route handler's view, and they must reach the caller of
-    /// `invoke_named`. That view is capability-filtered, so a field the
-    /// plugin could not read is empty in it. A whole-slot swap would drop the
-    /// caller's inbound credentials the host needs to strip, so:
-    ///
-    /// - `inbound_tokens` always keep their canonical value;
-    /// - `delegated_tokens` only gain entries; an existing key keeps its token;
-    /// - `delegation_unmet` can be set but never cleared.
-    fn merge_raw_credentials(&mut self, owned: Option<Arc<RawCredentialsExtension>>) {
-        let Some(owned) = owned else { return };
-        if self
-            .raw_credentials
-            .as_ref()
-            .is_some_and(|canonical| Arc::ptr_eq(canonical, &owned))
-        {
-            return;
-        }
-        let mut merged = self.raw_credentials.as_deref().cloned().unwrap_or_default();
-        for (key, token) in &owned.delegated_tokens {
-            merged
-                .delegated_tokens
-                .entry(key.clone())
-                .or_insert_with(|| token.clone());
-        }
-        merged.delegation_unmet |= owned.delegation_unmet;
-        self.raw_credentials = Some(Arc::new(merged));
-    }
-
-    /// Merge the guarded `http` slot — header maps and the request line.
-    ///
-    /// `write_headers` authorizes *headers*, which is what the capability is
-    /// named for. The request line (`method`, `path`, `query`, `host`, `scheme`) and the
-    /// response `status` are host-populated identity that policies gate on, so
-    /// they are always preserved from canonical state and never taken from
-    /// `owned`. `host` in particular must come from a validated authority (see
-    /// `HttpExtension`), which a plugin's return value is not.
-    fn merge_http(&mut self, owned: Option<Guarded<HttpExtension>>, token: Option<&WriteToken>) {
-        let Some(owned) = owned else { return };
-        if token.is_none() {
-            return;
-        }
-        let owned = owned.into_inner();
-
-        let mut merged = match self.http.as_ref() {
-            Some(canonical) => (**canonical).clone(),
-            // No canonical http slot: there is no request line to preserve, so
-            // the returned headers stand on their own.
-            None => HttpExtension::default(),
-        };
-        let mut request_headers = owned.request_headers;
-        // A filtered copy carries markers; header writes cannot replace or remove
-        // an engine-asserted credential. Provenance always comes from canonical state.
-        if !merged.secret_headers.markers.is_empty() {
-            request_headers.retain(|name, _| {
-                !merged
-                    .secret_headers
-                    .markers
-                    .contains_key(&name.to_ascii_lowercase())
-            });
-            for (name, value) in &merged.request_headers {
-                if merged
-                    .secret_headers
-                    .markers
-                    .contains_key(&name.to_ascii_lowercase())
-                {
-                    request_headers.insert(name.clone(), value.clone());
-                }
-            }
-        }
-        merged.request_headers = request_headers;
-        merged.response_headers = owned.response_headers;
-        self.http = Some(Arc::new(merged));
-    }
-
-    /// Merge the `security` slot — labels only, and only as an append.
-    ///
-    /// Labels are the Monotonic tier: `append_labels` permits growing the set
-    /// and nothing else. Folding returned labels into the canonical set makes
-    /// removal structurally impossible; it requires a `DeclassifierToken` no
-    /// plugin can construct.
-    ///
-    /// Capability-aware laundering detection happens earlier in `labels_ok`;
-    /// this layer cannot distinguish a filtered view from a removal attempt.
-    ///
-    /// Every other field on the slot is Immutable in the tier model with
-    /// `write_cap: None` — `subject`, `auth_method`, `client`, `caller_workload`,
-    /// `this_workload`, `classification`, `objects`, `data`, `session`. The
-    /// executor publishes `session` separately, for the framework handler
-    /// only. A labels token does not reach them, so they are preserved from
-    /// canonical state. Without this, `append_labels` alone would let a plugin
-    /// rewrite the authenticated subject and the auth method it was
-    /// authenticated by.
-    fn merge_security(&mut self, owned: Option<SecurityExtension>, token: Option<&WriteToken>) {
-        let Some(owned) = owned else { return };
-        if token.is_none() {
-            return;
-        }
-
-        let mut merged = match self.security.as_ref() {
-            Some(canonical) => (**canonical).clone(),
-            None => SecurityExtension::default(),
-        };
-
-        // Fold additions into canonical labels; never replace the set.
-        for label in owned.labels.iter() {
-            merged.labels.add_label(label.clone());
-        }
-
-        self.security = Some(Arc::new(merged));
-    }
-
-    /// Fold a returned delegation back in, as [`extended_delegation`] allows.
-    fn merge_delegation(&mut self, owned: Option<DelegationExtension>, token: Option<&WriteToken>) {
-        let Some(owned) = owned else { return };
-        if token.is_none() {
-            return;
-        }
-        if let Some(merged) = extended_delegation(self.delegation.as_deref(), owned) {
-            self.delegation = Some(Arc::new(merged));
-        }
-    }
-}
-
-/// The backend constraint after an update that returned `narrower`. Leaving the
-/// slot out does not lift the standing constraint.
-fn narrow_candidates(
-    canonical: Option<Arc<CandidateConstraintExtension>>,
-    narrower: Option<CandidateConstraintExtension>,
-) -> Option<Arc<CandidateConstraintExtension>> {
-    let Some(narrower) = narrower else {
-        return canonical;
-    };
-    match canonical {
-        Some(standing) => Some(Arc::new(standing.narrowed_by(&narrower))),
-        None => Some(Arc::new(narrower)),
-    }
-}
-
-/// The delegation after an update that returned `owned`, or `None` when the
-/// update rewrites the chain and is dropped whole.
-///
-/// The chain is the Monotonic tier: a writer may append hops. A returned chain
-/// must therefore *extend* the canonical one, same length or longer, with every
-/// existing hop unchanged. A shortened or rewritten chain is a forged lineage:
-/// dropping the hop that recorded a scope narrowing widens effective authority.
-///
-/// `depth` and `delegated` are recomputed from the merged chain rather than
-/// taken from the writer, so it cannot claim a depth its chain does not have.
-/// The other fields change only with a new hop, since policy decides on them:
-///
-/// - `origin_subject_id` is the chain's root identity, and is taken only when
-///   canonical state has none.
-/// - `actor_subject_id` is taken only when the writer names an actor and the
-///   first new hop names the standing actor, if there is one, as the one who
-///   delegated. The chain then still shows that actor. A writer that names no
-///   actor leaves the standing one.
-/// - `age_seconds` never falls, so a writer cannot make a chain look fresh. An
-///   age that is not a number stays.
-pub(crate) fn extended_delegation(
-    canonical: Option<&DelegationExtension>,
-    owned: DelegationExtension,
-) -> Option<DelegationExtension> {
-    let mut merged = canonical.cloned().unwrap_or_default();
-    if !chain_extends(&merged.chain, &owned.chain) {
-        return None;
-    }
-    if let Some(new_hop) = owned.chain.get(merged.chain.len()) {
-        if merged.origin_subject_id.is_none() {
-            merged.origin_subject_id = owned.origin_subject_id;
-        }
-        if owned.actor_subject_id.is_some()
-            && merged
-                .actor_subject_id
-                .as_ref()
-                .is_none_or(|actor| *actor == new_hop.subject_id)
-        {
-            merged.actor_subject_id = owned.actor_subject_id;
-        }
-        if owned.age_seconds > merged.age_seconds {
-            merged.age_seconds = owned.age_seconds;
-        }
-    }
-    merged.chain = owned.chain;
-
-    // Saturating rather than wrapping: a chain long enough to overflow a u32
-    // would have failed allocation long ago, but a wrapped depth reads as
-    // shallow, and depth is what a `delegation.depth > N` rule tests.
-    // Saturating fails closed.
-    merged.depth = u32::try_from(merged.chain.len()).unwrap_or(u32::MAX);
-    merged.delegated = !merged.chain.is_empty();
-    Some(merged)
 }
 
 /// True when `returned` is `canonical` plus zero or more appended hops.
@@ -752,6 +512,10 @@ pub(crate) fn extended_delegation(
 /// Public so out-of-process hosts can apply the same validation to a chain
 /// arriving over the wire before it reaches the merge, instead of reimplementing
 /// the definition of "append-only" and drifting from it.
+#[cfg_attr(verus, verus_spec(out =>
+    ensures
+        out == extends(canonical@, returned@),
+))]
 pub fn chain_extends(
     canonical: &[super::delegation::DelegationHop],
     returned: &[super::delegation::DelegationHop],
@@ -759,19 +523,44 @@ pub fn chain_extends(
     if returned.len() < canonical.len() {
         return false;
     }
-    canonical
-        .iter()
-        .zip(returned.iter())
-        .all(|(before, after)| {
-            before.subject_id == after.subject_id
-                && before.subject_type == after.subject_type
-                && before.audience == after.audience
-                && before.scopes_granted == after.scopes_granted
-                && before.strategy == after.strategy
-                && before.authorization_details == after.authorization_details
-                && before.ttl_seconds == after.ttl_seconds
-                && before.timestamp == after.timestamp
-        })
+    #[cfg_attr(verus, verus_spec(
+        invariant
+            canonical.len() <= returned.len(),
+            forall|i: int| 0 <= i < position ==> keeps_hop(#[trigger] canonical@[i], returned@[i]),
+    ))]
+    for position in 0..canonical.len() {
+        match (canonical.get(position), returned.get(position)) {
+            (Some(before), Some(after)) if is_same_hop(before, after) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a plugin left an immutable slot alone: it returned the same `Arc`, or
+/// never saw the slot. A slot it made up is tampering.
+pub(super) fn is_untouched<T>(canonical: Option<&Arc<T>>, returned: Option<&Arc<T>>) -> bool {
+    match (canonical, returned) {
+        (Some(canonical), Some(returned)) => Arc::ptr_eq(canonical, returned),
+        (None, Some(_)) => false,
+        (_, None) => true,
+    }
+}
+
+/// Whether two hops agree on everything but `from_cache`, which records how the
+/// token was obtained and not what it allows.
+pub(super) fn is_same_hop(
+    before: &super::delegation::DelegationHop,
+    after: &super::delegation::DelegationHop,
+) -> bool {
+    before.subject_id == after.subject_id
+        && before.subject_type == after.subject_type
+        && before.audience == after.audience
+        && before.scopes_granted == after.scopes_granted
+        && before.strategy == after.strategy
+        && before.authorization_details == after.authorization_details
+        && before.ttl_seconds == after.ttl_seconds
+        && before.timestamp == after.timestamp
 }
 
 /// Owned copy of extensions for plugin modification.

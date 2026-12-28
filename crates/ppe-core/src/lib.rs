@@ -36,6 +36,10 @@
 //! executor dispatches them in five phases, reading every scheduling decision
 //! from trusted config rather than from the plugin.
 
+// Verus attaches loop invariants to the loop itself, which needs an unstable
+// feature. Only its own pinned toolchain ever sets this cfg.
+#![cfg_attr(verus, feature(allocator_api, proc_macro_hygiene, sized_hierarchy))]
+
 #[cfg(all(feature = "crypto-rustcrypto", feature = "fips"))]
 compile_error!("select one Policy crypto backend: crypto-rustcrypto or fips");
 #[cfg(not(any(feature = "crypto-rustcrypto", feature = "fips")))]

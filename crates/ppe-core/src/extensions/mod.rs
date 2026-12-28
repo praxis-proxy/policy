@@ -48,6 +48,7 @@ pub mod routing;
 pub mod security;
 /// Mutability tiers and capability definitions.
 pub mod tiers;
+pub(crate) mod update;
 
 /// Prefix of capabilities only the framework grants, to the handlers it
 /// registers. A plugin entry or route override that names one is refused at
