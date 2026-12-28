@@ -5180,13 +5180,19 @@ impl PolicyEngine {
         snapshot.registry.entries_for_plugin(plugin_name)
     }
 
-    /// The handler a named entity runs at `hook_name`: the one installed for
-    /// the route it resolves to, or for its entity type when no route matches.
-    /// `None` when no policy is installed there.
+    /// The policy handler that a config visitor, such as APL, installed for a
+    /// named entity at `hook_name`: that of the route the entity resolves to, or
+    /// of its entity type when no route matches.
     ///
-    /// For a host that has to know what a later hook will run before it can
-    /// dispatch it, such as whether a response must be buffered first. It
+    /// For a host that has to know which policy a later hook will run before it
+    /// can dispatch it, such as whether a response must be buffered first. It
     /// resolves as a dispatch does, so a host need not layer the policy itself.
+    ///
+    /// `None` means that no policy handler is installed there, not that a
+    /// dispatch runs nothing. It does not report the plugins a dispatch runs
+    /// under `dispatch: hooks`, nor the `authentication`, `rate_limits`,
+    /// `revocation` and `credential_bind` steps. Ask
+    /// [`has_hooks_for`](Self::has_hooks_for) whether a dispatch can run anything.
     ///
     /// # Errors
     ///
