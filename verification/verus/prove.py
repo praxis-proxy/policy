@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
-"""Prove the contracts in `ppe-core`, `ppe-apl-core` and the dispatch checker with Verus.
+"""Prove the contracts in `ppe-core`, `ppe-apl-core`, `builtins` and the dispatch checker.
 
 First it checks that everything the proofs trust is listed, see `check_trusted.py`.
 
-The proofs of the two crates run on a copy. Verus's library cannot be a dependency here, because
-`regorus` pins another version of it and a workspace can hold only one. The copy
-holds only the crates behind `ppe-core`, which include `ppe-apl-core`, so it has
-room for the library.
+The proofs of the crates run on a copy. Verus's library cannot be a dependency here, because
+`regorus` pins another version of it and a workspace can hold only one. The copy holds only the
+crates with contracts and those behind them, without `regorus`, so it has room for the library.
 
 Exit codes: 0, every contract holds. 1, a contract is not proved, or something that the
 proofs trust is not listed. 2, Verus could not read the code, which says nothing about the
@@ -35,9 +34,18 @@ import check_trusted
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-# The crates with contracts. The first one builds on the others. Each has
+# The crates with contracts, and the features that the proofs need. Each has
 # `[package.metadata.verus]` in its manifest.
-PACKAGES = ("praxis-policy-core", "praxis-policy-apl-core")
+PACKAGES = {
+    "praxis-policy-core": (),
+    "praxis-policy-apl-core": (),
+    "praxis-policy-builtins": sorted(
+        set(check_trusted.CHOOSES_MODULES["crates/builtins/src/lib.rs"].values())
+    ),
+}
+# An optional dependency of the builtins that pins another version of the library. No proof is
+# about the one feature that needs it.
+CONFLICT = re.compile(r"^regorus = \{.*?^\] \}\n", re.M | re.S)
 # This one has a workspace and a lock file of its own, with the library in it.
 CHECKER = ("dispatch-checker", ROOT / "verification" / "dispatch-checker")
 LOCK = HERE / "verus.lock"
@@ -94,7 +102,7 @@ def make_copy(copy: Path, settings: dict[str, str]) -> None:
     ignore = shutil.ignore_patterns(".git", "target")
     shutil.copytree(ROOT, copy, ignore=ignore, copy_function=shutil.copy)
 
-    kept = crates_behind(copy, PACKAGES[0])
+    kept = list(dict.fromkeys(place for package in PACKAGES for place in crates_behind(copy, package)))
     members = "".join(f'  "{place}",\n' for place in kept)
     root = copy / "Cargo.toml"
     text = re.sub(
@@ -106,7 +114,7 @@ def make_copy(copy: Path, settings: dict[str, str]) -> None:
     version = next(p["version"] for p in tomllib.loads(LOCK.read_text())["package"] if p["name"] == "vstd")
     for place in kept:
         manifest = copy / place / "Cargo.toml"
-        text = manifest.read_text()
+        text = CONFLICT.sub("", manifest.read_text()).replace(', "dep:regorus"]', "]")
         if tomllib.loads(text)["package"]["name"] in PACKAGES:
             manifest.write_text(f"{text}\n[target.'cfg(verus)'.dependencies]\nvstd = \"={version}\"\n")
 
@@ -172,8 +180,9 @@ def verify(package: str, folder: Path, settings: dict[str, str], *options: str) 
         stderr=subprocess.DEVNULL,
         check=True,
     )
+    features = [f"--features={','.join(names)}"] if (names := PACKAGES.get(package)) else []
     done = subprocess.run(
-        ["cargo", "verus", "focus", "--locked", "-p", package, "--", "--output-json", *options],
+        ["cargo", "verus", "focus", "--locked", "-p", package, *features, "--", "--output-json", *options],
         cwd=folder,
         env=settings,
         stdout=subprocess.PIPE,

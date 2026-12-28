@@ -1,0 +1,12 @@
+Breaks: final(self).delegated
+
+--- a/crates/ppe-core/src/extensions/delegation.rs
++++ b/crates/ppe-core/src/extensions/delegation.rs
+@@ -140,7 +140,6 @@
+         // chain far past what allocation allows, but a wrapped depth reads as
+         // shallow and depth is what a `delegation.depth > N` rule tests.
+         self.depth = u32::try_from(self.chain.len()).unwrap_or(u32::MAX);
+-        self.delegated = true;
+     }
+ }
+ 

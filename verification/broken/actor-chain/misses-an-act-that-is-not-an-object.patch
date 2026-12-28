@@ -1,0 +1,13 @@
+Breaks: a_malformed_act_is_refused_at_any_level
+
+--- a/crates/builtins/src/actor_chain/plumbing.rs
++++ b/crates/builtins/src/actor_chain/plumbing.rs
+@@ -27,7 +27,7 @@
+         act is Some ==> *act->0 == act_claim(*claims)->0,
+ ))]
+ pub(super) fn act(claims: &ClaimMap) -> Option<&Value> {
+-    claims.get("act").filter(|act| !act.is_null())
++    claims.get("act").filter(|act| act.is_object())
+ }
+ 
+ /// The non-empty string `sub` of an `act` object.

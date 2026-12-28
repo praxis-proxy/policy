@@ -1,0 +1,14 @@
+Breaks: delegator@ == parties(origin@, actors_in(*outermost)->0)[chain.chain@.len() as int]
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -149,7 +149,8 @@
+             actors@.len() == 0,
+         decreases actors@.len(),
+     ))]
+-    while let Some(actor) = actors.pop() {
++    while !actors.is_empty() {
++        let actor = actors.remove(0);
+         chain.append_hop(hop(delegator, issued_at));
+         delegator = actor;
+     }

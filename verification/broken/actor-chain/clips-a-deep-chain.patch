@@ -1,0 +1,15 @@
+Breaks: result is Ok ==> texts(result->Ok_0@) == actors_in(*outermost)->0
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -181,8 +181,8 @@
+         };
+         actors.push(actor);
+         match earlier(act) {
+-            Some(earlier) => act = earlier,
+-            None => return Ok(actors),
++            Some(earlier) if actors.len() < 16 => act = earlier,
++            _ => return Ok(actors),
+         }
+     }
+ }

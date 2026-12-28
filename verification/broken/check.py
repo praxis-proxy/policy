@@ -54,6 +54,8 @@ UNPROVED = re.compile(
     re.M,
 )
 CHECKER, CHECKER_FOLDER = prove.CHECKER[0], prove.CHECKER[1].relative_to(ROOT)
+# The tests of the builtins need the features of the code they test.
+TEST_FEATURES = {"praxis-policy-builtins": ["--features=jwt,oauth-introspection"]}
 # Verus stops at the second broken rule of a function unless told to go on.
 MOST_ERRORS = ("--multiple-errors", "50")
 
@@ -143,7 +145,9 @@ class Worker:
     def check_test(self, copy: Path, name: str) -> str | None:
         output = ""
         for package, target in sorted(self.tests[name]):
-            done = self.cargo(copy, "test", "--locked", "-p", package, target, "--", name)
+            done = self.cargo(
+                copy, "test", "--locked", "-p", package, *TEST_FEATURES.get(package, []), target, "--", name
+            )
             results = [result for test, result in RESULT.findall(done.stdout) if test == name]
             if "FAILED" in results:
                 return None
@@ -154,7 +158,7 @@ class Worker:
         problems = check_trusted.check(copy)
         if not any(what.removeprefix("listing: ") in problem for problem in problems):
             return f"`check_trusted.py` reports {problems or 'nothing'}"
-        built = self.cargo(copy, "check", "--locked", "-q", "-p", prove.PACKAGES[0])
+        built = self.cargo(copy, "check", "--locked", "-q", "-p", next(iter(prove.PACKAGES)))
         return f"does not compile:\n{built.stderr[-1500:]}" if built.returncode else None
 
     def check_contract(self, copy: Path, files: list[str], clause: str) -> str | None:

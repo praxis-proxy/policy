@@ -1,0 +1,13 @@
+Breaks: the_client_and_workload_roles_refuse_act
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1311,7 +1311,7 @@
+                 },
+             },
+             TokenRole::Client | TokenRole::CallerWorkload
+-                if actor_chain::is_present(&token_data.claims) =>
++                if actor_chain::is_present(&token_data.claims) && key_binding.is_some() =>
+             {
+                 // Only a `user` token carries a delegation chain. Reading
+                 // `delegated = false` from a token that names an actor would

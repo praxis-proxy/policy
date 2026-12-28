@@ -386,6 +386,47 @@ class Unlisted(Project):
         self.write("plain.rs", "fn x() {\n    admit(request);\n}\n\n#[cfg(unix)]\nfn f() {}\n")
         self.assertEqual(self.problems(), [])
 
+    def test_a_module_with_contracts_may_not_be_left_out(self) -> None:
+        self.write("chain.rs", PROVED)
+        for declared, accepted in [
+            ("mod chain;", True),
+            ("#![allow(x)]\nmod chain;", True),
+            ("mod other;\n\n/// What it is.\npub(crate) mod chain;", True),
+            ("#[cfg(unix)]\nmod chain;", False),
+            ('#[cfg(feature = "chain")]\nmod chain;', False),
+            ("#[cfg(unix)]\n#[allow(dead_code)]\nmod chain;", False),
+            ("#[cfg(any(\n    unix,\n))]\nmod chain;", False),
+            ("#[cfg(unix)]\nmod wrap {\n    mod chain;\n}", False),
+            ("choose! {\nmod chain;\n}", False),
+            ("mod chain;\n\n#[cfg(unix)]\nmod chain {}", False),
+            ("// mod chain;", False),
+        ]:
+            with self.subTest(declared):
+                self.write("lib.rs", f"{declared}\n")
+                self.assertEqual(self.problems() == [], accepted)
+
+    def test_a_feature_may_choose_a_module_only_as_listed(self) -> None:
+        root, modules = next(iter(check_trusted.CHOOSES_MODULES.items()))
+        folder = Path(root).parent
+        self.write("chain.rs", PROVED)
+        (self.root / folder).mkdir(parents=True)
+        for name, feature in modules.items():
+            (self.root / folder / f"{name}.rs").write_text(PROVED)
+            gate, declared = f'#[cfg(feature = "{feature}")]', f"mod {name};"
+            for text, accepted in [
+                (f"{check_trusted.SYNTAX}\n{gate}\n{declared}", True),
+                (f'#[cfg(feature = "x")]\nmod x;\n\n{gate}\n{declared}', True),
+                (declared, False),
+                (f'#[cfg(feature = "x")]\n{declared}', False),
+                (f'#[cfg(feature = "x")]\n{gate}\n{declared}', False),
+                (f"{gate}\n#[allow(dead_code)]\n{declared}", False),
+                (f"#[cfg(unix)]\nmod wrap {{\n{gate}\n{declared}\n}}", False),
+            ]:
+                with self.subTest(text):
+                    (self.root / root).write_text(f"{text}\n")
+                    left_out = check_trusted.left_out(self.root, f"{folder}/{name}.rs")
+                    self.assertEqual(left_out is None, accepted)
+
     def test_no_shipped_file_may_bring_in_a_file_from_elsewhere(self) -> None:
         self.write("lib.rs", '#[path = "../extra/hidden.rs"]\nmod hidden;\n')
         self.assertIn("does not see", "".join(self.problems()))

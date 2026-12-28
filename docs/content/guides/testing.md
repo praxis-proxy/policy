@@ -374,10 +374,10 @@ binary under `fips-default.cnf` after building with an ordinary config.
 
 ## Proofs
 
-Some functions in `ppe-core` and `ppe-apl-core` have contracts, such as the ones
-that apply what a plugin returned, in `extensions::update`. Verus proves them for
-every input. [Safety invariants](../../dev/safety-invariants.md) says in plain
-language what is proved, and what is only tested.
+Some functions in `ppe-core`, `ppe-apl-core` and `builtins` have contracts, such
+as the ones that apply what a plugin returned, in `extensions::update`. Verus
+proves them for every input. [Safety invariants](../../dev/safety-invariants.md)
+says in plain language what is proved, and what is only tested.
 
 ```console
 make setup-verus                       # once; about 1 GB under target/

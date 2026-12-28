@@ -1,0 +1,13 @@
+Breaks: a_malformed_act_is_refused_at_any_level
+
+--- a/crates/builtins/src/actor_chain/plumbing.rs
++++ b/crates/builtins/src/actor_chain/plumbing.rs
+@@ -62,7 +62,7 @@
+         earlier is Some ==> levels(*earlier->0) < levels(*act),
+ ))]
+ pub(super) fn earlier(act: &Value) -> Option<&Value> {
+-    act.get("act").filter(|earlier| !earlier.is_null())
++    act.get("act").filter(|earlier| earlier.is_object())
+ }
+ 
+ /// The hop that records who delegated.

@@ -580,5 +580,10 @@ path = "benches/pdp_decision_cache.rs"
 harness = false
 required-features = ["cel"]
 
+# See `actor_chain` for what is proved. The proofs run on a copy without `opa`,
+# whose `regorus` pins another version of Verus's library.
+[package.metadata.verus]
+verify = true
+
 [lints]
 workspace = true

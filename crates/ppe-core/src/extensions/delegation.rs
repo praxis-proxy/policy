@@ -5,6 +5,8 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+#[cfg(verus)]
+use vstd::prelude::*;
 
 use super::authorization::AuthorizationDetail;
 use super::security::SubjectType;
@@ -123,6 +125,15 @@ pub struct DelegationExtension {
 
 impl DelegationExtension {
     /// Append a delegation hop (monotonic — cannot remove).
+    #[cfg_attr(verus, verus_spec(
+        ensures
+            final(self).chain@ == old(self).chain@.push(hop),
+            final(self).depth == if final(self).chain@.len() <= u32::MAX { final(self).chain@.len() as int } else { u32::MAX as int },
+            final(self).delegated,
+            final(self).origin_subject_id == old(self).origin_subject_id,
+            final(self).actor_subject_id == old(self).actor_subject_id,
+            final(self).age_seconds == old(self).age_seconds,
+    ))]
     pub fn append_hop(&mut self, hop: DelegationHop) {
         self.chain.push(hop);
         // Saturating rather than wrapping: overflowing a u32 here would need a

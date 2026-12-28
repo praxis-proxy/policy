@@ -1,0 +1,13 @@
+Breaks: ==> names(result->Ok_0->0, parties(origin->0@, actors_in(act_claim(*claims)->0)->0))
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -153,7 +153,7 @@
+         chain.append_hop(hop(delegator, issued_at));
+         delegator = actor;
+     }
+-    chain.actor_subject_id = Some(delegator.to_owned());
++    chain.actor_subject_id = Some(origin.to_owned());
+     Ok(Some(chain))
+ }
+ 

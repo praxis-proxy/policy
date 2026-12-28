@@ -1,0 +1,18 @@
+Breaks: a_malformed_act_claim_denies_instead_of_passing_as_direct
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1291,12 +1291,7 @@
+                         // delegation of the subject it resolves, so a token without
+                         // `act` clears a chain an earlier resolver left behind.
+                         Ok(chain) => updated.delegation = chain,
+-                        Err(e) => {
+-                            return PluginResult::deny(PluginViolation::new(
+-                                "auth.mapping_failed",
+-                                e.reason(),
+-                            ));
+-                        },
++                        Err(_) => updated.delegation = None,
+                     }
+                     updated.subject = Some(s);
+                 },

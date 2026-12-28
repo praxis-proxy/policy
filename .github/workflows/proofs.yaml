@@ -3,8 +3,8 @@
 
 name: Proofs
 
-# Checks what the proofs trust, and proves the contracts in `ppe-core`, `ppe-apl-core` and the
-# dispatch checker with Verus. See verification/README.md.
+# Checks what the proofs trust, and proves the contracts in `ppe-core`, `ppe-apl-core`,
+# `builtins` and the dispatch checker with Verus. See verification/README.md.
 #
 # A report, not a gate: keep this job out of the required status checks. Verus
 # reads only part of Rust, so a correct change can stop it. The job prints a line
@@ -19,7 +19,8 @@ on:
     paths:
       - "crates/ppe-core/**"
       - "crates/ppe-apl-core/**"
-      # Both build on this one.
+      - "crates/builtins/**"
+      # These build on this one.
       - "crates/ppe-orchestration/**"
       # The claims name tests in this one.
       - "crates/ppe-apl-runtime/**"

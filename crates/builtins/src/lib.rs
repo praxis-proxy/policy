@@ -38,6 +38,10 @@
 //! | `valkey` | `session::valkey` |
 //! | `secrets-vault` | `secrets::vault` |
 
+// Verus attaches loop invariants to the loop itself, which needs an unstable
+// feature. Only its own pinned toolchain ever sets this cfg.
+#![cfg_attr(verus, feature(proc_macro_hygiene))]
+
 // Each group is gated on a private marker feature that every extension in it
 // implies, rather than on an `any(feature = ...)` list. `unexpected_cfgs`
 // catches a `cfg` naming a feature that does not exist, but not an alternative

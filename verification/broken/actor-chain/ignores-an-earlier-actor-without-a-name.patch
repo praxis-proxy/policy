@@ -1,0 +1,17 @@
+Breaks: result is Ok <==> actors_in(*outermost) is Some
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -177,7 +177,11 @@
+     ))]
+     loop {
+         let Some(actor) = subject(act) else {
+-            return Err(unnamed(act));
++            return if actors.is_empty() {
++                Err(unnamed(act))
++            } else {
++                Ok(actors)
++            };
+         };
+         actors.push(actor);
+         match earlier(act) {

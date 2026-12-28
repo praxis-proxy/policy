@@ -1,0 +1,13 @@
+Breaks: ==> #[trigger] chain.chain@[i].subject_id@ == parties(origin@, actors_in(*outermost)->0)[i]
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -150,7 +150,7 @@
+         decreases actors@.len(),
+     ))]
+     while let Some(actor) = actors.pop() {
+-        chain.append_hop(hop(delegator, issued_at));
++        chain.append_hop(hop(actor, issued_at));
+         delegator = actor;
+     }
+     chain.actor_subject_id = Some(delegator.to_owned());

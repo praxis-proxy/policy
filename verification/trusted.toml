@@ -332,3 +332,45 @@ statement = "The derived traits of `SecretHeaderProvenance` are not looked into.
 file = "crates/ppe-core/src/extensions/http.rs"
 matches = ["pub struct SecretHeaderProvenance"]
 test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_http_slot_keeps_every_field"
+
+[trusted.act-claim]
+statement = "`act` returns the `act` claim of a token, or nothing if it is absent or a JSON null."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn act("]
+test = "crates/builtins/src/actor_chain.rs#fn a_null_act_names_no_actor"
+
+[trusted.act-subject]
+statement = "`subject` returns the `sub` of an `act` if it is a non-empty string, and nothing otherwise."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn subject("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-earlier]
+statement = "`earlier` returns the `act` inside an `act`, or nothing if it is absent or a JSON null. It is nested less deeply than the one around it."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn earlier("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-refusal]
+statement = "`unnamed` only chooses the reason for a refusal. Nothing is assumed about which one."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn unnamed("]
+test = "crates/builtins/src/actor_chain.rs#fn a_malformed_act_is_refused_at_any_level"
+
+[trusted.act-hop]
+statement = "`hop` makes a hop whose subject is the party that delegated."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn hop("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-times]
+statement = "`issued_at` and `age_seconds` always return. Nothing is assumed about the times."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn issued_at(", "fn age_seconds("]
+test = "crates/builtins/src/actor_chain.rs#fn a_missing_or_future_iat_gives_age_zero"
+
+[trusted.derived-actor-chain-error-code]
+statement = "The derived traits of `ActorChainError` are not looked into."
+file = "crates/builtins/src/actor_chain.rs"
+matches = ["enum ActorChainError"]
+test = "crates/builtins/src/actor_chain.rs#fn a_malformed_act_is_refused_at_any_level"

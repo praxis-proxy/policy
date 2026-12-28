@@ -61,6 +61,11 @@ TRUSTED_CALL = re.compile(r"\b(?:assume|admit)\w*\s*!?\s*[(\[]|\buse\b[^;]*\b(?:
 MACRO_RULES = re.compile(r"\bmacro_rules!")
 # A file that Verus reads has at least one of these.
 READ_BY_VERUS = re.compile(r"\bverus|#!?\[[^\]]*\bverifier\s*(?:::|\()|\bvstd\b")
+# A crate root that chooses modules by Cargo feature, with the features that the
+# proofs turn on and the modules with contracts behind them. Verus does not read
+# the rest of such a file.
+CHOOSES_MODULES = {"crates/builtins/src/lib.rs": {"actor_chain": "_actor_chain"}}
+SYNTAX = "#![cfg_attr(verus, feature(proc_macro_hygiene))]"
 # Verus must read the code that ships, so a file that it reads may differ between
 # builds only in these ways.
 CONDITION = re.compile(r"\bcfg\w*!?\s*[(\[{]")
@@ -173,6 +178,8 @@ def is_read(path: Path) -> bool:
     if path.suffix != ".rs":
         return False
     text = path.read_text()
+    if path.as_posix().endswith(tuple(CHOOSES_MODULES)):
+        text = text.replace(SYNTAX, "", 1)
     lines, tests = text.split("\n"), test_lines(text)
     return bool(
         READ_BY_VERUS.search(
@@ -336,6 +343,47 @@ def suspect_lines(path: Path) -> dict[int, str]:
     return shadows | hidden_lines(code) | believed
 
 
+def is_always_built(parent: Path, name: str, feature: str | None) -> bool:
+    """Whether this file declares the module once, and only behind this feature if one is given."""
+    code = strip_comments(parent.read_text())
+    if len(re.findall(rf"\bmod\s+{name}\b", code_only(code))) != 1:
+        return False
+    declared = re.search(rf"^(?:pub(?:\([^)]*\))? )?mod {name};", code, re.M)
+    if not declared:
+        return False
+    before = code[: declared.start()].rstrip()
+    if feature:
+        gate = f'#[cfg(feature = "{feature}")]'
+        if not before.endswith(gate):
+            return False
+        before = before.removesuffix(gate).rstrip()
+    # Anything else that applies to the module would stand here, or around it.
+    plain = not before or before[-1] in ";}" or before.split("\n")[-1].startswith("#![")
+    outside = code_only(before)
+    return plain and all(outside.count(left) == outside.count(right) for left, right in ("()", "[]", "{}"))
+
+
+def left_out(root: Path, file: str) -> str | None:
+    """Return the file that may leave this one out of the proofs, if there is one."""
+    path, _ = resolve(root, file)
+    while path.stem != "lib":
+        name, folder = (
+            (path.parent.name, path.parent.parent) if path.stem == "mod" else (path.stem, path.parent)
+        )
+        parents = (folder / "lib.rs", folder / "mod.rs", folder.with_suffix(".rs"))
+        parent = next((place for place in parents if place.is_file() and place != path), None)
+        if not parent:
+            return None
+        place = next((root for root in CHOOSES_MODULES if parent.as_posix().endswith(root)), None)
+        # A file that Verus reads may not depend on the build at all, which is checked elsewhere.
+        if (place or not is_read(parent)) and not is_always_built(
+            parent, name, CHOOSES_MODULES.get(place, {}).get(name)
+        ):
+            return f"{parent.name}, which declares `{name}`"
+        path = parent
+    return None
+
+
 def trusted_blocks(path: Path) -> dict[int, str]:
     """Return each run of non-blank lines that has a suspect line, by its first line."""
     text = path.read_text()
@@ -363,6 +411,8 @@ def check_unlisted(root: Path, listing: dict) -> list[str]:
             changing |= {name: file for name in changing_methods(code) if name in READS}
             if is_read(path):
                 proof_files.add(file)
+                if parent := left_out(root, file):
+                    problems.append(f"{file}: a build may leave this file out, see {parent}")
                 logged += [
                     (file, line_of(code, position), call[2])
                     for position, value in log_values(code)

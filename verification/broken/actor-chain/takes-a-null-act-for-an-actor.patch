@@ -1,0 +1,13 @@
+Breaks: a_null_act_names_no_actor
+
+--- a/crates/builtins/src/actor_chain/plumbing.rs
++++ b/crates/builtins/src/actor_chain/plumbing.rs
+@@ -27,7 +27,7 @@
+         act is Some ==> *act->0 == act_claim(*claims)->0,
+ ))]
+ pub(super) fn act(claims: &ClaimMap) -> Option<&Value> {
+-    claims.get("act").filter(|act| !act.is_null())
++    claims.get("act")
+ }
+ 
+ /// The non-empty string `sub` of an `act` object.

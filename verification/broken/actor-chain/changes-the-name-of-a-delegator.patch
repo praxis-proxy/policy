@@ -1,0 +1,13 @@
+Breaks: nested_act_reads_oldest_delegator_first
+
+--- a/crates/builtins/src/actor_chain/plumbing.rs
++++ b/crates/builtins/src/actor_chain/plumbing.rs
+@@ -73,7 +73,7 @@
+ ))]
+ pub(super) fn hop(delegator: &str, timestamp: DateTime<Utc>) -> DelegationHop {
+     DelegationHop {
+-        subject_id: delegator.to_owned(),
++        subject_id: delegator.to_uppercase(),
+         timestamp,
+         ..DelegationHop::default()
+     }

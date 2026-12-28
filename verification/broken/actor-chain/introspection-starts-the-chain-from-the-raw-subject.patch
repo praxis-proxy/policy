@@ -1,0 +1,13 @@
+Breaks: the_chain_starts_from_the_mapped_subject_id
+
+--- a/crates/builtins/src/plugins/oauth_introspection/resolver.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/resolver.rs
+@@ -283,7 +283,7 @@
+                     // one, and clear any chain an earlier resolver left.
+                     match actor_chain::read(
+                         &answer.claims,
+-                        subject.id.as_deref(),
++                        answer.claims.get("sub").and_then(serde_json::Value::as_str),
+                         chrono::Utc::now(),
+                     ) {
+                         Ok(chain) => updated.delegation = chain,

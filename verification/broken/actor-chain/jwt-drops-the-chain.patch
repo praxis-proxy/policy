@@ -1,0 +1,13 @@
+Breaks: a_nested_act_claim_fills_the_delegation_chain
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1290,7 +1290,7 @@
+                         // The slot is replaced, not merged: this resolver owns the
+                         // delegation of the subject it resolves, so a token without
+                         // `act` clears a chain an earlier resolver left behind.
+-                        Ok(chain) => updated.delegation = chain,
++                        Ok(_) => updated.delegation = None,
+                         Err(e) => {
+                             return PluginResult::deny(PluginViolation::new(
+                                 "auth.mapping_failed",

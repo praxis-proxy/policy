@@ -696,6 +696,33 @@ Limits: The verdict is only as good as the recording. The
 holds and what it does not compare. A host that wants this checked records its
 own calls.
 
+### How PPE reads an identity
+
+**I49. A delegated token never passes as direct.** (actor-chain) When the JWT or
+the introspection resolver accepts a user's token that has an `act` claim, it
+records every actor that the claim names, in order, and a depth that counts them
+all. It refuses the request if one of them has no name, or if the token gives no
+subject to start the chain. PPE keeps a chain only for the user, so it refuses a
+client's or a workload's token that has an `act` claim, rather than ignore the
+claim.
+Proved: `fn read` in `crates/builtins/src/actor_chain.rs`.
+Tests: `a_nested_act_claim_fills_the_delegation_chain`,
+`a_malformed_act_claim_denies_instead_of_passing_as_direct` and
+`the_client_and_workload_roles_refuse_act` in
+`crates/builtins/tests/jwt/jwt_e2e.rs`;
+`an_act_claim_in_the_answer_becomes_the_delegation_chain`,
+`a_malformed_act_in_the_answer_denies` and
+`an_answer_carrying_act_denies_a_client_and_a_workload` in
+`crates/builtins/src/plugins/oauth_introspection/resolver.rs`.
+Limits: The proof is about the function that reads the claim. How it finds the
+parts of the claim in the JSON, and what the two resolvers do with the result,
+is tested, not proved. The times of the chain are not covered. A JSON `null`
+counts as no claim. Only the `sub` of an actor is recorded, so actors of two
+issuers with the same `sub` look like one. If a later resolver accepts another
+credential for the user, such as an API key, its chain replaces this one, also
+when it has none. Only these two resolvers look for the claim. The issuer
+decides what the claim says, and can leave actors out.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

@@ -39,6 +39,9 @@ code, in `crates/`.
   test against the real code. Code that only one of the two builds compiles
   cannot be listed: rewrite it, or move it to a file that Verus does not read.
   The same check fails if a claim names a file, test or contract that is gone.
+  In `builtins`, a module with contracts also needs an entry in
+  `CHOOSES_MODULES` in `verus/check_trusted.py`, so that the proofs turn on the
+  Cargo feature that builds it.
 
 ## When you change a contract or a claim
 
