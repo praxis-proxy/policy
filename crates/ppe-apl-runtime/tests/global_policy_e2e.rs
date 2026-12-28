@@ -174,6 +174,62 @@ async fn no_route_lifts_a_denial_of_the_global_policy() {
     }
 }
 
+/// Every layer denies the callers of the layers before it as well as its own, so
+/// the reason names the first layer that ran for each caller.
+#[tokio::test]
+async fn the_layers_of_a_policy_run_from_general_to_specific() {
+    for (entity, selectors, hooks) in ENTITIES {
+        for (hook, phase) in hooks.into_iter().zip(["pre_invocation", "post_invocation"]) {
+            let layer = |callers: &[&str], reason: &str| {
+                let steps: Vec<String> = callers
+                    .iter()
+                    .map(|caller| format!("\"subject.id == '{caller}': deny('{reason}')\""))
+                    .collect();
+                format!("authorization: {{ {phase}: [{}] }}", steps.join(", "))
+            };
+            let yaml = format!(
+                "engine_settings: {{ dispatch: policy }}
+global:
+  {}
+  defaults:
+    {entity}:
+      {}
+groups:
+  first:
+    {}
+  second:
+    {}
+routes:
+  - {entity}: {}
+    groups: [first, second]
+    {}
+",
+                layer(&["a"], "global"),
+                layer(&["a", "b"], "default"),
+                layer(&["a", "b", "c"], "first group"),
+                layer(&["a", "b", "c", "d"], "second group"),
+                selectors.first().expect("a selector"),
+                layer(&["a", "b", "c", "d", "e"], "route"),
+            );
+            let engine = Arc::new(PolicyEngine::default());
+            register_apl(&engine, AplOptions::in_process());
+            engine.load_config_yaml(&yaml).expect("it loads");
+            engine.initialize().await.expect("it starts");
+            for (caller, reason) in [
+                ("a", Some("global")),
+                ("b", Some("default")),
+                ("c", Some("first group")),
+                ("d", Some("second group")),
+                ("e", Some("route")),
+                ("f", None),
+            ] {
+                let denied = denied_for(&engine, entity, hook, None, caller).await;
+                assert_eq!(denied.as_deref(), reason, "{caller} at {hook}\n{yaml}");
+            }
+        }
+    }
+}
+
 /// `replace_inherited` drops steps that a route inherits in the block it stands
 /// in, not the `authorization:` steps.
 #[tokio::test]

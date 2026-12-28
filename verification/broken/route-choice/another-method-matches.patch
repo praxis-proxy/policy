@@ -1,0 +1,13 @@
+Breaks: an_http_route_fits_the_requests_it_describes
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -94,7 +94,7 @@
+ /// score, so the narrower of two routes on one path wins whichever order they
+ /// are declared in.
+ fn http_fit(selector: &HttpSelector, path: &str, method: Option<&str>) -> Option<Fit> {
+-    if !path.starts_with('/') || !http_method_matches(selector.method(), method) {
++    if !path.starts_with('/') || (method.is_none() && !http_method_matches(selector.method(), method)) {
+         return None;
+     }
+     let selector_fit = if let Some(prefix) = selector.path_prefix() {

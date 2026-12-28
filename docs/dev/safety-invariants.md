@@ -665,6 +665,60 @@ who the caller is. Its `args:` and `result:` rules run first and can change
 what those plugins see. An entity that the application installed a handler of
 its own for is not covered.
 
+### Which policy applies
+
+**I50. The closest route decides.** (route-choice) When several routes match a
+request, the policy of the one that describes it most closely applies. For an
+HTTP request, an exact path comes before a prefix, and a longer prefix before a
+shorter one. For a tool, resource, prompt or model, a full name comes before a
+list, a list before a pattern, and a pattern before `*`. After that comes a
+route for the request's scope, then one that accepts fewer methods, then one
+with more header conditions, then one with more exact ones. The first declared
+route wins a tie.
+Proved: `fn choose` in `crates/ppe-core/src/config/route_choice.rs`.
+Tests: `the_longer_prefix_wins_in_either_declaration_order` and
+`a_method_narrowed_route_wins_its_methods_in_either_declaration_order` in
+`crates/ppe-apl-runtime/tests/http_route_e2e.rs`;
+`header_matchers_filter_and_order_http_routes` in
+`crates/ppe-core/src/config.rs`;
+`a_scoped_list_route_does_not_outrank_an_unscoped_exact_route` and
+`a_scoped_exact_route_replaces_the_unscoped_one_in_its_scope` in
+`crates/ppe-apl-runtime/src/visitor.rs`.
+Limits: The proof is about the choice between the routes that match. Whether a
+route matches, and that its policy is the one that runs, is tested, not proved.
+The order is proved on 64-bit machines, for up to 50 methods and for prefixes
+shorter than 4 GiB. Two patterns count as equally close, however long they are.
+The engine chooses again at each hook, so a host that passes other headers can
+put one request under two routes. An HTTP request without a path matches no
+route. An entity that the application installed a handler of its own for is not
+covered.
+
+**I51. A more specific layer drops only what it may.** (policy-layers) The
+policy layers of a route stack in this order: `global`, the default for its
+entity type, its groups, and the route itself. A layer never removes, changes or
+moves an earlier layer's `authorization:` steps, so those of `global` always
+come first. Its `args:` and `result:` rules replace earlier ones only for the
+same field. In `authentication:`, `rate_limits:`, `revocation:` and
+`credential_bind:`, a layer drops the earlier steps only if it says
+`replace_inherited: true`.
+Proved: `fn apply_layer` in `crates/ppe-apl-core/src/rules/layering.rs`,
+`fn in_force` in `crates/ppe-core/src/config/layers.rs`.
+Tests: `the_layers_of_a_policy_run_from_general_to_specific` and
+`a_route_that_replaces_inherited_steps_keeps_the_policy_of_global` in
+`crates/ppe-apl-runtime/tests/global_policy_e2e.rs`;
+`rate_limits_stack_global_then_default_then_group_then_route` and
+`resolve_identity_bundle_replace_inherited_drops_the_layers_before_it` in
+`crates/ppe-core/src/config.rs`.
+Limits: The proof is about stacking the layers. That each one is found and
+stacked in this order is tested. The steps stay, but a later layer can change
+what they do, as the limits of I46 say: its `plugins:` entry also applies to the
+plugins that they run. An entity that the application installed a handler of its
+own for is not covered. An `args:` or `result:` rule of a route can be weaker
+than the one of a default or a group that it replaces. A request that matches no
+route gets `global` and the default for its entity type, but an HTTP request
+gets no `authorization:` or `authentication:` from that default. `assertions:`
+are not covered.
+
 ### What a host must do
 
 **I47. A decision sees the labels saved before it.** (session-freshness) With

@@ -1,0 +1,13 @@
+Breaks: in_range(routes@, query) ==> choice(routes@.take(next as int), query, at)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -166,7 +166,7 @@
+         };
+         let specificity = specificity(fit);
+         let wins = match &best {
+-            Some((standing, _)) => specificity.outranks(*standing),
++            Some((standing, _)) => standing.outranks(specificity),
+             None => true,
+         };
+         #[cfg(verus)]

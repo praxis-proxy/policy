@@ -1,0 +1,19 @@
+Breaks: result == self.above(other)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -111,11 +111,11 @@
+             result == self.above(other),
+     ))]
+     fn outranks(self, other: Self) -> bool {
++        if self.header_count != other.header_count {
++            return self.header_count > other.header_count;
++        }
+         if self.existing != other.existing {
+             return self.existing > other.existing;
+-        }
+-        if self.header_count != other.header_count {
+-            return self.header_count > other.header_count;
+         }
+         self.exact_header_count > other.exact_header_count
+     }

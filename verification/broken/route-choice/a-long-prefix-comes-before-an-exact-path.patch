@@ -1,0 +1,13 @@
+Breaks: result == proofs::selector_points(selector)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -41,7 +41,7 @@
+ /// longer one wins. The per-character weight sits above the scope and `method:`
+ /// bonuses so prefix length decides before any tiebreaker does.
+ #[cfg_attr(verus, verus_verify)]
+-pub(super) const SPECIFICITY_EXACT_PATH: usize = usize::MAX / 2;
++pub(super) const SPECIFICITY_EXACT_PATH: usize = 100_000;
+ #[cfg_attr(verus, verus_verify)]
+ pub(super) const SPECIFICITY_PATH_PREFIX_STEP: usize = 1000;
+ 

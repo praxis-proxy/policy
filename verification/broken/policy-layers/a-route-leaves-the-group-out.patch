@@ -1,0 +1,13 @@
+Breaks: the_layers_of_a_policy_run_from_general_to_specific
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1397,7 +1397,7 @@
+             if let Some(layer) = state.default_layers.get(entity_type).cloned() {
+                 effective.apply_layer(layer);
+             }
+-            for bundle in &bundles {
++            for bundle in bundles.iter().take(1) {
+                 if let Some(layer) = state.tag_layers.get(bundle).cloned() {
+                     // A group is compiled before any route joins it, and its
+                     // field paths are valid or not only against the joining

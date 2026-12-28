@@ -1,0 +1,13 @@
+Breaks: result == self.above(other)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -117,7 +117,7 @@
+         if self.header_count != other.header_count {
+             return self.header_count > other.header_count;
+         }
+-        self.exact_header_count > other.exact_header_count
++        false
+     }
+ }
+ 

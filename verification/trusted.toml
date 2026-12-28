@@ -374,3 +374,39 @@ statement = "The derived traits of `ActorChainError` are not looked into."
 file = "crates/builtins/src/actor_chain.rs"
 matches = ["enum ActorChainError"]
 test = "crates/builtins/src/actor_chain.rs#fn a_malformed_act_is_refused_at_any_level"
+
+[trusted.route-fit]
+statement = "`fit` says whether a route matches a request, how closely, and under which name. It says the same about the same route and request every time. A request matched by its path fits only path selectors, and any other request only names."
+file = "crates/ppe-core/src/config/route_choice/plumbing.rs"
+matches = ["fn fit("]
+test = "crates/ppe-core/src/config/route_choice.rs#fn a_named_route_fits_the_names_it_covers"
+
+[trusted.derived-route-choice-code]
+statement = "The derived traits of `SelectorFit`, `Fit` and `RouteSpecificity` are not looked into."
+file = "crates/ppe-core/src/config/route_choice.rs"
+matches = ["enum SelectorFit", "struct Fit", "struct RouteSpecificity"]
+test = "crates/ppe-core/src/config/route_choice.rs#fn an_http_route_fits_the_requests_it_describes"
+
+[trusted.route-shapes]
+statement = "Verus sees the fields of a matched route: the route and the name. A route and a request are opaque to it, and this entry assumes nothing about them."
+file = "crates/ppe-core/src/config/route_choice/trusted.rs"
+matches = ["struct ExRouteEntry(", "struct ExRouteQuery<", "struct ExMatchedRoute<"]
+test = "crates/ppe-core/src/config/route_choice.rs#fn an_http_route_fits_the_requests_it_describes"
+
+[trusted.redefined-fields]
+statement = "`drop_redefined` removes the rules for fields that the newer layer has a rule for. It keeps the others in their order."
+file = "crates/ppe-apl-core/src/rules/layering/plumbing.rs"
+matches = ["fn drop_redefined("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_args_more_specific_wins_on_field_collision"
+
+[trusted.layered-overrides]
+statement = "`add_overrides` adds the overrides of the newer layer, which win for the same plugin."
+file = "crates/ppe-apl-core/src/rules/layering/plumbing.rs"
+matches = ["fn add_overrides("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_plugin_overrides_more_specific_wins"
+
+[trusted.policy-shapes]
+statement = "Verus sees the fields of a compiled policy and of a field rule as declared. Steps, pipelines, plugin overrides and denial responses are opaque to it, and this entry assumes nothing about them."
+file = "crates/ppe-apl-core/src/rules/layering/trusted.rs"
+matches = ["struct ExDenyResponse(", "struct ExEffect(", "struct ExPipeline(", "struct ExPluginOverride(", "struct ExCompiledRoute(", "struct ExFieldRule("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_appends_both_step_lists_in_evaluation_order"

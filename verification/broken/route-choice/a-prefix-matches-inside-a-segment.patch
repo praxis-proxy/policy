@@ -1,0 +1,13 @@
+Breaks: an_http_route_fits_the_requests_it_describes
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -3783,7 +3783,7 @@
+     if trimmed.is_empty() || path == trimmed {
+         return true;
+     }
+-    path.starts_with(trimmed) && path.as_bytes().get(trimmed.len()) == Some(&b'/')
++    path.starts_with(trimmed) && path.len() > trimmed.len()
+ }
+ 
+ /// A path with one trailing slash dropped, which is what makes `/api` and

@@ -1,0 +1,15 @@
+Breaks: final(self).result@ == layered(old(self).result@, more_specific.result@)
+
+--- a/crates/ppe-apl-core/src/rules/layering.rs
++++ b/crates/ppe-apl-core/src/rules/layering.rs
+@@ -67,7 +67,9 @@
+         // the rules it redefines, then push its own.
+         plumbing::drop_redefined(&mut self.args, &newer.args);
+         self.args.append(&mut newer.args);
+-        plumbing::drop_redefined(&mut self.result, &newer.result);
++        if !newer.result.is_empty() {
++            self.result.clear();
++        }
+         self.result.append(&mut newer.result);
+ 
+         plumbing::add_overrides(&mut self.plugin_overrides, newer.plugin_overrides);

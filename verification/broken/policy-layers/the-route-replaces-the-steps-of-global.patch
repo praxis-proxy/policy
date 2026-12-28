@@ -1,0 +1,14 @@
+Breaks: final(self).pre_invocation@ == old(self).pre_invocation@ + more_specific.pre_invocation@
+
+--- a/crates/ppe-apl-core/src/rules/layering.rs
++++ b/crates/ppe-apl-core/src/rules/layering.rs
+@@ -60,6 +60,9 @@
+         let mut newer = more_specific;
+         // pre/post-invocation: the newer steps append AFTER self.
+         // Order of accumulated calls = order of evaluation.
++        if !newer.pre_invocation.is_empty() {
++            self.pre_invocation.clear();
++        }
+         self.pre_invocation.append(&mut newer.pre_invocation);
+         self.post_invocation.append(&mut newer.post_invocation);
+ 

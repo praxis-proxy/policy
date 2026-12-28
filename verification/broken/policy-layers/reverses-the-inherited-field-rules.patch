@@ -1,0 +1,12 @@
+Breaks: apply_layer_args_more_specific_wins_on_field_collision
+
+--- a/crates/ppe-apl-core/src/rules/layering/plumbing.rs
++++ b/crates/ppe-apl-core/src/rules/layering/plumbing.rs
+@@ -28,6 +28,7 @@
+ pub(super) fn drop_redefined(rules: &mut Vec<FieldRule>, newer: &[FieldRule]) {
+     let redefined: HashSet<&str> = newer.iter().map(|rule| rule.field.as_str()).collect();
+     rules.retain(|rule| !redefined.contains(rule.field.as_str()));
++    rules.reverse();
+ }
+ 
+ /// Add the overrides of a more specific layer, which win for the same plugin.

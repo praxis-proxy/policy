@@ -1,0 +1,21 @@
+Breaks: the_layers_of_a_policy_run_from_general_to_specific
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1388,13 +1388,13 @@
+             // by field; the resulting CompiledRoute represents the route's
+             // effective policy in evaluation order.
+             let mut effective = CompiledRoute::new(&route_key);
++            if let Some(layer) = state.default_layers.get(entity_type).cloned() {
++                effective.apply_layer(layer);
++            }
+             if let Some(layer) = state.global_layer.clone() {
+                 let source = format!("global (inherited by route '{route_key}')");
+                 reject_unknown_field_paths(entity_type, &source, &layer)?;
+                 reject_writes_to_read_only_fields(entity_type, &source, &layer)?;
+-                effective.apply_layer(layer);
+-            }
+-            if let Some(layer) = state.default_layers.get(entity_type).cloned() {
+                 effective.apply_layer(layer);
+             }
+             for bundle in &bundles {
