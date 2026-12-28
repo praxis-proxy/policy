@@ -1,0 +1,14 @@
+Breaks: final(self).is_sound()
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -122,9 +122,6 @@
+             }
+         }
+         let expires_at_ms = now.saturating_add(lifetime_ms);
+-        if expires_at_ms < self.soonest_expiry_ms {
+-            self.soonest_expiry_ms = expires_at_ms;
+-        }
+         self.entries.insert(
+             key,
+             Entry {

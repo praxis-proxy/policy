@@ -4,12 +4,13 @@
 //! Reusing a directory's answers, and the things that must not be reused.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use praxis_policy_builtins::plugins::identity_api_key::{
     CacheConfig, CachingDirectory, DirectoryError, HttpDirectory, HttpDirectoryConfig,
-    KeyDirectory as _, PresentedKey,
+    KeyDirectory, KeyRecord, PresentedKey,
 };
-use praxis_policy_core::host::InitExtensions;
+use praxis_policy_core::host::{HostServices, InitExtensions};
 use praxis_policy_core::http_testing::{FakeTransport, granting};
 
 const URL: &str = "https://maas-api.example/internal/v1/api-keys/validate";
@@ -130,6 +131,65 @@ async fn an_entry_stops_being_reused_once_it_expires() {
         2,
         "past the TTL the directory is asked again"
     );
+}
+
+/// A refusal has its own window, which the longer one for records does not
+/// stretch.
+#[tokio::test]
+async fn a_refusal_outlives_only_its_own_shorter_ttl() {
+    let (services, transport) = serving(200, MISS);
+    let directory = cached("ttl_secs: 60\nnegative_ttl_secs: 1");
+
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    assert_eq!(transport.call_count(), 1, "the refusal was reused");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    assert_eq!(transport.call_count(), 2, "past its TTL it is not");
+}
+
+/// The window opens when the directory is asked: a revocation can land right
+/// after it read the record, however late its answer arrives.
+#[tokio::test]
+async fn the_ttl_counts_from_when_the_directory_was_asked() {
+    let slow = Arc::new(SlowDirectory::default());
+    let config: CacheConfig = serde_yaml::from_str("ttl_secs: 1").expect("the config parses");
+    let directory = CachingDirectory::new(slow.clone(), config).expect("the cache builds");
+    let (services, _transport) = serving(200, VALID);
+
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+
+    assert_eq!(
+        slow.calls.load(Ordering::SeqCst),
+        2,
+        "an answer slower than the TTL is already too old to reuse"
+    );
+}
+
+/// Accepts every credential, after longer than the shortest TTL.
+#[derive(Debug, Default)]
+struct SlowDirectory {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl KeyDirectory for SlowDirectory {
+    async fn lookup(
+        &self,
+        _presented: &PresentedKey,
+        _services: &dyn HostServices,
+    ) -> Result<Option<KeyRecord>, DirectoryError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        Ok(Some(KeyRecord::default()))
+    }
+
+    fn kind(&self) -> &'static str {
+        "slow"
+    }
 }
 
 /// Different credentials are different entries. A cache that collapsed them

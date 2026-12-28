@@ -64,7 +64,7 @@ READ_BY_VERUS = re.compile(r"\bverus|#!?\[[^\]]*\bverifier\s*(?:::|\()|\bvstd\b"
 # A crate root that chooses modules by Cargo feature, with the features that the
 # proofs turn on and the modules with contracts behind them. Verus does not read
 # the rest of such a file.
-CHOOSES_MODULES = {"crates/builtins/src/lib.rs": {"actor_chain": "_actor_chain"}}
+CHOOSES_MODULES = {"crates/builtins/src/lib.rs": {"actor_chain": "_actor_chain", "shelf": "_shelf"}}
 SYNTAX = "#![cfg_attr(verus, feature(proc_macro_hygiene))]"
 # Verus must read the code that ships, so a file that it reads may differ between
 # builds only in these ways.

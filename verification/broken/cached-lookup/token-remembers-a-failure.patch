@@ -1,0 +1,13 @@
+Breaks: a_directory_failure_is_never_cached
+
+--- a/crates/builtins/src/token_lookup/cache.rs
++++ b/crates/builtins/src/token_lookup/cache.rs
+@@ -235,7 +235,7 @@
+         let asked = Utc::now();
+         // A failure is returned without being remembered: asking again is the
+         // behaviour an operator recovering a directory needs.
+-        let answer = self.inner.lookup(presented, services).await?;
++        let answer = self.inner.lookup(presented, services).await.unwrap_or(None);
+ 
+         let expired = answer
+             .as_ref()

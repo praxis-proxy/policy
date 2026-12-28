@@ -1,0 +1,12 @@
+Breaks: a_cached_record_the_wall_clock_has_passed_is_asked_for_again
+
+--- a/crates/builtins/src/plugins/identity_basic/cache.rs
++++ b/crates/builtins/src/plugins/identity_basic/cache.rs
+@@ -194,7 +194,6 @@
+         let key = self.key_of(credential)?;
+ 
+         if let Some(record) = live_answer(&self.hits, &key, || self.now_ms())
+-            && !is_past_expiry(&record)
+         {
+             return Ok(Some(record));
+         }

@@ -89,6 +89,7 @@ metadata-http = [
 # contract, silently diverging the day the key is renamed.
 basic = [
   "_engine-core",
+  "_shelf",
   "_engine-apl-cmf",
   "_plugins",
   "dep:base64",
@@ -176,7 +177,10 @@ _jwt = ["_engine-core", "_plugins", "_actor_chain", "dep:jsonwebtoken", "dep:bas
 _actor_chain = ["_engine-core"]
 # The shared core of the resolvers that turn a credential into an identity by
 # looking it up. Crate-private: each plugin re-exports what it makes public.
-_token_lookup = ["_engine-core"]
+_token_lookup = ["_engine-core", "_shelf"]
+# The bounded map of answers behind the caches of the credential lookups.
+# Crate-private.
+_shelf = []
 # Config checks more than one builtin needs. Crate-private.
 _validation = ["dep:url"]
 # The API server connection and reviewer token shared by the builtins that call

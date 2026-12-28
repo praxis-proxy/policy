@@ -777,6 +777,46 @@ credential for the user, such as an API key, its chain replaces this one, also
 when it has none. Only these two resolvers look for the claim. The issuer
 decides what the claim says, and can leave actors out.
 
+**I52. A cached sign-in ends on time.** (cached-lookup) When the cache of the
+API key, Kubernetes token or Basic resolver answers for its directory, it gives
+the directory's own answer for that same credential, and only until the
+configured TTL ends. A Kubernetes token or a Basic credential that has expired
+by then no longer signs the caller in. A full cache never drops an accepted
+credential that is still in its TTL to make room, so a flood of wrong ones
+cannot push it out. A directory that fails to answer is asked again the next
+time.
+Proved: `fn get` and `fn put` of `Shelf` in `crates/builtins/src/shelf.rs`.
+Tests: `two_credentials_do_not_share_an_entry`,
+`an_entry_stops_being_reused_once_it_expires`,
+`the_ttl_counts_from_when_the_directory_was_asked`,
+`a_flood_of_guesses_does_not_evict_a_resolved_record` and
+`a_directory_failure_is_never_cached` in
+`crates/builtins/tests/api_key/caching.rs`;
+`a_key_that_expires_while_cached_stops_working` and
+`a_key_that_is_renewed_while_cached_keeps_working` in
+`crates/builtins/tests/api_key/expiry.rs`;
+`a_cached_token_is_refused_once_it_expires` in
+`crates/builtins/tests/token_review/resolver.rs`;
+`an_acceptance_older_than_a_stored_refusal_is_not_cached`,
+`an_entry_does_not_outlive_its_records_expiry` and
+`a_failure_is_never_cached` in
+`crates/builtins/tests/identity_basic/caching.rs`;
+`a_cached_record_the_wall_clock_has_passed_is_asked_for_again` in
+`crates/builtins/src/plugins/identity_basic/cache.rs`.
+Limits: The proof is about the map that holds the answers. How the resolvers
+derive the key, read the clock and use the map is tested, not proved. A
+credential revoked at the directory keeps working until the TTL ends. The TTL
+counts from just before the directory is asked, but for Basic from when it
+answers, and there it does not advance while the machine is suspended. An API
+key also stops at the expiry that an HTTP directory sends with its answer. If the
+directory sends none, or under `expiry: directory`, a key that expires there
+works until the TTL ends. For API keys and Kubernetes tokens, a slow acceptance
+can replace a newer refusal, until the TTL of that acceptance ends. When the API
+server reports that its own authenticator failed, that counts as a refusal and
+is remembered as one. The cache tells credentials apart by their SHA-256 digest,
+and for Basic by a keyed one. The caches of the introspection resolver, of
+delegated tokens and of metadata are not covered.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

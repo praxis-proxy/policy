@@ -77,6 +77,9 @@ mod token_lookup;
 #[cfg(feature = "_actor_chain")]
 mod actor_chain;
 
+#[cfg(feature = "_shelf")]
+mod shelf;
+
 #[cfg(feature = "_kubernetes")]
 mod kubernetes;
 

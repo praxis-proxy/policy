@@ -1,0 +1,14 @@
+Breaks: final(self).entries@.len() <= capacity
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -117,9 +117,6 @@
+                 return;
+             }
+             self.soonest_expiry_ms = plumbing::drop_expired(&mut self.entries, now);
+-            if self.entries.len() >= capacity {
+-                return;
+-            }
+         }
+         let expires_at_ms = now.saturating_add(lifetime_ms);
+         if expires_at_ms < self.soonest_expiry_ms {

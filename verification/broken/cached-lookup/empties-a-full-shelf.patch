@@ -1,0 +1,14 @@
+Breaks: others_stay(old(self).entries@, final(self).entries@, key, now)
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -116,7 +116,8 @@
+             if now < self.soonest_expiry_ms {
+                 return;
+             }
+-            self.soonest_expiry_ms = plumbing::drop_expired(&mut self.entries, now);
++            self.entries.clear();
++            self.soonest_expiry_ms = u64::MAX;
+             if self.entries.len() >= capacity {
+                 return;
+             }

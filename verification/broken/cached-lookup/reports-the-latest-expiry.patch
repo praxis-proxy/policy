@@ -1,0 +1,12 @@
+Breaks: dropping_what_expired_keeps_the_rest_as_it_was
+
+--- a/crates/builtins/src/shelf/plumbing.rs
++++ b/crates/builtins/src/shelf/plumbing.rs
+@@ -34,6 +34,6 @@
+     entries
+         .values()
+         .map(|held| held.expires_at_ms)
+-        .min()
++        .max()
+         .unwrap_or(u64::MAX)
+ }

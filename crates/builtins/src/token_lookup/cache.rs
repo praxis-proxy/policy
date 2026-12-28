@@ -44,7 +44,6 @@
 // blip into an outage lasting the TTL, and would do it at exactly the moment
 // an operator is trying to recover the directory.
 
-use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Instant;
 
@@ -52,6 +51,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use praxis_policy_core::host::HostServices;
 use serde::{Deserialize, Serialize};
 
+use crate::shelf::{Digest, Shelf, live_answer};
 use crate::token_lookup::crypto::{API_KEY_CACHE, HashLabels, hash_credential};
 use crate::token_lookup::directory::{DirectoryError, KeyDirectory, KeyRecord, PresentedKey};
 
@@ -118,17 +118,13 @@ impl CacheConfig {
     }
 }
 
-/// One cached answer.
-#[derive(Debug, Clone)]
-struct Entry {
-    /// `None` for a credential the directory did not recognise. In the
-    /// refusals, a record held there because it arrived expired.
-    record: Option<KeyRecord>,
-    /// Milliseconds since the cache was built, after which this is stale.
-    expires_at_ms: u64,
-    /// The wall-clock time after which this is stale. The clock above stops
-    /// while the host is suspended.
-    expires_at: DateTime<Utc>,
+/// One answer with the wall-clock time until which it is reused.
+///
+/// The shelf counts on a clock that stops while the host is suspended.
+#[derive(Clone, Debug)]
+struct Timed<A> {
+    answer: A,
+    until: DateTime<Utc>,
 }
 
 /// A directory whose answers are reused for a while.
@@ -139,10 +135,10 @@ pub struct CachingDirectory {
     hash_labels: HashLabels,
     started: Instant,
     /// Resolved records, keyed by digest.
-    hits: RwLock<HashMap<[u8; 32], Entry>>,
+    hits: RwLock<Shelf<Timed<KeyRecord>>>,
     /// Credentials the directory did not recognise, and records that arrived
-    /// expired, keyed by digest.
-    misses: RwLock<HashMap<[u8; 32], Entry>>,
+    /// expired, keyed by digest. An unrecognised credential has no record.
+    misses: RwLock<Shelf<Timed<Option<KeyRecord>>>>,
 }
 
 impl CachingDirectory {
@@ -161,8 +157,8 @@ impl CachingDirectory {
             config,
             hash_labels: API_KEY_CACHE,
             started: Instant::now(),
-            hits: RwLock::new(HashMap::new()),
-            misses: RwLock::new(HashMap::new()),
+            hits: RwLock::new(Shelf::new()),
+            misses: RwLock::new(Shelf::new()),
         })
     }
 
@@ -175,12 +171,12 @@ impl CachingDirectory {
 
     /// How many resolved records are held.
     pub fn len(&self) -> usize {
-        self.hits.read().map_or(0, |map| map.len())
+        self.hits.read().map_or(0, |shelf| shelf.entries.len())
     }
 
     /// How many unknown credentials and expired records are held.
     pub fn negative_len(&self) -> usize {
-        self.misses.read().map_or(0, |map| map.len())
+        self.misses.read().map_or(0, |shelf| shelf.entries.len())
     }
 
     /// Whether any resolved record is held.
@@ -203,62 +199,15 @@ impl CachingDirectory {
     /// can read the heap, for as long as the entry lives. Hashing costs one
     /// SHA-256 per lookup and removes that entirely. It is also what makes the
     /// entry safe to count, log and size.
-    fn key_of(&self, presented: &PresentedKey) -> Result<[u8; 32], DirectoryError> {
+    fn key_of(&self, presented: &PresentedKey) -> Result<Digest, DirectoryError> {
         hash_credential(presented, self.hash_labels)
     }
 
-    /// `record` with the time until which it is reused: `ttl_secs` from `asked`,
-    /// but not past the expiry that the record names.
-    fn entry(record: Option<KeyRecord>, ttl_secs: u64, now: u64, asked: DateTime<Utc>) -> Entry {
-        let ttl = i64::try_from(ttl_secs)
-            .ok()
-            .and_then(TimeDelta::try_seconds)
-            .and_then(|ttl| asked.checked_add_signed(ttl))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        let expiry = record.as_ref().and_then(|record| record.expires_at);
-        Entry {
-            record,
-            expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
-            expires_at: expiry.map_or(ttl, |expiry| expiry.min(ttl)),
-        }
-    }
-
-    /// A live entry for `key`, if there is one.
-    fn get(map: &RwLock<HashMap<[u8; 32], Entry>>, key: &[u8; 32], now: u64) -> Option<Entry> {
-        let guard = map.read().ok()?;
-        let entry = guard.get(key)?;
-        // Expired entries are left in place for the insert path to clear.
-        // Removing here would make every read take a write lock, which is the
-        // lock the request path most wants to avoid.
-        (entry.expires_at_ms > now && entry.expires_at > Utc::now()).then(|| entry.clone())
-    }
-
-    /// Store `entry`, unless the map is full of live entries.
-    fn put(
-        map: &RwLock<HashMap<[u8; 32], Entry>>,
-        capacity: usize,
-        key: [u8; 32],
-        entry: Entry,
-        now: u64,
-    ) {
-        let Ok(mut guard) = map.write() else {
-            return;
-        };
-        if guard.len() >= capacity && !guard.contains_key(&key) {
-            // Clear what has expired before deciding the map is full. This is
-            // the only place expired entries are reclaimed, so it runs on the
-            // path that would otherwise grow the map.
-            let clock = Utc::now();
-            guard.retain(|_, held| held.expires_at_ms > now && held.expires_at > clock);
-            if guard.len() >= capacity {
-                // Still full of live entries, so this answer goes uncached
-                // rather than evicting one that is in use. The entry would
-                // expire on its own soon enough; refusing keeps the ceiling
-                // meaningful and keeps a flood from displacing real traffic.
-                return;
-            }
-        }
-        guard.insert(key, entry);
+    /// The answer on `shelf` for `key`, if neither clock has passed its end.
+    fn reusable<A: Clone>(&self, shelf: &RwLock<Shelf<Timed<A>>>, key: &Digest) -> Option<A> {
+        live_answer(shelf, key, || self.now_ms())
+            .filter(|held| held.until > Utc::now())
+            .map(|held| held.answer)
     }
 }
 
@@ -270,18 +219,20 @@ impl KeyDirectory for CachingDirectory {
         services: &dyn HostServices,
     ) -> Result<Option<KeyRecord>, DirectoryError> {
         let key = self.key_of(presented)?;
-        let now = self.now_ms();
-        let asked = Utc::now();
-
-        if let Some(entry) = Self::get(&self.hits, &key, now) {
-            return Ok(entry.record);
+        if let Some(record) = self.reusable(&self.hits, &key) {
+            return Ok(Some(record));
         }
-        if self.config.negative_ttl_secs > 0
-            && let Some(entry) = Self::get(&self.misses, &key, now)
+        let negative_ttl_ms = self.config.negative_ttl_secs.saturating_mul(1000);
+        if negative_ttl_ms > 0
+            && let Some(refused) = self.reusable(&self.misses, &key)
         {
-            return Ok(entry.record);
+            return Ok(refused);
         }
 
+        // An answer is timed from before the directory was asked, so a
+        // revocation it did not see yet cannot outlast the TTL.
+        let asked_at = self.now_ms();
+        let asked = Utc::now();
         // A failure is returned without being remembered: asking again is the
         // behaviour an operator recovering a directory needs.
         let answer = self.inner.lookup(presented, services).await?;
@@ -291,26 +242,40 @@ impl KeyDirectory for CachingDirectory {
             .and_then(|record| record.expires_at)
             .is_some_and(|expiry| expiry <= asked);
         match &answer {
-            Some(_) if !expired => Self::put(
-                &self.hits,
-                self.config.max_entries,
-                key,
-                Self::entry(answer.clone(), self.config.ttl_secs, now, asked),
-                now,
-            ),
+            Some(record) if !expired => {
+                if let Ok(mut hits) = self.hits.write() {
+                    let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
+                    let ttl_end = after(asked, ttl_ms);
+                    let until = record.expires_at.map_or(ttl_end, |end| end.min(ttl_end));
+                    hits.put(
+                        self.config.max_entries,
+                        key,
+                        Timed {
+                            answer: record.clone(),
+                            until,
+                        },
+                        ttl_ms,
+                        asked_at,
+                    );
+                }
+            },
             // A record that arrives expired would be stale as soon as it was
             // stored, so it is held with the refusals instead, for their TTL,
             // and still says that it has expired.
-            _ if self.config.negative_ttl_secs > 0 => Self::put(
-                &self.misses,
-                self.config.max_negative_entries,
-                key,
-                Entry {
-                    record: answer.clone(),
-                    ..Self::entry(None, self.config.negative_ttl_secs, now, asked)
-                },
-                now,
-            ),
+            _ if negative_ttl_ms > 0 => {
+                if let Ok(mut misses) = self.misses.write() {
+                    misses.put(
+                        self.config.max_negative_entries,
+                        key,
+                        Timed {
+                            answer: answer.clone(),
+                            until: after(asked, negative_ttl_ms),
+                        },
+                        negative_ttl_ms,
+                        asked_at,
+                    );
+                }
+            },
             _ => {},
         }
 
@@ -320,4 +285,17 @@ impl KeyDirectory for CachingDirectory {
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }
+}
+
+// -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
+
+/// `lifetime_ms` after `start`, or the last time there is if that is too far.
+fn after(start: DateTime<Utc>, lifetime_ms: u64) -> DateTime<Utc> {
+    i64::try_from(lifetime_ms)
+        .ok()
+        .and_then(TimeDelta::try_milliseconds)
+        .and_then(|lifetime| start.checked_add_signed(lifetime))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }

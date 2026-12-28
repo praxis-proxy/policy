@@ -1,0 +1,16 @@
+Breaks: old(self).entries@.len() < capacity ==> final(self).entries@.contains_key(key)
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -112,7 +112,10 @@
+     ) {
+         #[cfg(verus)]
+         proof! { trusted::a_digest_is_a_lawful_key(); }
+-        if self.entries.len() >= capacity && !self.entries.contains_key(&key) {
++        if !self.entries.contains_key(&key) {
++            return;
++        }
++        if self.entries.len() >= capacity {
+             if now < self.soonest_expiry_ms {
+                 return;
+             }

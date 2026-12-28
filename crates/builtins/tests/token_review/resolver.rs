@@ -153,6 +153,29 @@ async fn a_review_that_cannot_be_built_is_not_cached() {
     assert_eq!(denial_code(&second), None, "the token is reviewed now");
 }
 
+#[tokio::test]
+async fn a_cached_token_is_refused_once_it_expires() {
+    let file = TokenFile::write(REVIEWER);
+    let mut block = config(file.path());
+    block["cache"] = serde_json::json!({ "ttl_secs": 30 });
+    let resolver = resolver(block).expect("the config builds");
+    let transport = api_server(201, AUTHENTICATED);
+    let expires_at = chrono::Utc::now().timestamp() + 2;
+    let token = jwt_expiring_at(expires_at);
+
+    let before = resolve(&resolver, &token, Arc::clone(&transport)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    let after = resolve(&resolver, &token, Arc::clone(&transport)).await;
+
+    assert_eq!(denial_code(&before), None);
+    assert_eq!(denial_code(&after).as_deref(), Some(codes::TOKEN_EXPIRED));
+    assert_eq!(
+        transport.call_count_for(REVIEW_PATH),
+        2,
+        "the API server is asked again, and its answer is no newer"
+    );
+}
+
 #[test]
 fn a_plugin_without_perform_http_fails_the_build() {
     let file = TokenFile::write(REVIEWER);

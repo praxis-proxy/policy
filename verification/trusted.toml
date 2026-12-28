@@ -410,3 +410,26 @@ statement = "Verus sees the fields of a compiled policy and of a field rule as d
 file = "crates/ppe-apl-core/src/rules/layering/trusted.rs"
 matches = ["struct ExDenyResponse(", "struct ExEffect(", "struct ExPipeline(", "struct ExPluginOverride(", "struct ExCompiledRoute(", "struct ExFieldRule("]
 test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_appends_both_step_lists_in_evaluation_order"
+[trusted.digest-keys]
+statement = "Equal 32-byte digests hash alike, and a copy equals its original."
+file = "crates/builtins/src/shelf/trusted.rs"
+matches = ["axiom fn a_digest_is_a_lawful_key"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+
+[trusted.digest-maps]
+statement = "A `HashMap` with digests as keys files each entry where the hash of its key says, so a lookup finds it and each key is held once. This is `well-formed-maps` for the caches in `builtins`."
+file = "crates/builtins/src/shelf/trusted.rs"
+matches = ["axiom fn a_map_of_digests_is_well_formed"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+
+[trusted.expired-answers]
+statement = "`drop_expired` removes exactly the entries whose deadline has passed, leaves the others as they were, and returns a time no later than any deadline left."
+file = "crates/builtins/src/shelf/plumbing.rs"
+matches = ["fn drop_expired<"]
+test = "crates/builtins/src/shelf.rs#fn dropping_what_expired_keeps_the_rest_as_it_was"
+
+[trusted.derived-shelf-code]
+statement = "The derived traits of `Shelf` and `Entry` are not looked into."
+file = "crates/builtins/src/shelf.rs"
+matches = ["struct Entry<", "struct Shelf<"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"

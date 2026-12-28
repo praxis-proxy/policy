@@ -1,0 +1,15 @@
+Breaks: a_read_takes_its_clock_after_the_guard
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -143,8 +143,9 @@
+     key: &Digest,
+     now_ms: impl Fn() -> u64,
+ ) -> Option<A> {
++    let now = now_ms();
+     let guard = shelf.read().ok()?;
+-    guard.get(key, now_ms()).cloned()
++    guard.get(key, now).cloned()
+ }
+ 
+ #[cfg(test)]
