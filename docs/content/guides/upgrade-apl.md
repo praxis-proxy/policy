@@ -243,6 +243,12 @@ another one has the same ID and name, the request is denied. The code is
 the edit. A plugin that renames the tool counts as removing the part. The same goes
 for a rule that read the text of a message, if a plugin edit leaves no text part.
 
+### A denial by `enum` or a range does not show the value
+
+The reason of such a denial held the value that was refused, such as
+``value `x` not in enum ["a"]``. It now says `value not in enum ["a"]`, and
+`value outside [...]` for a range. Change log filters that match the old text.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

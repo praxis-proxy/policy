@@ -2119,7 +2119,7 @@ pub(crate) async fn evaluate_pipeline_at(
                 if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
                     return PipelineEvaluation {
                         outcome: FieldOutcome::Deny {
-                            reason: format!("value {n} outside [{min:?}, {max:?}]"),
+                            reason: format!("value outside [{min:?}, {max:?}]"),
                             stage_index: idx,
                         },
                         taints,
@@ -2142,7 +2142,7 @@ pub(crate) async fn evaluate_pipeline_at(
                 if !values.iter().any(|v| v == s) {
                     return PipelineEvaluation {
                         outcome: FieldOutcome::Deny {
-                            reason: format!("value `{s}` not in enum {values:?}"),
+                            reason: format!("value not in enum {values:?}"),
                             stage_index: idx,
                         },
                         taints,
@@ -4177,6 +4177,79 @@ mod tests {
                 assert_eq!(stage_index, 1);
             },
             other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_value_is_not_in_the_reason() {
+        let text = || json!("secret-31337");
+        let number = || json!(31_337);
+        for (stage, value) in [
+            (Stage::Type(TypeCheck::Int), text()),
+            (Stage::Type(TypeCheck::Str), number()),
+            (Stage::Type(TypeCheck::Email), text()),
+            (
+                Stage::Length {
+                    min: None,
+                    max: Some(5),
+                },
+                text(),
+            ),
+            (
+                Stage::Length {
+                    min: None,
+                    max: Some(5),
+                },
+                number(),
+            ),
+            (
+                Stage::Range {
+                    min: Some(0),
+                    max: Some(10),
+                },
+                number(),
+            ),
+            (
+                Stage::Range {
+                    min: Some(0),
+                    max: Some(10),
+                },
+                text(),
+            ),
+            (
+                Stage::Enum {
+                    values: vec!["low".to_owned()],
+                },
+                text(),
+            ),
+            (
+                Stage::Enum {
+                    values: vec!["low".to_owned()],
+                },
+                number(),
+            ),
+            (
+                Stage::Regex {
+                    pattern: "^[a-z]+$".to_owned(),
+                },
+                text(),
+            ),
+            (
+                Stage::Regex {
+                    pattern: "^[a-z]+$".to_owned(),
+                },
+                number(),
+            ),
+            (Stage::Mask { keep_last: 2 }, number()),
+        ] {
+            let pipeline = make_pipeline(vec![stage]);
+            match run_pipeline(&pipeline, &value, &AttributeBag::new()).await {
+                FieldOutcome::Deny { reason, .. } => assert!(
+                    !reason.contains("31337"),
+                    "{pipeline:?} shows the value: {reason}"
+                ),
+                other => panic!("{pipeline:?}: expected Deny, got {other:?}"),
+            }
         }
     }
 
