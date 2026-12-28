@@ -1,0 +1,13 @@
+Breaks: a_checker_disabled_after_selection_cannot_be_skipped
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -82,7 +82,7 @@
+     result: &PipelineResult,
+ ) -> Option<PluginViolation> {
+     let executed = result.decision_log.steps().len();
+-    if !result.is_denied() && executed < selected {
++    if !result.is_denied() && executed == 0 && selected == 0 {
+         warn!(
+             selected,
+             executed, "a selected revocation checker did not run; denying request"

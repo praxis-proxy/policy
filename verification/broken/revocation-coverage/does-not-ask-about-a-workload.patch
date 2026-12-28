@@ -1,0 +1,14 @@
+Breaks: an_unvouched_workload_denies_like_any_other_identity
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -69,7 +69,8 @@
+     extensions: &Extensions,
+     check_point: CheckPoint,
+ ) -> Option<RevocationCheck> {
+-    let slots = IdentitySlot::populated(extensions.security.as_deref());
++    let mut slots = IdentitySlot::populated(extensions.security.as_deref());
++    slots.remove(&IdentitySlot::CallerWorkload);
+     if slots.is_empty() {
+         return None;
+     }

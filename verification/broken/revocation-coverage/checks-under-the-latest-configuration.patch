@@ -1,0 +1,17 @@
+Breaks: a_reload_during_the_policy_does_not_lift_the_next_check
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4704,6 +4704,12 @@
+     ) {
+         let Some(asked) = crate::revocation::question(extensions, check_point) else {
+             return (None, context_table);
++        };
++        let latest = self.runtime.load_full();
++        let snapshot = if Arc::ptr_eq(snapshot, &latest) {
++            snapshot
++        } else {
++            &latest
+         };
+         // Boxed because the dispatch this enters is the one that called here.
+         let (mut result, _background) = Box::pin(self.dispatch_with_route_pin(

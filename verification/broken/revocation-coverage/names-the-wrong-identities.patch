@@ -1,0 +1,13 @@
+Breaks: result is Unvouched ==> forall|slot: IdentitySlot|
+
+--- a/crates/ppe-core/src/revocation/coverage.rs
++++ b/crates/ppe-core/src/revocation/coverage.rs
+@@ -93,7 +93,7 @@
+         unvouched.insert(IdentitySlot::Subject);
+     }
+     if asked.contains(&IdentitySlot::Client) && !vouched.contains(&IdentitySlot::Client) {
+-        unvouched.insert(IdentitySlot::Client);
++        unvouched.insert(IdentitySlot::Subject);
+     }
+     if asked.contains(&IdentitySlot::CallerWorkload)
+         && !vouched.contains(&IdentitySlot::CallerWorkload)

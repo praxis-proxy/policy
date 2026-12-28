@@ -1,0 +1,16 @@
+Breaks: result is Pass && checker_ran ==> covers(vouched@, asked@)
+
+--- a/crates/ppe-core/src/revocation/coverage.rs
++++ b/crates/ppe-core/src/revocation/coverage.rs
+@@ -95,11 +95,6 @@
+     if asked.contains(&IdentitySlot::Client) && !vouched.contains(&IdentitySlot::Client) {
+         unvouched.insert(IdentitySlot::Client);
+     }
+-    if asked.contains(&IdentitySlot::CallerWorkload)
+-        && !vouched.contains(&IdentitySlot::CallerWorkload)
+-    {
+-        unvouched.insert(IdentitySlot::CallerWorkload);
+-    }
+     if unvouched.is_empty() {
+         Ruling::Pass
+     } else {

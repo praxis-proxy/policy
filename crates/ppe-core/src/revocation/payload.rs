@@ -7,6 +7,9 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(verus)]
+use vstd::prelude::*;
+
 use crate::executor::PipelineResult;
 use crate::extensions::raw_credentials::TokenRole;
 use crate::extensions::security::SecurityExtension;
@@ -20,6 +23,7 @@ use crate::hooks::payload::PluginPayload;
 ///
 /// [`SecurityExtension`]: crate::extensions::security::SecurityExtension
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(verus, verus_verify(external_derive))]
 pub enum IdentitySlot {
     /// The user or subject (`security.subject`).
     Subject,
@@ -51,17 +55,7 @@ impl IdentitySlot {
     /// ```
     #[must_use]
     pub fn populated(security: Option<&SecurityExtension>) -> BTreeSet<Self> {
-        let Some(security) = security else {
-            return BTreeSet::new();
-        };
-        [
-            (Self::Subject, security.subject.is_some()),
-            (Self::Client, security.client.is_some()),
-            (Self::CallerWorkload, security.caller_workload.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(slot, present)| present.then_some(slot))
-        .collect()
+        super::coverage::populated(security)
     }
 
     /// The key under which an identity resolver stores this slot's raw

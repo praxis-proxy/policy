@@ -817,6 +817,45 @@ is remembered as one. The cache tells credentials apart by their SHA-256 digest,
 and for Basic by a keyed one. The caches of the introspection resolver, of
 delegated tokens and of metadata are not covered.
 
+**I53. No identity passes unchecked.** (revocation-coverage) If a route has
+revocation checkers, a request passes a check only when a checker has vouched
+for every identity that it carries: the user, the client and the calling
+workload. A checker that denies, fails, times out or did not run stops the
+request, and so does an identity that no checker vouched for. The engine checks
+before the policy of a request hook runs, again after that policy allowed the
+request, and after the policy of a response hook allowed the response.
+Proved: `fn populated` and `fn rule` in
+`crates/ppe-core/src/revocation/coverage.rs`.
+Tests: `a_slot_no_checker_vouched_for_denies_as_unavailable`,
+`an_unvouched_workload_denies_like_any_other_identity`,
+`a_checker_cannot_narrow_the_question`,
+`a_deny_wins_over_another_checkers_vouch`,
+`a_failing_checker_denies_as_unavailable_without_its_detail`,
+`a_checker_that_hangs_or_panics_denies_as_unavailable`,
+`an_unregistered_checker_denies_as_unavailable`,
+`a_disabled_checker_denies_as_unavailable`,
+`a_checker_disabled_after_selection_cannot_be_skipped`,
+`a_checker_registered_again_must_still_be_able_to_deny`,
+`a_revoked_request_never_reaches_the_policy`,
+`a_revocation_during_the_pipeline_is_caught_before_dispatch`,
+`a_reload_during_the_policy_does_not_lift_the_next_check` and
+`a_response_is_checked_once_before_release` in
+`crates/ppe-core/src/revocation/check.rs`;
+`an_active_token_vouches_for_no_other_slot`,
+`a_recorded_issuer_outranks_the_one_a_jwt_names` and
+`each_failed_lookup_denies_as_unavailable_with_no_detail` in
+`crates/builtins/src/plugins/oauth_introspection/checker.rs`.
+Limits: The proof is about which identities a request carries and how the
+engine rules on an answer. When it asks, whom, and what it passes on is tested,
+not proved. PPE believes a checker that vouches. A credential revoked after the
+last check, or one that a checker still has in its cache, passes. A request
+without an identity is not checked, nor is one on a route that excludes every
+checker. The host has to call the hooks and pass the identities and, for HTTP,
+the request path: without a path, the checkers of an `http:` route do not run.
+`invoke_entries`, `bind_credential` and hooks that are not for a request or a
+response are not checked. A handler that the host installs for
+`revocation.check` replaces the checkers of its route.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

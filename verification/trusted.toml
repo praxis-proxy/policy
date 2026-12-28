@@ -433,3 +433,26 @@ statement = "The derived traits of `Shelf` and `Entry` are not looked into."
 file = "crates/builtins/src/shelf.rs"
 matches = ["struct Entry<", "struct Shelf<"]
 test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+[trusted.slot-order]
+statement = "The derived order of `IdentitySlot` is a total order, and only a slot itself compares equal to it."
+file = "crates/ppe-core/src/revocation/coverage/trusted.rs"
+matches = ["axiom fn slots_are_ordered"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"
+
+[trusted.slot-sets]
+statement = "A `BTreeSet` of identity slots keeps its elements in their order, so a lookup finds each one."
+file = "crates/ppe-core/src/revocation/coverage/trusted.rs"
+matches = ["axiom fn a_set_of_slots_is_well_formed"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"
+
+[trusted.derived-revocation-ruling-code]
+statement = "The derived traits of `Ruling` are not looked into."
+file = "crates/ppe-core/src/revocation/coverage.rs"
+matches = ["enum Ruling"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn an_answer_passes_only_if_it_covers_every_slot"
+
+[trusted.derived-slot-code]
+statement = "The derived traits of `IdentitySlot` are not looked into. `slot-order` says what the proofs assume about its order."
+file = "crates/ppe-core/src/revocation/payload.rs"
+matches = ["enum IdentitySlot"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"

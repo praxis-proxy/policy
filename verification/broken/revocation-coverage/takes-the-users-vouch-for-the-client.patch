@@ -1,0 +1,13 @@
+Breaks: result is Pass && checker_ran ==> covers(vouched@, asked@)
+
+--- a/crates/ppe-core/src/revocation/coverage.rs
++++ b/crates/ppe-core/src/revocation/coverage.rs
+@@ -92,7 +92,7 @@
+     if asked.contains(&IdentitySlot::Subject) && !vouched.contains(&IdentitySlot::Subject) {
+         unvouched.insert(IdentitySlot::Subject);
+     }
+-    if asked.contains(&IdentitySlot::Client) && !vouched.contains(&IdentitySlot::Client) {
++    if asked.contains(&IdentitySlot::Client) && !vouched.contains(&IdentitySlot::Subject) {
+         unvouched.insert(IdentitySlot::Client);
+     }
+     if asked.contains(&IdentitySlot::CallerWorkload)

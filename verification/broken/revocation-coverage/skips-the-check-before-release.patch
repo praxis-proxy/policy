@@ -1,0 +1,13 @@
+Breaks: a_response_is_checked_once_before_release
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -53,7 +53,7 @@
+             Some(CheckPoint::AfterAuthentication),
+             Some(CheckPoint::BeforeDispatch),
+         ),
+-        Some(HookPhase::Post) => (None, Some(CheckPoint::BeforeRelease)),
++        Some(HookPhase::Post) => (None, None),
+         Some(HookPhase::Unphased) | None => (None, None),
+     }
+ }

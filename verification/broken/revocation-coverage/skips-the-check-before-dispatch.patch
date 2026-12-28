@@ -1,0 +1,13 @@
+Breaks: a_revocation_during_the_pipeline_is_caught_before_dispatch
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -51,7 +51,7 @@
+     match crate::hooks::lookup_hook_metadata(hook_name).map(|meta| meta.phase) {
+         Some(HookPhase::Pre) => (
+             Some(CheckPoint::AfterAuthentication),
+-            Some(CheckPoint::BeforeDispatch),
++            None,
+         ),
+         Some(HookPhase::Post) => (None, Some(CheckPoint::BeforeRelease)),
+         Some(HookPhase::Unphased) | None => (None, None),

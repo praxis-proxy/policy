@@ -1,0 +1,14 @@
+Breaks: a_checker_cannot_narrow_the_question
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -108,7 +108,8 @@
+     let vouched = RevocationCheck::from_pipeline_result(&result)
+         .map_or(&nothing_vouched, RevocationCheck::vouched);
+ 
+-    match rule(asked.slots(), vouched, checker_ran, denied) {
++    let answered = RevocationCheck::from_pipeline_result(&result).map(RevocationCheck::slots);
++    match rule(answered.unwrap_or(asked.slots()), vouched, checker_ran, denied) {
+         Ruling::Pass => None,
+         Ruling::Refused => {
+             let violation = result.violation.unwrap_or_else(unavailable);

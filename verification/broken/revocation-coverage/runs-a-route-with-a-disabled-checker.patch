@@ -1,0 +1,13 @@
+Breaks: a_disabled_checker_denies_as_unavailable
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6132,7 +6132,7 @@
+                 })?;
+                 // The executor skips a disabled plugin, so a disabled kill list
+                 // would deny nothing and the rest of the list would decide.
+-                if let Some(disabled) = checkers.iter().find(|entry| entry.plugin_ref.is_disabled())
++                if let Some(disabled) = checkers.iter().find(|entry| entry.plugin_ref.is_disabled() && checkers.is_empty())
+                 {
+                     error!(
+                         plugin = %disabled.plugin_ref.name(),

@@ -327,6 +327,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_active_token_vouches_for_no_other_slot() {
+        let transport =
+            Arc::new(FakeTransport::new().json("/introspect", 200, r#"{"active":true}"#));
+        let ext = ext(
+            &transport,
+            &[
+                (IdentitySlot::Subject, jwt(ISSUER)),
+                (IdentitySlot::Client, jwt("https://other.example/realms/x")),
+            ],
+        );
+
+        let result = run(
+            &checker(json!({})),
+            &asked(&[IdentitySlot::Subject, IdentitySlot::Client]),
+            &ext,
+        )
+        .await;
+
+        assert_eq!(vouched(&result), vec![IdentitySlot::Subject]);
+    }
+
+    #[tokio::test]
     async fn an_opaque_token_recorded_for_this_issuer_is_checked() {
         let transport =
             Arc::new(FakeTransport::new().json("/introspect", 200, r#"{"active":true}"#));

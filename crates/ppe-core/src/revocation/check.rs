@@ -9,10 +9,13 @@
 // list order, stops it, and on allow the final payload's `vouched` holds every
 // checker's vouches. A checker can only add to that set through
 // `RevocationCheck::vouch`; one that discards the payload can only remove
-// vouches, which denies, so no checker can make another's slot pass.
+// vouches, which denies. PPE believes a checker that vouches, for any slot.
+
+use std::collections::BTreeSet;
 
 use tracing::warn;
 
+use super::coverage::{Ruling, rule};
 use super::payload::{CheckPoint, IdentitySlot, RevocationCheck};
 use super::{REVOCATION_UNAVAILABLE_CODE, REVOCATION_UNAVAILABLE_REASON, REVOKED_CODE};
 use crate::error::PluginViolation;
@@ -99,35 +102,35 @@ pub(crate) fn skipped_checkers(
 /// checker.
 pub(crate) fn verdict(asked: &RevocationCheck, result: PipelineResult) -> Option<PluginViolation> {
     let check_point = asked.check_point();
-    let no_checker_ran = result.decision_log.steps().is_empty();
-    if let Some(violation) = result.violation {
-        // No checker ran, so the engine refused the dispatch itself, for a
-        // route it could not resolve or a checker missing from the snapshot.
-        // That violation is already the caller's.
-        if no_checker_ran {
-            return Some(violation);
-        }
-        return Some(caller_facing(violation, check_point));
-    }
-    if no_checker_ran {
-        return None;
-    }
-
+    let checker_ran = !result.decision_log.steps().is_empty();
+    let denied = result.is_denied() || result.violation.is_some();
+    let nothing_vouched = BTreeSet::new();
     let vouched = RevocationCheck::from_pipeline_result(&result)
-        .map(RevocationCheck::vouched)
-        .cloned()
-        .unwrap_or_default();
-    let unclaimed: Vec<IdentitySlot> = asked.slots().difference(&vouched).copied().collect();
-    if unclaimed.is_empty() {
-        return None;
+        .map_or(&nothing_vouched, RevocationCheck::vouched);
+
+    match rule(asked.slots(), vouched, checker_ran, denied) {
+        Ruling::Pass => None,
+        Ruling::Refused => {
+            let violation = result.violation.unwrap_or_else(unavailable);
+            // When no checker ran, the engine refused the dispatch itself, for
+            // a route it could not resolve or a checker missing from the
+            // snapshot. That violation is already the caller's.
+            Some(if checker_ran {
+                caller_facing(violation, check_point)
+            } else {
+                violation
+            })
+        },
+        Ruling::Unvouched(slots) => {
+            warn!(
+                check_point = ?check_point,
+                slots = ?slots,
+                "no revocation checker vouched for these identities, so the request is denied; \
+                 the route needs a checker that covers how they authenticate, or an exclusion",
+            );
+            Some(unavailable())
+        },
     }
-    warn!(
-        check_point = ?check_point,
-        slots = ?unclaimed,
-        "no revocation checker vouched for these identities, so the request is denied; the \
-         route needs a checker that covers how they authenticate, or an exclusion",
-    );
-    Some(unavailable())
 }
 
 // -----------------------------------------------------------------------------
@@ -208,6 +211,21 @@ mod tests {
 
             assert_eq!(shown, denied, "{code} denies as the checker wrote it");
         }
+    }
+
+    #[test]
+    fn a_refusal_without_a_violation_still_denies() {
+        let asked = RevocationCheck::new(CheckPoint::BeforeDispatch, [IdentitySlot::Subject]);
+        let mut refused = PipelineResult::allowed_with(
+            Box::new(asked.clone()),
+            Extensions::default(),
+            crate::context::PluginContextTable::new(),
+        );
+        refused.continue_processing = false;
+
+        let violation = verdict(&asked, refused).expect("the check was refused");
+
+        assert_eq!(violation.code, REVOCATION_UNAVAILABLE_CODE);
     }
 
     #[tokio::test]
@@ -708,6 +726,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revoked_request_never_reaches_the_policy() {
+        for (answer, runs) in [("vouch: [subject, client]", 1), ("deny: auth.revoked", 0)] {
+            let (engine, _) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", &format!("{{ {answer} }}"))
+            ))
+            .await;
+            let reached = Arc::new(AtomicUsize::new(0));
+            let config = PluginConfig {
+                name: "policy".to_owned(),
+                kind: "test/policy".to_owned(),
+                hooks: vec![HOOK_CMF_TOOL_PRE_INVOKE.to_owned()],
+                ..Default::default()
+            };
+            let counter = Arc::clone(&reached);
+            let policy = Arc::new(Policy {
+                config: config.clone(),
+                run: Box::new(move || {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }),
+            });
+            engine.annotate_route("tool", "t", None, HOOK_CMF_TOOL_PRE_INVOKE, policy, config);
+
+            let result = invoke(&engine, HOOK_CMF_TOOL_PRE_INVOKE).await;
+
+            assert_eq!(result.is_denied(), runs == 0, "{answer}");
+            assert_eq!(reached.load(Ordering::Acquire), runs, "{answer}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_allowed_request_is_checked_before_and_after_its_pipeline() {
         let (engine, calls) = engine(&format!(
             "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
@@ -753,6 +802,107 @@ mod tests {
             Some(&12.into()),
             "the check before the pipeline saw the host's 10, the check after it saw 11, and \
              the host gets 12 back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unvouched_workload_denies_like_any_other_identity() {
+        for (vouch, passes) in [
+            ("[subject, client, workload]", true),
+            ("[subject, client]", false),
+        ] {
+            let (engine, _) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", &format!("{{ vouch: {vouch} }}"))
+            ))
+            .await;
+            let mut extensions = both_slots();
+            extensions.security = Some(Arc::new(SecurityExtension {
+                caller_workload: Some(WorkloadIdentity::default()),
+                client: Some(ClientExtension::default()),
+                subject: Some(SubjectExtension::default()),
+                ..SecurityExtension::default()
+            }));
+
+            for hook in [HOOK_CMF_TOOL_PRE_INVOKE, HOOK_CMF_TOOL_POST_INVOKE] {
+                let result = dispatch(&engine, hook, extensions.clone()).await;
+
+                assert_eq!(!result.is_denied(), passes, "{vouch} on {hook}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checker_cannot_narrow_the_question() {
+        let (engine, _) = engine(&format!(
+            "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+            checker("kc", "{ asks_nothing: true }")
+        ))
+        .await;
+
+        let denied = check(&engine, both_slots())
+            .await
+            .expect("the engine still asks about both identities");
+
+        assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE);
+    }
+
+    #[tokio::test]
+    async fn a_checker_that_hangs_or_panics_denies_as_unavailable() {
+        for fault in ["hang", "panic"] {
+            let (engine, _) = engine(&format!(
+                "engine_settings: {{ dispatch: policy, plugin_timeout: 1 }}\n{}global:\n  \
+                 revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", &format!("{{ {fault}: true }}"))
+            ))
+            .await;
+
+            let denied = check(&engine, both_slots()).await.expect("no answer came");
+
+            assert_eq!(denied.code, "auth.revocation_unavailable", "{fault}");
+            assert_eq!(denied.reason, "revocation status unavailable", "{fault}");
+        }
+    }
+
+    /// The check after the policy asks the checkers of the configuration that
+    /// the request started under.
+    #[tokio::test]
+    async fn a_reload_during_the_policy_does_not_lift_the_next_check() {
+        let (engine, calls) = engine(&format!(
+            "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+            checker("kc", "{ vouch: [subject, client], revoke_from_call: 2 }")
+        ))
+        .await;
+        let engine = Arc::new(engine);
+        let config = PluginConfig {
+            name: "policy".to_owned(),
+            kind: "test/policy".to_owned(),
+            hooks: vec![HOOK_CMF_TOOL_PRE_INVOKE.to_owned()],
+            ..Default::default()
+        };
+        let reloaded = Arc::clone(&engine);
+        let policy = Arc::new(Policy {
+            config: config.clone(),
+            run: Box::new(move || {
+                let without = "engine_settings: { dispatch: policy }\nroutes:\n  - tool: t\n";
+                reloaded
+                    .load_config(crate::config::parse_config(without).expect("it parses"))
+                    .expect("it loads");
+            }),
+        });
+        engine.annotate_route("tool", "t", None, HOOK_CMF_TOOL_PRE_INVOKE, policy, config);
+
+        let result = invoke(&engine, HOOK_CMF_TOOL_PRE_INVOKE).await;
+
+        assert_eq!(
+            result.violation.map(|v| v.code).as_deref(),
+            Some(REVOKED_CODE),
+            "the reload dropped the checker, but not for this request"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 2, "two check points");
+        assert!(
+            !invoke(&engine, HOOK_CMF_TOOL_PRE_INVOKE).await.is_denied(),
+            "the next request runs under the new configuration"
         );
     }
 
@@ -1004,7 +1154,9 @@ routes:
     use crate::error::PluginError;
     use crate::extensions::HttpExtension;
     use crate::extensions::MetaExtension;
-    use crate::extensions::security::{ClientExtension, SecurityExtension, SubjectExtension};
+    use crate::extensions::security::{
+        ClientExtension, SecurityExtension, SubjectExtension, WorkloadIdentity,
+    };
     use crate::factory::{PluginFactory, PluginInstance};
     use crate::hooks::metadata::BUILTIN_HOOK_METADATA;
     use crate::hooks::payload::PluginPayload;
@@ -1171,6 +1323,15 @@ routes:
                     )),
                 ));
             }
+            if checker.setting("hang").is_some() {
+                std::future::pending::<()>().await;
+            }
+            assert!(checker.setting("panic").is_none(), "asked to panic");
+            if checker.setting("asks_nothing").is_some() {
+                return Ok(crate::executor::erase_result(PluginResult::modify_payload(
+                    RevocationCheck::new(CheckPoint::BeforeRelease, []),
+                )));
+            }
             if checker.setting("fail") == Some(&serde_json::Value::Bool(true)) {
                 return Err(Box::new(PluginError::Config {
                     message: "introspection endpoint https://kc.internal unreachable".to_owned(),
@@ -1222,6 +1383,38 @@ routes:
                 plugin,
                 handlers: vec![(HOOK_REVOCATION_CHECK, Arc::new(CheckerHandler(checker)))],
             })
+        }
+    }
+
+    /// A request handler that allows, after calling `run`.
+    struct Policy {
+        config: PluginConfig,
+        run: Box<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl Plugin for Policy {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait]
+    impl AnyHookHandler for Policy {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            (self.run)();
+            Ok(crate::executor::erase_result(
+                PluginResult::<HttpPayload>::allow(),
+            ))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            HOOK_CMF_TOOL_PRE_INVOKE
         }
     }
 

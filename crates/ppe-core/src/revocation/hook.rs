@@ -5,8 +5,8 @@
 // The engine, not the host, dispatches it inside the dispatch of every `Pre`
 // and `Post` hook whose route stacks a checker. The checkers run in stack
 // order as one sequential pipeline, each handed the payload the one before
-// returned, so `vouched` accumulates. `vouch` only adds, so a checker cannot
-// withdraw a slot another vouched for.
+// returned, so `vouched` accumulates. `vouch` only adds. A checker that
+// returns a fresh check instead withdraws the earlier vouches, which denies.
 
 use crate::hooks::trait_def::PluginResult;
 

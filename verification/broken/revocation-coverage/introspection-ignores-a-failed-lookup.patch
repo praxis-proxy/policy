@@ -1,0 +1,13 @@
+Breaks: each_failed_lookup_denies_as_unavailable_with_no_detail
+
+--- a/crates/builtins/src/plugins/oauth_introspection/checker.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/checker.rs
+@@ -104,7 +104,7 @@
+         }
+         if statuses
+             .iter()
+-            .any(|&(_, status)| status == Status::Unavailable)
++            .any(|&(_, status)| status == Status::Unavailable && false)
+         {
+             return PluginResult::deny(PluginViolation::new(
+                 REVOCATION_UNAVAILABLE_CODE,
