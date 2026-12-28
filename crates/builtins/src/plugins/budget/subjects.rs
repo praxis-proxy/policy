@@ -46,7 +46,13 @@ pub(super) enum GapReason {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum BindError {
     GroupRejected(NormalizeError),
-    TooManyGroups { count: usize, max: usize },
+    /// The source holds something other than a string or a list of strings,
+    /// such as `["eng", 42]`.
+    GroupUnsupported,
+    TooManyGroups {
+        count: usize,
+        max: usize,
+    },
 }
 
 /// Binds every configured subject from the settled request context.
@@ -170,10 +176,7 @@ fn bind_groups(
     };
     let values = match raw {
         None => Vec::new(),
-        Some(Raw::Unsupported) => {
-            bound.gaps.push(gap(GapReason::Unsupported));
-            return Ok(());
-        },
+        Some(Raw::Unsupported) => return Err(BindError::GroupUnsupported),
         Some(Raw::One(value)) => vec![value],
         Some(Raw::Many(values)) => values,
     };
@@ -392,6 +395,25 @@ mod tests {
             "a blank first candidate falls through to the next"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_group_claim_of_the_wrong_shape_denies() {
+        let bindings = bindings(json!([{ "kind": "group", "from": "claim.groups" }]));
+
+        for groups in [
+            json!(["blocked-group", 42]),
+            json!(7),
+            json!({ "eng": true }),
+        ] {
+            let ext = extensions(None, &[], json!({ "groups": groups }));
+
+            assert_eq!(
+                bind_subjects(&bindings, &ext),
+                Err(BindError::GroupUnsupported),
+                "dropping {groups} would skip its groups' budgets"
+            );
+        }
     }
 
     #[test]

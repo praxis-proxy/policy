@@ -44,6 +44,10 @@ pub const CODE_TOO_MANY_GROUPS: &str = "budget.too_many_groups";
 /// A group value `normalize()` refuses. HTTP 403.
 pub const CODE_GROUP_REJECTED: &str = "budget.group_rejected";
 
+/// A group source holding something other than a string or a list of
+/// strings. HTTP 403.
+pub const CODE_GROUP_UNSUPPORTED: &str = "budget.group_unsupported";
+
 const STATUS_BAD_REQUEST: i64 = 400;
 
 const STATUS_FORBIDDEN: i64 = 403;
@@ -251,6 +255,11 @@ impl Admission {
                     format!("a group value was refused: {reason}"),
                     STATUS_FORBIDDEN,
                 ),
+                BindError::GroupUnsupported => violation(
+                    CODE_GROUP_UNSUPPORTED,
+                    "the group source is not a string or a list of strings",
+                    STATUS_FORBIDDEN,
+                ),
                 BindError::TooManyGroups { count, max } => violation(
                     CODE_TOO_MANY_GROUPS,
                     format!("the identity carries {count} groups; at most {max} are allowed"),
@@ -412,8 +421,8 @@ mod tests {
 
     use super::{
         Admission, AdmissionReport, Alarms, CODE_BACKEND_UNAVAILABLE, CODE_EXHAUSTED,
-        CODE_GROUP_REJECTED, CODE_RESOURCE_MISSING, CODE_TOO_MANY_GROUPS, CheckHandler, REPORT_KEY,
-        ReportHandler,
+        CODE_GROUP_REJECTED, CODE_GROUP_UNSUPPORTED, CODE_RESOURCE_MISSING, CODE_TOO_MANY_GROUPS,
+        CheckHandler, REPORT_KEY, ReportHandler,
     };
     use crate::plugins::budget::backend::stub::{Level, StubBackend};
     use crate::plugins::budget::backend::{
@@ -565,6 +574,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_group_claim_is_403_and_reads_nothing() {
+        let backend = StubBackend::default();
+        let mut ext = with_teams(&[]);
+        let mut security = (**ext.security.as_ref().expect("security")).clone();
+        if let Some(subject) = security.subject.as_mut() {
+            subject
+                .claims
+                .insert("groups".to_owned(), json!(["blocked-group", 42]));
+        }
+        ext.security = Some(Arc::new(security));
+        let settings = json!({ "identity": {
+            "tenant": { "value": "team-alpha" },
+            "subjects": [{ "kind": "group", "from": "claim.groups" }],
+        } });
+
+        let (result, _, backend) = check(backend, settings, &ext).await;
+
+        assert_denied(&result, CODE_GROUP_UNSUPPORTED, 403);
+        assert!(backend.reads().is_empty(), "denied before the read");
+    }
+
+    #[tokio::test]
     async fn missing_subjects_still_read_the_tenant() {
         let (result, _, backend) = check(
             StubBackend::default(),
@@ -685,13 +716,11 @@ mod tests {
         })
     }
 
-    /// Parses `config` with the test tenant.
+    /// Parses `config` with the test tenant, unless it names its own identity.
     fn settings(mut config: Value) -> BudgetConfig {
         if let Some(root) = config.as_object_mut() {
-            root.insert(
-                "identity".to_owned(),
-                json!({ "tenant": { "value": "team-alpha" } }),
-            );
+            root.entry("identity")
+                .or_insert_with(|| json!({ "tenant": { "value": "team-alpha" } }));
             root.insert(
                 "connection".to_owned(),
                 json!({ "endpoint": "localhost:6379" }),

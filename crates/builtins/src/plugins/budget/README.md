@@ -120,6 +120,7 @@ The violation carries its HTTP status in `details.http.status`. It never sets
 | `budget.resource_missing` | 503 | the gateway produced no provider |
 | `budget.too_many_groups` | 403 | the identity carries more groups than `max` |
 | `budget.group_rejected` | 403 | a group value fails normalization |
+| `budget.group_unsupported` | 403 | the group source is not a string or a list of strings |
 
 Only exhaustion carries 429, so a client never backs off from a budget for a
 gateway fault.
@@ -141,10 +142,11 @@ are unaffected.
   back to the levels that remain, at least the tenant, so the traffic is
   still budgeted. The gap is logged as `budget.attribution_incomplete`.
 - Groups deny rather than drop, because dropping one would silently skip its
-  budget: more than `max` groups is `budget.too_many_groups`, and a rejected
-  value is `budget.group_rejected`. A group name containing `/` is read, but
-  no Metering Service policy can budget it yet, so it is logged as
-  `budget.attribution_incomplete`.
+  budget: more than `max` groups is `budget.too_many_groups`, a rejected
+  value is `budget.group_rejected`, and a source of the wrong shape, such as
+  a claim holding `["eng", 42]`, is `budget.group_unsupported`. A group name
+  containing `/` is read, but no Metering Service policy can budget it yet,
+  so it is logged as `budget.attribution_incomplete`.
 - A missing model or provider follows `on_missing_dimension`. Under `allow`
   the read omits it and logs `budget.resource_incomplete`.
 
