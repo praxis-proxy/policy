@@ -48,7 +48,8 @@ The map key is a SHA-256 digest of:
 1. the PDP dialect
 2. the call arguments, with YAML mappings hashed in sorted-key order
 3. the complete attribute bag, with keys sorted and `StringSet` members
-   sorted
+   sorted, and what it notes beside the values: lists with a rounded
+   number, keys with more than one value, and names that hold a `.`
 4. the structured request input (`llm_request` and `args`), with JSON
    objects hashed in sorted-key order. An `evaluate` call with no request
    JSON uses the empty input, so it does not collide with a call that

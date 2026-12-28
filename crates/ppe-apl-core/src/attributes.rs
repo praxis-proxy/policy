@@ -151,6 +151,38 @@ impl AttributeBag {
         !self.ambiguous.is_empty()
     }
 
+    /// What the bag notes beside its values, always in the same order.
+    /// [`Self::is_rounded_list`], [`Self::is_ambiguous`] and
+    /// [`Self::resolve_key`] go by it, so whoever keeps an answer about a bag has
+    /// to tell apart two bags that differ only here.
+    pub fn notes(&self) -> Value {
+        let sorted = |keys: &HashSet<String>| -> Value {
+            let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.into()
+        };
+        let names = self.noted.iter().map(|(path, names)| {
+            let names = names.clone().map(|names| {
+                let listed = Vec::<Listed>::from(names).into_iter();
+                listed
+                    .map(|(depth, name, is_value)| {
+                        Value::Array(vec![
+                            depth.into(),
+                            String::from(name).into(),
+                            is_value.into(),
+                        ])
+                    })
+                    .collect::<Value>()
+            });
+            (path.clone(), names.unwrap_or_default())
+        });
+        Value::Array(vec![
+            sorted(&self.rounded),
+            sorted(&self.ambiguous),
+            Value::Object(names.collect()),
+        ])
+    }
+
     /// Remove the value at `key`, returning it if present.
     pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
         self.ambiguous.remove(key);
@@ -484,8 +516,10 @@ struct Found {
 }
 
 impl Names {
+    /// The names in `members`, sorted: a `HashMap` yields them in another order
+    /// each time, and [`AttributeBag::notes`] must not depend on it.
     fn of<'v>(members: impl IntoIterator<Item = (&'v String, &'v Value)>) -> Self {
-        let inside = members
+        let mut inside: Vec<(Box<str>, Self)> = members
             .into_iter()
             .map(|(name, value)| {
                 let names = match value {
@@ -498,6 +532,7 @@ impl Names {
                 (name.as_str().into(), names)
             })
             .collect();
+        inside.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         Self {
             is_value: false,
             inside,
