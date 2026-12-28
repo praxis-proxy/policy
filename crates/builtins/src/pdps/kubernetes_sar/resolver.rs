@@ -225,7 +225,10 @@ impl PdpResolver for SubjectAccessReviewResolver {
             Ok(None) => return Ok(PdpDecision::input_too_deep()),
             Err(cause) => {
                 tracing::debug!(cause, "kubernetes-sar: could not build the review; denying");
-                return Ok(deny(vec![format!("kubernetes-sar: {cause}")]));
+                return Ok(PdpDecision {
+                    cacheable: false,
+                    ..deny(vec![format!("kubernetes-sar: {cause}")])
+                });
             },
         };
 
@@ -236,6 +239,10 @@ impl PdpResolver for SubjectAccessReviewResolver {
                 diagnostics,
             }),
             Ok(Verdict::NotAllowed(diagnostics)) => Ok(deny(diagnostics)),
+            Ok(Verdict::NotAllowedWithError(diagnostics)) => Ok(PdpDecision {
+                cacheable: false,
+                ..deny(diagnostics)
+            }),
             Err(cause) => self.on_error_outcome(&cause),
         }
     }

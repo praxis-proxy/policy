@@ -75,6 +75,9 @@ pub(crate) enum Verdict {
     Allowed(Vec<String>),
     /// An authorizer denied it, or none had an opinion.
     NotAllowed(Vec<String>),
+    /// Not allowed, and an authorizer reported an error, so the next review can
+    /// have another answer.
+    NotAllowedWithError(Vec<String>),
 }
 
 /// Read the verdict from a review answer.
@@ -110,10 +113,12 @@ pub(crate) fn read_verdict(body: &[u8]) -> Result<Verdict, String> {
     };
 
     let mut diagnostics = Vec::new();
+    let mut has_error = false;
     for field in ["reason", "evaluationError"] {
         if let Some(text) = status.get(field).and_then(Value::as_str)
             && !text.is_empty()
         {
+            has_error |= field == "evaluationError";
             diagnostics.push(format!("kubernetes-sar {field}: {text}"));
         }
     }
@@ -125,6 +130,8 @@ pub(crate) fn read_verdict(body: &[u8]) -> Result<Verdict, String> {
     // server; deny rather than trust either flag.
     Ok(if allowed && !denied {
         Verdict::Allowed(diagnostics)
+    } else if has_error {
+        Verdict::NotAllowedWithError(diagnostics)
     } else {
         Verdict::NotAllowed(diagnostics)
     })

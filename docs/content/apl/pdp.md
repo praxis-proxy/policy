@@ -59,7 +59,7 @@ global:
 A `pdp:` entry may carry an optional `cache:` block with positive
 `ttl_seconds` and `max_entries`. Omission leaves evaluation uncached.
 The cache stores Allow and Deny only when the resolver marks the result as
-cacheable; dispatch errors are never stored. The `cel` and `opa` resolvers
+cacheable; dispatch errors are never stored. The built-in resolvers
 never mark a decision from an error as cacheable, including an
 `on_error: allow` or `on_error: deny` fallback: the current request follows
 `on_error`, and the next one evaluates again.
@@ -645,7 +645,9 @@ ClusterRole grants together with `tokenreviews`.
 The `cache:` option above applies, and it keys on the whole bag. While an
 answer is cached, an RBAC change waits out its `ttl_seconds`. Neither
 `on_error` fallback is cached: the current request follows `on_error`, and
-the next request asks the API server again.
+the next request asks the API server again. The same goes for a denial that
+carries an `evaluationError`. The API server also sends one for a binding whose
+role is gone, so remove such bindings to get those denials cached.
 
 [SubjectAccessReview]: https://kubernetes.io/docs/reference/kubernetes-api/authorization-resources/subject-access-review-v1/
 

@@ -127,6 +127,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **The Vault delegator reads a secret again after `cache.ttl_seconds`** also when
   the host was suspended in between.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **The decision cache does not keep denials that come from an error.** Cedar's
+  denial after an evaluation error and a Kubernetes denial with an
+  `evaluationError` were kept for `ttl_seconds`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Header names match by ASCII case only.**
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 

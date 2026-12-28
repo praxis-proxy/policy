@@ -156,7 +156,7 @@ pub fn translate(response: &cedar_policy::Response, policy_set: &PolicySet) -> P
             .cloned()
             .unwrap_or_else(|| "cedar.evaluation_error".to_owned());
         return PdpDecision {
-            cacheable: true,
+            cacheable: false,
             decision: Decision::Deny {
                 reason: Some(reason),
                 rule_source,
