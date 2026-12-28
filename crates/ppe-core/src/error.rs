@@ -79,6 +79,14 @@ pub enum PluginError {
         message: String,
     },
 
+    /// The engine changed, or was busy, while a load, a secret reload or an
+    /// initialization ran. Nothing was applied, so the caller can retry.
+    #[error("engine conflict: {message}")]
+    Conflict {
+        /// What the call met, and when to retry.
+        message: String,
+    },
+
     /// A hook type was not found in the registry.
     #[error("unknown hook type: {hook_type}")]
     UnknownHook {
@@ -199,6 +207,13 @@ impl From<&PluginError> for PluginErrorRecord {
                 plugin_name: String::new(),
                 message: message.clone(),
                 code: Some("config".into()),
+                details: HashMap::new(),
+                proto_error_code: None,
+            },
+            PluginError::Conflict { message } => Self {
+                plugin_name: String::new(),
+                message: message.clone(),
+                code: Some("conflict".into()),
                 details: HashMap::new(),
                 proto_error_code: None,
             },
@@ -387,6 +402,17 @@ mod tests {
     /// Config and unknown-hook failures are not attributable to a running
     /// plugin, so the name is empty rather than a placeholder that would read as
     /// a real plugin in a dashboard.
+    #[test]
+    fn a_conflict_has_its_own_code() {
+        let record: PluginErrorRecord = (&PluginError::Conflict {
+            message: "retry the load".to_owned(),
+        })
+            .into();
+        assert_eq!(record.plugin_name, "");
+        assert_eq!(record.code.as_deref(), Some("conflict"));
+        assert_eq!(record.message, "retry the load");
+    }
+
     #[test]
     fn config_and_unknown_hook_errors_carry_no_plugin_name() {
         let cfg: PluginErrorRecord = (&PluginError::Config {

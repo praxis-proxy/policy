@@ -1879,7 +1879,7 @@ fn refuse_changed_secrets(
 /// A config snapshot and its resolved secrets have to cross initialization as
 /// one unit. The caller may retry as soon as the in-progress call returns.
 fn config_load_during_initialization() -> Box<PluginError> {
-    Box::new(PluginError::Config {
+    Box::new(PluginError::Conflict {
         message: "cannot load config while initialize() is in progress; retry after it returns"
             .to_owned(),
     })
@@ -1887,14 +1887,14 @@ fn config_load_during_initialization() -> Box<PluginError> {
 
 /// A retryable load conflict: publishing would undo a change made meanwhile.
 fn config_changed_during_load() -> Box<PluginError> {
-    Box::new(PluginError::Config {
+    Box::new(PluginError::Conflict {
         message: "the engine changed while the config was loading; retry the load".to_owned(),
     })
 }
 
 /// The refusal for a lifecycle call a config visitor makes on its own load.
 fn engine_is_loading() -> Box<PluginError> {
-    Box::new(PluginError::Config {
+    Box::new(PluginError::Conflict {
         message: "cannot initialize or reload secrets from a config visitor; retry after the \
                   load returns"
             .to_owned(),
@@ -1903,7 +1903,7 @@ fn engine_is_loading() -> Box<PluginError> {
 
 /// A retryable reload conflict after the installed configuration changed.
 fn config_changed_during_secret_resolution() -> Box<PluginError> {
-    Box::new(PluginError::Config {
+    Box::new(PluginError::Conflict {
         message: "config changed while secrets were being resolved; retry the reload".to_owned(),
     })
 }
@@ -2930,12 +2930,14 @@ impl PolicyEngine {
     ///
     /// Returns `PluginError::Config` when the config fails validation, when a
     /// plugin's `kind` has no registered factory, when a factory rejects the
-    /// plugin's config, when initialization is in progress, when the `secrets:`
-    /// block changes after secrets have resolved (use [`Self::reload_secrets`];
-    /// this path refuses it), or
+    /// plugin's config, when the `secrets:` block changes after secrets have
+    /// resolved (use [`Self::reload_secrets`]; this path refuses it), or
     /// when a registration conflicts with one already present. The existing
     /// snapshot is left in place, so a failed load does not disturb in-flight
     /// requests.
+    ///
+    /// Returns `PluginError::Conflict` when initialization is in progress. The
+    /// load can then be retried.
     pub fn load_config(&self, policy_config: PolicyConfig) -> Result<(), Box<PluginError>> {
         let _loading = self.lock_config_load();
         // A typed config carries no `global.pdp`, so the router holds only the
@@ -2965,11 +2967,14 @@ impl PolicyEngine {
     /// # Errors
     ///
     /// Returns [`PluginError::Config`] if no document is loaded, declarations
-    /// or the selected key are invalid, a read fails, initialization is in
-    /// progress, or the running configuration changes during resolution.
+    /// or the selected key are invalid, or a read fails. Returns
+    /// [`PluginError::Conflict`], which can be retried, if initialization is in
+    /// progress, the running configuration changes during resolution, or a
+    /// config visitor calls this during its load.
     /// Failure and cancellation leave the installed bindings unchanged.
     ///
     /// [`PluginError::Config`]: crate::error::PluginError::Config
+    /// [`PluginError::Conflict`]: crate::error::PluginError::Conflict
     pub async fn reload_secrets(
         &self,
         secrets: crate::secrets::SecretsConfig,
@@ -3428,9 +3433,11 @@ impl PolicyEngine {
     ///
     /// Returns `PluginError::Config` when the YAML does not parse, when it does
     /// not deserialize into a policy document, when plugin loading fails as in
-    /// [`Self::load_config`], when a config visitor rejects a section, or when
-    /// another thread changes the engine during the walk, for example by
-    /// registering a plugin. That last load can be retried.
+    /// [`Self::load_config`], or when a config visitor rejects a section.
+    ///
+    /// Returns `PluginError::Conflict` when initialization is in progress, or
+    /// when another thread changes the engine during the walk, for example by
+    /// registering a plugin. Nothing was applied, and the load can be retried.
     pub fn load_config_yaml(self: &Arc<Self>, yaml: &str) -> Result<(), Box<PluginError>> {
         // Parse once into a Value so the raw shape is available to
         // visitors. Then deserialize from that Value into PolicyConfig —
@@ -7245,6 +7252,8 @@ impl PolicyEngine {
     /// configuration is loaded, also if a plugin of this name is registered
     /// again.
     pub fn unregister(&self, name: &str) -> Option<Arc<PluginRef>> {
+        // Publishing an unchanged snapshot would fail a load on another thread.
+        self.get_plugin(name)?;
         let removed = self.mutate_runtime(|snap| {
             let removed = Arc::make_mut(&mut snap.registry).unregister(name);
             snap.retire_step_overrides(name);

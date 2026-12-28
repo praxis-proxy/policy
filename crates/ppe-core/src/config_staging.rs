@@ -250,12 +250,26 @@ mod tests {
 
         let error = engine
             .load_config_yaml(POLICY)
-            .expect_err("publishing would drop the other thread's plugin")
-            .to_string();
+            .expect_err("publishing would drop the other thread's plugin");
 
-        assert!(error.contains("retry the load"), "{error}");
+        assert!(matches!(*error, PluginError::Conflict { .. }), "{error}");
         assert_eq!(engine.plugin_names(), ["meanwhile"]);
         assert_eq!(engine.dispatch_mode(), DispatchMode::Hooks);
+    }
+
+    #[test]
+    fn unregistering_a_plugin_that_is_not_there_does_not_fail_the_load() {
+        let engine = loaded(HOOKS);
+        engine.register_visitor(visitor(|engine| {
+            on_another_thread(engine, |engine| {
+                assert!(engine.unregister("absent").is_none());
+            });
+            Ok(())
+        }));
+
+        engine
+            .load_config_yaml(POLICY)
+            .expect("nothing changed during the walk");
     }
 
     #[test]
@@ -267,10 +281,9 @@ mod tests {
 
         let error = engine
             .load_config_yaml(POLICY)
-            .expect_err("the snapshot was built for an engine not yet initialized")
-            .to_string();
+            .expect_err("the snapshot was built for an engine not yet initialized");
 
-        assert!(error.contains("retry the load"), "{error}");
+        assert!(matches!(*error, PluginError::Conflict { .. }), "{error}");
         assert!(engine.is_initialized());
     }
 

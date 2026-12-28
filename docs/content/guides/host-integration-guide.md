@@ -13,8 +13,10 @@ Resource and prompt response inspection requires the adapter work in
 `load_config_yaml` replaces the policy in one step. Requests meet the current
 policy until the new one is complete, and a load that fails leaves the current
 policy in place. An engine whose first load fails has no policy, so do not send
-it traffic. Do not register plugins from another thread during a load: the load
-then fails and has to be retried.
+it traffic. Do not change the engine from another thread during a load, for
+example with a plugin registration, `initialize`, `reload_secrets` or
+`set_effect_log`: the load then fails with `PluginError::Conflict`. That error
+means that nothing was applied and that the call can be retried.
 
 ## Message inputs
 
