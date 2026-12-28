@@ -264,16 +264,18 @@ impl PdpResolver for CachedPdpResolver {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
+    use std::collections::HashSet;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use praxis_policy_apl_core::attributes::AttributeBag;
+    use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
     use praxis_policy_apl_core::evaluator::Decision;
     use praxis_policy_apl_core::route::StructuredInput;
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError, PdpResolver};
+    use serde_json::json;
 
     use crate::engine::PolicyEngine;
 
@@ -381,6 +383,157 @@ mod tests {
         );
 
         assert!(!cache.requires_metadata(&call()));
+    }
+
+    /// Two requests that share an entry share a decision, so a part of the
+    /// question that the key leaves out can let one of them go on as the other.
+    #[tokio::test]
+    async fn only_the_same_question_is_answered_from_the_cache() {
+        let bag = |key: &str, value: AttributeValue| {
+            let mut bag = AttributeBag::new();
+            bag.set(key, value);
+            bag
+        };
+        let label = |label: &str| {
+            let labels = HashSet::from([label.to_owned()]);
+            bag("session.labels", AttributeValue::StringSet(labels))
+        };
+        let step = |args: &str| PdpCall {
+            dialect: PdpDialect::Cel,
+            args: args.into(),
+        };
+        let order = |amount: i64| Arc::new(json!({ "items": [{ "amount": amount }] }));
+        let none = || Arc::new(json!({}));
+        let plain = StructuredInput::default;
+        let empty = AttributeBag::new;
+        let questions = [
+            (call(), empty(), plain()),
+            (step("a"), empty(), plain()),
+            (step("b"), empty(), plain()),
+            (call(), bag("subject.id", "alice".into()), plain()),
+            (call(), bag("subject.id", "bob".into()), plain()),
+            (call(), label("pii"), plain()),
+            (call(), label("hr"), plain()),
+            (call(), empty(), StructuredInput::new(None, Some(order(1)))),
+            (call(), empty(), StructuredInput::new(None, Some(order(2)))),
+            (call(), empty(), StructuredInput::new(Some(order(1)), None)),
+            (call(), empty(), StructuredInput::new(Some(order(2)), None)),
+            (
+                call(),
+                empty(),
+                plain().with_metadata(order(1), none(), none()),
+            ),
+            (
+                call(),
+                empty(),
+                plain().with_metadata(order(2), none(), none()),
+            ),
+            (
+                call(),
+                empty(),
+                plain().with_metadata(none(), order(1), none()),
+            ),
+            (
+                call(),
+                empty(),
+                plain().with_metadata(none(), none(), order(1)),
+            ),
+        ];
+        let calls = Arc::new(AtomicU64::new(0));
+        let entries = NonZeroUsize::new(questions.len()).expect("there are questions");
+        let cache = CachedPdpResolver::wrap(
+            Arc::new(CountingResolver {
+                calls: Arc::clone(&calls),
+            }),
+            DecisionCacheConfig::new(Duration::from_secs(60), entries).expect("positive ttl"),
+            Default::default(),
+        );
+
+        // The second time, every question has an answer in the cache.
+        for new_answers in [1, 0] {
+            for (index, (call, bag, structured)) in questions.iter().enumerate() {
+                let before = calls.load(Ordering::SeqCst);
+                cache
+                    .evaluate_structured(call, bag, structured)
+                    .await
+                    .expect("the inner resolver answers");
+                assert_eq!(
+                    calls.load(Ordering::SeqCst) - before,
+                    new_answers,
+                    "question {index}"
+                );
+            }
+        }
+    }
+
+    /// Serving an old allow while the decision point is down would let a caller
+    /// go on after the policy could have changed its mind.
+    #[tokio::test]
+    async fn an_expired_answer_does_not_stand_in_for_a_failure() {
+        struct AllowsOnce(AtomicU64);
+        #[async_trait]
+        impl PdpResolver for AllowsOnce {
+            fn dialect(&self) -> PdpDialect {
+                PdpDialect::Cel
+            }
+            async fn evaluate(
+                &self,
+                _call: &PdpCall,
+                _bag: &AttributeBag,
+            ) -> Result<PdpDecision, PdpError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(PdpError::Dispatch("down".to_owned()));
+                }
+                Ok(PdpDecision {
+                    cacheable: true,
+                    decision: Decision::Allow,
+                    diagnostics: Vec::new(),
+                })
+            }
+        }
+        let ttl = Duration::from_millis(20);
+        let config = DecisionCacheConfig::new(ttl, NonZeroUsize::MIN).expect("positive ttl");
+        let resolver = CachedPdpResolver::wrap(
+            Arc::new(AllowsOnce(AtomicU64::new(0))),
+            config,
+            Default::default(),
+        );
+        let ask = || async { resolver.evaluate(&call(), &AttributeBag::new()).await };
+
+        assert_eq!(ask().await.expect("it answers").decision, Decision::Allow);
+        tokio::time::sleep(ttl * 2).await;
+        // The second time, no expired answer is left.
+        for _ in 0..2 {
+            assert!(matches!(ask().await, Err(PdpError::Dispatch(_))));
+        }
+    }
+
+    /// A caller that keeps asking must not keep an old allow alive.
+    #[tokio::test]
+    async fn using_an_answer_does_not_extend_its_time() {
+        let inner = Arc::new(FixedResolver {
+            calls: AtomicU64::new(0),
+            outcome: PdpDecision {
+                cacheable: true,
+                decision: Decision::Allow,
+                diagnostics: Vec::new(),
+            },
+        });
+        let ttl = Duration::from_millis(200);
+        let config = DecisionCacheConfig::new(ttl, NonZeroUsize::MIN).expect("positive ttl");
+        let wrapped = Arc::clone(&inner);
+        let resolver = CachedPdpResolver::wrap(wrapped, config, Default::default());
+
+        // Far longer than the answer lasts, so a slow machine changes nothing.
+        let started = std::time::Instant::now();
+        while inner.calls.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < ttl * 25, "it never asked again");
+            resolver
+                .evaluate(&call(), &AttributeBag::new())
+                .await
+                .expect("it answers");
+            tokio::time::sleep(ttl / 40).await;
+        }
     }
 
     #[tokio::test]

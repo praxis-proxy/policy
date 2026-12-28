@@ -6383,6 +6383,7 @@ plugins:
         for cap in [
             crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
             crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION,
             crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
         ] {
             let yaml = format!(

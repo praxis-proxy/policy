@@ -507,6 +507,27 @@ mod tests {
     }
 
     #[test]
+    fn every_secret_header_of_one_contract_is_marked() {
+        let mut secrets = contract(&["X-First", "X-Plain", "x-second", "X-Third"], &[]);
+        for (at, key) in [(0, "first"), (2, "second"), (3, "third")] {
+            secrets.headers[at].source = ResolvedSource::From(SourcePath::Secret(key.into()));
+        }
+        let rendered = secrets
+            .headers
+            .iter()
+            .map(|header| (header.name.clone(), "value".to_owned()))
+            .collect::<Vec<_>>();
+        let mut ext = request(&[]);
+
+        apply(&secrets, &rendered, &mut ext, Direction::Request);
+
+        let markers = &ext.http.as_ref().unwrap().secret_headers.markers;
+        let mut marked: Vec<_> = markers.keys().map(String::as_str).collect();
+        marked.sort_unstable();
+        assert_eq!(marked, ["x-first", "x-second", "x-third"]);
+    }
+
+    #[test]
     fn an_omitted_secret_has_no_provenance() {
         let mut secret = contract(&["X-Key"], &[]);
         secret.headers[0].source = ResolvedSource::From(SourcePath::Secret("key".into()));

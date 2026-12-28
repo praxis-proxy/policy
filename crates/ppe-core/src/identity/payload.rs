@@ -904,6 +904,54 @@ mod tests {
         assert!(published.delegation.is_some());
     }
 
+    #[test]
+    fn publishing_an_identity_keeps_every_other_security_field() {
+        use crate::extensions::{
+            DataPolicy, MonotonicSet, ObjectSecurityProfile, ResolvedSession, SessionSource,
+        };
+
+        let before = SecurityExtension {
+            auth_method: Some("jwt".to_owned()),
+            caller_workload: Some(WorkloadIdentity::default()),
+            classification: Some("internal".to_owned()),
+            client: Some(ClientExtension::default()),
+            data: HashMap::from([("salary".to_owned(), DataPolicy::default())]),
+            labels: MonotonicSet::from_set(HashSet::from(["PII".to_owned()])),
+            objects: HashMap::from([("hr".to_owned(), ObjectSecurityProfile::default())]),
+            session: Some(ResolvedSession {
+                audit_id: "earlier".to_owned(),
+                source: SessionSource::Agent,
+            }),
+            subject: Some(SubjectExtension::default()),
+            this_workload: Some(WorkloadIdentity::default()),
+        };
+        let extensions = Extensions {
+            security: Some(Arc::new(before.clone())),
+            ..Default::default()
+        };
+
+        let mut identity = subject_with_chain("alice", None);
+        identity.client = Some(ClientExtension {
+            client_id: "agent".to_owned(),
+            ..Default::default()
+        });
+        identity.caller_workload = Some(WorkloadIdentity {
+            spiffe_id: Some("spiffe://example/agent".to_owned()),
+            ..Default::default()
+        });
+
+        let published = identity.apply_to_extensions(extensions);
+
+        let mut after = published.security.as_deref().cloned().unwrap();
+        assert_eq!(after.subject, identity.subject);
+        assert_eq!(after.client, identity.client);
+        assert_eq!(after.caller_workload, identity.caller_workload);
+        after.subject = before.subject.clone();
+        after.client = before.client.clone();
+        after.caller_workload = before.caller_workload.clone();
+        assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    }
+
     // -------------------------------------------------------------------------
     // Token Binding
     // -------------------------------------------------------------------------

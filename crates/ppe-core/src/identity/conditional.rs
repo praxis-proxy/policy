@@ -1424,6 +1424,7 @@ mod tests {
         );
         for predicate in [
             "http.authorization.scheme == 'bearer'",
+            "exists(http.authorization.credentials)",
             "exists(http.authorization.unverified_jwt_issuer)",
             "exists(http.request_headers['authorization'])",
         ] {
@@ -1435,6 +1436,26 @@ mod tests {
             Ok(true),
             "a condition that does not read the ambiguous header still holds"
         );
+
+        for predicate in [
+            "http.request_headers['x-tenant'] == 'a'",
+            "!(http.request_headers['x-tenant'] == 'a')",
+            "http.method == 'GET' & !(http.request_headers['x-tenant'] == 'a')",
+            "http.request_headers['x-key'] == 'k' | http.request_headers['x-tenant'] == 'a'",
+            "http.request_headers['x-tenant'] == 'a' | http.request_headers['x-key'] == 'k'",
+        ] {
+            // A resolver refuses a header under two spellings, also when both
+            // values are equal, so a condition does too.
+            for second in ["a", "b"] {
+                let tenants = [("X-Tenant", "a"), ("x-tenant", second)];
+                let with_key = [("x-key", "k"), tenants[0], tenants[1]];
+                for headers in [&tenants[..], &with_key[..]] {
+                    let ext = request_with("GET", "/", headers);
+                    let err = holds(predicate, &ext).expect_err(predicate);
+                    assert!(err.reason.contains("`x-tenant`"), "{err}");
+                }
+            }
+        }
     }
 
     #[test]
