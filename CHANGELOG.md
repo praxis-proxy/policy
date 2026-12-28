@@ -69,7 +69,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Breaking: every plugin in an `authentication:` list must serve
   `identity.resolve`.** One that did not was skipped, and the request went on
   without it. Such a configuration no longer loads, and requests that need an
-  unregistered resolver deny with `auth.resolver_unavailable`.
+  unregistered resolver deny with `auth.resolver_unavailable`. A group branch or
+  `when:` step that a host built without a resolver no longer loads either.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an unknown entity type is denied** with `unknown_entity_type` when
   the configuration declares a policy.

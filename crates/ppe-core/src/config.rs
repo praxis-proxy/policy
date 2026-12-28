@@ -4973,8 +4973,9 @@ fn authentication_sections(
 /// Returns `PluginError::Config` naming the step, when no decision point
 /// evaluates the condition, when it does not compile, or when it reads a
 /// variable other than `http`: nothing else is known before identity is
-/// resolved. Also when an `exclusive: true` group has fewer than two
-/// conditions or its unconditional branch is not last.
+/// resolved. Also when a branch or a `when:` step names no resolver, and when an
+/// `exclusive: true` group has fewer than two conditions or its unconditional
+/// branch is not last.
 pub(crate) fn validate_authentication_conditions(
     config: &PolicyConfig,
     pdps: &dyn praxis_policy_apl_core::step::PdpResolver,
@@ -5007,10 +5008,16 @@ pub(crate) fn validate_authentication_conditions(
             let at = format!("{section} authentication step [{i}]");
             match entry {
                 AuthenticationEntry::Resolver(_) => {},
-                AuthenticationEntry::When { condition, .. } => check(condition, &at)?,
+                AuthenticationEntry::When { condition, run, .. } => {
+                    // The parser refuses this; a step built in code skips it.
+                    if run.is_empty() {
+                        return Err(config_error(format!("{at}: `do:` names no resolver")));
+                    }
+                    check(condition, &at)?;
+                },
                 AuthenticationEntry::FirstApplicable(group) => {
-                    // The parser checks an exclusive group's shape; a group
-                    // built in code skips it, and selection relies on it.
+                    // The parser checks a group's shape; a group built in code
+                    // skips it, and selection relies on it.
                     if let Some(error) = group.structure_error() {
                         return Err(config_error(format!("{at}: {error}")));
                     }
@@ -8463,6 +8470,47 @@ global:
             error.to_string().contains("must be the last branch"),
             "the error says where the fallback belongs, got {error}"
         );
+    }
+
+    /// A request that chose it would go on without a resolver.
+    #[test]
+    fn a_step_built_in_code_that_names_no_resolver_is_refused() {
+        use crate::identity::AuthenticationEntry;
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: api-key, kind: builtin, hooks: [identity.resolve] }
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - when: "exists(http.request_headers['x-api-key'])"
+      do: [api-key]
+    - first_applicable:
+        steps:
+          - when: "exists(http.request_headers['x-api-key'])"
+            do: [api-key]
+          - corp-jwt
+"#;
+        let pdps = crate::pdp::PdpRouter::new();
+        for (step, branch, expected) in [
+            (0, 0, "authentication step [0]: `do:` names no resolver"),
+            (1, 0, "branch [0] of the `first_applicable:` group names no"),
+            (1, 1, "branch [1] of the `first_applicable:` group names no"),
+        ] {
+            let mut cfg = parse_config(yaml).unwrap();
+            validate_authentication_conditions(&cfg, &pdps).expect("the fixture is valid");
+            let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+            match &mut steps[step] {
+                AuthenticationEntry::When { run, .. } => run.clear(),
+                AuthenticationEntry::FirstApplicable(group) => group.branches[branch].run.clear(),
+                AuthenticationEntry::Resolver(_) => panic!("the fixture has no plain entry"),
+            }
+            let error = validate_authentication_conditions(&cfg, &pdps)
+                .expect_err("a step with nothing to run fails the load");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]
