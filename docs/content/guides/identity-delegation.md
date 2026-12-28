@@ -865,6 +865,12 @@ Group names containing `:` cannot be used in attribute paths such as
 require(subject.roles contains "system:authenticated")
 ```
 
+If the answer carries an `expires_at` (`expires_at_field`), it must be an
+RFC 3339 timestamp. PPE enforces it on every request, including a cached one, and
+denies one it cannot read, `null` included, as `auth.directory_unavailable`. Set
+`expiry: directory` to leave expiry to the directory; the field is then projected
+like any other.
+
 An invalid key returns HTTP 200 with `valid: false`; a failed directory request
 denies as `auth.directory_unavailable`. In `prefix: "Bearer sk-oai-"`, the
 `Bearer` scheme is matched without case and removed. The `sk-oai-` prefix stays
