@@ -362,6 +362,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_checker_registered_again_must_still_be_able_to_deny() {
+        use crate::plugin::{OnError, PluginMode};
+
+        for (mode, on_error, passes) in [
+            (PluginMode::Sequential, OnError::Fail, true),
+            (PluginMode::Sequential, OnError::Ignore, false),
+            (PluginMode::Sequential, OnError::Disable, false),
+            (PluginMode::Transform, OnError::Fail, false),
+            (PluginMode::Audit, OnError::Fail, false),
+            (PluginMode::Concurrent, OnError::Fail, false),
+            (PluginMode::FireAndForget, OnError::Fail, false),
+        ] {
+            let (engine, calls) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", "{ vouch: [subject, client] }")
+            ))
+            .await;
+            let removed = engine.unregister("kc").expect("registered");
+            let case = format!("{mode:?} with on_error: {on_error}");
+            let config = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            let again = Arc::new(Checker {
+                calls: Arc::clone(&calls),
+                cfg: config.clone(),
+            });
+            engine
+                .register_raw::<crate::revocation::RevocationHook>(
+                    Arc::<Checker>::clone(&again),
+                    config,
+                    Arc::new(CheckerHandler(again)),
+                )
+                .expect("the name is free");
+
+            let denied = check(&engine, both_slots()).await;
+
+            assert_eq!(
+                denied.map(|violation| violation.code).as_deref(),
+                (!passes).then_some(REVOCATION_UNAVAILABLE_CODE),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_request_with_no_route_metadata_is_refused_when_only_revocation_is_configured() {
         let (engine, _) = engine(&format!(
             "{}global:\n  revocation: [kc]\n",

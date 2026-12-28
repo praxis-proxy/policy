@@ -6141,6 +6141,22 @@ impl PolicyEngine {
                     );
                     return Err(RouteResolutionError::RevocationUnavailable);
                 }
+                // The load checks both settings, but the host can register the
+                // plugin again with others.
+                if let Some(lenient) = checkers.iter().find(|entry| {
+                    let config = entry.plugin_ref.trusted_config();
+                    config.mode != crate::plugin::PluginMode::Sequential
+                        || config.on_error != crate::plugin::OnError::Fail
+                }) {
+                    error!(
+                        plugin = %lenient.plugin_ref.name(),
+                        "a revocation checker on this route is not registered as `sequential` \
+                         with `on_error: fail`, so its denial or failure could be ignored; \
+                         requests it covers are denied with auth.revocation_unavailable until it \
+                         is registered with both",
+                    );
+                    return Err(RouteResolutionError::RevocationUnavailable);
+                }
                 RouteEntries::flat(checkers)
             },
             // A step that only observes never blocks a bind, so only an
