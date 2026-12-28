@@ -62,6 +62,7 @@ help:
 	@echo "  test-resilience   Resilience suite (dependency failure, concurrency)"
 	@echo "  test-security     Security suite (adversarial inputs)"
 	@echo "  test-verification Test the dispatch checker"
+	@echo "  check-session-model  Check the session label model with TLC (needs Java, not CI)"
 	@echo "  test-tsan         Engine concurrency stress under ThreadSanitizer (nightly)"
 	@echo "  bench-pdp-cache   PDP and metadata cache hit vs miss (on demand, not CI)"
 	@echo ""
@@ -464,6 +465,10 @@ test-security:
 test-verification:
 	@$(CARGO) test --locked --manifest-path verification/dispatch-checker/Cargo.toml \
 		--target-dir target/dispatch-checker
+
+.PHONY: check-session-model
+check-session-model:
+	@python3 verification/models/session/check.py
 
 # ThreadSanitizer on the engine concurrency stress test. Needs nightly, a
 # Linux target, and an instrumented libstd (`-Zbuild-std`). The sanitizer
