@@ -16,6 +16,8 @@
 //! the evaluator on a non-Tokio executor unwinds out of
 //! `evaluate_effects` on every `Effect::Pdp` instead of failing closed.
 
+#![cfg_attr(verus, feature(proc_macro_hygiene))]
+
 /// External attribute sources loaded at config time.
 pub mod attribute_source;
 /// The flat attribute bag policies are evaluated against.

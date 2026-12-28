@@ -1043,6 +1043,22 @@ mod tests {
     }
 
     #[test]
+    fn two_values_with_one_key_give_no_answer_whatever_their_type() {
+        for value in ["null", "false", "5", "1.5", "\"a\"", "[]", "[\"a\"]"] {
+            let value: Value = serde_json::from_str(value).unwrap();
+            let tree = serde_json::json!({
+                "5": { "kid": { "open": true } },
+                "5.kid": { "open": value },
+            });
+            let mut bag = AttributeBag::new();
+            bag.set("args.id", "5.kid");
+            bag.note_names("data", tree.as_object().unwrap());
+            bag.lookup_key("data[args.id].open")
+                .expect_err(&value.to_string());
+        }
+    }
+
+    #[test]
     fn a_looked_up_value_with_a_dot_reads_what_the_tree_holds() {
         let shapes = |n: i64| {
             [

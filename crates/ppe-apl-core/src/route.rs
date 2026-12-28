@@ -1659,6 +1659,255 @@ mod tests {
         assert_eq!(payload.args["ssn"], json!("*******6789"));
     }
 
+    /// Allows a call whose args are `true`, and finds that every condition holds.
+    struct PdpByArgs;
+    #[async_trait]
+    impl PdpResolver for PdpByArgs {
+        fn dialect(&self) -> PdpDialect {
+            PdpDialect::Cedar
+        }
+        async fn evaluate(
+            &self,
+            call: &PdpCall,
+            _bag: &AttributeBag,
+        ) -> Result<PdpDecision, PdpError> {
+            Ok(PdpDecision {
+                cacheable: true,
+                decision: if call.args == serde_yaml::Value::Bool(true) {
+                    Decision::Allow
+                } else {
+                    Decision::Deny {
+                        reason: None,
+                        rule_source: String::new(),
+                    }
+                },
+                diagnostics: vec![],
+            })
+        }
+        async fn evaluate_condition(
+            &self,
+            _call: &PdpCall,
+            _bag: &AttributeBag,
+            _structured: &StructuredInput,
+        ) -> Result<bool, PdpError> {
+            Ok(true)
+        }
+    }
+
+    /// In every kind of step, first or later in its list, in both phases, and for
+    /// several kinds of value without an order. An approval's scope has a test of
+    /// its own.
+    #[tokio::test]
+    async fn a_condition_without_an_answer_denies_in_every_place() {
+        let condition = || crate::parser::parse_predicate("args.amount > 10").expect("it parses");
+        let when = || Effect::When {
+            condition: condition(),
+            body: vec![Effect::Allow],
+            source: "inner".to_owned(),
+        };
+        let is_text = || Stage::Type(crate::pipeline::TypeCheck::Str);
+        let redact = || Stage::Redact {
+            condition: Some(condition()),
+        };
+        let call = |allows: bool| PdpCall {
+            dialect: PdpDialect::Cedar,
+            args: allows.into(),
+        };
+        let places = [
+            when(),
+            Effect::When {
+                condition: Expression::Always,
+                body: vec![Effect::Allow, when()],
+                source: "outer".to_owned(),
+            },
+            Effect::Sequential(vec![Effect::Allow, when()]),
+            Effect::Parallel(vec![Effect::Allow, when()]),
+            Effect::Parallel(vec![when(), Effect::Allow]),
+            Effect::WhenPdp {
+                call: call(true),
+                body: vec![Effect::Allow, when()],
+                source: "outer".to_owned(),
+            },
+            Effect::Pdp {
+                call: call(true),
+                on_allow: vec![Effect::Allow, when()],
+                on_deny: vec![],
+            },
+            Effect::Pdp {
+                call: call(false),
+                on_allow: vec![],
+                on_deny: vec![Effect::Allow, when()],
+            },
+        ];
+        let pdp: Arc<dyn PdpResolver> = Arc::new(PdpByArgs);
+        let fields = || json!({ "name": "a", "ssn": "1" });
+        for value in [
+            crate::AttributeValue::from("many"),
+            true.into(),
+            crate::AttributeValue::StringSet(std::collections::HashSet::from(["25".to_owned()])),
+            crate::AttributeValue::NonScalar,
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", value);
+            for post in [false, true] {
+                let field = Effect::FieldOp {
+                    path: if post { "result.ssn" } else { "args.ssn" }.to_owned(),
+                    stages: vec![is_text(), redact()],
+                };
+                let mut routes = Vec::new();
+                for place in places.iter().chain([&field]) {
+                    let mut route = CompiledRoute::new("pay");
+                    let phase = if post {
+                        &mut route.post_invocation
+                    } else {
+                        &mut route.pre_invocation
+                    };
+                    phase.push(place.clone());
+                    routes.push(route);
+                }
+                // A field's own rule, in the `args:` or `result:` section.
+                let mut route = CompiledRoute::new("pay");
+                let rules = if post {
+                    &mut route.result
+                } else {
+                    &mut route.args
+                };
+                rules.push(field_rule("absent", vec![is_text()]));
+                rules.push(field_rule("name", vec![is_text()]));
+                rules.push(field_rule("ssn", vec![is_text(), redact()]));
+                routes.push(route);
+
+                for route in &routes {
+                    let mut payload = RoutePayload::with_result(fields(), fields());
+                    let decision = evaluate_route(
+                        route,
+                        &mut bag.clone(),
+                        &mut payload,
+                        &pdp,
+                        &plugins(),
+                        &delegations(),
+                        &elicitations(),
+                    )
+                    .await
+                    .decision;
+                    assert!(
+                        matches!(&decision, Decision::Deny { reason: Some(reason), .. }
+                            if reason.contains("args.amount")),
+                        "{route:?}: {decision:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A field that is sent has something to redact, whatever its type.
+    #[tokio::test]
+    async fn a_redact_without_an_answer_denies_for_a_field_of_any_type() {
+        let redact = || Stage::Redact {
+            condition: Some(crate::parser::parse_predicate("args.amount > 10").expect("it parses")),
+        };
+        let mut bag = AttributeBag::new();
+        bag.set("args.amount", "many");
+        for value in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(1.5),
+            json!(""),
+            json!("a"),
+            json!([]),
+            json!(["a"]),
+            json!([null]),
+            json!({}),
+            json!({ "a": null }),
+        ] {
+            for post in [false, true] {
+                let side = if post { "result" } else { "args" };
+                for (field, sent) in [
+                    ("ssn", json!({ "ssn": value })),
+                    ("o.ssn", json!({ "o": { "ssn": value } })),
+                    ("l.ssn", json!({ "l": [{ "id": 1 }, { "ssn": value }] })),
+                ] {
+                    let mut as_step = CompiledRoute::new("pay");
+                    let mut as_rule = CompiledRoute::new("pay");
+                    let (steps, rules) = if post {
+                        (&mut as_step.post_invocation, &mut as_rule.result)
+                    } else {
+                        (&mut as_step.pre_invocation, &mut as_rule.args)
+                    };
+                    steps.push(Effect::FieldOp {
+                        path: format!("{side}.{field}"),
+                        stages: vec![redact()],
+                    });
+                    rules.push(field_rule(field, vec![redact()]));
+                    for route in [as_step, as_rule] {
+                        let mut payload = RoutePayload::with_result(sent.clone(), sent.clone());
+                        let decision = evaluate_route(
+                            &route,
+                            &mut bag.clone(),
+                            &mut payload,
+                            &pdp_arc(),
+                            &plugins(),
+                            &delegations(),
+                            &elicitations(),
+                        )
+                        .await
+                        .decision;
+                        assert!(
+                            matches!(&decision, Decision::Deny { reason: Some(reason), .. }
+                                if reason.contains("args.amount")),
+                            "{side}: {sent}: {decision:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ssn.ssn` is gone once `ssn` is redacted, and `z.ssn` comes after it.
+    #[tokio::test]
+    async fn a_field_that_is_already_gone_does_not_keep_the_next_from_being_redacted() {
+        let redact = || vec![Stage::Redact { condition: None }];
+        let sent = json!({ "ssn": { "ssn": "1" }, "z": { "ssn": "2" } });
+        for post in [false, true] {
+            let mut as_step = CompiledRoute::new("pay");
+            let mut as_rule = CompiledRoute::new("pay");
+            let (steps, rules, side) = if post {
+                (&mut as_step.post_invocation, &mut as_rule.result, "result")
+            } else {
+                (&mut as_step.pre_invocation, &mut as_rule.args, "args")
+            };
+            steps.push(Effect::FieldOp {
+                path: format!("{side}.**.ssn"),
+                stages: redact(),
+            });
+            rules.push(field_rule("**.ssn", redact()));
+            for route in [as_step, as_rule] {
+                let mut payload = RoutePayload::with_result(sent.clone(), sent.clone());
+                evaluate_route(
+                    &route,
+                    &mut AttributeBag::new(),
+                    &mut payload,
+                    &pdp_arc(),
+                    &plugins(),
+                    &delegations(),
+                    &elicitations(),
+                )
+                .await;
+                let changed = if post {
+                    payload.result.expect("a result")
+                } else {
+                    payload.args
+                };
+                assert_eq!(
+                    changed,
+                    json!({ "ssn": "[REDACTED]", "z": { "ssn": "[REDACTED]" } }),
+                    "{side}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn args_deny_halts_route() {
         let mut route = CompiledRoute::new("ping");

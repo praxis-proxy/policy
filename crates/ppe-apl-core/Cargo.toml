@@ -59,6 +59,8 @@ test-util = []
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tracing = { workspace = true }
+# Compares random policies with what their steps say.
+proptest = { workspace = true }
 # Path-only rather than `workspace = true`, because the workspace entry carries a
 # version requirement and a self dev-dependency cannot satisfy one: at package
 # time cargo resolves the requirement against the registry, where this version
@@ -69,3 +71,8 @@ praxis-policy-apl-core = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true
+
+# See `evaluator` for what is proved. Verus's library is added to a copy, for the
+# reason given in `praxis-policy-core`.
+[package.metadata.verus]
+verify = true
