@@ -32,6 +32,12 @@
 // and their own ceilings, so a flood of guesses can only ever evict other
 // guesses. Legitimate credentials already cached keep their entries.
 //
+// # A record is not reused past its own expiry
+//
+// The directory may have renewed the credential since, and a held record
+// would deny it as expired until the TTL ran out. So the next request asks
+// again.
+//
 // # Failures are never cached
 //
 // A directory that could not answer is asked again. Caching that would turn a
@@ -42,6 +48,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Instant;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use praxis_policy_core::host::HostServices;
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +124,9 @@ struct Entry {
     record: Option<KeyRecord>,
     /// Milliseconds since the cache was built, after which this is stale.
     expires_at_ms: u64,
+    /// The wall-clock time after which this is stale. The clock above stops
+    /// while the host is suspended.
+    expires_at: DateTime<Utc>,
 }
 
 /// A directory whose answers are reused for a while.
@@ -194,6 +204,22 @@ impl CachingDirectory {
         hash_credential(presented, self.hash_labels)
     }
 
+    /// `record` with the time until which it is reused: `ttl_secs` from `asked`,
+    /// but not past the expiry that the record names.
+    fn entry(record: Option<KeyRecord>, ttl_secs: u64, now: u64, asked: DateTime<Utc>) -> Entry {
+        let ttl = i64::try_from(ttl_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|ttl| asked.checked_add_signed(ttl))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let expiry = record.as_ref().and_then(|record| record.expires_at);
+        Entry {
+            record,
+            expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
+            expires_at: expiry.map_or(ttl, |expiry| expiry.min(ttl)),
+        }
+    }
+
     /// A live entry for `key`, if there is one.
     fn get(map: &RwLock<HashMap<[u8; 32], Entry>>, key: &[u8; 32], now: u64) -> Option<Entry> {
         let guard = map.read().ok()?;
@@ -201,7 +227,7 @@ impl CachingDirectory {
         // Expired entries are left in place for the insert path to clear.
         // Removing here would make every read take a write lock, which is the
         // lock the request path most wants to avoid.
-        (entry.expires_at_ms > now).then(|| entry.clone())
+        (entry.expires_at_ms > now && entry.expires_at > Utc::now()).then(|| entry.clone())
     }
 
     /// Store `entry`, unless the map is full of live entries.
@@ -219,7 +245,8 @@ impl CachingDirectory {
             // Clear what has expired before deciding the map is full. This is
             // the only place expired entries are reclaimed, so it runs on the
             // path that would otherwise grow the map.
-            guard.retain(|_, held| held.expires_at_ms > now);
+            let clock = Utc::now();
+            guard.retain(|_, held| held.expires_at_ms > now && held.expires_at > clock);
             if guard.len() >= capacity {
                 // Still full of live entries, so this answer goes uncached
                 // rather than evicting one that is in use. The entry would
@@ -241,6 +268,7 @@ impl KeyDirectory for CachingDirectory {
     ) -> Result<Option<KeyRecord>, DirectoryError> {
         let key = self.key_of(presented)?;
         let now = self.now_ms();
+        let asked = Utc::now();
 
         if let Some(entry) = Self::get(&self.hits, &key, now) {
             return Ok(entry.record);
@@ -260,21 +288,14 @@ impl KeyDirectory for CachingDirectory {
                 &self.hits,
                 self.config.max_entries,
                 key,
-                Entry {
-                    record: answer.clone(),
-                    expires_at_ms: now.saturating_add(self.config.ttl_secs.saturating_mul(1000)),
-                },
+                Self::entry(answer.clone(), self.config.ttl_secs, now, asked),
                 now,
             ),
             None if self.config.negative_ttl_secs > 0 => Self::put(
                 &self.misses,
                 self.config.max_negative_entries,
                 key,
-                Entry {
-                    record: None,
-                    expires_at_ms: now
-                        .saturating_add(self.config.negative_ttl_secs.saturating_mul(1000)),
-                },
+                Self::entry(None, self.config.negative_ttl_secs, now, asked),
                 now,
             ),
             None => {},

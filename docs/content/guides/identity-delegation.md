@@ -1441,7 +1441,7 @@ require(subject.roles contains "system:serviceaccounts:team-a")
 |---|---|
 | `auth.missing_credential` | nothing at the configured location |
 | `auth.token_unauthenticated` | the API server did not authenticate the token, or not for a configured audience |
-| `auth.token_expired` | a cached answer outlived the token's own `exp` |
+| `auth.token_expired` | the token's own `exp` has passed, although the API server accepted it |
 | `auth.directory_unavailable` | the API server could not answer, or refused the reviewer token (`401`, `403`) |
 | `auth.mapping_failed` | the review resolved and the map could not project it |
 

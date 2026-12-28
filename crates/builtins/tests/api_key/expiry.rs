@@ -150,7 +150,38 @@ async fn a_key_that_expires_while_cached_stops_working() {
 
     assert_eq!(denial_code(&before), None);
     assert_eq!(denial_code(&after).as_deref(), Some("auth.key_expired"));
-    assert_eq!(transport.call_count(), 1, "the second answer was cached");
+    assert_eq!(transport.call_count(), 2, "the directory is asked again");
+}
+
+/// The directory renews the key. The record that the cache holds says otherwise.
+#[tokio::test]
+async fn a_key_that_is_renewed_while_cached_keeps_working() {
+    let resolver = resolver(serde_json::json!({
+        "credential": { "kind": "header", "name": "Authorization" },
+        "provider": { "kind": "http", "url": "https://keys.example/validate" },
+        "record_map": { "subject": { "id": "username" } },
+        "cache": { "ttl_secs": 60 },
+    }))
+    .expect("the config builds");
+    let directory = |expires_at: chrono::DateTime<chrono::Utc>| {
+        let body = format!(
+            r#"{{"valid": true, "username": "alice", "expires_at": "{}"}}"#,
+            expires_at.to_rfc3339()
+        );
+        Arc::new(FakeTransport::new().json("validate", 200, &body))
+    };
+    let soon = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let before = resolve_over_http(&resolver, "sk-oai-secret", directory(soon)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    let renewed = directory(soon + chrono::Duration::days(365));
+    let after = resolve_over_http(&resolver, "sk-oai-secret", Arc::clone(&renewed)).await;
+    let again = resolve_over_http(&resolver, "sk-oai-secret", Arc::clone(&renewed)).await;
+
+    for result in [before, after, again] {
+        assert_eq!(denial_code(&result), None);
+    }
+    assert_eq!(renewed.call_count(), 1, "the renewed record is cached");
 }
 
 /// `expiry: directory` leaves the date to the directory, and the field to the
