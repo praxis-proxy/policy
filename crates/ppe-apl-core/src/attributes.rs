@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::iter::Peekable;
 use std::ops::Range;
 
 /// A single attribute value the evaluator can compare against.
@@ -95,14 +96,11 @@ pub struct AttributeBag {
     /// Keys that the request gives more than one value. They hold none.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     ambiguous: HashSet<String>,
-    /// The paths given to [`AttributeBag::note_names`].
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    noted: HashSet<String>,
-    /// For each key beneath those paths that has a name with a `.`, where in the
-    /// key those dots are. A key alone does not tell the name `5.kid` from `kid`
-    /// inside `5`. `None` if more than one value has the key.
+    /// The paths given to [`AttributeBag::note_names`], with the names beneath
+    /// them. A key alone does not tell the name `5.kid` from `kid` inside `5`.
+    /// `None` if no name holds a `.`: a key then says it all.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    dotted: HashMap<String, Option<Vec<usize>>>,
+    noted: HashMap<String, Option<Names>>,
 }
 
 impl AttributeBag {
@@ -157,11 +155,19 @@ impl AttributeBag {
     pub fn remove(&mut self, key: &str) -> Option<AttributeValue> {
         self.ambiguous.remove(key);
         self.rounded.remove(key);
-        self.dotted.remove(key);
+        for (path, names) in &mut self.noted {
+            if let (Some(names), Some(beneath)) = (names, beneath(key, path)) {
+                names.forget(beneath);
+            }
+        }
         self.attrs.remove(key)
     }
 
     /// Merge all attributes from `other`, replacing keys already present.
+    ///
+    /// If both noted the names beneath one path, those of `other` count. A key
+    /// beneath it that only `self` has is then no longer checked, so remove such
+    /// keys first.
     pub fn extend(&mut self, other: Self) {
         self.ambiguous.retain(|key| !other.attrs.contains_key(key));
         for key in other.ambiguous {
@@ -169,67 +175,64 @@ impl AttributeBag {
         }
         self.rounded.retain(|key| !other.attrs.contains_key(key));
         self.rounded.extend(other.rounded);
-        self.dotted.retain(|key, _| !other.attrs.contains_key(key));
         self.attrs.extend(other.attrs);
-        self.dotted.extend(other.dotted);
         self.noted.extend(other.noted);
     }
 
-    /// Note which names in a JSON object hold a `.`. `path` is the key that its
-    /// `members` are flattened under. Beneath it, a value with a `.` between `[`
-    /// and `]` then reads only an entry with that very name, not one that is
-    /// nested deeper.
+    /// Note the names in a JSON object. `path` is the key that its `members` are
+    /// flattened under. Beneath it, a value between `[` and `]` then reads only an
+    /// entry with that very name, not one that is nested deeper or whose name goes
+    /// on after a `.`.
     pub fn note_names<'v>(
         &mut self,
         path: &str,
         members: impl IntoIterator<Item = (&'v String, &'v Value), IntoIter: Clone>,
     ) {
-        if !self.noted.insert(path.to_owned()) {
-            let beneath = format!("{path}.");
-            self.dotted.retain(|key, _| !key.starts_with(&beneath));
-        }
         let members = members.into_iter();
-        if !members
+        let names = members
             .clone()
             .any(|(name, value)| has_dotted_name(name, value))
-        {
-            return;
-        }
-        let mut entries = HashMap::new();
-        for (name, value) in members {
-            note_entry(path, &[], name, value, &mut entries);
-        }
-        self.dotted
-            .extend(entries.into_iter().filter_map(|(key, entry)| {
-                let dots = (entry.values < 2).then_some(entry.dots);
-                (dots.as_ref().is_none_or(|dots| !dots.is_empty())).then_some((key, dots))
-            }));
+            .then(|| Names::of(members));
+        self.noted.insert(path.to_owned(), names);
     }
 
-    /// Whether the value at `key` is in an entry whose whole name is what `key`
-    /// has at `looked_up`: `None` if it is in another entry, and an error if more
-    /// than one value has the key. Where no names were noted, the key alone has
-    /// to do.
-    fn is_in_entry(&self, key: &str, looked_up: &Range<usize>) -> Option<Result<(), ()>> {
-        let mut above = key.get(..looked_up.start);
-        while !above.is_some_and(|path| self.noted.contains(path)) {
-            let Some((path, _)) = above.and_then(|path| path.rsplit_once('.')) else {
-                return Some(Ok(()));
-            };
-            above = Some(path);
-        }
-        let Some(dots) = self.dotted.get(key)? else {
-            return Some(Err(()));
+    /// Whether the value at `key` is in the entries whose whole names are what
+    /// `key` has at `looked_up`: `None` if one of them goes past its entry, and an
+    /// error if one is only a part of a longer name, or if more than one value has
+    /// the key. Where no names were noted, the key alone has to do.
+    fn is_in_entry(&self, key: &str, looked_up: &[Range<usize>]) -> Option<Result<(), ()>> {
+        let has_dot =
+            |range: &Range<usize>| key.get(range.clone()).is_some_and(|s| s.contains('.'));
+        let Some((path, names)) = self
+            .noted
+            .iter()
+            .filter(|(path, _)| beneath(key, path).is_some())
+            .max_by_key(|(path, _)| path.len())
+        else {
+            return Some(Ok(()));
         };
-        let is_in_a_name = |dot: usize| dots.contains(&dot);
-        let whole = !is_in_a_name(looked_up.start)
-            && !is_in_a_name(looked_up.end)
-            && key
-                .match_indices('.')
-                .map(|(dot, _)| dot)
-                .filter(|dot| looked_up.start < *dot && *dot < looked_up.end)
-                .all(is_in_a_name);
-        whole.then_some(Ok(()))
+        let above = looked_up.partition_point(|range| range.start <= path.len());
+        let (above, looked_up) = looked_up.split_at_checked(above)?;
+        // No name in a noted path holds a `.`, so such a value goes past its entry.
+        if above.iter().any(has_dot) {
+            return None;
+        }
+        let mut found = Found::default();
+        if let Some(names) = names {
+            names.find(key, path.len() + 1, looked_up, Fit::Whole, &mut found);
+        }
+        // An object counts only where no value has the key.
+        match found.value.or(found.object) {
+            _ if found.values > 1 => Some(Err(())),
+            Some(Fit::Whole) => Some(Ok(())),
+            // Whoever wrote the rule may count on such a name, as `accounts.legacy`
+            // for `accounts[args.id]`. An absent value would turn off its deny rules.
+            Some(Fit::PartOfAName) => Some(Err(())),
+            Some(Fit::PastItsEntry) => None,
+            // Nothing noted has the key, so it leads nowhere, or to a value that was
+            // set apart from the names. A name with a `.` would have been noted.
+            None => (!looked_up.iter().any(has_dot)).then_some(Ok(())),
+        }
     }
 
     /// The value at `key`, if present.
@@ -330,7 +333,8 @@ impl AttributeBag {
     /// Expand the `[inner]` groups of `key`. `None` is an absent attribute.
     fn expand<'a>(&self, key: &'a str) -> Option<Result<Cow<'a, str>, NotAPathSegment<'a>>> {
         let mut out = String::with_capacity(key.len());
-        let mut dotted = Vec::new();
+        let mut looked_up = Vec::new();
+        let mut last = "";
         let mut rest = key;
         while let Some(open) = rest.find('[') {
             // `open` and `close` come from `find` on ASCII delimiters, so these
@@ -348,21 +352,18 @@ impl AttributeBag {
             let Some(segment) = path_segment(self.get(inner)?) else {
                 return Some(Err(NotAPathSegment(inner)));
             };
-            let start = out.len();
             out.push('.');
+            let start = out.len();
             out.push_str(&segment);
-            if segment.contains('.') {
-                dotted.push((start..out.len(), inner));
-            }
+            looked_up.push(start..out.len());
+            last = inner;
             rest = after.get(close + 1..)?;
         }
         out.push_str(rest);
-        for (looked_up, inner) in dotted {
-            if self.is_in_entry(&out, &looked_up)?.is_err() {
-                return Some(Err(NotAPathSegment(inner)));
-            }
+        match self.is_in_entry(&out, &looked_up)? {
+            Ok(()) => Some(Ok(Cow::Owned(out))),
+            Err(()) => Some(Err(NotAPathSegment(last))),
         }
-        Some(Ok(Cow::Owned(out)))
     }
 
     /// How many keys the bag holds.
@@ -408,35 +409,149 @@ fn has_dotted_name(name: &str, value: &Value) -> bool {
         || matches!(value, Value::Object(map) if map.iter().any(|(k, v)| has_dotted_name(k, v)))
 }
 
-/// What has one key, for [`AttributeBag::note_names`].
-#[derive(Default)]
-struct Entry {
-    /// How many values have the key. An object is not a value.
-    values: usize,
-    /// Where in the key a name holds a `.`: in a value's key if there is one.
-    dots: Vec<usize>,
+/// What `key` has beneath `path`, if it is beneath it.
+fn beneath<'k>(key: &'k str, path: &str) -> Option<&'k str> {
+    key.strip_prefix(path)?.strip_prefix('.')
 }
 
-fn note_entry(
-    parent: &str,
-    dots: &[usize],
-    name: &str,
-    value: &Value,
-    entries: &mut HashMap<String, Entry>,
-) {
-    let key = format!("{parent}.{name}");
-    let start = parent.len() + 1;
-    let mut dots = dots.to_vec();
-    dots.extend(name.match_indices('.').map(|(dot, _)| start + dot));
-    if let Value::Object(map) = value {
-        for (name, value) in map {
-            note_entry(&key, &dots, name, value, entries);
+/// The names in a JSON value, without what they hold. This takes memory for each
+/// name once, while a flat key repeats every name above it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "Vec<Listed>", into = "Vec<Listed>")]
+struct Names {
+    /// Whether this is a value. An object is not one.
+    is_value: bool,
+    inside: Vec<(Box<str>, Names)>,
+}
+
+/// A name in [`Names`] as it is serialized: how deep it is, the name, and whether
+/// it is a value. A list, since nested names would exceed the depth that a JSON
+/// parser accepts.
+type Listed = (usize, Box<str>, bool);
+
+impl From<Names> for Vec<Listed> {
+    fn from(names: Names) -> Self {
+        fn list(names: Names, depth: usize, listed: &mut Vec<Listed>) {
+            for (name, names) in names.inside {
+                listed.push((depth, name, names.is_value));
+                list(names, depth + 1, listed);
+            }
         }
-        entries.entry(key).or_insert(Entry { values: 0, dots });
-    } else {
-        let entry = entries.entry(key).or_default();
-        entry.values += 1;
-        entry.dots = dots;
+        let mut listed = Self::new();
+        list(names, 0, &mut listed);
+        listed
+    }
+}
+
+impl From<Vec<Listed>> for Names {
+    fn from(listed: Vec<Listed>) -> Self {
+        fn inside(
+            listed: &mut Peekable<impl Iterator<Item = Listed>>,
+            depth: usize,
+        ) -> Vec<(Box<str>, Names)> {
+            let mut names = Vec::new();
+            while let Some((_, name, is_value)) = listed.next_if(|(deep, ..)| *deep >= depth) {
+                let inside = inside(listed, depth + 1);
+                names.push((name, Names { is_value, inside }));
+            }
+            names
+        }
+        Self {
+            is_value: false,
+            inside: inside(&mut listed.into_iter().peekable(), 0),
+        }
+    }
+}
+
+/// How the looked-up values in a key fit the names on its path. The worst one
+/// counts, and the order is from good to bad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// Each is exactly one name.
+    Whole,
+    /// One is only a part of a longer name.
+    PartOfAName,
+    /// One goes on past the name it starts in, into what that entry holds.
+    PastItsEntry,
+}
+
+/// What has one key, for [`AttributeBag::is_in_entry`].
+#[derive(Default)]
+struct Found {
+    values: usize,
+    value: Option<Fit>,
+    object: Option<Fit>,
+}
+
+impl Names {
+    fn of<'v>(members: impl IntoIterator<Item = (&'v String, &'v Value)>) -> Self {
+        let inside = members
+            .into_iter()
+            .map(|(name, value)| {
+                let names = match value {
+                    Value::Object(map) => Self::of(map),
+                    _ => Self {
+                        is_value: true,
+                        inside: Vec::new(),
+                    },
+                };
+                (name.as_str().into(), names)
+            })
+            .collect();
+        Self {
+            is_value: false,
+            inside,
+        }
+    }
+
+    /// Add to `found` all that has `key`, whose names from `at` on are in `self`.
+    /// `fit` is for the values looked up before `at`, and `looked_up` holds the
+    /// others.
+    ///
+    /// Each name is compared at most once, however many dots a caller sends.
+    fn find(&self, key: &str, at: usize, looked_up: &[Range<usize>], fit: Fit, found: &mut Found) {
+        let Some(rest) = key.get(at..) else { return };
+        for (name, names) in &self.inside {
+            let Some(after) = rest.strip_prefix(&**name) else {
+                continue;
+            };
+            let end = at + name.len();
+            let here = looked_up.partition_point(|range| range.start <= end);
+            let (here, later) = looked_up.split_at(here);
+            let fit = here
+                .iter()
+                .map(|range| match range.end {
+                    _ if *range == (at..end) => Fit::Whole,
+                    past if past > end => Fit::PastItsEntry,
+                    _ => Fit::PartOfAName,
+                })
+                .fold(fit, Fit::max);
+            if after.starts_with('.') {
+                names.find(key, end + 1, later, fit, found);
+            } else if after.is_empty() {
+                if names.is_value {
+                    found.values += 1;
+                    found.value = Some(fit);
+                } else {
+                    found.object = Some(found.object.map_or(fit, |other| other.min(fit)));
+                }
+            }
+        }
+    }
+
+    /// Drop every value that has `key`.
+    fn forget(&mut self, key: &str) {
+        self.inside
+            .retain_mut(|(name, names)| match key.strip_prefix(&**name) {
+                Some("") => !names.is_value,
+                Some(after) => {
+                    if let Some(rest) = after.strip_prefix('.') {
+                        names.forget(rest);
+                    }
+                    true
+                },
+                None => true,
+            });
     }
 }
 
@@ -656,6 +771,8 @@ mod tests {
                     "a.b",
                     "data.acc.acme.com.a.b.ok",
                 ),
+                // A name that nothing noted may still have a value.
+                ("data.acc[args.id].$outcome", "5", "data.acc.5.$outcome"),
                 // Whoever set these did not say which names they have.
                 ("role[args.id]", "a.b", "role.a.b"),
                 (
@@ -678,7 +795,32 @@ mod tests {
             ] {
                 assert_eq!(resolve(key, id), Ok(None), "{key}: {id}");
             }
-            assert_eq!(resolve("data.acc[args.id].ok", "same.key"), Err("args.id"));
+            // A path that goes through the noted one, from above it.
+            for (key, id) in [
+                ("data[args.id].5.kid.ok", "acc.acme"),
+                ("data[args.id].kid.ok", "acc.5"),
+                ("data[args.id]", "acc.acme.com.ok"),
+            ] {
+                assert_eq!(resolve(key, id), Ok(None), "{key}: {id}");
+            }
+            assert_eq!(
+                resolve("data[args.id].acme.com.ok", "acc"),
+                Ok(Some("data.acc.acme.com.ok".to_owned()))
+            );
+            for (key, id) in [
+                ("data.acc[args.id].ok", "same.key"),
+                ("data.acc[args.id].key.ok", "same"),
+                // Only a part of a name.
+                ("data.acc[args.id].com.ok", "acme"),
+                ("data.acc[args.id].com.au.ok", "acme"),
+                ("data.acc.nested[args.id].here.ok", "in"),
+                // The same for an object.
+                ("data.acc.nested[args.id].here", "in"),
+                // A part can have a dot too.
+                ("data.acc[args.id].au.ok", "acme.com"),
+            ] {
+                assert_eq!(resolve(key, id), Err("args.id"), "{key}: {id}");
+            }
         }
     }
 
@@ -701,6 +843,77 @@ mod tests {
                 "{first}, {second}"
             );
         }
+        // One value that is a name does not excuse another that is a part of one.
+        for (first, second, refused) in [("a.b", "e", true), ("g.h", "e", false)] {
+            bag.set("args.first", first);
+            bag.set("args.second", second);
+            let found = bag.lookup_key("data[args.first][args.second].f");
+            assert_eq!(found.is_err(), refused, "{first}, {second}");
+        }
+    }
+
+    /// Where no name holds a dot, a value with one still reaches nothing, from the
+    /// noted path or from above it.
+    #[test]
+    fn a_value_with_a_dot_reads_nothing_among_plain_names() {
+        let mut bag = AttributeBag::new();
+        bag.note_names(
+            "client.claim",
+            serde_json::json!({ "5": { "kid": true } })
+                .as_object()
+                .unwrap(),
+        );
+        for (key, id, found) in [
+            ("client[args.id]", "claim.5.kid", false),
+            ("client[args.id].kid", "claim.5", false),
+            ("client[args.id].5.kid", "claim", true),
+            ("client.claim[args.id]", "5.kid", false),
+            ("client.claim[args.id].kid", "5", true),
+            ("client[args.id]", "name", true),
+        ] {
+            bag.set("args.id", id);
+            assert_eq!(bag.resolve_key(key).is_some(), found, "{key}: {id}");
+        }
+    }
+
+    #[test]
+    fn deep_noted_names_survive_serialization() {
+        let mut tree = serde_json::json!({ "a.b": true, "c": { "d": true } });
+        for _ in 0..100 {
+            tree = serde_json::json!({ "in": tree, "x": 1 });
+        }
+        let mut bag = AttributeBag::new();
+        bag.note_names("args", tree.as_object().unwrap());
+        let text = serde_json::to_string(&bag).expect("serializes");
+        let read: AttributeBag = serde_json::from_str(&text).expect("reads back");
+        assert_eq!(serde_json::to_string(&read).unwrap(), text);
+        let key = format!("args{}[args.id]", ".in".repeat(100));
+        for (id, found) in [("a.b", true), ("c.d", false)] {
+            let mut read = read.clone();
+            read.set("args.id", id);
+            assert_eq!(read.resolve_key(&key).is_some(), found, "{id}");
+        }
+    }
+
+    /// The names take memory once each, not once for each value beneath them.
+    #[test]
+    fn noted_names_do_not_grow_with_the_keys() {
+        fn held(names: &Names) -> usize {
+            names
+                .inside
+                .iter()
+                .map(|(name, names)| name.len() + held(names))
+                .sum()
+        }
+        let mut tree = Value::Object((0..100).map(|n| (n.to_string(), true.into())).collect());
+        let deep = "a.".repeat(50);
+        for _ in 0..100 {
+            tree = serde_json::json!({ &deep: tree });
+        }
+        let mut bag = AttributeBag::new();
+        bag.note_names("args", tree.as_object().unwrap());
+        let noted = bag.noted.get("args").and_then(Option::as_ref).unwrap();
+        assert_eq!(held(noted), 100 * deep.len() + 190);
     }
 
     #[test]
@@ -752,6 +965,43 @@ mod tests {
         }
     }
 
+    /// The names on the way to each value in `tree`, and to each object, which
+    /// comes without a value.
+    fn paths(tree: &Value) -> Vec<(Vec<&str>, Option<i64>)> {
+        let Value::Object(map) = tree else {
+            return Vec::new();
+        };
+        map.iter()
+            .flat_map(|(name, value)| {
+                let mut inside = vec![(vec![name.as_str()], value.as_i64())];
+                inside.extend(paths(value).into_iter().map(|(mut names, value)| {
+                    names.insert(0, name);
+                    (names, value)
+                }));
+                inside
+            })
+            .collect()
+    }
+
+    /// How `looked_up`, a part of the key `.a.b` of the names `a` and `b`, fits them.
+    fn fit(names: &[&str], looked_up: &Range<usize>) -> Fit {
+        let mut start = 1;
+        for name in names {
+            let end = start + name.len();
+            if (start..=end).contains(&looked_up.start) {
+                return if *looked_up == (start..end) {
+                    Fit::Whole
+                } else if looked_up.end <= end {
+                    Fit::PartOfAName
+                } else {
+                    Fit::PastItsEntry
+                };
+            }
+            start = end + 1;
+        }
+        panic!("the value is in the key")
+    }
+
     #[test]
     fn a_looked_up_value_with_a_dot_reads_what_the_tree_holds() {
         let shapes = |n: i64| {
@@ -787,27 +1037,43 @@ mod tests {
                 bag.note_names("data", tree.iter().rev());
             }
 
-            for (above, object) in [
-                ("", Some(&tree)),
-                (".a", tree.get("a").and_then(Value::as_object)),
-            ] {
-                for id in ["a.b", "a.b.b", "b.b"] {
+            let whole = Value::Object(tree.clone());
+            let paths = paths(&whole);
+            for above in ["", ".a"] {
+                for id in ["a", "b", "a.b", "a.b.b", "b.b"] {
                     bag.set("args.id", id);
-                    let entry = object.and_then(|object| object.get(id));
-                    let inside = entry.map(values).unwrap_or_default();
+                    let start = above.len() + 1;
+                    let looked_up = start..start + id.len();
                     for rest in ["", ".b", ".b.b"] {
                         let path = format!("data{above}[args.id]{rest}");
                         let key = format!("{above}.{id}{rest}");
+                        let context = format!("{path}: {id}: {whole}");
+                        let has_key = |is_value| {
+                            let mut fits: Vec<_> = paths
+                                .iter()
+                                .filter(|(names, value)| {
+                                    value.is_some() == is_value
+                                        && format!(".{}", names.join(".")) == key
+                                })
+                                .map(|(names, value)| (fit(names, &looked_up), *value))
+                                .collect();
+                            fits.sort_by_key(|(fit, _)| *fit);
+                            fits
+                        };
                         let found = bag.lookup_key(&path);
-                        let context = format!("{path}: {id}: {}", Value::Object(tree.clone()));
-                        if all.iter().filter(|(other, _)| *other == key).count() > 1 {
+                        let expected = match (&*has_key(true), &*has_key(false)) {
+                            ([_, _, ..] | [(Fit::PartOfAName, _)], _) => None,
+                            ([], [(Fit::PartOfAName, _), ..]) => None,
+                            ([(Fit::Whole, value)], _) => Some(*value),
+                            _ => Some(None),
+                        };
+                        let Some(expected) = expected else {
                             found.expect_err(&context);
                             refused += 1;
                             continue;
-                        }
+                        };
                         let found = found.expect(&context).and_then(|key| bag.get_int(&key));
-                        let expected = inside.iter().find(|(key, _)| key == rest);
-                        assert_eq!(found, expected.map(|(_, value)| *value), "{context}");
+                        assert_eq!(found, expected, "{context}");
                         *if found.is_some() {
                             &mut read
                         } else {

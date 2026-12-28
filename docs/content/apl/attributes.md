@@ -117,6 +117,14 @@ is an entry `"5.kid"`. If the whole path is written the same way for a value in 
 and for one inside `"5"`, the predicate has no answer, and the phase denies unless
 another part of the condition settles it.
 
+It also has no answer if the value is only a part of a name. So do not write a nested
+entry as `"accounts.acme": {open: true}`: for `acme`, `data.accounts[args.id].open` then
+denies. Write `accounts: {acme: {open: true}}`.
+
+PPE knows the names in `data`, `args`, `result`, `custom`, token claims, fetched
+`metadata`, framework metadata and MCP annotations. In other attributes, such as
+`http.request_headers`, a value with a dot can still read a nested one.
+
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single
 routing rule reads each caller's own allow-list from the tree. See [Backend

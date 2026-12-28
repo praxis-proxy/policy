@@ -189,6 +189,10 @@ of the condition settles it. If you relied on one value
 to reach into a nested entry, put the nested entries under a name of their own and look
 up each level, as in `data.accounts[args.id].members[args.member].open`.
 
+A value that is only a part of a name no longer reads it either. If the tree holds
+`"accounts.acme": {open: true}`, then `data.accounts[args.id].open` denies for `acme`.
+Write such an entry as `accounts: {acme: {open: true}}`.
+
 ### A path on its own denies when its value is not a Boolean
 
 `args.dry_run_off: deny` did not fire for `"true"` or `1`, and
