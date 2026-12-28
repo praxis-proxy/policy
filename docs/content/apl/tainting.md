@@ -188,7 +188,9 @@ operator's key directory), never from the request. Whoever controls that source
 decides session boundaries: a new login, or switching keys, starts a different
 session-scoped history.
 A label the host puts on a request is not part of the session on its own. It is
-saved when a policy adds the same label with `taint(label, session)`.
+saved when a policy adds the same label with `taint(label, session)`. A plugin that
+appends a label the request already has does not save it, so use a `taint` step for
+that.
 
 Which session a request belongs to does not depend on the route it takes or on
 what that route's plugins may read, so every route in a session sees the labels

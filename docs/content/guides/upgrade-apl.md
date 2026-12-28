@@ -99,6 +99,45 @@ Without one the attributes looked absent, so a rule such as
 policy now reads them. Check such rules before upgrading, because they can start
 to deny. A host that sets its own `base_capabilities` still decides for itself.
 
+### Some sessions start without their labels
+
+A session that comes from the caller's identity, or from an asserted id, is keyed by
+the client ids of the calling workload and of this gateway. A route used these ids
+only if one of its plugins could read them. Now every route does. If your host or a
+claim map sets such an id, the labels that the other routes saved no longer apply. A
+rule such as `security.labels contains 'secret': deny` then does not fire until the
+session is tainted again. Sessions from a credential's session id keep their labels.
+
+During a rolling upgrade, old and new instances that share a Valkey store do not see
+each other's labels for these sessions. Upgrade when no tainted session has to
+survive. A host that sets `base_capabilities` without `read_agent` or `read_subject`
+can see new keys for its other sessions too, or sessions on routes that had none.
+
+### A plugin's denial or lost task denies whatever `on_error` says
+
+A plugin that returned `PluginError::Violation` counted as failed, so with `on_error:
+ignore` or `disable` the request went on. It is now denied if the plugin's mode can
+block, which is `sequential` or `concurrent`. The same goes for a `concurrent` plugin
+whose task the runtime dropped, as it does while shutting down.
+
+### A plugin that adds a delegation hop has less say over the actor
+
+A plugin with `append_delegation` could set `delegation.actor_subject_id` and
+`delegation.age_seconds` as it liked. The actor now changes only with a new hop, and
+only if the `subject_id` of the first new hop is the actor before, if there was one.
+The age never falls.
+
+The same goes for the `delegation_update` of a delegator. It must hold the request's
+whole chain plus the new hops, or PPE drops it and logs a warning. A delegator needs
+`read_delegation` to see that chain.
+
+### A reload does not keep data or labels from the last document
+
+A document without `attribute_files` kept the `data.*` tree of the one before it, and
+a document without `global.session_store` kept its session store. The tree is now
+dropped, and sessions go back to the store of the host, without the labels that the
+other store holds. A tree that the host supplied stays.
+
 ### `contains` denies when it cannot search the value
 
 `args.tags contains "secret": deny` did not fire for `["secret", {}]`, because a

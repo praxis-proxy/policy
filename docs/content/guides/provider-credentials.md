@@ -137,6 +137,11 @@ name, the destination and the presentation, never the key. See
 | `credential.cluster_mismatch` | 503 | Raised by the host: the router's cluster is not the one the request goes to |
 | `credential.route_not_enabled` | 503 | Raised by the host: the router requires a credential, but the route did not opt in |
 
+If a host unregisters an enforcing `credential_bind:` plugin, the credentials that it covers are
+refused with `credential.bind_unavailable` until a configuration is loaded. For a step
+without its own `config:` it is enough to register the plugin again, with `mode:
+concurrent` and `on_error: fail`.
+
 A `credential_bind:` plugin that denies keeps its own code and status. The
 client sees the code, the status and a fixed reason. The reference, the secret's
 name and the plugin's own message go to the audit record.

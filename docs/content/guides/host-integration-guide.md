@@ -48,6 +48,13 @@ paths. See [payload projection] for the tool and prompt argument contract.
 
 [payload projection]: ../concepts/cmf-extensions.md#payloads-that-are-not-slots
 
+`HttpExtension` holds one value for each header name. PPE denies a rule that reads a
+header sent under two spellings, such as `X-Env` and `x-env`. It cannot see that a
+request repeated one name, which is what a host gets from a header map that lowercases
+names. Refuse such a request if your policies read the header. Joining the values with
+a comma is right for headers that hold a list, but a rule such as
+`http.request_headers['x-env'] == "dev"` does not match `prod, dev`.
+
 ## Wire names and catalog names
 
 `ContentPart` carries the wire view: `ToolCall.name` comes from

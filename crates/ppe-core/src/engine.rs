@@ -2800,6 +2800,9 @@ impl PolicyEngine {
     /// lookup signals "evict + rebuild." `Acquire` pairs with the `Release`
     /// `fetch_add` in `mutate_runtime` / `try_mutate_runtime` so observing
     /// a higher generation guarantees visibility of the new snapshot.
+    ///
+    /// A config visitor still reads the generation in force before its load, so
+    /// it must not cache what it builds under this number.
     pub fn config_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }

@@ -109,6 +109,9 @@ impl From<ClientAddress> for Option<String> {
 #[derive(Clone, Default, Deserialize)]
 pub struct HttpExtension {
     /// HTTP request headers (inbound from caller).
+    ///
+    /// The map holds one value for each name, so the host decides what to do
+    /// about a request that repeats a header.
     #[serde(default)]
     pub request_headers: HashMap<String, String>,
 

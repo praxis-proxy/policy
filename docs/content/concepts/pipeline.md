@@ -124,7 +124,8 @@ Error handling is set separately with `on_error` (`fail`, `ignore`, or
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
 A plugin that returns the error `PluginError::Violation` has denied, not failed,
-so `on_error` does not apply to it.
+so `on_error` does not apply to it. As with any denial, only a `sequential` or
+`concurrent` plugin can block the request with it.
 A blocking plugin whose task ends without a result, as when the process shuts
 down, denies the operation whatever its own `on_error` says. A `delegate`
 step with `on_error: continue` still lets the policy go on, and so does an

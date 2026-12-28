@@ -2542,6 +2542,10 @@ follow it.
 | `auth.revoked` | the checker | The issuer says the credential is no longer active. |
 | `auth.revocation_unavailable` | the checker or the engine | A checker errored, timed out or panicked; no checker vouched for one of the identities; or a listed checker is missing from the running configuration or disabled (status 503). |
 
+If a host unregisters a checker, the requests that it covers are denied until a
+configuration is loaded. For a step without its own `config:` it is enough to register
+the checker again, with `mode: sequential` and `on_error: fail`.
+
 Every checker selected for a request must run before the engine allows it.
 If a host disables one during dispatch and the executor skips it, the
 engine denies with `auth.revocation_unavailable`, even if the remaining
