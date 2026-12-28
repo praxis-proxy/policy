@@ -61,7 +61,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: the attribute keys of a payload have a limit.** If those of `args` or
   `result` take more than 16 MiB together, the call or response is denied with
-  `args.keys_too_long` or `result.keys_too_long`.
+  `args.keys_too_long` or `result.keys_too_long`. A `redact` rule denies if the
+  paths of the fields that it finds take more than 64 MiB.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: approval plugins need `mode: sequential`.** The other modes can
   drop the answer. An approval plugin that an error has turned off, whose copy for

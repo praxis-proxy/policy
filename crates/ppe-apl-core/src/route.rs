@@ -629,6 +629,11 @@ const MAX_FANOUT_DEPTH: usize = 128;
 /// before failing closed.
 const MAX_EXPANDED_PATHS: usize = 100_000;
 
+/// Maximum memory for the concrete paths of one field rule. Each path repeats
+/// the names of all objects around its value, so a small payload with long names
+/// could otherwise take gigabytes.
+const MAX_EXPANDED_PATH_BYTES: usize = 67_108_864; // 64 MiB
+
 /// Bound recursive redaction even when no path matches and nothing is emitted.
 const MAX_REDACTION_WALK_STATES: usize = 100_000;
 
@@ -775,17 +780,40 @@ pub(crate) fn expand_for_pipeline(
                 .collect()
         });
     }
+    /// What the walk may still spend, and what it found.
+    struct Expansion {
+        states: usize,
+        bytes: usize,
+        paths: Vec<Vec<String>>,
+    }
+    impl Expansion {
+        /// Add `path`, unless that is one too many.
+        fn push(&mut self, path: &[String]) -> bool {
+            let bytes = path
+                .iter()
+                .map(|segment| size_of::<String>() + segment.len())
+                .sum();
+            let Some(left) = self.bytes.checked_sub(bytes) else {
+                return false;
+            };
+            if self.paths.len() == MAX_EXPANDED_PATHS {
+                return false;
+            }
+            self.bytes = left;
+            self.paths.push(path.to_vec());
+            true
+        }
+    }
     fn descend(
         value: &serde_json::Value,
         segs: &[&str],
         segment: &str,
         prefix: &mut Vec<String>,
         depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<Vec<String>>,
+        out: &mut Expansion,
     ) -> bool {
         prefix.push(segment.to_owned());
-        let ok = walk(value, segs, prefix, depth + 1, budget, out);
+        let ok = walk(value, segs, prefix, depth + 1, out);
         prefix.pop();
         ok
     }
@@ -794,35 +822,30 @@ pub(crate) fn expand_for_pipeline(
         segs: &[&str],
         prefix: &mut Vec<String>,
         depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<Vec<String>>,
+        out: &mut Expansion,
     ) -> bool {
-        if depth > MAX_FANOUT_DEPTH || *budget == 0 || out.len() > MAX_EXPANDED_PATHS {
+        if depth > MAX_FANOUT_DEPTH || out.states == 0 {
             return false;
         }
-        *budget -= 1;
+        out.states -= 1;
         let Some((seg, rest)) = segs.split_first() else {
-            if out.len() == MAX_EXPANDED_PATHS {
-                return false;
-            }
-            out.push(prefix.clone());
-            return true;
+            return out.push(prefix);
         };
         if *seg == "**" {
-            if !walk(value, rest, prefix, depth + 1, budget, out) {
+            if !walk(value, rest, prefix, depth + 1, out) {
                 return false;
             }
             match value {
                 serde_json::Value::Object(map) => {
                     for (key, child) in map {
-                        if !descend(child, segs, key, prefix, depth, budget, out) {
+                        if !descend(child, segs, key, prefix, depth, out) {
                             return false;
                         }
                     }
                 },
                 serde_json::Value::Array(items) => {
                     for (index, child) in items.iter().enumerate() {
-                        if !descend(child, segs, &index.to_string(), prefix, depth, budget, out) {
+                        if !descend(child, segs, &index.to_string(), prefix, depth, out) {
                             return false;
                         }
                     }
@@ -835,7 +858,7 @@ pub(crate) fn expand_for_pipeline(
             serde_json::Value::Object(map) => {
                 for (key, child) in map {
                     if key.to_lowercase() == seg.to_lowercase()
-                        && !descend(child, rest, key, prefix, depth, budget, out)
+                        && !descend(child, rest, key, prefix, depth, out)
                     {
                         return false;
                     }
@@ -844,13 +867,13 @@ pub(crate) fn expand_for_pipeline(
             serde_json::Value::Array(items) => {
                 if let Ok(index) = seg.parse::<usize>() {
                     if let Some(child) = items.get(index)
-                        && !descend(child, rest, &index.to_string(), prefix, depth, budget, out)
+                        && !descend(child, rest, &index.to_string(), prefix, depth, out)
                     {
                         return false;
                     }
                 } else {
                     for (index, child) in items.iter().enumerate() {
-                        if !descend(child, segs, &index.to_string(), prefix, depth, budget, out) {
+                        if !descend(child, segs, &index.to_string(), prefix, depth, out) {
                             return false;
                         }
                     }
@@ -861,15 +884,19 @@ pub(crate) fn expand_for_pipeline(
         true
     }
     let segs: Vec<&str> = path.split('.').collect();
-    let mut paths = Vec::new();
-    let mut budget = if segs.contains(&"**") {
-        MAX_REDACTION_WALK_STATES
-    } else {
-        usize::MAX
+    let mut out = Expansion {
+        states: if segs.contains(&"**") {
+            MAX_REDACTION_WALK_STATES
+        } else {
+            usize::MAX
+        },
+        bytes: MAX_EXPANDED_PATH_BYTES,
+        paths: Vec::new(),
     };
-    if !walk(root, &segs, &mut Vec::new(), 0, &mut budget, &mut paths) {
+    if !walk(root, &segs, &mut Vec::new(), 0, &mut out) {
         return None;
     }
+    let mut paths = out.paths;
     paths.sort();
     paths.dedup();
     Some(paths)
@@ -878,7 +905,7 @@ pub(crate) fn expand_for_pipeline(
 /// Why a field rule cannot run over a payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FieldPathRefusal {
-    /// The field fans out past the depth or path bounds.
+    /// The field fans out past the depth, path or memory bounds.
     TooMany,
     /// A value the field names is held under a dotted member name the rule
     /// cannot reach.
@@ -1957,6 +1984,30 @@ mod tests {
         assert_eq!(get_concrete(&root, &paths[0]), Some(&json!("secret")));
         assert!(set_concrete(&mut root, &paths[0], json!("[REDACTED]")));
         assert_eq!(root["employee.v2"]["ssn"], "[REDACTED]");
+    }
+
+    /// About 220 KB of JSON would give 410 MB of paths.
+    #[test]
+    fn long_names_around_many_fields_exceed_the_memory_for_paths() {
+        let around = |fields: usize| {
+            let mut value: serde_json::Value = (0..fields)
+                .map(|field| (field.to_string(), json!(1)))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            for _ in 0..100 {
+                value = json!({ "n".repeat(2_000): value });
+            }
+            json!({ "l": [value] })
+        };
+        let stages = [Stage::Redact { condition: None }];
+
+        assert!(expand_for_pipeline(&around(2_000), "**", &stages).is_none());
+        let few = expand_for_pipeline(&around(2), "**", &stages).expect("within bounds");
+        assert_eq!(
+            few.len(),
+            105,
+            "the value, the list, 101 objects and 2 fields"
+        );
     }
 
     #[test]

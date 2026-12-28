@@ -202,7 +202,8 @@ happens when a dotted name reaches beneath a list that holds objects or lists, a
 Each key repeats the names of all objects around its field, so many fields deep inside
 objects with long names make many long keys. If all keys of `args` together take more
 than 16 MiB, the route denies the call with `args.keys_too_long`. For `result`, it denies
-the response with `result.keys_too_long`.
+the response with `result.keys_too_long`. A `redact` rule on `**` also reaches fields
+inside lists. If their paths would take more than 64 MiB, the rule denies.
 
 A field rule under `args:` or `result:`, and a field op in a `do:` body,
 resolve their path through nested objects, so `user.ssn` does not find
