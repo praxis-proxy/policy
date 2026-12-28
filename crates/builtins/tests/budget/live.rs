@@ -84,12 +84,12 @@ async fn flags_written_under_the_crate_keys_are_read_verbatim() {
 // Test Utilities
 // -----------------------------------------------------------------------------
 
-struct Target {
-    url: String,
+pub(super) struct Target {
+    pub(super) url: String,
     _container: Option<ContainerAsync<Valkey>>,
 }
 
-async fn target() -> Option<Target> {
+pub(super) async fn target() -> Option<Target> {
     if let Ok(url) = std::env::var("VALKEY_TEST_URL") {
         return Some(Target {
             url,
@@ -129,7 +129,7 @@ fn backend(url: &str) -> MeteringBackend {
 
 /// Writes `value` under the crate's `index`th key for this identity, as the
 /// Metering Service would.
-async fn write_flag(
+pub(super) async fn write_flag(
     url: &str,
     identity: &AdmissionIdentity,
     resource: &ResourceDimensions,
@@ -170,7 +170,7 @@ async fn write_flag(
         .expect("SET");
 }
 
-fn subject(kind: SubjectKind, id: &str) -> Subject {
+pub(super) fn subject(kind: SubjectKind, id: &str) -> Subject {
     Subject {
         id: id.to_owned(),
         kind,
