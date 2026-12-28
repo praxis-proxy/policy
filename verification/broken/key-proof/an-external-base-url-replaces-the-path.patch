@@ -1,0 +1,13 @@
+Breaks: an_external_base_url_does_not_replace_the_path
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1440,7 +1440,7 @@
+     })?;
+     let path = path.split(['?', '#']).next().unwrap_or("/");
+     if let Some(base) = external_base_url {
+-        return Ok(format!("{}{path}", base.trim_end_matches('/')));
++        return Ok(format!("{}/mcp", base.trim_end_matches('/')));
+     }
+     match (http.scheme.as_deref(), http.host.as_deref()) {
+         (Some(scheme), Some(host)) => Ok(format!("{scheme}://{host}{path}")),

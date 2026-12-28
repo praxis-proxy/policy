@@ -148,7 +148,19 @@ pub(crate) fn read(
         decreases actors@.len(),
     ))]
     while let Some(actor) = actors.pop() {
+        #[cfg(verus)]
+        proof_decl! { let ghost earlier = chain.chain@; }
         chain.append_hop(hop(delegator, issued_at));
+        #[cfg(verus)]
+        proof! {
+            assert forall|i: int| 0 <= i < chain.chain@.len() implies
+                #[trigger] chain.chain@[i].subject_id@ == parties(origin@, actors_in(*outermost)->0)[i]
+            by {
+                if i < earlier.len() {
+                    assert(chain.chain@[i] == earlier[i]);
+                }
+            }
+        }
         delegator = actor;
     }
     chain.actor_subject_id = Some(delegator.to_owned());

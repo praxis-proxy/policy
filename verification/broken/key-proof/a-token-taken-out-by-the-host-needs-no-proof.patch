@@ -1,0 +1,12 @@
+Breaks: result is Proof <==> checks && bound is ToKey && allows_a_proof(scheme),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -121,6 +121,7 @@
+         (Bound::ToKey(_), AuthScheme::Bearer | AuthScheme::Unspecified) => {
+             Demand::Refused(Refusal::WrongScheme)
+         },
++        (Bound::ToKey(_), AuthScheme::PreExtracted) => Demand::Nothing,
+         (Bound::ToKey(thumbprint), _) => Demand::Proof(thumbprint),
+     }
+ }

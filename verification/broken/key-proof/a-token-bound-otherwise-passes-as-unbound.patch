@@ -1,0 +1,13 @@
+Breaks: result is Nothing <==> !(scheme is Dpop) && (!checks || (bound is No && !requires_bound)),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -114,7 +114,7 @@
+         };
+     }
+     match (bound, scheme) {
+-        (Bound::Otherwise, _) => Demand::Refused(Refusal::BoundOtherwise),
++        (Bound::Otherwise, _) => Demand::Nothing,
+         (Bound::No, AuthScheme::Dpop) => Demand::Refused(Refusal::NothingToProve),
+         (Bound::No, _) if requires_bound => Demand::Refused(Refusal::Unbound),
+         (Bound::No, _) => Demand::Nothing,

@@ -172,7 +172,7 @@ _plugins = []
 _pdps = ["_engine-core", "dep:stacker"]
 _session = []
 _secrets = []
-_jwt = ["_engine-core", "_plugins", "_actor_chain", "dep:jsonwebtoken", "dep:base64"]
+_jwt = ["_engine-core", "_plugins", "_actor_chain", "_fresh_proof", "dep:jsonwebtoken", "dep:base64"]
 # The RFC 8693 `act` claim reader shared by the resolvers that see token
 # claims: `identity/jwt` and `oauth/introspection`. Crate-private.
 _actor_chain = ["_engine-core"]
@@ -184,6 +184,8 @@ _token_lookup = ["_engine-core", "_shelf"]
 _shelf = []
 # The bytes behind the keys of the delegated-token cache. Crate-private.
 _delegation_key = ["dep:hmac", "dep:sha2"]
+# What makes a proof of possession count for one request. Crate-private.
+_fresh_proof = ["_engine-core"]
 # Config checks more than one builtin needs. Crate-private.
 _validation = ["dep:url"]
 # The API server connection and reviewer token shared by the builtins that call

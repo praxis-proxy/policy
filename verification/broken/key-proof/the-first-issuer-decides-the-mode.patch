@@ -1,0 +1,18 @@
+Breaks: another_issuer_without_dpop_does_not_turn_the_check_off
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1520,7 +1520,12 @@
+                 Some(thumbprint) => Bound::ToKey(thumbprint),
+             },
+         };
+-        let mode = issuer.dpop.mode;
++        let mode = self
++            .trusted_issuers
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .first()
++            .map_or(issuer.dpop.mode, |first| first.dpop.mode);
+         let checks = mode != DpopMode::Off;
+         let bound_thumbprint = match demand(checks, mode == DpopMode::Required, scheme, bound) {
+             Demand::Nothing => return Ok(None),

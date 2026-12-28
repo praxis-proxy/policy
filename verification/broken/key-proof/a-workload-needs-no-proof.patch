@@ -1,0 +1,13 @@
+Breaks: every_role_needs_the_proof_and_records_the_binding
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1521,7 +1521,7 @@
+             },
+         };
+         let mode = issuer.dpop.mode;
+-        let checks = mode != DpopMode::Off;
++        let checks = mode != DpopMode::Off && !matches!(self.role, TokenRole::CallerWorkload);
+         let bound_thumbprint = match demand(checks, mode == DpopMode::Required, scheme, bound) {
+             Demand::Nothing => return Ok(None),
+             Demand::Proof(thumbprint) => thumbprint,

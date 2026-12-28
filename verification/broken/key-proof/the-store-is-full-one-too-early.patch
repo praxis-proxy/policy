@@ -1,0 +1,13 @@
+Breaks: result is StoreIsFull ==> final(self).until@.len() >= capacity,
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -378,7 +378,7 @@
+         if self.held.count(&id.0) >= capacity_per_key {
+             return Use::KeyIsFull;
+         }
+-        if self.until.len() >= capacity {
++        if self.until.len() >= capacity.saturating_sub(1) {
+             return Use::StoreIsFull;
+         }
+         self.held.add(&id.0);

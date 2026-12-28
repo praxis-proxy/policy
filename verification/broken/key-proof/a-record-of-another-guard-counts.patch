@@ -1,0 +1,13 @@
+Breaks: result ==> now < stored.expires_at && is_the_same_use(*self, *stored),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -256,7 +256,7 @@
+             && *htu == self.htu
+             && *issuer == self.issuer
+             && *jti == self.jti
+-            && *replay_guard == self.replay_guard
++            && *replay_guard != 0
+             && *thumbprint == self.thumbprint
+     }
+ }

@@ -1,0 +1,13 @@
+Breaks: every_role_needs_the_proof_and_records_the_binding
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1341,7 +1341,7 @@
+             },
+             TokenRole::CallerWorkload => match self.claim_mapper.map_workload(&token_data.claims) {
+                 Some(mut w) => {
+-                    w.key_binding = key_binding;
++                    w.key_binding = key_binding.filter(|_| false);
+                     updated.caller_workload = Some(w);
+                 },
+                 None => {

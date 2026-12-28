@@ -570,3 +570,61 @@ statement = "The derived traits of `Answer`, `Choice`, `Progress` and `Fault` ar
 file = "crates/ppe-core/src/identity/conditional/choice.rs"
 matches = ["enum Answer", "enum Choice", "enum Progress", "enum Fault"]
 test = "crates/ppe-core/src/identity/conditional/choice.rs#fn the_first_branch_that_applies_is_chosen"
+
+[trusted.proof-id-keys]
+statement = "Equal pairs of scope and `jti` hash alike, and a copy equals its original."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["axiom fn a_proof_id_is_a_lawful_key"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_proof_is_used_once_until_it_expires"
+
+[trusted.proof-id-maps]
+statement = "A `HashMap` with such pairs as keys files each entry where the hash of its key says, so a lookup finds it and each key is held once. This is `well-formed-maps` for used proofs."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["axiom fn a_map_of_proof_ids_is_well_formed"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_proof_is_used_once_until_it_expires"
+
+[trusted.expired-proofs]
+statement = "`take_expired` takes out one entry whose time is over, and changes nothing if there is none."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn take_expired("]
+test = "crates/builtins/src/fresh_proof.rs#fn only_what_expired_is_taken_out_and_the_earliest_first"
+
+[trusted.filed-proofs]
+statement = "`file` adds one entry with the time, scope and `jti` that it is given."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn file("]
+test = "crates/builtins/src/fresh_proof.rs#fn only_what_expired_is_taken_out_and_the_earliest_first"
+
+[trusted.proofs-per-key]
+statement = "`Held` is opaque to Verus and its functions always return. Nothing is assumed about the numbers."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["struct Held(", "fn new(", "fn count(", "fn add(", "fn release("]
+test = "crates/builtins/src/fresh_proof.rs#fn each_scope_is_counted_on_its_own"
+
+[trusted.proof-bindings]
+statement = "`KeyBinding` is opaque to Verus and `same_binding` always returns. Nothing is assumed about its answer."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn same_binding("]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.proof-binding-shape]
+statement = "`KeyBinding` is opaque to Verus. This entry assumes nothing about it."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["struct ExKeyBinding"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.derived-fresh-proof-code]
+statement = "The derived traits of the types in `fresh_proof` are not looked into."
+file = "crates/builtins/src/fresh_proof.rs"
+matches = [
+  "enum AuthScheme",
+  "enum Bound<",
+  "enum Demand<",
+  "enum Refusal",
+  "struct Statement<",
+  "struct Wanted<",
+  "enum Misfit",
+  "struct ProofRecord",
+  "enum Use",
+]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"

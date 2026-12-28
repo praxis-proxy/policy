@@ -1,0 +1,13 @@
+Breaks: each_scope_is_counted_on_its_own
+
+--- a/crates/builtins/src/fresh_proof/plumbing.rs
++++ b/crates/builtins/src/fresh_proof/plumbing.rs
+@@ -43,7 +43,7 @@
+     #[cfg_attr(verus, verus_verify(external_body))]
+     pub(super) fn release(&mut self, scope: &str) {
+         if let Some(count) = self.0.get_mut(scope) {
+-            *count = count.saturating_sub(1);
++            *count = count.saturating_sub(0);
+             if *count == 0 {
+                 self.0.remove(scope);
+             }

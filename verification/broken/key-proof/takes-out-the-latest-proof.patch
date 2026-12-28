@@ -1,0 +1,13 @@
+Breaks: only_what_expired_is_taken_out_and_the_earliest_first
+
+--- a/crates/builtins/src/fresh_proof/plumbing.rs
++++ b/crates/builtins/src/fresh_proof/plumbing.rs
+@@ -75,7 +75,7 @@
+     if entries.first()?.0 > now {
+         return None;
+     }
+-    entries.pop_first()
++    entries.pop_last()
+ }
+ 
+ /// Put in a proof that is remembered `until` then.

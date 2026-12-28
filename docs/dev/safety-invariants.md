@@ -777,6 +777,46 @@ credential for the user, such as an API key, its chain replaces this one, also
 when it has none. Only these two resolvers look for the claim. The issuer
 decides what the claim says, and can leave actors out.
 
+**I59. A token bound to a key needs a fresh proof by that key.** (key-proof)
+Where `dpop.mode` is `optional` or `required` for the issuer, the JWT resolver
+accepts a token with a `cnf` claim only with a DPoP proof that is signed by the key
+that the token names. The proof must be for the method and URL of the request and
+for this token, and its time at most `iat_window_seconds` from now. In one replay
+store, each proof counts for one request. The store remembers a used one for as
+long as the resolver that accepted it could accept it again. It never drops one
+early to make room, and PPE denies when there is no room for a new one. With
+`required`, PPE also denies a token without a `cnf`.
+Proved: `fn demand`, `fn misfit`, `fn remember_until`, `fn reusable` of
+`ProofRecord` and `fn use_once` of `UsedProofs` in
+`crates/builtins/src/fresh_proof.rs`.
+Tests: `every_role_needs_the_proof_and_records_the_binding`,
+`a_bound_token_without_a_proof_is_denied_in_either_mode`,
+`a_cnf_without_a_usable_jkt_is_denied_rather_than_treated_as_unbound`,
+`a_proof_from_a_different_key_is_a_key_mismatch`,
+`a_proof_whose_signature_does_not_match_its_key_is_denied`,
+`a_proof_whose_header_names_two_keys_is_denied`,
+`a_proof_for_another_method_url_time_or_token_is_denied`,
+`a_replayed_proof_is_denied_the_second_time`,
+`a_proof_used_with_one_resolver_is_a_replay_with_another` and
+`a_refused_replay_is_not_recorded_as_accepted` in
+`crates/builtins/tests/jwt/dpop_e2e.rs`.
+Limits: The proof is about these rules, given what the token and the DPoP proof
+say. How they are read, the order of the steps, the comparison of the keys and the
+limit per key are tested. Signatures and hashes are trusted. With `mode: off`, the
+default, a token that is bound to a key is accepted without a proof, unless it
+comes with the `DPoP` scheme. Other resolvers, such as token introspection, do not
+look at `cnf`. If `cnf` also names a certificate, only the key is checked. The
+comparison of the URL leaves out the query and the fragment. The scheme, host and
+path of the request are what the host says they are, or `external_base_url`. If
+another route or a reload gives the same issuer a longer window, a proof can count
+again there once its first window is over. PPE's own store is one per issuer and
+process, or one per resolver if the host builds the resolvers itself. A restart
+empties it. So with several processes a proof counts once in each, unless they
+share a store such as Valkey. What such a store does is not covered. If the clock
+is set back, a proof that was forgotten can count again. When a host resolves the
+identity of one request twice with the same context table, the second time accepts
+the same proof. PPE trusts what the host and other plugins put into that table.
+
 **I52. A cached sign-in ends on time.** (cached-lookup) When the cache of the
 API key, Kubernetes token or Basic resolver answers for its directory, it gives
 the directory's own answer for that same credential, and only until the

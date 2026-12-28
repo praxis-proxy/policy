@@ -1,0 +1,13 @@
+Breaks: result is None <==> is_for(said, wanted),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -177,7 +177,7 @@
+     }
+     // `abs_diff` cannot overflow, unlike `(issued_at - now).abs()`, which wraps
+     // for a time near `i64::MIN` in a release build and would pass the check.
+-    if said.issued_at <= 0 || said.issued_at.abs_diff(wanted.now) > wanted.window {
++    if said.issued_at <= 0 || (said.issued_at < wanted.now && said.issued_at.abs_diff(wanted.now) > wanted.window) {
+         return Some(Misfit::Time);
+     }
+     match said.token_hash {

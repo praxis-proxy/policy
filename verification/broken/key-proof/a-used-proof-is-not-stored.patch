@@ -1,0 +1,12 @@
+Breaks: result is First ==> final(self).until@.contains_key(id) && final(self).until@[id] == until,
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -383,7 +383,6 @@
+         }
+         self.held.add(&id.0);
+         file(&mut self.by_expiry, until, &id);
+-        self.until.insert(id, until);
+         Use::First
+     }
+ }

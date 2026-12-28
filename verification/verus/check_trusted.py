@@ -69,6 +69,7 @@ CHOOSES_MODULES = {
         "actor_chain": "_actor_chain",
         "shelf": "_shelf",
         "delegation_key": "_delegation_key",
+        "fresh_proof": "_fresh_proof",
     }
 }
 SYNTAX = "#![cfg_attr(verus, feature(proc_macro_hygiene))]"

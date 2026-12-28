@@ -1,0 +1,13 @@
+Breaks: a_replayed_proof_is_denied_the_second_time
+
+--- a/crates/builtins/src/plugins/identity_jwt/dpop.rs
++++ b/crates/builtins/src/plugins/identity_jwt/dpop.rs
+@@ -232,7 +232,7 @@
+         let id = (scope.to_owned(), id.to_owned());
+         match state.use_once(id, expires_at, now, self.capacity, self.capacity_per_key) {
+             Use::First => Ok(true),
+-            Use::Again => Ok(false),
++            Use::Again => Ok(true),
+             Use::KeyIsFull => Err(ReplayUnavailable(format!(
+                 "this key already has {} live proofs in the replay window",
+                 self.capacity_per_key

@@ -1,0 +1,12 @@
+Breaks: a_cnf_without_a_usable_jkt_is_denied_rather_than_treated_as_unbound
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1516,6 +1516,7 @@
+         let bound = match claims.get("cnf") {
+             None => Bound::No,
+             Some(cnf) => match cnf.get("jkt").and_then(Value::as_str) {
++                None if cnf.get("jkt").is_none() => Bound::No,
+                 None => Bound::Otherwise,
+                 Some(thumbprint) => Bound::ToKey(thumbprint),
+             },

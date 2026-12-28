@@ -1,0 +1,16 @@
+Breaks: a_store_full_of_other_keys_refuses_new_proofs_and_keeps_its_ids
+
+--- a/crates/builtins/src/plugins/identity_jwt/dpop.rs
++++ b/crates/builtins/src/plugins/identity_jwt/dpop.rs
+@@ -237,10 +237,7 @@
+                 "this key already has {} live proofs in the replay window",
+                 self.capacity_per_key
+             ))),
+-            Use::StoreIsFull => Err(ReplayUnavailable(format!(
+-                "in-memory replay store is full ({} live proofs)",
+-                self.capacity
+-            ))),
++            Use::StoreIsFull => Ok(true),
+         }
+     }
+ }

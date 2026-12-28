@@ -1,0 +1,13 @@
+Breaks: a_cnf_without_a_usable_jkt_is_denied_rather_than_treated_as_unbound
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1513,7 +1513,7 @@
+         // to something this check cannot verify: a malformed `jkt`, or another
+         // method such as a certificate (`x5t#S256`). Treating it as unbound
+         // would accept a bound token as a bearer token, so it is denied.
+-        let bound = match claims.get("cnf") {
++        let bound = match claims.get("cnf").filter(|cnf| !cnf.is_null()) {
+             None => Bound::No,
+             Some(cnf) => match cnf.get("jkt").and_then(Value::as_str) {
+                 None => Bound::Otherwise,
