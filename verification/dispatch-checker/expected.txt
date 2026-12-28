@@ -1,0 +1,7 @@
+denied: accept
+redaction-default-access: reject, Arguments
+redaction-read-write: accept
+sequential-fails: accept
+transform-denies: reject, StepFailed
+transform-fails: reject, StepFailed
+transform-succeeds: accept

@@ -61,6 +61,7 @@ help:
 	@echo "  test-integration  Integration, resilience and security suites"
 	@echo "  test-resilience   Resilience suite (dependency failure, concurrency)"
 	@echo "  test-security     Security suite (adversarial inputs)"
+	@echo "  test-verification Test the dispatch checker"
 	@echo "  test-tsan         Engine concurrency stress under ThreadSanitizer (nightly)"
 	@echo "  bench-pdp-cache   PDP and metadata cache hit vs miss (on demand, not CI)"
 	@echo ""
@@ -456,6 +457,13 @@ test-resilience:
 .PHONY: test-security
 test-security:
 	@$(CARGO) test --features experimental-ratelimit -p praxis-policy-tests-security
+
+# The dispatch checker has a workspace of its own, because it needs
+# the Verus library, which the workspace does not.
+.PHONY: test-verification
+test-verification:
+	@$(CARGO) test --locked --manifest-path verification/dispatch-checker/Cargo.toml \
+		--target-dir target/dispatch-checker
 
 # ThreadSanitizer on the engine concurrency stress test. Needs nightly, a
 # Linux target, and an instrumented libstd (`-Zbuild-std`). The sanitizer

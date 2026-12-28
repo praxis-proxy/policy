@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "scenario": "sequential-fails",
+  "request": {
+    "id": 1,
+    "method": "tools/call"
+  },
+  "decision": {
+    "verdict": "deny",
+    "tool": "echo",
+    "arguments": {
+      "city": "here",
+      "ssn": "invented-secret"
+    },
+    "backend": "backend",
+    "credential_sha256": null,
+    "caller_credential_allowed": true
+  },
+  "steps": [
+    {
+      "plugin": "jwt-user",
+      "action": "modified_payload"
+    },
+    {
+      "plugin": "rewriter",
+      "action": "error"
+    },
+    {
+      "plugin": "apl::tool::echo::pre",
+      "action": "denied"
+    }
+  ],
+  "sent": []
+}

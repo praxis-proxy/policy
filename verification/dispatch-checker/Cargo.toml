@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+[package]
+name = "dispatch-checker"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Decides whether what a host sent matches what PPE authorized"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# Without `float_roundtrip`, two different decimals can be read as the same number.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# The release that matches the pinned Verus tools.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+
+# Not part of any other workspace.
+[workspace]
