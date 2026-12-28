@@ -189,10 +189,13 @@ selected step in `concurrent` mode that errors, panics, hangs past its
 timeout, is disabled or is no longer registered denies with
 `credential.bind_unavailable` (503), and no header value is returned. A step
 listed in `sequential`, `transform` or `disabled` mode, or with `on_error`
-other than `fail` on a `concurrent` one, fails the load. `audit` and
-`fire_and_forget` steps observe, so their failure changes no outcome.
+other than `fail` on a `concurrent` one, fails the load. If a host registers
+the plugin of a `concurrent` step again with another mode or `on_error`, the
+bind denies with the same code. `audit` and `fire_and_forget` steps observe, so
+their failure changes no outcome.
 Tests: `an_enforcing_step_that_fails_refuses_the_bind`,
-`a_missing_enforcing_step_refuses_and_a_missing_observer_does_not` and
+`a_missing_enforcing_step_refuses_and_a_missing_observer_does_not`,
+`an_enforcing_step_registered_again_must_still_be_able_to_refuse` and
 `a_bind_step_that_cannot_enforce_or_observe_safely_is_refused` in
 `crates/ppe-core/tests/assertions_e2e.rs`.
 

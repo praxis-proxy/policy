@@ -3934,6 +3934,81 @@ routes:
     }
 
     #[tokio::test]
+    async fn an_enforcing_step_registered_again_must_still_be_able_to_refuse() {
+        use praxis_policy_core::plugin::{OnError, PluginMode};
+
+        let mounts = Mounts::new();
+        for (loaded, mode, on_error, refused_with) in [
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Fail,
+                Some(("quota.exhausted", 403)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Ignore,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Disable,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Sequential,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Transform,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Audit,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::FireAndForget,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            ("audit", PluginMode::FireAndForget, OnError::Ignore, None),
+        ] {
+            let plugins = judge("quota", loaded, "{ deny: openai_provider }");
+            let (engine, calls) = judged_engine(&mounts, &plugins, "", "[quota]").await;
+            let removed = engine.unregister("quota").expect("registered");
+            let cfg = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            let again = Arc::new(Judge {
+                cfg: cfg.clone(),
+                calls,
+            });
+            engine
+                .register_raw::<CredentialBindHook>(Arc::<Judge>::clone(&again), cfg, again)
+                .expect("the name is free");
+
+            let bound = bind(&engine, to_openai()).await;
+
+            match refused_with {
+                Some((code, status)) => assert_refused(&bound, code, status),
+                None => assert_bound(&bound, "authorization", &format!("Bearer {OPENAI}")),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_held_plan_runs_the_steps_it_was_decided_on() {
         let mounts = Mounts::new();
         let (engine, calls) = judged_engine(

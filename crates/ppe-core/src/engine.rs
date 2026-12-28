@@ -6161,8 +6161,8 @@ impl PolicyEngine {
             },
             // A step that only observes never blocks a bind, so only an
             // enforcing one has to be present.
-            Some(StructuralList::CredentialBind) => RouteEntries::flat(
-                step_entries(
+            Some(StructuralList::CredentialBind) => {
+                let steps = step_entries(
                     snapshot,
                     policy_config,
                     &config::CREDENTIAL_BIND_BLOCK,
@@ -6173,17 +6173,39 @@ impl PolicyEngine {
                     |plugin| plugin.mode.can_block(),
                 )
                 .map_err(|missing| {
-                error!(
-                    plugin = %missing.plugin,
-                    section = %missing.site.section,
-                    index = missing.site.index,
-                    "a credential_bind step has no plugin in the running snapshot, so credentials \
-                     it covers are refused with credential.bind_unavailable until the configuration \
-                     is reloaded or, for a step without `config:`, the plugin is registered again",
-                );
-                RouteResolutionError::CredentialBindUnavailable
-            })?,
-            ),
+                    error!(
+                        plugin = %missing.plugin,
+                        section = %missing.site.section,
+                        index = missing.site.index,
+                        "a credential_bind step has no plugin in the running snapshot, so \
+                         credentials it covers are refused with credential.bind_unavailable until \
+                         the configuration is reloaded or, for a step without `config:`, the \
+                         plugin is registered again",
+                    );
+                    RouteResolutionError::CredentialBindUnavailable
+                })?;
+                // The load checks both settings, but the host can register the
+                // plugin again with others.
+                if let Some(lenient) = steps.iter().find(|entry| {
+                    let registered = entry.plugin_ref.trusted_config();
+                    let enforces = policy_config.plugins.iter().any(|plugin| {
+                        plugin.name == entry.plugin_ref.name() && plugin.mode.can_block()
+                    });
+                    enforces
+                        && (registered.mode != crate::plugin::PluginMode::Concurrent
+                            || registered.on_error != crate::plugin::OnError::Fail)
+                }) {
+                    error!(
+                        plugin = %lenient.plugin_ref.name(),
+                        "an enforcing credential_bind step is not registered as `concurrent` with \
+                         `on_error: fail`, so its denial or failure could be ignored; credentials \
+                         it covers are refused with credential.bind_unavailable until it is \
+                         registered with both",
+                    );
+                    return Err(RouteResolutionError::CredentialBindUnavailable);
+                }
+                RouteEntries::flat(steps)
+            },
             None => {
                 let resolved = config::resolve_plugins_for_entity(policy_config);
                 RouteEntries::flat(registered_entries(entries, &resolved))

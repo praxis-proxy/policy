@@ -133,7 +133,7 @@ name, the destination and the presentation, never the key. See
 | `credential.strategy_mismatch` | 503 | The router and the row disagree on bearer or API key |
 | `credential.decision_missing` | 503 | No routing decision, or a keyless one where the route does not allow it |
 | `credential.secret_unavailable` | 503 | The secret's current value is empty or holds a character other than visible ASCII, space or tab |
-| `credential.bind_unavailable` | 503 | A `concurrent` `credential_bind:` step failed or did not run |
+| `credential.bind_unavailable` | 503 | A `concurrent` `credential_bind:` step failed, did not run, or was registered again with settings that cannot refuse |
 | `credential.cluster_mismatch` | 503 | Raised by the host: the router's cluster is not the one the request goes to |
 | `credential.route_not_enabled` | 503 | Raised by the host: the router requires a credential, but the route did not opt in |
 
