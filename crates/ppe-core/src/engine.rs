@@ -99,8 +99,9 @@ const DETAIL_HTTP_STATUS: &str = "http.status";
 /// policy, as it always has. This is produced when the request line cannot be
 /// read at all and at least one `http:` route is declared, when a resource name
 /// has a dot segment and at least one `resource:` route is declared, when a
-/// request carries no entity metadata under a configured policy, and when a
-/// `rate_limits:` step has no limiter in the running snapshot. Matching uses the
+/// request carries no entity metadata or an unknown entity type under a configured
+/// policy, and when a `rate_limits:`, `revocation:` or `credential_bind:` step has no
+/// plugin in the running snapshot that could deny. Matching uses the
 /// path as given, so the engine and the host's router read one string; a string
 /// that breaks the rules of a path is one the engine cannot vouch is the string
 /// the router and the backend will act on, and a smuggled request line is
@@ -1659,6 +1660,14 @@ pub struct PolicyEngine {
     /// per request. Reset by `clear_routing_cache()`.
     rate_limit_unavailable_warned: AtomicBool,
 
+    /// The same gate for a `revocation:` step whose checker cannot deny. Reset by
+    /// `clear_routing_cache()`.
+    revocation_unavailable_warned: AtomicBool,
+
+    /// The same gate for a `credential_bind:` step. Reset by
+    /// `clear_routing_cache()`.
+    credential_bind_unavailable_warned: AtomicBool,
+
     /// Whether the request-direction contract on an `http:` route has already
     /// been reported unreachable. Per direction, because a host can supply the
     /// request line on the request invocation and not the response one, and the
@@ -2630,6 +2639,8 @@ impl PolicyEngine {
             route_revocation_unreachable_warned: AtomicBool::new(false),
             rate_limit_stage_skipped_warned: AtomicBool::new(false),
             rate_limit_unavailable_warned: AtomicBool::new(false),
+            revocation_unavailable_warned: AtomicBool::new(false),
+            credential_bind_unavailable_warned: AtomicBool::new(false),
             route_request_assertions_unreachable_warned: AtomicBool::new(false),
             route_response_assertions_unreachable_warned: AtomicBool::new(false),
             executor_depth: AtomicUsize::new(0),
@@ -6186,26 +6197,36 @@ impl PolicyEngine {
                     |_| true,
                 )
                 .map_err(|missing| {
-                    error!(
-                        plugin = %missing.plugin,
-                        section = %missing.site.section,
-                        index = missing.site.index,
-                        "a revocation step has no checker in the running snapshot, so requests \
-                         it covers are denied with auth.revocation_unavailable until the \
-                         configuration is reloaded or, for a step without `config:`, the plugin \
-                         is registered again",
-                    );
+                    if !self
+                        .revocation_unavailable_warned
+                        .swap(true, Ordering::AcqRel)
+                    {
+                        error!(
+                            plugin = %missing.plugin,
+                            section = %missing.site.section,
+                            index = missing.site.index,
+                            "a revocation step has no checker in the running snapshot, so \
+                             requests it covers are denied with auth.revocation_unavailable \
+                             until the configuration is reloaded or, for a step without \
+                             `config:`, the plugin is registered again",
+                        );
+                    }
                     RouteResolutionError::RevocationUnavailable
                 })?;
                 // The executor skips a disabled plugin, so a disabled kill list
                 // would deny nothing and the rest of the list would decide.
                 if let Some(disabled) = checkers.iter().find(|entry| entry.plugin_ref.is_disabled())
                 {
-                    error!(
-                        plugin = %disabled.plugin_ref.name(),
-                        "a revocation checker on this route is disabled, so requests it covers \
-                         are denied with auth.revocation_unavailable while it stays disabled",
-                    );
+                    if !self
+                        .revocation_unavailable_warned
+                        .swap(true, Ordering::AcqRel)
+                    {
+                        error!(
+                            plugin = %disabled.plugin_ref.name(),
+                            "a revocation checker on this route is disabled, so requests it covers \
+                             are denied with auth.revocation_unavailable while it stays disabled",
+                        );
+                    }
                     return Err(RouteResolutionError::RevocationUnavailable);
                 }
                 // The load checks both settings, but the host can register the
@@ -6215,13 +6236,18 @@ impl PolicyEngine {
                     config.mode != crate::plugin::PluginMode::Sequential
                         || config.on_error != crate::plugin::OnError::Fail
                 }) {
-                    error!(
-                        plugin = %lenient.plugin_ref.name(),
-                        "a revocation checker on this route is not registered as `sequential` \
-                         with `on_error: fail`, so its denial or failure could be ignored; \
-                         requests it covers are denied with auth.revocation_unavailable until it \
-                         is registered with both",
-                    );
+                    if !self
+                        .revocation_unavailable_warned
+                        .swap(true, Ordering::AcqRel)
+                    {
+                        error!(
+                            plugin = %lenient.plugin_ref.name(),
+                            "a revocation checker on this route is not registered as `sequential` \
+                             with `on_error: fail`, so its denial or failure could be ignored; \
+                             requests it covers are denied with auth.revocation_unavailable until it \
+                             is registered with both",
+                        );
+                    }
                     return Err(RouteResolutionError::RevocationUnavailable);
                 }
                 RouteEntries::flat(checkers)
@@ -6240,15 +6266,20 @@ impl PolicyEngine {
                     |plugin| plugin.mode.can_block(),
                 )
                 .map_err(|missing| {
-                    error!(
-                        plugin = %missing.plugin,
-                        section = %missing.site.section,
-                        index = missing.site.index,
-                        "a credential_bind step has no plugin in the running snapshot, so \
-                         credentials it covers are refused with credential.bind_unavailable until \
-                         the configuration is reloaded or, for a step without `config:`, the \
-                         plugin is registered again",
-                    );
+                    if !self
+                        .credential_bind_unavailable_warned
+                        .swap(true, Ordering::AcqRel)
+                    {
+                        error!(
+                            plugin = %missing.plugin,
+                            section = %missing.site.section,
+                            index = missing.site.index,
+                            "a credential_bind step has no plugin in the running snapshot, so \
+                             credentials it covers are refused with \
+                             credential.bind_unavailable until the configuration is reloaded \
+                             or, for a step without `config:`, the plugin is registered again",
+                        );
+                    }
                     RouteResolutionError::CredentialBindUnavailable
                 })?;
                 // The load checks both settings, but the host can register the
@@ -6262,13 +6293,18 @@ impl PolicyEngine {
                         && (registered.mode != crate::plugin::PluginMode::Concurrent
                             || registered.on_error != crate::plugin::OnError::Fail)
                 }) {
-                    error!(
-                        plugin = %lenient.plugin_ref.name(),
-                        "an enforcing credential_bind step is not registered as `concurrent` with \
-                         `on_error: fail`, so its denial or failure could be ignored; credentials \
-                         it covers are refused with credential.bind_unavailable until it is \
-                         registered with both",
-                    );
+                    if !self
+                        .credential_bind_unavailable_warned
+                        .swap(true, Ordering::AcqRel)
+                    {
+                        error!(
+                            plugin = %lenient.plugin_ref.name(),
+                            "an enforcing credential_bind step is not registered as `concurrent` with \
+                             `on_error: fail`, so its denial or failure could be ignored; credentials \
+                             it covers are refused with credential.bind_unavailable until it is \
+                             registered with both",
+                        );
+                    }
                     return Err(RouteResolutionError::CredentialBindUnavailable);
                 }
                 RouteEntries::flat(steps)
@@ -7179,6 +7215,10 @@ impl PolicyEngine {
         self.rate_limit_stage_skipped_warned
             .store(false, Ordering::Release);
         self.rate_limit_unavailable_warned
+            .store(false, Ordering::Release);
+        self.revocation_unavailable_warned
+            .store(false, Ordering::Release);
+        self.credential_bind_unavailable_warned
             .store(false, Ordering::Release);
         self.route_request_assertions_unreachable_warned
             .store(false, Ordering::Release);
@@ -15543,9 +15583,10 @@ plugins:
             );
         }
         assert_eq!(
-            plugins_that_fired(&ledger)[0],
-            "observer",
-            "the request passes exactly as it did before the guard existed"
+            plugins_that_fired(&ledger),
+            ["observer"],
+            "the requests pass exactly as they did before the guard existed; one with \
+             an entity type runs only the resolvers that a policy lists"
         );
     }
 
