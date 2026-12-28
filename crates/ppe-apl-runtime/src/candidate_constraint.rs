@@ -20,7 +20,9 @@ use praxis_policy_core::extensions::{
 ///
 /// The constraints combine as [`CandidateConstraintExtension::intersect`]
 /// describes. Every `max_cost_tier` is kept, because PPE can't order tier
-/// names — the host reduces them to the min.
+/// names — the host reduces them to the min. A constraint that is already in the
+/// slot, such as a plugin's, is not looked at.
+///
 /// # Errors
 ///
 /// Returns `ConstraintConflict` when two constraints require the same `custom`

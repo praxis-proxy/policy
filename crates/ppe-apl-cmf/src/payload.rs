@@ -29,6 +29,23 @@ use std::collections::HashSet;
 
 use crate::constants::{BAG_ARGS_PREFIX, BAG_RESULT_PREFIX};
 
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// How long the attribute keys of one args or result payload may be together.
+///
+/// Each key repeats the names of all objects around its field. Without a limit,
+/// a small payload with long names and many fields deep inside could take
+/// gigabytes.
+pub const MAX_KEY_BYTES: usize = 16_777_216; // 16 MiB
+
+/// The end of the `i64` range, which is an exact double.
+const I64_END: f64 = 9.223_372_036_854_776e18; // 2^63
+
+/// From here on, an `f64` cannot tell whole numbers apart.
+const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0; // 2^53
+
 /// Fields of an args or result payload that a policy could mistake for one
 /// another at one bag key.
 ///
@@ -56,13 +73,6 @@ pub enum FlattenError {
     #[error("the attribute keys of the payload take more than {MAX_KEY_BYTES} bytes")]
     KeysTooLong,
 }
-
-/// How long the attribute keys of one args or result payload may be together.
-///
-/// Each key repeats the names of all objects around its field. Without a limit,
-/// a small payload with long names and many fields deep inside could take
-/// gigabytes.
-pub const MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Flatten an args JSON value into bag keys. An object writes
 /// `args.<dotted>` children; a top-level scalar or scalar array writes
@@ -265,7 +275,6 @@ fn walk_inner(
 /// decimal point or an exponent, and integers past 64 bits, are read as `f64`,
 /// which cannot tell whole numbers apart from 2^53 on.
 fn may_be_rounded(n: &serde_json::Number) -> bool {
-    const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
     n.is_f64() && n.as_f64().is_some_and(|f| f.abs() >= TWO_TO_THE_53)
 }
 
@@ -277,8 +286,6 @@ fn may_be_rounded(n: &serde_json::Number) -> bool {
     reason = "`f` is whole and inside the i64 range, so the cast is exact"
 )]
 fn number_text(n: &serde_json::Number) -> String {
-    // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
-    const I64_END: f64 = 9.223_372_036_854_776e18;
     match n.as_f64() {
         Some(f) if n.is_f64() && f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) => {
             (f as i64).to_string()

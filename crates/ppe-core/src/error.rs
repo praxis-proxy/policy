@@ -399,9 +399,6 @@ mod tests {
         assert_eq!(rec.proto_error_code, Some(-32_001));
     }
 
-    /// Config and unknown-hook failures are not attributable to a running
-    /// plugin, so the name is empty rather than a placeholder that would read as
-    /// a real plugin in a dashboard.
     #[test]
     fn a_conflict_has_its_own_code() {
         let record: PluginErrorRecord = (&PluginError::Conflict {
@@ -413,6 +410,9 @@ mod tests {
         assert_eq!(record.message, "retry the load");
     }
 
+    /// Config and unknown-hook failures are not attributable to a running
+    /// plugin, so the name is empty rather than a placeholder that would read as
+    /// a real plugin in a dashboard.
     #[test]
     fn config_and_unknown_hook_errors_carry_no_plugin_name() {
         let cfg: PluginErrorRecord = (&PluginError::Config {

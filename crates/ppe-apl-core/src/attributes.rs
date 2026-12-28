@@ -23,6 +23,13 @@ use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Range;
 
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// From here on, an `f64` cannot tell whole numbers apart.
+const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0; // 2^53
+
 /// A single attribute value the evaluator can compare against.
 ///
 /// The variants cover every shape the DSL needs:
@@ -422,7 +429,6 @@ pub(crate) struct NotAPathSegment<'a>(pub(crate) &'a str);
 /// Numbers and bools coerce to their text form (a tenant id may be numeric).
 /// From 2^53 on a float may stand for a neighbor, and would read its entry.
 fn path_segment(value: &AttributeValue) -> Option<Cow<'_, str>> {
-    const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
     match value {
         AttributeValue::String(s) => Some(Cow::Borrowed(s)),
         AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
@@ -620,7 +626,6 @@ mod tests {
 
     #[test]
     fn a_bracket_group_takes_a_value_that_can_be_looked_up_exactly() {
-        const TWO_TO_THE_53: f64 = 9_007_199_254_740_992.0;
         for (value, segment) in [
             (AttributeValue::from("acme"), Some("acme")),
             (AttributeValue::from(5_i64), Some("5")),
