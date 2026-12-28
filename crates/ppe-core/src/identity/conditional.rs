@@ -50,6 +50,7 @@ use crate::identity::IdentityPayload;
 use crate::identity::credential::{
     ExtractionError, single_header_ci, split_auth_scheme, unverified_jwt_issuer,
 };
+use crate::plugin::PluginMode;
 use crate::registry::{AnyHookHandler, HookEntry};
 
 /// The denial when no resolver recognized the credential, or when no entry
@@ -75,13 +76,13 @@ pub const VIOLATION_SLOT_COLLISION: &str = "auth.slot_collision";
 /// other slots, which is a configuration fault rather than a bad credential.
 pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 
-/// The denial when a chosen `first_applicable:` branch cannot run as
-/// configured: a resolver has no `identity.resolve` handler, its `config:`
-/// override could not be built, or it was disabled, failed or was skipped. A
-/// matching `when:` step whose resolver has no handler or whose override could
-/// not be built is denied the same way, as is a plain step whose override could
-/// not be built, and every request on a list with a group when one of its
-/// resolvers is registered in mode `transform`.
+/// The denial when a resolver that a request must run cannot run as configured:
+/// it has no `identity.resolve` handler, it is disabled, or its `config:`
+/// override could not be built. That goes for a plain step, a matching `when:`
+/// step and a chosen `first_applicable:` branch. A chosen branch is also denied
+/// when one of its resolvers failed or was skipped, and so is every request on a
+/// list with a group when one of its resolvers is registered in mode
+/// `transform`.
 pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
@@ -395,25 +396,30 @@ fn prepare(steps: Vec<PlanStep>, wrap: impl Fn(usize) -> Wrap) -> Vec<Step> {
         .collect()
 }
 
-/// The handlers `steps` run, or why one of them cannot.
+/// The handlers `steps` run, or why one of them cannot. The executor skips a
+/// disabled resolver, so running the others would let the request on without it.
 async fn resolve_steps(
     steps: &[Step],
     builder: &dyn BuildOverride,
 ) -> Result<Vec<HookEntry>, String> {
     let mut run = Vec::with_capacity(steps.len());
     for step in steps {
-        match step {
-            Step::Ready(entry) => run.push(entry.clone()),
-            Step::Lazy(lazy) => match lazy.entry(builder).await {
-                Some(entry) => run.push(entry),
-                None => {
-                    return Err(format!(
-                        "the `config:` override of resolver `{}` could not be built",
-                        lazy.base.plugin_ref.name()
-                    ));
-                },
-            },
+        let entry = match step {
+            Step::Ready(entry) => entry.clone(),
+            Step::Lazy(lazy) => lazy.entry(builder).await.ok_or_else(|| {
+                format!(
+                    "the `config:` override of resolver `{}` could not be built",
+                    lazy.base.plugin_ref.name()
+                )
+            })?,
+        };
+        if entry.plugin_ref.mode() == PluginMode::Disabled {
+            return Err(format!(
+                "resolver `{}` is disabled",
+                entry.plugin_ref.name()
+            ));
         }
+        run.push(entry);
     }
     Ok(run)
 }
@@ -537,8 +543,9 @@ impl AuthenticationPlan {
     }
 
     /// Append resolvers that run on every request. A request is denied with
-    /// `auth.resolver_unavailable` while one of their overrides cannot be
-    /// built, rather than running the plugin with its base config.
+    /// `auth.resolver_unavailable` while one of them is disabled, and while one
+    /// of their overrides cannot be built, rather than running the plugin with
+    /// its base config.
     pub(crate) fn push_always(&mut self, run: Vec<PlanStep>) {
         let steps = prepare(run, self.plain_wrap());
         self.units.push(Unit::Always(steps));
@@ -634,7 +641,8 @@ impl AuthenticationPlan {
     ///
     /// Returns a [`Refusal`] when a condition cannot be evaluated, when a group
     /// has no branch that holds, when no entry applies, or when an entry that
-    /// runs has a `config:` override that cannot be built.
+    /// runs has a resolver that is disabled or a `config:` override that cannot
+    /// be built.
     pub(crate) async fn select(
         &self,
         extensions: &Extensions,
@@ -644,7 +652,9 @@ impl AuthenticationPlan {
         if let Some(reason) = &self.refused {
             return Err(unavailable(reason.clone(), Vec::new()));
         }
-        let input = ConditionInput::new(extensions, pdps);
+        // A list without conditions needs none.
+        let conditions = OnceLock::new();
+        let input = || conditions.get_or_init(|| ConditionInput::new(extensions, pdps));
         let mut selection = Selection::default();
         let mut applied = false;
         for (index, unit) in self.units.iter().enumerate() {
@@ -664,7 +674,7 @@ impl AuthenticationPlan {
                     condition,
                     entries,
                 } => {
-                    let holds = input.holds(condition).await.map_err(|error| {
+                    let holds = input().holds(condition).await.map_err(|error| {
                         condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
                     })?;
                     if holds {
@@ -704,7 +714,7 @@ impl AuthenticationPlan {
                             fallback = Some((position, branch));
                             break;
                         };
-                        let holds = input.holds(condition).await.map_err(|error| {
+                        let holds = input().holds(condition).await.map_err(|error| {
                             let label = branch_label(branch.id.as_deref(), position);
                             condition_refusal(&mut selection.notes, index, Some(&label), &error)
                         })?;

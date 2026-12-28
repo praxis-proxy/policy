@@ -1221,7 +1221,7 @@ impl Eq for RouteCacheKey {}
 enum RouteEntries {
     /// The entries every request on the route runs.
     Flat(Arc<Vec<crate::registry::HookEntry>>),
-    /// `authentication:` entries with conditions, chosen per request.
+    /// An `authentication:` list, whose resolvers are chosen per request.
     Authentication(Arc<crate::identity::conditional::AuthenticationPlan>),
 }
 
@@ -6347,11 +6347,11 @@ impl PolicyEngine {
 
     /// The `identity.resolve` entries for a route's `authentication:` list.
     ///
-    /// A list of plain resolvers with no `config:` override is the flat list
-    /// it has always been. Any other list becomes a plan, each entry holding
-    /// the handlers it runs and only the choice made per request. A plan
-    /// builds a `config:` override when a request first runs it, and denies
-    /// while it cannot be built rather than run the plugin's own config.
+    /// The list becomes a plan, each entry holding the handlers it runs. Which
+    /// of them run is decided per request, and so is whether one has been turned
+    /// off, which denies. A plan builds a `config:` override when a request first
+    /// runs it, and denies while it cannot be built rather than run the plugin's
+    /// own config.
     fn authentication_entries(
         policy_config: &PolicyConfig,
         entries: &[crate::registry::HookEntry],
@@ -6363,21 +6363,6 @@ impl PolicyEngine {
 
         let folded =
             config::authentication_entries_for_route(policy_config, matched, request_entity_type);
-        let plain = folded.iter().all(|entry| entry.is_unconditional())
-            && folded
-                .iter()
-                .flat_map(|entry| entry.resolver_steps())
-                .all(|step| step.config_override.is_none());
-        if plain {
-            let resolved =
-                config::identity_resolvers_for_request(policy_config, matched, request_entity_type);
-            let run = registered_entries(entries, &resolved);
-            // With a resolver missing, the plan below denies the request.
-            if run.len() == resolved.len() {
-                return RouteEntries::flat(run);
-            }
-        }
-
         // A list with a group checks every resolver's slots; one with only
         // `when:`/`do:` steps keeps a plain list's behaviour.
         let mut plan = if folded

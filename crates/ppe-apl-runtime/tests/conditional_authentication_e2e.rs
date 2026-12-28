@@ -1180,6 +1180,61 @@ async fn a_list_whose_plain_resolver_is_unregistered_denies() {
     }
 }
 
+/// The executor skips a disabled resolver, which would leave the route open.
+#[tokio::test]
+async fn a_disabled_resolver_that_a_request_needs_denies() {
+    for entries in [
+        "      - idle-key\n".to_owned(),
+        "      - idle-key\n      - fallback\n".to_owned(),
+        "      - fallback\n      - idle-key\n".to_owned(),
+        "      - { name: idle-key, config: { tag: own } }\n".to_owned(),
+        keyed_when_then_fallback("idle-key"),
+    ] {
+        let (mgr, ledger) = engine(&entries).await;
+
+        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+        assert_eq!(
+            denial(&result),
+            Some("auth.resolver_unavailable"),
+            "{entries}"
+        );
+        assert!(
+            result
+                .violation
+                .as_ref()
+                .unwrap()
+                .reason
+                .contains("resolver `idle-key` is disabled"),
+            "{entries}: {:?}",
+            result.violation
+        );
+        assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
+    }
+
+    let (mgr, _ledger) = engine(&keyed_when_then_fallback("idle-key")).await;
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "a step that does not match is skipped"
+    );
+}
+
+/// The second request finds the route in the cache.
+#[tokio::test]
+async fn a_resolver_turned_off_after_the_load_denies() {
+    let (mgr, ledger) = engine("      - header-key\n").await;
+    assert_eq!(denial(&resolve(&mgr, &[]).await), None);
+    ran(&ledger);
+
+    mgr.get_plugin("header-key")
+        .expect("the resolver is registered")
+        .disable();
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+}
+
 #[test]
 fn a_transform_resolver_beside_a_group_fails_the_load() {
     for entries in [

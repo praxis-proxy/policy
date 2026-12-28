@@ -312,6 +312,10 @@ skipped one that did not, so a route with no other resolver let every request
 through. Such a configuration no longer loads. Requests are denied with
 `auth.resolver_unavailable` if a host unregisters a plugin that they need.
 
+PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
+turned off under `on_error: disable`. Requests that need such a plugin are now denied
+in the same way. To stop using a plugin, take it out of the list.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

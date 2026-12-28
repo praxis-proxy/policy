@@ -347,7 +347,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; a plain step's or a matching `when:` step's `config:` override could not be built; a resolver that must run was unregistered; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a resolver that must run is disabled or was unregistered, or its `config:` override could not be built; a resolver of a chosen branch failed under `on_error: ignore` or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -382,7 +382,9 @@ serving.
 Every plugin in an `authentication:` list must serve `identity.resolve`;
 otherwise the load fails. If a host unregisters one of them, the requests that
 need it are denied with `auth.resolver_unavailable` until it is registered
-again or a configuration is loaded.
+again or a configuration is loaded. Requests that need a resolver with
+`mode: disabled`, or one that an error has turned off, are denied the same way.
+To stop using a resolver, take it out of the list.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
