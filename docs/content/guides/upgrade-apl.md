@@ -267,6 +267,10 @@ it can load, but the calls that the default is for are denied. If an application
 registers such a plugin after the load, the calls that need its approval are denied
 with `elicitation.invalid`. Use `mode: sequential`, the default.
 
+An approval plugin with `on_error: disable` that fails once is off until the next
+reload. The calls that need its approval are now denied with `elicitation.invalid`.
+They used to go on if the step had `on_error: continue`.
+
 ---
 
 ## 2. The `apl:` wrapper is gone

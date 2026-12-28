@@ -102,6 +102,10 @@ when a step calls it. With any of the modes above, the call is denied with
 `elicitation.invalid`, whatever `on_error` says. A plugin with `mode: disabled` is never asked, and
 with `on_error: continue` the call then goes on without an approval.
 
+A plugin whose own `on_error` is `disable` is turned off by its first error. Until the
+next reload PPE then denies every call that needs its approval, with `elicitation.invalid`,
+also under the step's `on_error: continue`. Use `fail`, the default.
+
 An approval that does not hold for this call always denies, whatever
 `on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
 these are verdicts on what the caller presented, not channel failures:
@@ -111,7 +115,7 @@ these are verdicts on what the caller presented, not channel failures:
 | `elicitation.unknown_id` | The channel does not hold the id: invented, spent, or already expired from the store. |
 | `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
 | `elicitation.expired` | The approval expired before anyone answered. |
-| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch, or the plugin's `mode` can drop its answer. |
+| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch, the plugin's `mode` can drop its answer, an error turned the plugin off, or the request sent the id under two spellings. |
 | `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or a `from` attribute does not resolve, on a first call or a retry. |
 | `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
 

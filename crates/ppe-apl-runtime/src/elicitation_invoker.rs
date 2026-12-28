@@ -134,7 +134,7 @@ impl ElicitationPluginInvoker {
         let entry = self.entry_for(plugin_name)?;
         // The load checks this too, but an application can register the plugin
         // after it.
-        let mode = entry.plugin_ref.mode();
+        let mode = entry.plugin_ref.trusted_config().mode;
         if can_drop_the_answer(mode) {
             return Err(ElicitationError::Rejected {
                 code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
@@ -143,6 +143,19 @@ impl ElicitationPluginInvoker {
                      answer; use `sequential`"
                 ),
             });
+        }
+        // Turned off by an error under `on_error: disable`, not by its author.
+        // Going on without it would drop the approval from every later call.
+        let turned_off = || {
+            (mode != PluginMode::Disabled && entry.plugin_ref.is_disabled()).then(|| {
+                ElicitationError::Rejected {
+                    code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                    reason: format!("{op}: an earlier error turned plugin `{plugin_name}` off"),
+                }
+            })
+        };
+        if let Some(off) = turned_off() {
+            return Err(off);
         }
         let current_extensions = self.extensions.lock().await.clone();
 
@@ -155,6 +168,13 @@ impl ElicitationPluginInvoker {
                 None,
             )
             .await;
+        // Another request's error may have turned it off since. One of its own
+        // is in `errors`.
+        if result.errors.is_empty()
+            && let Some(off) = turned_off()
+        {
+            return Err(off);
+        }
 
         // A check or validate judges whether an approval holds, for an id the
         // caller presented or one just dispatched. Only a channel that could
@@ -206,8 +226,8 @@ impl ElicitationPluginInvoker {
 /// The plugin answers by changing the payload, or by denying when, say, the
 /// approval state is lost. Only `sequential` keeps both. When either is dropped
 /// while the approval is asked for, a step with `on_error: continue` lets the
-/// request go on. A plugin that is turned off is never asked, so it has no
-/// answer to lose.
+/// request go on. A plugin with `mode: disabled` is never asked, so it
+/// has no answer to lose.
 pub(crate) fn can_drop_the_answer(mode: PluginMode) -> bool {
     !matches!(mode, PluginMode::Sequential | PluginMode::Disabled)
 }
