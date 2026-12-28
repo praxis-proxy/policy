@@ -4381,7 +4381,8 @@ impl PolicyEngine {
         }
 
         let mut initialized_overrides: Vec<&StepOverride> = Vec::new();
-        for (site, instance) in snapshot.step_overrides.iter() {
+        let in_use = |(_, instance): &(_, &StepOverride)| !instance.unregistered;
+        for (site, instance) in snapshot.step_overrides.iter().filter(in_use) {
             let init_ext =
                 self.init_extensions_for(&instance.plugin_ref.trusted_config().capabilities);
             if let Err(e) = instance
@@ -19602,6 +19603,25 @@ mod rate_limit_dispatch_tests {
                 .continue_processing,
             "a load builds the step's instance again"
         );
+    }
+
+    /// Nothing runs the step's instance any more, so it cannot fail the start.
+    #[tokio::test]
+    async fn an_unregistered_plugins_step_instance_is_not_initialized() {
+        let (engine, probe) = limiter_engine_unloaded();
+        engine
+            .load_config(
+                crate::config::parse_config(&rate_limit_gate_config(
+                    HOOK_RATELIMIT_POST_IDENTITY,
+                    "[{ name: limiter, config: { fail_init: true } }]",
+                ))
+                .expect("the policy parses"),
+            )
+            .expect("the policy loads");
+        engine.unregister("limiter");
+
+        engine.initialize().await.expect("nothing left to start");
+        assert_eq!(probe.inits.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
