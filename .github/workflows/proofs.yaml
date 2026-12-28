@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+name: Proofs
+
+# Checks what the proofs trust, and proves the contracts in `ppe-core`, `ppe-apl-core` and the
+# dispatch checker with Verus. See verification/README.md.
+#
+# A report, not a gate: keep this job out of the required status checks. Verus
+# reads only part of Rust, so a correct change can stop it. The job prints a line
+# for each crate that tells that apart from a contract that no longer holds.
+#
+# It does not run the broken versions, which build PPE hundreds of times, or the session model.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/ppe-core/**"
+      - "crates/ppe-apl-core/**"
+      # Both build on this one.
+      - "crates/ppe-orchestration/**"
+      # The claims name tests in this one.
+      - "crates/ppe-apl-runtime/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "docs/dev/safety-invariants.md"
+      - "Makefile"
+      - "verification/**"
+      - "!verification/broken/**"
+      - "!verification/models/**"
+      - ".github/workflows/proofs.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prove:
+    name: prove (does not block merging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/verus-tools
+          key: ${{ runner.os }}-verus-${{ hashFiles('verification/verus/setup_verus.sh', 'verification/verus/verus.lock', 'verification/dispatch-checker/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-verus-
+      - run: make test-verification
+      - run: make setup-verus
+      - run: make prove

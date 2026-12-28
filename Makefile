@@ -61,7 +61,8 @@ help:
 	@echo "  test-integration  Integration, resilience and security suites"
 	@echo "  test-resilience   Resilience suite (dependency failure, concurrency)"
 	@echo "  test-security     Security suite (adversarial inputs)"
-	@echo "  test-verification Test the dispatch checker"
+	@echo "  test-verification Test the proof tools and the dispatch checker"
+	@echo "  prove             Prove the contracts with Verus (advisory)"
 	@echo "  check-session-model  Check the session label model with TLC (needs Java, not CI)"
 	@echo "  test-tsan         Engine concurrency stress under ThreadSanitizer (nightly)"
 	@echo "  bench-pdp-cache   PDP and metadata cache hit vs miss (on demand, not CI)"
@@ -84,6 +85,7 @@ help:
 	@echo ""
 	@echo "Setup:"
 	@echo "  setup-hooks       Install git pre-commit hook"
+	@echo "  setup-verus       Install Verus under target/, for make prove"
 	@echo ""
 	@echo "CI:"
 	@echo "  ci                What CI runs: lint + test"
@@ -429,6 +431,12 @@ setup-hooks:
 	@git config core.hooksPath .hooks
 	@echo "pre-commit hook installed"
 
+# Verus and its own Rust toolchain, under target/verus-tools. Only `make prove`
+# needs them.
+.PHONY: setup-verus
+setup-verus:
+	@verification/verus/setup_verus.sh
+
 # =============================================================================
 # Test
 # =============================================================================
@@ -463,8 +471,15 @@ test-security:
 # the Verus library, which the workspace does not.
 .PHONY: test-verification
 test-verification:
+	@python3 -m unittest discover verification/verus
 	@$(CARGO) test --locked --manifest-path verification/dispatch-checker/Cargo.toml \
 		--target-dir target/dispatch-checker
+
+# Check what the proofs trust, then prove the contracts. Not part of `make ci`: Verus reads
+# only part of Rust, so a correct change can stop it.
+.PHONY: prove
+prove:
+	@python3 verification/verus/prove.py
 
 .PHONY: check-session-model
 check-session-model:
