@@ -99,8 +99,10 @@ impl CandidateConstraintExtension {
     ///
     /// Allow-sets intersect, deny-sets, tier ceilings and `custom` labels add
     /// up, and `on_empty` takes the strictest. An empty constraint restricts
-    /// nothing, so its `on_empty` does not count. Patterns are compared as
-    /// text: `vllm/*` and `vllm/llama-3` have nothing in common.
+    /// nothing, so its `on_empty` does not count. Of two model patterns, the
+    /// narrower is kept: `vllm/*` and `vllm/llama-3` give `vllm/llama-3`. Two that
+    /// overlap only in part, such as `vllm/*` and `*/llama-3`, give nothing, since
+    /// no single pattern stands for what they share.
     ///
     /// ```
     /// use praxis_policy_core::extensions::CandidateConstraintExtension;
@@ -137,7 +139,7 @@ impl CandidateConstraintExtension {
             (false, false) => strictest(self.on_empty, other.on_empty),
         };
         Ok(Self {
-            allow_models: common(self.allow_models.as_ref(), other.allow_models.as_ref()),
+            allow_models: common_patterns(self.allow_models.as_ref(), other.allow_models.as_ref()),
             deny_models: union(&self.deny_models, &other.deny_models),
             allow_regions: common(self.allow_regions.as_ref(), other.allow_regions.as_ref()),
             allow_sites: common(self.allow_sites.as_ref(), other.allow_sites.as_ref()),
@@ -310,6 +312,20 @@ fn common(a: Option<&Vec<String>>, b: Option<&Vec<String>>) -> Option<Vec<String
     )
 }
 
+/// The patterns of either allow-set that one of the other covers, sorted and
+/// de-duplicated. `None` allows every model.
+fn common_patterns(a: Option<&Vec<String>>, b: Option<&Vec<String>>) -> Option<Vec<String>> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return common(a, b);
+    };
+    // The `*` in the pattern to cover is a character here. One that covers it takes
+    // that character with a `*` of its own, which takes any other text as well.
+    let covered = |pattern: &String, by: &[String]| by.iter().any(|glob| glob_match(glob, pattern));
+    let mut kept = union(a, b);
+    kept.retain(|pattern| covered(pattern, a) && covered(pattern, b));
+    Some(kept)
+}
+
 /// The values either list holds, sorted and de-duplicated.
 fn union(a: &[String], b: &[String]) -> Vec<String> {
     let all: BTreeSet<&String> = a.iter().chain(b).collect();
@@ -426,16 +442,16 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let mut resume = 0_usize;
     while ti < t.len() {
         match (p.get(pi), t.get(ti)) {
-            // Literal match. Ordered first so a `*` in the text matches a `*`
-            // in the pattern here rather than falling into the wildcard arm.
-            (Some(pb), Some(tb)) if pb == tb => {
-                pi += 1;
-                ti += 1;
-            },
+            // A wildcard. Ordered first, since a `*` in the text is a character
+            // like any other.
             (Some(&b'*'), _) => {
                 star = Some(pi);
                 resume = ti;
                 pi += 1; // try matching `*` against zero chars first
+            },
+            (Some(pb), Some(tb)) if pb == tb => {
+                pi += 1;
+                ti += 1;
             },
             // Mismatch, or pattern exhausted with text remaining.
             _ => match star {
@@ -523,12 +539,10 @@ mod tests {
 
     // ----- intersect -----
 
-    /// The other direction fails only for patterns, which compare as text.
-    ///
     /// Every two fields are limited together, so that a limit on one cannot
     /// loosen the other unseen.
     #[test]
-    fn a_backend_meets_a_narrowed_constraint_only_if_it_meets_both() {
+    fn a_backend_meets_a_narrowed_constraint_if_it_meets_both() {
         type Backend = BTreeMap<String, String>;
         type Limit = fn(&mut CandidateConstraintExtension, Vec<String>);
         // A label, the values that backends have, the values that limits name,
@@ -628,7 +642,6 @@ mod tests {
                     if !both.is_empty() {
                         assert_eq!(a.intersect(b).ok(), b.intersect(a).ok(), "{a:?} and {b:?}");
                     }
-                    let has_patterns = a.allow_models.is_some() && b.allow_models.is_some();
                     for (backend, cheaper) in backends
                         .iter()
                         .flat_map(|backend| ["low", "high"].map(|cheaper| (backend, cheaper)))
@@ -636,16 +649,43 @@ mod tests {
                         let meets_both =
                             accepts(a, backend, cheaper) && accepts(b, backend, cheaper);
                         let meets_narrowed = accepts(&both, backend, cheaper);
-                        assert!(
-                            meets_narrowed == meets_both || has_patterns && !meets_narrowed,
-                            "{backend:?}: {a:?} and {b:?}"
-                        );
+                        assert_eq!(meets_narrowed, meets_both, "{backend:?}: {a:?} and {b:?}");
                         assert!(
                             meets_both || !accepts(&again, backend, cheaper),
                             "{backend:?}: {a:?}, then {b:?} twice"
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_narrower_of_two_model_patterns_is_kept() {
+        let models = |names: &[&str]| CandidateConstraintExtension {
+            allow_models: Some(names.iter().map(|&name| name.to_owned()).collect()),
+            ..Default::default()
+        };
+        for (one, two, kept) in [
+            (
+                &["vllm/*"][..],
+                &["vllm/llama-3"][..],
+                &["vllm/llama-3"][..],
+            ),
+            (&["vllm/*"], &["vllm/*-8b"], &["vllm/*-8b"]),
+            (&["*"], &["vllm/*", "a/b"], &["a/b", "vllm/*"]),
+            (&["vllm/*", "a/*"], &["a/b", "c/d"], &["a/b"]),
+            (&["vllm/*"], &["vllm/*"], &["vllm/*"]),
+            (&["vllm/llama-3"], &["vllm/llama-4"], &[]),
+            // What these share needs a pattern that neither names.
+            (&["vllm/*"], &["*/llama-3"], &[]),
+        ] {
+            for (one, two) in [(one, two), (two, one)] {
+                assert_eq!(
+                    models(one).intersect(&models(two)),
+                    Ok(models(kept)),
+                    "{one:?} and {two:?}"
+                );
             }
         }
     }
@@ -675,6 +715,13 @@ mod tests {
         assert!(glob_match("a*b*c", "abc"));
         assert!(glob_match("a*b*c", "axxbxxc"));
         assert!(!glob_match("a*b*c", "axxb")); // missing trailing c
+    }
+
+    #[test]
+    fn a_star_in_the_text_is_a_character_like_any_other() {
+        assert!(glob_match("vllm/*", "vllm/*-8b"));
+        assert!(glob_match("a*b", "a*xb"));
+        assert!(!glob_match("vllm/llama", "vllm/*"));
     }
 
     // ----- accepts -----
