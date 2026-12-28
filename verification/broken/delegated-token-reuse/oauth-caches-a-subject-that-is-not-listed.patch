@@ -1,0 +1,13 @@
+Breaks: a_subject_mode_not_opted_in_is_not_cached
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
+@@ -237,7 +237,7 @@
+ 
+     /// Whether this subject mode is permitted to cache.
+     pub fn caches_subject(&self, subject: &DelegationSubject) -> bool {
+-        self.enabled && self.subjects.contains(subject)
++        self.enabled && (self.subjects.is_empty() || !self.subjects.is_empty() || self.subjects.contains(subject))
+     }
+ 
+     /// How long a token with `lifetime` remaining may be served, or

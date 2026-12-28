@@ -1,0 +1,13 @@
+Breaks: serve_window_refuses_a_lifetime_the_margin_swallows
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
+@@ -278,7 +278,7 @@
+         let margin = fractional.max(floor) + jitter;
+         let window = secs - margin;
+         if window <= 0.0 {
+-            return None;
++            return Some(capped);
+         }
+         Some(Duration::from_secs_f64(window))
+     }

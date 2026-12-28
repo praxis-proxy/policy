@@ -994,6 +994,56 @@ share decisions made with it after the reload. A Kubernetes review that allows
 is cached even if it also reports an error. An application's decision point that
 wrongly marks a decision as cacheable is not covered.
 
+**I56. A cached delegated token serves only the same delegation.**
+(delegated-token-reuse) With a `cache:`, `delegator/oauth` and `delegator/vault`
+reuse a token only for a request that brings the same credential and asks for
+the same thing. For OAuth that is the same delegator, subject mode, actor,
+target, audience, permissions and narrowing by the route. For Vault it is the
+same subject mode, secret path and audience. With `this_workload` no caller's
+credential is involved, so all callers share the token. An OAuth token is not
+reused once its remaining life is under `staleness.floor_seconds`, nor longer
+than `ttl_ceiling_seconds`, and a Vault secret is read again after `ttl_seconds`.
+Use does not extend these times. A failed exchange is not cached.
+Proved: `fn delegation` of `Encoder` in `crates/builtins/src/delegation_key.rs`:
+two different OAuth delegations never give the HMAC the same bytes.
+Tests: `a_value_counts_only_in_its_own_part`,
+`a_credential_counts_to_its_last_byte`, `every_variant_has_its_own_key`,
+`every_item_and_every_lifetime_counts` and the `varying_*` tests in
+`crates/builtins/src/plugins/delegator_oauth/cache/key.rs`;
+`an_entry_past_its_wall_clock_expiry_is_discarded`,
+`an_entry_past_its_serve_window_is_discarded_though_its_token_lives_on`,
+`use_does_not_extend_the_life_of_an_entry` and
+`a_token_the_margin_swallows_is_never_served` in
+`crates/builtins/src/plugins/delegator_oauth/cache/store.rs`;
+`two_callers_are_never_handed_each_others_token`,
+`another_audience_or_scope_is_another_exchange` and
+`a_rejected_exchange_is_not_cached` in `crates/builtins/tests/oauth/cache_e2e.rs`;
+`a_jwt_for_someone_or_somewhere_else_is_refused_and_not_cached` in
+`crates/builtins/tests/oauth/oauth_e2e.rs`;
+`only_the_same_read_has_the_same_key`, `a_credential_counts_to_its_last_byte`,
+`an_expired_credential_is_read_again`, `use_does_not_extend_the_life_of_an_entry`
+and `failed_mint_not_cached` in
+`crates/builtins/src/plugins/delegator_vault/cache.rs`;
+`cache_isolates_callers`, `cache_rejects_different_jwt_for_same_identity` and
+`cache_isolates_identities_audiences_and_subject_modes` in
+`crates/builtins/tests/vault/vault_e2e.rs`.
+Limits: The proof is about the bytes that the OAuth key is made from. That every
+part of a delegation is among them, the Vault key, the times and the store are
+tested. The OAuth key is an HMAC and the Vault key holds a SHA-256 digest of the
+credential, so two delegations with the same hash would share a token. Texts of
+4 GiB or more are not covered. Requests that wait for one exchange share its
+token, even one that is too short-lived to be kept. For OAuth, PPE goes by
+`expires_in`, or 300 seconds without it, and does not read `exp` in the token.
+The times count from when the exchange or read is complete, which for Vault
+includes revoking the login token. Until an entry ends, the cache does not notice
+that the token, the secret or the caller's credential was revoked or has expired.
+PPE's own checks of the caller still run on each request, but a hit skips those
+that belong to an exchange. The subject of the OAuth token is not compared again
+with the identity that PPE resolved, which matters if the caller's own token does
+not name its subject. A route that overrides only `capabilities:` or `on_error:`
+can share the cache with other routes, and then gets a token that it might not
+have been allowed to fetch. A hit needs no entry in the effect log.
+
 ## Catalog
 
 Plugin axis, `on_error: fail`, one cell per

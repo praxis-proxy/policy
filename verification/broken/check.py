@@ -56,7 +56,7 @@ UNPROVED = re.compile(
 CHECKER, CHECKER_FOLDER = prove.CHECKER[0], prove.CHECKER[1].relative_to(ROOT)
 # The tests of the builtins need the features of the code they test.
 TEST_FEATURES = {
-    "praxis-policy-builtins": ["--features=jwt,oauth-introspection,basic,api-key,kubernetes-token-review"]
+    "praxis-policy-builtins": ["--features=jwt,oauth-introspection,basic,api-key,kubernetes-token-review,oauth,delegator-vault"]
 }
 # Verus stops at the second broken rule of a function unless told to go on.
 MOST_ERRORS = ("--multiple-errors", "50")

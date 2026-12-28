@@ -1,0 +1,20 @@
+Breaks: use_does_not_extend_the_life_of_an_entry
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/store.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/store.rs
+@@ -306,6 +306,15 @@
+                     cache_key = ?key,
+                     "serving a delegated token from cache",
+                 );
++                self.inner
++                    .insert(
++                        key,
++                        CachedMint {
++                            minted_at: Utc::now(),
++                            ..existing.clone()
++                        },
++                    )
++                    .await;
+                 return Ok(Served {
+                     mint: existing.mint,
+                     source: Source::Cache,

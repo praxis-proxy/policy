@@ -1,0 +1,13 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + maybe(utf8_if_any(value))
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -97,7 +97,7 @@
+     ))]
+     fn optional(&mut self, value: Option<&str>) {
+         match value {
+-            None => self.tag(0),
++            None => {},
+             Some(text) => {
+                 self.tag(1);
+                 self.text(text);

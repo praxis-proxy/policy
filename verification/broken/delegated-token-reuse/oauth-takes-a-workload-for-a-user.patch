@@ -1,0 +1,13 @@
+Breaks: every_variant_has_its_own_key
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -221,7 +221,7 @@
+     match subject {
+         DelegationSubject::User => Some(1),
+         DelegationSubject::Client => Some(2),
+-        DelegationSubject::CallerWorkload => Some(3),
++        DelegationSubject::CallerWorkload => Some(1),
+         DelegationSubject::ThisWorkload => Some(4),
+         _ => None,
+     }

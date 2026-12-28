@@ -1,0 +1,13 @@
+Breaks: an_entry_past_its_serve_window_is_discarded_though_its_token_lives_on
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/store.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/store.rs
+@@ -129,7 +129,7 @@
+             chrono::Duration::seconds(i64::try_from(serve_for.as_secs()).unwrap_or(i64::MAX));
+         self.minted_at
+             .checked_add_signed(serve_for)
+-            .is_some_and(|retires_at| now <= retires_at)
++            .is_some()
+     }
+ }
+ 

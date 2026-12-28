@@ -74,13 +74,15 @@
 // a second preimage under an unknown 256-bit key, with only a
 // chosen-message oracle to work from.
 
-use hmac::{Hmac, KeyInit as _, Mac as _};
+use hmac::{Hmac, KeyInit as _};
 use praxis_policy_core::delegation::{
-    AttenuationConfig, AuthEnforcedBy, DelegationPayload, DelegationSubject, TargetType,
+    AuthEnforcedBy, DelegationPayload, DelegationSubject, TargetType,
 };
 use praxis_policy_core::extensions::raw_credentials::TokenRole;
 use sha2::Sha256;
 use zeroize::Zeroizing;
+
+use crate::delegation_key::{self, Delegation, Narrowing, Variant};
 
 /// Domain separator, versioned.
 ///
@@ -88,7 +90,7 @@ use zeroize::Zeroizing;
 /// A derivation change then produces entirely different keys, so old and
 /// new entries cannot collide during a rolling restart; the old ones age
 /// out untouched instead.
-const DOMAIN: &[u8] = b"ppe.delegation.cache.v1";
+const DOMAIN: &str = "ppe.delegation.cache.v1";
 
 /// Per-process cache-key secret: 32 bytes from the OS CSPRNG, never
 /// serialized and never logged.
@@ -196,82 +198,16 @@ pub(in crate::plugins::delegator_oauth) struct DelegatorIdentity<'a> {
     pub(in crate::plugins::delegator_oauth) client_id: &'a str,
 }
 
-/// Length-prefixed encoder feeding an HMAC.
+/// A list whose order and duplicates do not matter.
 ///
-/// Length prefixes rather than delimiters. A delimiter raises the
-/// question of what happens when a component contains it; `("ab", "c")`
-/// and `("a", "bc")` must not agree, and with a prefix they cannot,
-/// whatever the component holds. SPIRE achieves the same with nul
-/// separators and a note about ambiguity; prefixing costs the same and
-/// removes the question.
-struct KeyEncoder(Hmac<Sha256>);
-
-impl KeyEncoder {
-    fn new(secret: &KeySecret) -> Self {
-        Self(secret.0.clone())
-    }
-
-    /// A length-prefixed byte string.
-    fn bytes(&mut self, value: &[u8]) -> &mut Self {
-        // `u32` rather than `usize` so the encoding does not change
-        // meaning between a 32-bit and a 64-bit build. A component
-        // longer than 4GiB is not reachable from a token or a YAML
-        // scalar; saturating keeps the encoding total rather than
-        // panicking on an input that cannot occur.
-        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
-        self.0.update(&len.to_le_bytes());
-        self.0.update(value);
-        self
-    }
-
-    fn str(&mut self, value: &str) -> &mut Self {
-        self.bytes(value.as_bytes())
-    }
-
-    /// A single discriminant byte, for enum variants.
-    fn tag(&mut self, value: u8) -> &mut Self {
-        self.0.update(&[value]);
-        self
-    }
-
-    /// An optional string, with an explicit presence tag.
-    ///
-    /// The tag is the point. Without it `None` and `Some("")` encode
-    /// identically, which silently merges "no audience configured" with
-    /// "audience configured as empty" — a collision between two
-    /// genuinely different delegations that no test written against
-    /// realistic values would ever catch.
-    fn opt_str(&mut self, value: Option<&str>) -> &mut Self {
-        match value {
-            None => self.tag(0x00),
-            Some(s) => self.tag(0x01).str(s),
-        }
-    }
-
-    /// A list whose order and duplicates must not matter.
-    ///
-    /// Sorted and deduplicated before encoding, so a route author
-    /// reordering `permissions:` in YAML does not split the cache into
-    /// two entries holding identical tokens. SPIRE sorts audiences for
-    /// the same reason.
-    fn set(&mut self, values: &[String]) -> &mut Self {
-        let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        self.0.update(
-            &u32::try_from(sorted.len())
-                .unwrap_or(u32::MAX)
-                .to_le_bytes(),
-        );
-        for value in sorted {
-            self.str(value);
-        }
-        self
-    }
-
-    fn finish(self) -> CacheKey {
-        CacheKey(self.0.finalize().into_bytes().into())
-    }
+/// Sorted and deduplicated, so a route author reordering `permissions:` in
+/// YAML does not split the cache into two entries holding identical tokens.
+/// SPIRE sorts audiences for the same reason.
+fn set(values: &[String]) -> Vec<&str> {
+    let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
 }
 
 /// Discriminant for a subject mode, or `None` for a variant this build
@@ -370,10 +306,9 @@ pub(in crate::plugins::delegator_oauth) enum NotCacheable {
 /// Derive the cache key for a delegation, or explain why there isn't
 /// one.
 ///
-/// Ordering is fixed and must not be rearranged without bumping
-/// [`DOMAIN`]: two deployments disagreeing about the order would agree
-/// about nothing, and one deployment changing it mid-rollout would have
-/// old and new entries in the same map.
+/// This names every part that decides which token comes back.
+/// [`delegation_key`] turns the parts into bytes, and is proved never to
+/// give two different delegations the same ones.
 pub(in crate::plugins::delegator_oauth) fn derive(
     secret: &KeySecret,
     delegator: DelegatorIdentity<'_>,
@@ -402,82 +337,57 @@ pub(in crate::plugins::delegator_oauth) fn derive(
     let auth_tag =
         auth_enforced_by_tag(payload.auth_enforced_by()).ok_or(NotCacheable::UnknownVariant)?;
 
-    let mut enc = KeyEncoder::new(secret);
-
-    // 0. Domain separation and version.
-    enc.bytes(DOMAIN);
-
-    // 1-2. Which delegator, and which IdP identity it mints under. Two
-    //      instances pointed at different IdPs, or authenticating as
-    //      different clients, must never share an entry.
-    enc.str(delegator.instance)
-        .str(delegator.token_endpoint)
-        .str(delegator.client_id);
-
-    // 3. The subject mode. Not *who* — which credential slot is being
-    //    exchanged, and therefore what kind of token comes back. This is
-    //    the analogue of MSAL's `credential_type`, and a key resting on
-    //    it alone would collide every user in `user` mode.
-    enc.tag(subject_tag);
-
-    // 4. The credential anchor. The load-bearing component; see the
-    //    module docs.
-    enc.str(anchor);
-
-    // 5-6. The RFC 8693 actor, when the step opted into one. Both the
-    //      role and the token: the bytes alone do not say whose they
-    //      are, and varying only the actor must miss.
-    match payload.actor_role() {
-        None => {
-            enc.tag(0x00);
-        },
+    // Both the role and the token: the bytes alone do not say whose they
+    // are, and varying only the actor must miss.
+    let actor_role = match payload.actor_role() {
+        None => None,
         Some(role) => {
-            let (tag, custom) = token_role_tag(role).ok_or(NotCacheable::UnknownVariant)?;
-            enc.tag(0x01).tag(tag).opt_str(custom);
+            let (number, name) = token_role_tag(role).ok_or(NotCacheable::UnknownVariant)?;
+            Some(Variant { number, name })
         },
-    }
-    enc.str(payload.actor_token());
+    };
 
-    // 7-9. What the token is minted *for*. `target_audience` is the
-    //      component whose omission is FastMCP CVE-2025-69196.
-    enc.str(payload.target_name())
-        .tag(target_type_tag)
-        .opt_str(target_type_name)
-        .opt_str(payload.target_audience());
-
-    // 10-12. The remaining narrowing an operator wrote.
-    enc.set(payload.required_permissions())
-        .opt_str(payload.trust_domain())
-        .tag(auth_tag);
-
-    // 13. Route attenuation. Only ever shortens or narrows, so a route
-    //     that attenuates produces a different token and must not share
-    //     an entry with one that does not.
-    encode_attenuation(&mut enc, payload.route_attenuation());
-
-    Ok(enc.finish())
-}
-
-/// Encode the attenuation block, or its absence.
-///
-/// `resource_template` is deliberately not encoded: [`derive`] refuses
-/// to produce a key at all when it is set, so there is nothing to
-/// encode. If that ever changes, the *rendered* value belongs here, not
-/// the template, and the flooding analysis has to be revisited because a
-/// rendered value carries request data.
-fn encode_attenuation(enc: &mut KeyEncoder, attenuation: Option<&AttenuationConfig>) {
-    match attenuation {
-        None => {
-            enc.tag(0x00);
+    let delegation = Delegation {
+        domain: DOMAIN,
+        // Which delegator, and which IdP identity it mints under. Two
+        // instances pointed at different IdPs, or authenticating as
+        // different clients, must never share an entry.
+        instance: delegator.instance,
+        token_endpoint: delegator.token_endpoint,
+        client_id: delegator.client_id,
+        // Not *who* — which credential slot is being exchanged, and
+        // therefore what kind of token comes back. This is the analogue
+        // of MSAL's `credential_type`, and a key resting on it alone
+        // would collide every user in `user` mode.
+        subject: subject_tag,
+        // The load-bearing component; see the module docs.
+        credential: anchor,
+        actor_role,
+        actor_token: payload.actor_token(),
+        // What the token is minted *for*. `target_audience` is the
+        // component whose omission is FastMCP CVE-2025-69196.
+        target_name: payload.target_name(),
+        target_type: Variant {
+            number: target_type_tag,
+            name: target_type_name,
         },
-        Some(att) => {
-            enc.tag(0x01).set(&att.capabilities).set(&att.actions);
-            match att.ttl_seconds {
-                None => enc.tag(0x00),
-                Some(ttl) => enc.tag(0x01).bytes(&ttl.to_le_bytes()),
-            };
-        },
-    }
+        audience: payload.target_audience(),
+        permissions: set(payload.required_permissions()),
+        trust_domain: payload.trust_domain(),
+        enforced_by: auth_tag,
+        // Only ever shortens or narrows, so a route that attenuates
+        // produces a different token and must not share an entry with one
+        // that does not. `resource_template` is refused above. If that
+        // ever changes, the *rendered* value belongs here, not the
+        // template, and the flooding analysis has to be revisited because
+        // a rendered value carries request data.
+        narrowing: payload.route_attenuation().map(|att| Narrowing {
+            capabilities: set(&att.capabilities),
+            actions: set(&att.actions),
+            ttl_seconds: att.ttl_seconds,
+        }),
+    };
+    Ok(CacheKey(delegation_key::key(secret.0.clone(), &delegation)))
 }
 
 #[cfg(test)]
@@ -499,6 +409,8 @@ mod tests {
         assert_eq!(rendered, "abababababababab");
         assert_eq!(rendered.len(), 16, "eight bytes, two hex characters each");
     }
+    use praxis_policy_core::delegation::AttenuationConfig;
+
     use super::*;
 
     fn secret() -> KeySecret {
@@ -778,6 +690,147 @@ mod tests {
         assert_ne!(
             key_of(&with_ttl(None), &secret),
             key_of(&with_ttl(Some(60)), &secret)
+        );
+    }
+
+    /// A value in one part must not pass for the same value in another.
+    #[test]
+    fn a_value_counts_only_in_its_own_part() {
+        let secret = secret();
+        let x = || "x".to_owned();
+        let narrowed = |capabilities, actions| {
+            base().with_route_attenuation(AttenuationConfig {
+                capabilities,
+                resource_template: None,
+                actions,
+                ttl_seconds: None,
+            })
+        };
+        let payloads = [
+            base(),
+            base().with_required_permissions(vec![x()]),
+            base().with_trust_domain("x"),
+            base().with_target_audience("x"),
+            base().with_target_type(TargetType::Custom(x())),
+            base().with_actor(TokenRole::Client, ""),
+            base().with_actor(TokenRole::Client, "x"),
+            base().with_actor(TokenRole::Custom(x()), ""),
+            base().with_actor(TokenRole::Custom(x()), "x"),
+            narrowed(vec![], vec![]),
+            narrowed(vec![x()], vec![]),
+            narrowed(vec![], vec![x()]),
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for payload in &payloads {
+            assert!(keys.insert(key_of(payload, &secret)), "{payload:?}");
+        }
+        let of = |instance, token_endpoint, client_id| {
+            let delegator = DelegatorIdentity {
+                instance,
+                token_endpoint,
+                client_id,
+            };
+            derive(&secret, delegator, &base()).expect("base payload is cacheable")
+        };
+        for key in [of("x", "y", "y"), of("y", "x", "y"), of("y", "y", "x")] {
+            assert!(keys.insert(key));
+        }
+    }
+
+    /// No two of these share an entry.
+    fn assert_all_differ(payloads: &[DelegationPayload]) {
+        let secret = secret();
+        let mut keys = std::collections::HashSet::new();
+        for payload in payloads {
+            assert!(keys.insert(key_of(payload, &secret)), "{payload:?}");
+        }
+    }
+
+    /// Two JWTs of one issuer agree on their header and much of their claims.
+    #[test]
+    fn a_credential_counts_to_its_last_byte() {
+        let long = "e".repeat(8192);
+        let ends = ["", "a", "b", "A"].map(|end| format!("{long}{end}"));
+        assert_all_differ(
+            &ends
+                .clone()
+                .map(|token| DelegationPayload::new(token, "api")),
+        );
+        assert_all_differ(&ends.map(|token| base().with_actor(TokenRole::Client, token)));
+    }
+
+    #[test]
+    fn every_variant_has_its_own_key() {
+        let custom = ["x", "y"].map(str::to_owned);
+        let [x, y] = custom.clone();
+        assert_all_differ(
+            &[
+                DelegationSubject::User,
+                DelegationSubject::Client,
+                DelegationSubject::CallerWorkload,
+                DelegationSubject::ThisWorkload,
+            ]
+            .map(|subject| base().with_subject(subject)),
+        );
+        assert_all_differ(
+            &[
+                TargetType::Tool,
+                TargetType::Agent,
+                TargetType::Resource,
+                TargetType::Service,
+                TargetType::Custom(x),
+                TargetType::Custom(y),
+            ]
+            .map(|target| base().with_target_type(target)),
+        );
+        assert_all_differ(
+            &[
+                AuthEnforcedBy::Caller,
+                AuthEnforcedBy::Target,
+                AuthEnforcedBy::Both,
+            ]
+            .map(|by| base().with_auth_enforced_by(by)),
+        );
+        let [x, y] = custom;
+        assert_all_differ(
+            &[
+                TokenRole::User,
+                TokenRole::Client,
+                TokenRole::CallerWorkload,
+                TokenRole::Custom(x),
+                TokenRole::Custom(y),
+            ]
+            .map(|role| base().with_actor(role, "actor")),
+        );
+    }
+
+    #[test]
+    fn every_item_and_every_lifetime_counts() {
+        let narrowed = |capabilities: &[&str], actions: &[&str], ttl_seconds| {
+            let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+            base().with_route_attenuation(AttenuationConfig {
+                capabilities: owned(capabilities),
+                resource_template: None,
+                actions: owned(actions),
+                ttl_seconds,
+            })
+        };
+        let lists: [&[&str]; 4] = [&["a"], &["a", "b"], &["a", "c"], &["a", "b", "c"]];
+        assert_all_differ(&lists.map(|list| narrowed(list, &[], None)));
+        assert_all_differ(&lists.map(|list| narrowed(&[], list, None)));
+        assert_all_differ(&lists.map(|list| {
+            base().with_required_permissions(list.iter().map(|item| (*item).to_owned()).collect())
+        }));
+        assert_all_differ(
+            &[
+                None,
+                Some(0),
+                Some(60),
+                Some(3600),
+                Some(86_400),
+                Some(u64::MAX),
+            ]
+            .map(|ttl| narrowed(&[], &[], ttl)),
         );
     }
 

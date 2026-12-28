@@ -1,0 +1,13 @@
+Breaks: cache_key_includes_subject_tag
+
+--- a/crates/builtins/src/plugins/delegator_vault/cache.rs
++++ b/crates/builtins/src/plugins/delegator_vault/cache.rs
+@@ -105,7 +105,7 @@
+     ) -> String {
+         let tag = match subject {
+             DelegationSubject::User => "u",
+-            DelegationSubject::Client => "c",
++            DelegationSubject::Client => "u",
+             DelegationSubject::CallerWorkload => "w",
+             DelegationSubject::ThisWorkload => "t",
+             _ => "?",

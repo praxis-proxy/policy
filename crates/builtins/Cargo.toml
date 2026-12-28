@@ -103,6 +103,7 @@ basic = [
 oauth = [
   "_engine-core",
   "_plugins",
+  "_delegation_key",
   "dep:base64",
   "dep:hmac",
   "dep:sha2",
@@ -181,6 +182,8 @@ _token_lookup = ["_engine-core", "_shelf"]
 # The bounded map of answers behind the caches of the credential lookups.
 # Crate-private.
 _shelf = []
+# The bytes behind the keys of the delegated-token cache. Crate-private.
+_delegation_key = ["dep:hmac", "dep:sha2"]
 # Config checks more than one builtin needs. Crate-private.
 _validation = ["dep:url"]
 # The API server connection and reviewer token shared by the builtins that call

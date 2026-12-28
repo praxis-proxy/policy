@@ -1,0 +1,13 @@
+Breaks: a_value_counts_only_in_its_own_part
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -373,7 +373,7 @@
+         },
+         audience: payload.target_audience(),
+         permissions: set(payload.required_permissions()),
+-        trust_domain: payload.trust_domain(),
++        trust_domain: None,
+         enforced_by: auth_tag,
+         // Only ever shortens or narrows, so a route that attenuates
+         // produces a different token and must not share an entry with one

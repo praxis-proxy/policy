@@ -1,0 +1,13 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + limits(*value)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -182,7 +182,7 @@
+     ))]
+     fn limits(&mut self, value: &Narrowing<'_>) {
+         self.list(&value.capabilities);
+-        self.list(&value.actions);
++        self.list(&value.capabilities);
+         match value.ttl_seconds {
+             None => self.tag(0),
+             Some(ttl) => {

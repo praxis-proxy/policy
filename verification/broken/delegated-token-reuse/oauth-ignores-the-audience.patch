@@ -1,0 +1,13 @@
+Breaks: another_audience_or_scope_is_another_exchange
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -371,7 +371,7 @@
+             number: target_type_tag,
+             name: target_type_name,
+         },
+-        audience: payload.target_audience(),
++        audience: None,
+         permissions: set(payload.required_permissions()),
+         trust_domain: payload.trust_domain(),
+         enforced_by: auth_tag,

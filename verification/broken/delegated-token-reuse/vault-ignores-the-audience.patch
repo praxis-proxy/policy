@@ -1,0 +1,13 @@
+Breaks: cache_key_includes_audience
+
+--- a/crates/builtins/src/plugins/delegator_vault/cache.rs
++++ b/crates/builtins/src/plugins/delegator_vault/cache.rs
+@@ -123,7 +123,7 @@
+             }
+         }
+         format!(
+-            "{tag}:{}:{resolved_path}:{}:{audience}:{hex}",
++            "{tag}:{}:{resolved_path}:{}:{hex}",
+             resolved_path.len(),
+             audience.len()
+         )

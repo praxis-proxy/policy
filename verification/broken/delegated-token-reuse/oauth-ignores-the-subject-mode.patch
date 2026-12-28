@@ -1,0 +1,13 @@
+Breaks: varying_the_subject_mode_misses
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -359,7 +359,7 @@
+         // therefore what kind of token comes back. This is the analogue
+         // of MSAL's `credential_type`, and a key resting on it alone
+         // would collide every user in `user` mode.
+-        subject: subject_tag,
++        subject: subject_tag & 0,
+         // The load-bearing component; see the module docs.
+         credential: anchor,
+         actor_role,

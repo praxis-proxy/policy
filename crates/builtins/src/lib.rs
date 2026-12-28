@@ -80,6 +80,9 @@ mod actor_chain;
 #[cfg(feature = "_shelf")]
 mod shelf;
 
+#[cfg(feature = "_delegation_key")]
+mod delegation_key;
+
 #[cfg(feature = "_kubernetes")]
 mod kubernetes;
 

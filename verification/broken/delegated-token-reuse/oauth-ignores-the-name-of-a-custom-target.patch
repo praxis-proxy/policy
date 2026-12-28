@@ -1,0 +1,13 @@
+Breaks: every_variant_has_its_own_key
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -369,7 +369,7 @@
+         target_name: payload.target_name(),
+         target_type: Variant {
+             number: target_type_tag,
+-            name: target_type_name,
++            name: target_type_name.and(None),
+         },
+         audience: payload.target_audience(),
+         permissions: set(payload.required_permissions()),

@@ -1,0 +1,13 @@
+Breaks: fed(*self) == fed(*old(self)) + count(values@.len()) + items(utf8_of_all(values@).take(next as int))
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -140,7 +140,7 @@
+     ))]
+     fn list(&mut self, values: &[&str]) {
+         self.absorb(&plumbing::length(values.len()));
+-        let mut next = 0;
++        let mut next = 1;
+         #[cfg(verus)]
+         proof! {
+             let texts = utf8_of_all(values@);

@@ -1,0 +1,13 @@
+Breaks: cache_isolates_identities_audiences_and_subject_modes
+
+--- a/crates/builtins/src/plugins/delegator_vault/delegator.rs
++++ b/crates/builtins/src/plugins/delegator_vault/delegator.rs
+@@ -421,7 +421,7 @@
+         // component is empty — safe because AppRole auth is this
+         // instance's own identity and never varies per caller.
+         let served = if let Some(ref cache) = self.cache {
+-            let audience = payload.target_audience().unwrap_or("");
++            let audience = payload.target_audience().map_or("", |_| "");
+             let credential = payload.bearer_token();
+             if subject.inbound_role().is_some() && credential.is_empty() {
+                 return PluginResult::deny(PluginViolation::new(

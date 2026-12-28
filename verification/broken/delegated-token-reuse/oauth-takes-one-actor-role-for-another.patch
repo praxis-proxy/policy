@@ -1,0 +1,13 @@
+Breaks: every_variant_has_its_own_key
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -256,7 +256,7 @@
+     match role {
+         TokenRole::User => Some((1, None)),
+         TokenRole::Client => Some((2, None)),
+-        TokenRole::CallerWorkload => Some((3, None)),
++        TokenRole::CallerWorkload => Some((1, None)),
+         TokenRole::Custom(name) => Some((4, Some(name.as_str()))),
+         _ => None,
+     }

@@ -1,0 +1,13 @@
+Breaks: numbers_keep_their_order_of_bytes
+
+--- a/crates/builtins/src/delegation_key/plumbing.rs
++++ b/crates/builtins/src/delegation_key/plumbing.rs
+@@ -44,7 +44,7 @@
+         bytes@ == count(size as nat),
+ ))]
+ pub(super) fn length(size: usize) -> [u8; 4] {
+-    u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes()
++    [size as u8, 0, 0, 0]
+ }
+ 
+ #[cfg_attr(verus, verus_verify(external_body))]

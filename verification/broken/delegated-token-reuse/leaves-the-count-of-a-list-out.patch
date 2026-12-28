@@ -1,0 +1,12 @@
+Breaks: fed(*self) =~= fed(*old(self)) + count(texts.len()) + items(texts.take(0))
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -139,7 +139,6 @@
+             fed(*final(self)) == fed(*old(self)) + list(utf8_of_all(values@)),
+     ))]
+     fn list(&mut self, values: &[&str]) {
+-        self.absorb(&plumbing::length(values.len()));
+         let mut next = 0;
+         #[cfg(verus)]
+         proof! {

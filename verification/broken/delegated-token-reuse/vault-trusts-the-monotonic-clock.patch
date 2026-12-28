@@ -1,0 +1,13 @@
+Breaks: an_expired_credential_is_read_again
+
+--- a/crates/builtins/src/plugins/delegator_vault/cache.rs
++++ b/crates/builtins/src/plugins/delegator_vault/cache.rs
+@@ -146,7 +146,7 @@
+         F: std::future::Future<Output = Result<Mint, PluginViolation>>,
+     {
+         if let Some(held) = self.inner.get(&key).await
+-            && held.token.expires_at <= Utc::now()
++            && held.token.token.is_empty()
+         {
+             self.inner.invalidate(&key).await;
+         }

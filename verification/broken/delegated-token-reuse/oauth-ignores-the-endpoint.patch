@@ -1,0 +1,13 @@
+Breaks: a_different_idp_endpoint_misses
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -353,7 +353,7 @@
+         // instances pointed at different IdPs, or authenticating as
+         // different clients, must never share an entry.
+         instance: delegator.instance,
+-        token_endpoint: delegator.token_endpoint,
++        token_endpoint: delegator.token_endpoint.get(..0).unwrap_or_default(),
+         client_id: delegator.client_id,
+         // Not *who* — which credential slot is being exchanged, and
+         // therefore what kind of token comes back. This is the analogue

@@ -61,8 +61,8 @@ impl std::fmt::Debug for Served {
 /// receive the same result. A failed fetch is not cached.
 ///
 /// moka counts the TTL on a clock that stops while the host is suspended, so
-/// each read also checks the token's `expires_at`, which is one TTL after the
-/// secret was read.
+/// each read also checks the token's `expires_at`. That is one TTL after the
+/// secret was read and the login token revoked.
 pub(crate) struct CredentialCache {
     inner: moka::future::Cache<String, CachedMint>,
 }
@@ -220,6 +220,58 @@ mod tests {
         assert_ne!(k1, k2);
         assert!(k1.starts_with("u:"));
         assert!(k2.starts_with("c:"));
+    }
+
+    /// Texts that could pass for the end of one part and the start of the next.
+    #[test]
+    fn only_the_same_read_has_the_same_key() {
+        const TEXTS: [&str; 8] = ["", "a", "1", ":", "1:", ":1:a", "0::0:", "a:1:a"];
+        let subjects = [
+            DelegationSubject::User,
+            DelegationSubject::Client,
+            DelegationSubject::CallerWorkload,
+            DelegationSubject::ThisWorkload,
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for subject in &subjects {
+            for path in TEXTS {
+                for audience in TEXTS {
+                    for credential in TEXTS {
+                        let key = CredentialCache::cache_key(subject, path, audience, credential);
+                        assert!(keys.insert(key));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two JWTs of one issuer agree on their header and much of their claims.
+    #[test]
+    fn a_credential_counts_to_its_last_byte() {
+        let long = "e".repeat(8192);
+        let keys = ["", "a", "b", "A"].map(|end| {
+            let credential = format!("{long}{end}");
+            CredentialCache::cache_key(&DelegationSubject::User, "alice", "api", &credential)
+        });
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len());
+    }
+
+    /// Otherwise a secret in steady use would never be read again.
+    #[tokio::test]
+    async fn use_does_not_extend_the_life_of_an_entry() {
+        let cache = CredentialCache::new(&test_config()).unwrap().unwrap();
+        let mut times = Vec::new();
+        for _ in 0..4 {
+            let served = cache
+                .get_or_mint("u:alice".into(), async { Ok(make_mint("ghp")) })
+                .await
+                .unwrap();
+            times.push((served.minted_at, served.mint.token.expires_at));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        times.dedup();
+        assert_eq!(times.len(), 1, "{times:?}");
     }
 
     #[test]
