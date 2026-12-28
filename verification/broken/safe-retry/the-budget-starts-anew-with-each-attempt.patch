@@ -1,0 +1,12 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -286,7 +286,6 @@
+             request.clone()
+         };
+         if let Some(remaining) = remaining {
+-            attempt_req.timeout = attempt_req.timeout.min(remaining);
+             attempt_req.connect_timeout = attempt_req
+                 .connect_timeout
+                 .map(|connect| connect.min(remaining));

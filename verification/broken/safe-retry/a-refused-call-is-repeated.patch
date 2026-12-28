@@ -1,0 +1,13 @@
+Breaks: result <==> may_be_repeated(repeats_delivered, *error),
+
+--- a/crates/ppe-core/src/http_retry/choice.rs
++++ b/crates/ppe-core/src/http_retry/choice.rs
+@@ -24,7 +24,7 @@
+     match error {
+         // Safe to repeat, but it will fail identically and each attempt feeds
+         // the host's circuit breaker.
+-        HttpTransportError::Rejected(_) => false,
++        HttpTransportError::Rejected(_) => repeats_delivered,
+         // A malformed request is deterministic. Repeating it is a busy loop
+         // against a bug.
+         HttpTransportError::InvalidRequest(_) => false,

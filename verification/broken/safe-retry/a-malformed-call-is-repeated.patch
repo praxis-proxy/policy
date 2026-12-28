@@ -1,0 +1,13 @@
+Breaks: result <==> may_be_repeated(repeats_delivered, *error),
+
+--- a/crates/ppe-core/src/http_retry/choice.rs
++++ b/crates/ppe-core/src/http_retry/choice.rs
+@@ -27,7 +27,7 @@
+         HttpTransportError::Rejected(_) => false,
+         // A malformed request is deterministic. Repeating it is a busy loop
+         // against a bug.
+-        HttpTransportError::InvalidRequest(_) => false,
++        HttpTransportError::InvalidRequest(_) => true,
+         // The peer answered; we declined the answer. A repeat gets the same
+         // oversized body.
+         HttpTransportError::ResponseTooLarge { .. } => false,

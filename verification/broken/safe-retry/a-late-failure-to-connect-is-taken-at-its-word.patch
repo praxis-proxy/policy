@@ -1,0 +1,15 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -311,7 +311,9 @@
+             {
+                 return Err((HttpTransportError::Timeout, attempt));
+             }
+-            result = Err(HttpTransportError::Timeout);
++            if result.is_ok() {
++                result = Err(HttpTransportError::Timeout);
++            }
+         }
+         let err = match result {
+             Ok(response) => return Ok(response.with_attempts(attempt)),

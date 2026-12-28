@@ -1,0 +1,11 @@
+Breaks: result <==> attempts < max_attempts && may_be_repeated(repeats_delivered, *error),
+
+--- a/crates/ppe-core/src/http_retry/choice.rs
++++ b/crates/ppe-core/src/http_retry/choice.rs
+@@ -52,5 +52,5 @@
+     repeats_delivered: bool,
+     error: &HttpTransportError,
+ ) -> bool {
+-    attempts < max_attempts && is_worth_repeating(repeats_delivered, error)
++    attempts.saturating_add(1) < max_attempts && is_worth_repeating(repeats_delivered, error)
+ }

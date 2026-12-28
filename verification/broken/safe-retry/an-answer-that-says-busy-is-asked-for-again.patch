@@ -1,0 +1,12 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -314,6 +314,7 @@
+             result = Err(HttpTransportError::Timeout);
+         }
+         let err = match result {
++            Ok(response) if response.status == 503 && attempt < policy.max_attempts => continue,
+             Ok(response) => return Ok(response.with_attempts(attempt)),
+             Err(error) => error,
+         };

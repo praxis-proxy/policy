@@ -1,0 +1,14 @@
+Breaks: result == may_have_arrived(*self),
+
+--- a/crates/ppe-core/src/http/error.rs
++++ b/crates/ppe-core/src/http/error.rs
+@@ -109,7 +109,8 @@
+             // Nothing was ever sent.
+             Self::Connect(_) | Self::InvalidRequest(_) | Self::Rejected(_) => false,
+             // Sent, and the outcome is genuinely unknown.
+-            Self::Timeout | Self::Io(_) => true,
++            Self::Io(_) => true,
++            Self::Timeout => false,
+             // Definitely delivered and answered — we just refused to
+             // buffer the answer.
+             Self::ResponseTooLarge { .. }

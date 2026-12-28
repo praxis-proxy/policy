@@ -1,0 +1,13 @@
+Breaks: result <==> may_be_repeated(repeats_delivered, *error),
+
+--- a/crates/ppe-core/src/http_retry/choice.rs
++++ b/crates/ppe-core/src/http_retry/choice.rs
+@@ -36,7 +36,7 @@
+         | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,
+         HttpTransportError::Timeout
+         | HttpTransportError::Connect(_)
+-        | HttpTransportError::Io(_) => repeats_delivered || !error.may_have_reached_peer(),
++        | HttpTransportError::Io(_) => !error.may_have_reached_peer(),
+     }
+ }
+ 

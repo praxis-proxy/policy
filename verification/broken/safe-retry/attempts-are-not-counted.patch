@@ -1,0 +1,13 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -301,7 +301,7 @@
+         if now >= attempt_deadline {
+             return Err((HttpTransportError::Timeout, attempt));
+         }
+-        attempt += 1;
++        attempt = attempt.max(1);
+         let mut result = tokio::time::timeout_at(attempt_deadline, transport.execute(attempt_req))
+             .await
+             .unwrap_or(Err(HttpTransportError::Timeout));

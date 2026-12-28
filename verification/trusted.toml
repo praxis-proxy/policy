@@ -628,3 +628,9 @@ matches = [
   "enum Use",
 ]
 test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.derived-transport-error-code]
+statement = "The derived traits of `HttpTransportError` are not looked into."
+file = "crates/ppe-core/src/http/error.rs"
+matches = ["enum HttpTransportError"]
+test = "crates/ppe-core/src/http_retry/random_tests.rs#fn a_call_is_repeated_only_when_that_is_safe"

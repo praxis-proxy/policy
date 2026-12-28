@@ -1,0 +1,16 @@
+Breaks: result == may_have_arrived(*self),
+
+--- a/crates/ppe-core/src/http/error.rs
++++ b/crates/ppe-core/src/http/error.rs
+@@ -107,9 +107,9 @@
+     pub fn may_have_reached_peer(&self) -> bool {
+         match self {
+             // Nothing was ever sent.
+-            Self::Connect(_) | Self::InvalidRequest(_) | Self::Rejected(_) => false,
++            Self::Connect(_) | Self::Io(_) | Self::InvalidRequest(_) | Self::Rejected(_) => false,
+             // Sent, and the outcome is genuinely unknown.
+-            Self::Timeout | Self::Io(_) => true,
++            Self::Timeout => true,
+             // Definitely delivered and answered — we just refused to
+             // buffer the answer.
+             Self::ResponseTooLarge { .. }

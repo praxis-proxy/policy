@@ -1,0 +1,13 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -258,7 +258,7 @@
+         .total_budget
+         .map(|budget| started.checked_add(budget).unwrap_or(started));
+     let deadline = match (invocation_deadline, retry_deadline) {
+-        (Some(invocation), Some(retry)) => Some(invocation.min(retry)),
++        (Some(_), Some(retry)) => Some(retry),
+         (Some(invocation), None) => Some(invocation),
+         (None, Some(retry)) => Some(retry),
+         (None, None) => None,

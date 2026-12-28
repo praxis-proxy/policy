@@ -750,6 +750,35 @@ Limits: The verdict is only as good as the recording. The
 holds and what it does not compare. A host that wants this checked records its
 own calls.
 
+**I60. A call that may have arrived is repeated only if that is safe.**
+(safe-retry) When an outbound HTTP call fails, PPE makes it again only if the
+failed attempt never reached the server, or if the caller in PPE or in a plugin
+declared the call safe to repeat. A timeout or a broken connection counts as a
+call that may have arrived. PPE never repeats a call after an error that would
+come again: the host refused the call, the request is malformed, the answer is too
+large, or the body of a `401` broke off. It makes at most `max_attempts` attempts,
+all with the same request, and starts none after the time for the call is over.
+Proved: `fn may_have_reached_peer` in `crates/ppe-core/src/http/error.rs`,
+`fn is_worth_repeating` and `fn goes_again` in
+`crates/ppe-core/src/http_retry/choice.rs`.
+Tests: `a_call_is_repeated_only_when_that_is_safe` in
+`crates/ppe-core/src/http_retry/random_tests.rs`.
+Limits: The proof is about the decision after one failed attempt. The loop around
+it is tested with random runs. The first attempt is always made if there is time,
+also with `max_attempts: 0`. A timeout too large for the clock leaves no time. An
+attempt that runs out of time counts as a timeout, even if a `401` or an answer
+that is too large had begun to arrive. The error that the caller gets speaks only
+for the last attempt. That a call never arrived is what the transport of the host
+says, by reporting `Connect`. The built-in one reports it only if nothing of the
+request was sent. Which calls are safe to repeat is each caller's own choice. The
+built-in ones declare it for reads, for the Kubernetes reviews and for a Vault
+token renewal, but not for logins, token exchanges and CIBA requests. An HTTP
+answer such as `503` is an answer, so PPE does not repeat that call here. Only the
+timeouts may differ from one attempt to the next. If a plugin makes a call twice
+itself, or the host's transport repeats one, that is not covered. The HTTP
+metadata source does so: after a `401` it asks once more with a new token, also
+with `POST`.
+
 ### How PPE reads an identity
 
 **I49. A delegated token never passes as direct.** (actor-chain) When the JWT or
