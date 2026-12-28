@@ -225,6 +225,14 @@ A rule such as `"**": redact` reads the text parts of a message as one string, b
 only the first part took the new text, and the others kept theirs. Now the first
 text part holds the new text and the other text parts are removed.
 
+### `omit` on a whole text or number denies
+
+`"**": "redact | omit"` did nothing when the arguments or the result were a single
+text, number or Boolean instead of an object, so the value went on unchanged. Such a
+request now denies. Use `"**": redact`. An object or a list is emptied, as before.
+The read-only fields of a resource, a resource reference or a prompt result, such as
+`uri`, still stay.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

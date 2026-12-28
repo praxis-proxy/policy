@@ -883,6 +883,8 @@ pub(crate) enum FieldPathRefusal {
     /// A value the field names is held under a dotted member name the rule
     /// cannot reach.
     DottedMember,
+    /// The rule omits the whole value, which has no parent to remove it from.
+    WholeValue,
 }
 
 impl FieldPathRefusal {
@@ -896,14 +898,18 @@ impl FieldPathRefusal {
                 "{side} field `{field}` is held under a dotted member name the field rule cannot \
                  reach"
             ),
+            Self::WholeValue => format!(
+                "{side} field `{field}` is the whole value, which `omit` cannot remove; use \
+                 `redact` alone"
+            ),
         }
     }
 
-    /// The deny code for `side`: the rule's own `source` for fan-out, a fixed
-    /// code for a dotted member.
+    /// The deny code for `side`: a fixed code for a dotted member, the rule's
+    /// own `source` for the others.
     pub(crate) fn code(self, side: &str, source: &str) -> String {
         match (self, side) {
-            (Self::TooMany, _) => source.to_owned(),
+            (Self::TooMany | Self::WholeValue, _) => source.to_owned(),
             (Self::DottedMember, "args") => ARGS_DOTTED_FIELD_CODE.to_owned(),
             (Self::DottedMember, _) => RESULT_DOTTED_FIELD_CODE.to_owned(),
         }
@@ -920,12 +926,29 @@ impl FieldPathRefusal {
 /// rule with [`FieldPathRefusal::DottedMember`]. Arrays and `**` are read as
 /// the expansion reads them. A dotted name `path` does not spell, such as
 /// `report.pdf`, is left alone.
+///
+/// `omit` over a whole text, number or Boolean refuses the rule with
+/// [`FieldPathRefusal::WholeValue`]. An object or a list is emptied through the
+/// members that the same rule names.
 pub(crate) fn field_rule_paths(
     root: &serde_json::Value,
     path: &str,
     stages: &[Stage],
 ) -> Result<Vec<Vec<String>>, FieldPathRefusal> {
     let paths = expand_for_pipeline(root, path, stages).ok_or(FieldPathRefusal::TooMany)?;
+    let holds_one_value = match root {
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            false
+        },
+    };
+    if holds_one_value
+        && paths.iter().any(Vec::is_empty)
+        && stages.iter().any(|stage| matches!(stage, Stage::Omit))
+    {
+        return Err(FieldPathRefusal::WholeValue);
+    }
     let reached = paths
         .iter()
         .filter_map(|concrete| get_concrete(root, concrete))
@@ -2477,6 +2500,70 @@ mod tests {
             "omit must remove the key, not blank it: {result}"
         );
         assert_eq!(result["name"], json!("alice"), "siblings are untouched");
+    }
+
+    #[tokio::test]
+    async fn omitting_a_whole_value_denies_or_empties_it() {
+        let stages = || vec![Stage::Redact { condition: None }, Stage::Omit];
+        let step = |path: &str| crate::rules::Effect::FieldOp {
+            path: path.to_owned(),
+            stages: stages(),
+        };
+        let mut in_fields = CompiledRoute::new("fields");
+        in_fields.args.push(field_rule("**", stages()));
+        in_fields.result.push(field_rule("**", stages()));
+        let mut in_steps = CompiledRoute::new("steps");
+        in_steps.pre_invocation.push(step("args.**"));
+        in_steps.post_invocation.push(step("result.**"));
+
+        for route in [&in_fields, &in_steps] {
+            for (value, left) in [
+                (json!("secret"), None),
+                (json!(5), None),
+                (json!(true), None),
+                (json!(""), Some(json!(""))),
+                (json!(null), Some(json!(null))),
+                (json!({"a": "secret", "b": ["secret"]}), Some(json!({}))),
+                (json!(["secret", {"a": "secret"}]), Some(json!([]))),
+            ] {
+                for of_result in [false, true] {
+                    let mut payload = if of_result {
+                        RoutePayload::with_result(json!({}), value.clone())
+                    } else {
+                        RoutePayload::with_result(value.clone(), json!({}))
+                    };
+                    let decided = evaluate_route(
+                        route,
+                        &mut AttributeBag::new(),
+                        &mut payload,
+                        &pdp_arc(),
+                        &plugins(),
+                        &delegations(),
+                        &elicitations(),
+                    )
+                    .await;
+                    let case = format!("{}: {value}", route.route_key);
+                    match &left {
+                        None => {
+                            let Decision::Deny { reason, .. } = decided.decision else {
+                                panic!("{case} must deny");
+                            };
+                            let reason = reason.expect("a reason");
+                            assert!(reason.contains("`omit` cannot remove"), "{case}: {reason}");
+                        },
+                        Some(left) => {
+                            assert_eq!(decided.decision, Decision::Allow, "{case}");
+                            let seen = if of_result {
+                                payload.result.as_ref()
+                            } else {
+                                Some(&payload.args)
+                            };
+                            assert_eq!(seen, Some(left), "{case}");
+                        },
+                    }
+                }
+            }
+        }
     }
 
     /// A result-pipeline deny turns an otherwise-allowed call into a denial after
