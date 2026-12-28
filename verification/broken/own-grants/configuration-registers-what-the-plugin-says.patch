@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -411,7 +411,7 @@
+             check_handler_family(&name, hook_name, handler.as_ref())?;
+         }
+ 
+-        let plugin_ref = Arc::new(PluginRef::new(plugin, config));
++        let plugin_ref = Arc::new({ let _ = config; let own = plugin.config().clone(); PluginRef::new(plugin, own) });
+ 
+         for (hook_name, handler) in &handlers {
+             let hook_type = HookType::new(*hook_name);

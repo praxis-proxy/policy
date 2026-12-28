@@ -1,0 +1,13 @@
+Breaks: only_a_sequential_or_transform_plugin_that_allows_changes_the_request
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1324,7 +1324,7 @@
+                             // Every change to the extensions, whatever the
+                             // handler decided, goes through this call.
+                             let returned = Returned {
+-                                allows: erased.continue_processing,
++                                allows: erased.continue_processing || !can_block,
+                                 extensions: erased.modified_extensions.take(),
+                                 session: erased.published_session.take(),
+                             };

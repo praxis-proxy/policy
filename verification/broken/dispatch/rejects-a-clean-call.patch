@@ -1,0 +1,13 @@
+Breaks: out is Ok <==> is_accepted(*call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -135,7 +135,7 @@
+             return Err(Rejection::StepFailed);
+         }
+     }
+-    if call.sent.len() != 1 {
++    if call.sent.len() != 1 || call.steps.is_empty() {
+         return Err(Rejection::NotSentOnce);
+     }
+     let sent = &call.sent[0];

@@ -1,0 +1,19 @@
+Breaks: a_plugin_without_a_capability_changes_nothing_that_needs_one
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -143,6 +143,14 @@
+     may_modify: bool,
+ ) -> Result<bool, Rejection> {
+     let grants = Grants::of(plugin);
++    if let Some(extensions) = &returned.extensions {
++        if let (Some(standing), Some(offered)) = (&current.0.http, &extensions.http) {
++            let mut slot = (**standing).clone();
++            slot.request_headers
++                .clone_from(&offered.read().request_headers);
++            current.0.http = Some(std::sync::Arc::new(slot));
++        }
++    }
+     let result = match returned.extensions {
+         Some(extensions) if may_modify && returned.allows => {
+             match apply(&mut current.0, extensions, grants) {

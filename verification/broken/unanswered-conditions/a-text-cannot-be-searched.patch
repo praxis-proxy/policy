@@ -1,0 +1,15 @@
+Breaks: contains_set_membership
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -461,6 +461,10 @@
+             // "No" would let a caller lift a deny rule by adding `{}` to the
+             // list.
+             _ if is_unsearchable(key, attr, bag) => Err(Unorderable {
++                key: key.to_owned(),
++                why: UNSEARCHABLE,
++            }),
++            (AttributeValue::String(_), _) => Err(Unorderable {
+                 key: key.to_owned(),
+                 why: UNSEARCHABLE,
+             }),

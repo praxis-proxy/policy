@@ -1,0 +1,50 @@
+Breaks: no_kind_mode_or_hook_lets_a_plugin_publish_a_session
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -152,7 +152,12 @@
+         },
+         _ => Ok(false),
+     };
+-    if grants.publish_session {
++    if grants.publish_session
++        || plugin
++            .capabilities()
++            .contains(crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION)
++            && super::in_identity_hook()
++    {
+         current.0.security = publish_session(current.0.security.take(), returned.session);
+     }
+     result
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -455,6 +455,14 @@
+ // -----------------------------------------------------------------------------
+ // Merge
+ // -----------------------------------------------------------------------------
++
++pub(crate) fn in_identity_hook() -> bool {
++    IDENTITY.with(std::cell::Cell::get)
++}
++
++thread_local! {
++    pub(crate) static IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
+ 
+ /// Set `security.session` and keep the rest of the slot. No session changes
+ /// nothing.
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1328,6 +1328,12 @@
+                                 extensions: erased.modified_extensions.take(),
+                                 session: erased.published_session.take(),
+                             };
++                            update::IDENTITY.with(|identity| {
++                                identity.set(
++                                    entry.handler.hook_type_name()
++                                        == crate::identity::HOOK_IDENTITY_RESOLVE,
++                                );
++                            });
+                             let settled =
+                                 update::settle(extensions, returned, &entry.plugin_ref, can_modify);
+ 

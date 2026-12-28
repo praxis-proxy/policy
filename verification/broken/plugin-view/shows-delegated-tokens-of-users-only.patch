@@ -1,0 +1,17 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -477,7 +477,11 @@
+             Default::default()
+         },
+         delegated_tokens: if allow_delegated {
+-            raw.delegated_tokens.clone()
++            raw.delegated_tokens
++                .iter()
++                .filter(|(key, _)| key.mode == super::raw_credentials::DelegationMode::OnBehalfOfUser)
++                .map(|(key, token)| (key.clone(), token.clone()))
++                .collect()
+         } else {
+             Default::default()
+         },

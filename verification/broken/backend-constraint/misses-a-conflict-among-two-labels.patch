@@ -1,0 +1,13 @@
+Breaks: a_backend_meets_a_narrowed_constraint_if_it_meets_both
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -123,7 +123,7 @@
+             let existing = custom
+                 .entry(key.clone())
+                 .or_insert_with(|| incoming.clone());
+-            if existing != incoming {
++            if existing != incoming && other.custom.len() == 1 {
+                 return Err(ConstraintConflict {
+                     key: key.clone(),
+                     existing: existing.clone(),

@@ -1,0 +1,13 @@
+Breaks: saved_labels_decide_the_next_request_on_another_replica
+
+--- a/crates/ppe-apl-runtime/src/session_resolver.rs
++++ b/crates/ppe-apl-runtime/src/session_resolver.rs
+@@ -203,7 +203,7 @@
+         && let Some(sub) = subject_id
+     {
+         let (actor, aud) = workload_ids(ext);
+-        let key = session_key(SessionSource::Asserted, &[Some(sub), actor, aud, Some(sid)])?;
++        let key = session_key(SessionSource::Asserted, &[Some(sub), actor, aud, Some(sid), ext.meta.as_deref().and_then(|m| m.entity_name.as_deref())])?;
+         return Ok(Some((key, SessionSource::Asserted)));
+     }
+ 

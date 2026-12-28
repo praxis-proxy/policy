@@ -1,0 +1,15 @@
+Breaks: a_delegator_can_only_extend_the_chain
+
+--- a/crates/ppe-core/src/delegation/payload.rs
++++ b/crates/ppe-core/src/delegation/payload.rs
+@@ -713,7 +713,9 @@
+             ext.raw_credentials = Some(Arc::new(raw));
+         }
+ 
+-        if let Some(update) = &self.delegation_update {
++        if ext.delegation.is_none() {
++            ext.delegation = self.delegation_update.clone().map(Arc::new);
++        } else if let Some(update) = &self.delegation_update {
+             if let Some(extended) = extended_delegation(ext.delegation.as_ref(), update.clone()) {
+                 ext.delegation = Some(Arc::new(extended));
+             } else {

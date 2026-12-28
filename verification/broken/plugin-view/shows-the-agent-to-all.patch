@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -372,7 +372,7 @@
+     // Capability-gated: agent
+     if extensions.agent.is_some() {
+         let policy = slot_policy(SlotName::Agent);
+-        if has_read_access(&policy, capabilities) {
++        if policy.read_cap.is_some() {
+             filtered.agent = extensions.agent.clone();
+         }
+     }

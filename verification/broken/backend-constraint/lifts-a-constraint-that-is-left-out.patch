@@ -1,0 +1,13 @@
+Breaks: narrows_backends(canonical, narrowed)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -561,7 +561,7 @@
+     narrower: Option<CandidateConstraintExtension>,
+ ) -> Option<Arc<CandidateConstraintExtension>> {
+     let Some(narrower) = narrower else {
+-        return canonical;
++        return None;
+     };
+     let narrowed = match canonical {
+         Some(standing) => standing.narrowed_by(&narrower),

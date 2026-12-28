@@ -1,0 +1,18 @@
+Breaks: no_kind_mode_or_hook_lets_a_plugin_publish_a_session
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -458,6 +458,14 @@
+ 
+         let plugin_ref = Arc::new(PluginRef::new(plugin, config));
+ 
++        let plugin_ref = if plugin_ref.trusted_config().kind == "builtin" {
++            Arc::new(PluginRef::new_framework(
++                Arc::clone(plugin_ref.plugin()),
++                plugin_ref.trusted_config().clone(),
++            ))
++        } else {
++            plugin_ref
++        };
+         // Add to hook index for each specified hook name
+         for hook_name in names {
+             let hook_type = HookType::new(*hook_name);

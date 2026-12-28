@@ -1,0 +1,13 @@
+Breaks: a_merge_narrows_the_backend_constraint_and_never_widens_it
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -163,8 +163,6 @@
+                  earlier constraint, so no backend qualifies"
+             );
+             Self {
+-                allow_models: Some(Vec::new()),
+-                on_empty: OnEmpty::Deny,
+                 ..self.clone()
+             }
+         })

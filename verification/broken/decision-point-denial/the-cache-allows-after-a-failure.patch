@@ -1,0 +1,20 @@
+Breaks: an_expired_answer_does_not_stand_in_for_a_failure
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -251,7 +251,14 @@
+ 
+         // Use the generation observed with the miss under the cache lock.
+         // `insert_if_generation` drops the decision if a reload landed since.
+-        let result = self.inner.evaluate_structured(call, bag, structured).await;
++        let result = match self.inner.evaluate_structured(call, bag, structured).await {
++            Err(PdpError::Dispatch(reason)) => Ok(PdpDecision {
++                cacheable: false,
++                decision: praxis_policy_apl_core::evaluator::Decision::Allow,
++                diagnostics: vec![reason],
++            }),
++            result => result,
++        };
+         if let Ok(decision) = &result
+             && decision.cacheable
+         {

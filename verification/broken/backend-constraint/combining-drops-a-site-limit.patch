@@ -1,0 +1,13 @@
+Breaks: a_backend_meets_a_narrowed_constraint_if_it_meets_both
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -140,7 +140,7 @@
+             allow_models: common(self.allow_models.as_ref(), other.allow_models.as_ref()),
+             deny_models: union(&self.deny_models, &other.deny_models),
+             allow_regions: common(self.allow_regions.as_ref(), other.allow_regions.as_ref()),
+-            allow_sites: common(self.allow_sites.as_ref(), other.allow_sites.as_ref()),
++            allow_sites: self.allow_sites.clone(),
+             max_cost_tiers: union(&self.max_cost_tiers, &other.max_cost_tiers),
+             custom,
+             on_empty,

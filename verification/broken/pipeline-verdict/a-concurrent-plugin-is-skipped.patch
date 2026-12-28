@@ -1,0 +1,14 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -635,7 +635,8 @@
+             PluginMode::Sequential => sequential.push(entry.clone()),
+             PluginMode::Transform => transform.push(entry.clone()),
+             PluginMode::Audit => audit.push(entry.clone()),
+-            PluginMode::Concurrent => concurrent.push(entry.clone()),
++            PluginMode::Concurrent if concurrent.is_empty() => concurrent.push(entry.clone()),
++            PluginMode::Concurrent => {},
+             PluginMode::FireAndForget => fire_and_forget.push(entry.clone()),
+             PluginMode::Disabled => {}, // skip
+         }

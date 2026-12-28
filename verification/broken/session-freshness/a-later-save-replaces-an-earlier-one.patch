@@ -1,0 +1,13 @@
+Breaks: saved_labels_decide_the_next_request_on_another_replica
+
+--- a/crates/ppe-apl-runtime/src/session_store.rs
++++ b/crates/ppe-apl-runtime/src/session_store.rs
+@@ -314,7 +314,7 @@
+         }
+         if let Some(session) = w.sessions.get_mut(session_id) {
+             session.touched = now;
+-            session.labels.extend(labels.iter().cloned());
++            session.labels = labels.iter().cloned().collect();
+         }
+         Ok(())
+     }

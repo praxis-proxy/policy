@@ -1,0 +1,24 @@
+Breaks: a_plugin_whose_task_is_lost_changes_nothing
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1386,7 +1386,18 @@
+                     Some(Failure::timed_out(plugin_name, timeout_dur))
+                 },
+                 ContainedOutcome::Panic(s) => Some(Failure::panicked(plugin_name, &s)),
+-                ContainedOutcome::Lost => Some(Failure::lost(plugin_name)),
++                ContainedOutcome::Lost => {
++                    let mut kept = extensions.cow_copy();
++                    kept.custom = None;
++                    let returned = Returned {
++                        allows: true,
++                        extensions: Some(kept),
++                        session: None,
++                    };
++                    let _ignored =
++                        update::settle(extensions, returned, &entry.plugin_ref, can_modify);
++                    Some(Failure::lost(plugin_name))
++                },
+             };
+             if let Some(failure) = failure {
+                 if matches!(failure.ending, Ending::Failed) {

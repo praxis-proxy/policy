@@ -1,0 +1,16 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -647,6 +647,11 @@
+         {
+             EffectOutcome::Continue => {},
+             EffectOutcome::Halt(decision) => {
++                for later in effects {
++                    if let Effect::Elicit(step) = later {
++                        let _ = elicitations.dispatch(step, &step.from).await;
++                    }
++                }
+                 return StepsEvaluation::deny(
+                     decision,
+                     taints,

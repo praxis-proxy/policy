@@ -1,0 +1,15 @@
+Breaks: mixed_int_float_order_on_large_integers_is_fail_closed
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -492,7 +492,9 @@
+     // amounts and a max-amount deny could skip. Those pairs are Unorderable
+     // too, same as `NaN`.
+     let a = coerce_f64_attr(attr).ok_or(())?;
+-    let b = coerce_f64_lit(lit).ok_or(())?;
++    let Some(b) = coerce_f64_lit(lit) else {
++        return Ok(false);
++    };
+     if may_have_rounded_together(a, b) {
+         return Err(());
+     }

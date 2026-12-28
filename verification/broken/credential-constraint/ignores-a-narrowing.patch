@@ -1,0 +1,13 @@
+Breaks: applies( old(current).credential_constraint
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -211,7 +211,7 @@
+ ) -> Result<(), Rejection> {
+     check(current, &returned, grants)?;
+ 
+-    if grants.narrow_credentials {
++    if grants.narrow_credentials && current.credential_constraint.is_none() {
+         current.credential_constraint = narrow_credentials(
+             current.credential_constraint.take(),
+             returned.credential_constraint.take(),

@@ -1,0 +1,16 @@
+Breaks: a_decision_point_that_fails_denies_the_request
+
+--- a/crates/ppe-core/src/pdp/router.rs
++++ b/crates/ppe-core/src/pdp/router.rs
+@@ -221,7 +221,10 @@
+         let resolver = self
+             .resolver(&call.dialect)
+             .ok_or_else(|| PdpError::NoResolver(call.dialect.clone()))?;
+-        resolver.evaluate_condition(call, bag, structured).await
++        Ok(resolver
++            .evaluate_condition(call, bag, structured)
++            .await
++            .unwrap_or(false))
+     }
+ }
+ 

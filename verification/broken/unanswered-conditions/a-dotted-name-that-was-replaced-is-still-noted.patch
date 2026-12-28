@@ -1,0 +1,13 @@
+Breaks: a_name_with_a_dot_is_noted_until_its_value_is_replaced
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -543,7 +543,7 @@
+     fn forget(&mut self, key: &str) {
+         self.inside
+             .retain_mut(|(name, names)| match key.strip_prefix(&**name) {
+-                Some("") => !names.is_value,
++                Some("") => true,
+                 Some(after) => {
+                     if let Some(rest) = after.strip_prefix('.') {
+                         names.forget(rest);

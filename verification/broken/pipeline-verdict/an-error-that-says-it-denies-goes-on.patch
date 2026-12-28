@@ -1,0 +1,13 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -210,7 +210,7 @@
+         let result = timeout_excluding(
+             timeout_dur,
+             &sink_wait,
+-            invoke_handler(&*handler, &*payload, &extensions, &mut ctx),
++            handler.invoke(&*payload, &extensions, &mut ctx),
+         )
+         .await;
+         (result, ctx)

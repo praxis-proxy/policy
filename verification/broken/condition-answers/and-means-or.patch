@@ -1,0 +1,13 @@
+Breaks: result is Ok ==> forall|guess
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -236,7 +236,7 @@
+         // A definite operand settles the combinator. `?` here used to abort
+         // on the first unorderable sibling, so `unknown & false` denied when
+         // written one way and allowed when swapped.
+-        Expression::And(parts) => eval_and(parts, bag),
++        Expression::And(parts) => eval_or(parts, bag),
+         Expression::Or(parts) => eval_or(parts, bag),
+         // `?` keeps Unorderable from inverting into a permit.
+         Expression::Not(inner) => Ok(!eval_expression(inner, bag)?),

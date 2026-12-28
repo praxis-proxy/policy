@@ -1,0 +1,18 @@
+Breaks: a_minted_token_is_added_only_under_a_new_key
+
+--- a/crates/ppe-core/src/extensions/update/plumbing.rs
++++ b/crates/ppe-core/src/extensions/update/plumbing.rs
+@@ -38,6 +38,12 @@
+     minted: &HashMap<DelegationKey, RawDelegatedToken>,
+ ) {
+     for (key, token) in minted {
+-        tokens.entry(key.clone()).or_insert_with(|| token.clone());
++        tokens.entry(key.clone()).or_insert_with(|| {
++            let mut token = token.clone();
++            if token.outbound_prefix.is_empty() {
++                token.outbound_prefix = "Bearer ".to_owned();
++            }
++            token
++        });
+     }
+ }

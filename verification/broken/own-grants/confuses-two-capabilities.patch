@@ -1,0 +1,13 @@
+Breaks: updates_behave_as_they_did_in_the_executor
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -134,7 +134,7 @@
+         add_delegated_tokens: is_framework
+             && declares(capabilities, CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS),
+         append_delegation: declares(capabilities, "append_delegation"),
+-        append_labels: declares(capabilities, "append_labels"),
++        append_labels: declares(capabilities, "read_labels"),
+         narrow_credentials: is_framework
+             && declares(capabilities, CAP_FRAMEWORK_NARROW_CREDENTIALS),
+         publish_metadata: is_framework && declares(capabilities, CAP_FRAMEWORK_PUBLISH_METADATA),

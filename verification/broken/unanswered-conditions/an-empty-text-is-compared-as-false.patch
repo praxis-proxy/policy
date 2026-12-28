@@ -1,0 +1,14 @@
+Breaks: only_numbers_have_an_order
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -491,6 +491,9 @@
+     // Coercing them for a mixed int/float compare would collapse distinct
+     // amounts and a max-amount deny could skip. Those pairs are Unorderable
+     // too, same as `NaN`.
++    if matches!(attr, AttributeValue::String(s) if s.is_empty()) {
++        return Ok(false);
++    }
+     let a = coerce_f64_attr(attr).ok_or(())?;
+     let b = coerce_f64_lit(lit).ok_or(())?;
+     if may_have_rounded_together(a, b) {

@@ -1,0 +1,16 @@
+Breaks: a_list_that_contains_cannot_search_denies_the_request
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -460,10 +460,7 @@
+         CompareOp::Contains => match (attr, lit) {
+             // "No" would let a caller lift a deny rule by adding `{}` to the
+             // list.
+-            _ if is_unsearchable(key, attr, bag) => Err(Unorderable {
+-                key: key.to_owned(),
+-                why: UNSEARCHABLE,
+-            }),
++            _ if is_unsearchable(key, attr, bag) => Ok(false),
+             (AttributeValue::StringSet(list), _) => match literal_item_text(lit) {
+                 Some(text) => Ok(list.contains(text.as_ref())),
+                 None => Err(Unorderable {

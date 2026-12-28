@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1194,7 +1194,7 @@
+             // Filter extensions per plugin based on declared capabilities.
+             // Produces a filtered view with None for ungated slots.
+             // Also sets write tokens for plugins with write capabilities.
+-            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
++            let capabilities = &entry.plugin_ref.plugin().config().capabilities;
+             let mut filtered = filter_extensions(extensions, capabilities);
+ 
+             // Set write tokens based on capabilities

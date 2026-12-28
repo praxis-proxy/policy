@@ -1,0 +1,13 @@
+Breaks: a_looked_up_value_with_a_dot_reads_what_the_tree_holds
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -228,7 +228,7 @@
+             // Whoever wrote the rule may count on such a name, as `accounts.legacy`
+             // for `accounts[args.id]`. An absent value would turn off its deny rules.
+             Some(Fit::PartOfAName) => Some(Err(())),
+-            Some(Fit::PastItsEntry) => None,
++            Some(Fit::PastItsEntry) => Some(Ok(())),
+             // Nothing noted has the key, so it leads nowhere, or to a value that was
+             // set apart from the names. A name with a `.` would have been noted.
+             None => (!looked_up.iter().any(has_dot)).then_some(Ok(())),

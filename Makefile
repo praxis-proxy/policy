@@ -63,6 +63,7 @@ help:
 	@echo "  test-security     Security suite (adversarial inputs)"
 	@echo "  test-verification Test the proof tools and the dispatch checker"
 	@echo "  prove             Prove the contracts with Verus (advisory)"
+	@echo "  prove-broken      Check that broken versions are rejected (slow, not CI)"
 	@echo "  check-session-model  Check the session label model with TLC (needs Java, not CI)"
 	@echo "  test-tsan         Engine concurrency stress under ThreadSanitizer (nightly)"
 	@echo "  bench-pdp-cache   PDP and metadata cache hit vs miss (on demand, not CI)"
@@ -432,7 +433,7 @@ setup-hooks:
 	@echo "pre-commit hook installed"
 
 # Verus and its own Rust toolchain, under target/verus-tools. Only `make prove`
-# needs them.
+# and `make prove-broken` need them.
 .PHONY: setup-verus
 setup-verus:
 	@verification/verus/setup_verus.sh
@@ -480,6 +481,11 @@ test-verification:
 .PHONY: prove
 prove:
 	@python3 verification/verus/prove.py
+
+# BROKEN names folders or patches under verification/broken/, for example BROKEN=labels.
+.PHONY: prove-broken
+prove-broken:
+	@python3 verification/broken/check.py $(BROKEN)
 
 .PHONY: check-session-model
 check-session-model:

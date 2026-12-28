@@ -1,0 +1,13 @@
+Breaks: !grants.write_headers ==> final(current).http == old(current).http
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -509,7 +509,7 @@
+             == labels(old(current).security).union(returned_labels(owned.security)),
+ ))]
+ pub(super) fn merge(current: &mut Extensions, owned: OwnedExtensions, grants: Grants) {
+-    if grants.write_headers {
++    if grants.write_headers || grants.append_delegation {
+         current.http = merge_http(current.http.take(), owned.http);
+     }
+     if grants.append_labels {

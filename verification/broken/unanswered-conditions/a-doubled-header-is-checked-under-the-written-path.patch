@@ -1,0 +1,28 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -369,18 +369,18 @@
+ /// The bag key that `key` names, or `None` if it goes through an absent value.
+ /// A key with more than one value cannot be read, whatever the question.
+ fn resolve<'a>(key: &'a str, bag: &AttributeBag) -> Result<Option<Cow<'a, str>>, Unorderable> {
+-    let key = bag
++    let expanded = bag
+         .lookup_key(key)
+         .map_err(|NotAPathSegment(inner)| Unorderable {
+             key: inner.to_owned(),
+             why: NOT_A_SEGMENT,
+         })?;
+-    match key {
+-        Some(key) if bag.is_ambiguous(&key) => Err(Unorderable {
+-            key: key.into_owned(),
++    match expanded {
++        Some(expanded) if bag.is_ambiguous(key) => Err(Unorderable {
++            key: expanded.into_owned(),
+             why: AMBIGUOUS,
+         }),
+-        key => Ok(key),
++        expanded => Ok(expanded),
+     }
+ }
+ 

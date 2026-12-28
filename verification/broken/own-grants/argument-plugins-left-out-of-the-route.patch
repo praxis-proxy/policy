@@ -1,0 +1,14 @@
+Breaks: plugin_stage_rewrites_only_the_field_it_was_pointed_at
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -1041,8 +1041,7 @@
+         }
+     }
+ 
+-    let mut pre = names_in(&route.pre_invocation, true);
+-    extend_unique(&mut pre, stage_names(&route.args));
++    let pre = names_in(&route.pre_invocation, true);
+     let mut post = names_in(&route.post_invocation, false);
+     extend_unique(&mut post, stage_names(&route.result));
+     (pre, post)

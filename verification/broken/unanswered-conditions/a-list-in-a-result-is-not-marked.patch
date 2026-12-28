@@ -1,0 +1,15 @@
+Breaks: a_list_that_contains_cannot_search_denies_the_request
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -204,7 +204,9 @@
+             } else if ok {
+                 bag.set(prefix, set);
+             } else if let Some(seen) = payload {
+-                bag.set(prefix, AttributeValue::NonScalar);
++                if !prefix.starts_with("result") {
++                    bag.set(prefix, AttributeValue::NonScalar);
++                }
+                 seen.lists.push(prefix.to_owned());
+             }
+         },

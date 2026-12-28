@@ -1,0 +1,15 @@
+Breaks: whatever_a_message_holds_is_present
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -213,7 +213,9 @@
+         Value::Number(n) => {
+             if let Some(i) = n.as_i64() {
+                 bag.set(prefix, i);
+-            } else if let Some(f) = n.as_f64() {
++            } else if n.is_f64()
++                && let Some(f) = n.as_f64()
++            {
+                 bag.set(prefix, f);
+             }
+         },

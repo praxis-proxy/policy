@@ -1,0 +1,13 @@
+Breaks: a_list_that_was_not_kept_is_marked_only_in_a_message
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -206,6 +206,8 @@
+             } else if let Some(seen) = payload {
+                 bag.set(prefix, AttributeValue::NonScalar);
+                 seen.lists.push(prefix.to_owned());
++            } else {
++                bag.set(prefix, AttributeValue::NonScalar);
+             }
+         },
+         Value::String(s) => bag.set(prefix, s.clone()),

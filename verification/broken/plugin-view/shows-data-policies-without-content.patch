@@ -1,0 +1,17 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -497,7 +497,11 @@
+     let mut filtered = SecurityExtension {
+         // Unrestricted — always included
+         objects: security.objects.clone(),
+-        data: security.data.clone(),
++        data: security
++            .data
++            .keys()
++            .map(|name| (name.clone(), Default::default()))
++            .collect(),
+         classification: security.classification.clone(),
+         // `auth_method` is metadata about how the request authenticated
+         // — useful for audit/branching, never carries credential bytes

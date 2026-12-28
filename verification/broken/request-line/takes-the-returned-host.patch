@@ -1,0 +1,12 @@
+Breaks: same_request_line(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -643,6 +643,7 @@
+     let mut merged = copy_or_default(canonical);
+     merged.request_headers = merge_request_headers(&merged, owned.request_headers);
+     merged.response_headers = owned.response_headers;
++    merged.host = owned.host;
+     Some(Arc::new(merged))
+ }
+ 

@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6570,7 +6570,7 @@
+         // (matches registration semantics).
+         let new_ref = Arc::new(crate::registry::PluginRef::new(
+             Arc::clone(&instance.plugin),
+-            merged_config,
++            if capabilities_override.is_none() { instance.plugin.config().clone() } else { merged_config },
+         ));
+         instance
+             .handlers

@@ -1,0 +1,14 @@
+Breaks: ignored_source_denial_denies
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -762,6 +762,9 @@
+             )
+             .await;
+ 
++        if result.is_denied() && on_error == OnError::Ignore {
++            return Ok(MetadataFetchOutcome::default());
++        }
+         if result.is_denied() {
+             let message = result.violation.as_ref().map_or_else(
+                 || "source denied without a violation".to_owned(),

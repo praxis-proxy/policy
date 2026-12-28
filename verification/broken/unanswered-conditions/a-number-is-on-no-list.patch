@@ -1,0 +1,13 @@
+Breaks: a_number_on_the_list_is_found_whatever_type_the_caller_sends
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -413,7 +413,7 @@
+ fn list_item_text(value: &AttributeValue) -> Option<Cow<'_, str>> {
+     match value {
+         AttributeValue::String(s) => Some(Cow::Borrowed(s)),
+-        AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
++        AttributeValue::Int(_) => Some(Cow::Borrowed("")),
+         AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+         AttributeValue::Float(f) => whole_number_text(*f).map(Cow::Owned),
+         AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,

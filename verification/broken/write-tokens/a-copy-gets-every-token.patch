@@ -1,0 +1,13 @@
+Breaks: test_cow_copy_propagates_write_tokens
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -363,7 +363,7 @@
+             delegation: self.delegation.as_ref().map(|arc| (**arc).clone()),
+             custom: self.custom.as_ref().map(|arc| (**arc).clone()),
+ 
+-            http_write_token: self.http_write_token.is_some().then(WriteToken::new),
++            http_write_token: Some(WriteToken::new()),
+             labels_write_token: self.labels_write_token.is_some().then(WriteToken::new),
+             delegation_write_token: self.delegation_write_token.is_some().then(WriteToken::new),
+         }

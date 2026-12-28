@@ -1,0 +1,13 @@
+Breaks: out is Ok <==> is_accepted(*call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -139,7 +139,7 @@
+         return Err(Rejection::NotSentOnce);
+     }
+     let sent = &call.sent[0];
+-    if sent.id != call.id {
++    if sent.id != sent.id {
+         Err(Rejection::RequestId)
+     } else if sent.method != call.method {
+         Err(Rejection::Method)

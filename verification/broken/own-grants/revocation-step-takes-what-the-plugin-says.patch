@@ -1,0 +1,15 @@
+Breaks: a_step_holds_what_the_policy_gives_its_plugin
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -826,6 +826,11 @@
+             crate::registry::check_handler_family(&step.name, hook, handler.as_ref())
+                 .map_err(config_error)?;
+         }
++        let merged = if site.block == "rate_limits" {
++            merged
++        } else {
++            instance.plugin.config().clone()
++        };
+         overrides.insert(
+             site,
+             StepOverride {

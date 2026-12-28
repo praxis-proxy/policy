@@ -1,0 +1,16 @@
+Breaks: returning_a_payload_does_not_change_what_a_plugin_may_do
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1325,7 +1325,10 @@
+                             // handler decided, goes through this call.
+                             let returned = Returned {
+                                 allows: erased.continue_processing,
+-                                extensions: erased.modified_extensions.take(),
++                                extensions: erased
++                                    .modified_extensions
++                                    .take()
++                                    .filter(|_| erased.modified_payload.is_none()),
+                                 session: erased.published_session.take(),
+                             };
+                             let settled =

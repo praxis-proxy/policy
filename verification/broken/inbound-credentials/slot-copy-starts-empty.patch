@@ -1,0 +1,13 @@
+Breaks: a_slot_is_copied_or_starts_empty
+
+--- a/crates/ppe-core/src/extensions/update/plumbing.rs
++++ b/crates/ppe-core/src/extensions/update/plumbing.rs
+@@ -24,7 +24,7 @@
+         canonical is None ==> T::default.ensures((), copy),
+ ))]
+ pub(super) fn copy_or_default<T: Clone + Default>(canonical: Option<Arc<T>>) -> T {
+-    canonical.as_deref().cloned().unwrap_or_default()
++    canonical.map(|_| T::default()).unwrap_or_default()
+ }
+ 
+ /// Add each minted token whose key is new. An existing key keeps its token.

@@ -1,0 +1,14 @@
+Breaks: dialect_and_bag_changes_change_the_digest
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -65,7 +65,8 @@
+ ) -> Result<(), CryptoError> {
+     hash_dialect(hasher, &call.dialect)?;
+     hash_yaml(hasher, &call.args)?;
+-    hash_bag(hasher, bag)?;
++    hash_bag(hasher, &AttributeBag::new())?;
++    let _ = bag;
+     hash_structured(hasher, structured)
+ }
+ 

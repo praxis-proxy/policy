@@ -1,0 +1,13 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -121,7 +121,7 @@
+     errors: &mut Vec<crate::error::PluginErrorRecord>,
+ ) -> Option<crate::error::PluginViolation> {
+     let plugin_name = entry.plugin_ref.name();
+-    let on_error = entry.plugin_ref.trusted_config().on_error;
++    let on_error = entry.plugin_ref.plugin().config().on_error;
+     match rule(failure.ending, on_error, can_block) {
+         Ruling::Halt => Some(failure.violation(plugin_name)),
+         Ruling::Excuse { disables } => {

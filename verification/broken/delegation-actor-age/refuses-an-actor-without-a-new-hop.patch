@@ -1,0 +1,19 @@
+Breaks: result is Err ==> may_refuse(
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -255,6 +255,14 @@
+     grants: Grants,
+ ) -> Result<(), Rejection> {
+     check(current, &returned, grants)?;
++    if let (Some(before), Some(after)) = (current.delegation.as_deref(), &returned.delegation) {
++        if grants.append_delegation
++            && after.chain.len() == before.chain.len()
++            && after.actor_subject_id.is_some()
++        {
++            return Err(Rejection::ImmutableSlot);
++        }
++    }
+ 
+     if grants.narrow_credentials {
+         current.credential_constraint = narrow_credentials(

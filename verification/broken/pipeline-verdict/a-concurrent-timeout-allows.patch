@@ -1,0 +1,14 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1649,8 +1649,8 @@
+                     BranchOutcome::Completed(BranchData::Allow) => Ending::Allowed,
+                     BranchOutcome::Completed(BranchData::Deny(_)) => Ending::Denied,
+                     BranchOutcome::Completed(BranchData::Error(_))
+-                    | BranchOutcome::TimedOut
+                     | BranchOutcome::Panicked(_) => Ending::Failed,
++                    BranchOutcome::TimedOut => Ending::Allowed,
+                     // Cancelled because another branch short-circuited the
+                     // phase: an intentional abort, not a crash.
+                     BranchOutcome::Aborted => Ending::Cancelled,

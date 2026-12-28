@@ -1,0 +1,12 @@
+Breaks: final(self).metadata == old(self).metadata
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -488,6 +488,7 @@
+     ))]
+     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
+         let grants = update::granted_by_tokens(&owned);
++        self.metadata = owned.metadata.clone();
+         update::merge(self, owned, grants);
+     }
+ }

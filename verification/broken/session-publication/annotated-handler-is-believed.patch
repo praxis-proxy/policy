@@ -1,0 +1,18 @@
+Breaks: a_framework_handler_holds_only_what_it_is_installed_with
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -5014,6 +5014,14 @@
+             entity_name: entity_name.into(),
+             scope,
+             hook_name: hook_name.into(),
++        };
++        let config = if config.capabilities.is_empty() {
++            PluginConfig {
++                capabilities: handler.config().capabilities.clone(),
++                ..config
++            }
++        } else {
++            config
+         };
+         let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
+             handler.clone(),

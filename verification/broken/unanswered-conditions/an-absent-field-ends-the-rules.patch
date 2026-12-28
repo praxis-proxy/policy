@@ -1,0 +1,14 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -343,6 +343,9 @@
+                 };
+             },
+         };
++        if paths.is_empty() {
++            break;
++        }
+         let mut omissions = Vec::new();
+         for path in paths {
+             let Some(current) = get_concrete(&payload.args, &path).cloned() else {

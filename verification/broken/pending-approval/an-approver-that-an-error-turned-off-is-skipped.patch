@@ -1,0 +1,13 @@
+Breaks: an_approver_turned_off_by_an_error_denies_the_calls_that_need_it
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -147,7 +147,7 @@
+         // Turned off by an error under `on_error: disable`, not by its author.
+         // Going on without it would drop the approval from every later call.
+         let turned_off = || {
+-            (mode != PluginMode::Disabled && entry.plugin_ref.is_disabled()).then(|| {
++            (mode != PluginMode::Disabled && entry.plugin_ref.is_disabled() && op == "check").then(|| {
+                 ElicitationError::Rejected {
+                     code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                     reason: format!("{op}: an earlier error turned plugin `{plugin_name}` off"),

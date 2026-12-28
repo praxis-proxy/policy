@@ -1,0 +1,13 @@
+Breaks: a_registered_plugin_cannot_publish_a_session
+
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -456,7 +456,7 @@
+             check_handler_family(&name, hook_name, handler.as_ref())?;
+         }
+ 
+-        let plugin_ref = Arc::new(PluginRef::new(plugin, config));
++        let plugin_ref = Arc::new(PluginRef::new_framework(plugin, config));
+ 
+         // Add to hook index for each specified hook name
+         for hook_name in names {

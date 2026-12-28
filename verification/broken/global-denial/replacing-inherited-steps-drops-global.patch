@@ -1,0 +1,17 @@
+Breaks: a_route_that_replaces_inherited_steps_keeps_the_policy_of_global
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1387,7 +1387,11 @@
+             // by field; the resulting CompiledRoute represents the route's
+             // effective policy in evaluation order.
+             let mut effective = CompiledRoute::new(&route_key);
+-            if let Some(layer) = state.global_layer.clone() {
++            let replaces = parsed
++                .authentication
++                .as_ref()
++                .is_some_and(|authentication| authentication.replace_inherited);
++            if let Some(layer) = state.global_layer.clone().filter(|_| !replaces) {
+                 let source = format!("global (inherited by route '{route_key}')");
+                 reject_unknown_field_paths(entity_type, &source, &layer)?;
+                 reject_writes_to_read_only_fields(entity_type, &source, &layer)?;

@@ -1,0 +1,13 @@
+Breaks: a_plugin_turned_off_before_it_can_run_denies
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -579,7 +579,7 @@
+             )
+             .await;
+         // It may have been turned off before it could run.
+-        if !result.is_denied()
++        if result.is_denied()
+             && let Some(off) = turned_off()
+         {
+             return Err(off);

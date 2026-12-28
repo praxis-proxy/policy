@@ -1,0 +1,17 @@
+Breaks: applies_backends(canonical, narrowed, narrower)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -563,11 +563,7 @@
+     let Some(narrower) = narrower else {
+         return canonical;
+     };
+-    let narrowed = match canonical {
+-        Some(standing) => standing.narrowed_by(&narrower),
+-        None => narrower,
+-    };
+-    Some(Arc::new(narrowed))
++    Some(canonical.unwrap_or_else(|| Arc::new(narrower)))
+ }
+ 
+ /// Narrow the credential set by what the policy handler returned. The

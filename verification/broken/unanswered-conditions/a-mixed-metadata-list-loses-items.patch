@@ -1,0 +1,21 @@
+Breaks: object_record_projects_values_and_provenance
+
+--- a/crates/ppe-apl-cmf/src/metadata.rs
++++ b/crates/ppe-apl-cmf/src/metadata.rs
+@@ -145,10 +145,12 @@
+             }
+         },
+         Value::Array(items) => {
+-            let strings: Option<HashSet<String>> = items
+-                .iter()
+-                .map(|item| item.as_str().map(str::to_owned))
+-                .collect();
++            let strings: Option<HashSet<String>> = Some(
++                items
++                    .iter()
++                    .filter_map(|item| item.as_str().map(str::to_owned))
++                    .collect(),
++            );
+             match strings {
+                 Some(strings) => bag.set(prefix, strings),
+                 None => bag.set(prefix, AttributeValue::NonScalar),

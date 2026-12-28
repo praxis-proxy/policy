@@ -1,0 +1,12 @@
+Breaks: parallel_panicked_branch_fails_closed
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1743,6 +1743,7 @@
+                             )),
+                             rule_source: "parallel.branch_panic".to_owned(),
+                         });
++                        first_halt = None;
+                     }
+                 },
+             }

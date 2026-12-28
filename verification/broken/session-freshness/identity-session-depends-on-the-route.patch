@@ -1,0 +1,13 @@
+Breaks: saved_labels_decide_the_next_request_on_another_replica
+
+--- a/crates/ppe-apl-runtime/src/session_resolver.rs
++++ b/crates/ppe-apl-runtime/src/session_resolver.rs
+@@ -216,7 +216,7 @@
+         // returning None. Important for demos where the gateway
+         // hasn't yet attested its own `this_workload` identity.
+         let (actor, aud) = workload_ids(ext);
+-        let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
++        let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud, ext.meta.as_deref().and_then(|m| m.entity_name.as_deref())])?;
+         return Ok(Some((key, SessionSource::Identity)));
+     }
+ 

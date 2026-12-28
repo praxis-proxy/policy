@@ -1,0 +1,13 @@
+Breaks: a_condition_for_a_decision_point_denies_input_nested_too_deeply
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1918,7 +1918,7 @@
+     };
+     let mut has_pdp = false;
+     walk_effects(effects, &mut |effect| {
+-        has_pdp |= matches!(effect, Effect::Pdp { .. } | Effect::WhenPdp { .. });
++        has_pdp |= matches!(effect, Effect::Pdp { .. });
+     });
+ 
+     let mut handler = AplRouteHandler::new(

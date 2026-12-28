@@ -1,0 +1,12 @@
+Breaks: using_an_answer_does_not_extend_its_time
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -229,6 +229,7 @@
+                     event = "hit",
+                     "PDP decision cache hit"
+                 );
++                self.insert_if_generation(key, decision.clone(), generation);
+                 return Ok(decision);
+             },
+             Lookup::Expired => {

@@ -1,0 +1,15 @@
+Breaks: an_error_operand_is_not_settled_by_a_definite_one
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -143,7 +143,9 @@
+ ///
+ /// Returns [`ConditionError`] when any operand cannot be evaluated.
+ pub fn evaluate_condition(expr: &Expression, bag: &AttributeBag) -> Result<bool, ConditionError> {
+-    eval_strict(expr, bag).map_err(|err| ConditionError::new(err.reason()))
++    eval_expression(expr, bag)
++        .or_else(|_| eval_strict(expr, bag))
++        .map_err(|err| ConditionError::new(err.reason()))
+ }
+ 
+ #[cfg_attr(verus, verus_spec(result =>

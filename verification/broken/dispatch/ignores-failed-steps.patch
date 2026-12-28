@@ -1,0 +1,12 @@
+Breaks: forall|j: int|
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -132,7 +132,6 @@
+             forall|j: int| 0 <= j < i ==> !is_failure(#[trigger] call.steps@[j]),
+     {
+         if matches!(call.steps[i], Action::Error | Action::Aborted | Action::DenyIgnored) {
+-            return Err(Rejection::StepFailed);
+         }
+     }
+     if call.sent.len() != 1 {

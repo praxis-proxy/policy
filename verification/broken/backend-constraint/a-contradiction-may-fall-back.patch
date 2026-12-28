@@ -1,0 +1,12 @@
+Breaks: a_backend_meets_a_narrowed_constraint_if_it_meets_both
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -164,7 +164,6 @@
+             );
+             Self {
+                 allow_models: Some(Vec::new()),
+-                on_empty: OnEmpty::Deny,
+                 ..self.clone()
+             }
+         })

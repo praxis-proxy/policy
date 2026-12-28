@@ -1,0 +1,13 @@
+Breaks: a_pdp_call_that_never_ends_denies_after_thirty_seconds
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -749,7 +749,7 @@
+ 
+ /// Per-call budget for a PDP `evaluate`. A hang becomes a deny, not an allow.
+ /// Thirty seconds matches the plugin executor's default per-plugin budget.
+-pub(crate) const PDP_EVALUATE_TIMEOUT: Duration = Duration::from_secs(30);
++pub(crate) const PDP_EVALUATE_TIMEOUT: Duration = Duration::from_secs(3000);
+ 
+ /// Abort `handle` if the surrounding future is dropped before join
+ /// completes. A finished task is a no-op abort.

@@ -1,0 +1,13 @@
+Breaks: test_no_engine_settings_defaults_to_policy_dispatch
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -291,7 +291,7 @@
+     fn default() -> Self {
+         Self {
+             dispatch: DispatchMode::Policy,
+-            plugin_timeout: 30,
++            plugin_timeout: 300,
+             audit_timeout_milliseconds: default_audit_timeout_milliseconds(),
+             short_circuit_on_deny: true,
+             route_cache_max_entries: default_route_cache_max_entries(),

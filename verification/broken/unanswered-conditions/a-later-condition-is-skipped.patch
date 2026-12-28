@@ -1,0 +1,26 @@
+Breaks: a_condition_error_denies_before_any_resolver_runs
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -677,9 +677,18 @@
+                     condition,
+                     entries,
+                 } => {
+-                    let holds = input().holds(condition).await.map_err(|error| {
+-                        condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
+-                    })?;
++                    let holds = match input().holds(condition).await {
++                        Ok(holds) => holds,
++                        Err(_) if applied => false,
++                        Err(error) => {
++                            return Err(condition_refusal(
++                                &mut selection.notes,
++                                index,
++                                id.as_deref(),
++                                &error,
++                            ));
++                        },
++                    };
+                     if holds {
+                         let resolved = match entries {
+                             Ok(steps) => resolve_steps(steps, builder).await,

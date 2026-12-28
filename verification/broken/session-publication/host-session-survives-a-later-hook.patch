@@ -1,0 +1,13 @@
+Breaks: a_host_session_is_cleared_whatever_its_source_and_entry_point
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4276,7 +4276,7 @@
+     ) -> (PipelineResult, BackgroundTasks) {
+         // `security.session` is what this engine resolved, never a caller's
+         // claim, so a value passed in does not survive entry.
+-        let extensions = extensions.without_session();
++        let extensions = if context_table.is_none() { extensions.without_session() } else { extensions };
+         let mut context_table =
+             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
+         // Gated on the snapshot, not left to the revocation dispatch to find

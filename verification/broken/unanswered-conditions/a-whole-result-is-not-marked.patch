@@ -1,0 +1,13 @@
+Breaks: a_whole_result_that_contains_cannot_search_denies_the_response
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -150,7 +150,7 @@
+     }
+     match value {
+         Value::Object(map) => {
+-            if payload.is_some() && !prefix.is_empty() {
++            if payload.is_some() && prefix.contains('.') {
+                 bag.set(prefix, AttributeValue::NonScalar);
+             }
+             for (key, sub) in map {

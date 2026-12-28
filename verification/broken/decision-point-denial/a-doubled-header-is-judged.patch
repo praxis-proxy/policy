@@ -1,0 +1,13 @@
+Breaks: an_ambiguous_attribute_denies_without_calling_the_pdp
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -957,7 +957,7 @@
+     if structured.too_deep() {
+         return Ok(crate::step::PdpDecision::input_too_deep());
+     }
+-    if bag.has_ambiguous() {
++    if bag.has_ambiguous() && bag.is_empty() {
+         return Ok(crate::step::PdpDecision::ambiguous_attribute());
+     }
+     let pdp = Arc::clone(pdp);

@@ -1,0 +1,18 @@
+Breaks: a_list_that_in_cannot_search_denies_the_request
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -340,12 +340,7 @@
+                 Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
+                     // As for `contains`: whoever writes the list could lift a
+                     // deny rule by adding `{}` to it.
+-                    (Some(_), Some(list)) if is_unsearchable(&sk, list, bag) => {
+-                        return Err(Unorderable {
+-                            key: sk.into_owned(),
+-                            why: UNSEARCHABLE,
+-                        });
+-                    },
++                    (Some(_), Some(list)) if is_unsearchable(&sk, list, bag) => false,
+                     // Whoever sends the value picks its type, so one that
+                     // cannot be looked up is not an answer either.
+                     (Some(value), Some(AttributeValue::StringSet(set))) => {

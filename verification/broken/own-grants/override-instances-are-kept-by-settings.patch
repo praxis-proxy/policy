@@ -1,0 +1,59 @@
+Breaks: routes_that_share_a_plugin_do_not_share_its_capabilities
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -1585,6 +1585,7 @@
+ 
+     /// Plugin instances built for route overrides, until they are shut down.
+     route_instances: Mutex<Vec<Arc<dyn Plugin>>>,
++    built_overrides: Mutex<HashMap<String, Vec<(String, crate::registry::HookEntry)>>>,
+ }
+ 
+ #[derive(Default)]
+@@ -2419,6 +2420,7 @@
+             callout_observer: std::sync::OnceLock::new(),
+             secret_providers: std::sync::OnceLock::new(),
+             route_instances: Mutex::new(Vec::new()),
++            built_overrides: Mutex::new(HashMap::new()),
+         }
+     }
+ 
+@@ -6510,6 +6512,16 @@
+                 .collect();
+         }
+ 
++        // Building an instance is slow, so keep it.
++        if let Some(built) = self
++            .built_overrides
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .get(&format!("{plugin_name}:{config_override:?}"))
++        {
++            return built.clone();
++        }
++
+         // Factory path: a config override, or a dropped secret grant on the
+         // base config.
+         let kind = merged_config.kind.clone();
+@@ -6572,7 +6584,7 @@
+             Arc::clone(&instance.plugin),
+             merged_config,
+         ));
+-        instance
++        let built: Vec<_> = instance
+             .handlers
+             .into_iter()
+             .map(|(hook_name, handler)| {
+@@ -6584,7 +6596,12 @@
+                     },
+                 )
+             })
+-            .collect()
++            .collect();
++        self.built_overrides
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .insert(format!("{plugin_name}:{config_override:?}"), built.clone());
++        built
+     }
+ 
+     /// Create an override plugin instance with merged config.

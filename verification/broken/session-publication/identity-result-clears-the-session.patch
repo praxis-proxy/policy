@@ -1,0 +1,12 @@
+Breaks: publishing_an_identity_keeps_every_other_security_field
+
+--- a/crates/ppe-core/src/identity/payload.rs
++++ b/crates/ppe-core/src/identity/payload.rs
+@@ -536,6 +536,7 @@
+             if let Some(w) = &self.caller_workload {
+                 sec.caller_workload = Some(w.clone());
+             }
++            sec.session = None;
+             ext.security = Some(Arc::new(sec));
+         }
+ 

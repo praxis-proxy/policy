@@ -1,0 +1,17 @@
+Breaks: ignored_source_without_a_record_denies
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -769,6 +769,12 @@
+             );
+             return Err(PluginError::Dispatch(message).into());
+         }
++        if on_error == OnError::Ignore
++            && MetadataFetchRequest::from_pipeline_result(&result)
++                .is_none_or(|request| request.facts().is_none())
++        {
++            return Ok(MetadataFetchOutcome::default());
++        }
+         let facts = MetadataFetchRequest::from_pipeline_result(&result)
+             .and_then(|request| request.facts())
+             .cloned()

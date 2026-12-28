@@ -1,0 +1,13 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -171,7 +171,7 @@
+                 continue_processing: false,
+                 modified_payload: None,
+                 modified_extensions: None,
+-                violation: Some(violation),
++                violation: Some(violation).filter(|_| false),
+                 published_session: None,
+             })),
+             error => Err(Box::new(error)),

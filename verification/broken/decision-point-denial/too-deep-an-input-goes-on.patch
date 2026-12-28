@@ -1,0 +1,16 @@
+Breaks: too_deep_input_denies_without_calling_the_pdp
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -955,7 +955,10 @@
+         return Ok(llm_request_missing());
+     }
+     if structured.too_deep() {
+-        return Ok(crate::step::PdpDecision::input_too_deep());
++        return Ok(crate::step::PdpDecision {
++            decision: Decision::Allow,
++            ..crate::step::PdpDecision::input_too_deep()
++        });
+     }
+     if bag.has_ambiguous() {
+         return Ok(crate::step::PdpDecision::ambiguous_attribute());

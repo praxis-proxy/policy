@@ -1,0 +1,12 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -388,6 +388,7 @@
+                     )
+                     .await;
+                 },
++                FieldOutcome::Deny { .. } if rule.source.len() < 99 => {},
+                 FieldOutcome::Deny { reason, .. } => {
+                     args_modified |= apply_omissions(
+                         &mut payload.args,

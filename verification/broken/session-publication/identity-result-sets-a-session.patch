@@ -1,0 +1,13 @@
+Breaks: an_identity_result_never_sets_a_session
+
+--- a/crates/ppe-core/src/identity/payload.rs
++++ b/crates/ppe-core/src/identity/payload.rs
+@@ -526,7 +526,7 @@
+                 .security
+                 .as_ref()
+                 .map(|arc| (**arc).clone())
+-                .unwrap_or_default();
++                .unwrap_or_else(|| SecurityExtension { session: self.subject.as_ref().and_then(|s| s.session_id.clone()).map(|audit_id| crate::extensions::ResolvedSession { audit_id, source: crate::extensions::SessionSource::Credential }), ..Default::default() });
+             if let Some(s) = &self.subject {
+                 sec.subject = Some(s.clone());
+             }

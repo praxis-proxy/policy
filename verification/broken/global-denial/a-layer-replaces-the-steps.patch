@@ -1,0 +1,13 @@
+Breaks: no_route_lifts_a_denial_of_the_global_policy
+
+--- a/crates/ppe-apl-core/src/rules.rs
++++ b/crates/ppe-apl-core/src/rules.rs
+@@ -789,7 +789,7 @@
+     pub fn apply_layer(&mut self, more_specific: CompiledRoute) {
+         // pre/post-invocation: more_specific's steps append AFTER self.
+         // Order of accumulated calls = order of evaluation.
+-        self.pre_invocation.extend(more_specific.pre_invocation);
++        self.pre_invocation = more_specific.pre_invocation;
+         self.post_invocation.extend(more_specific.post_invocation);
+ 
+         // args: more_specific wins on field collision — drop any self.args

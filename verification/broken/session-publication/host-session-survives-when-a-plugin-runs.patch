@@ -1,0 +1,17 @@
+Breaks: a_registered_plugin_cannot_publish_a_session
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4910,7 +4910,11 @@
+         let executor = snapshot.executor.for_captured_invocation(provenance);
+         self.warn_if_dispatch_has_no_boundary(&snapshot);
+         // As in `dispatch_with_route_pin`: only this engine sets the session.
+-        let extensions = extensions.without_session();
++        let extensions = if entries.is_empty() {
++            extensions.without_session()
++        } else {
++            extensions
++        };
+         if entries.is_empty() {
+             let boxed: Box<dyn PluginPayload> = Box::new(payload);
+             return (

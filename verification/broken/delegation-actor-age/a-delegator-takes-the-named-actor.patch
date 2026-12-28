@@ -1,0 +1,17 @@
+Breaks: a_delegator_can_only_extend_the_chain
+
+--- a/crates/ppe-core/src/delegation/payload.rs
++++ b/crates/ppe-core/src/delegation/payload.rs
+@@ -714,7 +714,11 @@
+         }
+ 
+         if let Some(update) = &self.delegation_update {
+-            if let Some(extended) = extended_delegation(ext.delegation.as_ref(), update.clone()) {
++            if let Some(mut extended) = extended_delegation(ext.delegation.as_ref(), update.clone()) {
++                if extended.chain.len() > ext.delegation.as_ref().map_or(0, |d| d.chain.len()) {
++                    extended.actor_subject_id =
++                        update.actor_subject_id.clone().or(extended.actor_subject_id);
++                }
+                 ext.delegation = Some(Arc::new(extended));
+             } else {
+                 tracing::warn!(

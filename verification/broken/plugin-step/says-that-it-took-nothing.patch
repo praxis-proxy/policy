@@ -1,0 +1,13 @@
+Breaks: result is Ok ==> result->Ok_0 == offers_changes(returned, may_modify)
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -146,7 +146,7 @@
+     let result = match returned.extensions {
+         Some(extensions) if may_modify && returned.allows => {
+             match apply(&mut current.0, extensions, grants) {
+-                Ok(()) => Ok(true),
++                Ok(()) => Ok(false),
+                 Err(rejection) => Err(rejection),
+             }
+         },

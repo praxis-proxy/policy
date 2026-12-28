@@ -1,0 +1,13 @@
+Breaks: forall|i: int| 0 <= i < index ==> permits_or_cancelled(
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -110,7 +110,7 @@
+     ))]
+     while let Some(&(ending, on_error)) = plugins.get(index) {
+         if matches!(rule(ending, on_error, true), Ruling::Halt) {
+-            return Some(index);
++            cancelled = Some(index);
+         }
+         if cancelled.is_none() && matches!(ending, Ending::Cancelled) {
+             cancelled = Some(index);

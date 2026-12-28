@@ -1,0 +1,13 @@
+Breaks: narrows(canonical, narrowed)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -411,7 +411,7 @@
+     narrower: Option<CredentialConstraintExtension>,
+ ) -> Option<Arc<CredentialConstraintExtension>> {
+     let Some(narrower) = narrower else {
+-        return canonical;
++        return None;
+     };
+     let narrowed = match canonical {
+         Some(standing) => standing.intersect(&narrower),

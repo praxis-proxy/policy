@@ -1,0 +1,13 @@
+Breaks: a_list_with_a_number_that_may_be_rounded_is_noted
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -275,7 +275,7 @@
+ /// decimal point or an exponent, and integers past 64 bits, are read as `f64`,
+ /// which cannot tell whole numbers apart from 2^53 on.
+ fn may_be_rounded(n: &serde_json::Number) -> bool {
+-    n.is_f64() && n.as_f64().is_some_and(|f| f.abs() >= TWO_TO_THE_53)
++    n.is_f64() && n.as_f64().is_some_and(|f| f >= TWO_TO_THE_53)
+ }
+ 
+ /// A list item's number as text. `5.0` becomes `5`, so a sender cannot hide a

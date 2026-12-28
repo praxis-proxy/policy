@@ -1,0 +1,13 @@
+Breaks: inbound(merged) == inbound(canonical)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -593,7 +593,7 @@
+         return canonical;
+     }
+ 
+-    let mut merged = copy_or_default(canonical);
++    let mut merged = RawCredentialsExtension::default();
+     if may_add {
+         add_missing_tokens(&mut merged.delegated_tokens, &owned.delegated_tokens);
+     }

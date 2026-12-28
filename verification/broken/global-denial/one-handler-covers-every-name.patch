@@ -1,0 +1,13 @@
+Breaks: an_entity_the_application_serves_is_not_unknown
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -235,7 +235,7 @@
+         && declares_a_policy(config, snapshot)
+         && !snapshot.route_annotations.keys().any(|key| {
+             key.entity_type == entity_type
+-                && Some(key.entity_name.as_str()) == entity_name
++                && entity_name.is_some()
+                 && (key.scope.is_none() || key.scope.as_deref() == scope)
+         })
+         && !snapshot

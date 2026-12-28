@@ -1,0 +1,13 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -340,7 +340,7 @@
+                 Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
+                     // As for `contains`: whoever writes the list could lift a
+                     // deny rule by adding `{}` to it.
+-                    (Some(_), Some(list)) if is_unsearchable(&sk, list, bag) => {
++                    (Some(_), Some(list)) if is_unsearchable(set_key, list, bag) => {
+                         return Err(Unorderable {
+                             key: sk.into_owned(),
+                             why: UNSEARCHABLE,

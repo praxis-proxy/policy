@@ -1,0 +1,12 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -663,6 +663,7 @@
+ /// Overlay a step's `config:` on the plugin's own, key by key.
+ fn merge_override_config(base: &PluginConfig, override_config: &serde_json::Value) -> PluginConfig {
+     let mut merged = base.clone();
++    merged.capabilities.clear();
+     match (merged.config.as_mut(), override_config.as_object()) {
+         (Some(base_value), Some(override_obj)) => {
+             if let Some(base_obj) = base_value.as_object_mut() {

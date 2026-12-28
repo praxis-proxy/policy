@@ -1,0 +1,13 @@
+Breaks: a_configured_plugin_never_counts_as_a_framework_handler
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6691,7 +6691,7 @@
+         // Independent circuit breaker + fresh UUID per (kind, name, config)
+         // — see the doc comment above for why we don't share with the base.
+         // Arc-wrapped for cheap cloning under group_by_mode.
+-        let plugin_ref = Arc::new(crate::registry::PluginRef::new(
++        let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
+             instance.plugin,
+             merged_config,
+         ));

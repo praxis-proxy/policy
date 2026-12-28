@@ -1,0 +1,13 @@
+Breaks: engines_given_one_memory_factory_share_sessions
+
+--- a/crates/ppe-apl-runtime/src/session_store.rs
++++ b/crates/ppe-apl-runtime/src/session_store.rs
+@@ -507,7 +507,7 @@ impl SessionStoreFactory for MemorySessionStoreFactory {
+             ttl,
+         } = MemoryStoreConfig::from_value(config)?;
+         Ok(Arc::new(MemorySessionStore {
+-            inner: Arc::clone(&self.state),
++            inner: Self::default().state,
+             max_sessions,
+             max_sessions_per_subject,
+             ttl,

@@ -1,0 +1,13 @@
+Breaks: keeps_chain(slot(canonical), Some(Arc::new(extended->0)))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -883,7 +883,7 @@
+     owned: DelegationExtension,
+ ) -> Option<DelegationExtension> {
+     let mut merged = copy_or_default(canonical.cloned());
+-    if !chain_extends(&merged.chain, &owned.chain) {
++    if !chain_extends(&merged.chain, &owned.chain) && owned.chain.is_empty() {
+         return None;
+     }
+     if let Some(new_hop) = owned.chain.get(merged.chain.len()) {

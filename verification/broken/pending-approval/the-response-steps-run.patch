@@ -1,0 +1,13 @@
+Breaks: pending_elicitation_suspends_route_and_skips_post
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -600,7 +600,7 @@
+     // elicitation. Pending means the inbound phase suspended awaiting a
+     // human — the tool must not run, so `post` (which processes the tool's
+     // response) is skipped and the host emits `-32120` from `pre.pending`.
+-    if matches!(pre.decision, Decision::Deny { .. }) || pre.pending.is_some() {
++    if matches!(pre.decision, Decision::Deny { .. }) {
+         return pre;
+     }
+     let post = evaluate_post(route, bag, payload, pdp, plugins, delegations, elicitations).await;

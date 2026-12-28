@@ -1,0 +1,38 @@
+Breaks: a_host_session_is_cleared_when_no_route_can_be_found
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4276,7 +4276,6 @@
+     ) -> (PipelineResult, BackgroundTasks) {
+         // `security.session` is what this engine resolved, never a caller's
+         // claim, so a value passed in does not survive entry.
+-        let extensions = extensions.without_session();
+         let mut context_table =
+             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
+         // Gated on the snapshot, not left to the revocation dispatch to find
+@@ -4323,7 +4322,7 @@
+                     Some(payload),
+                     PipelineResult::denied(
+                         violation,
+-                        extensions,
++                        extensions.without_session(),
+                         context_table.unwrap_or_default(),
+                     ),
+                 )
+@@ -4521,7 +4520,7 @@
+                 },
+                 result: PipelineResult::allowed_with(
+                     payload,
+-                    extensions,
++                    extensions.without_session(),
+                     context_table.unwrap_or_default(),
+                 ),
+                 tasks: BackgroundTasks::empty(),
+@@ -4553,6 +4552,7 @@
+                 };
+             },
+         };
++        let extensions = extensions.without_session();
+         // Conditions are decided here rather than cached: they read the
+         // request, and a cached choice would apply one request's to the next.
+         let (entries, notes, branches) = match entries {

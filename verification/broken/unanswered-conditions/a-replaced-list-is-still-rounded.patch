@@ -1,0 +1,12 @@
+Breaks: a_rounded_list_is_noted_until_its_value_is_replaced
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -167,7 +167,6 @@
+         for key in other.ambiguous {
+             self.set_ambiguous(key);
+         }
+-        self.rounded.retain(|key| !other.attrs.contains_key(key));
+         self.rounded.extend(other.rounded);
+         self.dotted.retain(|key, _| !other.attrs.contains_key(key));
+         self.attrs.extend(other.attrs);

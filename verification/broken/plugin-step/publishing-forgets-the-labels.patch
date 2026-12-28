@@ -1,0 +1,13 @@
+Breaks: labels(published) == labels(canonical)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -468,6 +468,8 @@
+     }
+     let mut published = copy_or_default(canonical);
+     published.session = session;
++    let empty = SecurityExtension::default();
++    published.labels = empty.labels;
+     Some(Arc::new(published))
+ }
+ 

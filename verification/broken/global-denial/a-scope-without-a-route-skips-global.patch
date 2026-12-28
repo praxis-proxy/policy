@@ -1,0 +1,14 @@
+Breaks: no_route_lifts_a_denial_of_the_global_policy
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -1390,6 +1390,9 @@
+         // A named entity no route claims runs `global` and its entity
+         // default. Every route stacks both, so a route that matched but
+         // annotated nothing for this hook has nothing the catch-all would add.
++        if scope.is_some() && matched.is_none() {
++            return Ok(None);
++        }
+         match self
+             .entity_catchalls
+             .get(&(entity_type.to_owned(), hook_name.to_owned()))

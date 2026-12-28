@@ -1,0 +1,12 @@
+Breaks: publishing_a_session_keeps_every_other_security_field
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -468,6 +468,7 @@
+     }
+     let mut published = copy_or_default(canonical);
+     published.session = session;
++    published.subject = None;
+     Some(Arc::new(published))
+ }
+ 

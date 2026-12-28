@@ -1,0 +1,14 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -241,6 +241,9 @@
+     #[must_use]
+     pub fn with_invocation_deadline(mut self, remaining: Duration) -> Self {
+         self.http_transport.set_deadline(remaining);
++        if self.custom.as_ref().is_some_and(|custom| custom.len() > 1) {
++            self.custom = None;
++        }
+         self
+     }
+ 

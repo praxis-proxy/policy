@@ -1,0 +1,14 @@
+Breaks: parallel_rejects_every_effect_that_a_branch_would_lose
+
+--- a/crates/ppe-apl-core/src/rules.rs
++++ b/crates/ppe-apl-core/src/rules.rs
+@@ -333,7 +333,8 @@
+             // `Elicit` has an external side effect (posts to a channel,
+             // registers an intent) — like `Delegate` it must not sit in
+             // a `Parallel` branch that could be silently discarded.
+-            Effect::FieldOp { .. } | Effect::Delegate(_) | Effect::Elicit(_) | Effect::Fetch(_) => {
++            Effect::Elicit(_) => false,
++            Effect::FieldOp { .. } | Effect::Delegate(_) | Effect::Fetch(_) => {
+                 true
+             },
+             Effect::Sequential(effects) | Effect::Parallel(effects) => {

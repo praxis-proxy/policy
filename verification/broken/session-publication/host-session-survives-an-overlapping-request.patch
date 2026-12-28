@@ -1,0 +1,18 @@
+Breaks: a_host_session_is_cleared_while_another_request_runs
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4909,8 +4909,12 @@
+             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+         let executor = snapshot.executor.for_captured_invocation(provenance);
+         self.warn_if_dispatch_has_no_boundary(&snapshot);
+-        // As in `dispatch_with_route_pin`: only this engine sets the session.
+-        let extensions = extensions.without_session();
++        // A nested dispatch carries what the outer one already settled.
++        let extensions = if self.executor_depth.load(Ordering::Acquire) > 0 {
++            extensions
++        } else {
++            extensions.without_session()
++        };
+         if entries.is_empty() {
+             let boxed: Box<dyn PluginPayload> = Box::new(payload);
+             return (

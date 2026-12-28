@@ -1,0 +1,13 @@
+Breaks: mixed_int_float_equality_is_exact
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -553,7 +553,7 @@
+ fn may_be_equal_by_rounding(attr: &AttributeValue, lit: &Literal) -> bool {
+     match (attr, lit) {
+         (AttributeValue::Float(a), Literal::Float(b)) => may_have_rounded_together(*a, *b),
+-        (AttributeValue::Int(a), Literal::Float(b)) => may_have_rounded_together(*a as f64, *b),
++        (AttributeValue::Int(_), Literal::Float(_)) => false,
+         (AttributeValue::Float(a), Literal::Int(b)) => may_have_rounded_together(*a, *b as f64),
+         _ => false,
+     }

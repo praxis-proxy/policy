@@ -1,0 +1,13 @@
+Breaks: unmet(merged) == (unmet(canonical) || unmet(owned))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -597,7 +597,7 @@
+     if may_add {
+         add_missing_tokens(&mut merged.delegated_tokens, &owned.delegated_tokens);
+     }
+-    merged.delegation_unmet = merged.delegation_unmet || owned.delegation_unmet;
++    merged.delegation_unmet = owned.delegation_unmet;
+     Some(Arc::new(merged))
+ }
+ 

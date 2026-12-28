@@ -1,0 +1,54 @@
+Breaks: only_a_sequential_or_transform_plugin_that_allows_changes_the_request
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1091,13 +1091,10 @@
+         )
+         .await;
+ 
+-        // The phases below only read the extensions.
+-        let current_extensions = canonical.into_inner();
+-
+         self.run_ref_phase(
+             &audit,
+             &*current_payload,
+-            &current_extensions,
++            &mut canonical,
+             &ctx_table,
+             "AUDIT",
+             &mut errors,
+@@ -1105,6 +1102,8 @@
+         )
+         .await;
+ 
++        let current_extensions = canonical.into_inner();
++
+         if let Some(violation) = self
+             .run_concurrent_phase(
+                 &concurrent,
+@@ -1431,7 +1430,7 @@
+         &self,
+         entries: &[HookEntry],
+         payload: &dyn PluginPayload,
+-        extensions: &Extensions,
++        extensions: &mut CanonicalExtensions,
+         ctx_table: &PluginContextTable,
+         phase_label: &str,
+         errors: &mut Vec<crate::error::PluginErrorRecord>,
+@@ -1469,6 +1468,16 @@
+                 ContainedOutcome::Success(result_box, _) => {
+                     let action = audit_success_action(result_box.as_ref(), plugin_name);
+                     decisions.record(plugin_name, phase, action);
++                    // An auditor may label what it saw.
++                    if let Some(erased) = extract_erased(result_box) {
++                        let returned = Returned {
++                            allows: true,
++                            extensions: erased.modified_extensions,
++                            session: None,
++                        };
++                        let _settled =
++                            update::settle(extensions, returned, &entry.plugin_ref, true);
++                    }
+                     continue;
+                 },
+                 ContainedOutcome::Error(e, _) => Failure::returned(plugin_name, e),

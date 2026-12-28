@@ -1,0 +1,13 @@
+Breaks: a_looked_up_value_with_a_dot_reads_what_the_tree_holds
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -223,7 +223,7 @@
+         }
+         // An object counts only where no value has the key.
+         match found.value.or(found.object) {
+-            _ if found.values > 1 => Some(Err(())),
++            _ if found.values > 1 => Some(Ok(())),
+             Some(Fit::Whole) => Some(Ok(())),
+             // Whoever wrote the rule may count on such a name, as `accounts.legacy`
+             // for `accounts[args.id]`. An absent value would turn off its deny rules.

@@ -1,0 +1,14 @@
+Breaks: an_ambiguous_attribute_has_no_answer
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -342,9 +342,6 @@
+             let after = after_open.get(1..)?;
+             let close = after.find(']')?;
+             let inner = after.get(..close)?.trim();
+-            if self.is_ambiguous(inner) {
+-                return Some(Err(NotAPathSegment(inner)));
+-            }
+             let Some(segment) = path_segment(self.get(inner)?) else {
+                 return Some(Err(NotAPathSegment(inner)));
+             };

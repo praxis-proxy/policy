@@ -1,0 +1,14 @@
+Breaks: a_header_under_two_spellings_is_an_error_only_when_read
+
+--- a/crates/ppe-apl-core/src/authentication.rs
++++ b/crates/ppe-apl-core/src/authentication.rs
+@@ -674,8 +674,7 @@
+                 collect_keys(part, keys);
+             }
+         },
+-        Expression::Not(inner) => collect_keys(inner, keys),
+-        Expression::Always => {},
++        Expression::Not(_) | Expression::Always => {},
+     }
+ }
+ 

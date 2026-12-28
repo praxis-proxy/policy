@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -2028,7 +2028,7 @@
+             let name_for_log = plugin_name.clone();
+ 
+             // Filter per plugin, read-only, no write tokens
+-            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
++            let capabilities = &entry.plugin_ref.plugin().config().capabilities;
+             let filtered = Arc::new({
+                 let mut f = filter_extensions(extensions, capabilities);
+                 // Refused here: this phase's work is cancelled or discarded

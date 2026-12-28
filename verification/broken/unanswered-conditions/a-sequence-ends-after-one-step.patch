@@ -1,0 +1,13 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1142,7 +1142,7 @@
+             // enclosing scope — walk in order, stop on first Halt.
+             // The variant exists for explicit grouping and to pair
+             // with `Parallel` in the IR.
+-            for inner in effects {
++            for inner in effects.iter().take(1) {
+                 match Box::pin(dispatch_effect(
+                     inner,
+                     fallback_source,

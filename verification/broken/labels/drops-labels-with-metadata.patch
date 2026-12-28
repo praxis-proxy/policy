@@ -1,0 +1,12 @@
+Breaks: labels(old(current).security).subset_of(labels(final(current).security))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -213,6 +213,7 @@
+ 
+     if grants.publish_metadata && published.is_some() {
+         current.metadata = published;
++        current.security = None;
+     }
+     Ok(())
+ }

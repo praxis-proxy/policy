@@ -1,0 +1,18 @@
+Breaks: a_header_under_two_spellings_is_an_error_only_when_read
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -183,7 +183,12 @@
+         match condition {
+             AuthenticationCondition::Apl { expression, .. } => {
+                 if let Some(http) = self.http {
+-                    for header in condition.request_headers_read().unwrap_or_default() {
++                    for header in condition
++                        .request_headers_read()
++                        .unwrap_or_default()
++                        .into_iter()
++                        .filter(|header| *header == "authorization")
++                    {
+                         if let Err(ExtractionError::Ambiguous) =
+                             single_header_ci(&http.request_headers, header)
+                         {

@@ -1,0 +1,13 @@
+Breaks: !any ==> forall|i: int, guess: spec_fn(Condition) -> bool|
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -219,7 +219,7 @@
+         proof! {
+             assert(is_settled(parts@[it.index@], *bag, holds));
+         }
+-        any = holds || any;
++        any = holds;
+     }
+     Ok(any)
+ }

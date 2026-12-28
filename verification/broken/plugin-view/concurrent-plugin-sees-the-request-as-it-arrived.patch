@@ -1,0 +1,22 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -987,6 +987,8 @@
+         let (sequential, transform, audit, concurrent, fire_and_forget) = group_by_mode(entries);
+ 
+         let mut current_payload = payload;
++        let mut at_entry = extensions.clone();
++        at_entry.http_transport = extensions.http_transport.rebuilt();
+         let mut canonical = CanonicalExtensions::new(extensions);
+         // Accumulator for errors from `on_error: ignore` / `on_error:
+         // disable` plugins across all phases. Surfaced to the caller
+@@ -1072,7 +1074,7 @@
+             .run_concurrent_phase(
+                 &concurrent,
+                 &*current_payload,
+-                &current_extensions,
++                &at_entry,
+                 &ctx_table,
+                 &mut errors,
+                 &mut decisions,

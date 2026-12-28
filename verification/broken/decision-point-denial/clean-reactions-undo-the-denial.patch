@@ -1,0 +1,14 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1305,7 +1305,8 @@
+                                 other => return other,
+                             }
+                         }
+-                        EffectOutcome::Halt(deny)
++                        let _ = deny;
++                        EffectOutcome::Continue
+                     },
+                 },
+                 Err(e) => EffectOutcome::Halt(Decision::Deny {

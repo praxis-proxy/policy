@@ -1,0 +1,12 @@
+Breaks: a_policy_reads_every_identity_attribute_without_a_plugin
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -612,7 +612,6 @@
+ fn default_base_capabilities() -> std::collections::HashSet<String> {
+     [
+         "read_subject",
+-        "read_roles",
+         "read_permissions",
+         "read_teams",
+         "read_claims",

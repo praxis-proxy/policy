@@ -1,0 +1,14 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -458,6 +458,9 @@
+ 
+     match op {
+         CompareOp::Contains => match (attr, lit) {
++            (AttributeValue::StringSet(list), Literal::Int(i)) => {
++                Ok(list.contains(&i.to_string()))
++            },
+             // "No" would let a caller lift a deny rule by adding `{}` to the
+             // list.
+             _ if is_unsearchable(key, attr, bag) => Err(Unorderable {

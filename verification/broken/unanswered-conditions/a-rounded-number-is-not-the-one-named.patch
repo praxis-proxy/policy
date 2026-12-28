@@ -1,0 +1,13 @@
+Breaks: a_number_that_rounding_may_have_made_equal_denies_the_request
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -554,7 +554,7 @@
+     match (attr, lit) {
+         (AttributeValue::Float(a), Literal::Float(b)) => may_have_rounded_together(*a, *b),
+         (AttributeValue::Int(a), Literal::Float(b)) => may_have_rounded_together(*a as f64, *b),
+-        (AttributeValue::Float(a), Literal::Int(b)) => may_have_rounded_together(*a, *b as f64),
++        (AttributeValue::Float(_), Literal::Int(_)) => false,
+         _ => false,
+     }
+ }

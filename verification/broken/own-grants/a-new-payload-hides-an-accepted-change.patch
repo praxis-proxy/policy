@@ -1,0 +1,16 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -770,8 +770,9 @@
+             None
+         };
+ 
+-        let mut modified_extensions =
+-            extensions_changed(extensions, &final_extensions).then(|| final_extensions.cow_copy());
++        let mut modified_extensions = (modified_payload.is_none()
++            && extensions_changed(extensions, &final_extensions))
++        .then(|| final_extensions.cow_copy());
+ 
+         // Write the folded constraint into the typed
+         // `candidate_constraint` extension slot so the host router reads

@@ -1,0 +1,12 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1647,6 +1647,7 @@
+             .map(|(outcome, &on_error)| {
+                 let ending = match outcome {
+                     BranchOutcome::Completed(BranchData::Allow) => Ending::Allowed,
++                    BranchOutcome::Completed(BranchData::Deny(None)) => Ending::Allowed,
+                     BranchOutcome::Completed(BranchData::Deny(_)) => Ending::Denied,
+                     BranchOutcome::Completed(BranchData::Error(_))
+                     | BranchOutcome::TimedOut

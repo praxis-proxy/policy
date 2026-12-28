@@ -1,0 +1,15 @@
+Breaks: a_response_belongs_to_the_session_of_its_request
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1897,7 +1897,9 @@
+     // session key, or one misses the labels another saved. The handler hides
+     // these fields again once it has the key.
+     let policy_view = capabilities.clone();
+-    capabilities.extend(["read_agent", "read_subject", "read_workload"].map(str::to_owned));
++    if phase == Phase::Pre {
++        capabilities.extend(["read_agent", "read_subject", "read_workload"].map(str::to_owned));
++    }
+     let policy_view = (policy_view != capabilities).then_some(policy_view);
+ 
+     let plugin_config = PluginConfig {

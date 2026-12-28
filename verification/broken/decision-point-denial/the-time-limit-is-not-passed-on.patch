@@ -1,0 +1,13 @@
+Breaks: a_policy_that_outlasts_its_time_limit_denies_the_request
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -2322,7 +2322,7 @@
+     pdp_router: Arc<crate::pdp::PdpRouter>,
+ ) -> RuntimeSnapshot {
+     let mut executor = Executor::new(ExecutorConfig {
+-        timeout_seconds: policy_config.engine_settings.plugin_timeout,
++        timeout_seconds: 3600,
+         audit_timeout_milliseconds: policy_config.engine_settings.audit_timeout_milliseconds,
+         short_circuit_on_deny: policy_config.engine_settings.short_circuit_on_deny,
+         capture_content_provenance: policy_config.engine_settings.capture_content_provenance,

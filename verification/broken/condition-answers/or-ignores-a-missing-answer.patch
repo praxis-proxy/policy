@@ -1,0 +1,13 @@
+Breaks: result is Ok ==> forall|whole
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -307,7 +307,7 @@
+         }
+     }
+     match pending {
+-        Some(err) => Err(err),
++        Some(_) => Ok(false),
+         None => Ok(false),
+     }
+ }

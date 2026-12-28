@@ -1,0 +1,13 @@
+Breaks: a_scoped_route_does_not_share_its_capabilities
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -1231,7 +1231,7 @@
+         plugins: &LoadedPlugins,
+         seen: Arc<PluginLineup>,
+     ) -> (Arc<PluginLineup>, PlanCell) {
+-        let key = Arc::as_ptr(route).addr();
++        let key = { use std::hash::{Hash, Hasher}; let mut name = std::hash::DefaultHasher::new(); route.route_key.split('@').next().hash(&mut name); name.finish() as usize };
+         let cached = {
+             let r = self
+                 .inner

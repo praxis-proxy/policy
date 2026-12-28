@@ -1,0 +1,27 @@
+Breaks: parallel_lost_branch_fails_closed
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1700,21 +1700,7 @@
+                     // Short-circuit cancelled this branch — intentional,
+                     // no diagnostic needed.
+                 },
+-                BranchOutcome::Lost => {
+-                    // Cancelled although no sibling denied, so this gate
+-                    // never finished and cannot become Allow.
+-                    if first_halt.is_none() {
+-                        let label = effects
+-                            .get(idx)
+-                            .map_or_else(|| "unknown".to_owned(), parallel_branch_label);
+-                        first_halt = Some(Decision::Deny {
+-                            reason: Some(format!(
+-                                "parallel branch {idx} ({label}) ended without a result (fail-closed)"
+-                            )),
+-                            rule_source: fallback_source.to_owned(),
+-                        });
+-                    }
+-                },
++                BranchOutcome::Lost => {},
+                 BranchOutcome::TimedOut => {
+                     // Unreachable today (no per-branch timeout
+                     // configured). Fail closed if it ever fires: a

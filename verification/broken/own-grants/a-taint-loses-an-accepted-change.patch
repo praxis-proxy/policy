@@ -1,0 +1,13 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -388,6 +388,8 @@
+             .await
+             .extend(session_labels.iter().map(|label| (*label).to_owned()));
+         let mut current = self.extensions.lock().await;
++        current.http = None;
++        current.custom = None;
+         // `Extensions.security` is `Option<Arc<SecurityExtension>>`.
+         // Initialize the slot if absent; `Arc::make_mut` gives us a
+         // mutable reference to the underlying value, cloning when

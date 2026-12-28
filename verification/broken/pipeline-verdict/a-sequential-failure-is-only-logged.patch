@@ -1,0 +1,14 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1399,8 +1399,7 @@
+                 if let Some(violation) =
+                     settle_failure(entry, &failure, can_block, phase_label, errors)
+                 {
+-                    decisions.record(plugin_name, phase, action);
+-                    return Some(violation);
++                    drop(violation);
+                 }
+             }
+ 

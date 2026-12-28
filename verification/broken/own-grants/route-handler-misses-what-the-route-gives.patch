@@ -1,0 +1,13 @@
+Breaks: route_capabilities_hold_beside_route_settings
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -1103,7 +1103,7 @@
+         post_plugins
+     };
+     for name in half_plugins {
+-        if let Some(eff) = EffectivePlugin::resolve(&name, registry, &route.plugin_overrides) {
++        if let Some(eff) = EffectivePlugin::resolve(&name, registry, &Default::default()) {
+             for cap in eff.capabilities.as_slice() {
+                 caps.insert(cap.clone());
+             }

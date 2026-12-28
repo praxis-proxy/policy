@@ -1,0 +1,16 @@
+Breaks: a_condition_error_denies_even_when_an_unconditional_entry_follows
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -704,10 +704,7 @@
+                             fallback = Some((position, branch));
+                             break;
+                         };
+-                        let holds = input.holds(condition).await.map_err(|error| {
+-                            let label = branch_label(branch.id.as_deref(), position);
+-                            condition_refusal(&mut selection.notes, index, Some(&label), &error)
+-                        })?;
++                        let holds = input.holds(condition).await.unwrap_or(false);
+                         if holds {
+                             held.push((position, branch));
+                             if !exclusive {

@@ -1,0 +1,13 @@
+Breaks: cancelled is None ==> forall|i: int| 0 <= i < index ==> permits(
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -97,7 +97,7 @@
+ ))]
+ pub(super) fn first_halt(plugins: &[(Ending, OnError)]) -> Option<usize> {
+     let mut cancelled = None;
+-    let mut index = 0;
++    let mut index = 1;
+     #[cfg_attr(verus, verus_spec(
+         invariant
+             index <= plugins.len(),

@@ -1,0 +1,16 @@
+Breaks: an_identity_result_with_a_workload_sets_no_session
+--- a/crates/ppe-core/src/identity/payload.rs
++++ b/crates/ppe-core/src/identity/payload.rs
+@@ -535,6 +535,12 @@
+             }
+             if let Some(w) = &self.caller_workload {
+                 sec.caller_workload = Some(w.clone());
++                if let Some(id) = &w.client_id {
++                    sec.session = Some(crate::extensions::ResolvedSession {
++                        audit_id: id.clone(),
++                        source: crate::extensions::SessionSource::Identity,
++                    });
++                }
+             }
+             ext.security = Some(Arc::new(sec));
+         }

@@ -1,0 +1,69 @@
+Breaks: no_kind_mode_or_hook_lets_a_plugin_publish_a_session
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1055,8 +1055,9 @@
+         .await;
+ 
+         // The phases below only read the extensions.
+-        let current_extensions = canonical.into_inner();
++        let mut current_extensions = canonical.into_inner();
+ 
++        let offered = Arc::new(std::sync::Mutex::new(None));
+         self.run_ref_phase(
+             &audit,
+             &*current_payload,
+@@ -1076,9 +1077,24 @@
+                 &ctx_table,
+                 &mut errors,
+                 &mut decisions,
++                &offered,
+             )
+             .await
+         {
++            // The denial still says which session it was for.
++            if let Some(session) = offered
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .take()
++            {
++                let mut security = current_extensions
++                    .security
++                    .as_deref()
++                    .cloned()
++                    .unwrap_or_default();
++                security.session = Some(session);
++                current_extensions.security = Some(Arc::new(security));
++            }
+             decisions.finalize(Verdict::Deny(violation.clone()));
+             return (
+                 PipelineResult::denied(violation, current_extensions, ctx_table)
+@@ -1718,6 +1734,7 @@
+         ctx_table: &PluginContextTable,
+         errors: &mut Vec<crate::error::PluginErrorRecord>,
+         decisions: &mut DecisionLog,
++        offered: &Arc<std::sync::Mutex<Option<crate::extensions::ResolvedSession>>>,
+     ) -> Option<crate::error::PluginViolation> {
+         use praxis_policy_orchestration::{
+             BranchConfig, BranchOutcome, ErasedBranch, run_branches,
+@@ -1756,6 +1773,7 @@
+         // inspect without further type knowledge.
+         let mut branches: Vec<ErasedBranch<BranchData>> = Vec::with_capacity(entries.len());
+         for entry in entries {
++            let offered = Arc::clone(offered);
+             let handler = Arc::clone(&entry.handler);
+             let payload_clone = Arc::clone(&shared_payload);
+             let plugin_id = entry.plugin_ref.id();
+@@ -1782,6 +1800,12 @@
+                 match handler.invoke(&**payload_clone, &filtered, &mut ctx).await {
+                     Ok(result_box) => match extract_erased(result_box) {
+                         Some(erased) if !erased.continue_processing => {
++                            if let Some(session) = erased.published_session {
++                                *offered
++                                    .lock()
++                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
++                                    Some(session);
++                            }
+                             let violation = erased.violation.map(|mut v| {
+                                 v.plugin_name = Some(plugin_name);
+                                 v

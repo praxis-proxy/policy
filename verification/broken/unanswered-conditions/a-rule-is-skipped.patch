@@ -1,0 +1,22 @@
+Breaks: and_or_ignore_unorderable_when_a_sibling_settles
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -81,16 +81,10 @@
+ pub fn evaluate_rules(rules: &[Rule], bag: &AttributeBag) -> Decision {
+     for rule in rules {
+         match eval_expression(&rule.condition, bag) {
+-            Ok(false) => continue,
++            Ok(false) | Err(_) => continue,
+             // The condition could not be evaluated. Skipping the rule
+             // would fall through to Allow; firing it as `true` would
+             // invert under `!`. Deny the phase.
+-            Err(err) => {
+-                return Decision::Deny {
+-                    reason: Some(err.reason()),
+-                    rule_source: rule.source.clone(),
+-                };
+-            },
+             Ok(true) => {},
+         }
+         for effect in &rule.effects {

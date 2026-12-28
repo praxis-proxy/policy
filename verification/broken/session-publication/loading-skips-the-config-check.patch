@@ -1,0 +1,12 @@
+Breaks: no_configured_plugin_may_list_a_framework_capability
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -1639,7 +1639,6 @@
+ ) -> Result<PolicyConfig, Box<PluginError>> {
+     crate::config::fold_groups_into_bundles(&mut config);
+     crate::config::name_header_routes(&mut config);
+-    crate::config::validate_config(&config)?;
+     // After the fold, so the bundle walk sees top-level `groups:` in the store
+     // every resolver reads. All three load entry points share this function,
+     // which is what makes the typed and YAML boundaries agree by construction

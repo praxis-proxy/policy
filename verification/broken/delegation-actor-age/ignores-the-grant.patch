@@ -1,0 +1,13 @@
+Breaks: !grants.append_delegation ==> final(current).delegation == old(current).delegation
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -335,7 +335,7 @@
+     if grants.write_candidate_constraint {
+         current.candidate_constraint = owned.candidate_constraint.map(Arc::new);
+     }
+-    if grants.append_delegation {
++    if grants.append_delegation || grants.write_headers {
+         current.delegation = merge_delegation(current.delegation.take(), owned.delegation);
+     }
+ 

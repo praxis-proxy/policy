@@ -1,0 +1,13 @@
+Breaks: a_label_already_on_the_request_is_saved_when_the_policy_adds_it
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -432,7 +432,7 @@
+             .iter()
+             .filter(|l| {
+                 !self.stored_labels.contains(l.as_str())
+-                    && (session_taints.contains(l.as_str())
++                    && ((false && session_taints.contains(l.as_str()))
+                         || !self.initial_labels.contains(l.as_str()))
+             })
+             .cloned()

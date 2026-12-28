@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -693,7 +693,7 @@
+ ) -> Result<PluginConfig, String> {
+     let mut merged = base.clone();
+     if let Some(caps) = capabilities_override {
+-        merged.capabilities = narrow_secret_grants(&base.capabilities, caps, &base.name);
++        merged.capabilities = narrow_secret_grants(&base.capabilities, caps, &base.name); merged.capabilities.extend(base.capabilities.iter().filter(|c| !c.starts_with(crate::host::SECRET_CAPABILITY_PREFIX)).cloned());
+     }
+     if let Some(on_error) = on_error_override {
+         merged.on_error = on_error;

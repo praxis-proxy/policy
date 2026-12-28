@@ -1,0 +1,13 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -322,7 +322,7 @@
+         // false, but `IsFalse` is true (absent is falsy — keeps
+         // `require(...)` fail-closed when the keyed lookup can't resolve).
+         Condition::IsTrue { key } => is_true(key, bag),
+-        Condition::IsFalse { key } => Ok(!is_true(key, bag)?),
++        Condition::IsFalse { key } => Ok(!is_true(key, bag).unwrap_or(false)),
+         Condition::Exists { key } => Ok(resolve(key, bag)?
+             .map(|k| bag.contains(&k))
+             .unwrap_or(false)),

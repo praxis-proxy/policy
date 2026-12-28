@@ -1,0 +1,15 @@
+Breaks: a_value_that_cannot_be_looked_up_in_a_path_denies_the_request
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -349,9 +349,7 @@
+             if self.is_ambiguous(inner) {
+                 return Some(Err(NotAPathSegment(inner)));
+             }
+-            let Some(segment) = path_segment(self.get(inner)?) else {
+-                return Some(Err(NotAPathSegment(inner)));
+-            };
++            let segment = path_segment(self.get(inner)?)?;
+             out.push('.');
+             let start = out.len();
+             out.push_str(&segment);

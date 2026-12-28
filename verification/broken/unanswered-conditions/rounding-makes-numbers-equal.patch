@@ -1,0 +1,13 @@
+Breaks: numbers_that_rounding_made_equal_are_not_compared
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -552,7 +552,7 @@
+ )]
+ fn may_be_equal_by_rounding(attr: &AttributeValue, lit: &Literal) -> bool {
+     match (attr, lit) {
+-        (AttributeValue::Float(a), Literal::Float(b)) => may_have_rounded_together(*a, *b),
++        (AttributeValue::Float(_), Literal::Float(_)) => false,
+         (AttributeValue::Int(a), Literal::Float(b)) => may_have_rounded_together(*a as f64, *b),
+         (AttributeValue::Float(a), Literal::Int(b)) => may_have_rounded_together(*a, *b as f64),
+         _ => false,

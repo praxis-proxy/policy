@@ -1,0 +1,16 @@
+Breaks: elicit_scope_without_an_answer_waits_for_the_approval
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1584,6 +1584,11 @@
+     };
+ 
+     // Status check — non-blocking read of the channel's current state.
++    if let Some(Ok(expr)) = step.scope.as_deref().map(crate::parser::parse_predicate)
++        && let Err(err) = eval_expression(&expr, bag)
++    {
++        return reject(err.reason(), elicitation_codes::SCOPE_NOT_SATISFIED);
++    }
+     let status = match elicitations.check(step, &id, &resolved_from).await {
+         Ok(s) => s,
+         Err(e) => return invocation_failure("check", e),

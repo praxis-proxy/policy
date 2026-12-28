@@ -1,0 +1,22 @@
+Breaks: listing: `WriteToken` is made or used
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -369,6 +369,17 @@
+         }
+     }
+ 
++    /// A copy for a host, which carries every token.
++    #[must_use]
++    pub fn host_copy(&self) -> OwnedExtensions {
++        OwnedExtensions {
++            http_write_token: Some(WriteToken::new()),
++            labels_write_token: Some(WriteToken::new()),
++            delegation_write_token: Some(WriteToken::new()),
++            ..self.cow_copy()
++        }
++    }
++
+     /// Validate that immutable slots were not tampered with.
+     ///
+     /// A slot that is `None` in modified (because capability filtering

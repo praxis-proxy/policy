@@ -1,0 +1,11 @@
+Breaks: a_host_session_is_cleared_on_every_hook_in_both_dispatch_modes
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -417,6 +417,7 @@
+     pub(crate) fn without_session(mut self) -> Self {
+         if let Some(security) = self.security.as_ref()
+             && security.session.is_some()
++            && security.subject.is_none()
+         {
+             let mut security = (**security).clone();
+             security.session = None;

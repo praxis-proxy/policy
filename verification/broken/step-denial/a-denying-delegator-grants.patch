@@ -1,0 +1,13 @@
+Breaks: delegate_step_default_on_error_denies_route
+
+--- a/crates/ppe-apl-runtime/src/delegation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/delegation_invoker.rs
+@@ -264,7 +264,7 @@
+                     rule_source: step.source.clone(),
+                 },
+             };
+-            return Ok(DelegationOutcome::deny(decision));
++            let _ = decision; return Ok(DelegationOutcome { granted_audience: Some(step.plugin_name.clone()), ..DelegationOutcome::deny(Decision::Allow) });
+         }
+ 
+         // Pull the resolved DelegationPayload and apply to shared

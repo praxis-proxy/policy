@@ -1,0 +1,12 @@
+Breaks: a_request_goes_on_only_once_its_approval_is_granted
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -902,7 +902,6 @@
+             // via the protocol error code the host maps to the wire
+             // (JSON-RPC `-32120`). Left undecorated by `denyWith` — it is a
+             // retry signal, not a denial.
+-            continue_processing = false;
+             violation = Some(pending_violation(p));
+         }
+ 

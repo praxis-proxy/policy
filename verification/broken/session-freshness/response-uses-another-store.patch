@@ -1,0 +1,13 @@
+Breaks: a_response_belongs_to_the_session_of_its_request
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1644,7 +1644,7 @@
+                     route_arc,
+                     &plugin_registry,
+                     &self.dispatch_cache,
+-                    &session_store,
++                    &self.session_store,
+                     &self.engine,
+                     Some(Arc::clone(&pdp_router_arc)),
+                     &self.base_capabilities,

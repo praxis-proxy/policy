@@ -1,0 +1,13 @@
+Breaks: an_approver_registered_after_the_load_is_not_asked_if_its_answer_can_be_dropped
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -135,7 +135,7 @@
+         // The load checks this too, but an application can register the plugin
+         // after it.
+         let mode = entry.plugin_ref.trusted_config().mode;
+-        if can_drop_the_answer(mode) {
++        if op != "dispatch" && can_drop_the_answer(mode) {
+             return Err(ElicitationError::Rejected {
+                 code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                 reason: format!(

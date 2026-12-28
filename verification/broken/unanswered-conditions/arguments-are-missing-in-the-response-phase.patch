@@ -1,0 +1,19 @@
+Breaks: a_list_that_contains_cannot_search_denies_the_request
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -626,7 +626,13 @@
+         // only one of them, and keys past the limit could take all memory, so
+         // the phase fails closed instead.
+         // The colliding key is caller-chosen, so it is not logged.
+-        let flattened = extract_args(&route_payload.args, &mut bag)
++        let no_args = Value::Null;
++        let args = if matches!(self.phase, Phase::Pre) {
++            &route_payload.args
++        } else {
++            &no_args
++        };
++        let flattened = extract_args(args, &mut bag)
+             .map_err(|e| match e {
+                 FlattenError::KeysTooLong => (ARGS_KEYS_TOO_LONG_CODE, KEYS_TOO_LONG),
+                 _ => (ARGS_AMBIGUOUS_KEY_CODE, KEYS_COLLIDE),

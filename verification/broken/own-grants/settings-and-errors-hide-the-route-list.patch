@@ -1,0 +1,14 @@
+Breaks: route_capabilities_hold_beside_route_settings
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6449,6 +6449,9 @@
+         if base_entries.is_empty() {
+             return Vec::new();
+         }
++
++        let capabilities_override = capabilities_override
++            .filter(|_| on_error_override.is_none() || config_override.is_none());
+ 
+         // No overrides at all — caller can use base entries unchanged.
+         if config_override.is_none()

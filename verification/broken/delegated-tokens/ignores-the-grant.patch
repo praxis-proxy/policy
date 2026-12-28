@@ -1,0 +1,13 @@
+Breaks: !may_add ==> delegated(merged) == delegated(canonical)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -594,7 +594,7 @@
+     }
+ 
+     let mut merged = copy_or_default(canonical);
+-    if may_add {
++    if may_add || owned.delegation_unmet {
+         add_missing_tokens(&mut merged.delegated_tokens, &owned.delegated_tokens);
+     }
+     merged.delegation_unmet = merged.delegation_unmet || owned.delegation_unmet;

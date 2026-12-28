@@ -1,0 +1,13 @@
+Breaks: out matches Err(reason) ==> is_true_of(reason, *call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -146,7 +146,7 @@
+     } else if sent.tool != call.tool {
+         Err(Rejection::Tool)
+     } else if sent.arguments != call.arguments {
+-        Err(Rejection::Arguments)
++        Err(Rejection::Tool)
+     } else if sent.backend != call.backend {
+         Err(Rejection::Backend)
+     } else if !same_text(&sent.credential, &call.credential) {

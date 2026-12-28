@@ -1,0 +1,13 @@
+Breaks: an_approval_plugin_whose_mode_can_drop_its_answer_is_rejected
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -209,7 +209,7 @@
+ /// request go on. A plugin that is turned off is never asked, so it has no
+ /// answer to lose.
+ pub(crate) fn can_drop_the_answer(mode: PluginMode) -> bool {
+-    !matches!(mode, PluginMode::Sequential | PluginMode::Disabled)
++    !mode.can_modify() && mode != PluginMode::Disabled
+ }
+ 
+ /// A plugin failure with no code. On a check or validate it denies as

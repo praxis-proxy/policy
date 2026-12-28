@@ -1,0 +1,18 @@
+Breaks: a_route_dropping_a_required_secret_denies
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -463,10 +463,9 @@
+         invocation: PluginInvocation<'_>,
+         location: Option<FieldLocation<'_>>,
+     ) -> Result<PluginOutcome, PluginError> {
+-        let resolved = self
+-            .plan
+-            .get(plugin_name)
+-            .ok_or_else(|| PluginError::NotFound(plugin_name.to_owned()))?;
++        let Some(resolved) = self.plan.get(plugin_name) else {
++            return Ok(PluginOutcome::allow());
++        };
+ 
+         // Snapshot extensions to read entity_type — the dispatcher
+         // needs it for hook routing. Dropped immediately so we don't

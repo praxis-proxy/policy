@@ -1,0 +1,21 @@
+Breaks: a_host_session_is_cleared_on_every_hook_in_both_dispatch_modes
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4276,7 +4276,16 @@
+     ) -> (PipelineResult, BackgroundTasks) {
+         // `security.session` is what this engine resolved, never a caller's
+         // claim, so a value passed in does not survive entry.
+-        let extensions = extensions.without_session();
++        let extensions = if snapshot
++            .policy_config
++            .as_ref()
++            .is_some_and(|config| config.dispatch_mode().is_policy())
++        {
++            // The route's policy handler publishes its own.
++            extensions
++        } else {
++            extensions.without_session()
++        };
+         let mut context_table =
+             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
+         // Gated on the snapshot, not left to the revocation dispatch to find

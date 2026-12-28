@@ -1,0 +1,12 @@
+Breaks: a_decision_point_condition_error_denies_rather_than_being_skipped
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -233,6 +233,7 @@
+                     &StructuredInput::default(),
+                 )
+                 .await
++                .or(Ok::<bool, praxis_policy_apl_core::PdpError>(false))
+                 .map_err(|_may_quote_credentials| {
+                     // A decision point's error can quote the request,
+                     // credentials included: CEL prints an operator's operands.

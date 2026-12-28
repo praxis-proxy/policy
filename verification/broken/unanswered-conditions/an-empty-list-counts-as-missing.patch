@@ -1,0 +1,15 @@
+Breaks: whatever_a_message_holds_is_present
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -202,7 +202,9 @@
+                 // could hide a number behind it.
+                 bag.set_rounded_list(prefix, set);
+             } else if ok {
+-                bag.set(prefix, set);
++                if !set.is_empty() {
++                    bag.set(prefix, set);
++                }
+             } else if let Some(seen) = payload {
+                 bag.set(prefix, AttributeValue::NonScalar);
+                 seen.lists.push(prefix.to_owned());

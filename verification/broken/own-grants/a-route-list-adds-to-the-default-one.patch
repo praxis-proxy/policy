@@ -1,0 +1,24 @@
+Breaks: route_capabilities_hold_beside_route_settings
+
+--- a/crates/ppe-apl-core/src/rules.rs
++++ b/crates/ppe-apl-core/src/rules.rs
+@@ -810,7 +810,18 @@
+ 
+         // plugin_overrides: HashMap::extend overwrites on key collision,
+         // which is exactly the more_specific-wins semantic.
+-        self.plugin_overrides.extend(more_specific.plugin_overrides);
++        for (name, mut narrower) in more_specific.plugin_overrides {
++            if let (Some(listed), Some(wider)) = (
++                narrower.capabilities.as_mut(),
++                self.plugin_overrides
++                    .get(&name)
++                    .and_then(|wider| wider.capabilities.as_ref()),
++            ) {
++                // A layer adds to the one above it.
++                listed.extend(wider.iter().cloned());
++            }
++            self.plugin_overrides.insert(name, narrower);
++        }
+ 
+         // response: deliberately NOT layered. A custom denial response is
+         // scope-local — the entity-less HTTP handler carries the `global`

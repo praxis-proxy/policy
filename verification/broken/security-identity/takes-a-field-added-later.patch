@@ -1,0 +1,35 @@
+Breaks: same_identity(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/security.rs
++++ b/crates/ppe-core/src/extensions/security.rs
+@@ -424,6 +424,10 @@
+ /// `client.*` / `caller_workload.*` / `this_workload.*` bag namespaces.
+ #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+ pub struct SecurityExtension {
++    /// A new field that no rule names.
++    #[serde(skip)]
++    pub added_later: Option<String>,
++
+     /// Security labels (monotonic — add-only via `MonotonicSet`).
+     /// No `remove()` method — enforced at compile time.
+     #[serde(default)]
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -496,6 +496,7 @@
+ ) -> SecurityExtension {
+     let mut filtered = SecurityExtension {
+         // Unrestricted — always included
++        added_later: security.added_later.clone(),
+         objects: security.objects.clone(),
+         data: security.data.clone(),
+         classification: security.classification.clone(),
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -769,6 +769,7 @@
+     };
+ 
+     let mut merged = copy_or_default(canonical);
++    merged.added_later = owned.added_later;
+ 
+     #[cfg(verus)]
+     proof! {

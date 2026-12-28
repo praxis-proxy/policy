@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -3660,7 +3660,7 @@
+             Arc::new(TypedHandlerAdapter::<H, P>::new(Arc::clone(&plugin)));
+         self.try_mutate_runtime(|snap| {
+             Arc::make_mut(&mut snap.registry)
+-                .register_for_names::<H>(plugin, config, handler, names)
++                .register_for_names::<H>(plugin.clone(), { let _ = config; plugin.config().clone() }, handler, names)
+                 .map_err(|msg| Box::new(PluginError::Config { message: msg }))?;
+             reattach_audit_handlers(snap);
+             Ok::<(), Box<PluginError>>(())

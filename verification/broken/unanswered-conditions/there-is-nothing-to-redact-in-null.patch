@@ -1,0 +1,12 @@
+Breaks: a_redact_without_an_answer_denies_for_a_field_of_any_type
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2340,6 +2340,7 @@
+             Stage::Redact { condition } => {
+                 let should_redact = match condition {
+                     None => true,
++                    Some(_) if current.is_null() => false,
+                     Some(expr) => match eval_expression(expr, bag) {
+                         Ok(b) => b,
+                         Err(err) => {

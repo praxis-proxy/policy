@@ -1,0 +1,29 @@
+Breaks: listing: `WriteToken` is given a second name
+
+--- a/crates/ppe-core/src/extensions/guarded.rs
++++ b/crates/ppe-core/src/extensions/guarded.rs
+@@ -70,6 +70,9 @@
+     _private: (),
+ }
+ 
++/// The token for headers.
++pub type HeaderToken = WriteToken;
++
+ impl WriteToken {
+     /// Only callable by the framework (pub(crate)).
+     /// Plugin crates cannot construct this.
+--- a/crates/ppe-core/src/extensions/http.rs
++++ b/crates/ppe-core/src/extensions/http.rs
+@@ -212,6 +212,12 @@
+ }
+ 
+ impl HttpExtension {
++    /// A token to change these headers.
++    #[must_use]
++    pub fn token(&self) -> super::guarded::HeaderToken {
++        super::guarded::HeaderToken::new()
++    }
++
+     fn view(&self) -> HttpView<'_> {
+         HttpView {
+             request_headers: self.redacted_request_headers(),

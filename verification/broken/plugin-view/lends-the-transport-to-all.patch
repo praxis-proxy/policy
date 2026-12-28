@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -354,7 +354,7 @@
+     // that would send an operator to the wrong place. That distinction
+     // is the whole reason this is a `ServiceSlot` and not an `Option`.
+     if extensions.http_transport.is_available() {
+-        filtered.http_transport = if capabilities.contains(&cap_str(Capability::PerformHttp)) {
++        filtered.http_transport = if !capabilities.is_empty() {
+             extensions.http_transport.rebuilt()
+         } else {
+             extensions.http_transport.withheld_rebuilt()

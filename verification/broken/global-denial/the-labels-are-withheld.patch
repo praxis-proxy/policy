@@ -1,0 +1,12 @@
+Breaks: a_policy_reads_every_identity_attribute_without_a_plugin
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -618,7 +618,6 @@
+         "read_claims",
+         "read_client",
+         "read_workload",
+-        "read_labels",
+         "read_delegation",
+         "read_agent",
+     ]

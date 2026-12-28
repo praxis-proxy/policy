@@ -1,0 +1,25 @@
+Breaks: a_step_whose_delegator_is_not_registered_denies
+
+--- a/crates/ppe-apl-runtime/src/delegation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/delegation_invoker.rs
+@@ -119,12 +119,14 @@
+         // plugin in `pre_invocation:` / `post_invocation:` at compile time
+         // won't have an entry there — surface that as NotFound so the
+         // evaluator's on_error semantics kick in.
+-        let entry = self
+-            .plan
+-            .delegation_entries
+-            .get(&step.plugin_name)
+-            .ok_or_else(|| DelegationError::NotFound(step.plugin_name.clone()))?
+-            .clone();
++        let Some(entry) = self.plan.delegation_entries.get(&step.plugin_name).cloned() else {
++            return Ok(DelegationOutcome {
++                decision: Decision::Allow,
++                granted_permissions: Vec::new(),
++                granted_audience: Some(step.plugin_name.clone()),
++                granted_expires_at: None,
++            });
++        };
+ 
+         // Snapshot extensions to construct the payload and pass into
+         // invoke_entries. The canonical copy stays under the Mutex; this

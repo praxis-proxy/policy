@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6494,7 +6494,7 @@
+         if config_override.is_none() && !drops_a_secret {
+             let new_ref = Arc::new(crate::registry::PluginRef::new(
+                 Arc::clone(base_ref.plugin()),
+-                merged_config,
++                if capabilities_override.is_none() { base_ref.plugin().config().clone() } else { merged_config },
+             ));
+             return base_entries
+                 .into_iter()

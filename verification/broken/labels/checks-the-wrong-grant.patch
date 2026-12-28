@@ -1,0 +1,13 @@
+Breaks: result is Ok && grants.read_labels
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -231,7 +231,7 @@
+         return Err(Rejection::ImmutableSlot);
+     }
+ 
+-    if grants.read_labels && removes_label(current, returned) {
++    if grants.append_labels && removes_label(current, returned) {
+         return Err(Rejection::LabelRemoved);
+     }
+ 

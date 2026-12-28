@@ -1,0 +1,16 @@
+Breaks: returned_extensions_never_publish_a_session
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -768,7 +768,11 @@
+         return canonical;
+     };
+ 
++    let is_new = canonical.is_none();
+     let mut merged = copy_or_default(canonical);
++    if is_new {
++        merged.session = owned.session.clone();
++    }
+ 
+     #[cfg(verus)]
+     proof! {

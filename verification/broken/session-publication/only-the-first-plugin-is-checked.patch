@@ -1,0 +1,13 @@
+Breaks: no_configured_plugin_may_list_a_framework_capability
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -2918,7 +2918,7 @@
+ /// The framework grants these to the handlers it registers; a plugin entry that
+ /// names one would hand it to the APL handler for every route that runs the plugin.
+ fn reject_framework_capabilities(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+-    for plugin in &config.plugins {
++    for plugin in config.plugins.iter().take(1) {
+         let mut reserved: Vec<&String> = plugin
+             .capabilities
+             .iter()

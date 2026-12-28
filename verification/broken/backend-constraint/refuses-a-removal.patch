@@ -1,0 +1,14 @@
+Breaks: result is Err ==> may_refuse(
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -286,6 +286,9 @@
+     returned: &OwnedExtensions,
+     grants: Grants,
+ ) -> Result<(), Rejection> {
++    if returned.candidate_constraint.is_none() && current.candidate_constraint.is_some() {
++        return Err(Rejection::CandidateConstraint);
++    }
+     #[cfg(verus)]
+     proof! {
+         trusted::candidate_constraints_compare_by_value();

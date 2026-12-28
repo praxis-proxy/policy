@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -524,7 +524,7 @@
+     // capability of its own. It travels with subject access, since it names
+     // the subject's session, or with labels access, since it is the session
+     // those labels accumulate in.
+-    if read_labels || has_any_subject_capability(capabilities) {
++    if has_any_subject_capability(capabilities) {
+         filtered.session = security.session.clone();
+     }
+ 

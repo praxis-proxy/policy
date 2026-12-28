@@ -1,0 +1,12 @@
+Breaks: same_ungranted_slots(
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -489,6 +489,7 @@
+     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
+         let grants = update::granted_by_tokens(&owned);
+         update::merge(self, owned, grants);
++        self.meta = None;
+     }
+ }
+ 

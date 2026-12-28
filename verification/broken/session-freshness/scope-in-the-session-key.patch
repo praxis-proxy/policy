@@ -1,0 +1,13 @@
+Breaks: a_scope_does_not_split_a_session
+
+--- a/crates/ppe-apl-runtime/src/session_resolver.rs
++++ b/crates/ppe-apl-runtime/src/session_resolver.rs
+@@ -216,7 +216,7 @@
+         // returning None. Important for demos where the gateway
+         // hasn't yet attested its own `this_workload` identity.
+         let (actor, aud) = workload_ids(ext);
+-        let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud])?;
++        let key = session_key(SessionSource::Identity, &[Some(sub), actor, aud, ext.meta.as_deref().and_then(|m| m.scope.as_deref())])?;
+         return Ok(Some((key, SessionSource::Identity)));
+     }
+ 

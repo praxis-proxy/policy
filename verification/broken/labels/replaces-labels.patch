@@ -1,0 +1,13 @@
+Breaks: labels(merged) == labels(canonical).union(returned_labels(owned))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -768,7 +768,7 @@
+         return canonical;
+     };
+ 
+-    let mut merged = copy_or_default(canonical);
++    let mut merged = SecurityExtension::default();
+ 
+     #[cfg(verus)]
+     proof! {

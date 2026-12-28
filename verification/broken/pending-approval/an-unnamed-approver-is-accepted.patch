@@ -1,0 +1,13 @@
+Breaks: a_retry_without_a_live_or_reported_approver_denies
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1534,7 +1534,7 @@
+             // this request selects. A retry may carry an id dispatched for
+             // a request whose `from` selected someone else.
+             let approver = validation.approver.or(dispatched_approver);
+-            if approver.as_deref() != Some(resolved_from.as_str()) {
++            if approver.is_some_and(|approver| approver != resolved_from) {
+                 return reject(
+                     "elicitation approver is not the one this request selects".to_owned(),
+                     elicitation_codes::APPROVER_MISMATCH,

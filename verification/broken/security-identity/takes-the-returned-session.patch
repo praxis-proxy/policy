@@ -1,0 +1,12 @@
+Breaks: same_identity(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -672,6 +672,7 @@
+     for label in additions {
+         merged.labels.insert(label.clone());
+     }
++    merged.session = owned.session;
+     #[cfg(verus)]
+     proof! {
+         assert(merged.labels@ =~= start.union(owned.labels@));

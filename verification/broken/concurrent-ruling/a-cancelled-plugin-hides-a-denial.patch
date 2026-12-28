@@ -1,0 +1,13 @@
+Breaks: halting is Some && plugins[halting->0 as int].0 is Cancelled ==>
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -113,7 +113,7 @@
+             return Some(index);
+         }
+         if cancelled.is_none() && matches!(ending, Ending::Cancelled) {
+-            cancelled = Some(index);
++            return Some(index);
+         }
+         index += 1;
+     }

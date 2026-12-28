@@ -1,0 +1,23 @@
+Breaks: same_request_line(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/http.rs
++++ b/crates/ppe-core/src/extensions/http.rs
+@@ -25,6 +25,8 @@
+ #[cfg_attr(verus, vstd::prelude::verus_verify(external_derive))]
+ pub struct SecretHeaderProvenance {
+     pub(crate) markers: HashMap<String, String>,
++    /// A new field that no rule names.
++    pub(crate) added_later: bool,
+ }
+ 
+ /// The trusted client address a host supplies, normalized on construction.
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -642,6 +642,7 @@
+     // the returned headers stand on their own.
+     let mut merged = copy_or_default(canonical);
+     merged.request_headers = merge_request_headers(&merged, owned.request_headers);
++    merged.secret_headers.added_later = owned.secret_headers.added_later;
+     merged.response_headers = owned.response_headers;
+     Some(Arc::new(merged))
+ }

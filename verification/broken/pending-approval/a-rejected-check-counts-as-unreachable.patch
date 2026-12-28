@@ -1,0 +1,17 @@
+Breaks: a_failed_check_is_rejected_unless_the_channel_was_not_reached
+
+--- a/crates/ppe-core/src/elicitation/mod.rs
++++ b/crates/ppe-core/src/elicitation/mod.rs
+@@ -35,9 +35,11 @@
+ /// Violation codes for a channel that could not be reached. On a check or
+ /// validate these are the only failures that follow the step's `on_error`;
+ /// any other violation denies, because the approval was not shown to hold.
+-pub const CHANNEL_FAILURE_CODES: [&str; 4] = [
++pub const CHANNEL_FAILURE_CODES: [&str; 6] = [
+     "elicitation.no_transport",
+     "elicitation.egress_denied",
+     "elicitation.op_timeout",
+     "elicitation.op_unreachable",
++    "elicitation.op_rejected",
++    "elicitation.bad_response",
+ ];

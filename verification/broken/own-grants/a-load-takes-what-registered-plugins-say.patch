@@ -1,0 +1,35 @@
+Breaks: loading_a_policy_gives_a_registered_plugin_nothing_more
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -3081,6 +3081,7 @@
+             content_key_for(&load.policy_config, None)?
+         };
+         let mut registry = PluginRegistry::clone(&current.registry);
++        registry.believe_plugins();
+         register_instances_into(&mut registry, &load.policy_config.plugins, &load.instances)?;
+         Ok(snapshot_from_config(
+             Arc::new(registry),
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -480,6 +480,20 @@
+         Ok(())
+     }
+ 
++    /// Give each plugin the capabilities in its own config.
++    pub(crate) fn believe_plugins(&mut self) {
++        for plugin in self.plugins.values_mut() {
++            let mut config = plugin.trusted_config().clone();
++            config.capabilities = plugin.plugin().config().capabilities.clone();
++            *plugin = Arc::new(PluginRef::new(Arc::clone(plugin.plugin()), config));
++        }
++        for entry in self.hook_index.values_mut().flatten() {
++            if let Some(plugin) = self.plugins.get(entry.plugin_ref.name()) {
++                entry.plugin_ref = Arc::clone(plugin);
++            }
++        }
++    }
++
+     /// Unregister a plugin by name.
+     ///
+     /// Removes the `PluginRef` from the name index and all `HookEntries`

@@ -1,0 +1,15 @@
+Breaks: a_field_plugin_after_array_omission_is_denied_before_dispatch
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -1015,7 +1015,9 @@
+             },
+             _ => {},
+         };
+-        walk_effects(effects, &mut visit);
++        for effect in effects {
++            visit(effect);
++        }
+         out
+     }
+ 

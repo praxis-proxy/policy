@@ -1,0 +1,21 @@
+Breaks: a_presented_id_that_does_not_hold_halts_despite_on_error_continue
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1424,6 +1424,7 @@
+     // A retry resolves `from` too: the presented approval must come from
+     // the approver this request selects, and without one it cannot.
+     let presented = bag.get_string(bk::ID).map(str::to_owned);
++    let first = presented.is_none();
+     let resolved_from = match bag.get_string(&step.from) {
+         Some(v) => v.to_owned(),
+         None if looks_like_attribute_ref(&step.from) => {
+@@ -1545,7 +1546,7 @@
+             // args. Kept in APL because the channel (Keycloak CIBA) can't
+             // bind args — no RFC 9396 RAR. Any outcome but `true` leaves
+             // the call uncovered.
+-            if let Some(scope_src) = &step.scope {
++            if let Some(scope_src) = step.scope.as_ref().filter(|_| first) {
+                 let unmet = match crate::parser::parse_predicate(scope_src) {
+                     Ok(expr) => match eval_expression(&expr, bag) {
+                         Ok(true) => None,

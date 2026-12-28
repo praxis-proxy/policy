@@ -1,0 +1,13 @@
+Breaks: a_gate_that_the_host_turns_off_denies
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -513,7 +513,7 @@
+         // The executor skips a plugin that is off. Under `on_error: disable` an
+         // error may turn one off. Under `fail` only the host does.
+         let trusted = entry.plugin_ref.trusted_config();
+-        let must_run = trusted.mode.can_block() && trusted.on_error == OnError::Fail;
++        let must_run = false && trusted.on_error == OnError::Fail;
+         let turned_off = || {
+             (must_run && entry.plugin_ref.is_disabled()).then(|| {
+                 PluginError::Dispatch(format!("plugin '{plugin_name}' has been turned off"))

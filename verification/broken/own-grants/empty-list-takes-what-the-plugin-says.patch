@@ -1,0 +1,18 @@
+Breaks: a_plugin_listed_with_no_capabilities_holds_none
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -399,6 +399,14 @@
+         config: PluginConfig,
+         handlers: Vec<(&str, Arc<dyn AnyHookHandler>)>,
+     ) -> Result<(), String> {
++        let config = if config.capabilities.is_empty() {
++            PluginConfig {
++                capabilities: plugin.config().capabilities.clone(),
++                ..config
++            }
++        } else {
++            config
++        };
+         let name = config.name.clone();
+ 
+         if self.plugins.contains_key(&name) {

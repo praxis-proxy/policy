@@ -1,0 +1,17 @@
+Breaks: elicit_scope_without_an_answer_denies_even_when_approved
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1524,11 +1524,10 @@
+             if let Some(scope_src) = &step.scope {
+                 let unmet = match crate::parser::parse_predicate(scope_src) {
+                     Ok(expr) => match eval_expression(&expr, bag) {
+-                        Ok(true) => None,
++                        Ok(true) | Err(_) => None,
+                         Ok(false) => {
+                             Some(format!("elicitation scope not satisfied: `{scope_src}`"))
+                         },
+-                        Err(err) => Some(err.reason()),
+                     },
+                     Err(e) => Some(format!(
+                         "elicitation scope `{scope_src}` failed to parse: {e}"
