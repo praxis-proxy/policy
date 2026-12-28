@@ -199,6 +199,11 @@ happens when a dotted name reaches beneath a list that holds objects or lists, a
 `{"o": [{"id": "a"}], "o.id": "b"}`, because a rule on `args.o.id` would not see the
 `id` in the list.
 
+Each key repeats the names of all objects around its field, so many fields deep inside
+objects with long names make many long keys. If all keys of `args` together take more
+than 16 MiB, the route denies the call with `args.keys_too_long`. For `result`, it denies
+the response with `result.keys_too_long`.
+
 A field rule under `args:` or `result:`, and a field op in a `do:` body,
 resolve their path through nested objects, so `user.ssn` does not find
 `{"user.ssn": "123"}`. Rather than skip a value a predicate reads at that path,

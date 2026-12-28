@@ -59,6 +59,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Breaking: `contains`, `in` and `not in` find numbers and Booleans**, and
   count `5.0` in a list as `5`. A policy that uses `contains` with a fraction no
   longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: the attribute keys of a payload have a limit.** If those of `args` or
+  `result` take more than 16 MiB together, the call or response is denied with
+  `args.keys_too_long` or `result.keys_too_long`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: approval plugins need `mode: sequential`.** The other modes can
   drop the answer. An approval plugin that an error has turned off, whose copy for
   a route cannot start, or that is not registered denies the calls that need it. ([#496](https://github.com/praxis-proxy/policy/pull/496))
@@ -77,8 +81,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
-  `HttpDirectoryConfig` has a new field `expires_at_field`, and
-  `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`. `initialize` and
+  `HttpDirectoryConfig` has a new field `expires_at_field`,
+  `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`, and `extract_args`
+  and `extract_result` return `FlattenError`. `initialize` and
   `reload_secrets` fail when a config visitor calls them during its load.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 

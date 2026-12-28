@@ -57,7 +57,7 @@ use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::registry::AnyHookHandler;
 
 use praxis_policy_apl_cmf::constants::{DETAIL_HTTP_BODY, DETAIL_HTTP_HEADERS, DETAIL_HTTP_STATUS};
-use praxis_policy_apl_cmf::{BagBuilder, extract_args, extract_result};
+use praxis_policy_apl_cmf::{BagBuilder, FlattenError, extract_args, extract_result};
 use praxis_policy_apl_core::AttributeTree;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::plugin_decl::PluginRegistry;
@@ -90,8 +90,17 @@ pub const ELICITATION_PENDING_CODE: i64 = -32120;
 /// Violation code when two argument fields flatten to one attribute key.
 pub(crate) const ARGS_AMBIGUOUS_KEY_CODE: &str = "args.ambiguous_key";
 
+/// Violation code when the attribute keys of the arguments are too long.
+pub(crate) const ARGS_KEYS_TOO_LONG_CODE: &str = "args.keys_too_long";
+
+/// Violation code when the attribute keys of the result are too long.
+pub(crate) const RESULT_KEYS_TOO_LONG_CODE: &str = "result.keys_too_long";
+
 /// Violation code when two result fields flatten to one attribute key.
 pub(crate) const RESULT_AMBIGUOUS_KEY_CODE: &str = "result.ambiguous_key";
+
+const KEYS_COLLIDE: &str = "payload fields collide on one attribute key";
+const KEYS_TOO_LONG: &str = "the attribute keys of the payload are too long";
 
 /// Header an agent echoes on retry to continue a suspended elicitation —
 /// its value is the `elicitation_id` from a prior `-32120`. The handler
@@ -614,22 +623,25 @@ impl AplRouteHandler {
         // result is `None` by construction.
         //
         // Two fields that flatten to one key would leave the bag holding
-        // only one of them, so the phase fails closed instead.
+        // only one of them, and keys past the limit could take all memory, so
+        // the phase fails closed instead.
         // The colliding key is caller-chosen, so it is not logged.
         let flattened = extract_args(&route_payload.args, &mut bag)
-            .map_err(|_collision| ARGS_AMBIGUOUS_KEY_CODE)
+            .map_err(|e| match e {
+                FlattenError::KeysTooLong => (ARGS_KEYS_TOO_LONG_CODE, KEYS_TOO_LONG),
+                _ => (ARGS_AMBIGUOUS_KEY_CODE, KEYS_COLLIDE),
+            })
             .and_then(|()| match (self.phase, route_payload.result.as_ref()) {
                 (Phase::Post, Some(result_value)) => extract_result(result_value, &mut bag)
-                    .map_err(|_collision| RESULT_AMBIGUOUS_KEY_CODE),
+                    .map_err(|e| match e {
+                        FlattenError::KeysTooLong => (RESULT_KEYS_TOO_LONG_CODE, KEYS_TOO_LONG),
+                        _ => (RESULT_AMBIGUOUS_KEY_CODE, KEYS_COLLIDE),
+                    }),
                 _ => Ok(()),
             });
-        if let Err(code) = flattened {
-            tracing::warn!(
-                route = %self.route.route_key,
-                code,
-                "payload fields collide in the attribute bag; failing closed"
-            );
-            let mut v = PluginViolation::new(code, "payload fields collide on one attribute key");
+        if let Err((code, reason)) = flattened {
+            tracing::warn!(route = %self.route.route_key, code, "{reason}; failing closed");
+            let mut v = PluginViolation::new(code, reason);
             decorate_denial_response(&mut v, self.route.response.as_ref());
             return Ok(Box::new(ErasedResultFields {
                 continue_processing: false,

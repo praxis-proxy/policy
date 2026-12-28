@@ -206,6 +206,13 @@ read the field named `o.id`, and a tool reads the one in the list. Such a call i
 denied with `args.ambiguous_key`, and such a response with `result.ambiguous_key`, as
 already happened when `o` was an object.
 
+### A payload with very long attribute keys is refused
+
+The keys of `args` may take 16 MiB together, and so may those of `result`. A call over
+the limit is denied with `args.keys_too_long`, and a response with
+`result.keys_too_long`. Only a payload with many fields deep inside objects with long
+names gets there.
+
 ### A value that cannot be looked up between `[` and `]` denies
 
 `data.accounts[args.id].blocked: deny` did not fire for `[5]`, `{"v": 5}` or `null`,

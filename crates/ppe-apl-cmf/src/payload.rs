@@ -45,17 +45,38 @@ pub struct AmbiguousKey {
     pub key: String,
 }
 
+/// Why an args or result payload cannot be read as attributes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FlattenError {
+    /// A policy could mistake two fields for one another.
+    #[error(transparent)]
+    AmbiguousKey(#[from] AmbiguousKey),
+    /// The attribute keys of all fields take more than [`MAX_KEY_BYTES`].
+    #[error("the attribute keys of the payload take more than {MAX_KEY_BYTES} bytes")]
+    KeysTooLong,
+}
+
+/// How long the attribute keys of one args or result payload may be together.
+///
+/// Each key repeats the names of all objects around its field. Without a limit,
+/// a small payload with long names and many fields deep inside could take
+/// gigabytes.
+pub const MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Flatten an args JSON value into bag keys. An object writes
 /// `args.<dotted>` children; a top-level scalar or scalar array writes
 /// the bare key `args`.
 ///
 /// # Errors
-/// Returns [`AmbiguousKey`] when two fields flatten to the same key, or one
-/// flattens to a key beneath a list that holds objects or lists. A dotted
-/// member name that collides with nothing is accepted.
+/// Returns [`FlattenError::AmbiguousKey`] when two fields flatten to the same
+/// key, or one flattens to a key beneath a list that holds objects or lists. A
+/// dotted member name that collides with nothing is accepted. Returns
+/// [`FlattenError::KeysTooLong`] when all keys together exceed
+/// [`MAX_KEY_BYTES`].
 ///
 /// ```
-/// use praxis_policy_apl_cmf::extract_args;
+/// use praxis_policy_apl_cmf::{AmbiguousKey, FlattenError, extract_args};
 /// use praxis_policy_apl_core::AttributeBag;
 /// use serde_json::json;
 ///
@@ -65,10 +86,11 @@ pub struct AmbiguousKey {
 ///
 /// let ambiguous = json!({"payment": {"amount": 1_000_000}, "payment.amount": 5});
 /// let error = extract_args(&ambiguous, &mut AttributeBag::new()).unwrap_err();
-/// assert_eq!(error.key, "args.payment.amount");
-/// # Ok::<(), praxis_policy_apl_cmf::AmbiguousKey>(())
+/// let key = "args.payment.amount".to_owned();
+/// assert_eq!(error, FlattenError::AmbiguousKey(AmbiguousKey { key }));
+/// # Ok::<(), FlattenError>(())
 /// ```
-pub fn extract_args(args: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
+pub fn extract_args(args: &Value, bag: &mut AttributeBag) -> Result<(), FlattenError> {
     // `walk` builds dotted paths itself; strip the trailing `.` from
     // the canonical prefix to match its signature.
     walk_payload(args, BAG_ARGS_PREFIX.trim_end_matches('.'), bag)
@@ -78,8 +100,8 @@ pub fn extract_args(args: &Value, bag: &mut AttributeBag) -> Result<(), Ambiguou
 /// [`extract_args`], under `result` / `result.<dotted>`.
 ///
 /// # Errors
-/// Returns [`AmbiguousKey`] as [`extract_args`] does.
-pub fn extract_result(result: &Value, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
+/// Returns [`FlattenError`] as [`extract_args`] does.
+pub fn extract_result(result: &Value, bag: &mut AttributeBag) -> Result<(), FlattenError> {
     walk_payload(result, BAG_RESULT_PREFIX.trim_end_matches('.'), bag)
 }
 
@@ -100,24 +122,27 @@ pub(crate) fn note_names(value: &Value, prefix: &str, bag: &mut AttributeBag) {
 }
 
 pub(crate) fn walk(value: &Value, prefix: &str, bag: &mut AttributeBag) {
-    // Only the args and result walk refuses collisions, so this one cannot fail.
+    // Only the args and result walk refuses anything, so this one cannot fail.
     let _ = walk_inner(value, prefix, bag, None);
 }
 
-/// What the args and result walk has seen that [`refuse_beneath_lists`] needs.
+/// What the args and result walk has seen, for [`refuse_beneath_lists`] and the
+/// limit on the keys.
 #[derive(Default)]
 struct Seen {
     /// Paths of the lists that hold objects or lists.
     lists: Vec<String>,
     /// Whether a member name holds a `.`. Without one, no key is beneath a list.
     dotted_name: bool,
+    /// How many bytes the keys take so far.
+    key_bytes: usize,
 }
 
-fn walk_payload(value: &Value, prefix: &str, bag: &mut AttributeBag) -> Result<(), AmbiguousKey> {
+fn walk_payload(value: &Value, prefix: &str, bag: &mut AttributeBag) -> Result<(), FlattenError> {
     let mut seen = Seen::default();
     walk_inner(value, prefix, bag, Some(&mut seen))?;
     note_names(value, prefix, bag);
-    refuse_beneath_lists(&seen, bag)
+    Ok(refuse_beneath_lists(&seen, bag)?)
 }
 
 /// Refuse a key beneath a list that holds objects or lists. The walk does not
@@ -144,18 +169,18 @@ fn refuse_beneath_lists(seen: &Seen, bag: &AttributeBag) -> Result<(), Ambiguous
 }
 
 /// Flatten `value` under `prefix`. `payload` is given for args and result, and
-/// selects their semantics: non-scalars are marked, and a key written twice is
-/// refused.
+/// selects their semantics: non-scalars are marked, a key written twice is
+/// refused, and all keys together have a limit.
 fn walk_inner(
     value: &Value,
     prefix: &str,
     bag: &mut AttributeBag,
     mut payload: Option<&mut Seen>,
-) -> Result<(), AmbiguousKey> {
+) -> Result<(), FlattenError> {
     if payload.is_some() && bag.get(prefix).is_some() {
-        return Err(AmbiguousKey {
+        return Err(FlattenError::AmbiguousKey(AmbiguousKey {
             key: prefix.to_owned(),
-        });
+        }));
     }
     match value {
         Value::Object(map) => {
@@ -165,6 +190,10 @@ fn walk_inner(
             for (key, sub) in map {
                 if let Some(seen) = payload.as_deref_mut() {
                     seen.dotted_name |= key.contains('.');
+                    seen.key_bytes += prefix.len() + 1 + key.len();
+                    if seen.key_bytes > MAX_KEY_BYTES {
+                        return Err(FlattenError::KeysTooLong);
+                    }
                 }
                 let dotted = if prefix.is_empty() {
                     key.clone()
@@ -311,9 +340,9 @@ mod tests {
             );
             assert_eq!(
                 result,
-                Err(AmbiguousKey {
+                Err(FlattenError::AmbiguousKey(AmbiguousKey {
                     key: key.to_owned()
-                }),
+                })),
                 "{args} must be refused"
             );
         }
@@ -323,9 +352,9 @@ mod tests {
         );
         assert_eq!(
             result,
-            Err(AmbiguousKey {
+            Err(FlattenError::AmbiguousKey(AmbiguousKey {
                 key: "result.a.b".to_owned()
-            }),
+            })),
             "a result collision must be refused"
         );
     }
@@ -347,16 +376,16 @@ mod tests {
             let args: Value = serde_json::from_str(args).unwrap();
             assert_eq!(
                 extract_args(&args, &mut AttributeBag::new()),
-                Err(AmbiguousKey {
+                Err(FlattenError::AmbiguousKey(AmbiguousKey {
                     key: key.to_owned()
-                }),
+                })),
                 "{args} must be refused"
             );
             assert_eq!(
                 extract_result(&args, &mut AttributeBag::new()),
-                Err(AmbiguousKey {
+                Err(FlattenError::AmbiguousKey(AmbiguousKey {
                     key: key.replacen("args", "result", 1)
-                }),
+                })),
                 "{args} must be refused as a result"
             );
         }
@@ -373,6 +402,52 @@ mod tests {
                 "{args} must be kept"
             );
         }
+    }
+
+    #[test]
+    fn the_keys_of_a_payload_have_a_limit() {
+        // `key_bytes` counts `args.<name>` and one `args.<name>.<field>` each.
+        let payload = |name: usize, fields: usize| {
+            let inside: serde_json::Map<_, _> = (0..fields)
+                .map(|field| (format!("{field:04}"), json!(1)))
+                .collect();
+            json!({ "n".repeat(name): inside })
+        };
+        let name = MAX_KEY_BYTES / 1024 - 10;
+        let largest = payload(name, 1023);
+        let mut bag = AttributeBag::new();
+        extract_args(&largest, &mut bag).unwrap();
+        assert_eq!(bag.len(), 1025, "`args`, the object and its fields");
+
+        let too_long = payload(name + 1, 1023);
+        let mut bag = AttributeBag::new();
+        assert_eq!(
+            extract_args(&too_long, &mut bag),
+            Err(FlattenError::KeysTooLong)
+        );
+        assert_eq!(
+            extract_result(&too_long, &mut AttributeBag::new()),
+            Err(FlattenError::KeysTooLong)
+        );
+    }
+
+    #[test]
+    fn a_small_payload_cannot_fill_the_memory_with_its_keys() {
+        let mut payload: Value = (0..20_000)
+            .map(|field| (format!("{field}"), json!(1)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        for _ in 0..100 {
+            payload = json!({ "n".repeat(2_000): payload });
+        }
+        assert!(payload.to_string().len() < 500_000);
+        let mut bag = AttributeBag::new();
+        assert_eq!(
+            extract_args(&payload, &mut bag),
+            Err(FlattenError::KeysTooLong)
+        );
+        let held: usize = bag.iter().map(|(key, _)| key.len()).sum();
+        assert!(held <= MAX_KEY_BYTES, "{held}");
     }
 
     #[test]

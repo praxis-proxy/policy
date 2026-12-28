@@ -1905,6 +1905,57 @@ routes:
     }
 }
 
+/// The rule does not name the fields that make the keys too long.
+#[tokio::test]
+async fn a_call_whose_attribute_keys_are_too_long_is_denied() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(args.id == 'ok')\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (fields, code) in [(1, None), (1_000, Some("args.keys_too_long"))] {
+        let inside: serde_json::Map<_, _> = (0..fields)
+            .map(|field| (field.to_string(), serde_json::json!(1)))
+            .collect();
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: HashMap::from([
+                    ("id".to_owned(), serde_json::json!("ok")),
+                    ("n".repeat(20_000), inside.into()),
+                ]),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, code.is_none(), "{fields}");
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            code,
+            "{fields}"
+        );
+    }
+}
+
 /// The rule names a field of an object, and the caller sends a list there with
 /// a field whose name spells the whole path.
 #[tokio::test]

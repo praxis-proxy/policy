@@ -101,7 +101,9 @@ pub use llm::{extract_llm, extract_llm_request};
 pub use mcp::extract_mcp;
 pub use meta::extract_meta;
 pub use metadata::{extract_metadata, project_structured_metadata};
-pub use payload::{AmbiguousKey, extract_args, extract_data, extract_result};
+pub use payload::{
+    AmbiguousKey, FlattenError, MAX_KEY_BYTES, extract_args, extract_data, extract_result,
+};
 pub use provenance::extract_provenance;
 pub use request::extract_request;
 pub use security::{extract_client, extract_security, extract_workload};
@@ -177,8 +179,8 @@ impl BagBuilder {
     /// Bridge the call arguments into `args.*` keys.
     ///
     /// # Errors
-    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
-    pub fn with_args(mut self, args: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+    /// Returns [`FlattenError`] as [`extract_args`] does.
+    pub fn with_args(mut self, args: &serde_json::Value) -> Result<Self, FlattenError> {
         extract_args(args, &mut self.bag)?;
         Ok(self)
     }
@@ -186,8 +188,8 @@ impl BagBuilder {
     /// Bridge the response into `result.*` keys.
     ///
     /// # Errors
-    /// Returns [`AmbiguousKey`] when two fields flatten to the same key.
-    pub fn with_result(mut self, result: &serde_json::Value) -> Result<Self, AmbiguousKey> {
+    /// Returns [`FlattenError`] as [`extract_result`] does.
+    pub fn with_result(mut self, result: &serde_json::Value) -> Result<Self, FlattenError> {
         extract_result(result, &mut self.bag)?;
         Ok(self)
     }
