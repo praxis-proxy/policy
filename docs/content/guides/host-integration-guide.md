@@ -69,6 +69,19 @@ accordingly. PPE performs no alias resolution.
 `hr` in `hr__get_salary`. The upstream namespace belongs in
 `ToolMetadata.namespace`.
 
+## Tool calls and results
+
+Only the first `ToolCall` is projected as `args.*`, and only the first
+`ToolResult` as `result.*`. Evaluate each one in its own message if field
+rules must cover them all.
+
+A field edit goes to the call or result that the rule read, which PPE finds
+again by its `tool_call_id` and name. Give each one its own ID. If a plugin
+edited the message and that part is gone, or another one has the same ID and
+name, PPE denies the request. The code is `policy.envelope_replaced`, or the
+rule's own code if a plugin stage of the rule made the edit. A plugin that
+renames the tool counts as removing the part.
+
 ## Resource responses
 
 Only the first `Resource` part is projected. For a read returning several

@@ -261,6 +261,7 @@ pub(crate) enum ReplacedPart {
     ResourceRef,
     Resource,
     PromptResult,
+    Text,
 }
 
 impl ReplacedPart {
@@ -283,6 +284,7 @@ impl std::fmt::Display for ReplacedPart {
             Self::ResourceRef => f.write_str("ResourceRef"),
             Self::Resource => f.write_str("Resource"),
             Self::PromptResult => f.write_str("PromptResult"),
+            Self::Text => f.write_str("Text"),
         }
     }
 }
@@ -422,11 +424,13 @@ pub(crate) fn extract_args_by_identity(
         Some(ContentPart::ToolCall { content }) => return Ok(clone_arguments(&content.arguments)),
         _ => {},
     }
-    Ok(if projection == Projection::Resource {
-        Value::String(msg.get_text_content())
-    } else {
-        extract_args_from_message(msg, projection)
-    })
+    Ok(
+        if projection == Projection::Resource || identity.is_text() {
+            Value::String(msg.get_text_content())
+        } else {
+            extract_args_from_message(msg, projection)
+        },
+    )
 }
 
 /// Write arguments to the originally selected request part.
@@ -448,7 +452,7 @@ pub(crate) fn write_args_by_identity(
             _ => {},
         }
     }
-    if projection == Projection::Resource {
+    if projection == Projection::Resource || identity.is_text() {
         if let Some(text) = args.as_str() {
             rewrite_message_text(msg, text);
         }
@@ -515,11 +519,23 @@ fn write_arguments_at(
     Ok(())
 }
 
+fn has_text(msg: &Message) -> bool {
+    msg.content
+        .iter()
+        .any(|part| matches!(part, ContentPart::Text { .. }))
+}
+
 /// The selected part must remain unique before and after plugin execution.
+///
+/// The default selects nothing, so that the first matching part is used.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResultIdentity {
     ambiguous: bool,
     key: Option<PartKey>,
+    /// The message had no part of the selected kind, so its text was read.
+    text: bool,
+    /// The message had a text part when it was read as text.
+    had_text: bool,
 }
 
 impl ResultIdentity {
@@ -552,6 +568,35 @@ impl ResultIdentity {
         Self::select(msg, kind)
     }
 
+    /// Identify the preferred tool call, retaining the prompt-request fallback.
+    pub(crate) fn from_tool_call_message(msg: &Message) -> Self {
+        let kind = if msg
+            .content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolCall { .. }))
+        {
+            ReplacedPart::ToolCall
+        } else {
+            ReplacedPart::PromptRequest
+        };
+        Self::select(msg, kind)
+    }
+
+    /// Identify the first tool result by call ID and tool name.
+    pub(crate) fn from_tool_result_message(msg: &Message) -> Self {
+        Self::select(msg, ReplacedPart::ToolResult)
+    }
+
+    /// Whether several parts shared the selected identity from the start.
+    pub(crate) fn is_ambiguous(&self) -> bool {
+        self.ambiguous
+    }
+
+    /// Whether the text of the message was read, for want of a part.
+    pub(crate) fn is_text(&self) -> bool {
+        self.text
+    }
+
     fn select(msg: &Message, kind: ReplacedPart) -> Self {
         let key = msg
             .content
@@ -565,7 +610,12 @@ impl ResultIdentity {
                 .count()
                 > 1
         });
-        Self { ambiguous, key }
+        Self {
+            ambiguous,
+            text: key.is_none(),
+            had_text: key.is_none() && has_text(msg),
+            key,
+        }
     }
 
     /// Return the selected resource, or `None` when no resource was selected.
@@ -602,6 +652,13 @@ impl ResultIdentity {
 
     fn index(&self, msg: &Message) -> Result<Option<usize>, EnvelopeReplaced> {
         let Some(key) = &self.key else {
+            // A plugin may have moved the text into a part of another kind.
+            if self.had_text && !has_text(msg) {
+                return Err(EnvelopeReplaced {
+                    part: ReplacedPart::Text,
+                    error: EnvelopeError::Removed,
+                });
+            }
             return Ok(None);
         };
         let part = key.kind();
@@ -662,6 +719,10 @@ enum PartKey {
         request_id: String,
         name: String,
     },
+    ToolResult {
+        request_id: String,
+        name: String,
+    },
 }
 
 impl PartKey {
@@ -705,6 +766,12 @@ impl PartKey {
                 name: content.name.clone(),
                 namespace: content.namespace.clone(),
             }),
+            (ReplacedPart::ToolResult, ContentPart::ToolResult { content }) => {
+                Some(Self::ToolResult {
+                    request_id: content.tool_call_id.clone(),
+                    name: content.tool_name.clone(),
+                })
+            },
             _ => None,
         }
     }
@@ -716,6 +783,7 @@ impl PartKey {
             Self::PromptResult { .. } => ReplacedPart::PromptResult,
             Self::PromptRequest { .. } => ReplacedPart::PromptRequest,
             Self::ToolCall { .. } => ReplacedPart::ToolCall,
+            Self::ToolResult { .. } => ReplacedPart::ToolResult,
         }
     }
 
@@ -729,6 +797,9 @@ impl PartKey {
             },
             (Self::PromptResult { request_id, name }, ContentPart::PromptResult { content }) => {
                 content.prompt_request_id == *request_id && content.prompt_name == *name
+            },
+            (Self::ToolResult { request_id, name }, ContentPart::ToolResult { content }) => {
+                content.tool_call_id == *request_id && content.tool_name == *name
             },
             (
                 Self::PromptRequest {
@@ -926,7 +997,7 @@ pub(crate) fn prompt_result_field(prompt: &PromptResult, name: &str) -> Option<V
     })
 }
 
-/// Return the originally selected resource or prompt result.
+/// Return the originally selected result.
 ///
 /// # Errors
 ///
@@ -940,10 +1011,11 @@ pub(crate) fn extract_result_by_identity(
         return Ok(match part {
             ContentPart::Resource { content } => project_resource_result(content),
             ContentPart::PromptResult { content } => project_prompt_result(content),
+            ContentPart::ToolResult { content } => content.content.clone(),
             _ => Value::Null,
         });
     }
-    Ok(if projection == Projection::Tool {
+    Ok(if projection == Projection::Tool && !identity.is_text() {
         extract_result_from_message(msg, projection).0
     } else {
         Value::String(msg.get_text_content())
@@ -952,8 +1024,8 @@ pub(crate) fn extract_result_by_identity(
 
 /// Apply a result edit to the selected content part.
 ///
-/// Resource and prompt edits require the original identity to remain unique.
-/// Tool projections address their first matching result part.
+/// An edit requires the original identity to remain unique. An identity that
+/// selects nothing addresses the first tool result.
 ///
 /// # Errors
 ///
@@ -968,13 +1040,17 @@ pub(crate) fn write_result_back_to_message(
         return match msg.content.get_mut(index) {
             Some(ContentPart::Resource { content }) => write_resource(content, result),
             Some(ContentPart::PromptResult { content }) => write_prompt_result(content, result),
+            Some(ContentPart::ToolResult { content }) => {
+                content.content = result.clone();
+                Ok(())
+            },
             _ => Err(EnvelopeReplaced {
                 part: ReplacedPart::Resource,
                 error: EnvelopeError::Removed,
             }),
         };
     }
-    if projection != Projection::Tool {
+    if projection != Projection::Tool || identity.is_text() {
         if let Some(text) = result.as_str() {
             rewrite_message_text(msg, text);
         }

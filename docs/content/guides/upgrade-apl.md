@@ -233,6 +233,16 @@ request now denies. Use `"**": redact`. An object or a list is emptied, as befor
 The read-only fields of a resource, a resource reference or a prompt result, such as
 `uri`, still stay.
 
+### A field edit stays with the tool call or result that the rule read
+
+If a plugin put another tool call or result in front of the one that a field rule
+read, the edit went to the new part. PPE now finds the part again by its
+`tool_call_id` and name. If a plugin edited the message and that part is gone, or
+another one has the same ID and name, the request is denied. The code is
+`policy.envelope_replaced`, or the rule's own code if a plugin stage of the rule made
+the edit. A plugin that renames the tool counts as removing the part. The same goes
+for a rule that read the text of a message, if a plugin edit leaves no text part.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

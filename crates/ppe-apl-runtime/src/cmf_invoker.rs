@@ -174,7 +174,7 @@ where
     /// route handler's, so the readback sees the part the pipeline wrote.
     projection: Projection,
     /// Original reference, resource and prompt selections.
-    identities: [ResultIdentity; 5],
+    identities: [ResultIdentity; 7],
     written_fields: Mutex<Vec<(DispatchPhase, FieldWrite)>>,
 }
 
@@ -676,7 +676,20 @@ where
             (DispatchPhase::Post, Projection::Resource) => &self.identities[1],
             (DispatchPhase::Post, Projection::Prompt) => &self.identities[2],
             (DispatchPhase::Pre, Projection::Prompt) => &self.identities[3],
-            _ => &self.identities[4],
+            (_, Projection::Tool) => {
+                let [.., call, result, first] = &self.identities;
+                let selected = match phase {
+                    DispatchPhase::Pre => call,
+                    DispatchPhase::Post => result,
+                };
+                // Calls and results without unique IDs stay in their order
+                // until a plugin edits the message.
+                if selected.is_ambiguous() && !self.payload_was_modified() {
+                    first
+                } else {
+                    selected
+                }
+            },
         }
     }
 
