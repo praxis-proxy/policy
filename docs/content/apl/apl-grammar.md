@@ -449,7 +449,9 @@ The following steps use YAML maps:
 
 The set of map-bodied step keys is closed. A map body is required for delegation,
 restriction, and PDP calls. A sequence body under a predicate key is the
-multi-effect rule shorthand rather than a step map.
+multi-effect rule shorthand rather than a step map. `do:` without `when:`, and
+`when:` without `do:`, are refused. To run steps on every request, list them
+directly or under `sequential:`.
 
 ### PDP calls
 

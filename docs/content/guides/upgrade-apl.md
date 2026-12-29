@@ -789,6 +789,13 @@ A rate limit that counts by such a header denies with `ratelimit.missing_attribu
 A host that merges headers whose names differ only in case, as HTTP allows, is not
 affected.
 
+### A `do:` without `when:` fails the load
+
+A step such as `- do: [deny]` loaded as a rule on an attribute named `do`. No request
+has one, so its steps never ran and nothing said so. The same goes for `when:` with a
+list and no `do:`. Such a policy no longer loads. Add the missing `when:`, or list the
+steps directly. Check first whether you want them, since they start to run.
+
 ### A field rule on text changes every text part
 
 A rule such as `"**": redact` reads the text parts of a message as one string, but

@@ -911,7 +911,7 @@ pub fn parse_rule(line: &str, source: &str) -> Result<Rule, ParseError> {
         )
     };
 
-    reject_field_operation_in_rule_position(predicate_str, trimmed)?;
+    reject_misplaced_predicate(predicate_str, trimmed)?;
     reject_require_with_allow(predicate_str, &effects, trimmed)?;
 
     let condition = parse_predicate(predicate_str).map_err(|e| ParseError::Rule {
@@ -932,13 +932,19 @@ pub fn parse_rule(line: &str, source: &str) -> Result<Rule, ParseError> {
 // of three. That is how `when: "require(a)"` with `do: allow` compiled to an
 // allow on `!a`. `rule` is the text to quote back, which differs per spelling.
 
+/// Refuse text in the place of a predicate that would lex as one but cannot be
+/// meant as one.
+///
 /// A field operation is not a rule. `result.x | redact` used to compile as a
 /// disjunction of two truthy attributes and take the default deny, so a chain one
 /// position too high enforced something its author never asked for.
 ///
+/// Nor is `do` or `when`. `- do: [deny]` whose `when:` was forgotten used to
+/// compile as a rule on an attribute named `do`, which never fired.
+///
 /// Call before the predicate parse, so the message names the position rather than
 /// a predicate that happened to lex.
-fn reject_field_operation_in_rule_position(predicate: &str, rule: &str) -> Result<(), ParseError> {
+fn reject_misplaced_predicate(predicate: &str, rule: &str) -> Result<(), ParseError> {
     if let Some(field) = field_operation_in_rule_position(predicate) {
         return Err(ParseError::Rule {
             rule: rule.to_owned(),
@@ -949,7 +955,18 @@ fn reject_field_operation_in_rule_position(predicate: &str, rule: &str) -> Resul
             ),
         });
     }
-    Ok(())
+    let msg = match predicate.trim() {
+        "do" => {
+            "`do:` needs a `when:` beside it; to run the steps on every request, list them \
+             directly or under `sequential:`"
+        },
+        "when" => "`when:` needs a `do:` beside it, the effects to run when it holds",
+        _ => return Ok(()),
+    };
+    Err(ParseError::Rule {
+        rule: rule.to_owned(),
+        msg: msg.to_owned(),
+    })
 }
 
 /// `require(...)` denies when its condition does not hold, so a rule whose
@@ -2078,7 +2095,7 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
     })?;
     // `when:` is rule position, so it passes the same guards the string form does.
     let quoted = format!("when: {predicate}");
-    reject_field_operation_in_rule_position(predicate, &quoted)?;
+    reject_misplaced_predicate(predicate, &quoted)?;
     let condition = parse_predicate(predicate).map_err(|e| ParseError::Rule {
         rule: quoted.clone(),
         msg: format!("{e}"),
@@ -2148,7 +2165,7 @@ fn parse_shorthand_multi_effect(
 ) -> Result<Step, ParseError> {
     // The map key is rule position, so it passes the same guards the string form
     // does.
-    reject_field_operation_in_rule_position(predicate, predicate)?;
+    reject_misplaced_predicate(predicate, predicate)?;
     let condition = parse_predicate(predicate).map_err(|e| ParseError::Rule {
         rule: predicate.to_owned(),
         msg: format!("{e}"),
@@ -4256,6 +4273,33 @@ do:
         // Existing PDP body validator complains about the shape —
         // proves we didn't try to read `cedar` as a predicate.
         assert!(format!("{err}").contains("body must be a map"));
+    }
+
+    /// Each of these used to load as a rule on an attribute named `do` or
+    /// `when`, which no request has.
+    #[test]
+    fn half_of_a_when_do_rule_is_rejected() {
+        for (step, missing) in [
+            ("do: [deny]", "`when:`"),
+            ("do: [\"run(audit)\", \"deny('no')\"]", "`when:`"),
+            ("'do: deny'", "`when:`"),
+            ("'do'", "`when:`"),
+            ("when: [authenticated]", "`do:`"),
+            ("'when: deny'", "`do:`"),
+            ("sequential: [{ do: [deny] }]", "`when:`"),
+            ("{ when: authenticated, do: [{ do: [deny] }] }", "`when:`"),
+        ] {
+            let value = serde_yaml::from_str(step).expect("valid YAML");
+            let error = parse_step(&value, "p[0]").expect_err(step).to_string();
+            assert!(
+                error.contains(&format!("needs a {missing} beside it")),
+                "{step}: {error}"
+            );
+        }
+        for step in ["do.it: [deny]", "'whenever: deny'"] {
+            let value = serde_yaml::from_str(step).expect("valid YAML");
+            parse_step(&value, "p[0]").expect(step);
+        }
     }
 
     #[test]

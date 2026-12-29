@@ -88,6 +88,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   text, number or Boolean denies, and one on all fields of a resource or prompt
   result fails the load. Denials by `enum` or a range no longer show the refused
   value. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: `do:` without `when:`, and `when:` without `do:`, fail the load** in a
+  policy step. They were read as a rule on an attribute of that name, which never
+  fired. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: a plugin cannot undo the stages before it in a field rule.** In
   `redact | run(plugin)`, a new value from the plugin is redacted as well. The same
   goes for `mask`, `hash` and `pii.redact`.
