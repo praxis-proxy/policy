@@ -93,7 +93,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   fired. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: a plugin cannot undo the stages before it in a field rule.** In
   `redact | run(plugin)`, a new value from the plugin is redacted as well. The same
-  goes for `mask`, `hash` and `pii.redact`.
+  goes for `mask`, `hash` and `pii.redact`, and for what earlier rules hid or
+  omitted, also inside an object or list that the plugin writes.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A host that registers an enforcing plugin again must keep it enforcing.**
   Requests that a revocation checker covers deny unless it is registered again

@@ -22,7 +22,12 @@
 // isn't there. If a route needs to require presence, that's a policy-phase
 // `require(exists(args.X))` rule.
 
+mod hiding;
+
 use std::sync::Arc;
+
+pub(crate) use hiding::Hidden;
+use hiding::HidingRule;
 
 use crate::attributes::AttributeBag;
 use crate::evaluator::{Decision, FieldOutcome, evaluate_effects, evaluate_pipeline_at};
@@ -247,6 +252,9 @@ pub struct RoutePayload {
     /// Structured JSON passed to PDPs through
     /// [`PdpResolver::evaluate_structured`]. Pipelines never rewrite it.
     pub structured: StructuredInput,
+    /// What field rules have hidden in `args` and in `result`.
+    hidden_args: Hidden,
+    hidden_result: Hidden,
 }
 
 impl RoutePayload {
@@ -256,6 +264,8 @@ impl RoutePayload {
             args,
             result: None,
             structured: StructuredInput::default(),
+            hidden_args: Hidden::default(),
+            hidden_result: Hidden::default(),
         }
     }
 
@@ -265,6 +275,8 @@ impl RoutePayload {
             args,
             result: Some(result),
             structured: StructuredInput::default(),
+            hidden_args: Hidden::default(),
+            hidden_result: Hidden::default(),
         }
     }
 
@@ -490,6 +502,14 @@ pub async fn evaluate_route(
     }
 }
 
+/// The side of the payload that field rules of `phase` edit.
+fn side(phase: DispatchPhase) -> &'static str {
+    match phase {
+        DispatchPhase::Pre => "args",
+        DispatchPhase::Post => "result",
+    }
+}
+
 /// Run one field rule over every value of this phase's side that its path names,
 /// and write what its stages make of them.
 ///
@@ -508,20 +528,23 @@ pub(crate) async fn run_field_rule(
     taints: &mut Vec<TaintEvent>,
     modified: &mut bool,
 ) -> Result<(), Decision> {
-    let (side, root) = match phase {
-        DispatchPhase::Pre => ("args", &mut payload.args),
+    let side = side(phase);
+    let (root, hidden) = match phase {
+        DispatchPhase::Pre => (&mut payload.args, &mut payload.hidden_args),
         DispatchPhase::Post => match payload.result.as_mut() {
-            Some(result) => ("result", result),
+            Some(result) => (result, &mut payload.hidden_result),
             None => return Ok(()),
         },
     };
+    let deny = |(refusal, reason): (FieldPathRefusal, String)| Decision::Deny {
+        reason: Some(reason),
+        rule_source: refusal.code(side, source),
+    };
     // Expand intermediate arrays; excessive fan-out and a dotted member the
     // rule cannot reach fail closed.
-    let paths =
-        field_rule_paths(root, field, &pipeline.stages).map_err(|refusal| Decision::Deny {
-            reason: Some(refusal.reason(side, field)),
-            rule_source: refusal.code(side, source),
-        })?;
+    let paths = field_rule_paths(root, field, &pipeline.stages)
+        .map_err(|refusal| deny((refusal, refusal.reason(side, field))))?;
+    let mut hides = HidingRule::new(pipeline, bag);
     let mut omissions = Vec::new();
     let mut outcome = Ok(());
     for path in paths {
@@ -533,8 +556,11 @@ pub(crate) async fn run_field_rule(
             path: &path,
             parents: &parents,
         };
-        let eval =
-            evaluate_pipeline_at(pipeline, &current, bag, plugins, field, phase, location).await;
+        hides.found(&path, &parents);
+        let eval = evaluate_pipeline_at(
+            pipeline, &current, bag, plugins, field, phase, location, hidden,
+        )
+        .await;
         taints.extend(eval.taints);
         match eval.outcome {
             FieldOutcome::Pass => {},
@@ -559,7 +585,9 @@ pub(crate) async fn run_field_rule(
         }
     }
     *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
-    outcome
+    outcome?;
+    hidden.add(hides);
+    Ok(())
 }
 
 /// Maximum traversal depth, counting path segments and implicit array fan-out.
@@ -673,6 +701,22 @@ async fn apply_omissions(
     plugins: &Arc<dyn PluginInvoker>,
     phase: DispatchPhase,
 ) -> bool {
+    last_first(paths);
+    let mut modified = false;
+    for path in paths.drain(..) {
+        let parents = field_parents(root, &path).unwrap_or_default();
+        if remove_concrete(root, &path) {
+            plugins
+                .record_field_write(&path, phase, None, &parents)
+                .await;
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Sort paths so that removing one does not move the values of those after it.
+fn last_first(paths: &mut [Vec<String>]) {
     paths.sort_by(|left, right| {
         for (left, right) in left.iter().zip(right) {
             let order = match (left.parse::<usize>(), right.parse::<usize>()) {
@@ -689,17 +733,6 @@ async fn apply_omissions(
         }
         right.len().cmp(&left.len())
     });
-    let mut modified = false;
-    for path in paths.drain(..) {
-        let parents = field_parents(root, &path).unwrap_or_default();
-        if remove_concrete(root, &path) {
-            plugins
-                .record_field_write(&path, phase, None, &parents)
-                .await;
-            modified = true;
-        }
-    }
-    modified
 }
 
 /// Redaction matches JSON keys without case sensitivity. `**` is an optional
@@ -2880,6 +2913,56 @@ mod tests {
         assert_eq!(
             *calls.lock().expect("recorder"),
             vec![json!([0, 1, 2]), json!(0), json!(1), json!(2)]
+        );
+    }
+
+    /// A host's own invoker need not know where a plugin wrote.
+    #[tokio::test]
+    async fn an_omitted_item_does_not_take_the_next_one_with_it() {
+        struct Rewrites;
+        #[async_trait::async_trait]
+        impl PluginInvoker for Rewrites {
+            async fn invoke(
+                &self,
+                _name: &str,
+                _bag: &AttributeBag,
+                _invocation: crate::step::PluginInvocation<'_>,
+            ) -> Result<crate::step::PluginOutcome, crate::step::PluginError> {
+                Ok(crate::step::PluginOutcome {
+                    decision: Decision::Allow,
+                    taints: Vec::new(),
+                    modified_value: Some(json!("written")),
+                })
+            }
+        }
+        let plugins: Arc<dyn PluginInvoker> = Arc::new(Rewrites);
+        let run = Stage::Plugin {
+            name: "p".to_owned(),
+        };
+        let mut payload = RoutePayload::new(json!({"list": ["a", "b", "c"], "id": "x"}));
+        for (field, stages) in [
+            ("list.2", vec![Stage::Mask { keep_last: 3 }]),
+            ("list.0", vec![Stage::Omit]),
+            ("list.0", vec![run.clone()]),
+            ("list.1", vec![run.clone()]),
+            ("id", vec![Stage::Mask { keep_last: 1 }]),
+            ("id", vec![run]),
+        ] {
+            run_field_rule(
+                &mut payload,
+                DispatchPhase::Pre,
+                (field, &Pipeline { stages }, "test"),
+                &AttributeBag::new(),
+                &plugins,
+                &mut Vec::new(),
+                &mut false,
+            )
+            .await
+            .expect("allowed");
+        }
+        assert_eq!(
+            payload.args,
+            json!({"list": ["written", "****ten"], "id": "******n"})
         );
     }
 

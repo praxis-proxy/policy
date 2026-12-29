@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! What field rules hid, for the values that a plugin writes later.
+//!
+//! A plugin reads the message without the edits of the policy, so what it
+//! writes can hold a value that a rule has already hidden.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::{field_parents, get_concrete, last_first, remove_concrete, set_concrete};
+use crate::attributes::AttributeBag;
+use crate::evaluator::{REDACTED, evaluate_condition, hide};
+use crate::pipeline::{Pipeline, ScanKind, Stage};
+use crate::step::FieldParent;
+
+/// Why a request denies if a hidden value can no longer be found.
+const MOVED: &str = "a plugin changed the objects or lists around a field that a rule had hidden";
+
+/// The field rules that have run on one side of a request and hid a value.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Hidden(Vec<HidingRule>);
+
+/// What one field rule hides, and where.
+#[derive(Clone, Debug)]
+pub(super) struct HidingRule {
+    /// The stages that hide. Their conditions held when the rule ran.
+    stages: Vec<Stage>,
+    /// The values that the rule found, with the containers around each. An index
+    /// counts the items that rules before this one left in the list.
+    places: BTreeMap<Vec<String>, Vec<FieldParent>>,
+}
+
+impl HidingRule {
+    /// Start for a rule that is about to run.
+    pub(super) fn new(pipeline: &Pipeline, bag: &AttributeBag) -> Self {
+        let mut stages = Vec::new();
+        for stage in &pipeline.stages {
+            match stage {
+                // Without an answer, the rule denies.
+                Stage::Redact {
+                    condition: Some(condition),
+                } if !evaluate_condition(condition, bag).unwrap_or(true) => {},
+                Stage::Redact { .. } => stages.push(Stage::Redact { condition: None }),
+                Stage::Mask { .. }
+                | Stage::Hash
+                | Stage::Scan {
+                    kind: ScanKind::PiiRedact,
+                } => stages.push(stage.clone()),
+                Stage::Omit => {
+                    stages.push(Stage::Omit);
+                    break;
+                },
+                _ => {},
+            }
+        }
+        Self {
+            stages,
+            places: BTreeMap::new(),
+        }
+    }
+
+    /// Remember a value that the rule found.
+    pub(super) fn found(&mut self, path: &[String], parents: &[FieldParent]) {
+        if !self.stages.is_empty() {
+            self.places.insert(path.to_vec(), parents.to_vec());
+        }
+    }
+
+    fn omits(&self) -> bool {
+        self.stages.contains(&Stage::Omit)
+    }
+
+    /// The places at `path` and below it.
+    fn places_under<'a>(
+        &'a self,
+        path: &'a [String],
+    ) -> impl Iterator<Item = (&'a Vec<String>, &'a Vec<FieldParent>)> {
+        self.places
+            .range(path.to_vec()..)
+            .take_while(move |(place, _)| place.starts_with(path))
+    }
+
+    /// Where the value at `path` stood before this rule omitted items from the
+    /// lists around it.
+    fn before(&self, path: &mut [String]) {
+        if !self.omits() {
+            return;
+        }
+        for depth in 0..path.len() {
+            let (around, rest) = path.split_at_mut(depth);
+            let Some(segment) = rest.first_mut() else {
+                return;
+            };
+            let mut omitted: Vec<usize> = self
+                .places_under(around)
+                .filter(|(place, parents)| {
+                    place.len() == depth + 1
+                        && matches!(parents.last(), Some(FieldParent::Array { .. }))
+                })
+                .filter_map(|(place, _)| place.last()?.parse().ok())
+                .collect();
+            omitted.sort_unstable();
+            if let Ok(mut index) = segment.parse::<usize>()
+                && !omitted.is_empty()
+            {
+                for item in omitted {
+                    if item <= index {
+                        index += 1;
+                    }
+                }
+                *segment = index.to_string();
+            }
+        }
+    }
+}
+
+impl Hidden {
+    /// Remember a rule that has run, if it hid a value.
+    pub(super) fn add(&mut self, rule: HidingRule) {
+        if !rule.places.is_empty() {
+            self.0.push(rule);
+        }
+    }
+
+    /// Hide in `value`, which a plugin wrote at `path`, what the rules hid there.
+    ///
+    /// # Errors
+    ///
+    /// The reason to deny, if a hidden value can no longer be found.
+    pub(crate) fn hide_value(&self, path: &[String], mut value: Value) -> Result<Value, String> {
+        self.hide_again(&mut value, path)?;
+        Ok(value)
+    }
+
+    /// Hide in `value`, which stands at `path`, what the rules hid there. What a
+    /// stage cannot hide, such as a number for `mask`, is redacted, unless it is
+    /// `null`.
+    fn hide_again(&self, value: &mut Value, path: &[String]) -> Result<(), String> {
+        // Indexes count the items that were left at the time of each rule.
+        let mut path = path.to_vec();
+        let mut rules = Vec::new();
+        for rule in self.0.iter().rev() {
+            rule.before(&mut path);
+            rules.push((rule, path.clone()));
+        }
+        let no_conditions = AttributeBag::new();
+        for (rule, path) in rules.into_iter().rev() {
+            let mut omitted = Vec::new();
+            for (place, parents) in rule.places_under(&path) {
+                let below = place.get(path.len()..).unwrap_or_default().to_vec();
+                let parents = parents.get(path.len()..).unwrap_or_default();
+                if field_parents(value, &below).as_deref() != Some(parents) {
+                    return Err(MOVED.to_owned());
+                }
+                let Some(before) = get_concrete(value, &below) else {
+                    continue;
+                };
+                // An omitted object still holds the places below it until all are
+                // found. The whole message cannot be omitted, only its fields.
+                let is_message = place.is_empty() && !before.is_object() && !before.is_array();
+                if rule.omits() && !is_message {
+                    omitted.push(below);
+                    continue;
+                }
+                let mut after = before.clone();
+                for stage in &rule.stages {
+                    match hide(stage, &after, &no_conditions) {
+                        Ok(Some(hidden)) => after = hidden,
+                        Ok(None) => {},
+                        Err(_) if after.is_null() => {},
+                        Err(_) => after = Value::String(REDACTED.to_owned()),
+                    }
+                }
+                if after != *before {
+                    set_concrete(value, &below, after);
+                }
+            }
+            last_first(&mut omitted);
+            for path in omitted {
+                remove_concrete(value, &path);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Omit every choice of items from a list of lists, and look for each item
+    /// that is left where it was before.
+    #[test]
+    fn an_item_is_found_where_it_stood_before_the_omissions() {
+        let before = json!([["a", "b"], ["c", "d", "e"], ["f"]]);
+        let places: Vec<Vec<String>> = ["0", "1", "2", "0.0", "0.1", "1.0", "1.1", "1.2", "2.0"]
+            .iter()
+            .map(|place| place.split('.').map(str::to_owned).collect())
+            .collect();
+        for choice in 0..1_u32 << places.len() {
+            let mut rule = HidingRule {
+                stages: vec![Stage::Omit],
+                places: BTreeMap::new(),
+            };
+            let chosen = places
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| choice >> n & 1 == 1);
+            for (_, place) in chosen {
+                rule.found(place, &field_parents(&before, place).expect("a place"));
+            }
+            let mut left = before.clone();
+            let hidden = Hidden(vec![rule.clone()]);
+            hidden.hide_again(&mut left, &[]).expect("it fits");
+
+            for (outer, list) in left.as_array().expect("a list").iter().enumerate() {
+                for (inner, item) in list.as_array().expect("a list").iter().enumerate() {
+                    let mut path = vec![outer.to_string(), inner.to_string()];
+                    rule.before(&mut path);
+                    assert_eq!(get_concrete(&before, &path), Some(item), "{choice:b}");
+                    assert!(!rule.places.contains_key(&path), "{choice:b}");
+                }
+            }
+        }
+    }
+}

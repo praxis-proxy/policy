@@ -30,8 +30,12 @@ use std::time::Duration;
 
 use crate::attributes::{AttributeBag, AttributeValue, NotAPathSegment};
 use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope, TypeCheck};
+use crate::route::Hidden;
 use crate::rules::{CompareOp, Condition, Effect, Expression, Literal, Rule};
 use crate::step::{FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
+
+/// What stands in the place of a value that a rule redacted.
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// Outcome of evaluating a phase's rule list.
 #[derive(Debug, Clone, PartialEq)]
@@ -1972,10 +1976,23 @@ pub async fn evaluate_pipeline(
         path: &path,
         parents: &[],
     };
-    evaluate_pipeline_at(pipeline, value, bag, plugins, field_name, phase, location).await
+    evaluate_pipeline_at(
+        pipeline,
+        value,
+        bag,
+        plugins,
+        field_name,
+        phase,
+        location,
+        &Hidden::default(),
+    )
+    .await
 }
 
 /// Evaluate one expanded field without splitting keys that contain dots.
+///
+/// `hidden` is what the rules before this one hid.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_pipeline_at(
     pipeline: &Pipeline,
     value: &serde_json::Value,
@@ -1984,6 +2001,7 @@ pub(crate) async fn evaluate_pipeline_at(
     field_name: &str,
     phase: crate::step::DispatchPhase,
     location: FieldLocation<'_>,
+    hidden: &Hidden,
 ) -> PipelineEvaluation {
     let mut current = value.clone();
     let mut replaced = false;
@@ -2181,23 +2199,35 @@ pub(crate) async fn evaluate_pipeline_at(
                         taints.extend(outcome.taints);
                         match outcome.decision {
                             Decision::Allow => {
-                                if let Some(new_value) = outcome.modified_value {
-                                    current = new_value;
-                                    replaced = true;
-                                    for earlier in pipeline.stages.iter().take(idx) {
-                                        match hide(earlier, &current, bag) {
-                                            Ok(Some(hidden)) => current = hidden,
-                                            Ok(None) => {},
-                                            Err(reason) => {
-                                                return PipelineEvaluation {
-                                                    outcome: FieldOutcome::Deny {
-                                                        reason,
-                                                        stage_index: idx,
-                                                    },
-                                                    taints,
-                                                };
+                                let Some(written) = outcome.modified_value else {
+                                    continue;
+                                };
+                                match hidden.hide_value(location.path, written) {
+                                    Ok(value) => current = value,
+                                    Err(reason) => {
+                                        return PipelineEvaluation {
+                                            outcome: FieldOutcome::Deny {
+                                                reason,
+                                                stage_index: idx,
                                             },
-                                        }
+                                            taints,
+                                        };
+                                    },
+                                }
+                                replaced = true;
+                                for earlier in pipeline.stages.iter().take(idx) {
+                                    match hide(earlier, &current, bag) {
+                                        Ok(Some(hidden)) => current = hidden,
+                                        Ok(None) => {},
+                                        Err(reason) => {
+                                            return PipelineEvaluation {
+                                                outcome: FieldOutcome::Deny {
+                                                    reason,
+                                                    stage_index: idx,
+                                                },
+                                                taints,
+                                            };
+                                        },
                                     }
                                 }
                             },
@@ -2261,7 +2291,7 @@ pub(crate) async fn evaluate_pipeline_at(
 /// # Errors
 ///
 /// The reason to deny when the stage cannot do its part.
-fn hide(
+pub(crate) fn hide(
     stage: &Stage,
     value: &serde_json::Value,
     bag: &AttributeBag,
@@ -2286,11 +2316,11 @@ fn hide(
             {
                 return Ok(None);
             }
-            "[REDACTED]".to_owned()
+            REDACTED.to_owned()
         },
         Stage::Scan {
             kind: ScanKind::PiiRedact,
-        } => "[REDACTED]".to_owned(),
+        } => REDACTED.to_owned(),
         Stage::Hash => {
             // Simple deterministic digest — DefaultHasher is fine for
             // de-identification (not for cryptographic use).
