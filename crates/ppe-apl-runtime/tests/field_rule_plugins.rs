@@ -400,6 +400,37 @@ async fn a_redacted_whole_is_not_taken_for_a_removed_field() {
     assert!(left.is_err(), "{left:?}");
 }
 
+/// A rule can leave a value as it was, and still have hidden it.
+#[tokio::test]
+async fn what_a_plugin_writes_over_an_omitted_empty_value_is_hidden() {
+    for rule in [
+        "'**': redact | omit",
+        "'**': redact(exists(args.none)) | omit",
+        "'**': omit | redact",
+    ] {
+        for before in [json!(null), json!(""), json!({}), json!([])] {
+            for (edit, after) in [
+                ("run(set_text)", json!("[REDACTED]")),
+                ("run(set_fields)", json!({})),
+                ("run(set_items)", json!([])),
+                ("run(set_number)", json!("[REDACTED]")),
+                ("run(set_flag)", json!("[REDACTED]")),
+                // The value stays as it was.
+                ("run(trim)", before.clone()),
+            ] {
+                let left = Box::pin(run(Place::ResultSteps, &[rule, edit], &before)).await;
+                assert_eq!(left, Ok(after), "{rule} {before} {edit}");
+            }
+        }
+        let left = Box::pin(run(Place::Steps, &[rule, "run(set_fields)"], &json!({}))).await;
+        assert_eq!(left, Ok(json!({})), "{rule}");
+        // The rule omits all fields, so also one that is new.
+        let fields = json!({"id": "111-22-3333"});
+        let left = Box::pin(run(Place::Steps, &[rule, "run(set_fields)"], &fields)).await;
+        assert_eq!(left, Ok(json!({})), "{rule}");
+    }
+}
+
 /// After a plugin edit, PPE cannot tell which of two equal calls a rule means.
 #[tokio::test]
 async fn a_rule_after_a_plugin_needs_to_find_its_call() {
@@ -411,6 +442,9 @@ async fn a_rule_after_a_plugin_needs_to_find_its_call() {
             let left = Box::pin(run_on(place, &[rule], &parts)).await;
             assert!(left.is_ok(), "{place:?} {rule} {left:?}");
         }
+        // Nothing has to find the call after a check.
+        let left = Box::pin(run_on(place, &["id: enum(a)", "run(trim)"], &parts)).await;
+        assert!(left.is_ok(), "{place:?} {left:?}");
     }
 }
 
@@ -432,7 +466,14 @@ enum Place {
 const PLACES: [Place; 4] = [Place::Args, Place::Result, Place::Steps, Place::ResultSteps];
 
 /// The plugins by name, with what each does to the fields of the message.
-const PLUGINS: [(&str, fn(&mut Value)); 13] = [
+const PLUGINS: [(&str, fn(&mut Value)); 18] = [
+    ("set_text", |fields| *fields = json!("111-22-3333")),
+    ("set_number", |fields| *fields = json!(5)),
+    ("set_flag", |fields| *fields = json!(false)),
+    ("set_items", |fields| *fields = json!(["111-22-3333"])),
+    ("set_fields", |fields| {
+        *fields = json!({"ssn": "111-22-3333", "more": ["a"]});
+    }),
     // From the second call on.
     ("cut_later", |fields| {
         if fields.get("called").is_some() {

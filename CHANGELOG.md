@@ -104,6 +104,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   another `PluginInvoker` must forward `take_plugin_edits` and
   `field_after_plugins`. A `RoutePayload` can only be built with its constructors.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`omit` on `"**"` covers what a plugin adds later**, also if there was nothing to
+  omit when the rule ran.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A host that registers an enforcing plugin again must keep it enforcing.**
   Requests that a revocation checker covers deny unless it is registered again
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin

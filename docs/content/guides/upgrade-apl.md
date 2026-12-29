@@ -870,6 +870,11 @@ if the plugin writes a new `id` instead, that one is masked.
 - A field that a plugin adds where the rule had found none is not hidden. Put the rule
   after the plugin. This does not help if the plugin adds the whole tool call, result,
   resource or prompt, since PPE picks the part that rules read when the request arrives.
+- A rule that omits every field with `"**"` also omits what a plugin adds later. If the
+  value was empty when the rule ran, a text or number that a plugin writes there becomes
+  `[REDACTED]`. As with other hidden fields, the request denies if a plugin then removes
+  the part or changes its ID or name, or if another part has the same ones. It can also
+  deny if plugins write the value more than once.
 - After a rule omits an item of a list, a later rule that runs a plugin on the items of
   that list denies. Name the whole list in that rule, or run the plugin first.
 

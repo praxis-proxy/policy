@@ -65,6 +65,21 @@ impl HidingRule {
         self.stages.contains(&Stage::Omit)
     }
 
+    /// What the stages of a rule that does not omit make of `value`.
+    fn hide(&self, value: &Value) -> Value {
+        let no_conditions = AttributeBag::new();
+        let mut hidden = value.clone();
+        for stage in &self.stages {
+            match hide(stage, &hidden, &no_conditions) {
+                Ok(Some(after)) => hidden = after,
+                Ok(None) => {},
+                Err(_) if hidden.is_null() => {},
+                Err(_) => hidden = Value::String(REDACTED.to_owned()),
+            }
+        }
+        hidden
+    }
+
     /// The places at `path` and below it.
     fn places_under<'a>(
         &'a self,
@@ -109,6 +124,21 @@ impl HidingRule {
     }
 }
 
+/// Omit `whole`, the value that holds all fields. It cannot go itself, so this
+/// adds what it holds to `omitted`, and returns what stays until then.
+fn omit_contents(whole: &Value, omitted: &mut Vec<Vec<String>>) -> Value {
+    match whole {
+        Value::Object(fields) => omitted.extend(fields.keys().map(|name| vec![name.clone()])),
+        Value::Array(items) => {
+            omitted.extend((0..items.len()).map(|item| vec![item.to_string()]));
+        },
+        Value::Null => {},
+        Value::String(text) if text.is_empty() => {},
+        _ => return Value::String(REDACTED.to_owned()),
+    }
+    whole.clone()
+}
+
 /// Those of `stages` that hide a value, with the conditions that hold now.
 pub(super) fn stages_that_hide(stages: &[Stage], bag: &AttributeBag) -> Vec<Stage> {
     let mut hiding = Vec::new();
@@ -140,6 +170,11 @@ impl Hidden {
         if !rule.places.is_empty() {
             self.0.push(rule);
         }
+    }
+
+    /// Whether no rule has found a value to hide.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Hide in `value`, which a plugin wrote at `path`, what the rules hid there.
@@ -197,7 +232,6 @@ impl Hidden {
             rule.before(&mut path);
             rules.push((rule, path.clone()));
         }
-        let no_conditions = AttributeBag::new();
         let mut edits = Vec::new();
         for (rule, path) in rules.into_iter().rev() {
             let mut omitted = Vec::new();
@@ -211,21 +245,16 @@ impl Hidden {
                     continue;
                 };
                 // An omitted object still holds the places below it until all are
-                // found. The whole message cannot be omitted, only its fields.
-                let is_message = place.is_empty() && !before.is_object() && !before.is_array();
-                if rule.omits() && !is_message {
+                // found.
+                if rule.omits() && !place.is_empty() {
                     omitted.push(below);
                     continue;
                 }
-                let mut after = before.clone();
-                for stage in &rule.stages {
-                    match hide(stage, &after, &no_conditions) {
-                        Ok(Some(hidden)) => after = hidden,
-                        Ok(None) => {},
-                        Err(_) if after.is_null() => {},
-                        Err(_) => after = Value::String(REDACTED.to_owned()),
-                    }
-                }
+                let after = if rule.omits() {
+                    omit_contents(before, &mut omitted)
+                } else {
+                    rule.hide(before)
+                };
                 if after != *before {
                     set_concrete(value, &below, after.clone());
                     edits.push(Edit {
@@ -236,6 +265,7 @@ impl Hidden {
                 }
             }
             last_first(&mut omitted);
+            omitted.dedup();
             for path in omitted {
                 let parents = field_parents(value, &path).unwrap_or_default();
                 if remove_concrete(value, &path) {

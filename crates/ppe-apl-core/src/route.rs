@@ -380,11 +380,11 @@ pub async fn evaluate_pre(
     // surface that to the host the same way as an `args:` pipeline.
     args_modified |= policy_eval.args_modified;
     let goes_on = policy_eval.decision == Decision::Allow && policy_eval.pending.is_none();
-    if args_modified
-        && goes_on
-        && let Err(denial) = follow_last_plugins(payload, DispatchPhase::Pre, plugins).await
-    {
-        policy_eval.decision = denial;
+    if goes_on {
+        match follow_last_plugins(payload, DispatchPhase::Pre, args_modified, plugins).await {
+            Ok(hid) => args_modified |= hid,
+            Err(denial) => policy_eval.decision = denial,
+        }
     }
     taints.extend(policy_eval.taints);
     RouteDecision {
@@ -456,11 +456,11 @@ pub async fn evaluate_post(
     // have rewritten result fields during post_invocation.
     result_modified |= post_eval.result_modified;
     let goes_on = post_eval.decision == Decision::Allow && post_eval.pending.is_none();
-    if result_modified
-        && goes_on
-        && let Err(denial) = follow_last_plugins(payload, DispatchPhase::Post, plugins).await
-    {
-        post_eval.decision = denial;
+    if goes_on {
+        match follow_last_plugins(payload, DispatchPhase::Post, result_modified, plugins).await {
+            Ok(hid) => result_modified |= hid,
+            Err(denial) => post_eval.decision = denial,
+        }
     }
     taints.extend(post_eval.taints);
 
@@ -678,7 +678,10 @@ fn after_last_plugin(pipeline: &Pipeline, bag: &AttributeBag) -> Pipeline {
 }
 
 /// Bring the fields of `phase` in line with what plugins changed after the last
-/// field rule.
+/// field rule. Returns whether anything was hidden.
+///
+/// A rule that hides can leave a value as it was, such as an empty one, so this
+/// does not only depend on whether the policy has `modified` the fields.
 ///
 /// # Errors
 ///
@@ -686,19 +689,22 @@ fn after_last_plugin(pipeline: &Pipeline, bag: &AttributeBag) -> Pipeline {
 async fn follow_last_plugins(
     payload: &mut RoutePayload,
     phase: DispatchPhase,
+    modified: bool,
     plugins: &Arc<dyn PluginInvoker>,
-) -> Result<(), Decision> {
+) -> Result<bool, Decision> {
     let (root, hidden) = match phase {
         DispatchPhase::Pre => (&mut payload.args, &payload.hidden_args),
         DispatchPhase::Post => match payload.result.as_mut() {
             Some(result) => (result, &payload.hidden_result),
-            None => return Ok(()),
+            None => return Ok(false),
         },
     };
+    if !modified && hidden.is_empty() {
+        return Ok(false);
+    }
     hidden
         .follow_plugins(root, plugins, phase, side(phase))
         .await
-        .map(|_| ())
 }
 
 /// Maximum traversal depth, counting path segments and implicit array fan-out.
