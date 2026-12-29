@@ -819,6 +819,15 @@ another one has the same ID and name, the request is denied. The code is
 the edit. A plugin that renames the tool counts as removing the part. The same goes
 for a rule that read the text of a message, if a plugin edit leaves no text part.
 
+### A plugin does not bring back what its rule has hidden
+
+In a rule such as `redact | run(scanner)`, the plugin reads the field as it was
+before the rule. If it changed the field, its version replaced `[REDACTED]`, often with
+most of the original text. PPE now applies the `mask`, `redact`, `hash` and
+`pii.redact` stages before the plugin to the new value as well. A value that `mask`
+cannot take, such as a number, denies. If the plugin is meant to choose the final
+value, such as a token in the place of a card number, take those stages out.
+
 ### A denial by `enum` or a range does not show the value
 
 The reason of such a denial held the value that was refused, such as

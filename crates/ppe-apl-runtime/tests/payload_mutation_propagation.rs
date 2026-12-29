@@ -810,6 +810,45 @@ routes:
     );
 }
 
+/// The plugin reads the content as it was before the rule, so its version would
+/// bring back what the earlier stages hid.
+#[tokio::test]
+async fn a_plugin_that_edits_a_hidden_field_does_not_bring_the_value_back() {
+    for (pipeline, expected) in [
+        ("run(projection-editor)", "plugin-secret"),
+        ("redact | run(projection-editor)", "[REDACTED]"),
+        ("mask(2) | run(projection-editor)", "***********et"),
+        ("mask(2) | run(projection-editor) | redact", "[REDACTED]"),
+    ] {
+        let part = ContentPart::Resource {
+            content: Resource {
+                uri: "original".to_owned(),
+                content: Some("the original secret".to_owned()),
+                ..Resource::default()
+            },
+        };
+        let result = projection_edit_result(
+            ("resource", "cmf.resource_post_fetch", "result"),
+            "content",
+            pipeline,
+            "",
+            vec![part],
+            Target::RewriteResourceContent,
+        )
+        .await;
+        assert!(result.continue_processing, "{pipeline} should allow");
+        let ContentPart::Resource { content } = &forwarded(&result).message.content[0] else {
+            panic!("resource result")
+        };
+        assert_eq!(content.content.as_deref(), Some(expected), "{pipeline}");
+        assert_eq!(
+            content.version.as_deref(),
+            Some("plugin-edited"),
+            "the plugin's edit to another field stays"
+        );
+    }
+}
+
 #[tokio::test]
 async fn allow_without_mutation_reports_no_modification() {
     let mgr = manager_with(

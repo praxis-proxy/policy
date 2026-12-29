@@ -2214,47 +2214,22 @@ pub(crate) async fn evaluate_pipeline_at(
                 };
             },
 
-            Stage::Mask { keep_last } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "mask(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                let chars: Vec<char> = s.chars().collect();
-                let keep = (*keep_last).min(chars.len());
-                let mask_count = chars.len() - keep;
-                let masked: String = std::iter::repeat_n('*', mask_count)
-                    .chain(chars.into_iter().skip(mask_count))
-                    .collect();
-                current = serde_json::Value::String(masked);
-                replaced = true;
-            },
-            Stage::Redact { condition } => {
-                let should_redact = match condition {
-                    None => true,
-                    Some(expr) => match eval_expression(expr, bag) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            return PipelineEvaluation {
-                                outcome: FieldOutcome::Deny {
-                                    reason: err.reason(),
-                                    stage_index: idx,
-                                },
-                                taints,
-                            };
-                        },
+            Stage::Mask { .. } | Stage::Redact { .. } | Stage::Hash => {
+                match hide(stage, &current, bag) {
+                    Ok(Some(hidden)) => {
+                        current = hidden;
+                        replaced = true;
                     },
-                };
-                if should_redact {
-                    current = serde_json::Value::String("[REDACTED]".into());
-                    replaced = true;
+                    Ok(None) => {},
+                    Err(reason) => {
+                        return PipelineEvaluation {
+                            outcome: FieldOutcome::Deny {
+                                reason,
+                                stage_index: idx,
+                            },
+                            taints,
+                        };
+                    },
                 }
             },
             Stage::Omit => {
@@ -2262,15 +2237,6 @@ pub(crate) async fn evaluate_pipeline_at(
                     outcome: FieldOutcome::Omit,
                     taints,
                 };
-            },
-            Stage::Hash => {
-                // Simple deterministic digest — DefaultHasher is fine for
-                // de-identification (not for cryptographic use).
-                use std::hash::{Hash as _, Hasher as _};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                value_for_hash(&current).hash(&mut h);
-                current = serde_json::Value::String(format!("hash:{:016x}", h.finish()));
-                replaced = true;
             },
 
             Stage::Taint { label, scopes } => {
@@ -2280,13 +2246,13 @@ pub(crate) async fn evaluate_pipeline_at(
                 });
             },
             Stage::Plugin { name } => {
-                // Known limitation: `current` carries the edits earlier
-                // stages made, but the invoker's payload does not — a
-                // `mask` before this stage is visible here and invisible
-                // to the plugin, which reads the field from the payload.
-                // Pushing interim pipeline state into the payload would
-                // change what every later plugin in the request sees, so
-                // it's left alone deliberately.
+                // `current` carries the edits earlier stages made, but the
+                // invoker's payload does not — a `mask` before this stage is
+                // visible here and invisible to the plugin, which reads the
+                // field from the payload. Pushing interim pipeline state
+                // into the payload would change what every later plugin in
+                // the request sees, so the edits are made again on what the
+                // plugin returns.
                 let invocation = PluginInvocation::Field {
                     name: field_name,
                     value: &current,
@@ -2304,6 +2270,21 @@ pub(crate) async fn evaluate_pipeline_at(
                                 if let Some(new_value) = outcome.modified_value {
                                     current = new_value;
                                     replaced = true;
+                                    for earlier in pipeline.stages.iter().take(idx) {
+                                        match hide(earlier, &current, bag) {
+                                            Ok(Some(hidden)) => current = hidden,
+                                            Ok(None) => {},
+                                            Err(reason) => {
+                                                return PipelineEvaluation {
+                                                    outcome: FieldOutcome::Deny {
+                                                        reason,
+                                                        stage_index: idx,
+                                                    },
+                                                    taints,
+                                                };
+                                            },
+                                        }
+                                    }
                                 }
                             },
                             Decision::Deny { reason, .. } => {
@@ -2336,17 +2317,16 @@ pub(crate) async fn evaluate_pipeline_at(
                 // lives in run(...) variants of the same scanners; this
                 // stage just records the label so downstream policies can
                 // gate on it. `pii.redact` additionally rewrites the value.
-                let (label, redact): (&str, bool) = match kind {
-                    ScanKind::PiiDetect => ("PII", false),
-                    ScanKind::PiiRedact => ("PII", true),
-                    ScanKind::InjectionScan => ("injection", false),
+                let label = match kind {
+                    ScanKind::PiiDetect | ScanKind::PiiRedact => "PII",
+                    ScanKind::InjectionScan => "injection",
                 };
                 taints.push(TaintEvent {
                     label: label.to_owned(),
                     scopes: vec![TaintScope::Session],
                 });
-                if redact {
-                    current = serde_json::Value::String("[REDACTED]".into());
+                if let Ok(Some(hidden)) = hide(stage, &current, bag) {
+                    current = hidden;
                     replaced = true;
                 }
             },
@@ -2359,6 +2339,55 @@ pub(crate) async fn evaluate_pipeline_at(
         FieldOutcome::Pass
     };
     PipelineEvaluation { outcome, taints }
+}
+
+/// What `stage` puts in the place of `value` to hide it, or `None` if it leaves
+/// the value as it is. `omit` ends the pipeline, so it is not among these.
+///
+/// # Errors
+///
+/// The reason to deny when the stage cannot do its part.
+fn hide(
+    stage: &Stage,
+    value: &serde_json::Value,
+    bag: &AttributeBag,
+) -> Result<Option<serde_json::Value>, String> {
+    let hidden = match stage {
+        Stage::Mask { keep_last } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "mask(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let mask_count = chars.len().saturating_sub(*keep_last);
+            std::iter::repeat_n('*', mask_count)
+                .chain(chars.into_iter().skip(mask_count))
+                .collect()
+        },
+        Stage::Redact { condition } => {
+            if let Some(condition) = condition
+                && !eval_expression(condition, bag).map_err(|err| err.reason())?
+            {
+                return Ok(None);
+            }
+            "[REDACTED]".to_owned()
+        },
+        Stage::Scan {
+            kind: ScanKind::PiiRedact,
+        } => "[REDACTED]".to_owned(),
+        Stage::Hash => {
+            // Simple deterministic digest — DefaultHasher is fine for
+            // de-identification (not for cryptographic use).
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            value_for_hash(value).hash(&mut h);
+            format!("hash:{:016x}", h.finish())
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(serde_json::Value::String(hidden)))
 }
 
 fn type_check(tc: &TypeCheck, v: &serde_json::Value) -> bool {
@@ -4655,6 +4684,106 @@ mod tests {
                 label: "PII".into(),
                 scopes: vec![TaintScope::Session],
             }]
+        );
+    }
+
+    /// A plugin reads the field as it was before the pipeline, so what it
+    /// returns has to be hidden again.
+    #[tokio::test]
+    async fn what_a_stage_hides_stays_hidden_after_a_plugin() {
+        let new_value = |value: serde_json::Value| PluginOutcome {
+            decision: Decision::Allow,
+            taints: Vec::new(),
+            modified_value: Some(value),
+        };
+        let plugins: Arc<dyn PluginInvoker> = Arc::new(PipePlugin {
+            outcomes: std::collections::HashMap::from([
+                ("a".to_owned(), new_value(json!("a-secret"))),
+                ("b".to_owned(), new_value(json!("b-secret"))),
+                ("number".to_owned(), new_value(json!(5))),
+            ]),
+        });
+        let run = |name: &str| Stage::Plugin { name: name.into() };
+        let redact_if = |key: &str| Stage::Redact {
+            condition: Some(Expression::Condition(Condition::IsTrue {
+                key: key.to_owned(),
+            })),
+        };
+        let scan = Stage::Scan {
+            kind: ScanKind::PiiRedact,
+        };
+        let digest = {
+            let hashed = hide(&Stage::Hash, &json!("a-secret"), &AttributeBag::new());
+            hashed.expect("a digest").expect("a new value")
+        };
+        let mut bag = AttributeBag::new();
+        bag.set("yes", true);
+        bag.set("no", false);
+
+        for (stages, expected) in [
+            (
+                vec![Stage::Redact { condition: None }, run("a")],
+                json!("[REDACTED]"),
+            ),
+            (vec![redact_if("yes"), run("a")], json!("[REDACTED]")),
+            (vec![redact_if("no"), run("a")], json!("a-secret")),
+            (vec![scan, run("a")], json!("[REDACTED]")),
+            (vec![Stage::Hash, run("a")], digest),
+            (
+                vec![Stage::Mask { keep_last: 2 }, run("a")],
+                json!("******et"),
+            ),
+            (
+                vec![
+                    Stage::Mask { keep_last: 4 },
+                    run("a"),
+                    Stage::Mask { keep_last: 2 },
+                    run("b"),
+                ],
+                json!("******et"),
+            ),
+            // A check looks at the value that it was written for.
+            (
+                vec![
+                    Stage::Length {
+                        min: None,
+                        max: Some(3),
+                    },
+                    run("a"),
+                ],
+                json!("a-secret"),
+            ),
+        ] {
+            let result = evaluate_pipeline(
+                &make_pipeline(stages.clone()),
+                &json!("raw"),
+                &bag,
+                &plugins,
+                "note",
+                crate::step::DispatchPhase::Pre,
+            )
+            .await;
+            assert_eq!(
+                result.outcome,
+                FieldOutcome::Replace(expected),
+                "{stages:?}"
+            );
+        }
+
+        let stages = vec![Stage::Mask { keep_last: 2 }, run("number")];
+        let result = evaluate_pipeline(
+            &make_pipeline(stages),
+            &json!("raw"),
+            &bag,
+            &plugins,
+            "note",
+            crate::step::DispatchPhase::Pre,
+        )
+        .await;
+        assert!(
+            matches!(result.outcome, FieldOutcome::Deny { stage_index: 1, .. }),
+            "a number cannot be masked: {:?}",
+            result.outcome
         );
     }
 

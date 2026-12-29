@@ -548,6 +548,11 @@ Stages execute from left to right:
 | Scans | `pii.redact`, `pii.detect`, `injection.scan` |
 | Plugin dispatch | `run(name)` |
 
+A plugin reads the field as it was before the pipeline. If it returns a new
+value, the `mask`, `redact`, `hash` and `pii.redact` stages before it are applied
+to that value too, so it cannot bring back what they hid. Checks are not run
+again. If a plugin is to choose the final value, leave those stages out.
+
 An empty stage is invalid, including one created by a leading, trailing, or
 doubled `|`.
 

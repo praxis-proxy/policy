@@ -88,6 +88,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   text, number or Boolean denies, and one on all fields of a resource or prompt
   result fails the load. Denials by `enum` or a range no longer show the refused
   value. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin cannot undo the stages before it in a field rule.** In
+  `redact | run(plugin)`, a new value from the plugin is redacted as well. The same
+  goes for `mask`, `hash` and `pii.redact`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A host that registers an enforcing plugin again must keep it enforcing.**
   Requests that a revocation checker covers deny unless it is registered again
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin
