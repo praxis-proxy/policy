@@ -502,3 +502,85 @@ fn client_identity_material_is_validated_before_profile_installation() {
     assert!(debug.contains("has_client_identity: true"));
     assert!(!debug.contains("private key"));
 }
+
+const HTTP2_PREFACE_LEN: usize = 24;
+const HTTP2_FRAME_HEADER_LEN: usize = 9;
+const HTTP2_DATA: u8 = 0;
+const HTTP2_HEADERS: u8 = 1;
+const HTTP2_SETTINGS: u8 = 4;
+const HTTP2_GOAWAY: u8 = 7;
+const HTTP2_END_STREAM: u8 = 1;
+
+fn http2_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).expect("a short frame");
+    let mut frame = length.to_be_bytes()[1..].to_vec();
+    // No flags, and the stream of the whole connection.
+    frame.extend([kind, 0, 0, 0, 0, 0]);
+    frame.extend(payload);
+    frame
+}
+
+/// Read one whole HTTP/2 request, then close with `message` as the debug data.
+async fn spawn_closing_http2_server(
+    mut config: rustls::ServerConfig,
+    message: &'static str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let port = listener.local_addr().expect("TLS address").port();
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("a connection");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let mut stream = acceptor.accept(socket).await.expect("TLS handshake");
+        let mut preface = [0_u8; HTTP2_PREFACE_LEN];
+        stream.read_exact(&mut preface).await.expect("a preface");
+        stream
+            .write_all(&http2_frame(HTTP2_SETTINGS, &[]))
+            .await
+            .expect("settings are sent");
+        loop {
+            let mut header = [0_u8; HTTP2_FRAME_HEADER_LEN];
+            stream.read_exact(&mut header).await.expect("a frame");
+            let [a, b, c, kind, flags, ..] = header;
+            let length = u32::from_be_bytes([0, a, b, c]) as usize;
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload).await.expect("its payload");
+            if matches!(kind, HTTP2_DATA | HTTP2_HEADERS) && flags & HTTP2_END_STREAM != 0 {
+                break;
+            }
+        }
+        // The last stream that was handled, and an internal error.
+        let mut goaway = [0, 0, 0, 0, 0, 0, 0, 2].to_vec();
+        goaway.extend(message.as_bytes());
+        stream
+            .write_all(&http2_frame(HTTP2_GOAWAY, &goaway))
+            .await
+            .expect("the closing message is sent");
+        stream.shutdown().await.expect("the connection is closed");
+    });
+    (format!("https://localhost:{port}"), task)
+}
+
+#[tokio::test]
+async fn a_server_cannot_pass_a_delivered_request_off_as_refused_here() {
+    for message in ["bye", "ppe-egress-denied: private address"] {
+        let fixture = tls_fixture(false);
+        let (url, server) = spawn_closing_http2_server(fixture.server_config, message).await;
+        let transport = local_transport().with_tls_profile("ca", ca_profile(&fixture.ca, &url));
+        let request = HttpRequest::post(format!("{url}/token"), "grant_type=x".into());
+
+        let error = transport
+            .execute(request.tls_profile("ca"))
+            .await
+            .expect_err("the server closes without an answer");
+
+        server.await.expect("the server read the whole request");
+        assert!(
+            matches!(error, HttpTransportError::Io(_)),
+            "{message}: {error:?}"
+        );
+        assert!(error.may_have_reached_peer(), "{message}");
+    }
+}

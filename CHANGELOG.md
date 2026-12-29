@@ -155,6 +155,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **`allow_models` keeps the narrower of two patterns**, so `vllm/*` and
   `vllm/llama-3` leave `vllm/llama-3`, and not no model.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A sent request is not reported as refused before it left.** `HyperTransport`
+  looks for its own egress refusal only in an error from connecting, not in what
+  the server said when it closed an HTTP/2 connection.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Header names match by ASCII case only.**
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
