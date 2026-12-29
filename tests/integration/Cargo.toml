@@ -28,10 +28,14 @@ experimental-ratelimit = ["suite", "praxis-policy-test-utils/experimental-rateli
 experimental-ratelimit-redis = [
   "experimental-ratelimit",
   "praxis-policy/experimental-ratelimit-redis",
+  "dep:async-trait",
+  "dep:limitador",
   "dep:redis",
 ]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
+limitador = { workspace = true, optional = true }
 redis = { version = "1.7", optional = true, default-features = false, features = ["connection-manager", "tokio-comp"] }
 
 # No features here: test-utils' `suite` turns on what these need.

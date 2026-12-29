@@ -251,9 +251,19 @@ pub(super) struct RateLimitConfig {
     pub missing_usage_charge: Option<NonZeroU32>,
     pub namespace: String,
     #[serde(default)]
+    pub on_store_error: OnStoreError,
+    #[serde(default)]
     pub unit: AccountingUnit,
     #[serde(default)]
     pub storage: Storage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OnStoreError {
+    #[default]
+    Deny,
+    Allow,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -288,6 +298,9 @@ fn default_bindings() -> BTreeMap<String, String> {
 
 impl RateLimitConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
+        if self.on_store_error == OnStoreError::Allow && matches!(self.storage, Storage::Memory) {
+            return Err("on_store_error: allow requires storage: redis".to_owned());
+        }
         if self.namespace.trim().is_empty() {
             return Err("namespace must be non-empty".to_owned());
         }

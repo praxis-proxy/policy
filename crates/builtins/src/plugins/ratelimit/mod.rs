@@ -13,7 +13,9 @@
 //! and counters, built once per loaded config.
 //!
 //! Redis storage uses connections supplied by the host and shares matching
-//! counters across instances.
+//! counters across instances. Set `config.on_store_error: allow` to admit
+//! requests when a Redis check encounters a transient store error or
+//! times out. The default is to deny when the check cannot complete.
 //!
 //! The in-memory counter store holds about `counter_capacity` counters that have
 //! `variables`. When it is full, it either evicts a less used counter or keeps

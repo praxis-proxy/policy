@@ -17,6 +17,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Limitador counter-store outage policy.** Redis-backed limits can set
+  `config.on_store_error: allow` to continue on eligible store failures.
+  The default denies.
+
+### Changed
+
+- **Redis operation deadline.** Existing Redis-backed limits now use a
+  one-second timeout for checks and token reports when the host provides
+  no invocation deadline. The timeout applies in both outage modes. A
+  slow check can return 503 in the default mode. A slow token report can
+  finish without a confirmed charge.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added
