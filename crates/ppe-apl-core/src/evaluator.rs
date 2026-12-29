@@ -32,7 +32,7 @@ use crate::attributes::{AttributeBag, AttributeValue, NotAPathSegment};
 use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope, TypeCheck};
 use crate::route::Hidden;
 use crate::rules::{CompareOp, Condition, Effect, Expression, Literal, Rule};
-use crate::step::{FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
+use crate::step::{FieldAfterPlugins, FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
 
 /// What stands in the place of a value that a rule redacted.
 pub(crate) const REDACTED: &str = "[REDACTED]";
@@ -2199,8 +2199,17 @@ pub(crate) async fn evaluate_pipeline_at(
                         taints.extend(outcome.taints);
                         match outcome.decision {
                             Decision::Allow => {
-                                let Some(written) = outcome.modified_value else {
-                                    continue;
+                                let written = match outcome.modified_value {
+                                    Some(value) => value,
+                                    None if plugins.field_after_plugins(phase, location).await
+                                        == FieldAfterPlugins::Removed =>
+                                    {
+                                        return PipelineEvaluation {
+                                            outcome: FieldOutcome::Omit,
+                                            taints,
+                                        };
+                                    },
+                                    None => continue,
                                 };
                                 match hidden.hide_value(location.path, written) {
                                     Ok(value) => current = value,

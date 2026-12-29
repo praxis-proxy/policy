@@ -34,8 +34,8 @@ use crate::evaluator::{Decision, FieldOutcome, evaluate_effects, evaluate_pipeli
 use crate::pipeline::{Pipeline, Stage, TaintEvent};
 use crate::rules::CompiledRoute;
 use crate::step::{
-    DelegationInvoker, DispatchPhase, ElicitationInvoker, FieldLocation, FieldParent, PdpResolver,
-    PluginInvoker,
+    DelegationInvoker, DispatchPhase, ElicitationInvoker, FieldAfterPlugins, FieldLocation,
+    FieldParent, PdpResolver, PluginInvoker,
 };
 
 /// Deepest structured input a PDP step accepts, the default recursion limit
@@ -365,7 +365,7 @@ pub async fn evaluate_pre(
         }
     }
 
-    let policy_eval = evaluate_effects(
+    let mut policy_eval = evaluate_effects(
         &route.pre_invocation,
         bag,
         pdp,
@@ -379,6 +379,13 @@ pub async fn evaluate_pre(
     // FieldOps inside `do:` may have rewritten args during policy —
     // surface that to the host the same way as an `args:` pipeline.
     args_modified |= policy_eval.args_modified;
+    let goes_on = policy_eval.decision == Decision::Allow && policy_eval.pending.is_none();
+    if args_modified
+        && goes_on
+        && let Err(denial) = follow_last_plugins(payload, DispatchPhase::Pre, plugins).await
+    {
+        policy_eval.decision = denial;
+    }
     taints.extend(policy_eval.taints);
     RouteDecision {
         decision: policy_eval.decision,
@@ -434,7 +441,7 @@ pub async fn evaluate_post(
         }
     }
 
-    let post_eval = evaluate_effects(
+    let mut post_eval = evaluate_effects(
         &route.post_invocation,
         bag,
         pdp,
@@ -448,6 +455,13 @@ pub async fn evaluate_post(
     // Same reason as the policy phase: a `do:`-embedded FieldOp may
     // have rewritten result fields during post_invocation.
     result_modified |= post_eval.result_modified;
+    let goes_on = post_eval.decision == Decision::Allow && post_eval.pending.is_none();
+    if result_modified
+        && goes_on
+        && let Err(denial) = follow_last_plugins(payload, DispatchPhase::Post, plugins).await
+    {
+        post_eval.decision = denial;
+    }
     taints.extend(post_eval.taints);
 
     RouteDecision {
@@ -540,15 +554,22 @@ pub(crate) async fn run_field_rule(
         reason: Some(reason),
         rule_source: refusal.code(side, source),
     };
+    // Start from what plugins made of the fields, not from what the request held.
+    *modified |= hidden.follow_plugins(root, plugins, phase, source).await?;
     // Expand intermediate arrays; excessive fan-out and a dotted member the
     // rule cannot reach fail closed.
     let paths = field_rule_paths(root, field, &pipeline.stages)
         .map_err(|refusal| deny((refusal, refusal.reason(side, field))))?;
+    let runs_plugins = pipeline
+        .stages
+        .iter()
+        .any(|stage| matches!(stage, Stage::Plugin { .. }));
     let mut hides = HidingRule::new(pipeline, bag);
+    let mut left_by_plugins = Vec::new();
     let mut omissions = Vec::new();
     let mut outcome = Ok(());
     for path in paths {
-        let Some(current) = get_concrete(root, &path).cloned() else {
+        let Some(mut current) = get_concrete(root, &path).cloned() else {
             continue; // missing field on this element → no pipeline to run
         };
         let parents = field_parents(root, &path).unwrap_or_default();
@@ -557,11 +578,34 @@ pub(crate) async fn run_field_rule(
             parents: &parents,
         };
         hides.found(&path, &parents);
+        // A plugin can write this value while it runs for another one.
+        if !left_by_plugins.is_empty() {
+            match plugins.field_after_plugins(phase, location).await {
+                FieldAfterPlugins::Holds(value) => {
+                    current = hidden
+                        .hide_value(&path, value)
+                        .map_err(|reason| Decision::Deny {
+                            reason: Some(reason),
+                            rule_source: source.to_owned(),
+                        })?;
+                },
+                FieldAfterPlugins::Removed => {
+                    left_by_plugins.push((path.clone(), parents, FieldAfterPlugins::Removed));
+                    *modified |= omit_field(root, path, &mut omissions, plugins, phase).await;
+                    continue;
+                },
+                FieldAfterPlugins::Unknown => {},
+            }
+        }
         let eval = evaluate_pipeline_at(
             pipeline, &current, bag, plugins, field, phase, location, hidden,
         )
         .await;
         taints.extend(eval.taints);
+        if runs_plugins {
+            let left = plugins.field_after_plugins(phase, location).await;
+            left_by_plugins.push((path.clone(), parents.clone(), left));
+        }
         match eval.outcome {
             FieldOutcome::Pass => {},
             FieldOutcome::Replace(new_val) => {
@@ -586,8 +630,75 @@ pub(crate) async fn run_field_rule(
     }
     *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
     outcome?;
+    // While it ran for one value, a plugin may have changed another one that the
+    // rule had already checked.
+    if runs_plugins {
+        let checks = after_last_plugin(pipeline, bag);
+        for (path, parents, left) in &left_by_plugins {
+            let location = FieldLocation { parents, path };
+            let now = plugins.field_after_plugins(phase, location).await;
+            if now == *left {
+                continue;
+            }
+            let deny = |reason| Decision::Deny {
+                reason: Some(reason),
+                rule_source: source.to_owned(),
+            };
+            let value = match &now {
+                FieldAfterPlugins::Holds(value) => value,
+                FieldAfterPlugins::Removed => continue,
+                FieldAfterPlugins::Unknown => return Err(deny(hiding::MOVED.to_owned())),
+            };
+            let value = hidden.hide_value(path, value.clone()).map_err(deny)?;
+            let eval = evaluate_pipeline_at(
+                &checks, &value, bag, plugins, field, phase, location, hidden,
+            )
+            .await;
+            if let FieldOutcome::Deny { reason, .. } = eval.outcome {
+                return Err(deny(reason));
+            }
+        }
+    }
     hidden.add(hides);
+    if runs_plugins {
+        *modified |= hidden.follow_plugins(root, plugins, phase, source).await?;
+    }
     Ok(())
+}
+
+/// What `pipeline` does to a value that its last plugin has left: the stages
+/// before that plugin which hide, and all stages after it.
+fn after_last_plugin(pipeline: &Pipeline, bag: &AttributeBag) -> Pipeline {
+    let is_plugin = |stage: &Stage| matches!(stage, Stage::Plugin { .. });
+    let last = pipeline.stages.iter().rposition(is_plugin).unwrap_or(0);
+    let (before, after) = pipeline.stages.split_at(last);
+    let mut stages = hiding::stages_that_hide(before, bag);
+    stages.extend(after.iter().filter(|stage| !is_plugin(stage)).cloned());
+    Pipeline { stages }
+}
+
+/// Bring the fields of `phase` in line with what plugins changed after the last
+/// field rule.
+///
+/// # Errors
+///
+/// As [`Hidden::follow_plugins`].
+async fn follow_last_plugins(
+    payload: &mut RoutePayload,
+    phase: DispatchPhase,
+    plugins: &Arc<dyn PluginInvoker>,
+) -> Result<(), Decision> {
+    let (root, hidden) = match phase {
+        DispatchPhase::Pre => (&mut payload.args, &payload.hidden_args),
+        DispatchPhase::Post => match payload.result.as_mut() {
+            Some(result) => (result, &payload.hidden_result),
+            None => return Ok(()),
+        },
+    };
+    hidden
+        .follow_plugins(root, plugins, phase, side(phase))
+        .await
+        .map(|_| ())
 }
 
 /// Maximum traversal depth, counting path segments and implicit array fan-out.

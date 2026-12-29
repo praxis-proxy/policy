@@ -69,11 +69,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use praxis_policy_core::cmf::CmfHook;
+use praxis_policy_core::cmf::{CmfHook, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::extensions::{MetadataOutcome, ResolvedSession};
 use praxis_policy_core::hooks::HookPhase;
-use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::hooks::payload::{Extensions, PluginPayload as _};
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
@@ -83,15 +83,18 @@ use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::pipeline::{TaintEvent, TaintScope};
 use praxis_policy_apl_core::step::{
-    DispatchPhase, FetchStep, FieldLocation, FieldParent, MetadataFetchError, MetadataFetchOutcome,
-    PluginError, PluginInvocation, PluginInvoker, PluginOutcome,
+    DispatchPhase, FetchStep, FieldAfterPlugins, FieldLocation, FieldParent, MetadataFetchError,
+    MetadataFetchOutcome, PluginError, PluginInvocation, PluginInvoker, PluginOutcome,
 };
 
 use crate::dispatch_plan::RouteDispatchPlan;
 use crate::message_projection::{
     ENVELOPE_REPLACED_CODE, EnvelopeReplaced, FieldWrite, Projection, ResultIdentity,
+    apply_written_paths,
 };
-use crate::payload_fields::{PayloadFields, field_value_for_identity, payload_identities};
+use crate::payload_fields::{
+    PayloadFields, field_value_for_identity, fields_for_identity, payload_identities,
+};
 use crate::session_store::{SessionStore, SessionStoreError};
 
 /// The invoker an MCP or A2A route builds: CMF hooks, carrying the request's
@@ -137,6 +140,9 @@ where
     /// parts only, so a redaction of a `ToolResult` (or any other
     /// non-text part) looks identical to no mutation at all.
     payload_modified: AtomicBool,
+    /// For each phase, whether a plugin has changed the payload since the policy
+    /// last took over its fields.
+    fields_changed: [AtomicBool; 2],
     /// Pre-resolved per-route plugin lineup. Built (or fetched from a
     /// shared `DispatchCache`) at request start by the host.
     plan: Arc<RouteDispatchPlan>,
@@ -274,6 +280,7 @@ where
             extensions: Arc::new(Mutex::new(extensions)),
             payload: Arc::new(Mutex::new(payload)),
             payload_modified: AtomicBool::new(false),
+            fields_changed: Default::default(),
             plan,
             session_id,
             session_owner,
@@ -587,6 +594,9 @@ where
                 // flag is visible to `payload_was_modified` even when
                 // this call ran on a `dispatch_parallel` branch task.
                 self.payload_modified.store(true, Ordering::Release);
+                for changed in &self.fields_changed {
+                    changed.store(true, Ordering::Release);
+                }
                 match invocation {
                     PluginInvocation::Field { name, phase, .. } => {
                         let rewritten = match field_value_for_identity(
@@ -670,6 +680,14 @@ where
         })
     }
 
+    fn fields_changed(&self, phase: DispatchPhase) -> &AtomicBool {
+        let [pre, post] = &self.fields_changed;
+        match phase {
+            DispatchPhase::Pre => pre,
+            DispatchPhase::Post => post,
+        }
+    }
+
     pub(crate) fn identity(&self, phase: DispatchPhase) -> &ResultIdentity {
         match (phase, self.projection) {
             (DispatchPhase::Pre, Projection::Resource) => &self.identities[0],
@@ -749,6 +767,65 @@ where
                 value: value.cloned(),
             },
         ));
+    }
+
+    async fn take_plugin_edits(
+        &self,
+        phase: DispatchPhase,
+    ) -> Result<Option<serde_json::Value>, Decision> {
+        let denial = |error| result_target_denial(error, phase);
+        if !self.fields_changed(phase).swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        let fields = {
+            let payload = self.payload.lock().await;
+            fields_for_identity(&*payload, phase, self.projection, self.identity(phase))
+        };
+        let Some(fields) = fields.map_err(denial)? else {
+            return Ok(None);
+        };
+        // The policy's edits so far are made again from here, which must not
+        // hide that a list they reached into has changed its length.
+        let writes = self.field_writes(phase).await;
+        if !writes.is_empty() {
+            let mut merged = fields.clone();
+            apply_written_paths(
+                &mut merged,
+                writes,
+                self.projection,
+                phase == DispatchPhase::Pre,
+            )
+            .map_err(denial)?;
+        }
+        Ok(Some(fields))
+    }
+
+    async fn field_after_plugins(
+        &self,
+        phase: DispatchPhase,
+        location: FieldLocation<'_>,
+    ) -> FieldAfterPlugins {
+        // Without its parents, a path does not say where the field was.
+        let is_placed = !location.parents.is_empty() || location.path.is_empty();
+        if !is_placed || !self.payload_was_modified() {
+            return FieldAfterPlugins::Unknown;
+        }
+        let payload = self.payload.lock().await;
+        match field_value_for_identity(
+            &*payload,
+            &location.path.join("."),
+            phase,
+            self.projection,
+            self.identity(phase),
+            Some(location),
+        ) {
+            Ok(Some(value)) => FieldAfterPlugins::Holds(value),
+            // The whole value cannot be removed, and may not be read this way.
+            Ok(None) if !location.path.is_empty() && payload.as_any().is::<MessagePayload>() => {
+                FieldAfterPlugins::Removed
+            },
+            Ok(None) | Err(_) => FieldAfterPlugins::Unknown,
+        }
     }
 
     /// Dispatch one resolved source and publish its validated acquired facts.

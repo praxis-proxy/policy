@@ -829,16 +829,51 @@ for a rule that read the text of a message, if a plugin edit leaves no text part
 ### A plugin does not bring back what its rule has hidden
 
 In a rule such as `redact | run(scanner)`, the plugin reads the field from the
-message, which does not have the edits of the policy. If it changed the field, its version replaced `[REDACTED]`, often with
-most of the original text. PPE now applies the `mask`, `redact`, `hash` and
-`pii.redact` stages before the plugin to the new value as well. A value that `mask`
-cannot take, such as a number, denies. If the plugin is meant to choose the final
-value, such as a token in the place of a card number, take those stages out.
+message, which does not have the edits of the policy. If it changed the field, its
+version replaced `[REDACTED]`, often with most of the original text. PPE now applies the
+`mask`, `redact`, `hash` and `pii.redact` stages before the plugin to the new value as
+well. A value that `mask` cannot take, such as a number, denies. If the plugin is meant
+to choose the final value, such as a token in the place of a card number, take those
+stages out.
 
 What earlier rules hid or omitted stays that way too. With `user.ssn: redact` and then
 `user: run(scanner)`, the plugin's version of `user` still holds the original
 `user.ssn`, so PPE redacts it again. If an earlier `mask` cannot take the plugin's
 value, the value becomes `[REDACTED]`.
+
+### A field rule reads what plugins left
+
+A field rule read the message as PPE received it, apart from what a plugin of the same
+rule wrote to the field it ran for, and its result replaced the plugin's. So
+`run(trim) | run(remove)` wrote the trimmed value back after the second plugin had
+removed the field, and `mask(4) | run(tokenize)` on a list masked the original of every
+item but the first if the plugin replaced them all at once.
+
+A field rule now starts from the fields as plugins left them, with what earlier rules
+hid still hidden, and the message leaves in the same state. This also holds for a plugin
+step after the last rule: `args.id | mask(4)` and then `run(remove)` leaves no `id`, and
+if the plugin writes a new `id` instead, that one is masked.
+
+- A check such as `enum` that stands after a plugin sees the plugin's value and can deny
+  it. In a list, the checks after the last plugin of a rule look at an item again if the
+  plugin changed it while it ran for another one.
+- If a plugin changes a field after the last rule that checks it, the plugin's value
+  leaves unchecked. Before, a value that a `run(plugin) | enum(...)` rule had accepted
+  replaced it. Put checks after the last plugin.
+- If a plugin sets a field to `null` or a number, a later `mask`, `str` or `len` on it
+  denies. If an earlier rule had hidden the field, PPE redacts a number first, so they
+  see `[REDACTED]`.
+- A `content` that a plugin clears in a resource or prompt result counts as `null`, and
+  `redact` or `hash` fills it again.
+- A field rule after a plugin denies if PPE can no longer tell which tool call, result or
+  other part it means, for example because two calls share an ID and a name.
+- A field that a plugin adds where the rule had found none is not hidden. Put the rule
+  after the plugin. This does not help if the plugin adds the whole tool call, result,
+  resource or prompt, since PPE picks the part that rules read when the request arrives.
+- After a rule omits an item of a list, a later rule that runs a plugin on the items of
+  that list denies. Name the whole list in that rule, or run the plugin first.
+
+Conditions still read the request as it came.
 
 ### A denial by `enum` or a range does not show the value
 

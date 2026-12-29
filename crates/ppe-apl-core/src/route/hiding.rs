@@ -7,17 +7,20 @@
 //! writes can hold a value that a rule has already hidden.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::{field_parents, get_concrete, last_first, remove_concrete, set_concrete};
 use crate::attributes::AttributeBag;
-use crate::evaluator::{REDACTED, evaluate_condition, hide};
+use crate::evaluator::{Decision, REDACTED, evaluate_condition, hide};
 use crate::pipeline::{Pipeline, ScanKind, Stage};
-use crate::step::FieldParent;
+use crate::step::{DispatchPhase, FieldParent, PluginInvoker};
 
-/// Why a request denies if a hidden value can no longer be found.
-const MOVED: &str = "a plugin changed the objects or lists around a field that a rule had hidden";
+/// Why a request denies if a value that a rule hid or checked can no longer be
+/// found.
+pub(super) const MOVED: &str =
+    "a plugin changed the objects or lists around a field that a rule had handled";
 
 /// The field rules that have run on one side of a request and hid a value.
 #[derive(Clone, Debug, Default)]
@@ -33,31 +36,20 @@ pub(super) struct HidingRule {
     places: BTreeMap<Vec<String>, Vec<FieldParent>>,
 }
 
+/// An edit of the policy in the fields that plugins left.
+struct Edit {
+    path: Vec<String>,
+    /// The containers before the edit.
+    parents: Vec<FieldParent>,
+    /// `None` for an omission.
+    value: Option<Value>,
+}
+
 impl HidingRule {
     /// Start for a rule that is about to run.
     pub(super) fn new(pipeline: &Pipeline, bag: &AttributeBag) -> Self {
-        let mut stages = Vec::new();
-        for stage in &pipeline.stages {
-            match stage {
-                // Without an answer, the rule denies.
-                Stage::Redact {
-                    condition: Some(condition),
-                } if !evaluate_condition(condition, bag).unwrap_or(true) => {},
-                Stage::Redact { .. } => stages.push(Stage::Redact { condition: None }),
-                Stage::Mask { .. }
-                | Stage::Hash
-                | Stage::Scan {
-                    kind: ScanKind::PiiRedact,
-                } => stages.push(stage.clone()),
-                Stage::Omit => {
-                    stages.push(Stage::Omit);
-                    break;
-                },
-                _ => {},
-            }
-        }
         Self {
-            stages,
+            stages: stages_that_hide(&pipeline.stages, bag),
             places: BTreeMap::new(),
         }
     }
@@ -117,6 +109,31 @@ impl HidingRule {
     }
 }
 
+/// Those of `stages` that hide a value, with the conditions that hold now.
+pub(super) fn stages_that_hide(stages: &[Stage], bag: &AttributeBag) -> Vec<Stage> {
+    let mut hiding = Vec::new();
+    for stage in stages {
+        match stage {
+            // Without an answer, the rule denies.
+            Stage::Redact {
+                condition: Some(condition),
+            } if !evaluate_condition(condition, bag).unwrap_or(true) => {},
+            Stage::Redact { .. } => hiding.push(Stage::Redact { condition: None }),
+            Stage::Mask { .. }
+            | Stage::Hash
+            | Stage::Scan {
+                kind: ScanKind::PiiRedact,
+            } => hiding.push(stage.clone()),
+            Stage::Omit => {
+                hiding.push(Stage::Omit);
+                break;
+            },
+            _ => {},
+        }
+    }
+    hiding
+}
+
 impl Hidden {
     /// Remember a rule that has run, if it hid a value.
     pub(super) fn add(&mut self, rule: HidingRule) {
@@ -135,10 +152,44 @@ impl Hidden {
         Ok(value)
     }
 
-    /// Hide in `value`, which stands at `path`, what the rules hid there. What a
-    /// stage cannot hide, such as a number for `mask`, is redacted, unless it is
-    /// `null`.
-    fn hide_again(&self, value: &mut Value, path: &[String]) -> Result<(), String> {
+    /// If a plugin has changed the message, replace `root` by the fields as they
+    /// are now, with what the rules hid hidden again. The message that goes on is
+    /// built the same way, so a rule reads what would be sent.
+    ///
+    /// Returns whether anything was hidden.
+    ///
+    /// # Errors
+    ///
+    /// The denial, if the fields are gone or a hidden value can no longer be found.
+    pub(super) async fn follow_plugins(
+        &self,
+        root: &mut Value,
+        plugins: &Arc<dyn PluginInvoker>,
+        phase: DispatchPhase,
+        source: &str,
+    ) -> Result<bool, Decision> {
+        let Some(mut fields) = plugins.take_plugin_edits(phase).await? else {
+            return Ok(false);
+        };
+        let edits = self
+            .hide_again(&mut fields, &[])
+            .map_err(|reason| Decision::Deny {
+                reason: Some(reason),
+                rule_source: source.to_owned(),
+            })?;
+        for edit in &edits {
+            plugins
+                .record_field_write(&edit.path, phase, edit.value.as_ref(), &edit.parents)
+                .await;
+        }
+        *root = fields;
+        Ok(!edits.is_empty())
+    }
+
+    /// Hide in `value`, which stands at `path`, what the rules hid there, and
+    /// return the edits in order, with paths from `value` on. What a stage cannot
+    /// hide, such as a number for `mask`, is redacted, unless it is `null`.
+    fn hide_again(&self, value: &mut Value, path: &[String]) -> Result<Vec<Edit>, String> {
         // Indexes count the items that were left at the time of each rule.
         let mut path = path.to_vec();
         let mut rules = Vec::new();
@@ -147,12 +198,13 @@ impl Hidden {
             rules.push((rule, path.clone()));
         }
         let no_conditions = AttributeBag::new();
+        let mut edits = Vec::new();
         for (rule, path) in rules.into_iter().rev() {
             let mut omitted = Vec::new();
             for (place, parents) in rule.places_under(&path) {
                 let below = place.get(path.len()..).unwrap_or_default().to_vec();
-                let parents = parents.get(path.len()..).unwrap_or_default();
-                if field_parents(value, &below).as_deref() != Some(parents) {
+                let parents = parents.get(path.len()..).unwrap_or_default().to_vec();
+                if field_parents(value, &below).as_deref() != Some(parents.as_slice()) {
                     return Err(MOVED.to_owned());
                 }
                 let Some(before) = get_concrete(value, &below) else {
@@ -175,15 +227,27 @@ impl Hidden {
                     }
                 }
                 if after != *before {
-                    set_concrete(value, &below, after);
+                    set_concrete(value, &below, after.clone());
+                    edits.push(Edit {
+                        path: below.clone(),
+                        parents,
+                        value: Some(after),
+                    });
                 }
             }
             last_first(&mut omitted);
             for path in omitted {
-                remove_concrete(value, &path);
+                let parents = field_parents(value, &path).unwrap_or_default();
+                if remove_concrete(value, &path) {
+                    edits.push(Edit {
+                        path,
+                        parents,
+                        value: None,
+                    });
+                }
             }
         }
-        Ok(())
+        Ok(edits)
     }
 }
 

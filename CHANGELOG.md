@@ -96,6 +96,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   goes for `mask`, `hash` and `pii.redact`, and for what earlier rules hid or
   omitted, also inside an object or list that the plugin writes.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a field rule goes on from what plugins wrote.** A field that a plugin
+  removed stays removed. Before, a rule that had changed it wrote the old value
+  back. A rule reads each field and list item as plugins left it, and what a rule
+  hid is hidden in what plugins write later. A field rule after a plugin denies if
+  PPE can no longer tell which part of the message it means. An invoker that wraps
+  another `PluginInvoker` must forward `take_plugin_edits` and
+  `field_after_plugins`. A `RoutePayload` can only be built with its constructors.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A host that registers an enforcing plugin again must keep it enforcing.**
   Requests that a revocation checker covers deny unless it is registered again
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin

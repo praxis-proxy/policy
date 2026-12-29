@@ -86,11 +86,19 @@ async fn what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule() {
             ["user.ssn: mask(4)", "user.ssn: run(count)"],
             json!({"user": {"ssn": "[REDACTED]", "name": 3}}),
         ),
-        // Only what a rule did hide.
+        // Conditions count as they did when the rule ran.
         (
             &user,
             [
-                "user.ssn: \"redact(!exists(args.user))\"",
+                "user.ssn: \"redact(!exists(args.none))\"",
+                "user: run(note)",
+            ],
+            json!({"user": {"ssn": "[REDACTED]", "name": "Ann!"}}),
+        ),
+        (
+            &user,
+            [
+                "user.ssn: \"redact(exists(args.none))\"",
                 "user.ssn: run(note)",
             ],
             json!({"user": {"ssn": "111-22-3333!", "name": "Ann!"}}),
@@ -99,7 +107,9 @@ async fn what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule() {
         for place in PLACES {
             // A block names a field once, and its rules have no fixed order.
             let field = |rule: &str| rule.split(": ").next().map(str::to_owned);
-            if field(rules[0]) == field(rules[1]) && !matches!(place, Place::Steps) {
+            if field(rules[0]) == field(rules[1])
+                && !matches!(place, Place::Steps | Place::ResultSteps)
+            {
                 continue;
             }
             assert_eq!(
@@ -107,6 +117,299 @@ async fn what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule() {
                 Ok(expected.clone()),
                 "{place:?} {rules:?}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_field_that_a_plugin_removes_stays_removed() {
+    let fields = json!({"id": " 111-22-3333", "kept": 1});
+    for rule in [
+        "id: run(drop_id)",
+        "id: run(trim) | run(drop_id)",
+        "id: mask(4) | run(drop_id)",
+        "id: redact | run(drop_id)",
+        "id: hash | run(note) | run(drop_id) | mask(2)",
+        "id: run(drop_id) | mask(4)",
+        "id: run(drop_id) | len(..2)",
+        "id: run(drop_id) | run(set_id)",
+    ] {
+        for place in PLACES {
+            assert_eq!(
+                Box::pin(run(place, &[rule], &fields)).await,
+                Ok(json!({"kept": 1})),
+                "{place:?} {rule}"
+            );
+        }
+    }
+}
+
+/// A plugin runs once for each value that the rule names, and may write all of
+/// them the first time.
+#[tokio::test]
+async fn a_rule_goes_on_from_what_a_plugin_wrote_elsewhere() {
+    let users = json!({"users": [{"id": "111-22-3333"}, {"id": "444-55-6666"}]});
+    let hashed = |value: &str| {
+        let fields = json!({"users": [{"id": value}, {"id": value}]});
+        async move { Box::pin(run(Place::Args, &["users.id: hash"], &fields)).await }
+    };
+    for (rules, expected) in [
+        (
+            vec!["users.id: mask(4) | run(token)"],
+            Ok(json!({"users": [{"id": "****n-of"}, {"id": "****n-of"}]})),
+        ),
+        (
+            vec!["users.id: run(token) | mask(4)"],
+            Ok(json!({"users": [{"id": "****n-of"}, {"id": "****n-of"}]})),
+        ),
+        // The check sees the token too, and not the longer ID.
+        (
+            vec!["users.id: run(token) | len(..8)"],
+            Ok(json!({"users": [{"id": "token-of"}, {"id": "token-of"}]})),
+        ),
+        (
+            vec!["users.id: run(token) | hash"],
+            hashed("token-of").await,
+        ),
+        // The checks look at each value once more if the plugin changes it later.
+        (
+            vec!["users.id: run(note) | regex(\"^[0-9-]+!{1,2}$\")"],
+            Ok(json!({"users": [{"id": "111-22-3333!!"}, {"id": "444-55-6666!!"}]})),
+        ),
+        (
+            vec!["users.id: run(note) | len(..12)"],
+            Err("length 13 outside [None, Some(12)]".to_owned()),
+        ),
+        (
+            vec!["users.id: mask(1) | run(note) | len(..12)"],
+            Err("length 13 outside [None, Some(12)]".to_owned()),
+        ),
+        // Only the first item is wrong, and only once the second has its turn.
+        (
+            vec!["users.id: run(cut_later) | len(11..)"],
+            Err("length 3 outside [Some(11), None]".to_owned()),
+        ),
+        // Separate rules.
+        (
+            vec!["users.0.id: run(token)", "users.1.id: mask(4)"],
+            Ok(json!({"users": [{"id": "token-of"}, {"id": "****n-of"}]})),
+        ),
+        // What a rule hid is still hidden for the rule after it.
+        (
+            vec![
+                "users.id: run(token)",
+                "users.id: redact",
+                "users.id: mask(4)",
+            ],
+            Ok(json!({"users": [{"id": "******TED]"}, {"id": "******TED]"}]})),
+        ),
+        (
+            vec!["users.id: hash", "run(token)"],
+            hashed("token-of").await,
+        ),
+        // The ID that the plugin removed from the second item does not return.
+        (
+            vec!["users.id: mask(4) | run(drop_ids)"],
+            Ok(json!({"users": [{}, {}]})),
+        ),
+        // A field that the plugin added is found by the next rule.
+        (
+            vec!["users.0.id: run(copy)", "copy: mask(4)"],
+            Ok(json!({
+                "users": [{"id": "111-22-3333"}, {"id": "444-55-6666"}],
+                "copy": "*******3333",
+            })),
+        ),
+    ] {
+        for place in PLACES {
+            // The rules of a block have no fixed order.
+            if rules.len() > 1 && !matches!(place, Place::Steps | Place::ResultSteps) {
+                continue;
+            }
+            assert_eq!(
+                Box::pin(run(place, &rules, &users)).await,
+                expected,
+                "{place:?} {rules:?}"
+            );
+        }
+    }
+}
+
+/// What a rule reads is what would be sent if the policy ended there.
+#[tokio::test]
+async fn rules_and_the_message_agree_after_every_plugin() {
+    let one = json!({"id": "111-22-3333", "x": "b"});
+    let user = json!({"user": {"ssn": "111-22-3333", "name": "Ann"}});
+    let users = json!({"users": [{"id": "111-22-3333"}, {"id": "444-55-6666"}]});
+    let lists = json!({"m": [["a", "b"], ["c", "d"]]});
+    let nested = json!({"m": [[{"id": "a"}], [{"id": "b"}]]});
+    let gone = || Ok(json!({"x": "b"}));
+    for (before, rules, expected) in [
+        // A rule finds no field, so none may leave.
+        (
+            &one,
+            vec!["id: run(note)", "run(drop_id)", "id: redact"],
+            Ok(json!({"x": "b!"})),
+        ),
+        (
+            &one,
+            vec!["id: run(note)", "x: run(drop_id)", "id: omit"],
+            Ok(json!({"x": "b!"})),
+        ),
+        (
+            &user,
+            vec!["user: run(note)", "run(drop_ssn)", "'**.ssn': redact"],
+            Ok(json!({"user": {"name": "Ann!"}})),
+        ),
+        // What a check accepts is what is sent.
+        (
+            &one,
+            vec!["id: run(note)", "run(token)", "id: enum(token-of)"],
+            Ok(json!({"id": "token-of", "x": "token-of"})),
+        ),
+        (
+            &one,
+            vec!["id: mask(4)", "run(token)", "id: len(..8)"],
+            Ok(json!({"id": "****n-of", "x": "token-of"})),
+        ),
+        (
+            &one,
+            vec!["id: run(token)", "run(note)", "id: enum(token-of)"],
+            Err("value not in enum".to_owned()),
+        ),
+        // A field stays removed for all rules, and also after the last one.
+        (&one, vec!["id: mask(4)", "x: run(drop_id)"], gone()),
+        (&one, vec!["id: mask(4)", "run(drop_id)"], gone()),
+        (
+            &one,
+            vec!["id: mask(4)", "x: run(drop_id)", "id: mask(2)"],
+            gone(),
+        ),
+        // Every stage that hides applies to the last value, once and in order.
+        (
+            &one,
+            vec!["id: mask(4)", "run(token)", "id: mask(2)", "run(note)"],
+            Ok(json!({"id": "*******f!", "x": "token-of!"})),
+        ),
+        (
+            &one,
+            vec!["id: \"pii.redact\"", "x: run(note)", "id: mask(4)"],
+            Ok(json!({"id": "******TED]", "x": "b!"})),
+        ),
+        (
+            &users,
+            vec!["users.id: mask(4)", "users.id: run(token)"],
+            Ok(json!({"users": [{"id": "****n-of"}, {"id": "****n-of"}]})),
+        ),
+        (
+            &one,
+            vec!["id: redact", "x: mask(1)", "run(note)"],
+            Ok(json!({"id": "[REDACTED]", "x": "*!"})),
+        ),
+        // The later stages of a rule see the hidden value too, in each item.
+        (
+            &one,
+            vec!["id: redact", "id: run(note) | len(..10)"],
+            Ok(json!({"id": "[REDACTED]", "x": "b!"})),
+        ),
+        (
+            &users,
+            vec!["users.id: redact", "users.id: run(token) | len(10..)"],
+            Ok(json!({"users": [{"id": "[REDACTED]"}, {"id": "[REDACTED]"}]})),
+        ),
+        // There is nothing to hide in `null`.
+        (
+            &one,
+            vec!["id: mask(4)", "run(null_id)"],
+            Ok(json!({"id": null, "x": "b"})),
+        ),
+        // Omitted values can hold others that the rule found.
+        (
+            &user,
+            vec!["'**': redact | omit", "run(note)"],
+            Ok(json!({})),
+        ),
+        (
+            &users,
+            vec!["'users.0.**': redact | omit", "run(note)"],
+            Ok(json!({"users": [{"id": "444-55-6666!"}]})),
+        ),
+        (
+            &lists,
+            vec!["'m.0.**': redact(exists(args.none)) | omit", "run(note)"],
+            Ok(json!({"m": [["c!", "d!"]]})),
+        ),
+        // Later rules count the items that are left.
+        (
+            &users,
+            vec!["users.0: omit", "users.0.id: mask(4)", "run(note)"],
+            Ok(json!({"users": [{"id": "********666!"}]})),
+        ),
+        (
+            &users,
+            vec!["users.1.id: redact", "users.0: omit", "run(note)"],
+            Ok(json!({"users": [{"id": "[REDACTED]"}]})),
+        ),
+        // A plugin puts another value before one that the rule has checked.
+        (
+            &nested,
+            vec!["m.id: run(grow_later) | enum(a, b)"],
+            Err("around a field that a rule had handled".to_owned()),
+        ),
+        // PPE cannot tell where a hidden value went.
+        (
+            &users,
+            vec!["users.0.id: redact", "run(add_first)"],
+            Err("disagree on parent structure".to_owned()),
+        ),
+        (
+            &users,
+            vec![
+                "users.0.id: mask(9)",
+                "run(token)",
+                // The mask leaves a token as it is, but it was hidden before.
+                "users.1.id: len(..9)",
+                "run(add_first)",
+            ],
+            Err("around a field that a rule had handled".to_owned()),
+        ),
+    ] {
+        for in_result in [false, true] {
+            let place = if in_result {
+                Place::ResultSteps
+            } else {
+                Place::Steps
+            };
+            let left = Box::pin(run(place, &rules, before)).await;
+            match (&left, &expected) {
+                (Err(reason), Err(part)) => assert!(reason.contains(part), "{reason}: {rules:?}"),
+                _ => assert_eq!(left, expected, "{place:?} {rules:?}"),
+            }
+        }
+    }
+}
+
+/// `**` also names the whole value, and the arguments of a call are an object.
+#[tokio::test]
+async fn a_redacted_whole_is_not_taken_for_a_removed_field() {
+    let rules = ["'**': redact | run(note)"];
+    let fields = json!({"id": "111-22-3333"});
+    let left = Box::pin(run(Place::Result, &rules, &fields)).await;
+    assert_eq!(left, Ok(json!("[REDACTED]")));
+    let left = Box::pin(run(Place::Args, &rules, &fields)).await;
+    assert!(left.is_err(), "{left:?}");
+}
+
+/// After a plugin edit, PPE cannot tell which of two equal calls a rule means.
+#[tokio::test]
+async fn a_rule_after_a_plugin_needs_to_find_its_call() {
+    let parts = [json!({"id": "a"}), json!({"id": "a"})];
+    for place in [Place::Steps, Place::ResultSteps] {
+        for rule in ["id: enum(a)", "id: redact"] {
+            let left = Box::pin(run_on(place, &["run(note)", rule], &parts)).await;
+            assert!(left.is_err(), "{place:?} {rule} {left:?}");
+            let left = Box::pin(run_on(place, &[rule], &parts)).await;
+            assert!(left.is_ok(), "{place:?} {rule} {left:?}");
         }
     }
 }
@@ -122,12 +425,41 @@ enum Place {
     Result,
     /// In a `do:` before the call.
     Steps,
+    /// In a `do:` after the call.
+    ResultSteps,
 }
 
-const PLACES: [Place; 3] = [Place::Args, Place::Result, Place::Steps];
+const PLACES: [Place; 4] = [Place::Args, Place::Result, Place::Steps, Place::ResultSteps];
 
 /// The plugins by name, with what each does to the fields of the message.
-const PLUGINS: [(&str, fn(&mut Value)); 7] = [
+const PLUGINS: [(&str, fn(&mut Value)); 13] = [
+    // From the second call on.
+    ("cut_later", |fields| {
+        if fields.get("called").is_some() {
+            fields["users"][0]["id"] = json!("cut");
+        }
+        fields["called"] = json!(true);
+    }),
+    // From the second call on.
+    ("grow_later", |fields| {
+        if fields.get("called").is_some() {
+            let first = fields["m"][0].as_array_mut().expect("a list");
+            first.insert(0, json!({"id": "bad"}));
+        }
+        fields["called"] = json!(true);
+    }),
+    ("set_id", |fields| fields["id"] = json!("set")),
+    ("null_id", |fields| fields["id"] = Value::Null),
+    ("drop_ssn", |fields| {
+        fields["user"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("ssn");
+    }),
+    ("add_first", |fields| {
+        let users = fields["users"].as_array_mut().expect("a list");
+        users.insert(0, json!({"id": "777"}));
+    }),
     ("note", |fields| {
         each_text(fields, &|text| json!(format!("{text}!")));
     }),
@@ -162,9 +494,15 @@ fn each_text(value: &mut Value, edit: &dyn Fn(&str) -> Value) {
 
 /// The fields of the message that leaves, or why it was denied.
 async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, String> {
+    run_on(place, rules, std::slice::from_ref(fields)).await
+}
+
+/// The same for a message with several calls or results, which share their ID.
+/// Rules and plugins work on the first.
+async fn run_on(place: Place, rules: &[&str], parts: &[Value]) -> Result<Value, String> {
     let hook = match place {
         Place::Args | Place::Steps => "cmf.tool_pre_invoke",
-        Place::Result => "cmf.tool_post_invoke",
+        Place::Result | Place::ResultSteps => "cmf.tool_post_invoke",
     };
     let engine = Arc::new(PolicyEngine::default());
     let mut plugins = String::new();
@@ -192,20 +530,24 @@ async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, Stri
         Place::Result => {
             format!("    result:\n      {}\n", rules.join("\n      ")).replace("args.", "result.")
         },
-        Place::Steps => {
+        Place::Steps | Place::ResultSteps => {
+            let (side, phase) = match place {
+                Place::ResultSteps => ("result", "post_invocation"),
+                _ => ("args", "pre_invocation"),
+            };
             let steps: Vec<String> = rules
                 .iter()
-                .map(|rule| {
-                    let (field, stages) = rule.split_once(": ").expect("a rule");
-                    format!(
-                        "'args.{} | {}'",
+                .map(|rule| match rule.split_once(": ") {
+                    Some((field, stages)) => format!(
+                        "'{side}.{} | {}'",
                         field.trim_matches('\''),
                         stages.trim_matches('"')
-                    )
+                    ),
+                    None => format!("'{rule}'"),
                 })
                 .collect();
             format!(
-                "    authorization:\n      pre_invocation:\n        - when: \"!exists(args.none)\"\n          do: [{}]\n",
+                "    authorization:\n      {phase}:\n        - when: \"!exists(args.none)\"\n          do: [{}]\n",
                 steps.join(", ")
             )
         },
@@ -218,7 +560,7 @@ async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, Stri
     engine.initialize().await.expect("initialize");
 
     let mut message = Message::text(Role::User, "");
-    message.content = vec![match place {
+    let part = |fields: &Value| match place {
         Place::Args | Place::Steps => ContentPart::ToolCall {
             content: ToolCall {
                 tool_call_id: "1".to_owned(),
@@ -227,7 +569,7 @@ async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, Stri
                 namespace: None,
             },
         },
-        Place::Result => ContentPart::ToolResult {
+        Place::Result | Place::ResultSteps => ContentPart::ToolResult {
             content: ToolResult {
                 tool_call_id: "1".to_owned(),
                 tool_name: "t".to_owned(),
@@ -235,7 +577,8 @@ async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, Stri
                 is_error: false,
             },
         },
-    }];
+    };
+    message.content = parts.iter().map(part).collect();
     let extensions = Extensions {
         meta: Some(Arc::new(MetaExtension {
             entity_type: Some("tool".to_owned()),

@@ -550,10 +550,18 @@ Stages execute from left to right:
 | Scans | `pii.redact`, `pii.detect`, `injection.scan` |
 | Plugin dispatch | `run(name)` |
 
-A plugin reads the field as it was before the pipeline. If it returns a new
+A plugin reads the message without the edits of the policy. If it writes a new
 value, the `mask`, `redact`, `hash` and `pii.redact` stages before it are applied
-to that value too, so it cannot bring back what they hid. Checks are not run
-again. If a plugin is to choose the final value, leave those stages out.
+to that value too, and so is what earlier rules hid or omitted. If a plugin is to
+choose the final value, leave those stages out. If it removes the field, the field
+stays removed and the later stages do not run. Checks before the plugin, in this or
+an earlier rule, are not run again, so put them after it.
+
+A field rule reads the fields as the plugins before it left them, also those that
+a plugin wrote while it ran for another field or another item of a list. What a
+rule hid is hidden again in what plugins write later, also by a `run(plugin)` step
+after the last rule. A field that a plugin adds where the rule had found none is
+not hidden. Conditions keep reading the request as it came.
 
 An empty stage is invalid, including one created by a leading, trailing, or
 doubled `|`.

@@ -266,6 +266,31 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
     })
 }
 
+/// The value whose fields the rules of `phase` read, or `None` for a payload
+/// without a message.
+///
+/// # Errors
+///
+/// Refuses a removed or ambiguous structured target.
+pub(crate) fn fields_for_identity<P: PayloadFields>(
+    payload: &P,
+    phase: DispatchPhase,
+    projection: Projection,
+    identity: &ResultIdentity,
+) -> Result<Option<serde_json::Value>, EnvelopeReplaced> {
+    use crate::message_projection::{extract_args_by_identity, extract_result_by_identity};
+
+    let Some(payload) = payload.as_any().downcast_ref::<MessagePayload>() else {
+        return Ok(None);
+    };
+    let message = &payload.message;
+    match phase {
+        DispatchPhase::Pre => extract_args_by_identity(message, projection, identity),
+        DispatchPhase::Post => extract_result_by_identity(message, projection, identity),
+    }
+    .map(Some)
+}
+
 fn message_field_parents(
     message: &praxis_policy_core::cmf::Message,
     phase: DispatchPhase,

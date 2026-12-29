@@ -810,6 +810,17 @@ pub enum FieldParent {
     Object,
 }
 
+/// What stands in a field after plugins have run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldAfterPlugins {
+    /// No plugin has changed the message, or the invoker cannot tell.
+    Unknown,
+    /// The field is gone.
+    Removed,
+    /// The field holds this value.
+    Holds(serde_json::Value),
+}
+
 /// The concrete location of one field-stage invocation.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldLocation<'a> {
@@ -859,6 +870,35 @@ pub trait PluginInvoker: Send + Sync {
         _value: Option<&serde_json::Value>,
         _parents: &[FieldParent],
     ) {
+    }
+
+    /// Take the value whose fields the rules of `phase` read, if a plugin has
+    /// changed the message since the last call. The policy's edits are not in it,
+    /// and the invoker forgets those recorded so far: the caller records again
+    /// the ones that it keeps.
+    ///
+    /// By default, plugins are taken to change only what they return. An invoker
+    /// that wraps another one has to forward the call.
+    ///
+    /// # Errors
+    ///
+    /// The denial, if the part that holds the fields is gone or ambiguous, or if
+    /// a recorded edit no longer fits.
+    async fn take_plugin_edits(
+        &self,
+        _phase: DispatchPhase,
+    ) -> Result<Option<serde_json::Value>, Decision> {
+        Ok(None)
+    }
+
+    /// What plugins have left at `location`, without the policy's edits. An
+    /// invoker that wraps another one has to forward the call.
+    async fn field_after_plugins(
+        &self,
+        _phase: DispatchPhase,
+        _location: FieldLocation<'_>,
+    ) -> FieldAfterPlugins {
+        FieldAfterPlugins::Unknown
     }
 
     /// Acquire one named metadata record and return its APL projection.
