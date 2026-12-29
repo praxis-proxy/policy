@@ -868,8 +868,18 @@ if the plugin writes a new `id` instead, that one is masked.
 - A field rule after a plugin denies if PPE can no longer tell which tool call, result or
   other part it means, for example because two calls share an ID and a name.
 - A field that a plugin adds where the rule had found none is not hidden. Put the rule
-  after the plugin. This does not help if the plugin adds the whole tool call, result,
-  resource or prompt, since PPE picks the part that rules read when the request arrives.
+  after the plugin.
+- If a plugin adds a tool call, result, resource or prompt to a message that had none,
+  the rules after it read that part, as if it had come with the message. Before, they
+  went on reading the text of the message, and the new part left unchecked. The same goes
+  for a tool call added next to a prompt request on a `tool:` route, and the reverse on a
+  `prompt:` route.
+- Those rules no longer read the text or the other part, which then leaves as it is. So
+  `"**": redact`, which redacted the text, now denies, as it does for any message with
+  such a part. Name a field instead, such as `"**.id": redact`.
+- If a rule had already changed or hidden a value in the text or the other part when the
+  plugin added the new one, the next rule denies. This includes a rule that runs the
+  plugin as one of its stages. Put the plugin before the field rules.
 - A rule that omits every field with `"**"` also omits what a plugin adds later. If the
   value was empty when the rule ran, a text or number that a plugin writes there becomes
   `[REDACTED]`. As with other hidden fields, the request denies if a plugin then removes

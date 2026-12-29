@@ -63,8 +63,8 @@
 // invoker.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -83,8 +83,9 @@ use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::pipeline::{TaintEvent, TaintScope};
 use praxis_policy_apl_core::step::{
-    DispatchPhase, FetchStep, FieldAfterPlugins, FieldLocation, FieldParent, MetadataFetchError,
-    MetadataFetchOutcome, PluginError, PluginInvocation, PluginInvoker, PluginOutcome,
+    AddedPart, DispatchPhase, FetchStep, FieldAfterPlugins, FieldLocation, FieldParent,
+    MetadataFetchError, MetadataFetchOutcome, PluginError, PluginInvocation, PluginInvoker,
+    PluginOutcome,
 };
 
 use crate::dispatch_plan::RouteDispatchPlan;
@@ -93,7 +94,7 @@ use crate::message_projection::{
     apply_written_paths,
 };
 use crate::payload_fields::{
-    PayloadFields, field_value_for_identity, fields_for_identity, payload_identities,
+    PayloadFields, added_part, field_value_for_identity, fields_for_identity, payload_identities,
 };
 use crate::session_store::{SessionStore, SessionStoreError};
 
@@ -181,6 +182,9 @@ where
     projection: Projection,
     /// Original reference, resource and prompt selections.
     identities: [ResultIdentity; 7],
+    /// For each phase, the parts that plugins added and that the rules read since,
+    /// first one of the fallback kind and then one of the preferred kind.
+    added: [[OnceLock<ResultIdentity>; 2]; 2],
     written_fields: Mutex<Vec<(DispatchPhase, FieldWrite)>>,
 }
 
@@ -292,6 +296,7 @@ where
             project_structured_metadata: true,
             projection: Projection::default(),
             identities,
+            added: Default::default(),
             written_fields: Mutex::new(Vec::new()),
         })
     }
@@ -688,7 +693,20 @@ where
         }
     }
 
+    fn added(&self, phase: DispatchPhase) -> &[OnceLock<ResultIdentity>; 2] {
+        let [pre, post] = &self.added;
+        match phase {
+            DispatchPhase::Pre => pre,
+            DispatchPhase::Post => post,
+        }
+    }
+
+    /// The part that the field rules of `phase` read.
     pub(crate) fn identity(&self, phase: DispatchPhase) -> &ResultIdentity {
+        let added = self.added(phase).iter().rev();
+        if let Some(added) = added.filter_map(OnceLock::get).next() {
+            return added;
+        }
         match (phase, self.projection) {
             (DispatchPhase::Pre, Projection::Resource) => &self.identities[0],
             (DispatchPhase::Post, Projection::Resource) => &self.identities[1],
@@ -772,21 +790,44 @@ where
     async fn take_plugin_edits(
         &self,
         phase: DispatchPhase,
+        added: AddedPart,
     ) -> Result<Option<serde_json::Value>, Decision> {
         let denial = |error| result_target_denial(error, phase);
         if !self.fields_changed(phase).swap(false, Ordering::AcqRel) {
             return Ok(None);
         }
+        let writes = self.field_writes(phase).await;
         let fields = {
             let payload = self.payload.lock().await;
-            fields_for_identity(&*payload, phase, self.projection, self.identity(phase))
+            let identity = self.identity(phase);
+            let read = |identity| fields_for_identity(&*payload, phase, self.projection, identity);
+            // This also denies if what the rules read is gone.
+            let fields = read(identity).map_err(denial)?;
+            match added_part(&*payload, phase, self.projection, identity) {
+                None => fields,
+                Some(_) if added == AddedPart::Later => {
+                    // For the next rule, if there is one.
+                    self.fields_changed(phase).store(true, Ordering::Release);
+                    fields
+                },
+                Some((part, error)) => {
+                    let fields = read(&part).map_err(denial)?;
+                    // An edit in what the rules read so far would be lost.
+                    let edited = added == AddedPart::Refuse || !writes.is_empty();
+                    let mut slots = self.added(phase).iter();
+                    let slot = slots.find(|slot| slot.get().is_none());
+                    if edited || slot.is_none_or(|slot| slot.set(part).is_err()) {
+                        return Err(denial(error));
+                    }
+                    fields
+                },
+            }
         };
-        let Some(fields) = fields.map_err(denial)? else {
+        let Some(fields) = fields else {
             return Ok(None);
         };
         // The policy's edits so far are made again from here, which must not
         // hide that a list they reached into has changed its length.
-        let writes = self.field_writes(phase).await;
         if !writes.is_empty() {
             let mut merged = fields.clone();
             apply_written_paths(

@@ -751,6 +751,19 @@ pub enum DispatchPhase {
     Post,
 }
 
+/// What to do about a part that a plugin added to the message, and that the next
+/// field rule would read if it had been there from the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedPart {
+    /// No rule is about to run, so keep to the part that the rules have read.
+    Later,
+    /// Read the added part from now on.
+    Read,
+    /// Deny, since a rule has hidden a value in the part that the rules have read,
+    /// and plugins could still write that value there.
+    Refuse,
+}
+
 /// Context for one plugin invocation: tells the invoker the *intent* of
 /// the call so it can dispatch to the right PPE hook contract.
 ///
@@ -877,16 +890,20 @@ pub trait PluginInvoker: Send + Sync {
     /// and the invoker forgets those recorded so far: the caller records again
     /// the ones that it keeps.
     ///
+    /// `added` says whether the fields may come from a part that a plugin added.
+    ///
     /// By default, plugins are taken to change only what they return. An invoker
     /// that wraps another one has to forward the call.
     ///
     /// # Errors
     ///
     /// The denial, if the part that holds the fields is gone or ambiguous, or if
-    /// a recorded edit no longer fits.
+    /// a recorded edit no longer fits, or if a rule needs an added part that it
+    /// cannot read.
     async fn take_plugin_edits(
         &self,
         _phase: DispatchPhase,
+        _added: AddedPart,
     ) -> Result<Option<serde_json::Value>, Decision> {
         Ok(None)
     }

@@ -555,7 +555,9 @@ pub(crate) async fn run_field_rule(
         rule_source: refusal.code(side, source),
     };
     // Start from what plugins made of the fields, not from what the request held.
-    *modified |= hidden.follow_plugins(root, plugins, phase, source).await?;
+    *modified |= hidden
+        .follow_plugins(root, plugins, phase, true, source)
+        .await?;
     // Expand intermediate arrays; excessive fan-out and a dotted member the
     // rule cannot reach fail closed.
     let paths = field_rule_paths(root, field, &pipeline.stages)
@@ -661,7 +663,9 @@ pub(crate) async fn run_field_rule(
     }
     hidden.add(hides);
     if runs_plugins {
-        *modified |= hidden.follow_plugins(root, plugins, phase, source).await?;
+        *modified |= hidden
+            .follow_plugins(root, plugins, phase, false, source)
+            .await?;
     }
     Ok(())
 }
@@ -703,7 +707,7 @@ async fn follow_last_plugins(
         return Ok(false);
     }
     hidden
-        .follow_plugins(root, plugins, phase, side(phase))
+        .follow_plugins(root, plugins, phase, false, side(phase))
         .await
 }
 

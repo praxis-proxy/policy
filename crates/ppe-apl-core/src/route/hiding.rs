@@ -15,7 +15,7 @@ use super::{field_parents, get_concrete, last_first, remove_concrete, set_concre
 use crate::attributes::AttributeBag;
 use crate::evaluator::{Decision, REDACTED, evaluate_condition, hide};
 use crate::pipeline::{Pipeline, ScanKind, Stage};
-use crate::step::{DispatchPhase, FieldParent, PluginInvoker};
+use crate::step::{AddedPart, DispatchPhase, FieldParent, PluginInvoker};
 
 /// Why a request denies if a value that a rule hid or checked can no longer be
 /// found.
@@ -201,9 +201,15 @@ impl Hidden {
         root: &mut Value,
         plugins: &Arc<dyn PluginInvoker>,
         phase: DispatchPhase,
+        before_rule: bool,
         source: &str,
     ) -> Result<bool, Decision> {
-        let Some(mut fields) = plugins.take_plugin_edits(phase).await? else {
+        let added = match before_rule {
+            false => AddedPart::Later,
+            true if self.is_empty() => AddedPart::Read,
+            true => AddedPart::Refuse,
+        };
+        let Some(mut fields) = plugins.take_plugin_edits(phase, added).await? else {
             return Ok(false);
         };
         let edits = self

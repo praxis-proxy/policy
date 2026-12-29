@@ -316,6 +316,9 @@ pub(crate) enum EnvelopeError {
     Ambiguous,
     /// Plugin edits changed the shape needed to locate a field write.
     ShapeChanged,
+    /// A plugin added the part after a rule had edited or hidden a value in what
+    /// stood in for it.
+    Added,
 }
 
 impl EnvelopeReplaced {
@@ -352,6 +355,10 @@ impl EnvelopeReplaced {
             ),
             EnvelopeError::ShapeChanged => format!(
                 "the `{block}:` pipeline and plugin payload disagree on parent structure or array indexes"
+            ),
+            EnvelopeError::Added => format!(
+                "a plugin added a `{part}` after the `{block}:` rules had edited or hidden \
+                 a value in another part of the message; put the plugin before the field rules"
             ),
             EnvelopeError::Ambiguous => format!(
                 "the `{block}:` pipeline cannot identify a unique `{part}` because several \
@@ -590,6 +597,20 @@ impl ResultIdentity {
     /// Whether several parts shared the selected identity from the start.
     pub(crate) fn is_ambiguous(&self) -> bool {
         self.ambiguous
+    }
+
+    /// The kind of the part that is missing here and that `now` has, if `now`
+    /// is what the same rules would read in the message as it is now.
+    ///
+    /// Text gives way to any part, and a part of the fallback kind to one of the
+    /// `preferred` kind.
+    pub(crate) fn gives_way_to(&self, now: &Self, preferred: ReplacedPart) -> Option<ReplacedPart> {
+        let kind = now.key.as_ref()?.kind();
+        let gives_way = match &self.key {
+            Some(key) => kind == preferred && key.kind() != preferred,
+            None => self.text,
+        };
+        gives_way.then_some(kind)
     }
 
     /// Whether the text of the message was read, for want of a part.

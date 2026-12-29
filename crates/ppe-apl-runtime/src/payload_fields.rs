@@ -10,7 +10,9 @@ use praxis_policy_core::http_hook::HttpPayload;
 
 use praxis_policy_apl_core::step::{DispatchPhase, FieldLocation, FieldParent};
 
-use crate::message_projection::{EnvelopeReplaced, Projection, ResultIdentity};
+use crate::message_projection::{
+    EnvelopeError, EnvelopeReplaced, Projection, ReplacedPart, ResultIdentity,
+};
 
 /// Reads one pipeline field off a hook payload.
 ///
@@ -144,6 +146,47 @@ pub(crate) fn payload_identities<P: PayloadFields>(payload: &P) -> [ResultIdenti
                 ]
             },
         )
+}
+
+/// The part that the rules of `phase` read from now on, if a plugin added it to a
+/// message that had none of its kind. The error is for a caller that cannot
+/// change over to it.
+pub(crate) fn added_part<P: PayloadFields>(
+    payload: &P,
+    phase: DispatchPhase,
+    projection: Projection,
+    identity: &ResultIdentity,
+) -> Option<(ResultIdentity, EnvelopeReplaced)> {
+    let message = &payload.as_any().downcast_ref::<MessagePayload>()?.message;
+    let (now, preferred) = match (phase, projection) {
+        (DispatchPhase::Pre, Projection::Resource) => (
+            ResultIdentity::from_reference_message(message),
+            ReplacedPart::ResourceRef,
+        ),
+        (DispatchPhase::Pre, Projection::Prompt) => (
+            ResultIdentity::from_prompt_request_message(message),
+            ReplacedPart::PromptRequest,
+        ),
+        (DispatchPhase::Pre, Projection::Tool) => (
+            ResultIdentity::from_tool_call_message(message),
+            ReplacedPart::ToolCall,
+        ),
+        (DispatchPhase::Post, Projection::Resource) => (
+            ResultIdentity::from_resource_message(message),
+            ReplacedPart::Resource,
+        ),
+        (DispatchPhase::Post, Projection::Prompt) => (
+            ResultIdentity::from_prompt_message(message),
+            ReplacedPart::PromptResult,
+        ),
+        (DispatchPhase::Post, Projection::Tool) => (
+            ResultIdentity::from_tool_result_message(message),
+            ReplacedPart::ToolResult,
+        ),
+    };
+    let part = identity.gives_way_to(&now, preferred)?;
+    let error = EnvelopeError::Added;
+    Some((now, EnvelopeReplaced { part, error }))
 }
 
 /// Return the field associated with the route's selected part and expanded path.

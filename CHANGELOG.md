@@ -104,6 +104,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   another `PluginInvoker` must forward `take_plugin_edits` and
   `field_after_plugins`. A `RoutePayload` can only be built with its constructors.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: field rules read a part that a plugin adds.** If a message had no tool
+  call, result, resource or prompt and a plugin adds one, the rules after the plugin
+  read it. They went on reading the text of the message, which they now leave as it is.
+  If a rule before the plugin had already changed or hidden a value there, a rule after
+  it denies. The same goes for a tool call added next to a prompt request on a `tool:`
+  route, and the reverse on a `prompt:` route.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **`omit` on `"**"` covers what a plugin adds later**, also if there was nothing to
   omit when the rule ran.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
