@@ -1877,29 +1877,14 @@ async fn dispatch_field_op(
     result_modified: &mut bool,
     payload: &mut crate::route::RoutePayload,
 ) -> EffectOutcome {
-    use crate::route::{apply_omissions, field_parents, get_concrete, omit_field, set_concrete};
     use crate::step::DispatchPhase;
 
     // Pick the right side of the payload based on the path prefix.
     // Out-of-phase ops drop silently (see the doc comment).
-    #[derive(Clone, Copy)]
-    enum Side {
-        Args,
-        Result,
-    }
-    let (root, subpath, side) = if let Some(rest) = path.strip_prefix("args.") {
-        if !matches!(phase, DispatchPhase::Pre) {
-            return EffectOutcome::Continue;
-        }
-        (&mut payload.args, rest, Side::Args)
+    let (field, of_phase, modified) = if let Some(rest) = path.strip_prefix("args.") {
+        (rest, DispatchPhase::Pre, args_modified)
     } else if let Some(rest) = path.strip_prefix("result.") {
-        if !matches!(phase, DispatchPhase::Post) {
-            return EffectOutcome::Continue;
-        }
-        let Some(result) = payload.result.as_mut() else {
-            return EffectOutcome::Continue;
-        };
-        (result, rest, Side::Result)
+        (rest, DispatchPhase::Post, result_modified)
     } else {
         return EffectOutcome::Halt(Decision::Deny {
             reason: Some(format!(
@@ -1908,88 +1893,17 @@ async fn dispatch_field_op(
             rule_source: fallback_source.to_owned(),
         });
     };
-
-    // Expand intermediate arrays; excessive fan-out and a dotted member the
-    // op cannot reach fail closed.
-    let paths = match crate::route::field_rule_paths(root, subpath, stages) {
-        Ok(paths) => paths,
-        Err(crate::route::FieldPathRefusal::TooMany) => {
-            return EffectOutcome::Halt(Decision::Deny {
-                reason: Some(format!(
-                    "FieldOp path `{path}` expands to too many elements to redact safely"
-                )),
-                rule_source: fallback_source.to_owned(),
-            });
-        },
-        Err(refusal) => {
-            let side = match side {
-                Side::Args => "args",
-                Side::Result => "result",
-            };
-            return EffectOutcome::Halt(Decision::Deny {
-                reason: Some(refusal.reason(side, subpath)),
-                rule_source: refusal.code(side, fallback_source),
-            });
-        },
-    };
-
-    let pipeline = crate::pipeline::Pipeline {
+    if phase != of_phase {
+        return EffectOutcome::Continue;
+    }
+    let pipeline = Pipeline {
         stages: stages.to_vec(),
     };
-    let mark_modified = |side: Side, args: &mut bool, result: &mut bool| match side {
-        Side::Args => *args = true,
-        Side::Result => *result = true,
-    };
-    let mut omissions = Vec::new();
-    for concrete in paths {
-        let Some(current) = get_concrete(root, &concrete).cloned() else {
-            continue; // missing field on this element → silent no-op
-        };
-        // Plugins receive a root-relative field name; deny messages use the
-        // prefixed path to identify the args or result side.
-        let parents = field_parents(root, &concrete).unwrap_or_default();
-        let location = FieldLocation {
-            path: &concrete,
-            parents: &parents,
-        };
-        let eval =
-            evaluate_pipeline_at(&pipeline, &current, bag, plugins, subpath, phase, location).await;
-        taints.extend(eval.taints);
-        match eval.outcome {
-            FieldOutcome::Pass => {},
-            FieldOutcome::Replace(new_val) => {
-                if set_concrete(root, &concrete, new_val) {
-                    plugins
-                        .record_field_write(
-                            &concrete,
-                            phase,
-                            get_concrete(root, &concrete),
-                            &parents,
-                        )
-                        .await;
-                    mark_modified(side, args_modified, result_modified);
-                }
-            },
-            FieldOutcome::Omit => {
-                if omit_field(root, concrete, &mut omissions, plugins, phase).await {
-                    mark_modified(side, args_modified, result_modified);
-                }
-            },
-            FieldOutcome::Deny { reason, .. } => {
-                if apply_omissions(root, &mut omissions, plugins, phase).await {
-                    mark_modified(side, args_modified, result_modified);
-                }
-                return EffectOutcome::Halt(Decision::Deny {
-                    reason: Some(reason),
-                    rule_source: fallback_source.to_owned(),
-                });
-            },
-        }
+    let rule = (field, &pipeline, fallback_source);
+    match crate::route::run_field_rule(payload, phase, rule, bag, plugins, taints, modified).await {
+        Ok(()) => EffectOutcome::Continue,
+        Err(decision) => EffectOutcome::Halt(decision),
     }
-    if apply_omissions(root, &mut omissions, plugins, phase).await {
-        mark_modified(side, args_modified, result_modified);
-    }
-    EffectOutcome::Continue
 }
 
 /// Result of running a pipeline against one field's value.
