@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Policy steps whose plugin a host registers again after the load.
+//! Policy steps whose plugin a host registers again or turns off after the load.
 
 #![allow(missing_docs, clippy::expect_used, reason = "test code")]
 
@@ -107,6 +107,36 @@ async fn a_watcher_can_be_registered_again() {
         assert_eq!(call(&engine).await, None, "{on_error}");
     }
     assert_eq!(calls.load(Ordering::Acquire), 3, "it sees every call");
+}
+
+/// Without the gate, no one would refuse the call.
+#[tokio::test]
+async fn a_gate_that_the_host_turns_off_denies() {
+    for (declared, denies) in [
+        ("", true),
+        ("mode: concurrent, ", true),
+        // An error may turn it off too, and the call then goes on.
+        ("on_error: disable, ", false),
+        ("on_error: ignore, ", false),
+        ("mode: audit, ", false),
+    ] {
+        for policy in [
+            "authorization: { pre_invocation: [run(gate)] }",
+            "args: { x: run(gate) }",
+        ] {
+            let case = format!("{declared}: {policy}");
+            let (engine, calls) = engine(declared, policy).await;
+            engine.get_plugin("gate").expect("registered").disable();
+
+            let reason = call(&engine).await;
+            assert_eq!(reason.is_some(), denies, "{case}: {reason:?}");
+            assert!(
+                reason.is_none_or(|reason| reason.contains("has been turned off")),
+                "{case}"
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 0, "{case}");
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------

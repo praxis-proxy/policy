@@ -510,6 +510,19 @@ where
                 ))
             })?;
 
+        // The executor skips a plugin that is off. Under `on_error: disable` an
+        // error may turn one off. Under `fail` only the host does.
+        let trusted = entry.plugin_ref.trusted_config();
+        let must_run = trusted.mode.can_block() && trusted.on_error == OnError::Fail;
+        let turned_off = || {
+            (must_run && entry.plugin_ref.is_disabled()).then(|| {
+                PluginError::Dispatch(format!("plugin '{plugin_name}' has been turned off"))
+            })
+        };
+        if let Some(off) = turned_off() {
+            return Err(off);
+        }
+
         // Snapshot the current payload + extensions — `invoke_entries`
         // consumes by-value, so we clone for the call and keep the
         // canonical copies in shared state for the next dispatch. This
@@ -565,6 +578,12 @@ where
                 None,
             )
             .await;
+        // It may have been turned off before it could run.
+        if !result.is_denied()
+            && let Some(off) = turned_off()
+        {
+            return Err(off);
+        }
 
         // Map deny: violation reason → APL deny reason; plugin code →
         // rule_source for audit attribution.

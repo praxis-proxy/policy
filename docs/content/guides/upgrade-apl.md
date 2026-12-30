@@ -986,6 +986,14 @@ of your own, because the one that comes with PPE needs `on_error: fail`. If requ
 should go on while a limiter fails, use `on_error: ignore`. To turn one off on purpose,
 take it out of `rate_limits:` or declare it with `mode: disabled`.
 
+### A step whose plugin the host turns off denies
+
+If a host turned off a plugin while PPE ran, a step such as `run(gate)` was skipped and
+the request went on. The step now denies if the plugin has `on_error: fail` and mode
+`sequential` or `concurrent`. The same goes for a plugin in a field rule. With `on_error:
+disable` or `ignore`, the request still goes on. To stop using a plugin, take its steps
+out of the policy. To turn it on again, register it again or reload the configuration.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

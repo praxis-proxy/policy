@@ -92,6 +92,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   configuration is reloaded. One
   declared with `mode: disabled` is still skipped.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a policy step denies if the host has turned its plugin off.** This goes for
+  `run(...)` and plugins in field rules with `on_error: fail` and mode `sequential` or
+  `concurrent`. They were skipped.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
   time. `null`, a number or other text that is no RFC 3339 time denies every key.
   Set `expires_at_field` or `expiry: directory` for such a directory.
