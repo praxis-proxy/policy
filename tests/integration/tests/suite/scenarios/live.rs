@@ -90,6 +90,38 @@ async fn live_valkey_shares_counters_across_engines_and_policy_reload() {
     super::rate_limit::redis_counters::shares_counters_across_engines_and_policy_reload(url).await;
 }
 
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+#[ignore = "needs VALKEY_TEST_URL"]
+async fn live_valkey_charges_a_fail_open_token_request_after_recovery() {
+    let Some(url) = live::valkey("token reporting after store recovery") else {
+        return;
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        super::rate_limit::redis_counters::fail_open_tokens_are_charged_after_store_recovery(url),
+    )
+    .await
+    .expect("the recovery scenario completes");
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+#[ignore = "needs VALKEY_TEST_URL"]
+async fn live_valkey_enforces_a_confirmed_limit_in_the_fail_open_guide_example() {
+    let Some(url) = live::valkey("rate limiting with the fail-open guide") else {
+        return;
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        super::rate_limit::redis_counters::the_fail_open_guide_example_enforces_a_confirmed_limit(
+            url,
+        ),
+    )
+    .await
+    .expect("the guide example completes");
+}
+
 #[tokio::test]
 #[ignore = "needs VALKEY_TEST_URL"]
 async fn live_valkey_an_email_from_a_tainted_session_is_denied() {

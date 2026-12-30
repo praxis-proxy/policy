@@ -308,8 +308,11 @@ fn assert_exceeded(out: &Outcome, stage: Stage) {
 #[cfg(feature = "experimental-ratelimit-redis")]
 pub(super) mod redis_counters {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use limitador::storage::StorageErr;
+    use limitador::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
     use praxis_policy::{RATELIMIT_KIND, RateLimitFactory};
     use praxis_policy_core::cmf::constants::{ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL};
     use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload, Role};
@@ -323,7 +326,8 @@ pub(super) mod redis_counters {
     use praxis_policy_core::ratelimit_hook::{
         HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_PRE_IDENTITY,
     };
-    use redis::aio::ConnectionManager;
+    use redis::aio::{ConnectionLike, ConnectionManager};
+    use redis::{Cmd, ErrorKind, Pipeline, RedisError, RedisFuture, Value};
 
     pub(crate) async fn shares_counters_across_engines_and_policy_reload(url: String) {
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -499,11 +503,420 @@ routes:
         );
     }
 
+    pub(crate) async fn fail_open_tokens_are_charged_after_store_recovery(url: String) {
+        let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+        let yaml = format!(
+            "plugins:
+  - name: tokens
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      on_store_error: allow
+      unit: tokens
+      missing_usage_charge: 1
+      limits: [{{max: 3, seconds: 600}}]
+routes:
+  - llm: '*'
+    rate_limits: [tokens]"
+        );
+        let client = redis::Client::open(url).expect("valid test endpoint");
+        let connection = client
+            .get_connection_manager()
+            .await
+            .expect("live Valkey provider");
+        let provider = Arc::new(FailFirstAcquire {
+            connection,
+            failed_acquisitions: AtomicUsize::new(0),
+        });
+        let engine = load_engine(&yaml, provider.clone()).await;
+
+        assert_eq!(
+            provider.failed_acquisitions.load(Ordering::Relaxed),
+            0,
+            "policy setup did not consume the injected failure"
+        );
+        let first = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert_eq!(
+            provider.failed_acquisitions.load(Ordering::Relaxed),
+            1,
+            "the first input check reached the failing store"
+        );
+        assert!(
+            first.continue_processing,
+            "the transient error admits the input"
+        );
+
+        let report = token_hook(
+            &engine,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(first.context_table),
+            Some(2),
+        )
+        .await;
+        assert!(
+            report.continue_processing,
+            "the model response completes after recovery"
+        );
+        let duplicate = token_hook(
+            &engine,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(report.context_table),
+            Some(2),
+        )
+        .await;
+        assert!(
+            duplicate.continue_processing,
+            "a duplicate report does not deny the response"
+        );
+
+        let second = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert!(
+            second.continue_processing,
+            "the duplicate report cannot consume the last token"
+        );
+        let last = token_hook(
+            &engine,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(second.context_table),
+            Some(1),
+        )
+        .await;
+        assert!(
+            last.continue_processing,
+            "charging the final token preserves the completion"
+        );
+
+        let denied = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        let violation = denied
+            .violation
+            .expect("the recovered store observed all three tokens");
+        assert_eq!(
+            violation.code, "ratelimit.exceeded",
+            "the recovered store confirms exhaustion"
+        );
+        assert_eq!(
+            violation.proto_error_code,
+            Some(429),
+            "an exhausted token budget returns 429"
+        );
+    }
+
+    pub(crate) async fn the_fail_open_guide_example_enforces_a_confirmed_limit(url: String) {
+        let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+        let guide = include_str!("../../../../../docs/content/guides/rate-limiting.md");
+        let (_, section) = guide
+            .split_once("#### Counter-store outages")
+            .expect("outage guide");
+        let (_, yaml) = section.split_once("```yaml\n").expect("example starts");
+        let (example, _) = yaml.split_once("\n```").expect("example ends");
+        let yaml = example.replace("available-edge-requests", &namespace);
+        assert_ne!(yaml, example, "each run needs an isolated counter");
+        let client = redis::Client::open(url).expect("valid test endpoint");
+        let provider = Arc::new(
+            client
+                .get_connection_manager()
+                .await
+                .expect("live Valkey provider"),
+        );
+        let engine = load_engine(&yaml, provider).await;
+
+        assert_eq!(
+            check(&engine).await,
+            (true, None),
+            "the first call spends the quota"
+        );
+        assert_eq!(
+            check(&engine).await,
+            (false, Some(("ratelimit.exceeded".to_owned(), Some(429)))),
+            "a healthy store still enforces the quota in fail-open mode",
+        );
+    }
+
+    #[tokio::test]
+    async fn only_outage_replies_follow_the_store_failure_policy() -> Result<(), RedisError> {
+        for (reply, mode, allowed) in [
+            (
+                &b"-LOADING Redis is loading the dataset in memory\r\n"[..],
+                "allow",
+                true,
+            ),
+            (
+                &b"-LOADING Redis is loading the dataset in memory\r\n"[..],
+                "deny",
+                false,
+            ),
+            (&b"-MOVED 1 127.0.0.1:6380\r\n"[..], "allow", false),
+            (&b"-ASK 1 127.0.0.1:6380\r\n"[..], "allow", false),
+            (&b"-CLUSTERDOWN The cluster is down\r\n"[..], "allow", true),
+            (
+                &b"-MASTERDOWN Primary is unavailable\r\n"[..],
+                "allow",
+                true,
+            ),
+            (
+                &b"-MASTERDOWN Primary is unavailable\r\n"[..],
+                "deny",
+                false,
+            ),
+            (
+                &b"-TRYAGAIN A temporary cluster failure\r\n"[..],
+                "allow",
+                true,
+            ),
+            (
+                &b"-NOPERM No permissions to run this command\r\n"[..],
+                "allow",
+                false,
+            ),
+        ] {
+            let provider = Arc::new(RedisErrorReply::new(reply)?);
+            let engine = load_engine(&outage_policy(mode, "redis-guard"), provider.clone()).await;
+            let expected = if allowed {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(("ratelimit.check_failed".to_owned(), Some(503))),
+                )
+            };
+            assert_eq!(
+                check(&engine).await,
+                expected,
+                "Redis command error with mode {mode}"
+            );
+            assert_eq!(
+                provider.commands.load(Ordering::Relaxed),
+                1,
+                "the counter check reached the Redis command"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_redis_cluster_connection_follows_the_store_failure_policy() {
+        for (mode, expected) in [
+            ("allow", (true, None)),
+            (
+                "deny",
+                (
+                    false,
+                    Some(("ratelimit.check_failed".to_owned(), Some(503))),
+                ),
+            ),
+        ] {
+            let provider = Arc::new(RedisErrorReply {
+                commands: AtomicUsize::new(0),
+                error: (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+            });
+            let engine = load_engine(&outage_policy(mode, "redis-guard"), provider.clone()).await;
+
+            assert_eq!(
+                check(&engine).await,
+                expected,
+                "cluster outage in {mode} mode"
+            );
+            assert_eq!(
+                provider.commands.load(Ordering::Relaxed),
+                1,
+                "the counter check reached the cluster client"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_redis_host_follows_the_store_failure_policy() {
+        use std::io::ErrorKind::{
+            ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable, NotFound,
+            PermissionDenied,
+        };
+
+        let denied = || {
+            (
+                false,
+                Some(("ratelimit.check_failed".to_owned(), Some(503))),
+            )
+        };
+        for (kind, mode, expected) in [
+            (HostUnreachable, "allow", (true, None)),
+            (NetworkDown, "allow", (true, None)),
+            (NetworkUnreachable, "allow", (true, None)),
+            (HostUnreachable, "deny", denied()),
+            (NetworkDown, "deny", denied()),
+            (NetworkUnreachable, "deny", denied()),
+            (ConnectionRefused, "allow", (true, None)),
+            (NotFound, "allow", denied()),
+            (PermissionDenied, "allow", denied()),
+        ] {
+            let provider = Arc::new(RedisConnectError {
+                acquisitions: AtomicUsize::new(0),
+                kind,
+            });
+            let engine = load_engine(&outage_policy(mode, "redis-guard"), provider.clone()).await;
+            assert_eq!(
+                check(&engine).await,
+                expected,
+                "connect error {kind:?} with mode {mode}"
+            );
+            assert_eq!(
+                provider.acquisitions.load(Ordering::Relaxed),
+                1,
+                "the limiter tried to acquire a Redis connection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_limiter_still_enforces_its_budget_after_redis_fails_open()
+    -> Result<(), RedisError> {
+        let provider = Arc::new(RedisErrorReply::new(
+            b"-LOADING Redis is loading the dataset in memory\r\n",
+        )?);
+        let engine = load_engine(
+            &outage_policy("allow", "redis-guard, local-guard"),
+            provider.clone(),
+        )
+        .await;
+
+        assert_eq!(
+            check(&engine).await,
+            (true, None),
+            "the first call spends the local allowance"
+        );
+        assert_eq!(
+            check(&engine).await,
+            (false, Some(("ratelimit.exceeded".to_owned(), Some(429)))),
+            "the next call is denied by the exhausted local limiter even as Redis keeps failing",
+        );
+        assert_eq!(
+            provider.commands.load(Ordering::Relaxed),
+            2,
+            "both checks reached Redis"
+        );
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
 
-    async fn load_engine(yaml: &str, provider: Arc<ConnectionManager>) -> Arc<PolicyEngine> {
+    fn outage_policy(mode: &str, sequence: &str) -> String {
+        format!(
+            "plugins:
+  - name: redis-guard
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: redis-guard
+      storage: redis
+      on_store_error: {mode}
+      limits: [{{max: 1, seconds: 600}}]
+  - name: local-guard
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    config:
+      namespace: local-guard
+      limits: [{{max: 1, seconds: 600}}]
+global:
+  rate_limits: [{sequence}]"
+        )
+    }
+
+    struct RedisConnectError {
+        acquisitions: AtomicUsize,
+        kind: std::io::ErrorKind,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRedisConnectionProvider for RedisConnectError {
+        async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+            self.acquisitions.fetch_add(1, Ordering::Relaxed);
+            Err(StorageErr::from(RedisError::from(std::io::Error::from(
+                self.kind,
+            ))))
+        }
+    }
+
+    struct RedisErrorReply {
+        commands: AtomicUsize,
+        error: RedisError,
+    }
+
+    impl RedisErrorReply {
+        fn new(reply: &[u8]) -> Result<Self, RedisError> {
+            let error = redis::parse_redis_value(reply)?
+                .extract_error()
+                .expect_err("the fixture is a Redis error reply");
+            Ok(Self {
+                commands: AtomicUsize::new(0),
+                error,
+            })
+        }
+
+        fn reply<T: Send + 'static>(&self) -> RedisFuture<'_, T> {
+            self.commands.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::ready(Err(self.error.clone())))
+        }
+    }
+
+    impl ConnectionLike for &RedisErrorReply {
+        fn req_packed_command<'a>(&'a mut self, _: &'a Cmd) -> RedisFuture<'a, Value> {
+            self.reply()
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _: &'a Pipeline,
+            _: usize,
+            _: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            self.reply()
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRedisConnectionProvider for RedisErrorReply {
+        async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+            Ok(AsyncRedisConnection::new(self))
+        }
+    }
+
+    struct FailFirstAcquire {
+        connection: ConnectionManager,
+        failed_acquisitions: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRedisConnectionProvider for FailFirstAcquire {
+        async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+            if self
+                .failed_acquisitions
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Err(StorageErr::with_source(
+                    "unavailable",
+                    std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                    true,
+                ));
+            }
+
+            self.connection.acquire().await
+        }
+    }
+
+    async fn load_engine(
+        yaml: &str,
+        provider: Arc<impl AsyncRedisConnectionProvider + 'static>,
+    ) -> Arc<PolicyEngine> {
         let engine = Arc::new(PolicyEngine::default());
         engine.register_factory(
             RATELIMIT_KIND,

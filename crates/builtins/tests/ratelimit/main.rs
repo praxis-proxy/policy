@@ -2075,6 +2075,92 @@ fn a_redis_client_address_counter_warns_about_index_growth_at_load() {
     );
 }
 
+#[test]
+fn an_outage_override_requires_redis_and_names_invalid_values() {
+    for (value, detail) in [
+        ("allow", "requires storage: redis"),
+        ("ignore", "unknown variant"),
+    ] {
+        let policy = POLICY.replace(
+            "counter_capacity: 1000",
+            &format!("counter_capacity: 1000\n      on_store_error: {value}"),
+        );
+        let error = load_error(&policy);
+        assert!(
+            error.contains("app-ratelimit") && error.contains(detail),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+async fn redis_outage_admission_is_opt_in_and_observable() {
+    use std::sync::atomic::Ordering;
+
+    let provider = Arc::new(Unavailable::default());
+    let policy = POLICY
+        .replace("counter_capacity: 1000", "storage: redis")
+        .replace("read_headers]", "read_headers, check_persistent_ratelimit]");
+
+    for mode in ["deny", "allow"] {
+        let manager = Arc::new(PolicyEngine::default());
+        manager.register_factory(
+            KIND,
+            Box::new(RateLimitFactory::with_redis_provider(provider.clone())),
+        );
+        let yaml = policy.replace(
+            "storage: redis",
+            &format!("storage: redis\n      on_store_error: {mode}"),
+        );
+        let before = provider.acquisitions.load(Ordering::Relaxed);
+        manager.load_config_yaml(&yaml).expect("policy loads");
+        manager.initialize().await.expect("initialization is local");
+        assert_eq!(provider.acquisitions.load(Ordering::Relaxed), before);
+
+        start_capture();
+        let outcome = verdict(&manager, Some("alice"), Some("GET")).await;
+        let warnings = finish_capture(tracing::Level::WARN);
+        if mode == "allow" {
+            assert_eq!(outcome, (true, None));
+            assert!(
+                warnings.iter().any(|event| {
+                    event.contains("app-ratelimit")
+                        && event.contains("transient_store")
+                        && event.contains("fail_open")
+                }),
+                "{warnings:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503))))
+            );
+        }
+        assert_eq!(provider.acquisitions.load(Ordering::Relaxed), before + 1);
+
+        let expired =
+            request(Some("alice"), Some("GET")).with_invocation_deadline(std::time::Duration::ZERO);
+        start_capture();
+        let outcome = verdict_request(&manager, expired).await;
+        let warnings = finish_capture(tracing::Level::WARN);
+        assert_eq!(
+            outcome,
+            (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503)))),
+            "an already expired deadline denies in {mode} mode"
+        );
+        assert_eq!(
+            provider.acquisitions.load(Ordering::Relaxed),
+            before + 1,
+            "the expired check never tries to acquire a connection"
+        );
+        assert!(
+            warnings.iter().all(|event| !event.contains("fail_open")),
+            "expiry before the check is not logged as fail-open: {warnings:?}"
+        );
+    }
+}
+
 #[cfg(feature = "experimental-ratelimit-redis")]
 #[tokio::test(start_paused = true)]
 async fn a_stalled_redis_check_fails_when_its_invocation_deadline_expires() {
@@ -2104,6 +2190,127 @@ async fn a_stalled_redis_check_fails_when_its_invocation_deadline_expires() {
 }
 
 #[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test(start_paused = true)]
+async fn redis_stalls_follow_the_selected_mode_with_or_without_a_host_deadline() {
+    use std::time::Duration;
+
+    use praxis_policy_core::context::PluginContext;
+
+    let factory = RateLimitFactory::with_redis_provider(Arc::new(StalledProvider));
+    for mode in ["deny", "allow"] {
+        let mut settings = minimal_config();
+        settings["storage"] = serde_json::json!("redis");
+        settings["on_store_error"] = serde_json::json!(mode);
+        let mut config = plugin_config(&[HOOK_RATELIMIT_POST_IDENTITY], settings);
+        config
+            .capabilities
+            .insert("check_persistent_ratelimit".to_owned());
+        let instance = factory.create(&config).expect("Redis policy loads");
+        for deadline in [None, Some(Duration::from_millis(250))] {
+            let mut ext = Extensions {
+                check_persistent_ratelimit: true,
+                ..Default::default()
+            };
+            if let Some(deadline) = deadline {
+                ext = ext.with_invocation_deadline(deadline);
+            }
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                instance.handlers[0]
+                    .1
+                    .invoke(&HttpPayload, &ext, &mut PluginContext::new()),
+            )
+            .await
+            .expect("the check is bounded")
+            .expect("the handler returns a decision");
+            let result =
+                praxis_policy_core::executor::extract_erased(result).expect("typed result");
+            assert_eq!(
+                started.elapsed(),
+                deadline.unwrap_or(Duration::from_secs(1))
+            );
+            assert_eq!(result.continue_processing, mode == "allow");
+            if let Some(violation) = result.violation {
+                assert_eq!(violation.code, CODE_CHECK_FAILED);
+                assert_eq!(violation.proto_error_code, Some(503));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test(start_paused = true)]
+async fn redis_fail_open_distinguishes_store_and_executor_timeouts() {
+    use std::time::Duration;
+
+    let manager = Arc::new(PolicyEngine::default());
+    manager.register_factory(
+        KIND,
+        Box::new(RateLimitFactory::with_redis_provider(Arc::new(
+            StalledProvider,
+        ))),
+    );
+    let policy = format!(
+        "engine_settings:\n  plugin_timeout: 1\n{}",
+        POLICY
+            .replace(
+                "counter_capacity: 1000",
+                "storage: redis\n      on_store_error: allow"
+            )
+            .replace("read_headers]", "read_headers, check_persistent_ratelimit]"),
+    );
+    manager.load_config_yaml(&policy).expect("policy loads");
+    manager.initialize().await.expect("initialization is local");
+
+    let short =
+        request(Some("alice"), Some("GET")).with_invocation_deadline(Duration::from_millis(250));
+    assert_eq!(verdict_request(&manager, short).await, (true, None));
+
+    let long = request(Some("alice"), Some("GET")).with_invocation_deadline(Duration::from_secs(2));
+    let violation = violation_at(&manager, HOOK_RATELIMIT_POST_IDENTITY, long)
+        .await
+        .expect("the engine timeout is a denial");
+    assert_eq!(violation.code, "plugin_timeout");
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+async fn fail_open_still_denies_withheld_grants_and_non_transient_store_errors() {
+    use std::sync::atomic::Ordering;
+
+    let provider = Arc::new(Unavailable {
+        permanent: true,
+        ..Default::default()
+    });
+    let factory = RateLimitFactory::with_redis_provider(provider.clone());
+    let mut settings = minimal_config();
+    settings["storage"] = serde_json::json!("redis");
+    settings["on_store_error"] = serde_json::json!("allow");
+    let mut config = plugin_config(&[HOOK_RATELIMIT_POST_IDENTITY], settings);
+    config
+        .capabilities
+        .insert("check_persistent_ratelimit".to_owned());
+    let instance = factory.create(&config).expect("Redis policy loads");
+    let handler = instance.handlers[0].1.as_ref();
+
+    let withheld = direct_violation(handler, Extensions::default()).await;
+    assert_eq!(withheld.code, CODE_CHECK_FAILED);
+    assert_eq!(withheld.proto_error_code, Some(503));
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 0);
+
+    let ext = Extensions {
+        check_persistent_ratelimit: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        direct_violation(handler, ext).await.proto_error_code,
+        Some(503)
+    );
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
 #[tokio::test]
 async fn registered_redis_factory_requires_a_grant_and_checks_through_its_provider() {
     use std::sync::atomic::Ordering;
@@ -2125,12 +2332,12 @@ async fn registered_redis_factory_requires_a_grant_and_checks_through_its_provid
         .load_config_yaml(&granted)
         .expect("Redis policy loads");
     manager.initialize().await.expect("initialization is local");
-    assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 0);
     assert_eq!(
         verdict(&manager, Some("alice"), Some("GET")).await,
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503))))
     );
-    assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 1);
 
     let expired =
         request(Some("alice"), Some("GET")).with_invocation_deadline(std::time::Duration::ZERO);
@@ -2139,7 +2346,7 @@ async fn registered_redis_factory_requires_a_grant_and_checks_through_its_provid
         (false, Some((CODE_CHECK_FAILED.to_owned(), Some(503))))
     );
     assert_eq!(
-        provider.0.load(Ordering::Relaxed),
+        provider.acquisitions.load(Ordering::Relaxed),
         1,
         "an expired request cannot charge a counter"
     );
@@ -2151,7 +2358,7 @@ async fn registered_redis_factory_requires_a_grant_and_checks_through_its_provid
     assert_eq!(denied.code, CODE_CHECK_FAILED);
     assert_eq!(denied.proto_error_code, Some(503));
     assert_eq!(
-        provider.0.load(Ordering::Relaxed),
+        provider.acquisitions.load(Ordering::Relaxed),
         1,
         "withheld invocation must not acquire a connection"
     );
@@ -2214,7 +2421,7 @@ async fn redis_token_hooks_respect_the_invocation_grant_and_report_storage_failu
             if expired {
                 ext = ext.with_invocation_deadline(std::time::Duration::ZERO);
             }
-            let before = provider.0.load(Ordering::Relaxed);
+            let before = provider.acquisitions.load(Ordering::Relaxed);
             let result = handler
                 .invoke(&payload, &ext, &mut ctx)
                 .await
@@ -2222,7 +2429,7 @@ async fn redis_token_hooks_respect_the_invocation_grant_and_report_storage_failu
             let result =
                 praxis_policy_core::executor::extract_erased(result).expect("handler result");
             assert_eq!(
-                provider.0.load(Ordering::Relaxed) - before,
+                provider.acquisitions.load(Ordering::Relaxed) - before,
                 usize::from(granted && !expired),
                 "{hook}"
             );
@@ -2244,6 +2451,101 @@ async fn redis_token_hooks_respect_the_invocation_grant_and_report_storage_failu
             }
         }
     }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test(start_paused = true)]
+async fn stalled_token_reports_are_bounded_in_either_outage_mode() {
+    use std::time::Duration;
+
+    use praxis_policy_core::context::PluginContext;
+
+    let factory = RateLimitFactory::with_redis_provider(Arc::new(StalledProvider));
+    for mode in ["deny", "allow"] {
+        let mut config = plugin_config(
+            &[HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT],
+            serde_json::json!({
+                "namespace": "stalled-report", "storage": "redis", "unit": "tokens",
+                "on_store_error": mode,
+                "missing_usage_charge": 1, "limits": [{"max": 2, "seconds": 60}]
+            }),
+        );
+        config
+            .capabilities
+            .insert("check_persistent_ratelimit".to_owned());
+        let instance = factory.create(&config).expect("Redis policy loads");
+        let (_, handler) = instance
+            .handlers
+            .iter()
+            .find(|(hook, _)| *hook == HOOK_RATELIMIT_LLM_OUTPUT)
+            .expect("output handler");
+        let mut ctx = PluginContext::new();
+        ctx.set_local(CONTEXT_KEY, serde_json::json!({}));
+        let ext = Extensions {
+            check_persistent_ratelimit: true,
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::Assistant, ""),
+        };
+        let started = tokio::time::Instant::now();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handler.invoke(&payload, &ext, &mut ctx),
+        )
+        .await
+        .expect("the report is bounded")
+        .expect("the handler returns a decision");
+        let result = praxis_policy_core::executor::extract_erased(result).expect("typed result");
+
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(result.continue_processing && result.violation.is_none());
+        assert!(
+            ctx.get_local(CONTEXT_KEY).is_none(),
+            "the report consumes its context once"
+        );
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+async fn fail_open_token_checks_preserve_the_context_for_one_output_report() {
+    use std::sync::atomic::Ordering;
+
+    let provider = Arc::new(Unavailable::default());
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(
+        KIND,
+        Box::new(RateLimitFactory::with_redis_provider(provider.clone())),
+    );
+    let policy = TOKEN_POLICY
+        .replace(
+            "capabilities: [read_subject]",
+            "capabilities: [read_subject, check_persistent_ratelimit]",
+        )
+        .replace(
+            "unit: tokens",
+            "unit: tokens\n      storage: redis\n      on_store_error: allow",
+        );
+    engine.load_config_yaml(&policy).expect("policy loads");
+    engine.initialize().await.expect("initialization is local");
+
+    let check = token_check(&engine, "alice", None).await;
+    assert!(check.allowed && check.violation.is_none());
+    assert_eq!(
+        stored_context(&check.table),
+        Some(&serde_json::json!({"subject_id":"alice"}))
+    );
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 1);
+
+    let report = token_report(&engine, "alice", Some(12), Some(check.table)).await;
+    assert!(report.allowed && report.violation.is_none());
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 2);
+    assert!(stored_context(&report.table).is_none());
+    let duplicate = token_report(&engine, "alice", Some(12), Some(report.table)).await;
+    assert!(duplicate.allowed);
+    assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 2);
 }
 
 struct TokenStep {
@@ -2945,7 +3247,10 @@ impl limitador::storage::redis::AsyncRedisConnectionProvider for StalledProvider
 
 #[cfg(feature = "experimental-ratelimit-redis")]
 #[derive(Default)]
-struct Unavailable(std::sync::atomic::AtomicUsize);
+struct Unavailable {
+    acquisitions: std::sync::atomic::AtomicUsize,
+    permanent: bool,
+}
 
 #[cfg(feature = "experimental-ratelimit-redis")]
 #[async_trait::async_trait]
@@ -2954,11 +3259,12 @@ impl limitador::storage::redis::AsyncRedisConnectionProvider for Unavailable {
         &self,
     ) -> Result<limitador::storage::redis::AsyncRedisConnection<'_>, limitador::storage::StorageErr>
     {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Err(limitador::storage::StorageErr::with_source(
             "offline",
-            std::io::Error::other("fixture"),
-            true,
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+            !self.permanent,
         ))
     }
 }

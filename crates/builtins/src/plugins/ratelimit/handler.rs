@@ -9,6 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
+use limitador::errors::LimitadorError;
 use limitador::limit::{Context, Expression, Limit, Namespace, Predicate};
 use limitador::{CheckResult, RateLimiter};
 use praxis_policy_apl_cmf::constants::{
@@ -24,8 +25,11 @@ use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::hooks::{Extensions, HookHandler, PluginResult};
 use praxis_policy_core::http_hook::{HttpHook, HttpPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use thiserror::Error;
 use tokio::sync::Mutex;
 
+#[cfg(feature = "experimental-ratelimit-redis")]
+use super::config::OnStoreError;
 use super::config::{
     Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, Storage,
     is_caller_controlled, is_identity_derived, is_llm_input_derived, is_response_derived,
@@ -86,6 +90,9 @@ const CONTEXT_KEY: &str = "ratelimit.context";
 /// the ones held back.
 const FAILURE_LOG_INTERVAL_SECS: u64 = 60; // 1 minute
 
+#[cfg(feature = "experimental-ratelimit-redis")]
+const REDIS_FALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub(super) struct RateLimit {
     accounting_log: IntervalLog,
     bindings: BTreeMap<String, String>,
@@ -99,6 +106,10 @@ pub(super) struct RateLimit {
     mode: Mode,
     limits: Vec<Limit>,
     namespace: Namespace,
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    on_store_error: OnStoreError,
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    store_bypass_log: IntervalLog,
     unbound_log: IntervalLog,
 }
 
@@ -117,6 +128,23 @@ pub(super) enum Limiter {
     Redis(limitador::AsyncRateLimiter),
 }
 
+#[derive(Debug, Error)]
+enum CounterOperationError {
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    #[error("rate-limit deadline expired before the Redis operation started")]
+    DeadlineExpired,
+    #[error(transparent)]
+    Limitador(#[from] LimitadorError),
+    #[error("Limitador condition evaluation panicked")]
+    Panic,
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    #[error("Redis counter store operation timed out")]
+    StoreTimeout,
+    #[cfg(feature = "experimental-ratelimit-redis")]
+    #[error("check_persistent_ratelimit withheld")]
+    Withheld,
+}
+
 impl Limiter {
     fn add_limit(&self, limit: Limit) -> bool {
         match self {
@@ -131,7 +159,7 @@ impl Limiter {
         namespace: &Namespace,
         context: &Context<'_>,
         extensions: &Extensions,
-    ) -> Result<CheckResult, String> {
+    ) -> Result<CheckResult, CounterOperationError> {
         match (self, extensions) {
             (Self::Memory { limiter, lock }, _) => {
                 // Limitador's in-memory check and update are separate operations. Serialize them
@@ -139,7 +167,9 @@ impl Limiter {
                 // The result owns its counters, so the lock is released before a denial is
                 // built.
                 let _guard = lock.lock().await;
-                limiter.check_rate_limited_and_update(namespace, context, 1)
+                limiter
+                    .check_rate_limited_and_update(namespace, context, 1)
+                    .map_err(Into::into)
             },
             #[cfg(feature = "experimental-ratelimit-redis")]
             (Self::Redis(limiter), extensions) => {
@@ -147,10 +177,9 @@ impl Limiter {
                     extensions,
                     limiter.check_rate_limited_and_update(namespace, context, 1),
                 )
-                .await?
+                .await
             },
         }
-        .map_err(|error| error.to_string())
     }
 
     async fn check(
@@ -158,18 +187,18 @@ impl Limiter {
         namespace: &Namespace,
         context: &Context<'_>,
         extensions: &Extensions,
-    ) -> Result<CheckResult, String> {
+    ) -> Result<CheckResult, CounterOperationError> {
         match (self, extensions) {
             (Self::Memory { limiter, .. }, _) => catch_unwind(AssertUnwindSafe(|| {
                 limiter.is_rate_limited(namespace, context, 1)
             }))
-            .map_err(|_panic| "Limitador condition evaluation panicked")?,
+            .map_err(|_panic| CounterOperationError::Panic)?
+            .map_err(Into::into),
             #[cfg(feature = "experimental-ratelimit-redis")]
             (Self::Redis(limiter), extensions) => {
-                redis_operation(extensions, limiter.is_rate_limited(namespace, context, 1)).await?
+                redis_operation(extensions, limiter.is_rate_limited(namespace, context, 1)).await
             },
         }
-        .map_err(|error| error.to_string())
     }
 
     async fn update(
@@ -178,22 +207,22 @@ impl Limiter {
         context: &Context<'_>,
         delta: u64,
         extensions: &Extensions,
-    ) -> Result<(), String> {
+    ) -> Result<(), CounterOperationError> {
         match (self, extensions) {
             (Self::Memory { limiter, .. }, _) => catch_unwind(AssertUnwindSafe(|| {
                 limiter.update_counters(namespace, context, delta)
             }))
-            .map_err(|_panic| "Limitador condition evaluation panicked")?,
+            .map_err(|_panic| CounterOperationError::Panic)?
+            .map_err(Into::into),
             #[cfg(feature = "experimental-ratelimit-redis")]
             (Self::Redis(limiter), extensions) => {
                 redis_operation(
                     extensions,
                     limiter.update_counters(namespace, context, delta),
                 )
-                .await?
+                .await
             },
         }
-        .map_err(|error| error.to_string())
     }
 }
 
@@ -316,6 +345,10 @@ impl RateLimit {
             mode,
             limits,
             namespace,
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            on_store_error: typed.on_store_error,
+            #[cfg(feature = "experimental-ratelimit-redis")]
+            store_bypass_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
             unbound_log: IntervalLog::new(FAILURE_LOG_INTERVAL_SECS),
         })
     }
@@ -556,6 +589,40 @@ impl RateLimit {
         }
     }
 
+    fn check_violation(
+        &self,
+        checked: Result<CheckResult, CounterOperationError>,
+    ) -> Option<PluginViolation> {
+        match checked {
+            Ok(mut result) if result.limited => Some(self.deny_exceeded(&mut result)),
+            Ok(_) => None,
+            Err(error) => {
+                #[cfg(feature = "experimental-ratelimit-redis")]
+                if self.on_store_error == OnStoreError::Allow
+                    && let Some(reason) = redis_outage_reason(&error)
+                {
+                    if let Some(suppressed) = self.store_bypass_log.admit() {
+                        let operation = match self.accounting {
+                            Accounting::Requests => "request_check",
+                            Accounting::Tokens(_) => "token_check",
+                        };
+                        tracing::warn!(
+                            plugin = %self.config.name,
+                            operation,
+                            reason,
+                            decision = "fail_open",
+                            suppressed,
+                            interval_seconds = FAILURE_LOG_INTERVAL_SECS,
+                            "ratelimit: counter store check unavailable; request admitted",
+                        );
+                    }
+                    return None;
+                }
+                Some(self.deny_check_failed(&error))
+            },
+        }
+    }
+
     async fn internal_handle(&self, extensions: &Extensions) -> Result<(), PluginViolation> {
         let context = self
             .resolve_values(extensions)
@@ -565,11 +632,7 @@ impl RateLimit {
             .limiter
             .check_and_update(&self.namespace, &context, extensions)
             .await;
-        match checked {
-            Ok(mut result) if result.limited => Err(self.deny_exceeded(&mut result)),
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.deny_check_failed(&error)),
-        }
+        self.check_violation(checked).map_or(Ok(()), Err)
     }
 }
 
@@ -650,14 +713,12 @@ impl HookHandler<CmfHook> for CheckHandler {
             .limiter
             .check(&core.namespace, &context, extensions)
             .await;
-        match checked {
-            Ok(mut result) if result.limited => PluginResult::deny(core.deny_exceeded(&mut result)),
-            Ok(_) => {
-                ctx.set_local(CONTEXT_KEY, stored);
-                PluginResult::allow()
-            },
-            Err(error) => PluginResult::deny(core.deny_check_failed(&error)),
+        if let Some(violation) = core.check_violation(checked) {
+            return PluginResult::deny(violation);
         }
+
+        ctx.set_local(CONTEXT_KEY, stored);
+        PluginResult::allow()
     }
 }
 
@@ -754,19 +815,87 @@ impl HookHandler<CmfHook> for ReportHandler {
 #[cfg(feature = "experimental-ratelimit-redis")]
 async fn redis_operation<T>(
     extensions: &Extensions,
-    operation: impl Future<Output = T>,
-) -> Result<T, &'static str> {
+    operation: impl Future<Output = Result<T, LimitadorError>>,
+) -> Result<T, CounterOperationError> {
     use praxis_policy_core::host::HostServices as _;
 
     if !extensions.check_persistent_ratelimit {
-        return Err("check_persistent_ratelimit withheld");
+        return Err(CounterOperationError::Withheld);
     }
-    match extensions.remaining_invocation_time() {
-        Some(remaining) if remaining.is_zero() => Err("rate-limit deadline expired"),
-        Some(remaining) => tokio::time::timeout(remaining, operation)
-            .await
-            .map_err(|_elapsed| "rate-limit deadline expired"),
-        None => Ok(operation.await),
+    let remaining = extensions
+        .remaining_invocation_time()
+        .unwrap_or(REDIS_FALLBACK_TIMEOUT);
+    if remaining.is_zero() {
+        return Err(CounterOperationError::DeadlineExpired);
+    }
+    Ok(tokio::time::timeout(remaining, operation)
+        .await
+        .map_err(|_elapsed| CounterOperationError::StoreTimeout)??)
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+fn redis_outage_reason(error: &CounterOperationError) -> Option<&'static str> {
+    match error {
+        CounterOperationError::StoreTimeout => Some("timeout"),
+        CounterOperationError::Limitador(LimitadorError::StorageError(error)) => {
+            let source = std::error::Error::source(error)?;
+            if let Some(redis_error) = source.downcast_ref::<redis::RedisError>() {
+                return redis_client_outage_reason(redis_error);
+            }
+
+            if !error.is_transient() {
+                return None;
+            }
+
+            match source.downcast_ref::<std::io::Error>() {
+                Some(io_error) => redis_io_outage_reason(io_error.kind()),
+                None => Some("transient_store"),
+            }
+        },
+        _ => None,
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+fn redis_client_outage_reason(error: &redis::RedisError) -> Option<&'static str> {
+    use redis::{ErrorKind, ServerErrorKind};
+
+    // Limitador includes redirections and missing Unix sockets in its transient flag.
+    match error.kind() {
+        ErrorKind::Server(ServerErrorKind::BusyLoading) => Some("store_loading"),
+        ErrorKind::Server(
+            ServerErrorKind::ClusterDown | ServerErrorKind::MasterDown | ServerErrorKind::TryAgain,
+        )
+        | ErrorKind::ClusterConnectionNotFound => Some("transient_store"),
+        ErrorKind::Io => {
+            let source = std::error::Error::source(error)?;
+            // redis-rs exposes its shared error wrapper as the source.
+            let source = source
+                .downcast_ref::<Arc<dyn std::error::Error + Send + Sync>>()
+                .map_or(source, |shared| shared.as_ref());
+            redis_io_outage_reason(source.downcast_ref::<std::io::Error>()?.kind())
+        },
+        _ => None,
+    }
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+fn redis_io_outage_reason(kind: std::io::ErrorKind) -> Option<&'static str> {
+    use std::io::ErrorKind;
+
+    match kind {
+        ErrorKind::HostUnreachable | ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable => {
+            Some("store_unreachable")
+        },
+        ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected
+        | ErrorKind::TimedOut
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::WouldBlock => Some("transient_store"),
+        _ => None,
     }
 }
 

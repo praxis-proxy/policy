@@ -443,14 +443,6 @@ Changing only `max` preserves the active count across a reload.
 Changing the window selects a different counter. Concurrent checks can
 overshoot a limit.
 
-The host should set timeouts for acquiring a connection and running Redis
-commands. The limiter also honors the invocation deadline when one is set.
-A Redis error or a deadline enforced by the limiter denies the request
-with `ratelimit.check_failed` (503). If the executor times out first, it
-reports `plugin_timeout`. A token report that cannot charge Redis logs an
-accounting error and allows the completion. PPE does not retry the report:
-a timed-out write may already have charged one or more counters.
-
 Redis counter values expire at the end of their window. Limitador keeps
 the counter keys in a per-limit index after expiry, so its memory use can
 grow with the number of distinct keys ever seen. Keys contain the values
@@ -466,6 +458,66 @@ as one with no `variables`.
 A condition that fails at request time, such as `int(subject_id)` for a
 non-numeric subject, denies with `ratelimit.check_failed` before any counter
 changes. A missing map key in a condition makes it false.
+
+#### Counter-store outages
+
+Set `config.on_store_error: allow` on a Redis-backed plugin if availability
+during a counter-store outage is more important than enforcing every charge.
+Omitting the field or setting it to `deny` fails closed. The memory backend
+supports only the default denial behavior. Keep the plugin's top-level
+`on_error: fail` and `mode: sequential`. Use the dedicated field to control
+classified counter-store check failures. The engine's broader `on_error`
+setting governs plugin execution failures, including panics and executor
+timeouts.
+
+This example permits an otherwise valid request when the store check
+times out or encounters a transient outage. Examples include an
+unreachable host or network and a `LOADING` reply from Redis or Valkey
+during recovery.
+
+```yaml
+plugins:
+  - name: available-edge
+    kind: ratelimit/limitador
+    hooks: [ratelimit.pre_identity]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: available-edge-requests
+      storage: redis
+      on_store_error: allow
+      limits: [{max: 1, seconds: 600}]
+global:
+  rate_limits: [available-edge]
+```
+
+A confirmed exhausted budget still returns 429. Missing capabilities,
+invalid counter keys, and configuration errors still deny. Redis
+redirections (`MOVED` or `ASK`) and a missing Unix socket path are treated
+as configuration errors for the configured connection.
+For each plugin, a warning records the first fail-open check in an interval
+and later reports the suppressed count. Later policy steps still apply.
+The request can consume resources even though the current budget is
+unknown. If Redis does not acknowledge a request-counter update, that
+charge may already have been applied.
+
+The Redis operation includes connection acquisition and uses the host's
+remaining invocation budget, or one second if the host supplies no
+deadline. This fallback applies to checks and token reports in both modes.
+A slow check can return 503 even in the default mode. A slow report can
+finish without a confirmed charge. A host deadline that has already
+expired denies the check in either mode, before connection acquisition.
+Set provider connection and command timeouts inside the executor's
+limit. If that outer limit expires first, the executor returns
+`plugin_timeout`. A failed check in deny mode returns
+`ratelimit.check_failed` (503).
+
+For token accounting, a fail-open input saves the validated counter
+bindings so the normal output hook can count usage if Redis has recovered.
+In either mode, a failed output report logs an accounting error and allows
+the completion. PPE does not retry the report because a timed-out write
+may already have charged one or more counters.
+
+### Remote quota plugin
 
 `quota/limitador` serves a different purpose: it checks and reports token
 budgets at `cmf.llm_input` and `cmf.llm_output` against a remote Limitador
