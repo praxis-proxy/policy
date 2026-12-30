@@ -48,6 +48,11 @@ async fn a_gate_registered_again_that_cannot_refuse_denies() {
         ("", "", Sequential, Disable, false),
         ("mode: concurrent, ", "", Sequential, Fail, true),
         ("on_error: ignore, ", "", Sequential, Ignore, true),
+        ("on_error: ignore, ", "", Sequential, Fail, true),
+        // After one error, it would no longer refuse.
+        ("on_error: ignore, ", "", Sequential, Disable, false),
+        ("on_error: disable, ", "", Sequential, Disable, true),
+        ("on_error: disable, ", "", Sequential, Ignore, true),
         // What the route says counts, not what the plugin is registered with.
         ("", "on_error: fail", Sequential, Ignore, true),
         ("", "on_error: fail", Audit, Fail, false),
@@ -135,6 +140,24 @@ async fn a_gate_that_the_host_turns_off_denies() {
                 "{case}"
             );
             assert_eq!(calls.load(Ordering::Acquire), 0, "{case}");
+        }
+    }
+}
+
+/// Such a route runs the plugin under a reference of its own.
+#[tokio::test]
+async fn a_route_with_its_own_settings_keeps_a_gate_that_the_host_turns_off() {
+    for settings in ["capabilities: []", "on_error: fail", "config: { a: 1 }"] {
+        for policy in [
+            "authorization: { pre_invocation: [run(gate)] }",
+            "args: { x: run(gate) }",
+        ] {
+            let policy = format!("{policy}\n    plugins: {{ gate: {{ {settings} }} }}");
+            let (engine, calls) = engine("", &policy).await;
+            engine.get_plugin("gate").expect("registered").disable();
+
+            assert_eq!(call(&engine).await.as_deref(), Some(REFUSED), "{policy}");
+            assert_eq!(calls.load(Ordering::Acquire), 1, "{policy}");
         }
     }
 }

@@ -136,6 +136,8 @@ plugin off for every later request, on every route that shares its entry,
 until the config is reloaded. A step whose only plugin is off then runs
 nothing, so keep enforcing plugins on `fail`. If the host turns off a `sequential` or
 `concurrent` plugin with `on_error: fail`, the steps and field rules that run it deny.
+A route with its own `plugins:` settings for that plugin runs its own copy, which stays
+on.
 Requests that need an approval, an identity resolver, a rate limiter, a revocation
 checker or a credential binding are denied whenever its plugin is off. Identity resolvers,
 `ratelimit/*` limiters and revocation checkers refuse anything but `fail` at

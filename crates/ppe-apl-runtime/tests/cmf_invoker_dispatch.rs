@@ -367,6 +367,54 @@ async fn step_invocation_allow_returns_decision_allow() {
     assert!(outcome.modified_value.is_none());
 }
 
+/// The step has already found the plugin on when the host turns it off.
+#[tokio::test]
+async fn a_plugin_turned_off_before_it_can_run_denies() {
+    for turned_off in [true, false] {
+        let mgr = build_manager("allow-plugin", Box::new(AllowPluginFactory)).await;
+        let plugin = mgr.get_plugin("allow-plugin").expect("registered");
+        let invoker = CmfPluginInvoker::for_request(
+            Arc::clone(&mgr),
+            Extensions::default(),
+            payload_with_text("hello"),
+            plan_for(&mgr, "allow-plugin"),
+            Arc::new(MemorySessionStore::new()),
+        )
+        .await
+        .expect("for_request");
+        // The step takes this lock before and after it looks at the plugin. The
+        // lock serves in turn, so the host gets it in between.
+        let extensions = invoker.extensions_arc();
+        let held = extensions.lock().await;
+        let bag = empty_bag();
+        let step = PluginInvocation::Step {
+            phase: praxis_policy_apl_core::step::DispatchPhase::Pre,
+        };
+
+        let (outcome, (), ()) = tokio::join!(
+            invoker.invoke("allow-plugin", &bag, step),
+            async {
+                let _between = extensions.lock().await;
+                if turned_off {
+                    plugin.disable();
+                }
+            },
+            async { drop(held) },
+        );
+
+        match outcome {
+            Ok(outcome) => {
+                assert!(!turned_off, "the step went on");
+                assert_eq!(outcome.decision, Decision::Allow);
+            },
+            Err(error) => {
+                assert!(turned_off, "{error}");
+                assert!(error.to_string().contains("has been turned off"), "{error}");
+            },
+        }
+    }
+}
+
 #[tokio::test]
 async fn step_invocation_deny_surfaces_violation_reason_and_code() {
     let mgr = build_manager("deny-plugin", Box::new(DenyPluginFactory)).await;

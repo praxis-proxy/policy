@@ -178,10 +178,11 @@ fn weaker_mode(declared: &PluginConfig, registered: &PluginConfig) -> Option<Str
 }
 
 fn weaker_on_error(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
-    // An error of a plugin that cannot block does not stop a request either.
+    // An error of a plugin that cannot block does not stop a request either. Under
+    // `disable`, one error also ends the refusals that `ignore` keeps.
     let weaker = declared.mode.can_block()
-        && declared.on_error == OnError::Fail
-        && registered.on_error != OnError::Fail;
+        && registered.on_error != declared.on_error
+        && (declared.on_error == OnError::Fail || registered.on_error == OnError::Disable);
     weaker.then(|| {
         format!(
             "runs with `on_error: {}`, and the configuration declares `{}`",

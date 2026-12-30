@@ -970,7 +970,8 @@ a plugin until it is registered as declared:
 `mode: sequential` is always accepted in place of the declared mode, except for
 `credential_bind:`. If a route sets its own `on_error:` for a plugin that its policy
 runs, that setting counts instead. A plugin declared with a mode or `on_error:` that
-cannot stop a request does not have to.
+cannot stop a request does not have to. One declared with `on_error: ignore` cannot be
+registered again with `disable`, since one error would then end its refusals.
 
 If a plugin is unregistered, `rate_limits:`, `revocation:` and `credential_bind:` steps
 with their own `config:` stay unavailable until a configuration is loaded, also when the
@@ -991,8 +992,10 @@ take it out of `rate_limits:` or declare it with `mode: disabled`.
 If a host turned off a plugin while PPE ran, a step such as `run(gate)` was skipped and
 the request went on. The step now denies if the plugin has `on_error: fail` and mode
 `sequential` or `concurrent`. The same goes for a plugin in a field rule. With `on_error:
-disable` or `ignore`, the request still goes on. To stop using a plugin, take its steps
-out of the policy. To turn it on again, register it again or reload the configuration.
+disable` or `ignore`, the request still goes on. A route with its own `plugins:`
+settings for the plugin runs its own copy. As before, that copy stays on and can
+refuse. To stop using a plugin, take its steps out of the policy. To turn it on again,
+register it again or reload the configuration.
 
 ### An approval plugin whose answer is dropped fails the load
 

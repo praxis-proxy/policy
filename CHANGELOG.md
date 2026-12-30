@@ -94,7 +94,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: a policy step denies if the host has turned its plugin off.** This goes for
   `run(...)` and plugins in field rules with `on_error: fail` and mode `sequential` or
-  `concurrent`. They were skipped.
+  `concurrent`. They were skipped. A route with its own `plugins:` settings for the plugin
+  runs its own copy, which stays on.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
   time. `null`, a number or other text that is no RFC 3339 time denies every key.
@@ -149,7 +150,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin
   needs `mode: concurrent` and `on_error: fail`. A resolver, a limiter or a plugin
   that a policy runs, such as `run(gate)`, needs its declared `mode:` or `sequential`
-  if the declared one can stop a request, and `on_error: fail` if it declares that.
+  if the declared one can stop a request, and `on_error: fail` if it declares that. One
+  that declares `on_error: ignore` cannot have `disable`.
   After an unregistration, a `rate_limits:`, `revocation:` or `credential_bind:` step
   with its own `config:` is unavailable until a configuration is loaded.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
