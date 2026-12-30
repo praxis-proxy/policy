@@ -712,6 +712,9 @@ struct StepOverride {
     /// Set once the plugin is unregistered. Nothing decided from then on uses
     /// the instance, which stays only so that `shutdown` reaches it.
     unregistered: bool,
+
+    /// Whether the instance has been initialized and not shut down since.
+    initialized: Arc<AtomicBool>,
 }
 
 impl StepOverride {
@@ -916,6 +919,7 @@ fn create_step_overrides(
                 handlers: instance.handlers,
                 plugin_ref: Arc::new(PluginRef::new(instance.plugin, merged)),
                 unregistered: false,
+                initialized: Arc::default(),
             },
         );
     }
@@ -4420,10 +4424,10 @@ impl PolicyEngine {
                     "Failed to initialize the `{}` {} step {} instance of '{}': {}",
                     site.section, site.block, site.index, plugin_name, e
                 );
-                let overrides = initialized_overrides
-                    .iter()
-                    .rev()
-                    .map(|done| Arc::clone(done.plugin_ref.plugin()));
+                let overrides = initialized_overrides.iter().rev().map(|done| {
+                    done.initialized.store(false, Ordering::Release);
+                    Arc::clone(done.plugin_ref.plugin())
+                });
                 let base = initialized_plugins
                     .iter()
                     .rev()
@@ -4446,6 +4450,7 @@ impl PolicyEngine {
                     proto_error_code: None,
                 }));
             }
+            instance.initialized.store(true, Ordering::Release);
             initialized_overrides.push(instance);
         }
 
@@ -4517,6 +4522,10 @@ impl PolicyEngine {
             }
         }
         for (site, instance) in snapshot.step_overrides.iter() {
+            // `initialize` leaves out the steps of an unregistered plugin.
+            if instance.unregistered && !instance.initialized.load(Ordering::Acquire) {
+                continue;
+            }
             if let Err(e) = teardown.shut_down(&instance.plugin_ref).await {
                 error!(
                     "Error shutting down a {} override of '{}': {}",
@@ -4525,6 +4534,7 @@ impl PolicyEngine {
                     e
                 );
             }
+            instance.initialized.store(false, Ordering::Release);
         }
         let route_instances = std::mem::take(
             &mut *self
@@ -19735,7 +19745,7 @@ mod rate_limit_dispatch_tests {
 
     /// Nothing runs the step's instance any more, so it cannot fail the start.
     #[tokio::test]
-    async fn an_unregistered_plugins_step_instance_is_not_initialized() {
+    async fn an_unregistered_plugins_step_instance_is_neither_started_nor_stopped() {
         let (engine, probe) = limiter_engine_unloaded();
         engine
             .load_config(
@@ -19750,6 +19760,26 @@ mod rate_limit_dispatch_tests {
 
         engine.initialize().await.expect("nothing left to start");
         assert_eq!(probe.inits.load(Ordering::Acquire), 0);
+        engine.shutdown().await;
+        assert_eq!(probe.shutdowns.load(Ordering::Acquire), 0, "nor stopped");
+    }
+
+    /// The engine does not start the step's instance again after the plugin is gone.
+    #[tokio::test]
+    async fn an_instance_that_was_shut_down_is_not_shut_down_again() {
+        let (engine, probe) = limiter_engine(&rate_limit_gate_config(
+            HOOK_RATELIMIT_POST_IDENTITY,
+            "[{ name: limiter, config: { tag: override } }]",
+        ))
+        .await;
+        engine.shutdown().await;
+        let stopped = probe.shutdowns.load(Ordering::Acquire);
+        engine.unregister("limiter");
+
+        engine.initialize().await.expect("the engine starts again");
+        engine.shutdown().await;
+
+        assert_eq!(probe.shutdowns.load(Ordering::Acquire), stopped);
     }
 
     #[tokio::test]
