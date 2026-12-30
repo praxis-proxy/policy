@@ -94,6 +94,9 @@ readme = "README.md"
 
 [workspace.dependencies]
 base64 = "0.23.1"
+# Budget admission's flag reader. Taken from git until it is published on
+# crates.io; no PPE release ships before then. Drop `git` and `rev` once it is.
+metering-admission = { version = "0.1.0", git = "https://github.com/redhat-et/pricetag-metering", rev = "28ffbb32b49e14cd1ca8d1cdbf15890f1036cd69" }
 # TLS test fixtures. rustls and tokio-rustls select `ring`, matching the
 # bundled transport, so no AWS-LC build enters a test pass.
 rcgen = "0.14.12"

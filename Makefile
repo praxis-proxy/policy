@@ -15,8 +15,8 @@ CARGO ?= cargo
 # and select both mutually exclusive backends. FIPS has its own targets.
 WORKSPACE_TEST_FEATURES := \
 	praxis-policy-core/crypto-rustcrypto,praxis-policy-apl-cmf/crypto-rustcrypto,praxis-policy-apl-runtime/crypto-rustcrypto \
-	praxis-policy-builtins/crypto-rustcrypto,praxis-policy-builtins/jwt,praxis-policy-builtins/api-key,praxis-policy-builtins/basic,praxis-policy-builtins/kubernetes-token-review,praxis-policy-builtins/metadata-http,praxis-policy-builtins/oauth,praxis-policy-builtins/delegator-vault,praxis-policy-builtins/elicitation-ciba,praxis-policy-builtins/oauth-introspection,praxis-policy-builtins/experimental-quota,praxis-policy-builtins/experimental-ratelimit,praxis-policy-builtins/cedar,praxis-policy-builtins/cel,praxis-policy-builtins/kubernetes-sar,praxis-policy-builtins/opa,praxis-policy-builtins/valkey,praxis-policy-builtins/secrets-vault \
-	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit-redis \
+	praxis-policy-builtins/crypto-rustcrypto,praxis-policy-builtins/jwt,praxis-policy-builtins/api-key,praxis-policy-builtins/basic,praxis-policy-builtins/kubernetes-token-review,praxis-policy-builtins/metadata-http,praxis-policy-builtins/oauth,praxis-policy-builtins/delegator-vault,praxis-policy-builtins/elicitation-ciba,praxis-policy-builtins/oauth-introspection,praxis-policy-builtins/experimental-budget,praxis-policy-builtins/experimental-quota,praxis-policy-builtins/experimental-ratelimit,praxis-policy-builtins/cedar,praxis-policy-builtins/cel,praxis-policy-builtins/kubernetes-sar,praxis-policy-builtins/opa,praxis-policy-builtins/valkey,praxis-policy-builtins/secrets-vault \
+	praxis-policy/builtins,praxis-policy/http-hyper,praxis-policy/experimental-budget,praxis-policy/experimental-quota,praxis-policy/experimental-ratelimit-redis \
 	ppe-benches/dhat-heap \
 	praxis-policy-test-utils/experimental-ratelimit \
 	praxis-policy-tests-integration/experimental-ratelimit-redis,praxis-policy-tests-resilience/experimental-ratelimit,praxis-policy-tests-security/experimental-ratelimit \
@@ -641,7 +641,7 @@ docs-lint:
 # module-group marker or crypto backend. This is the only gate that builds a
 # partial feature set.
 BUILTIN_FEATURES := jwt api-key basic kubernetes-token-review metadata-http oauth delegator-vault \
-	elicitation-ciba oauth-introspection experimental-quota experimental-ratelimit experimental-ratelimit-redis cedar cel kubernetes-sar opa valkey secrets-vault
+	elicitation-ciba oauth-introspection experimental-budget experimental-quota experimental-ratelimit experimental-ratelimit-redis cedar cel kubernetes-sar opa valkey secrets-vault
 REFERENCE_PLUGINS := praxis-policy-plugin-audit-logger praxis-policy-plugin-ocsf-audit \
 	praxis-policy-plugin-pii-scanner praxis-policy-plugin-transcript-scanner
 
@@ -715,8 +715,12 @@ PACKAGE_TEST_EXCLUDES = --exclude praxis-policy-test-utils \
 	--exclude praxis-policy-tests-integration \
 	--exclude praxis-policy-tests-resilience \
 	--exclude praxis-policy-tests-security
+# praxis-policy-builtins and the facade depend on metering-admission, taken
+# from git until it is on crates.io. Drop these once it is published.
+PACKAGE_GIT_DEP_EXCLUDES = --exclude praxis-policy-builtins \
+	--exclude praxis-policy
 publish-dry:
-	@$(CARGO) package --workspace $(PACKAGE_TEST_EXCLUDES) --locked --allow-dirty --no-verify
+	@$(CARGO) package --workspace $(PACKAGE_TEST_EXCLUDES) $(PACKAGE_GIT_DEP_EXCLUDES) --locked --allow-dirty --no-verify
 	@$(CARGO) check --workspace --features "$(WORKSPACE_TEST_FEATURES)" --locked
 
 # Tag the current commit and push it. The tag is what the release workflow

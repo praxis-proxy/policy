@@ -38,6 +38,7 @@ features = [
   "crypto-rustcrypto",
   "builtins",
   "http-hyper",
+  "experimental-budget",
   "experimental-quota",
   "experimental-ratelimit",
 ]
@@ -113,6 +114,14 @@ valkey = ["_builtin", "praxis-policy-builtins/valkey"]
 # `builtins` or by name. The host still registers it with a transport —
 # this feature only makes the factory available.
 secrets-vault = ["praxis-policy-builtins/secrets-vault"]
+
+# Experimental budget admission. Registers via the builtin path but only when
+# named; sets `experimental` so the host can warn. Not covered by semver.
+experimental-budget = [
+  "_builtin",
+  "experimental",
+  "praxis-policy-builtins/experimental-budget",
+]
 
 # Experimental token quota. Registers via the builtin path but only when named;
 # sets `experimental` so the host can warn. Not covered by semver.

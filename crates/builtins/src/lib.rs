@@ -28,6 +28,7 @@
 //! | `fips` | OpenSSL FIPS SHA-256, shared by Policy, API-key and DPoP; no HMAC |
 //! | `oauth` | `plugins::delegator_oauth` |
 //! | `elicitation-ciba` | `plugins::elicitation_ciba` |
+//! | `experimental-budget` | `plugins::budget` |
 //! | `quota/limitador` | `plugins::quota` |
 //! | `ratelimit/limitador` | `plugins::ratelimit` |
 //! | `oauth-introspection` | `plugins::oauth_introspection` |

@@ -211,12 +211,17 @@ jobs:
       # The unpublished test crates depend on local-only reference plugins.
       # Verification against crates.io happens only after sibling versions
       # publish; the workspace checks above compile them together here.
+      # praxis-policy-builtins and the facade depend on metering-admission,
+      # taken from git until it is on crates.io, so they cannot be packaged.
+      # Drop those two excludes once it is published.
       - run: >-
           cargo package --workspace
           --exclude praxis-policy-test-utils
           --exclude praxis-policy-tests-integration
           --exclude praxis-policy-tests-resilience
           --exclude praxis-policy-tests-security
+          --exclude praxis-policy-builtins
+          --exclude praxis-policy
           --locked --no-verify
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-package-target

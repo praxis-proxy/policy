@@ -244,6 +244,8 @@ pub use praxis_policy_builtins::pdps::cel::CelPdpFactory;
 pub use praxis_policy_builtins::pdps::kubernetes_sar::SubjectAccessReviewPdpFactory;
 #[cfg(feature = "opa")]
 pub use praxis_policy_builtins::pdps::opa::OpaPdpFactory;
+#[cfg(feature = "experimental-budget")]
+pub use praxis_policy_builtins::plugins::budget::{BudgetFactory, KIND as BUDGET_KIND};
 #[cfg(feature = "oauth")]
 pub use praxis_policy_builtins::plugins::delegator_oauth::{
     KIND as OAUTH_KIND, OAuthDelegatorFactory,
@@ -352,6 +354,8 @@ macro_rules! register_builtins {
 // single identifier and uses it for both `KIND` and the factory type, which a
 // multi-segment module path cannot satisfy; aliasing keeps the registration
 // keyed off each extension's own `KIND` const.
+#[cfg(feature = "experimental-budget")]
+use praxis_policy_builtins::plugins::budget as budget_builtin;
 #[cfg(feature = "oauth")]
 use praxis_policy_builtins::plugins::delegator_oauth as oauth_builtin;
 #[cfg(feature = "delegator-vault")]
@@ -386,7 +390,8 @@ register_builtins! {
     feature "delegator-vault"    => vault_delegator_builtin::VaultDelegatorFactory,
     feature "elicitation-ciba"   => ciba_builtin::CibaApproverFactory,
     feature "oauth-introspection" => introspection_builtin::IntrospectionFactory,
-    // Experimental: registers only when `experimental-quota` is named, never via `builtins`.
+    // Experimental: registers only when named, never via `builtins`.
+    feature "experimental-budget" => budget_builtin::BudgetFactory,
     feature "experimental-quota" => quota_builtin::QuotaFactory,
     feature "experimental-ratelimit" => ratelimit_builtin::RateLimitFactory,
 }
@@ -808,6 +813,26 @@ mod tests {
                 "the error must name the unresolved kind: {err}"
             );
         }
+    }
+
+    #[cfg(not(feature = "experimental-budget"))]
+    #[test]
+    fn budget_is_not_registered_without_the_experimental_feature() {
+        let err = load_error_for_kind("budget/admission");
+        assert!(
+            err.contains("no factory registered"),
+            "budget must not register without experimental-budget; got: {err}"
+        );
+    }
+
+    #[cfg(feature = "experimental-budget")]
+    #[test]
+    fn budget_registers_with_the_experimental_feature() {
+        let err = load_error_for_kind("budget/admission");
+        assert!(
+            !err.contains("no factory registered"),
+            "experimental-budget is on, so budget must register; got: {err}"
+        );
     }
 
     /// quota is experimental: `builtins` alone must not register it.
