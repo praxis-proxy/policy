@@ -260,7 +260,13 @@ pub struct PipelineResult {
     /// Fire-and-forget errors live in `BackgroundTasks` instead.
     pub errors: Vec<crate::error::PluginErrorRecord>,
 
-    /// Optional metadata aggregated from plugins (telemetry, diagnostics).
+    /// The metadata plugins returned, as an object keyed by plugin name.
+    ///
+    /// Only the sequential and transform phases contribute, and only a
+    /// plugin whose result the pipeline honored: one that denied, errored or
+    /// had its stop ignored contributes nothing. A denied result keeps what
+    /// the plugins before the denial returned. `None` when no plugin
+    /// returned any.
     pub metadata: Option<serde_json::Value>,
 
     /// Plugin contexts indexed by plugin ID. Thread this into the
@@ -350,6 +356,17 @@ impl PipelineResult {
     /// / `on_error: disable` plugins.
     pub fn with_errors(mut self, errors: Vec<crate::error::PluginErrorRecord>) -> Self {
         self.errors = errors;
+        self
+    }
+
+    /// Attach the metadata the serial phases' plugins returned, keyed by
+    /// plugin name. An empty map leaves the result without metadata.
+    #[must_use]
+    pub fn with_plugin_metadata(
+        mut self,
+        metadata: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        self.metadata = (!metadata.is_empty()).then_some(serde_json::Value::Object(metadata));
         self
     }
 
@@ -1009,6 +1026,7 @@ impl Executor {
         // the phases, finalized at each return point, and attached to the
         // result for audit sinks.
         let mut decisions = invocation.entry_decisions(&*current_payload, &current_extensions);
+        let mut metadata = serde_json::Map::new();
 
         if let Some(v) = self
             .run_serial_phase(
@@ -1023,6 +1041,7 @@ impl Executor {
                 &mut decisions,
                 &mut payload_modified,
                 &mut declined_roles,
+                &mut metadata,
             )
             .await
         {
@@ -1030,6 +1049,7 @@ impl Executor {
             return (
                 PipelineResult::denied(v, current_extensions, ctx_table)
                     .with_errors(errors)
+                    .with_plugin_metadata(std::mem::take(&mut metadata))
                     .with_decision_log(decisions),
                 BackgroundTasks::empty(),
                 Some(current_payload),
@@ -1050,6 +1070,7 @@ impl Executor {
             &mut decisions,
             &mut payload_modified,
             &mut declined_roles,
+            &mut metadata,
         )
         .await;
 
@@ -1079,6 +1100,7 @@ impl Executor {
             return (
                 PipelineResult::denied(violation, current_extensions, ctx_table)
                     .with_errors(errors)
+                    .with_plugin_metadata(std::mem::take(&mut metadata))
                     .with_decision_log(decisions),
                 BackgroundTasks::empty(),
                 Some(current_payload),
@@ -1107,6 +1129,7 @@ impl Executor {
             return (
                 PipelineResult::denied(violation, current_extensions, ctx_table)
                     .with_errors(errors)
+                    .with_plugin_metadata(std::mem::take(&mut metadata))
                     .with_decision_log(decisions),
                 BackgroundTasks::empty(),
                 Some(current_payload),
@@ -1128,6 +1151,7 @@ impl Executor {
         (
             PipelineResult::allowed_with(current_payload, current_extensions, ctx_table)
                 .with_errors(errors)
+                .with_plugin_metadata(metadata)
                 .with_decision_log(decisions)
                 .with_payload_modified(payload_modified),
             BackgroundTasks::from_handles(bg_handles),
@@ -1166,6 +1190,7 @@ impl Executor {
         decisions: &mut DecisionLog,
         payload_modified: &mut bool,
         declined_roles: &mut Vec<TokenRole>,
+        metadata: &mut serde_json::Map<String, serde_json::Value>,
     ) -> Option<crate::error::PluginViolation> {
         for entry in entries {
             // Borrow names/ids on the happy path — allocate only when
@@ -1290,6 +1315,8 @@ impl Executor {
                             });
                             v.plugin_name = Some(plugin_name.to_owned());
                             action = PluginAction::DenyIgnored(Box::new(v));
+                        } else if let Some(value) = erased.metadata.take() {
+                            metadata.insert(plugin_name.to_owned(), value);
                         }
 
                         // Not an extension change, so the step's action stays.
@@ -2247,6 +2274,9 @@ pub struct ErasedResultFields {
     pub modified_extensions: Option<crate::hooks::payload::OwnedExtensions>,
     /// The violation, when the handler denied.
     pub violation: Option<crate::error::PluginViolation>,
+    /// The handler's [`PluginResult::metadata`](crate::hooks::PluginResult),
+    /// surfaced under the plugin's name in [`PipelineResult::metadata`].
+    pub metadata: Option<serde_json::Value>,
     /// The session the APL route handler resolved, for `security.session`.
     /// Honored only from a framework handler holding
     /// `CAP_FRAMEWORK_PUBLISH_SESSION`, and it does not mark the step modified.
@@ -2331,6 +2361,7 @@ pub fn erase_result<P: crate::hooks::PluginPayload>(
             .map(|p| -> Box<dyn PluginPayload> { Box::new(p) }),
         modified_extensions: result.modified_extensions,
         violation: result.violation,
+        metadata: result.metadata,
         published_session: None,
     })
 }
@@ -3095,6 +3126,7 @@ mod tests {
                 modified_payload: None,
                 modified_extensions: None,
                 violation: deny.then(|| crate::error::PluginViolation::new("test", "denied")),
+                metadata: None,
                 published_session: Some(published()),
             }))
         }
@@ -3274,6 +3306,10 @@ mod audit_seam_tests {
         Deny,
         ModifyPayload,
         Error,
+        /// Allow, returning metadata.
+        Report(&'static str),
+        /// Deny, returning metadata.
+        DenyReporting(&'static str),
     }
 
     struct MockPlugin(PluginConfig);
@@ -3302,6 +3338,17 @@ mod audit_seam_tests {
                 ))),
                 Act::ModifyPayload => {
                     erase_result(PluginResult::modify_payload(P("changed".into())))
+                },
+                Act::Report(value) => {
+                    let mut result = PluginResult::<P>::allow();
+                    result.metadata = Some(serde_json::json!(value));
+                    erase_result(result)
+                },
+                Act::DenyReporting(value) => {
+                    let mut result =
+                        PluginResult::<P>::deny(PluginViolation::new("blocked", "nope"));
+                    result.metadata = Some(serde_json::json!(value));
+                    erase_result(result)
                 },
                 Act::Error => {
                     return Err(Box::new(PluginError::Execution {
@@ -4369,6 +4416,80 @@ mod audit_seam_tests {
     async fn run_with(executor: &Executor, entries: &[HookEntry]) -> PipelineResult {
         let payload: Box<dyn PluginPayload> = Box::new(P("in".into()));
         execute_and_emit(executor, entries, payload, Extensions::default()).await
+    }
+
+    // =====================================================================
+    // Plugin metadata
+    // =====================================================================
+
+    fn plain_executor() -> Executor {
+        Executor::new(ExecutorConfig {
+            timeout_seconds: 5,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn serial_plugins_metadata_reaches_the_result_by_plugin_name() {
+        let entries = [
+            entry("a", PluginMode::Sequential, Act::Report("from a")),
+            entry("quiet", PluginMode::Sequential, Act::Allow),
+            entry("b", PluginMode::Transform, Act::Report("from b")),
+        ];
+
+        let result = run_with(&plain_executor(), &entries).await;
+
+        assert_eq!(
+            result.metadata,
+            Some(serde_json::json!({ "a": "from a", "b": "from b" })),
+            "a plugin returning none adds no key"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_metadata_leaves_the_result_without_any() {
+        let entries = [entry("a", PluginMode::Sequential, Act::Allow)];
+
+        assert_eq!(run_with(&plain_executor(), &entries).await.metadata, None);
+    }
+
+    #[tokio::test]
+    async fn a_denial_keeps_earlier_metadata_and_drops_the_deniers() {
+        let entries = [
+            entry("a", PluginMode::Sequential, Act::Report("from a")),
+            entry(
+                "denier",
+                PluginMode::Sequential,
+                Act::DenyReporting("from denier"),
+            ),
+        ];
+
+        let result = run_with(&plain_executor(), &entries).await;
+
+        assert!(result.is_denied());
+        assert_eq!(result.metadata, Some(serde_json::json!({ "a": "from a" })));
+    }
+
+    #[tokio::test]
+    async fn an_ignored_stop_and_unhonored_phases_contribute_nothing() {
+        let entries = [
+            entry(
+                "stopper",
+                PluginMode::Transform,
+                Act::DenyReporting("from stopper"),
+            ),
+            entry("auditor", PluginMode::Audit, Act::Report("from auditor")),
+            entry(
+                "concurrent",
+                PluginMode::Concurrent,
+                Act::Report("from concurrent"),
+            ),
+        ];
+
+        let result = run_with(&plain_executor(), &entries).await;
+
+        assert!(!result.is_denied(), "a transform cannot block");
+        assert_eq!(result.metadata, None);
     }
 
     #[tokio::test]

@@ -46,6 +46,10 @@
 // `crates/builtins/tests/token_review/bearer_issuer.rs` instead, which sends
 // tokens through them with that harness's scripted API server and JWT
 // signing helpers.
+//
+// The block marked `<!-- evaluate: plugin-metadata -->` on the host
+// integration page runs in `crates/ppe-core/tests/plugin_metadata_e2e.rs`,
+// which loads it through `PolicyEngine` with two test plugins.
 
 #![allow(
     missing_docs,

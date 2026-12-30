@@ -427,6 +427,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    metadata: None,
                     published_session: None,
                 }));
             },
@@ -457,6 +458,7 @@ impl AplRouteHandler {
                     modified_payload: None,
                     modified_extensions: None,
                     violation: Some(v),
+                    metadata: None,
                     published_session: invoker.resolved_session().cloned(),
                 }));
             },
@@ -583,6 +585,7 @@ impl AplRouteHandler {
                 modified_payload: None,
                 modified_extensions: None,
                 violation: Some(v),
+                metadata: None,
                 published_session: invoker.resolved_session().cloned(),
             }));
         }
@@ -957,6 +960,7 @@ impl AplRouteHandler {
             modified_payload,
             modified_extensions,
             violation,
+            metadata: None,
             published_session: invoker.resolved_session().cloned(),
         }))
     }
