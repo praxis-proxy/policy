@@ -3304,19 +3304,33 @@ pub struct RouteYaml {
     #[serde(default, deserialize_with = "authorization_block")]
     pub authorization: Option<AuthorizationYaml>,
 
-    /// `args:` field → pipe-chain string. Compiled to per-field pipelines.
-    #[serde(default)]
-    pub args: HashMap<String, String>,
+    /// `args:` fields and their pipe-chain strings, in the order that they are
+    /// written. Compiled to per-field pipelines, which run in that order.
+    #[serde(default, deserialize_with = "fields_as_written")]
+    pub args: Vec<(String, String)>,
 
-    /// `result:` field → pipe-chain string. Compiled to per-field pipelines.
-    #[serde(default)]
-    pub result: HashMap<String, String>,
+    /// `result:` fields, read as `args` is.
+    #[serde(default, deserialize_with = "fields_as_written")]
+    pub result: Vec<(String, String)>,
 
     /// Per-route plugin overrides — only the spec-overridable keys
     /// (config / capabilities / `on_error`). Merged on top of the root
     /// `plugins:` declaration at dispatch time.
     #[serde(default)]
     pub plugins: HashMap<String, PluginOverride>,
+}
+
+/// Read an `args:` or `result:` block without losing the order of its fields,
+/// since a rule can depend on what a plugin did in the one before.
+fn fields_as_written<'de, D>(de: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = |value| String::deserialize(value).map_err(serde::de::Error::custom);
+    serde_yaml::Mapping::deserialize(de)?
+        .into_iter()
+        .map(|(field, chain)| Ok((text(field)?, text(chain)?)))
+        .collect()
 }
 
 /// Read the `authorization:` value, treating an explicit null as a block that
@@ -5821,6 +5835,47 @@ route:
         let phases = route.declared_phases();
         assert!(phases.contains(crate::rules::Phase::Args));
         assert!(phases.contains(crate::rules::Phase::Result));
+    }
+
+    #[test]
+    fn field_rules_keep_the_order_that_they_are_written_in() {
+        let fields = ["z", "b", "**.ssn", "a", "m.n", "c", "B", "0"];
+        for half in ["args", "result"] {
+            let lines: Vec<String> = fields
+                .iter()
+                .map(|field| format!("  \"{field}\": redact"))
+                .collect();
+            let block = serde_yaml::from_str(&format!("{half}:\n{}\n", lines.join("\n")))
+                .expect("valid YAML");
+            let route = compile_policy_block_value("route", &block).expect("compiles");
+            let rules = if half == "args" {
+                &route.args
+            } else {
+                &route.result
+            };
+            let compiled: Vec<&str> = rules.iter().map(|rule| rule.field.as_str()).collect();
+            assert_eq!(compiled, fields, "{half}");
+        }
+    }
+
+    #[test]
+    fn a_field_block_without_fields_has_no_rules() {
+        for value in ["", "null", "{}"] {
+            let block = serde_yaml::from_str(&format!("args: {value}\nresult: {value}\n"))
+                .expect("valid YAML");
+            let route = compile_policy_block_value("route", &block).expect("compiles");
+            assert!(
+                route.args.is_empty() && route.result.is_empty(),
+                "{value:?}"
+            );
+        }
+        for value in ["[a]", "text", "{1: redact}", "{a: 1}", "{a: null}"] {
+            let block = serde_yaml::from_str(&format!("args: {value}\n")).expect("valid YAML");
+            assert!(
+                compile_policy_block_value("route", &block).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

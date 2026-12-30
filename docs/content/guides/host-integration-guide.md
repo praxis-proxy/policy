@@ -167,10 +167,9 @@ Array fields use indexes. Plugins must retain element order when editing
 array leaves. A write is refused if its parent structure or array length no
 longer matches the recorded state. These checks do not detect same-length
 reordering. Use one chain, such as `run(plugin) | omit`,
-when a plugin must inspect an element before removal. Use ordered `do:` steps
-for operations that depend on earlier edits; field maps define no execution
-order. A later field plugin addressing that array is refused while its
-payload still has the old indexes.
+when a plugin must inspect an element before removal. The rules of a block run
+in the order that they are written. A later field plugin addressing that array
+is refused while its payload still has the old indexes.
 
 A bare `**` redaction replaces a whole envelope with a string. On
 `ResourceRef`, `Resource`, `PromptResult`, `ToolCall` or `PromptRequest`,

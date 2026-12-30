@@ -557,6 +557,10 @@ choose the final value, leave those stages out. If it removes the field, the fie
 stays removed and the later stages do not run. Checks before the plugin, in this or
 an earlier rule, are not run again, so put them after it.
 
+The rules of an `args:` or `result:` block run in the order that they are written.
+Those of outer layers, such as `global`, run first. A rule that replaces an inherited
+one runs at its own place, not at the place of the other.
+
 A field rule reads the fields as the plugins before it left them, also those that
 a plugin wrote while it ran for another field or another item of a list. What a
 rule hid is hidden again in what plugins write later, also by a `run(plugin)` step

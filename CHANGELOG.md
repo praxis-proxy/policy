@@ -111,6 +111,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   it denies. The same goes for a tool call added next to a prompt request on a `tool:`
   route, and the reverse on a `prompt:` route.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **The rules of an `args:` or `result:` block run in the order that they are
+  written.** The order was random. `RouteYaml::args` and `RouteYaml::result` are now
+  lists of pairs, which breaks code that reads them as maps.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **`omit` on `"**"` covers what a plugin adds later**, also if there was nothing to
   omit when the rule ran.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))

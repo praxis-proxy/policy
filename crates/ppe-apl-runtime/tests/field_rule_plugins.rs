@@ -105,11 +105,7 @@ async fn what_a_rule_hides_stays_hidden_after_a_plugin_in_a_later_rule() {
         ),
     ] {
         for place in PLACES {
-            // A block names a field once, and its rules have no fixed order.
-            let field = |rule: &str| rule.split(": ").next().map(str::to_owned);
-            if field(rules[0]) == field(rules[1])
-                && !matches!(place, Place::Steps | Place::ResultSteps)
-            {
+            if !place.can_hold(&rules) {
                 continue;
             }
             assert_eq!(
@@ -222,8 +218,7 @@ async fn a_rule_goes_on_from_what_a_plugin_wrote_elsewhere() {
         ),
     ] {
         for place in PLACES {
-            // The rules of a block have no fixed order.
-            if rules.len() > 1 && !matches!(place, Place::Steps | Place::ResultSteps) {
+            if !place.can_hold(&rules) {
                 continue;
             }
             assert_eq!(
@@ -231,6 +226,29 @@ async fn a_rule_goes_on_from_what_a_plugin_wrote_elsewhere() {
                 expected,
                 "{place:?} {rules:?}"
             );
+        }
+    }
+}
+
+/// In a block, as in steps, a rule sees what the plugins before it wrote.
+#[tokio::test]
+async fn the_rules_of_a_block_run_as_written() {
+    let fields = json!({"users": [{"id": "111-22-3333"}, {"id": "444-55-6666"}], "last": "z"});
+    let copy = "users.0.id: run(copy)";
+    let hide = "copy: redact";
+    // More rules, so that an order by chance is not the written one.
+    let others = ["last: str", "users.1.id: str", "a: str", "b: str", "c: str"];
+    for (first, second, copied) in [(copy, hide, "[REDACTED]"), (hide, copy, "111-22-3333")] {
+        for at in 0..=others.len() {
+            let mut rules = others.to_vec();
+            rules.insert(at, second);
+            rules.insert(0, first);
+            let mut expected = fields.clone();
+            expected["copy"] = json!(copied);
+            for place in PLACES {
+                let left = Box::pin(run(place, &rules, &fields)).await;
+                assert_eq!(left, Ok(expected.clone()), "{place:?} {rules:?}");
+            }
         }
     }
 }
@@ -464,6 +482,23 @@ enum Place {
 }
 
 const PLACES: [Place; 4] = [Place::Args, Place::Result, Place::Steps, Place::ResultSteps];
+
+impl Place {
+    /// Whether `rules` can stand here. A block names a field once, and has no
+    /// steps.
+    fn can_hold(self, rules: &[&str]) -> bool {
+        let fields: Vec<_> = rules.iter().map(|rule| rule.split_once(": ")).collect();
+        let is_new = |n: usize| {
+            fields[n].is_some_and(|(field, _)| {
+                fields[..n]
+                    .iter()
+                    .flatten()
+                    .all(|(other, _)| *other != field)
+            })
+        };
+        matches!(self, Self::Steps | Self::ResultSteps) || (0..fields.len()).all(is_new)
+    }
+}
 
 /// The plugins by name, with what each does to the fields of the message.
 const PLUGINS: [(&str, fn(&mut Value)); 18] = [

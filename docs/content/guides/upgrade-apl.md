@@ -802,6 +802,14 @@ A rule such as `"**": redact` reads the text parts of a message as one string, b
 only the first part took the new text, and the others kept theirs. Now the first
 text part holds the new text and the other text parts are removed.
 
+### The rules of a block run in order
+
+The rules of an `args:` or `result:` block ran in a random order, which could differ
+between two loads of one configuration. They now run in the order that they are written,
+those of outer layers such as `global` first. The order matters if a plugin in one rule
+changes what another rule reads. Put the rules that hide or check a field after the
+plugins that can write it.
+
 ### `omit` on a whole text or number denies
 
 `"**": "redact | omit"` did nothing when the arguments or the result were a single

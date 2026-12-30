@@ -782,7 +782,7 @@ impl CompiledRoute {
     ///   route-specific rules get a chance.
     /// - **`args` / `result`**: per-field; if both layers declare the
     ///   same field, `more_specific`'s rule replaces self's. Fields
-    ///   only in self stay; fields only in `more_specific` are added.
+    ///   only in self stay and run first; those of `more_specific` follow.
     /// - **`plugin_overrides`**: `HashMap` merge; `more_specific` wins
     ///   on key collisions, otherwise prefix's entries fill gaps.
     ///
