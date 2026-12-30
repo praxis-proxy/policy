@@ -73,6 +73,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   unregistered or disabled resolver deny with `auth.resolver_unavailable`. A group branch or
   `when:` step that a host built without a resolver no longer loads either.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a rate limiter that is turned off denies.** After a host turned one off,
+  or an error did under `on_error: disable`, it was skipped, and requests went on without
+  a limit. They now get `ratelimit.unavailable` until the configuration is reloaded. One
+  declared with `mode: disabled` is still skipped.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
   time. `null`, a number or other text that is no RFC 3339 time denies every key.
   Set `expires_at_field` or `expiry: directory` for such a directory.

@@ -273,7 +273,7 @@ of `http.headers` as response headers.
 | Code | Status | Raised by | Meaning |
 | --- | --- | --- | --- |
 | `ratelimit.exceeded` | 429 | the plugin | the request is over a limit |
-| `ratelimit.unavailable` | 503 | the engine | a `rate_limits:` step has no limiter in the running configuration, such as after the plugin is unregistered; reload the configuration or, for a step without `config:`, register the plugin again |
+| `ratelimit.unavailable` | 503 | the engine | a `rate_limits:` step has no limiter in the running configuration, such as after the plugin is unregistered, or the limiter has been turned off; reload the configuration or, for an unregistered plugin and a step without `config:`, register the plugin again |
 
 Every rate-limit denial carries its status in `details` as `http.status`. See
 the plugin's denial codes for the rest.

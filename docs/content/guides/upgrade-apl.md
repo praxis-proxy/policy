@@ -916,6 +916,15 @@ PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
 turned off under `on_error: disable`. Requests that need such a plugin are now denied
 in the same way. To stop using a plugin, take it out of the list.
 
+### A rate limiter that is turned off denies
+
+A limiter can be turned off by the host, or by an error if it has `on_error: disable`.
+PPE skipped such a limiter, so requests went on without a limit. They are now denied
+with `ratelimit.unavailable` until the configuration is reloaded. This concerns limiters
+of your own, because the one that comes with PPE needs `on_error: fail`. If requests
+should go on while a limiter fails, use `on_error: ignore`. To turn one off on purpose,
+take it out of `rate_limits:` or declare it with `mode: disabled`.
+
 ### An approval plugin whose answer is dropped fails the load
 
 A policy step such as `require_approval` could name a plugin with

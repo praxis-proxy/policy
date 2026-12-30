@@ -391,6 +391,30 @@ fn deny_allowed(
     denied
 }
 
+/// Whether the host or an error turned the plugin off, and not the configuration.
+fn was_turned_off(entry: &crate::registry::HookEntry) -> bool {
+    entry.plugin_ref.is_disabled()
+        && entry.plugin_ref.trusted_config().mode != crate::plugin::PluginMode::Disabled
+}
+
+/// The violation for an allowed `result` that misses a resolver or limiter, because
+/// it was turned off after it had been chosen. `listed` says whether an
+/// `authentication:` or `rate_limits:` list chose the plugins.
+fn turned_off(
+    hook_name: &str,
+    listed: bool,
+    result: &PipelineResult,
+) -> Option<crate::error::PluginViolation> {
+    if !listed || result.is_denied() || !result.decision_log.left_one_out() {
+        return None;
+    }
+    Some(if StructuralList::is_rate_limits(hook_name) {
+        RouteResolutionError::RateLimitUnavailable.violation()
+    } else {
+        crate::identity::conditional::turned_off()
+    })
+}
+
 /// Deny an allowed `result` whose chosen `first_applicable:` branches did not
 /// run as configured, with the payload a denied result no longer carries.
 fn keep_branches(
@@ -1011,7 +1035,7 @@ fn registered_entries(
 /// again after the load, with another mode or `on_error`.
 ///
 /// `sequential` can do all that the other modes can. A plugin turned off since it
-/// was registered is not looked for here, because an entry can be cached.
+/// was registered is not looked for here.
 fn weaker_than_declared(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
     use crate::plugin::{OnError, PluginMode};
 
@@ -1050,7 +1074,7 @@ fn weakened(policy_config: &PolicyConfig, entry: &crate::registry::HookEntry) ->
 /// this stage but the snapshot has no instance for it, as after the plugin is
 /// unregistered: skipping it would admit unlimited traffic. So would a plugin
 /// that a host registered again in a way that cannot stop a request, although the
-/// configuration declares one that can.
+/// configuration declares one that can, and one that has been turned off.
 ///
 /// [`RouteResolutionError::RateLimitUnavailable`]: RouteResolutionError::RateLimitUnavailable
 fn rate_limit_entries(
@@ -1086,6 +1110,20 @@ fn rate_limit_entries(
         }
         RouteResolutionError::RateLimitUnavailable
     })?;
+    // The executor skips a plugin that is turned off. One that the configuration
+    // declares with `mode: disabled` is meant to be skipped.
+    if let Some(off) = limiters.iter().find(|entry| was_turned_off(entry)) {
+        if !unavailable_warned.swap(true, Ordering::AcqRel) {
+            error!(
+                plugin = %off.plugin_ref.name(),
+                hook = hook_name,
+                "a limiter has been turned off, by the host or by an error under `on_error: \
+                 disable`; requests it covers are denied with ratelimit.unavailable until the \
+                 configuration is reloaded",
+            );
+        }
+        return Err(RouteResolutionError::RateLimitUnavailable);
+    }
     let lenient = limiters
         .iter()
         .find_map(|entry| weakened(policy_config, entry).map(|how| (entry, how)));
@@ -4918,7 +4956,12 @@ impl PolicyEngine {
         };
         // Conditions are decided here rather than cached: they read the
         // request, and a cached choice would apply one request's to the next.
-        let authenticates = matches!(entries, RouteEntries::Authentication(_));
+        let listed = matches!(entries, RouteEntries::Authentication(_))
+            || StructuralList::is_rate_limits(hook_name)
+                && snapshot
+                    .policy_config
+                    .as_ref()
+                    .is_some_and(|config| config.dispatch_mode().is_policy());
         let (entries, notes, branches) = match entries {
             RouteEntries::Flat(entries) => (entries, Vec::new(), Vec::new()),
             RouteEntries::Authentication(plan) => {
@@ -4996,9 +5039,9 @@ impl PolicyEngine {
         if unkept.is_some() {
             refused = unkept;
         }
-        if authenticates && !result.is_denied() && result.decision_log.left_one_out() {
+        if let Some(violation) = turned_off(hook_name, listed, &result) {
             refused = result.modified_payload.take();
-            result = deny_allowed(crate::identity::conditional::turned_off(), result);
+            result = deny_allowed(violation, result);
         }
         // A host can disable a checker between route selection and executor
         // grouping. An allow requires every checker that the route selected.
@@ -19276,6 +19319,70 @@ mod rate_limit_dispatch_tests {
                 "{mode} {on_error}: logged once"
             );
             drop(sink);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limiter_that_is_turned_off_denies() {
+        let limits = "global:\n  rate_limits: [edge-a]\n";
+        let (engine, probe) = limiter_engine(&format!("{LIMITERS}{limits}")).await;
+        let (events, sink) = capturing();
+        engine.get_plugin("edge-a").expect("the limiter").disable();
+        for _ in 0..2 {
+            assert_unavailable(&dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, http("/")).await);
+        }
+        assert!(probe.fired().is_empty(), "no limiter runs");
+        assert_eq!(
+            events.matching("ratelimit.unavailable").len(),
+            1,
+            "logged once"
+        );
+        drop(sink);
+
+        // The author of the configuration can turn one off.
+        let edge_a = "{ name: edge-a, ";
+        let declared = LIMITERS.replace(edge_a, &format!("{edge_a}mode: disabled, "));
+        let (engine, probe) = limiter_engine(&format!("{declared}{limits}")).await;
+        for _ in 0..2 {
+            let result = dispatch(&engine, HOOK_RATELIMIT_PRE_IDENTITY, http("/")).await;
+            assert!(result.continue_processing, "{:?}", result.violation);
+            assert!(probe.fired().is_empty(), "it does not run");
+            // That changes nothing for a limiter that is off already.
+            engine.get_plugin("edge-a").expect("the limiter").disable();
+        }
+    }
+
+    /// As when a host turns it off between the choice and the run.
+    #[tokio::test]
+    async fn a_limiter_turned_off_after_it_was_chosen_denies() {
+        let limits = "global:\n  rate_limits: [edge-a, edge-b]\n";
+        let (engine, _) = limiter_engine(&format!("{LIMITERS}{limits}")).await;
+        let hook = HookType::new(HOOK_RATELIMIT_PRE_IDENTITY);
+        let chosen = engine
+            .load_runtime()
+            .registry
+            .entries_for_hook(&hook)
+            .to_vec();
+        for off in [false, true] {
+            if off {
+                engine.get_plugin("edge-b").expect("the limiter").disable();
+            }
+            let (result, _) = crate::executor::Executor::default()
+                .execute(
+                    &chosen,
+                    Box::new(HttpPayload),
+                    http("/"),
+                    None,
+                    &tokio_util::task::TaskTracker::new(),
+                )
+                .await;
+            let code = |listed| {
+                turned_off(HOOK_RATELIMIT_PRE_IDENTITY, listed, &result)
+                    .map(|violation| violation.code)
+            };
+            let denied = off.then(|| VIOLATION_RATE_LIMIT_UNAVAILABLE.to_owned());
+            assert_eq!(code(true), denied);
+            assert_eq!(code(false), None, "no list asked for it");
         }
     }
 

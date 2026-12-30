@@ -335,13 +335,15 @@ HTTP status in `proto_error_code` and `details.http.status`:
 | `ratelimit.no_http_method` | 400 | a bound method is absent |
 | `ratelimit.missing_attribute` | 400 | attribute missing or unreadable, or a header sent under two spellings |
 | `ratelimit.unsupported_attribute` | 400 | a bound attribute is not a string |
-| `ratelimit.unavailable` | 503 | the running engine lacks a listed limiter |
+| `ratelimit.unavailable` | 503 | the running engine lacks a listed limiter, or it is turned off |
 
 `ratelimit.unavailable` comes from the engine, including when a plugin is
 unregistered after the configuration loads. Reload the configuration.
 Registering the plugin again is enough only for steps without `config:`, and only
 with the `mode:` and `on_error:` that the configuration declares: a weaker one, which
-could let a request over the limit, gives the same denial. For
+could let a request over the limit, gives the same denial. So does a limiter that the
+host turned off, or that an error turned off under `on_error: disable`, until the
+configuration is reloaded. One declared with `mode: disabled` is skipped. For
 `ratelimit.check_failed`, inspect the operator log for the failed rule or
 expression. The client-facing reason
 does not contain binding, attribute, capability, limit, or namespace names.
