@@ -48,7 +48,7 @@ use crate::error::PluginError;
 use crate::extensions::filter_extensions;
 use crate::extensions::raw_credentials::TokenRole;
 use crate::hooks::payload::{Extensions, PluginPayload, WriteToken};
-use crate::plugin::OnError;
+use crate::plugin::{OnError, PluginMode};
 use crate::registry::{AnyHookHandler, HookEntry, group_by_mode};
 
 pub(crate) const DEFAULT_AUDIT_TIMEOUT_MILLISECONDS: u64 = 100;
@@ -1034,6 +1034,18 @@ impl Executor {
         // the phases, finalized at each return point, and attached to the
         // result for audit sinks.
         let mut decisions = invocation.entry_decisions(&*current_payload, &current_extensions);
+        let enabled = entries
+            .iter()
+            .filter(|entry| entry.plugin_ref.trusted_config().mode != PluginMode::Disabled)
+            .count();
+        let grouped = [
+            &sequential,
+            &transform,
+            &audit,
+            &concurrent,
+            &fire_and_forget,
+        ];
+        decisions.set_turned_off(enabled - grouped.map(Vec::len).iter().sum::<usize>());
 
         if let Some(v) = self
             .run_serial_phase(
@@ -2828,7 +2840,6 @@ mod tests {
     // being dispatched.
 
     use crate::fault_testing::{InjectedFailure, fault_entry};
-    use crate::plugin::PluginMode;
 
     fn concurrent_entry(
         name: &str,
@@ -3289,7 +3300,7 @@ mod audit_seam_tests {
     use crate::decision::DecisionStep;
     use crate::error::PluginViolation;
     use crate::hooks::PluginResult;
-    use crate::plugin::{Plugin, PluginConfig, PluginMode};
+    use crate::plugin::{Plugin, PluginConfig};
     use crate::registry::PluginRef;
 
     #[derive(Debug, Clone)]

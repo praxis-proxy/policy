@@ -808,6 +808,16 @@ fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
     }
 }
 
+/// The violation when a resolver was turned off after it had been chosen, so that
+/// the executor left it out.
+pub(crate) fn turned_off() -> PluginViolation {
+    let reason = "a resolver was turned off before it could run";
+    unavailable(reason.to_owned(), Vec::new())
+        .violation
+        .as_ref()
+        .clone()
+}
+
 /// The violation when a branch the request chose did not do what it must,
 /// read from its own resolvers and the pipeline's result: a resolver of the
 /// branch did not run, or ran without succeeding (an error the executor

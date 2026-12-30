@@ -65,7 +65,7 @@ impl Plugin for ScriptedResolver {
 
     /// With `config.init` set, records `init <name>` in the ledger. `init:
     /// pending` never finishes, and `init: flaky` fails during an [`OUTAGE`].
-    /// `init: broken` always fails, and records nothing.
+    /// `init: broken` always fails, and records nothing. `init: slow` takes a while.
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
         let Some(init) = self
             .cfg
@@ -87,6 +87,10 @@ impl Plugin for ScriptedResolver {
             .push(format!("init {}", self.cfg.name));
         match init {
             "pending" => std::future::pending().await,
+            "slow" => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok(())
+            },
             "flaky" if OUTAGE.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(Box::new(CoreError::Config {
                     message: "the scripted backend is down".to_owned(),
@@ -1295,6 +1299,34 @@ async fn a_resolver_turned_off_after_the_load_denies() {
     let result = resolve(&mgr, &[]).await;
     assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
     assert!(ran(&ledger).is_empty(), "no resolver runs");
+}
+
+/// The first request builds the override. Until then, the other resolver has been
+/// chosen but has not run.
+#[tokio::test]
+async fn a_resolver_turned_off_while_a_request_waits_denies() {
+    let slow = "{ name: fallback, config: { init: slow } }";
+    for turned_off in [true, false] {
+        for entries in [
+            format!("      - header-key\n      - {slow}\n"),
+            format!(
+                "      - when: \"exists(http.request_headers['x-api-key'])\"\n        \
+                 do: [header-key]\n      - {slow}\n"
+            ),
+        ] {
+            let (mgr, ledger) = engine(&entries).await;
+            let headers = [("x-api-key", "k")];
+            let (result, ()) = tokio::join!(resolve(&mgr, &headers), async {
+                assert_eq!(ran(&ledger), ["init fallback"], "the request waits");
+                if turned_off {
+                    mgr.get_plugin("header-key").expect("registered").disable();
+                }
+            });
+
+            let code = turned_off.then_some("auth.resolver_unavailable");
+            assert_eq!(denial(&result), code, "{entries}");
+        }
+    }
 }
 
 #[test]

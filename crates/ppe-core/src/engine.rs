@@ -4918,6 +4918,7 @@ impl PolicyEngine {
         };
         // Conditions are decided here rather than cached: they read the
         // request, and a cached choice would apply one request's to the next.
+        let authenticates = matches!(entries, RouteEntries::Authentication(_));
         let (entries, notes, branches) = match entries {
             RouteEntries::Flat(entries) => (entries, Vec::new(), Vec::new()),
             RouteEntries::Authentication(plan) => {
@@ -4994,6 +4995,10 @@ impl PolicyEngine {
         let (mut result, unkept) = keep_branches(&branches, result);
         if unkept.is_some() {
             refused = unkept;
+        }
+        if authenticates && !result.is_denied() && result.decision_log.left_one_out() {
+            refused = result.modified_payload.take();
+            result = deny_allowed(crate::identity::conditional::turned_off(), result);
         }
         // A host can disable a checker between route selection and executor
         // grouping. An allow requires every checker that the route selected.
