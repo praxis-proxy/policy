@@ -916,6 +916,30 @@ PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
 turned off under `on_error: disable`. Requests that need such a plugin are now denied
 in the same way. To stop using a plugin, take it out of the list.
 
+### A plugin that a host registers again must still be able to refuse
+
+A host can unregister a plugin and register it again with another mode or `on_error:`
+than the configuration declares. With `mode: audit` or `on_error: ignore`, for example, a
+refusal had no effect and requests went on. PPE now denies the requests that need such
+a plugin until it is registered as declared:
+
+| Where the plugin is used | It must have | Denial |
+| --- | --- | --- |
+| `authentication:` | the declared settings | `auth.resolver_unavailable` |
+| `rate_limits:` | the declared settings | `ratelimit.unavailable` |
+| `run(...)`, `fetch(...)` and a plugin in a field rule | the declared settings | the denial of the step or rule |
+| `revocation:` | `mode: sequential`, `on_error: fail` | `auth.revocation_unavailable` |
+| `credential_bind:`, unless declared to only watch | `mode: concurrent`, `on_error: fail` | `credential.bind_unavailable` |
+
+`mode: sequential` is always accepted in place of the declared mode, except for
+`credential_bind:`. If a route sets its own `on_error:` for a plugin that its policy
+runs, that setting counts instead. A plugin declared with a mode or `on_error:` that
+cannot stop a request does not have to.
+
+If a plugin is unregistered, `rate_limits:`, `revocation:` and `credential_bind:` steps
+with their own `config:` stay unavailable until a configuration is loaded, also when the
+plugin is registered again.
+
 ### A rate limiter that is turned off denies
 
 A limiter can be turned off by the host, or by an error if it has `on_error: disable`.

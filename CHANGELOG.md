@@ -126,9 +126,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **A host that registers an enforcing plugin again must keep it enforcing.**
   Requests that a revocation checker covers deny unless it is registered again
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin
-  needs `mode: concurrent` and `on_error: fail`. A resolver or limiter that the
-  configuration declares able to stop a request needs its declared `mode:` or
-  `sequential`, and `on_error: fail` if it declares that. After an unregistration, a step
+  needs `mode: concurrent` and `on_error: fail`. A resolver, a limiter or a plugin
+  that a policy runs, such as `run(gate)`, needs its declared `mode:` or `sequential`
+  if the declared one can stop a request, and `on_error: fail` if it declares that.
+  After an unregistration, a `rate_limits:`, `revocation:` or `credential_bind:` step
   with its own `config:` is unavailable until a configuration is loaded.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,

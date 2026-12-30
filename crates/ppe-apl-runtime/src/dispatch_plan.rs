@@ -347,6 +347,15 @@ async fn build_effective_plugin_entries(
     let on_error_override = override_block
         .and_then(|override_| override_.on_error.as_deref())
         .and_then(parse_on_error);
+    if let Some(how) = lineup.weaker_than_declared(name, on_error_override) {
+        tracing::error!(
+            plugin = %name,
+            route = %route.route_key,
+            "a plugin that a policy step runs {how}, so its denial or failure could be \
+             ignored; the step denies until the plugin is registered as declared",
+        );
+        return None;
+    }
 
     let entries = engine
         .build_override_entries_from(

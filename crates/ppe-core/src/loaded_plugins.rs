@@ -13,6 +13,7 @@ use std::sync::{Arc, Weak};
 use arc_swap::ArcSwap;
 
 use crate::factory::FactoryContext;
+use crate::plugin::{OnError, PluginConfig, PluginMode};
 use crate::registry::PluginRegistry;
 
 /// The plugins of one loaded configuration.
@@ -33,6 +34,7 @@ impl LoadedPlugins {
     pub(crate) fn new(
         registry: Arc<PluginRegistry>,
         factory_context: FactoryContext,
+        declared: Arc<[PluginConfig]>,
         previous: Option<&Self>,
     ) -> Self {
         let earlier = previous.map_or_else(Vec::new, |previous| {
@@ -47,6 +49,7 @@ impl LoadedPlugins {
             earlier,
             lineup: ArcSwap::from_pointee(PluginLineup {
                 factory_context,
+                declared,
                 registry,
             }),
         }))
@@ -99,9 +102,10 @@ impl LoadedPlugins {
 
 impl Load {
     fn update(&self, registry: Arc<PluginRegistry>) {
-        let factory_context = self.lineup.load().factory_context.clone();
+        let current = self.lineup.load();
         self.lineup.store(Arc::new(PluginLineup {
-            factory_context,
+            factory_context: current.factory_context.clone(),
+            declared: Arc::clone(&current.declared),
             registry,
         }));
     }
@@ -113,6 +117,8 @@ impl Load {
 /// [`PolicyEngine::build_override_entries_from`]: crate::engine::PolicyEngine::build_override_entries_from
 pub struct PluginLineup {
     factory_context: FactoryContext,
+    /// The plugins as the configuration declares them.
+    declared: Arc<[PluginConfig]>,
     registry: Arc<PluginRegistry>,
 }
 
@@ -125,6 +131,22 @@ impl PluginLineup {
         &self.registry
     }
 
+    /// How the plugin registered as `name` could let a request on that the one the
+    /// configuration declares would have stopped, if it could. A host can register
+    /// a plugin again after the load, with another mode or `on_error`.
+    ///
+    /// `on_error` is the route's own setting, which counts instead of both.
+    #[must_use]
+    pub fn weaker_than_declared(&self, name: &str, on_error: Option<OnError>) -> Option<String> {
+        let declared = self.declared.iter().find(|plugin| plugin.name == name)?;
+        let registered = self.registry.get(name)?;
+        let registered = registered.trusted_config();
+        weaker_mode(declared, registered).or_else(|| match on_error {
+            Some(_) => None,
+            None => weaker_on_error(declared, registered),
+        })
+    }
+
     /// Whether `name` is the same registration here and in `other`.
     fn same_instance(&self, other: &Self, name: &str) -> bool {
         match (self.registry.get(name), other.registry.get(name)) {
@@ -132,6 +154,40 @@ impl PluginLineup {
             _ => false,
         }
     }
+}
+
+/// [`PluginLineup::weaker_than_declared`] for a plugin that no route overrides.
+pub(crate) fn weaker_than_declared(
+    declared: &PluginConfig,
+    registered: &PluginConfig,
+) -> Option<String> {
+    weaker_mode(declared, registered).or_else(|| weaker_on_error(declared, registered))
+}
+
+/// `sequential` can do all that the other modes can.
+fn weaker_mode(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
+    let weaker = declared.mode.can_block()
+        && registered.mode != declared.mode
+        && registered.mode != PluginMode::Sequential;
+    weaker.then(|| {
+        format!(
+            "runs in mode `{}`, and the configuration declares `{}`",
+            registered.mode, declared.mode
+        )
+    })
+}
+
+fn weaker_on_error(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
+    // An error of a plugin that cannot block does not stop a request either.
+    let weaker = declared.mode.can_block()
+        && declared.on_error == OnError::Fail
+        && registered.on_error != OnError::Fail;
+    weaker.then(|| {
+        format!(
+            "runs with `on_error: {}`, and the configuration declares `{}`",
+            registered.on_error, declared.on_error
+        )
+    })
 }
 
 // -----------------------------------------------------------------------------

@@ -45,7 +45,7 @@ use crate::hooks::adapter::TypedHandlerAdapter;
 use crate::hooks::payload::{Extensions, PluginPayload};
 use crate::hooks::trait_def::{HookHandler, HookTypeDef, PluginResult};
 use crate::http_path;
-use crate::loaded_plugins::{LoadedPlugins, PluginLineup};
+use crate::loaded_plugins::{LoadedPlugins, PluginLineup, weaker_than_declared};
 use crate::plugin::{Plugin, PluginConfig};
 use crate::registry::{AnyHookHandler, PluginRef, PluginRegistry};
 
@@ -1028,33 +1028,6 @@ fn registered_entries(
         .filter_map(|plugin| entries.iter().find(|e| e.plugin_ref.name() == plugin.name))
         .cloned()
         .collect()
-}
-
-/// How `registered` could let a request on that the plugin `declared` in the
-/// configuration would have stopped, if it could. A host can register a plugin
-/// again after the load, with another mode or `on_error`.
-///
-/// `sequential` can do all that the other modes can. A plugin turned off since it
-/// was registered is not looked for here.
-fn weaker_than_declared(declared: &PluginConfig, registered: &PluginConfig) -> Option<String> {
-    use crate::plugin::{OnError, PluginMode};
-
-    if declared.mode.can_block()
-        && registered.mode != declared.mode
-        && registered.mode != PluginMode::Sequential
-    {
-        return Some(format!(
-            "runs in mode `{}`, and the configuration declares `{}`",
-            registered.mode, declared.mode
-        ));
-    }
-    if declared.on_error == OnError::Fail && registered.on_error != OnError::Fail {
-        return Some(format!(
-            "runs with `on_error: {}`, and the configuration declares `{}`",
-            registered.on_error, declared.on_error
-        ));
-    }
-    None
 }
 
 /// [`weaker_than_declared`] for the plugin that `policy_config` declares under the
@@ -2522,6 +2495,7 @@ fn snapshot_from_config(
         loaded_plugins: LoadedPlugins::new(
             Arc::clone(&registry),
             factory_context.clone(),
+            policy_config.plugins.clone().into(),
             prev.map(|snapshot| &snapshot.loaded_plugins),
         ),
         registry,
@@ -2640,6 +2614,7 @@ impl PolicyEngine {
             loaded_plugins: LoadedPlugins::new(
                 Arc::clone(&registry),
                 crate::factory::FactoryContext::default(),
+                Arc::default(),
                 None,
             ),
             registry,
