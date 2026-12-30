@@ -407,6 +407,35 @@ async fn rules_and_the_message_agree_after_every_plugin() {
     }
 }
 
+/// A part of a condition can settle it when another part has no answer: `kept` is
+/// text, and not a Boolean.
+#[tokio::test]
+async fn a_condition_counts_the_same_after_a_plugin() {
+    let fields = json!({"id": "111-22-3333", "kept": "x"});
+    let missing = "exists(args.none)";
+    for (condition, hides) in [
+        (format!("{missing} & args.kept"), Some(false)),
+        (format!("args.kept & {missing}"), Some(false)),
+        (format!("!(args.kept | !{missing})"), Some(false)),
+        (format!("args.kept | !{missing}"), Some(true)),
+        (format!("args.kept & !{missing}"), None),
+        ("args.kept".to_owned(), None),
+    ] {
+        let expected = hides.map(|hides| {
+            json!({"id": if hides { "[REDACTED]" } else { "111-22-3333" }, "kept": "token-of"})
+        });
+        let rule = format!("id: \"redact({condition})\"");
+        for place in [Place::Args, Place::Steps] {
+            let rules = [rule.as_str(), "kept: run(set_kept)"];
+            let left = Box::pin(run(place, &rules, &fields)).await;
+            assert_eq!(left.ok(), expected, "{place:?} {condition}");
+        }
+        let rules = [format!("id: \"redact({condition}) | run(set_kept)\"")];
+        let left = Box::pin(run(Place::Args, &[rules[0].as_str()], &fields)).await;
+        assert_eq!(left.ok(), expected, "{condition}");
+    }
+}
+
 /// `**` also names the whole value, and the arguments of a call are an object.
 #[tokio::test]
 async fn a_redacted_whole_is_not_taken_for_a_removed_field() {
@@ -501,7 +530,8 @@ impl Place {
 }
 
 /// The plugins by name, with what each does to the fields of the message.
-const PLUGINS: [(&str, fn(&mut Value)); 18] = [
+const PLUGINS: [(&str, fn(&mut Value)); 19] = [
+    ("set_kept", |fields| fields["kept"] = json!("token-of")),
     ("set_text", |fields| *fields = json!("111-22-3333")),
     ("set_number", |fields| *fields = json!(5)),
     ("set_flag", |fields| *fields = json!(false)),

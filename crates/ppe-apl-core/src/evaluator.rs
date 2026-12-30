@@ -158,6 +158,12 @@ fn eval_strict(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderabl
     }
 }
 
+/// Whether a stage with this condition runs. The answer is the one that [`hide`]
+/// gets, except that it is also `true` where `hide` denies.
+pub(crate) fn may_hold(expr: &Expression, bag: &AttributeBag) -> bool {
+    eval_expression(expr, bag).unwrap_or(true)
+}
+
 fn eval_expression(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderable> {
     match expr {
         Expression::Condition(c) => eval_condition(c, bag),

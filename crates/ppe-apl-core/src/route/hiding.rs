@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{field_parents, get_concrete, last_first, remove_concrete, set_concrete};
 use crate::attributes::AttributeBag;
-use crate::evaluator::{Decision, REDACTED, evaluate_condition, hide};
+use crate::evaluator::{Decision, REDACTED, hide, may_hold};
 use crate::pipeline::{Pipeline, ScanKind, Stage};
 use crate::step::{AddedPart, DispatchPhase, FieldParent, PluginInvoker};
 
@@ -144,10 +144,9 @@ pub(super) fn stages_that_hide(stages: &[Stage], bag: &AttributeBag) -> Vec<Stag
     let mut hiding = Vec::new();
     for stage in stages {
         match stage {
-            // Without an answer, the rule denies.
             Stage::Redact {
                 condition: Some(condition),
-            } if !evaluate_condition(condition, bag).unwrap_or(true) => {},
+            } if !may_hold(condition, bag) => {},
             Stage::Redact { .. } => hiding.push(Stage::Redact { condition: None }),
             Stage::Mask { .. }
             | Stage::Hash
