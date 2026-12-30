@@ -892,8 +892,10 @@ pub trait PluginInvoker: Send + Sync {
     ///
     /// `added` says whether the fields may come from a part that a plugin added.
     ///
-    /// By default, plugins are taken to change only what they return. An invoker
-    /// that wraps another one has to forward the call.
+    /// `Ok(None)` means that no plugin has changed the message, and so the rules
+    /// keep the values that they have. An invoker that wraps another one has to
+    /// forward the call. Without it, a value that a plugin writes over a hidden one
+    /// could leave.
     ///
     /// # Errors
     ///
@@ -902,21 +904,17 @@ pub trait PluginInvoker: Send + Sync {
     /// cannot read.
     async fn take_plugin_edits(
         &self,
-        _phase: DispatchPhase,
-        _added: AddedPart,
-    ) -> Result<Option<serde_json::Value>, Decision> {
-        Ok(None)
-    }
+        phase: DispatchPhase,
+        added: AddedPart,
+    ) -> Result<Option<serde_json::Value>, Decision>;
 
     /// What plugins have left at `location`, without the policy's edits. An
     /// invoker that wraps another one has to forward the call.
     async fn field_after_plugins(
         &self,
-        _phase: DispatchPhase,
-        _location: FieldLocation<'_>,
-    ) -> FieldAfterPlugins {
-        FieldAfterPlugins::Unknown
-    }
+        phase: DispatchPhase,
+        location: FieldLocation<'_>,
+    ) -> FieldAfterPlugins;
 
     /// Acquire one named metadata record and return its APL projection.
     async fn fetch_metadata(

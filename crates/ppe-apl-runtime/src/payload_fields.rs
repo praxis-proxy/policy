@@ -16,6 +16,10 @@ use crate::message_projection::{
 
 /// Reads one pipeline field off a hook payload.
 ///
+/// After a plugin has changed a payload other than [`MessagePayload`], PPE does not
+/// read its fields again as a whole. A later field rule then starts from the values
+/// that the earlier rules left.
+///
 /// # Examples
 ///
 /// Hosts can keep their existing two-argument field method:

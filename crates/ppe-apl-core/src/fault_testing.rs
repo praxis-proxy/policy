@@ -106,6 +106,22 @@ impl PluginInvoker for NullPlugins {
     ) -> Result<PluginOutcome, PluginError> {
         Err(PluginError::NotFound(name.into()))
     }
+
+    async fn take_plugin_edits(
+        &self,
+        _phase: crate::step::DispatchPhase,
+        _added: crate::step::AddedPart,
+    ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+        Ok(None)
+    }
+
+    async fn field_after_plugins(
+        &self,
+        _phase: crate::step::DispatchPhase,
+        _location: crate::step::FieldLocation<'_>,
+    ) -> crate::step::FieldAfterPlugins {
+        crate::step::FieldAfterPlugins::Unknown
+    }
 }
 
 /// Run one PDP effect through the evaluator, the same path a route uses.

@@ -1480,6 +1480,22 @@ mod tests {
         ) -> Result<PluginOutcome, PluginError> {
             Err(PluginError::NotFound(name.into()))
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     /// Elicitation invoker that always reports Pending — for the
@@ -3058,6 +3074,22 @@ mod tests {
                     modified_value: Some(json!("written")),
                 })
             }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
+            }
         }
         let plugins: Arc<dyn PluginInvoker> = Arc::new(Rewrites);
         let run = Stage::Plugin {
@@ -3188,6 +3220,22 @@ mod tests {
                 taints: Vec::new(),
                 modified_value: None,
             })
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 }

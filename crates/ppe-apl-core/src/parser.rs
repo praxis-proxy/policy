@@ -5624,6 +5624,22 @@ route:
         ) -> Result<crate::PluginOutcome, crate::PluginError> {
             panic!("NullPluginInvoker should not be invoked in pure-rule tests");
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     #[test]

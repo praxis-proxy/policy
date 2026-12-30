@@ -4049,6 +4049,22 @@ mod tests {
         ) -> Result<PluginOutcome, PluginError> {
             panic!("NullPipelinePlugins should not dispatch; got run({name})");
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     #[tokio::test]
@@ -4573,6 +4589,22 @@ mod tests {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| PluginError::NotFound(name.into()))
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 
@@ -5187,6 +5219,22 @@ mod tests {
                 None => Err(PluginError::NotFound(name.into())),
             }
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     /// Null invoker — fails any plugin call (for PDP-only tests).
@@ -5201,6 +5249,22 @@ mod tests {
         ) -> Result<PluginOutcome, PluginError> {
             Err(PluginError::NotFound(name.into()))
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     /// Invoker that panics on every plugin call.
@@ -5214,6 +5278,22 @@ mod tests {
             _invocation: PluginInvocation<'_>,
         ) -> Result<PluginOutcome, PluginError> {
             panic!("plugin blew up mid-branch");
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 
@@ -6386,6 +6466,22 @@ mod tests {
                 }
                 Ok(PluginOutcome::allow())
             }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
+            }
         }
 
         let recorder = Arc::new(NameRecorder {
@@ -6568,6 +6664,22 @@ mod tests {
                 _invocation: PluginInvocation<'_>,
             ) -> Result<PluginOutcome, PluginError> {
                 panic!("simulated plugin panic");
+            }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
             }
         }
 
