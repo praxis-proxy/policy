@@ -91,6 +91,15 @@ routes:
       pre_invocation:
         - "run(reader)"
         - "require(caller_workload.client_id == 'agent-007')"
+  - tool: reads_agent
+    authorization:
+      pre_invocation:
+        - "require(agent.session_id == 's-1')"
+  - tool: reads_agent_with_reader
+    authorization:
+      pre_invocation:
+        - "run(reader)"
+        - "require(agent.session_id == 's-1')"
 "#;
 
 const SAVE_POLICY: &str = r#"
@@ -157,21 +166,30 @@ async fn a_narrow_baseline_does_not_split_a_session() {
 }
 
 #[tokio::test]
-async fn resolving_the_session_does_not_let_a_policy_read_the_workload() {
+async fn resolving_the_session_does_not_let_a_policy_read_the_identity() {
     let engine = engine(Some(&["read_labels", "read_subject"])).await;
 
-    let hidden = call(&engine, "reads_workload", Session::Identity).await;
-    assert!(
-        !hidden.continue_processing,
-        "this host withholds the workload, so the rule must not see it"
-    );
+    for (hides, shows, session) in [
+        (
+            "reads_workload",
+            "reads_workload_with_reader",
+            Session::Identity,
+        ),
+        ("reads_agent", "reads_agent_with_reader", Session::Host),
+    ] {
+        let hidden = call(&engine, hides, session).await;
+        assert!(
+            !hidden.continue_processing,
+            "{hides}: this host withholds it, so the rule must not see it"
+        );
 
-    let shown = call(&engine, "reads_workload_with_reader", Session::Identity).await;
-    assert!(
-        shown.continue_processing,
-        "a plugin here may read the workload, so the rule sees it: {:?}",
-        shown.violation
-    );
+        let shown = call(&engine, shows, session).await;
+        assert!(
+            shown.continue_processing,
+            "{shows}: a plugin here may read it, so the rule sees it: {:?}",
+            shown.violation
+        );
+    }
 }
 
 #[tokio::test]

@@ -128,9 +128,16 @@ async fn an_expiry_from_an_http_directory_is_enforced() {
     }
 }
 
+/// How long to wait for `time` to have passed. The requests before it have
+/// seconds to finish, since a busy machine can take a while for them.
+fn until_after(time: chrono::DateTime<chrono::Utc>) -> std::time::Duration {
+    let left = time - chrono::Utc::now() + chrono::Duration::milliseconds(50);
+    left.to_std().unwrap_or_default()
+}
+
 #[tokio::test]
 async fn a_key_that_expires_while_cached_stops_working() {
-    let soon = chrono::Utc::now() + chrono::Duration::milliseconds(1_000);
+    let soon = chrono::Utc::now() + chrono::Duration::seconds(3);
     let resolver = resolver(serde_json::json!({
         "credential": { "kind": "header", "name": "Authorization" },
         "provider": { "kind": "http", "url": "https://keys.example/validate" },
@@ -145,7 +152,7 @@ async fn a_key_that_expires_while_cached_stops_working() {
     let transport = Arc::new(FakeTransport::new().json("validate", 200, &body));
 
     let before = resolve_over_http(&resolver, "sk-oai-secret", Arc::clone(&transport)).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    tokio::time::sleep(until_after(soon)).await;
     let after = resolve_over_http(&resolver, "sk-oai-secret", Arc::clone(&transport)).await;
 
     assert_eq!(denial_code(&before), None);
@@ -170,9 +177,9 @@ async fn a_key_that_is_renewed_while_cached_keeps_working() {
         );
         Arc::new(FakeTransport::new().json("validate", 200, &body))
     };
-    let soon = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let soon = chrono::Utc::now() + chrono::Duration::seconds(3);
     let before = resolve_over_http(&resolver, "sk-oai-secret", directory(soon)).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    tokio::time::sleep(until_after(soon)).await;
 
     let renewed = directory(soon + chrono::Duration::days(365));
     let after = resolve_over_http(&resolver, "sk-oai-secret", Arc::clone(&renewed)).await;

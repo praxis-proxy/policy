@@ -36,7 +36,9 @@ use praxis_policy_core::elicitation::{
 };
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
-use praxis_policy_core::extensions::{AcquiredFacts, MetaExtension, MetadataCacheDisposition};
+use praxis_policy_core::extensions::{
+    AcquiredFacts, HttpExtension, MetaExtension, MetadataCacheDisposition,
+};
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -785,6 +787,73 @@ impl HookHandler<ElicitationHook> for BrokenApprover {
         _ctx: &mut PluginContext,
     ) -> PluginResult<ElicitationPayload> {
         panic!("the approval state is lost")
+    }
+}
+
+/// Neither of the two ids is taken for the approval, and no new one is asked for.
+#[tokio::test]
+async fn an_id_under_two_spellings_denies() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    let ledger = Arc::new(Mutex::new(Vec::new()));
+    let cfg = approver_cfg("manager-approver");
+    let plugin = FakeApprover {
+        cfg: cfg.clone(),
+        ledger: Arc::clone(&ledger),
+        check_status: ElicitationStatusKind::Resolved,
+        check_outcome: Some(ElicitationOutcomeKind::Approved),
+        validate_valid: true,
+        deny_code: None,
+    };
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_handler::<ElicitationHook, _>(Arc::new(plugin), cfg)
+        .expect("register elicitation plugin");
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(YAML).expect("configuration loads");
+    mgr.initialize().await.expect("engine initializes");
+
+    for (names, code) in [
+        (&["X-Policy-Elicitation-Id"][..], None),
+        (
+            &["X-Policy-Elicitation-Id", "x-policy-elicitation-id"],
+            Some("elicitation.invalid"),
+        ),
+    ] {
+        ledger.lock().unwrap().clear();
+        let headers = names
+            .iter()
+            .map(|name| ((*name).to_owned(), "elic-1".to_owned()));
+        let http = HttpExtension {
+            request_headers: headers.collect(),
+            ..Default::default()
+        };
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            http: Some(Arc::new(http)),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+
+        let answer = result.violation.map(|violation| violation.code);
+        assert_eq!(answer.as_deref(), code, "{names:?}");
+        let asked = ledger.lock().unwrap().len();
+        assert_eq!(asked == 0, code.is_some(), "{names:?}: asked {asked} times");
     }
 }
 

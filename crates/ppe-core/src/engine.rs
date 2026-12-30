@@ -10894,6 +10894,22 @@ secrets:
             .unwrap_or_else(|| Arc::new(crate::secrets::SecretStore::empty()))
     }
 
+    /// The factory builds a plugin that serves `test_hook` alone.
+    #[test]
+    fn from_config_refuses_a_resolver_that_cannot_authenticate() {
+        let yaml = "plugins:\n  - { name: corp, kind: test/allow, hooks: [identity.resolve] }\n\
+                    routes:\n  - { tool: t, authentication: [corp] }\n";
+        let config = config::parse_config(yaml).expect("config parses");
+        let refused = PolicyEngine::from_config(config, &allow_factories())
+            .err()
+            .expect("the list could never run it")
+            .to_string();
+        assert!(
+            refused.contains("serves no `identity.resolve` handler"),
+            "{refused}"
+        );
+    }
+
     fn engine_reading_secrets(yaml: &str) -> PolicyEngine {
         let config = parse_fixture_config(yaml).expect("config parses");
         let engine = PolicyEngine::from_config(config, &allow_factories()).expect("engine builds");
@@ -19636,6 +19652,65 @@ mod rate_limit_dispatch_tests {
             assert_eq!(probe.inits.load(Ordering::Acquire), 12);
             assert_eq!(probe.shutdowns.load(Ordering::Acquire), 12);
         }
+    }
+
+    /// The load would replace the policy that the starting plugins belong to.
+    #[test]
+    fn a_load_whose_walk_meets_an_initialization_is_refused() {
+        use crate::visitor::{ConfigVisitor, VisitorError};
+
+        struct Starter {
+            probe: Probe,
+            started: Mutex<Option<std::thread::JoinHandle<()>>>,
+        }
+        impl ConfigVisitor for Starter {
+            fn name(&self) -> &str {
+                "starter"
+            }
+            fn visit_global(
+                &self,
+                engine: &Arc<PolicyEngine>,
+                _yaml: &serde_yaml::Value,
+            ) -> Result<(), VisitorError> {
+                if self.probe.pause_initialize.load(Ordering::Acquire) {
+                    let engine = Arc::clone(engine);
+                    *self.started.lock().unwrap() = Some(std::thread::spawn(move || {
+                        futures::executor::block_on(engine.initialize()).expect("it starts");
+                    }));
+                    while self.probe.pause_initialize.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (engine, probe) = limiter_engine_unloaded();
+        let engine = Arc::new(engine);
+        let starter = Arc::new(Starter {
+            probe: probe.clone(),
+            started: Mutex::default(),
+        });
+        engine.register_visitor(starter.clone());
+        let yaml = format!("{LIMITERS}global:\n  rate_limits: [edge-a]\n");
+        engine.load_config_yaml(&yaml).expect("the first load");
+        let loaded = engine.config_generation();
+
+        probe.pause_initialize.store(true, Ordering::Release);
+        let refused = engine.load_config_yaml("global: {}\n").unwrap_err();
+        assert!(
+            matches!(*refused, PluginError::Conflict { .. }),
+            "{refused}"
+        );
+        assert_eq!(engine.config_generation(), loaded, "nothing was loaded");
+
+        probe.resume_initialize.notify_one();
+        let started = starter.started.lock().unwrap().take();
+        started.expect("it was started").join().expect("it starts");
+        assert!(engine.is_initialized());
+        engine
+            .load_config_yaml("global: {}\n")
+            .expect("now it loads");
     }
 
     #[tokio::test]

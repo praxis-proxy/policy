@@ -34,10 +34,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use praxis_policy_core::cmf::enums::Role;
-use praxis_policy_core::cmf::{CmfHook, ContentPart, Message, MessagePayload, ToolCall};
+use praxis_policy_core::cmf::{
+    CmfHook, ContentPart, Message, MessagePayload, ToolCall, ToolResult,
+};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
+use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -1600,7 +1603,7 @@ routes:
 
             let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
 
-            assert_eq!(result.continue_processing, goes_on, "{side}: {tags}");
+            assert_goes_on(&result, goes_on, &format!("{side}: {tags}"));
         }
     }
 }
@@ -1663,7 +1666,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {names}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {names}"));
         }
     }
 }
@@ -1729,7 +1732,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {id} in {ids}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {id} in {ids}"));
         }
     }
 }
@@ -1773,7 +1776,7 @@ routes:
             .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
             .await;
 
-        assert_eq!(result.continue_processing, goes_on, "{ids}");
+        assert_goes_on(&result, goes_on, &format!("{ids}"));
     }
 }
 
@@ -1829,7 +1832,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {ids}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {ids}"));
         }
     }
 }
@@ -1900,14 +1903,25 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {id}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {id}"));
         }
     }
 }
 
+/// That the call goes on, or that a rule of the route denied it.
+fn assert_goes_on(result: &PipelineResult, goes_on: bool, case: &str) {
+    let denied_by = result.violation.as_ref().map(|v| v.code.as_str());
+    assert_eq!(result.continue_processing, goes_on, "{case}: {denied_by:?}");
+    assert_eq!(
+        denied_by.is_some_and(|code| code.starts_with("routes.tool:")),
+        !goes_on,
+        "{case}: {denied_by:?}"
+    );
+}
+
 /// The rule does not name the fields that make the keys too long.
 #[tokio::test]
-async fn a_call_whose_attribute_keys_are_too_long_is_denied() {
+async fn a_payload_whose_attribute_keys_are_too_long_is_denied() {
     let mgr = Arc::new(PolicyEngine::default());
     register_apl(&mgr, AplOptions::in_process());
     mgr.load_config_yaml(
@@ -1919,33 +1933,55 @@ routes:
     authorization:
       pre_invocation:
         - \"require(args.id == 'ok')\"
+      post_invocation:
+        - \"require(result.id == 'ok')\"
 ",
     )
     .expect("load_config_yaml");
     mgr.initialize().await.expect("initialize");
 
-    for (fields, code) in [(1, None), (1_000, Some("args.keys_too_long"))] {
+    for (fields, code) in [
+        (1, None),
+        (1_000, Some("args.keys_too_long")),
+        (1_000, Some("result.keys_too_long")),
+    ] {
+        let of_result = code.is_some_and(|code| code.starts_with("result."));
         let inside: serde_json::Map<_, _> = (0..fields)
             .map(|field| (field.to_string(), serde_json::json!(1)))
             .collect();
         let mut payload = cmf_payload();
-        payload.message.content = vec![ContentPart::ToolCall {
-            content: ToolCall {
-                tool_call_id: "1".to_owned(),
-                name: "get_weather".to_owned(),
-                arguments: HashMap::from([
-                    ("id".to_owned(), serde_json::json!("ok")),
-                    ("n".repeat(20_000), inside.into()),
-                ]),
-                namespace: None,
-            },
+        let content = HashMap::from([
+            ("id".to_owned(), serde_json::json!("ok")),
+            ("n".repeat(20_000), inside.into()),
+        ]);
+        payload.message.content = vec![if of_result {
+            ContentPart::ToolResult {
+                content: ToolResult {
+                    tool_call_id: "1".to_owned(),
+                    tool_name: "get_weather".to_owned(),
+                    content: serde_json::json!(content),
+                    is_error: false,
+                },
+            }
+        } else {
+            ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: content,
+                    namespace: None,
+                },
+            }
         }];
         let (mut ext, _key) = session_ext_and_key("sess", "alice");
         set_tool_meta(&mut ext, "get_weather");
 
-        let (result, _bg) = mgr
-            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
-            .await;
+        let hook = if of_result {
+            "cmf.tool_post_invoke"
+        } else {
+            "cmf.tool_pre_invoke"
+        };
+        let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
 
         assert_eq!(result.continue_processing, code.is_none(), "{fields}");
         assert_eq!(
@@ -2077,7 +2113,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
         }
     }
 }
@@ -2160,7 +2196,7 @@ routes:
             .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
             .await;
 
-        assert_eq!(result.continue_processing, goes_on, "{tool}: {args}");
+        assert_goes_on(&result, goes_on, &format!("{tool}: {args}"));
     }
 }
 
@@ -2232,7 +2268,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
         }
     }
 }
@@ -2287,7 +2323,7 @@ routes:
                 .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
                 .await;
 
-            assert_eq!(result.continue_processing, goes_on, "{rule}: {args}");
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
         }
     }
 }
@@ -2343,7 +2379,7 @@ routes:
                     .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
                     .await;
 
-                assert_eq!(result.continue_processing, goes_on, "{rule}: {headers:?}");
+                assert_goes_on(&result, goes_on, &format!("{rule}: {headers:?}"));
             }
         }
     }

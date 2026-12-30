@@ -129,6 +129,30 @@ async fn a_cached_answer_is_not_asked_for_again() {
     );
 }
 
+/// The reviewer token cannot be sent in a header, which says nothing about the
+/// caller's token.
+#[tokio::test]
+async fn a_review_that_cannot_be_built_is_not_cached() {
+    let file = TokenFile::write("reviewer\nsecret");
+    let mut block = config(file.path());
+    block["cache"] = serde_json::json!({ "ttl_secs": 30, "negative_ttl_secs": 30 });
+    block["api_server"]["reviewer_token"]["refresh_secs"] = serde_json::json!(1);
+    let resolver = resolver(block).expect("the config builds");
+    let transport = api_server(201, AUTHENTICATED);
+
+    let first = resolve(&resolver, "caller-token", Arc::clone(&transport)).await;
+    assert_eq!(
+        denial_code(&first).as_deref(),
+        Some(codes::DIRECTORY_UNAVAILABLE)
+    );
+    assert_eq!(transport.call_count(), 0, "nothing was sent");
+
+    file.rotate(REVIEWER);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let second = resolve(&resolver, "caller-token", Arc::clone(&transport)).await;
+    assert_eq!(denial_code(&second), None, "the token is reviewed now");
+}
+
 #[test]
 fn a_plugin_without_perform_http_fails_the_build() {
     let file = TokenFile::write(REVIEWER);
