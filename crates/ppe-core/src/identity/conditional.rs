@@ -794,14 +794,8 @@ fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
 }
 
 /// The refusal when the chosen branch or matching `when:` step cannot run as
-/// configured. Logged, since it is a fault an operator fixes rather than a
-/// credential a caller retries.
+/// configured.
 fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
-    tracing::warn!(
-        reason = %reason,
-        "a chosen authentication entry cannot run, so the request is denied with \
-         auth.resolver_unavailable",
-    );
     Refusal {
         violation: Box::new(PluginViolation::new(VIOLATION_RESOLVER_UNAVAILABLE, reason)),
         notes,
@@ -810,12 +804,15 @@ fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
 
 /// The violation when a resolver was turned off after it had been chosen, so that
 /// the executor left it out.
-pub(crate) fn turned_off() -> PluginViolation {
-    let reason = "a resolver was turned off before it could run";
-    unavailable(reason.to_owned(), Vec::new())
-        .violation
-        .as_ref()
-        .clone()
+pub(crate) fn turned_off(resolver: Option<&str>) -> PluginViolation {
+    let resolver = resolver.map_or_else(
+        || "a resolver".to_owned(),
+        |name| format!("resolver '{name}'"),
+    );
+    PluginViolation::new(
+        VIOLATION_RESOLVER_UNAVAILABLE,
+        format!("{resolver} was turned off before it could run"),
+    )
 }
 
 /// The violation when a branch the request chose did not do what it must,

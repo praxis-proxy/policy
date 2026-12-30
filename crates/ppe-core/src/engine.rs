@@ -397,12 +397,13 @@ fn was_turned_off(entry: &crate::registry::HookEntry) -> bool {
         && entry.plugin_ref.trusted_config().mode != crate::plugin::PluginMode::Disabled
 }
 
-/// The violation for an allowed `result` that misses a resolver or limiter, because
-/// it was turned off after it had been chosen. `listed` says whether an
-/// `authentication:` or `rate_limits:` list chose the plugins.
+/// The violation for an allowed `result` that misses a resolver or limiter of
+/// `entries`, because it was turned off after it had been chosen. `listed` says
+/// whether an `authentication:` or `rate_limits:` list chose them.
 fn turned_off(
     hook_name: &str,
     listed: bool,
+    entries: &[crate::registry::HookEntry],
     result: &PipelineResult,
 ) -> Option<crate::error::PluginViolation> {
     if !listed || result.is_denied() || !result.decision_log.left_one_out() {
@@ -411,7 +412,8 @@ fn turned_off(
     Some(if StructuralList::is_rate_limits(hook_name) {
         RouteResolutionError::RateLimitUnavailable.violation()
     } else {
-        crate::identity::conditional::turned_off()
+        let off = entries.iter().find(|entry| was_turned_off(entry));
+        crate::identity::conditional::turned_off(off.map(|entry| entry.plugin_ref.name()))
     })
 }
 
@@ -1075,14 +1077,9 @@ fn rate_limit_entries(
     )
     .map_err(|missing| {
         if !unavailable_warned.swap(true, Ordering::AcqRel) {
-            error!(
-                plugin = %missing.plugin,
-                section = %missing.site.section,
-                index = missing.site.index,
-                hook = hook_name,
-                "a rate_limits step has no limiter in the running snapshot, so requests it \
-                 covers are denied with ratelimit.unavailable until the configuration is \
-                 reloaded or, for a step without `config:`, the plugin is registered again",
+            missing.log(
+                "a rate_limits step has no limiter",
+                "requests it covers are denied with ratelimit.unavailable",
             );
         }
         RouteResolutionError::RateLimitUnavailable
@@ -1123,6 +1120,18 @@ fn rate_limit_entries(
 struct MissingStepInstance {
     plugin: String,
     site: config::StepSite,
+}
+
+impl MissingStepInstance {
+    fn log(&self, missing: &str, effect: &str) {
+        error!(
+            plugin = %self.plugin,
+            section = %self.site.section,
+            index = self.site.index,
+            "{missing} in the running snapshot, so {effect} until the configuration is \
+             reloaded or, for a step without `config:`, the plugin is registered again",
+        );
+    }
 }
 
 /// The entries one hook dispatches for a request from `block`, in list order.
@@ -1682,6 +1691,10 @@ pub struct PolicyEngine {
     /// The same gate for a `credential_bind:` step. Reset by
     /// `clear_routing_cache()`.
     credential_bind_unavailable_warned: AtomicBool,
+
+    /// Why an `authentication:` entry could not run, for each reason that has been
+    /// logged. Reset by `clear_routing_cache()`.
+    resolver_unavailable_warned: Mutex<std::collections::HashSet<String>>,
 
     /// Whether the request-direction contract on an `http:` route has already
     /// been reported unreachable. Per direction, because a host can supply the
@@ -2658,6 +2671,7 @@ impl PolicyEngine {
             rate_limit_unavailable_warned: AtomicBool::new(false),
             revocation_unavailable_warned: AtomicBool::new(false),
             credential_bind_unavailable_warned: AtomicBool::new(false),
+            resolver_unavailable_warned: Mutex::default(),
             route_request_assertions_unreachable_warned: AtomicBool::new(false),
             route_response_assertions_unreachable_warned: AtomicBool::new(false),
             executor_depth: AtomicUsize::new(0),
@@ -4969,6 +4983,7 @@ impl PolicyEngine {
                         selection.branches,
                     ),
                     Err(refusal) => {
+                        self.log_unavailable_resolver(&refusal.violation);
                         let mut result = PipelineResult::denied(
                             *refusal.violation,
                             extensions,
@@ -5024,7 +5039,8 @@ impl PolicyEngine {
         if unkept.is_some() {
             refused = unkept;
         }
-        if let Some(violation) = turned_off(hook_name, listed, &result) {
+        if let Some(violation) = turned_off(hook_name, listed, &entries, &result) {
+            self.log_unavailable_resolver(&violation);
             refused = result.modified_payload.take();
             result = deny_allowed(violation, result);
         }
@@ -5054,6 +5070,36 @@ impl PolicyEngine {
             matched,
             refused,
         }
+    }
+
+    /// Log `violation` if an `authentication:` entry could not run, which is a fault
+    /// that an operator fixes. Each reason is logged once until a plugin is
+    /// registered or unregistered or a configuration is loaded.
+    fn log_unavailable_resolver(&self, violation: &crate::error::PluginViolation) {
+        // A reason can hold the text of an error, which may never be the same twice.
+        const MAX_LOGGED: usize = 64;
+        if violation.code != crate::identity::conditional::VIOLATION_RESOLVER_UNAVAILABLE {
+            return;
+        }
+        let is_new = {
+            let mut logged = self.unavailable_resolvers_logged();
+            logged.len() < MAX_LOGGED && logged.insert(violation.reason.clone())
+        };
+        if is_new {
+            error!(
+                reason = %violation.reason,
+                "a chosen authentication entry cannot run, so requests that need it are denied \
+                 with auth.resolver_unavailable",
+            );
+        }
+    }
+
+    fn unavailable_resolvers_logged(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.resolver_unavailable_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Bind the routed provider credential of an allowed request.
@@ -6234,14 +6280,9 @@ impl PolicyEngine {
                         .revocation_unavailable_warned
                         .swap(true, Ordering::AcqRel)
                     {
-                        error!(
-                            plugin = %missing.plugin,
-                            section = %missing.site.section,
-                            index = missing.site.index,
-                            "a revocation step has no checker in the running snapshot, so \
-                             requests it covers are denied with auth.revocation_unavailable \
-                             until the configuration is reloaded or, for a step without \
-                             `config:`, the plugin is registered again",
+                        missing.log(
+                            "a revocation step has no checker",
+                            "requests it covers are denied with auth.revocation_unavailable",
                         );
                     }
                     RouteResolutionError::RevocationUnavailable
@@ -6303,14 +6344,9 @@ impl PolicyEngine {
                         .credential_bind_unavailable_warned
                         .swap(true, Ordering::AcqRel)
                     {
-                        error!(
-                            plugin = %missing.plugin,
-                            section = %missing.site.section,
-                            index = missing.site.index,
-                            "a credential_bind step has no plugin in the running snapshot, so \
-                             credentials it covers are refused with \
-                             credential.bind_unavailable until the configuration is reloaded \
-                             or, for a step without `config:`, the plugin is registered again",
+                        missing.log(
+                            "a credential_bind step has no plugin",
+                            "credentials it covers are refused with credential.bind_unavailable",
                         );
                     }
                     RouteResolutionError::CredentialBindUnavailable
@@ -7253,6 +7289,7 @@ impl PolicyEngine {
             .store(false, Ordering::Release);
         self.credential_bind_unavailable_warned
             .store(false, Ordering::Release);
+        self.unavailable_resolvers_logged().clear();
         self.route_request_assertions_unreachable_warned
             .store(false, Ordering::Release);
         self.route_response_assertions_unreachable_warned
@@ -18188,6 +18225,7 @@ routes:
     #[tokio::test]
     async fn an_authentication_override_that_cannot_be_built_denies_instead_of_running_the_base() {
         let (mgr, ledger) = rejecting_engine(UNBUILDABLE_OVERRIDE_YAML).await;
+        let (events, sink) = capturing();
 
         let result = dispatch(
             &mgr,
@@ -18209,6 +18247,17 @@ routes:
             plugins_that_fired(&ledger).is_empty(),
             "no resolver runs in the override's place"
         );
+
+        let again = dispatch(
+            &mgr,
+            crate::identity::HOOK_IDENTITY_RESOLVE,
+            tool_request("delete_records"),
+        )
+        .await;
+        assert!(again.is_denied(), "it still denies");
+        let logged = events.matching("a chosen authentication entry cannot run");
+        assert_eq!(logged.len(), 1, "logged once: {logged:?}");
+        drop(sink);
 
         let other = dispatch(
             &mgr,
@@ -19362,7 +19411,7 @@ mod rate_limit_dispatch_tests {
                 )
                 .await;
             let code = |listed| {
-                turned_off(HOOK_RATELIMIT_PRE_IDENTITY, listed, &result)
+                turned_off(HOOK_RATELIMIT_PRE_IDENTITY, listed, &chosen, &result)
                     .map(|violation| violation.code)
             };
             let denied = off.then(|| VIOLATION_RATE_LIMIT_UNAVAILABLE.to_owned());

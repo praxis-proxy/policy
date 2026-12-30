@@ -446,11 +446,16 @@ mod tests {
             .expect("registered")
             .disable();
 
-        let denied = check(&engine, both_slots())
-            .await
-            .expect("a configured checker that cannot run must not let requests through");
-
-        assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "disabled checker");
+        let (events, sink) = crate::trace_capture::capturing();
+        for _ in 0..2 {
+            let denied = check(&engine, both_slots())
+                .await
+                .expect("a configured checker that cannot run must not let requests through");
+            assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "disabled checker");
+        }
+        let logged = events.matching("a revocation checker on this route is disabled");
+        assert_eq!(logged.len(), 1, "logged once: {logged:?}");
+        drop(sink);
         assert_eq!(
             calls.load(Ordering::Acquire),
             0,
