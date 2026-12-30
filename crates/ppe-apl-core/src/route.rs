@@ -22,11 +22,14 @@
 // isn't there. If a route needs to require presence, that's a policy-phase
 // `require(exists(args.X))` rule.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::attributes::AttributeBag;
-use crate::evaluator::{Decision, FieldOutcome, evaluate_effects, evaluate_pipeline_at};
-use crate::pipeline::{Stage, TaintEvent};
+use crate::evaluator::{
+    Decision, FieldOutcome, PipelineEvaluation, evaluate_effects, evaluate_pipeline_at,
+};
+use crate::pipeline::{FieldRule, Stage, TaintEvent};
 use crate::rules::CompiledRoute;
 use crate::step::{
     DelegationInvoker, DispatchPhase, ElicitationInvoker, FieldLocation, FieldParent, PdpResolver,
@@ -231,6 +234,19 @@ impl std::fmt::Debug for StructuredInput {
     }
 }
 
+/// Which payload side a field operation may change.
+///
+/// Unset means the hook phase decides: arguments on pre, the result on post.
+/// A selected content part sets this so an argument field can still run while
+/// the hook itself is post, as with a tool call inside a model response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSide {
+    /// `args` and `args.*`.
+    Args,
+    /// `result` and `result.*`.
+    Result,
+}
+
 /// Mutable payload for a route invocation. `args` is the request arguments
 /// object; `result` is the response object (`None` on the inbound path,
 /// `Some` once the tool/resource has produced a value).
@@ -243,6 +259,11 @@ pub struct RoutePayload {
     /// Structured JSON passed to PDPs through
     /// [`PdpResolver::evaluate_structured`]. Pipelines never rewrite it.
     pub structured: StructuredInput,
+    /// When set, field operations use this side instead of the hook phase.
+    ///
+    /// `None` keeps today's phase gate. Routes that do not select a content
+    /// part leave it unset.
+    pub field_side: Option<FieldSide>,
 }
 
 impl RoutePayload {
@@ -252,6 +273,7 @@ impl RoutePayload {
             args,
             result: None,
             structured: StructuredInput::default(),
+            field_side: None,
         }
     }
 
@@ -261,6 +283,7 @@ impl RoutePayload {
             args,
             result: Some(result),
             structured: StructuredInput::default(),
+            field_side: None,
         }
     }
 
@@ -269,6 +292,24 @@ impl RoutePayload {
     pub fn with_structured(mut self, structured: StructuredInput) -> Self {
         self.structured = structured;
         self
+    }
+
+    /// The payload a struct literal used to build from `args`, `result`, and `structured`.
+    ///
+    /// `field_side` stays unset, so the hook phase still chooses the side.
+    /// A match entry sets that side on the payload it builds for one part.
+    #[must_use]
+    pub fn from_parts(
+        args: serde_json::Value,
+        result: Option<serde_json::Value>,
+        structured: StructuredInput,
+    ) -> Self {
+        Self {
+            args,
+            result,
+            structured,
+            field_side: None,
+        }
     }
 }
 
@@ -327,6 +368,258 @@ fn refuse_unenforced_match(
     })
 }
 
+impl RouteDecision {
+    /// A decision whose field writes are already in the message.
+    ///
+    /// `args_modified` and `result_modified` stay false so the host does not
+    /// apply the same writes again.
+    #[must_use]
+    pub fn applied(
+        decision: Decision,
+        taints: Vec<TaintEvent>,
+        constraints: Vec<crate::constraint::CandidateConstraint>,
+        pending: Option<crate::step::PendingElicitation>,
+    ) -> Self {
+        Self {
+            decision,
+            taints,
+            constraints,
+            args_modified: false,
+            result_modified: false,
+            pending,
+        }
+    }
+}
+
+/// Outcome of one field-rule list.
+///
+/// `modified` means a field was rewritten or omitted. `deny` halts the
+/// caller; `taints` keeps what fired before that halt.
+#[derive(Debug, Default)]
+pub struct FieldRulesOutcome {
+    /// Taints emitted while the rules ran.
+    pub taints: Vec<TaintEvent>,
+    /// Whether a rule rewrote or omitted a field.
+    pub modified: bool,
+    /// Set when a rule denies. Pending match writes are discarded on denial.
+    pub deny: Option<Decision>,
+}
+
+fn checked_rule_paths(
+    root: &serde_json::Value,
+    rule: &FieldRule,
+    side: &str,
+) -> Result<Vec<Vec<String>>, Decision> {
+    field_rule_paths(root, &rule.field, &rule.pipeline.stages).map_err(|refusal| Decision::Deny {
+        reason: Some(refusal.reason(side, &rule.field)),
+        rule_source: refusal.code(side, &rule.source),
+    })
+}
+
+async fn evaluate_field_at(
+    root: &serde_json::Value,
+    rule: &FieldRule,
+    path: &[String],
+    bag: &AttributeBag,
+    plugins: &Arc<dyn PluginInvoker>,
+    phase: DispatchPhase,
+) -> Option<(PipelineEvaluation, Vec<FieldParent>)> {
+    let current = get_concrete(root, path)?;
+    let parents = field_parents(root, path).unwrap_or_default();
+    let eval = evaluate_pipeline_at(
+        &rule.pipeline,
+        current,
+        bag,
+        plugins,
+        &rule.field,
+        phase,
+        FieldLocation {
+            path,
+            parents: &parents,
+        },
+    )
+    .await;
+    Some((eval, parents))
+}
+
+/// Evaluate one match entry against a stable projection of the selected part.
+///
+/// A parent omission must not hide a nested validator. Only a plugin can
+/// introduce a new object or array. Its descendants must pass the same
+/// rules before authorization, including fields absent in the original.
+pub async fn evaluate_match_field_rules(
+    rules: &[FieldRule],
+    root: &mut serde_json::Value,
+    bag: &AttributeBag,
+    plugins: &Arc<dyn PluginInvoker>,
+    phase: DispatchPhase,
+    side: FieldSide,
+) -> FieldRulesOutcome {
+    let mut outcome = FieldRulesOutcome::default();
+    let side_name = match side {
+        FieldSide::Args => "args",
+        FieldSide::Result => "result",
+    };
+    let mut ordered: Vec<_> = rules.iter().collect();
+    ordered.sort_by(|a, b| a.field.cmp(&b.field));
+    let mut replacements = BTreeSet::<Vec<String>>::new();
+    let mut omissions = Vec::new();
+
+    loop {
+        let mut writes = BTreeMap::new();
+        for rule in &ordered {
+            let paths = match checked_rule_paths(root, rule, side_name) {
+                Ok(paths) => paths,
+                Err(deny) => {
+                    outcome.deny = Some(deny);
+                    return outcome;
+                },
+            };
+            for path in paths {
+                // Each subsequent pass is strictly deeper than its parent.
+                if !replacements.is_empty()
+                    && !(0..path.len()).any(|len| {
+                        path.get(..len)
+                            .is_some_and(|prefix| replacements.contains(prefix))
+                    })
+                {
+                    continue;
+                }
+                let Some((eval, _)) =
+                    evaluate_field_at(root, rule, &path, bag, plugins, phase).await
+                else {
+                    continue;
+                };
+                outcome.taints.extend(eval.taints);
+                match eval.outcome {
+                    FieldOutcome::Pass => {},
+                    FieldOutcome::Replace(value) => {
+                        // An omission also covers aliases of the same concrete path.
+                        writes.entry(path).or_insert(Some(value));
+                    },
+                    FieldOutcome::Omit => {
+                        writes.insert(path, None);
+                    },
+                    FieldOutcome::Deny { reason, .. } => {
+                        outcome.deny = Some(Decision::Deny {
+                            reason: Some(reason),
+                            rule_source: rule.source.clone(),
+                        });
+                        return outcome;
+                    },
+                }
+            }
+        }
+
+        replacements.clear();
+        // The map visits a parent before its descendants. Discard stale
+        // descendant writes and keep array indexes stable until all passes end.
+        let mut parent: Option<Vec<String>> = None;
+        for (path, value) in writes {
+            if parent
+                .as_ref()
+                .is_some_and(|prefix| path.starts_with(prefix))
+            {
+                continue;
+            }
+            let Some(value) = value else {
+                parent = Some(path.clone());
+                omissions.push(path);
+                continue;
+            };
+            if get_concrete(root, &path) != Some(&value) {
+                if value.is_object() || value.is_array() {
+                    replacements.insert(path.clone());
+                }
+                parent = Some(path.clone());
+            }
+            let parents = field_parents(root, &path).unwrap_or_default();
+            if set_concrete(root, &path, value) {
+                plugins
+                    .record_field_write(&path, phase, get_concrete(root, &path), &parents)
+                    .await;
+                outcome.modified = true;
+            }
+        }
+        if replacements.is_empty() {
+            break;
+        }
+    }
+    outcome.modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
+    outcome
+}
+
+/// Run a field-rule list against one JSON value.
+///
+/// `phase` is the hook phase stored with each write. `side_name` is `args`
+/// or `result` and identifies the field in refusal diagnostics.
+///
+/// Missing fields are skipped. A deny applies omissions recorded so far and
+/// returns them in [`FieldRulesOutcome::deny`].
+pub async fn evaluate_field_rules(
+    rules: &[FieldRule],
+    root: &mut serde_json::Value,
+    bag: &mut AttributeBag,
+    plugins: &Arc<dyn PluginInvoker>,
+    phase: DispatchPhase,
+    side_name: &str,
+) -> FieldRulesOutcome {
+    let mut taints = Vec::new();
+    let mut modified = false;
+    for rule in rules {
+        let paths = match checked_rule_paths(root, rule, side_name) {
+            Ok(paths) => paths,
+            Err(deny) => {
+                return FieldRulesOutcome {
+                    taints,
+                    modified,
+                    deny: Some(deny),
+                };
+            },
+        };
+        let mut omissions = Vec::new();
+        for path in paths {
+            let Some((eval, parents)) =
+                evaluate_field_at(root, rule, &path, bag, plugins, phase).await
+            else {
+                continue;
+            };
+            taints.extend(eval.taints);
+            match eval.outcome {
+                FieldOutcome::Pass => {},
+                FieldOutcome::Replace(new_val) => {
+                    if set_concrete(root, &path, new_val) {
+                        plugins
+                            .record_field_write(&path, phase, get_concrete(root, &path), &parents)
+                            .await;
+                        modified = true;
+                    }
+                },
+                FieldOutcome::Omit => {
+                    modified |= omit_field(root, path, &mut omissions, plugins, phase).await;
+                },
+                FieldOutcome::Deny { reason, .. } => {
+                    modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
+                    return FieldRulesOutcome {
+                        taints,
+                        modified,
+                        deny: Some(Decision::Deny {
+                            reason: Some(reason),
+                            rule_source: rule.source.clone(),
+                        }),
+                    };
+                },
+            }
+        }
+        modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
+    }
+    FieldRulesOutcome {
+        taints,
+        modified,
+        deny: None,
+    }
+}
+
 /// Run the **pre-invocation** phases: `args` then `pre_invocation`. Used by
 /// orchestrators bound to a pre-invocation hook — by the time
 /// post-invoke fires, the tool has produced a response, so result/
@@ -355,105 +648,29 @@ pub async fn evaluate_pre(
     }) {
         return refused;
     }
-    let mut taints: Vec<TaintEvent> = Vec::new();
-    let mut args_modified = false;
-
-    for rule in &route.args {
-        // Expand intermediate arrays; excessive fan-out and a dotted member
-        // the rule cannot reach fail closed.
-        let paths = match field_rule_paths(&payload.args, &rule.field, &rule.pipeline.stages) {
-            Ok(paths) => paths,
-            Err(refusal) => {
-                return RouteDecision {
-                    decision: Decision::Deny {
-                        reason: Some(refusal.reason("args", &rule.field)),
-                        rule_source: refusal.code("args", &rule.source),
-                    },
-                    taints,
-                    constraints: Vec::new(),
-                    args_modified,
-                    result_modified: false,
-                    pending: None,
-                };
-            },
+    let fields = evaluate_field_rules(
+        &route.args,
+        &mut payload.args,
+        bag,
+        plugins,
+        DispatchPhase::Pre,
+        "args",
+    )
+    .await;
+    if let Some(decision) = fields.deny {
+        return RouteDecision {
+            decision,
+            taints: fields.taints,
+            // `restrict` only fires in the policy phase (below);
+            // an args-pipeline deny short-circuits before it.
+            constraints: Vec::new(),
+            args_modified: fields.modified,
+            result_modified: false,
+            pending: None,
         };
-        let mut omissions = Vec::new();
-        for path in paths {
-            let Some(current) = get_concrete(&payload.args, &path).cloned() else {
-                continue; // missing field on this element → no pipeline to run
-            };
-            let parents = field_parents(&payload.args, &path).unwrap_or_default();
-            let eval = evaluate_pipeline_at(
-                &rule.pipeline,
-                &current,
-                bag,
-                plugins,
-                &rule.field,
-                DispatchPhase::Pre,
-                FieldLocation {
-                    path: &path,
-                    parents: &parents,
-                },
-            )
-            .await;
-            taints.extend(eval.taints);
-            match eval.outcome {
-                FieldOutcome::Pass => {},
-                FieldOutcome::Replace(new_val) => {
-                    if set_concrete(&mut payload.args, &path, new_val) {
-                        plugins
-                            .record_field_write(
-                                &path,
-                                DispatchPhase::Pre,
-                                get_concrete(&payload.args, &path),
-                                &parents,
-                            )
-                            .await;
-                        args_modified = true;
-                    }
-                },
-                FieldOutcome::Omit => {
-                    args_modified |= omit_field(
-                        &mut payload.args,
-                        path,
-                        &mut omissions,
-                        plugins,
-                        DispatchPhase::Pre,
-                    )
-                    .await;
-                },
-                FieldOutcome::Deny { reason, .. } => {
-                    args_modified |= apply_omissions(
-                        &mut payload.args,
-                        &mut omissions,
-                        plugins,
-                        DispatchPhase::Pre,
-                    )
-                    .await;
-                    return RouteDecision {
-                        decision: Decision::Deny {
-                            reason: Some(reason),
-                            rule_source: rule.source.clone(),
-                        },
-                        taints,
-                        // `restrict` only fires in the policy phase (below);
-                        // an args-pipeline deny short-circuits before it.
-                        constraints: Vec::new(),
-                        args_modified,
-                        result_modified: false,
-                        pending: None,
-                    };
-                },
-            }
-        }
-        args_modified |= apply_omissions(
-            &mut payload.args,
-            &mut omissions,
-            plugins,
-            DispatchPhase::Pre,
-        )
-        .await;
     }
+    let mut taints = fields.taints;
+    let mut args_modified = fields.modified;
 
     let policy_eval = evaluate_effects(
         &route.pre_invocation,
@@ -509,87 +726,28 @@ pub async fn evaluate_post(
     let mut result_modified = false;
 
     if let Some(result) = payload.result.as_mut() {
-        for rule in &route.result {
-            // Expand intermediate arrays; excessive fan-out and a dotted
-            // member the rule cannot reach fail closed.
-            let paths = match field_rule_paths(result, &rule.field, &rule.pipeline.stages) {
-                Ok(paths) => paths,
-                Err(refusal) => {
-                    return RouteDecision {
-                        decision: Decision::Deny {
-                            reason: Some(refusal.reason("result", &rule.field)),
-                            rule_source: refusal.code("result", &rule.source),
-                        },
-                        taints,
-                        constraints: Vec::new(),
-                        args_modified: false,
-                        result_modified,
-                        pending: None,
-                    };
-                },
+        let fields = evaluate_field_rules(
+            &route.result,
+            result,
+            bag,
+            plugins,
+            DispatchPhase::Post,
+            "result",
+        )
+        .await;
+        taints = fields.taints;
+        result_modified = fields.modified;
+        if let Some(decision) = fields.deny {
+            return RouteDecision {
+                decision,
+                taints,
+                // `restrict` fires in post_invocation (below); a
+                // result-pipeline deny short-circuits before it.
+                constraints: Vec::new(),
+                args_modified: false,
+                result_modified,
+                pending: None,
             };
-            let mut omissions = Vec::new();
-            for path in paths {
-                let Some(current) = get_concrete(result, &path).cloned() else {
-                    continue;
-                };
-                let parents = field_parents(result, &path).unwrap_or_default();
-                let eval = evaluate_pipeline_at(
-                    &rule.pipeline,
-                    &current,
-                    bag,
-                    plugins,
-                    &rule.field,
-                    DispatchPhase::Post,
-                    FieldLocation {
-                        path: &path,
-                        parents: &parents,
-                    },
-                )
-                .await;
-                taints.extend(eval.taints);
-                match eval.outcome {
-                    FieldOutcome::Pass => {},
-                    FieldOutcome::Replace(new_val) => {
-                        if set_concrete(result, &path, new_val) {
-                            plugins
-                                .record_field_write(
-                                    &path,
-                                    DispatchPhase::Post,
-                                    get_concrete(result, &path),
-                                    &parents,
-                                )
-                                .await;
-                            result_modified = true;
-                        }
-                    },
-                    FieldOutcome::Omit => {
-                        result_modified |=
-                            omit_field(result, path, &mut omissions, plugins, DispatchPhase::Post)
-                                .await;
-                    },
-                    FieldOutcome::Deny { reason, .. } => {
-                        result_modified |=
-                            apply_omissions(result, &mut omissions, plugins, DispatchPhase::Post)
-                                .await;
-                        return RouteDecision {
-                            decision: Decision::Deny {
-                                reason: Some(reason),
-                                rule_source: rule.source.clone(),
-                            },
-                            taints,
-                            // `restrict` fires in post_invocation (below); a
-                            // result-pipeline deny short-circuits before it.
-                            constraints: Vec::new(),
-                            args_modified: false,
-                            result_modified,
-                            pending: None,
-                        };
-                    },
-                }
-            }
-            result_modified |=
-                apply_omissions(result, &mut omissions, plugins, DispatchPhase::Post).await;
         }
     }
 
@@ -1310,7 +1468,7 @@ pub(crate) fn remove_dotted(root: &mut serde_json::Value, path: &str) -> bool {
 )]
 mod tests {
     use super::*;
-    use crate::pipeline::{FieldRule, Pipeline, TaintScope, TypeCheck};
+    use crate::pipeline::{Pipeline, TaintScope, TypeCheck};
     use crate::rules::{Effect, Expression, Rule};
     use crate::step::{
         NoopDelegationInvoker, NoopElicitationInvoker, PdpCall, PdpDecision, PdpDialect, PdpError,
@@ -3150,6 +3308,89 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    struct ReplaceAccount(serde_json::Value);
+
+    #[async_trait]
+    impl PluginInvoker for ReplaceAccount {
+        async fn invoke(
+            &self,
+            _name: &str,
+            _bag: &AttributeBag,
+            _invocation: PluginInvocation<'_>,
+        ) -> Result<PluginOutcome, PluginError> {
+            Ok(PluginOutcome {
+                modified_value: Some(self.0.clone()),
+                ..PluginOutcome::allow()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn match_rules_check_new_fields_and_redact_the_replacement() {
+        let mut rules = [
+            field_rule(
+                "account",
+                vec![Stage::Plugin {
+                    name: "replace".into(),
+                }],
+            ),
+            field_rule("account.balance", vec![Stage::Type(TypeCheck::Int)]),
+            field_rule("account.secret", vec![Stage::Redact { condition: None }]),
+        ];
+        for balance in [json!("invalid"), json!(42)] {
+            let invoker: Arc<dyn PluginInvoker> =
+                Arc::new(ReplaceAccount(json!({"balance": balance, "secret": "new"})));
+            for original in [json!({}), json!({"balance": 0, "secret": "old"})] {
+                rules.reverse();
+                let mut root = json!({"account": original});
+                let outcome = evaluate_match_field_rules(
+                    &rules,
+                    &mut root,
+                    &AttributeBag::new(),
+                    &invoker,
+                    DispatchPhase::Pre,
+                    FieldSide::Result,
+                )
+                .await;
+                if balance.is_number() {
+                    assert_eq!(outcome.deny, None);
+                    assert_eq!(
+                        root,
+                        json!({"account": {"balance": 42, "secret": "[REDACTED]"}})
+                    );
+                } else {
+                    assert!(matches!(
+                        outcome.deny,
+                        Some(Decision::Deny { rule_source, .. }) if rule_source == "test.account.balance"
+                    ));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn match_rules_keep_array_indices_stable_until_all_writes_are_known() {
+        let rules = [
+            field_rule("rows.0", vec![Stage::Omit]),
+            field_rule("rows.1.ssn", vec![Stage::Redact { condition: None }]),
+        ];
+        let mut root = json!({"rows": [{}, {"ssn":"private"}, {"ssn":"public"}]});
+        let outcome = evaluate_match_field_rules(
+            &rules,
+            &mut root,
+            &AttributeBag::new(),
+            &plugins(),
+            DispatchPhase::Pre,
+            FieldSide::Result,
+        )
+        .await;
+        assert_eq!(outcome.deny, None);
+        assert_eq!(
+            root,
+            json!({"rows": [{"ssn":"[REDACTED]"}, {"ssn":"public"}]})
+        );
+    }
 
     struct OmissionRecorder {
         calls: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
