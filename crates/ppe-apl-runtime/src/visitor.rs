@@ -1898,6 +1898,7 @@ fn install_handler(
     // these fields again once it has the key.
     let policy_view = capabilities.clone();
     capabilities.extend(["read_agent", "read_subject", "read_workload"].map(str::to_owned));
+    let policy_view = (policy_view != capabilities).then_some(policy_view);
 
     let plugin_config = PluginConfig {
         name: format!(

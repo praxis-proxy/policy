@@ -277,9 +277,9 @@ impl AplRouteHandler {
     }
 
     /// Limit the identity fields that policy and plugins see to what `view` may
-    /// read. The session key still covers all of them.
-    pub(crate) fn with_policy_view(mut self, view: HashSet<String>) -> Self {
-        self.policy_view = Some(view);
+    /// read. The session key still covers all of them. `None` hides nothing.
+    pub(crate) fn with_policy_view(mut self, view: Option<HashSet<String>>) -> Self {
+        self.policy_view = view;
         self
     }
 
@@ -675,7 +675,7 @@ impl AplRouteHandler {
         // the same plan, sharing the request's Extensions so the handler
         // reads the same identity. Routes with no elicitation steps have
         // an empty `elicitation_entries` map; an accidental `Effect::Elicit`
-        // then returns `NotFound`, handled by the step's `on_error`.
+        // then denies, whatever the step's `on_error` says.
         let tool = message
             .and_then(|msg| msg.get_tool_calls().first().map(|call| call.name.clone()))
             .unwrap_or_else(|| self.route.route_key.clone());
