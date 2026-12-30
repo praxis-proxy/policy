@@ -863,9 +863,10 @@ fn redis_client_outage_reason(error: &redis::RedisError) -> Option<&'static str>
     // Limitador includes redirections and missing Unix sockets in its transient flag.
     match error.kind() {
         ErrorKind::Server(ServerErrorKind::BusyLoading) => Some("store_loading"),
-        ErrorKind::Server(ServerErrorKind::ClusterDown | ServerErrorKind::TryAgain) => {
-            Some("transient_store")
-        },
+        ErrorKind::Server(
+            ServerErrorKind::ClusterDown | ServerErrorKind::MasterDown | ServerErrorKind::TryAgain,
+        )
+        | ErrorKind::ClusterConnectionNotFound => Some("transient_store"),
         ErrorKind::Io => {
             let source = std::error::Error::source(error)?;
             // redis-rs exposes its shared error wrapper as the source.
@@ -883,7 +884,9 @@ fn redis_io_outage_reason(kind: std::io::ErrorKind) -> Option<&'static str> {
     use std::io::ErrorKind;
 
     match kind {
-        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => Some("store_unreachable"),
+        ErrorKind::HostUnreachable | ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable => {
+            Some("store_unreachable")
+        },
         ErrorKind::BrokenPipe
         | ErrorKind::ConnectionAborted
         | ErrorKind::ConnectionRefused

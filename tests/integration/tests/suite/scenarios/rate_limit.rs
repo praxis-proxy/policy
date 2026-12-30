@@ -308,7 +308,7 @@ fn assert_exceeded(out: &Outcome, stage: Stage) {
 #[cfg(feature = "experimental-ratelimit-redis")]
 pub(super) mod redis_counters {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use limitador::storage::StorageErr;
@@ -327,7 +327,7 @@ pub(super) mod redis_counters {
         HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_PRE_IDENTITY,
     };
     use redis::aio::{ConnectionLike, ConnectionManager};
-    use redis::{Cmd, Pipeline, RedisError, RedisFuture, Value};
+    use redis::{Cmd, ErrorKind, Pipeline, RedisError, RedisFuture, Value};
 
     pub(crate) async fn shares_counters_across_engines_and_policy_reload(url: String) {
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -529,11 +529,21 @@ routes:
             .expect("live Valkey provider");
         let provider = Arc::new(FailFirstAcquire {
             connection,
-            should_fail: AtomicBool::new(true),
+            failed_acquisitions: AtomicUsize::new(0),
         });
-        let engine = load_engine(&yaml, provider).await;
+        let engine = load_engine(&yaml, provider.clone()).await;
 
+        assert_eq!(
+            provider.failed_acquisitions.load(Ordering::Relaxed),
+            0,
+            "policy setup did not consume the injected failure"
+        );
         let first = token_hook(&engine, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert_eq!(
+            provider.failed_acquisitions.load(Ordering::Relaxed),
+            1,
+            "the first input check reached the failing store"
+        );
         assert!(
             first.continue_processing,
             "the transient error admits the input"
@@ -642,6 +652,16 @@ routes:
             (&b"-ASK 1 127.0.0.1:6380\r\n"[..], "allow", false),
             (&b"-CLUSTERDOWN The cluster is down\r\n"[..], "allow", true),
             (
+                &b"-MASTERDOWN Primary is unavailable\r\n"[..],
+                "allow",
+                true,
+            ),
+            (
+                &b"-MASTERDOWN Primary is unavailable\r\n"[..],
+                "deny",
+                false,
+            ),
+            (
                 &b"-TRYAGAIN A temporary cluster failure\r\n"[..],
                 "allow",
                 true,
@@ -677,9 +697,41 @@ routes:
     }
 
     #[tokio::test]
+    async fn an_unavailable_redis_cluster_connection_follows_the_store_failure_policy() {
+        for (mode, expected) in [
+            ("allow", (true, None)),
+            (
+                "deny",
+                (
+                    false,
+                    Some(("ratelimit.check_failed".to_owned(), Some(503))),
+                ),
+            ),
+        ] {
+            let provider = Arc::new(RedisErrorReply {
+                commands: AtomicUsize::new(0),
+                error: (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+            });
+            let engine = load_engine(&outage_policy(mode, "redis-guard"), provider.clone()).await;
+
+            assert_eq!(
+                check(&engine).await,
+                expected,
+                "cluster outage in {mode} mode"
+            );
+            assert_eq!(
+                provider.commands.load(Ordering::Relaxed),
+                1,
+                "the counter check reached the cluster client"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_unreachable_redis_host_follows_the_store_failure_policy() {
         use std::io::ErrorKind::{
-            ConnectionRefused, HostUnreachable, NetworkUnreachable, NotFound, PermissionDenied,
+            ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable, NotFound,
+            PermissionDenied,
         };
 
         let denied = || {
@@ -690,8 +742,10 @@ routes:
         };
         for (kind, mode, expected) in [
             (HostUnreachable, "allow", (true, None)),
+            (NetworkDown, "allow", (true, None)),
             (NetworkUnreachable, "allow", (true, None)),
             (HostUnreachable, "deny", denied()),
+            (NetworkDown, "deny", denied()),
             (NetworkUnreachable, "deny", denied()),
             (ConnectionRefused, "allow", (true, None)),
             (NotFound, "allow", denied()),
@@ -837,13 +891,17 @@ global:
 
     struct FailFirstAcquire {
         connection: ConnectionManager,
-        should_fail: AtomicBool,
+        failed_acquisitions: AtomicUsize,
     }
 
     #[async_trait::async_trait]
     impl AsyncRedisConnectionProvider for FailFirstAcquire {
         async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
-            if self.should_fail.swap(false, Ordering::Relaxed) {
+            if self
+                .failed_acquisitions
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
                 return Err(StorageErr::with_source(
                     "unavailable",
                     std::io::Error::from(std::io::ErrorKind::ConnectionRefused),

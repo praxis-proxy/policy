@@ -2294,11 +2294,9 @@ async fn fail_open_still_denies_withheld_grants_and_non_transient_store_errors()
     let instance = factory.create(&config).expect("Redis policy loads");
     let handler = instance.handlers[0].1.as_ref();
 
-    let ext = Extensions::default().with_invocation_deadline(std::time::Duration::ZERO);
-    assert_eq!(
-        direct_violation(handler, ext).await.proto_error_code,
-        Some(503)
-    );
+    let withheld = direct_violation(handler, Extensions::default()).await;
+    assert_eq!(withheld.code, CODE_CHECK_FAILED);
+    assert_eq!(withheld.proto_error_code, Some(503));
     assert_eq!(provider.acquisitions.load(Ordering::Relaxed), 0);
 
     let ext = Extensions {
