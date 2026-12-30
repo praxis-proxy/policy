@@ -12,16 +12,15 @@
 //! - `filter.rs`: `PolicyFilter::new` (builtins, host factories, transport,
 //!   load, initialize, `parse_config` for the assertions contract),
 //!   `identity_gate` (`on_request`), `on_request_body`,
-//!   `extensions_from_identity`, `attach_http_attributes`,
+//!   `extensions_from_identity`, `stamp_operator_context`,
 //!   `attach_delegated_tokens`, `on_response`, `on_response_body`.
+//! - `routed_credential.rs`: applying the bound credential to forwarded headers.
 //! - `assertions.rs`: `GovernedNames` and the govern-then-diff application of
 //!   rendered headers, in both directions.
 //! - `json_rpc.rs`: the tool-call content parts and both body rewrites.
 //! - `common_message_format.rs`: `tools/call` to the tool hooks.
 //! - `error.rs`: what a deny carries (code, reason, `proto_error_code`,
 //!   `details`). The driver returns those fields, not the wire envelope.
-//! - `dispatch.rs`: the runtime bound on the synchronous response-body
-//!   hook, which this driver does not reproduce (see "Not mirrored").
 //!
 //! The sequence, per call:
 //!
@@ -46,20 +45,9 @@
 //!
 //! # Not mirrored
 //!
-//! - The praxis commit above calls neither rate-limit hook. This driver calls
-//!   each once per call, when a plugin is registered on it, as the host
-//!   contract requires, and threads one context table through every hook of
-//!   the call so the engine can tell the pre-identity stage ran.
-//! - Praxis supplies no HTTP extension to `cmf.tool_post_invoke`. This driver
-//!   carries the pre-invoke view, including `secret_headers`, as required by
-//!   `docs/content/reference/assertions.md`. Both hosts rebuild the `http.response`
-//!   view from inbound headers plus response headers and status.
-//! - Praxis bounds the synchronous CMF response-body hook on `dispatch.rs`'s
-//!   two-worker runtime by `max(2 * plugin_timeout, 1s)`. This driver awaits
-//!   it directly. Both hosts await `http.response` directly.
-//!
-//! - The praxis commit above binds no routed credential. This driver does, as
-//!   `docs/content/guides/host-integration-guide.md` requires of a host.
+//! - The driver carries the pre-invoke HTTP view into the post hook, including
+//!   secret headers. Praxis reconstructs extensions from its request view and
+//!   stored identity. Both hosts await the response hooks directly.
 //!
 //! # Host-owned behavior not reproduced
 //!
@@ -76,8 +64,7 @@
 //!   the request's route agree before a credential is bound;
 //! - comma-joining duplicate header lines, and header name and value
 //!   validity on the wire;
-//! - policy validation for `result:` field rules on `prompt:` and
-//!   `resource:` routes. Praxis rejects these rules; this driver accepts them.
+//! - prompt and resource hooks and their field rules.
 //!
 //! [`PRAXIS_COMMIT`]: PRAXIS_COMMIT
 //! [`MIRRORED`]: MIRRORED
@@ -130,16 +117,16 @@ use crate::upstream::{Upstream, UpstreamRequest};
 /// The praxis commit used to verify the files in [`MIRRORED`].
 ///
 /// [`MIRRORED`]: MIRRORED
-pub const PRAXIS_COMMIT: &str = "dccc6b735cce2de30c00fdf4992e0d27422cd8b5";
+pub const PRAXIS_COMMIT: &str = "363a651ba7c8bd08823fad93353f3561547f3dca";
 
 /// The praxis files this driver mirrors, relative to the praxis root.
 pub const MIRRORED: [&str; 6] = [
     "crates/filter/src/builtins/http/security/policy/filter.rs",
     "crates/filter/src/builtins/http/security/policy/assertions.rs",
+    "crates/filter/src/builtins/http/security/policy/routed_credential.rs",
     "crates/filter/src/builtins/http/security/policy/json_rpc.rs",
     "crates/filter/src/builtins/http/security/policy/common_message_format.rs",
     "crates/filter/src/builtins/http/security/policy/error.rs",
-    "crates/filter/src/builtins/http/security/policy/dispatch.rs",
 ];
 
 /// `kind:` of the header probe a fixture may declare.
@@ -524,24 +511,33 @@ fn response_content(body: &Value, tool: &str, call_id: &str) -> Option<MessagePa
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let texts: Vec<&str> = result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
     let content = if let Some(structured) = result.get("structuredContent") {
         structured.clone()
     } else {
-        let texts: Vec<&str> = result
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect();
         match texts.as_slice() {
             [] => Value::Null,
             [single] => serde_json::from_str(single).unwrap_or_else(|_| json!({ "text": single })),
             many => json!({ "text": many.join("\n") }),
         }
     };
-    Some(mcp::tool_result(call_id, tool, content, is_error))
+    let mut payload = mcp::tool_result(call_id, tool, content, is_error);
+    if result.get("structuredContent").is_some() {
+        payload
+            .message
+            .content
+            .extend(texts.into_iter().map(|text| ContentPart::Text {
+                text: text.to_owned(),
+            }));
+    }
+    Some(payload)
 }
 
 /// `reserialize_json_rpc_response_body` for `tools/call`.
@@ -569,6 +565,9 @@ fn rewrite_response(mut body: Value, message: &Message) -> Value {
 
 /// Extract a policy rewrite from a pipeline result, if any.
 fn modified_message(result: &PipelineResult) -> Option<&Message> {
+    if !result.payload_modified {
+        return None;
+    }
     result
         .modified_payload
         .as_ref()
@@ -1320,6 +1319,25 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn structured_results_expose_text_without_triggering_a_rewrite() {
+        let reply = json!({"result": {
+            "structuredContent": {"ok": true},
+            "content": [{"type":"text","text":"first"}, {"type":"text","text":"second"}]
+        }});
+        let payload = response_content(&reply, "lookup", "1").expect("structured tool result");
+        assert!(matches!(payload.message.content.as_slice(),
+            [ContentPart::ToolResult {content}, ContentPart::Text {text: first}, ContentPart::Text {text: second}]
+            if content.content == json!({"ok":true}) && first == "first" && second == "second"));
+        let result = PipelineResult::allowed_with(
+            Box::new(payload),
+            Extensions::default(),
+            PluginContextTable::default(),
+        );
+        assert!(modified_message(&result).is_none());
+        assert!(modified_message(&result.with_payload_modified(true)).is_some());
+    }
 
     fn attach_value(header: &str, prefix: &str, secret: &str) -> Vec<(String, String)> {
         let mut raw = RawCredentialsExtension::default();
