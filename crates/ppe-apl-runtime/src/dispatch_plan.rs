@@ -657,7 +657,7 @@ pub(crate) fn collect_elicit_plugin_names(route: &CompiledRoute) -> Vec<String> 
 pub(crate) fn collect_fetch_plugin_names(route: &CompiledRoute) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for name in route.fetch_names() {
+    for name in route.all_fetch_names() {
         if seen.insert(name.clone()) {
             out.push(name);
         }

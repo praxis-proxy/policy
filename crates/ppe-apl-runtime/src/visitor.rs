@@ -2167,7 +2167,7 @@ fn validate_metadata_fetch_sources(
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Result<(), VisitorError> {
-    let mut names = route.fetch_names();
+    let mut names = route.all_fetch_names();
     names.sort_unstable();
     names.dedup();
 
@@ -2482,6 +2482,37 @@ mod tests {
             },
             source: "test".to_owned(),
         }
+    }
+
+    #[test]
+    fn a_match_fetch_cannot_supply_a_route_assertion() {
+        let assertions: AssertionsConfig = serde_yaml::from_str(
+            "request:\n  headers:\n    - name: x-plan\n      from: metadata.hr.plan",
+        )
+        .expect("valid metadata assertion");
+        let part = super::compile_policy_block_value(
+            "route",
+            &yaml("match:\n  - kind: tool_call\n    authorization:\n      pre_invocation: [fetch(hr)]"),
+        )
+        .expect("valid match fetch");
+        let check = |route: &CompiledRoute| {
+            super::validate_assertion_fetch_reachability("route", &[&assertions], route)
+        };
+        let error = check(&part).expect_err("a message may have no tool call");
+        assert!(error.to_string().contains("fetch(hr)"), "{error}");
+        assert_eq!(
+            crate::dispatch_plan::collect_fetch_plugin_names(&part),
+            ["hr"]
+        );
+
+        let mut route = super::compile_policy_block_value(
+            "route",
+            &yaml("authorization:\n  pre_invocation: [fetch(hr)]"),
+        )
+        .expect("valid route fetch");
+        check(&route).expect("a route fetch supplies the assertion");
+        route.apply_layer(part);
+        assert_eq!(route.duplicate_fetch_name().as_deref(), Some("hr"));
     }
 
     #[test]
