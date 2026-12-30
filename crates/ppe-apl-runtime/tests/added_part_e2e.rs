@@ -222,6 +222,80 @@ async fn a_rule_after_an_edit_of_the_text_cannot_read_an_added_part() {
     }
 }
 
+/// The plugin can also put the part in the place of what stood in for it, such as
+/// a tool result for the text that it parsed.
+#[tokio::test]
+async fn a_rule_reads_a_part_that_replaces_what_stood_in_for_it() {
+    let mut cases: Vec<_> = CASES
+        .iter()
+        .map(|&(route, hook, field, part)| (route, hook, field, text(SECRET), part))
+        .collect();
+    let call: fn(&str) -> ContentPart = |id| tool_call(id, "1");
+    cases.push(("tool", CASES[0].1, "args.id", prompt_request(SECRET), call));
+    cases.push((
+        "prompt",
+        CASES[2].1,
+        "args.id",
+        call(SECRET),
+        prompt_request,
+    ));
+    for (route, hook, field, before, part) in cases {
+        let run = |steps: &[&str]| {
+            let steps = steps
+                .iter()
+                .map(|step| step.replace("FIELD", field))
+                .collect();
+            let plugins = [("replace", edit(move |parts| *parts = vec![part(SECRET)]))];
+            let before = vec![before.clone()];
+            Box::pin(async move { run_plugins(route, hook, steps, before, &plugins).await })
+        };
+        for (stage, left) in [("redact", "[REDACTED]"), ("len(..11)", SECRET)] {
+            let rule = format!("FIELD | {stage}");
+            let left = Ok(json!([part(left)]));
+            assert_eq!(
+                run(&["run(replace)", &rule]).await,
+                left,
+                "{hook} {before:?}"
+            );
+        }
+        assert!(
+            run(&["run(replace)", "FIELD | len(..5)"]).await.is_err(),
+            "{hook}"
+        );
+        // Without a rule after it, nothing has to read the part.
+        assert_eq!(
+            run(&["run(replace)"]).await,
+            Ok(json!([part(SECRET)])),
+            "{hook}"
+        );
+    }
+}
+
+/// What a rule edited or hid is not given up for the part that replaces it.
+#[tokio::test]
+async fn a_part_cannot_replace_what_a_rule_has_edited() {
+    let call = tool_call(SECRET, "1");
+    let plugins = [("replace", edit(move |parts| *parts = vec![call.clone()]))];
+    for (before, first) in [
+        (text(SECRET), "args.** | redact"),
+        (prompt_request(SECRET), "args.id | redact"),
+        (prompt_request(SECRET), "args.id | omit"),
+    ] {
+        for next in [None, Some("args.id | redact"), Some("args.zz | str")] {
+            let steps = [Some(first), Some("run(replace)"), next];
+            let steps = steps.into_iter().flatten().map(str::to_owned).collect();
+            let hook = "cmf.tool_pre_invoke";
+            let before = vec![before.clone()];
+            let left = Box::pin(run_plugins("tool", hook, steps, before, &plugins)).await;
+            let reason = left.expect_err(first);
+            assert!(
+                reason.contains("no longer in the message"),
+                "{first}: {reason}"
+            );
+        }
+    }
+}
+
 /// A tool route reads a prompt request only for want of a tool call.
 #[tokio::test]
 async fn an_added_part_of_the_preferred_kind_is_read_instead() {

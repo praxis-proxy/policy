@@ -801,25 +801,29 @@ where
             let payload = self.payload.lock().await;
             let identity = self.identity(phase);
             let read = |identity| fields_for_identity(&*payload, phase, self.projection, identity);
-            // This also denies if what the rules read is gone.
-            let fields = read(identity).map_err(denial)?;
-            match added_part(&*payload, phase, self.projection, identity) {
-                None => fields,
-                Some(_) if added == AddedPart::Later => {
-                    // For the next rule, if there is one.
-                    self.fields_changed(phase).store(true, Ordering::Release);
-                    fields
-                },
-                Some((part, error)) => {
+            let part = added_part(&*payload, phase, self.projection, identity);
+            // An edit in what the rules read so far would be lost.
+            let edited = added == AddedPart::Refuse || !writes.is_empty();
+            match part {
+                Some((part, error)) if added == AddedPart::Read && !edited => {
                     let fields = read(&part).map_err(denial)?;
-                    // An edit in what the rules read so far would be lost.
-                    let edited = added == AddedPart::Refuse || !writes.is_empty();
                     let mut slots = self.added(phase).iter();
                     let slot = slots.find(|slot| slot.get().is_none());
-                    if edited || slot.is_none_or(|slot| slot.set(part).is_err()) {
+                    if slot.is_none_or(|slot| slot.set(part).is_err()) {
                         return Err(denial(error));
                     }
                     fields
+                },
+                Some((_, error)) if added != AddedPart::Later => {
+                    read(identity).map_err(denial)?;
+                    return Err(denial(error));
+                },
+                part => {
+                    // An added part is for the next rule, if there is one.
+                    self.fields_changed(phase)
+                        .store(part.is_some(), Ordering::Release);
+                    // This also denies if what the rules read is gone.
+                    read(identity).map_err(denial)?
                 },
             }
         };

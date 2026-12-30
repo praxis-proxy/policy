@@ -832,7 +832,8 @@ read, the edit went to the new part. PPE now finds the part again by its
 another one has the same ID and name, the request is denied. The code is
 `policy.envelope_replaced`, or the rule's own code if a plugin stage of the rule made
 the edit. A plugin that renames the tool counts as removing the part. The same goes
-for a rule that read the text of a message, if a plugin edit leaves no text part.
+for a rule that read the text of a message, if a plugin edit leaves no text part and
+adds no part that the rules read instead.
 
 ### A plugin does not bring back what its rule has hidden
 
@@ -881,7 +882,7 @@ if the plugin writes a new `id` instead, that one is masked.
   the rules after it read that part, as if it had come with the message. Before, they
   went on reading the text of the message, and the new part left unchecked. The same goes
   for a tool call added next to a prompt request on a `tool:` route, and the reverse on a
-  `prompt:` route.
+  `prompt:` route. The plugin can also remove the text or the other part.
 - Those rules no longer read the text or the other part, which then leaves as it is. So
   `"**": redact`, which redacted the text, now denies, as it does for any message with
   such a part. Name a field instead, such as `"**.id": redact`.
