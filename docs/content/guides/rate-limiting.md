@@ -342,8 +342,8 @@ unregistered after the configuration loads. Reload the configuration.
 Registering the plugin again is enough only for steps without `config:`, and only
 with the `mode:` and `on_error:` that the configuration declares: a weaker one, which
 could let a request over the limit, gives the same denial. So does a limiter that the
-host turned off, or that an error turned off under `on_error: disable`, until the
-configuration is reloaded. One declared with `mode: disabled` is skipped. For
+host turned off, or that an error turned off under `on_error: disable`, until it is
+registered again or the configuration is reloaded. One declared with `mode: disabled` is skipped. For
 `ratelimit.check_failed`, inspect the operator log for the failed rule or
 expression. The client-facing reason
 does not contain binding, attribute, capability, limit, or namespace names.

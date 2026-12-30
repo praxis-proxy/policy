@@ -177,6 +177,11 @@ JSON flattener as `custom.*` and `args.*`:
 
 Client claims are the same shape under `client.claim.<name>`.
 
+A claim whose own name has a dot reads the same as a nested one. If a token holds both
+`{"a.b": 1}` and `{"a": {"b": 2}}`, `claim.a.b` is one of the two, and PPE does not
+report it. Do not base a rule on such a name if the issuer lets callers choose the
+names of claims.
+
 That is enough for every predicate the language can ask: `claim.tenant ==
 "acme"`, `claim.realm_access.roles contains "admin"`. What it cannot do is
 treat the whole map as one value (`exists(subject.claims)` meaning "any

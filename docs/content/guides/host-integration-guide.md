@@ -166,7 +166,8 @@ the route and PDP have decided requires separate routing and authorization.
 Array fields use indexes. Plugins must retain element order when editing
 array leaves. A write is refused if its parent structure or array length no
 longer matches the recorded state. These checks do not detect same-length
-reordering. Use one chain, such as `run(plugin) | omit`,
+reordering, after which a value that an earlier rule had hidden can leave in plain text
+at its new position. Use one chain, such as `run(plugin) | omit`,
 when a plugin must inspect an element before removal. The rules of a block run
 in the order that they are written. A later field plugin addressing that array
 is refused while its payload still has the old indexes.

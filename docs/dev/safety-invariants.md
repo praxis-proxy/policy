@@ -160,7 +160,7 @@ dispatch mode:
 
 | Hook | `dispatch: policy` | `dispatch: hooks` |
 | --- | --- | --- |
-| `ratelimit.pre_identity` | runs the request's `rate_limits:` list; a limiter deny is returned unchanged; a step whose override instance is missing denies `ratelimit.unavailable` (503) | `rate_limits:` fails the load; a plugin on the hook runs by its own `conditions:` |
+| `ratelimit.pre_identity` | runs the request's `rate_limits:` list; a limiter deny is returned unchanged; a step whose override instance is missing, or whose limiter is turned off after the load, denies `ratelimit.unavailable` (503) | `rate_limits:` fails the load; a plugin on the hook runs by its own `conditions:` |
 | `ratelimit.post_identity` | the same, for the route the request matched | the same as pre-identity |
 
 `ratelimit/limitador` refuses `on_error` other than `fail` and `mode` other

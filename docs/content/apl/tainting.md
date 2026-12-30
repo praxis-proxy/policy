@@ -81,7 +81,8 @@ Each limit must be at least 1, the per-subject limit must not exceed
 smaller. Reloading config into the same engine keeps the stored labels while
 the block stays `kind: memory`; adding or removing the block switches to
 another store and carries no labels over. A host that builds a new engine per
-reload starts with an empty store each time.
+reload starts with an empty store each time, unless it gives all of them the same
+`MemorySessionStoreFactory`.
 
 The memory store fails closed. It never evicts a live session to make room,
 since that would drop its taint: when either cap is reached, a request that

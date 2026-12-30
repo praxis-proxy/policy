@@ -204,6 +204,8 @@ pub trait AnyHookHandler: Send + Sync {
     fn hook_type_name(&self) -> &'static str;
 
     /// This handler for downcasting, when its type lets a host inspect it.
+    /// `None` says that the host cannot know what the handler does, not that it
+    /// does nothing.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }

@@ -446,6 +446,25 @@ For a host embedding the engine rather than only writing configuration.
 | `HookHandler<CmfHook>` for an HTTP hook | `HookHandler<HttpHook>` |
 | `HookFamily::for_entity -> HookFamily` | `-> Option<HookFamily>` |
 | `Subject::claims: HashMap<String, String>` | `HashMap<String, Value>` |
+| `RouteYaml::args`, `RouteYaml::result` as maps | lists of pairs, in the order written |
+| `RoutePayload { .. }` | its constructors |
+| `extract_args`, `extract_result`, `BagBuilder::with_args`, `::with_result` | also return `FlattenError` |
+| `DispatchCache::get_or_build` with `&CompiledRoute` | `&Arc<CompiledRoute>` |
+| `PluginError::Config` for a load that met another change | `PluginError::Conflict`, which can be retried |
+
+### An invoker of your own must report what plugins wrote
+
+`PluginInvoker` has two new methods without a default, `take_plugin_edits` and
+`field_after_plugins`. PPE hides a value again if a plugin writes over it, and for that it
+has to know what plugins wrote. An invoker that wraps another one forwards both calls. One
+whose plugins never change the message returns `Ok(None)` and
+`FieldAfterPlugins::Unknown`.
+
+### A decision cache of your own needs the notes of the bag
+
+Two attribute bags can hold the same values and still get different answers, for example
+if one request sent a header under two spellings. If your host caches decisions, add
+`AttributeBag::notes` to the key.
 
 ### The generic-HTTP hooks moved families
 
@@ -651,6 +670,14 @@ The same goes for the `delegation_update` of a delegator. It must hold the reque
 whole chain plus the new hops, or PPE drops it and logs a warning. A delegator needs
 `read_delegation` to see that chain.
 
+### A plugin's constraint on the backends only narrows
+
+What a plugin with `write_candidate_constraint` wrote replaced the constraint that was
+there, and so did `restrict` with what a plugin had written. Both now narrow it. If a
+`custom` value contradicts the one already there, a `restrict` denies with
+`policy.restrict_conflict`, and a plugin's value leaves a constraint that no backend
+meets.
+
 ### A reload does not keep data or labels from the last document
 
 A document without `attribute_files` kept the `data.*` tree of the one before it, and
@@ -785,6 +812,8 @@ because PPE does not know what it reads. A `when:` condition for a decision poin
 denies too. Before, the policy saw one of the two values at random.
 
 A rate limit that counts by such a header denies with `ratelimit.missing_attribute`.
+If `X-Policy-Elicitation-Id` comes under two spellings, a step that needs an approval
+denies with `elicitation.invalid`.
 
 A host that merges headers whose names differ only in case, as HTTP allows, is not
 affected.
@@ -808,7 +837,8 @@ The rules of an `args:` or `result:` block ran in a random order, which could di
 between two loads of one configuration. They now run in the order that they are written,
 those of outer layers such as `global` first. The order matters if a plugin in one rule
 changes what another rule reads. Put the rules that hide or check a field after the
-plugins that can write it.
+plugins that can write it. If the plugin is in a rule of a route and the other rule in
+`global`, name the field again in the route, after the plugin.
 
 ### `omit` on a whole text or number denies
 
@@ -832,8 +862,7 @@ read, the edit went to the new part. PPE now finds the part again by its
 another one has the same ID and name, the request is denied. The code is
 `policy.envelope_replaced`, or the rule's own code if a plugin stage of the rule made
 the edit. A plugin that renames the tool counts as removing the part. The same goes
-for a rule that read the text of a message, if a plugin edit leaves no text part and
-adds no part that the rules read instead.
+for a rule that read the text of a message, if a plugin edit leaves no text part.
 
 ### A plugin does not bring back what its rule has hidden
 
@@ -888,7 +917,9 @@ if the plugin writes a new `id` instead, that one is masked.
   such a part. Name a field instead, such as `"**.id": redact`.
 - If a rule had already changed or hidden a value in the text or the other part when the
   plugin added the new one, the next rule denies. This includes a rule that runs the
-  plugin as one of its stages. Put the plugin before the field rules.
+  plugin as one of its stages. If the plugin put the new part in the place of the old
+  one, the request denies even without a next rule. Put the plugin before the field
+  rules.
 - A rule that omits every field with `"**"` also omits what a plugin adds later. If the
   value was empty when the rule ran, a text or number that a plugin writes there becomes
   `[REDACTED]`. As with other hidden fields, the request denies if a plugin then removes
@@ -896,6 +927,9 @@ if the plugin writes a new `id` instead, that one is masked.
   deny if plugins write the value more than once.
 - After a rule omits an item of a list, a later rule that runs a plugin on the items of
   that list denies. Name the whole list in that rule, or run the plugin first.
+- PPE finds the items of a list by their position. If a plugin changes the order of a
+  list and keeps its length, a value that an earlier rule had hidden can leave in plain
+  text at its new position. Put the rules that hide list items after such a plugin.
 
 Conditions still read the request as it came.
 
@@ -903,7 +937,9 @@ Conditions still read the request as it came.
 
 The reason of such a denial held the value that was refused, such as
 ``value `x` not in enum ["a"]``. It now says `value not in enum ["a"]`, and
-`value outside [...]` for a range. Change log filters that match the old text.
+`value outside [...]` for a range. A comparison that PPE cannot answer now denies with
+`comparison on ... failed`, where it said `order comparison on ... failed`. Change log
+filters that match the old text.
 
 ### A plugin that cannot authenticate fails the load
 
@@ -944,7 +980,8 @@ plugin is registered again.
 
 A limiter can be turned off by the host, or by an error if it has `on_error: disable`.
 PPE skipped such a limiter, so requests went on without a limit. They are now denied
-with `ratelimit.unavailable` until the configuration is reloaded. This concerns limiters
+with `ratelimit.unavailable` until the configuration is reloaded or, for a step without
+its own `config:`, the limiter is registered again. This concerns limiters
 of your own, because the one that comes with PPE needs `on_error: fail`. If requests
 should go on while a limiter fails, use `on_error: ignore`. To turn one off on purpose,
 take it out of `rate_limits:` or declare it with `mode: disabled`.
@@ -973,7 +1010,9 @@ PPE now reads the `expires_at` field of an HTTP directory's answer. A key is den
 `auth.key_expired` once that time has passed. If the field is present but not an RFC 3339
 time, such as `null` or a number, every key is denied with `auth.directory_unavailable`.
 If your directory names the field differently, set `expires_at_field`. If it checks the
-expiry itself, set `expiry: directory`, and PPE does not read the field.
+expiry itself, set `expiry: directory`, and PPE does not read the field. Otherwise PPE
+takes the field out of the answer, so a `record_map` or a rule that uses it as a claim
+finds nothing.
 
 ### A plugin in a `global` `parallel:` block may not change the request
 

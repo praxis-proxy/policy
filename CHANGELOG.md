@@ -36,8 +36,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   retried. These cases were `PluginError::Config`.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **`expires_at_field` of the API-key HTTP directory** names the field that
-  holds a key's expiry, `expires_at` by default.
+  holds a key's expiry, `expires_at` by default. PPE takes that field out of the
+  answer, so it is no longer among the caller's claims.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`AttributeBag::notes`** returns what a bag records beside its values, such as a
+  header sent under two spellings. A host with its own decision cache has to make it
+  part of the key. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
 ### Changed
 
@@ -55,14 +59,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   sent under two spellings, a path on its own whose value is not a Boolean,
   `contains`, `in` and `not in` on a list that cannot be searched, a comparison
   that rounding may decide, and a value between `[` and `]` that cannot be
-  looked up exactly. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+  looked up exactly. A denied comparison now says `comparison on`, not
+  `order comparison on`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a header under two spellings denies the steps that may read it.** A
+  decision point such as OPA, CEL or Cedar is not asked, and the request gets
+  `pdp.ambiguous_attribute`. An approval step denies with `elicitation.invalid` if
+  the request sends `X-Policy-Elicitation-Id` twice.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a dotted field name beneath a list of objects is refused** with
+  `args.ambiguous_key` or `result.ambiguous_key`, because it reads the same as a
+  nested field. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: `contains`, `in` and `not in` find numbers and Booleans**, and
   count `5.0` in a list as `5`. A policy that uses `contains` with a fraction no
   longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: the attribute keys of a payload have a limit.** If those of `args` or
   `result` take more than 16 MiB together, the call or response is denied with
   `args.keys_too_long` or `result.keys_too_long`. A field rule denies if the
-  paths of the fields that it finds take more than 64 MiB.
+  paths of the fields that the rules find take more than 64 MiB together.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: approval plugins need `mode: sequential`.** The other modes can
   drop the answer. An approval plugin that an error has turned off, whose copy for
@@ -75,7 +88,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: a rate limiter that is turned off denies.** After a host turned one off,
   or an error did under `on_error: disable`, it was skipped, and requests went on without
-  a limit. They now get `ratelimit.unavailable` until the configuration is reloaded. One
+  a limit. They now get `ratelimit.unavailable` until it is registered again or the
+  configuration is reloaded. One
   declared with `mode: disabled` is still skipped.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
@@ -93,6 +107,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   text, number or Boolean denies, and one on all fields of a resource or prompt
   result fails the load. Denials by `enum` or a range no longer show the refused
   value. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a field edit denies if its tool call, result or other part is gone**,
+  or if another part has the same ID and name. The code is
+  `policy.envelope_replaced`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: `do:` without `when:`, and `when:` without `do:`, fail the load** in a
   policy step. They were read as a rule on an attribute of that name, which never
   fired. ([#496](https://github.com/praxis-proxy/policy/pull/496))
@@ -113,7 +130,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   call, result, resource or prompt and a plugin adds one, the rules after the plugin
   read it. They went on reading the text of the message, which they now leave as it is.
   If a rule before the plugin had already changed or hidden a value there, a rule after
-  it denies. The same goes for a tool call added next to a prompt request on a `tool:`
+  it denies, and so does the request if the plugin replaced what the rule had read. The same goes for a tool call added next to a prompt request on a `tool:`
   route, and the reverse on a `prompt:` route.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **The rules of an `args:` or `result:` block run in the order that they are
@@ -138,7 +155,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`, and `extract_args`,
   `extract_result`, `BagBuilder::with_args` and `BagBuilder::with_result` return
   `FlattenError`. `initialize` and
-  `reload_secrets` fail when a config visitor calls them during its load.
+  `reload_secrets` fail when a config visitor calls them during its load, and
+  `config_generation` still returns the number from before the load.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
 ### Fixed
@@ -156,7 +174,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Plugins stay within their capabilities.** `write_candidate_constraint` only
   narrows the backends that are allowed. A new hop is needed to change who acts
-  in a delegation, and it has to follow from the actor before. `restrict`
+  in a delegation, and it has to follow from the actor before. A
+  `delegation_update` without the request's whole chain is dropped. `restrict`
   narrows a constraint that is already there.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A denial or lost answer is not taken for an allow.**

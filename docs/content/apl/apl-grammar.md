@@ -203,8 +203,8 @@ Each key repeats the names of all objects around its field, so many fields deep 
 objects with long names make many long keys. If all keys of `args` together take more
 than 16 MiB, the route denies the call with `args.keys_too_long`. For `result`, it denies
 the response with `result.keys_too_long`. A field rule also reaches
-fields inside lists. If the paths of the fields that it finds would take more than
-64 MiB, or if there are more than 100,000, the rule denies.
+fields inside lists. A rule that finds more than 100,000 fields denies, and so does one
+whose paths would bring those of all rules of the call or response to more than 64 MiB.
 
 A field rule under `args:` or `result:`, and a field op in a `do:` body,
 resolve their path through nested objects, so `user.ssn` does not find
@@ -263,6 +263,11 @@ string `"9007199254740993.0"`. That also holds for `==` and `!=` when two
 numbers may be the same but for rounding, so `args.id == 9007199254740993` denies for
 `9007199254740993.0`. JSON numbers with a
 decimal point or an exponent are rounded before PPE sees them.
+
+`<`, `<=`, `>` and `>=` deny in more cases. If one side is text or has a decimal point
+or an exponent, a 64-bit integer beyond 2^53 on either side denies, even if the answer
+is clear. So `args.amount > 10000` denies for the string `"9007199254740993"`, but not
+for the number.
 
 `contains` searches a list of plain values. Numbers and Booleans in it are
 compared as text, so `args.ids contains "5"` and `args.ids contains 5` both hold for
