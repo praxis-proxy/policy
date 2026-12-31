@@ -68,6 +68,21 @@ async fn live_valkey_shares_reported_token_usage_across_engines() {
 #[cfg(feature = "experimental-ratelimit-redis")]
 #[tokio::test]
 #[ignore = "needs VALKEY_TEST_URL"]
+async fn live_valkey_shares_weighted_token_usage_across_engines() {
+    let Some(url) = live::valkey("shared weighted token counters") else {
+        return;
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        super::rate_limit::redis_counters::shares_weighted_token_usage_across_engines(url),
+    )
+    .await
+    .expect("the reports must complete within the counter window");
+}
+
+#[cfg(feature = "experimental-ratelimit-redis")]
+#[tokio::test]
+#[ignore = "needs VALKEY_TEST_URL"]
 async fn live_valkey_keeps_request_and_token_counters_apart() {
     let Some(url) = live::valkey("request and token counters") else {
         return;

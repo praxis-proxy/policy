@@ -4,7 +4,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
-use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,9 +30,10 @@ use tokio::sync::Mutex;
 #[cfg(feature = "experimental-ratelimit-redis")]
 use super::config::OnStoreError;
 use super::config::{
-    Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, Storage,
+    Accounting, DEFAULT_COUNTER_CAPACITY, Mode, RateLimitConfig, Stage, Storage, TokenAccounting,
     is_caller_controlled, is_identity_derived, is_llm_input_derived, is_response_derived,
 };
+use super::weights::reconcile_token_usage;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -727,28 +727,26 @@ impl HookHandler<CmfHook> for CheckHandler {
 /// already run and a denial would not undo its cost.
 pub(super) struct ReportHandler {
     core: Arc<RateLimit>,
-    missing_usage_charge: NonZeroU32,
+    accounting: TokenAccounting,
 }
 
 impl ReportHandler {
-    pub(super) const fn new(core: Arc<RateLimit>, missing_usage_charge: NonZeroU32) -> Self {
-        Self {
-            core,
-            missing_usage_charge,
-        }
+    pub(super) const fn new(core: Arc<RateLimit>, accounting: TokenAccounting) -> Self {
+        Self { core, accounting }
     }
 
     /// The tokens to charge: the completion's total, or the configured
     /// fallback when usage is absent or zero.
     fn delta(&self, extensions: &Extensions) -> u64 {
-        let reported = extensions
-            .completion
-            .as_ref()
-            .and_then(|completion| completion.tokens.as_ref())
-            .map(|tokens| u64::from(tokens.total_tokens))
-            .filter(|total| *total > 0);
+        let reported = reconcile_token_usage(
+            extensions
+                .completion
+                .as_ref()
+                .and_then(|completion| completion.tokens.as_ref()),
+            self.accounting.weights,
+        );
         reported.unwrap_or_else(|| {
-            let charge = u64::from(self.missing_usage_charge.get());
+            let charge = u64::from(self.accounting.missing_usage_charge.get());
             if let Some(suppressed) = self.core.missing_usage_log.admit() {
                 tracing::warn!(
                     plugin = %self.core.config.name,

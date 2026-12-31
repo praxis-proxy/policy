@@ -2593,12 +2593,29 @@ async fn token_report_for(
     tokens: Option<u32>,
     table: Option<PluginContextTable>,
 ) -> TokenStep {
-    let mut extensions = llm_request(subject, model);
-    extensions.completion = Some(Arc::new(CompletionExtension {
-        tokens: tokens.map(|total| TokenUsage {
-            total_tokens: total,
+    token_report_usage_for(
+        manager,
+        subject,
+        model,
+        tokens.map(|total_tokens| TokenUsage {
+            total_tokens,
             ..Default::default()
         }),
+        table,
+    )
+    .await
+}
+
+async fn token_report_usage_for(
+    manager: &PolicyEngine,
+    subject: &str,
+    model: &str,
+    tokens: Option<TokenUsage>,
+    table: Option<PluginContextTable>,
+) -> TokenStep {
+    let mut extensions = llm_request(subject, model);
+    extensions.completion = Some(Arc::new(CompletionExtension {
+        tokens,
         ..Default::default()
     }));
     token_dispatch(manager, HOOK_RATELIMIT_LLM_OUTPUT, extensions, table).await
@@ -2715,6 +2732,74 @@ async fn the_report_charges_the_actual_total_tokens() {
     assert!(
         token_check(&manager, "bob", None).await.allowed,
         "another subject has its own counter"
+    );
+}
+
+#[tokio::test]
+async fn weighted_output_tokens_exhaust_a_budget_faster() {
+    let policy = TOKEN_POLICY.replace(
+        "missing_usage_charge: 10",
+        "missing_usage_charge: 10\n      token_weights:\n        output: \"2\"",
+    );
+    let manager = engine_with(&policy).await;
+    let check = token_check(&manager, "alice", None).await;
+    assert!(check.allowed, "an empty budget admits the request");
+
+    let report = token_report_usage_for(
+        &manager,
+        "alice",
+        "gpt-4o",
+        Some(TokenUsage {
+            input_tokens: 20,
+            output_tokens: 40,
+            total_tokens: 60,
+            ..Default::default()
+        }),
+        Some(check.table),
+    )
+    .await;
+    assert!(
+        report.allowed,
+        "the already generated response is always allowed"
+    );
+    assert!(
+        !token_check(&manager, "alice", None).await.allowed,
+        "20 input plus 40 output at weight two charges 100 budget units, not 60"
+    );
+}
+
+#[test]
+fn token_weight_config_accepts_integer_and_quoted_decimal_values() {
+    let policy = TOKEN_POLICY.replace(
+        "missing_usage_charge: 10",
+        "missing_usage_charge: 10\n      token_weights:\n        input: 1\n        output: \"1.5\"",
+    );
+    let manager = Arc::new(PolicyEngine::default());
+    manager.register_factory(KIND, Box::new(RateLimitFactory));
+    manager
+        .load_config_yaml(&policy)
+        .expect("integer and quoted decimal token weights load exactly");
+
+    let float_policy = TOKEN_POLICY.replace(
+        "missing_usage_charge: 10",
+        "missing_usage_charge: 10\n      token_weights:\n        output: 1.5",
+    );
+    assert!(
+        load_error(&float_policy).contains("must be quoted"),
+        "an unquoted decimal must explain how to preserve its exact value"
+    );
+}
+
+#[test]
+fn token_weight_config_rejects_a_charge_outside_limitadors_counter_range() {
+    let policy = TOKEN_POLICY.replace(
+        "missing_usage_charge: 10",
+        "missing_usage_charge: 10\n      token_weights:\n        output: \"18446744073709551615\"",
+    );
+    let error = load_error(&policy);
+    assert!(
+        error.contains("token_weights") && error.contains("signed 64-bit"),
+        "a weight that can produce an unsupported counter delta must fail policy loading: {error}"
     );
 }
 
