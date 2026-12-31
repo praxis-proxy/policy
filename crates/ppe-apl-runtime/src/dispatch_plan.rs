@@ -50,11 +50,14 @@ use praxis_policy_core::plugin::OnError;
 use praxis_policy_core::registry::HookEntry;
 
 use praxis_policy_apl_core::constraint::{RestrictSpec, StringSetSpec};
+use praxis_policy_apl_core::match_entry::MatchEntry;
 use praxis_policy_apl_core::parser::parse_predicate;
 use praxis_policy_apl_core::pipeline::{FieldRule, Stage};
 use praxis_policy_apl_core::plugin_decl::{EffectivePlugin, PluginRegistry};
 use praxis_policy_apl_core::rules::{CompiledRoute, Condition, Effect, Expression};
 use praxis_policy_apl_core::step::PdpResolver;
+
+use crate::route_handler::Phase;
 
 /// Per-plugin pre-resolved entries for one route. Stores ALL hook
 /// entries the plugin registered (keyed by hook name) so the
@@ -657,12 +660,29 @@ pub(crate) fn collect_elicit_plugin_names(route: &CompiledRoute) -> Vec<String> 
 pub(crate) fn collect_fetch_plugin_names(route: &CompiledRoute) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for name in route.fetch_names() {
+    for name in route.all_fetch_names() {
         if seen.insert(name.clone()) {
             out.push(name);
         }
     }
     out
+}
+
+/// All authorization lists, retaining the selector that determines PDP input.
+pub(crate) fn authorization_phases(
+    route: &CompiledRoute,
+) -> impl Iterator<Item = (Option<&MatchEntry>, Phase, &[Effect])> {
+    [
+        (None, Phase::Pre, route.pre_invocation.as_slice()),
+        (None, Phase::Post, route.post_invocation.as_slice()),
+    ]
+    .into_iter()
+    .chain(route.matches.iter().flat_map(|entry| {
+        [
+            (Some(entry), Phase::Pre, entry.pre_invocation.as_slice()),
+            (Some(entry), Phase::Post, entry.post_invocation.as_slice()),
+        ]
+    }))
 }
 
 /// Return whether a route half reads acquired metadata.
@@ -697,13 +717,16 @@ pub(crate) fn route_uses_metadata(
 /// documents are not statically inspectable here.
 pub(crate) fn metadata_read_paths(route: &CompiledRoute) -> Vec<String> {
     let mut paths = HashSet::new();
-    walk_effects(&route.pre_invocation, &mut |effect| {
-        collect_effect_metadata_paths(effect, &mut paths);
-    });
-    walk_effects(&route.post_invocation, &mut |effect| {
-        collect_effect_metadata_paths(effect, &mut paths);
-    });
-    for field in route.args.iter().chain(&route.result) {
+    for (_, _, effects) in authorization_phases(route) {
+        walk_effects(effects, &mut |effect| {
+            collect_effect_metadata_paths(effect, &mut paths);
+        });
+    }
+    let match_fields = route
+        .matches
+        .iter()
+        .flat_map(|entry| entry.args.iter().chain(&entry.result));
+    for field in route.args.iter().chain(&route.result).chain(match_fields) {
         collect_stage_metadata_paths(&field.pipeline.stages, &mut paths);
     }
     let mut paths: Vec<_> = paths.into_iter().collect();

@@ -2167,7 +2167,7 @@ fn validate_metadata_fetch_sources(
     registry: &PluginRegistry,
     engine: &PolicyEngine,
 ) -> Result<(), VisitorError> {
-    let mut names = route.fetch_names();
+    let mut names = route.all_fetch_names();
     names.sort_unstable();
     names.dedup();
 
@@ -2485,6 +2485,37 @@ mod tests {
     }
 
     #[test]
+    fn a_match_fetch_cannot_supply_a_route_assertion() {
+        let assertions: AssertionsConfig = serde_yaml::from_str(
+            "request:\n  headers:\n    - name: x-plan\n      from: metadata.hr.plan",
+        )
+        .expect("valid metadata assertion");
+        let part = super::compile_policy_block_value(
+            "route",
+            &yaml("match:\n  - kind: tool_call\n    authorization:\n      pre_invocation: [fetch(hr)]"),
+        )
+        .expect("valid match fetch");
+        let check = |route: &CompiledRoute| {
+            super::validate_assertion_fetch_reachability("route", &[&assertions], route)
+        };
+        let error = check(&part).expect_err("a message may have no tool call");
+        assert!(error.to_string().contains("fetch(hr)"), "{error}");
+        assert_eq!(
+            crate::dispatch_plan::collect_fetch_plugin_names(&part),
+            ["hr"]
+        );
+
+        let mut route = super::compile_policy_block_value(
+            "route",
+            &yaml("authorization:\n  pre_invocation: [fetch(hr)]"),
+        )
+        .expect("valid route fetch");
+        check(&route).expect("a route fetch supplies the assertion");
+        route.apply_layer(part);
+        assert_eq!(route.duplicate_fetch_name().as_deref(), Some("hr"));
+    }
+
+    #[test]
     fn projected_metadata_is_checked_against_effective_assertion_sources() {
         let plugin_config = yaml("response:\n  projection: [/active]\n");
         let hooks = Vec::new();
@@ -2518,6 +2549,48 @@ mod tests {
             assert!(
                 error.to_string().contains("metadata.account_status.plan"),
                 "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn match_reads_outside_the_metadata_projection_are_rejected_at_load() {
+        let config = yaml("response: {projection: [/active]}");
+        let plugin = EffectivePlugin {
+            name: "hr",
+            kind: "metadata/http",
+            hooks: &[],
+            capabilities: CapsView::Global(&[]),
+            config: Some(&config),
+            on_error: None,
+        };
+        let check = |rule: &str| {
+            let block = yaml(&format!(
+                "
+match:
+  - kind: text
+    authorization:
+      pre_invocation: [fetch(hr)]
+  - kind: text
+    {rule}
+"
+            ));
+            let route = super::compile_policy_block_value("route", &block).expect("valid match");
+            validate_metadata_projection_reads("route", &route, &[], "hr", &plugin)
+        };
+
+        check("authorization: {pre_invocation: [require(metadata.hr.active)]}")
+            .expect("the projection covers active");
+        for rule in [
+            "authorization: {pre_invocation: [require(metadata.hr.plan)]}",
+            "authorization: {post_invocation: [require(metadata.hr.plan)]}",
+            "args: {text: redact(metadata.hr.plan)}",
+            "result: {text: redact(metadata.hr.plan)}",
+        ] {
+            let error = check(rule).expect_err("the projection omits plan");
+            assert!(
+                error.to_string().contains("metadata.hr.plan"),
+                "{rule}: {error}"
             );
         }
     }

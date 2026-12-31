@@ -44,15 +44,17 @@ use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 
 use praxis_policy_apl_core::pipeline::TaintScope;
+use praxis_policy_apl_core::plugin_decl::PluginRegistry;
+use praxis_policy_apl_core::rules::{Phase as RulePhase, PhaseSet};
 use praxis_policy_apl_core::test_util::compile_test_policy;
 use praxis_policy_apl_core::{
     AttributeBag, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall, PdpDecision,
-    PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
+    PdpDialect, PdpError, PdpResolver, RoutePayload, compile_policy_block_value, evaluate_route,
 };
 
 use praxis_policy_apl_runtime::{
-    AplOptions, CmfPluginInvoker, DispatchCache, MemorySessionStore, SessionStore,
-    SessionStoreError, register_apl,
+    AplOptions, AplRouteHandler, CmfPluginInvoker, DispatchCache, HookFamily, MemorySessionStore,
+    Phase, SessionStore, SessionStoreError, register_apl,
 };
 
 // Build Extensions carrying a client/upstream session id (tier-0) AND an
@@ -703,6 +705,50 @@ fn set_tool_meta(ext: &mut Extensions, tool: &str) {
     meta.entity_type = Some("tool".to_owned());
     meta.entity_name = Some(tool.to_owned());
     ext.meta = Some(Arc::new(meta));
+}
+
+#[tokio::test]
+async fn pre_handler_refuses_a_compiled_match_but_allows_an_ordinary_route() {
+    let hook = "cmf.tool_pre_invoke";
+    let mut expected = PhaseSet::new();
+    expected.insert(RulePhase::Args);
+    for (yaml, allowed) in [
+        ("match:\n  - kind: text\n    args: {text: redact}", false),
+        ("args: {text: str}", true),
+    ] {
+        let block = serde_yaml::from_str(yaml).expect("valid policy block");
+        let route = compile_policy_block_value("example", &block).expect("compile policy");
+        assert_eq!(route.declared_phases(), expected, "only args for {yaml}");
+        let engine = Arc::new(PolicyEngine::default());
+        let config = PluginConfig::default();
+        let handler = AplRouteHandler::new(
+            config.clone(),
+            Arc::new(route),
+            Phase::Pre,
+            HookFamily::Cmf,
+            Arc::new(PluginRegistry::default()),
+            Arc::new(DispatchCache::new()),
+            Arc::new(MemorySessionStore::new()),
+            Arc::downgrade(&engine),
+        );
+        engine.annotate_route("tool", "example", None, hook, Arc::new(handler), config);
+        let mut ext = Extensions::default();
+        set_tool_meta(&mut ext, "example");
+        let (result, _) = engine
+            .invoke_named::<CmfHook>(hook, cmf_payload(), ext, None)
+            .await;
+        assert_eq!(result.continue_processing, allowed, "{yaml}");
+        if allowed {
+            assert!(result.violation.is_none(), "ordinary route must allow");
+        } else {
+            let violation = result.violation.expect("match must fail closed");
+            assert_eq!(violation.code, "example.match[0]");
+            assert_eq!(
+                violation.reason,
+                "a match entry is not evaluated on this path"
+            );
+        }
+    }
 }
 
 async fn tagger_manager_with_store(store: Arc<dyn SessionStore>) -> Arc<PolicyEngine> {
