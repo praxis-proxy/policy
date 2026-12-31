@@ -453,6 +453,75 @@ routes:
         );
     }
 
+    pub(crate) async fn shares_weighted_token_usage_across_engines(url: String) {
+        let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
+        let yaml = format!(
+            "plugins:
+  - name: tokens
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [check_persistent_ratelimit]
+    config:
+      namespace: '{namespace}'
+      storage: redis
+      unit: tokens
+      missing_usage_charge: 1
+      token_weights:
+        output: \"2\"
+      limits: [{{max: 99, seconds: 600}}]
+routes:
+  - llm: '*'
+    rate_limits: [tokens]"
+        );
+        let client = redis::Client::open(url).expect("valid test endpoint");
+        let a = load_engine(
+            &yaml,
+            Arc::new(client.get_connection_manager().await.expect("provider A")),
+        )
+        .await;
+        let b = load_engine(
+            &yaml,
+            Arc::new(client.get_connection_manager().await.expect("provider B")),
+        )
+        .await;
+
+        let first = token_hook(&a, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        assert!(
+            first.continue_processing,
+            "the fresh budget admits the first input"
+        );
+        let report = token_usage_hook(
+            &a,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            Some(first.context_table),
+            Some(TokenUsage {
+                input_tokens: 20,
+                output_tokens: 40,
+                total_tokens: 60,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            report.continue_processing,
+            "reporting a 100-unit weighted charge allows the completed response"
+        );
+
+        let denied = token_hook(&b, HOOK_RATELIMIT_LLM_INPUT, None, None).await;
+        let violation = denied
+            .violation
+            .expect("engine B observes the weighted charge through Redis");
+        assert_eq!(
+            violation.code, "ratelimit.exceeded",
+            "20 input tokens plus 40 output tokens at weight two exceed the 99-unit budget"
+        );
+        assert_eq!(
+            violation.proto_error_code,
+            Some(429),
+            "weighted token budget exhaustion returns HTTP 429"
+        );
+    }
+
     pub(crate) async fn keeps_request_and_token_counters_apart(url: String) {
         let namespace = praxis_policy_test_utils::live::valkey_test_prefix();
         let yaml = format!(
@@ -935,18 +1004,33 @@ global:
         table: Option<PluginContextTable>,
         total: Option<u32>,
     ) -> PipelineResult {
+        token_usage_hook(
+            engine,
+            hook,
+            table,
+            total.map(|total_tokens| TokenUsage {
+                total_tokens,
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    async fn token_usage_hook(
+        engine: &PolicyEngine,
+        hook: &str,
+        table: Option<PluginContextTable>,
+        tokens: Option<TokenUsage>,
+    ) -> PipelineResult {
         let extensions = Extensions {
             meta: Some(Arc::new(MetaExtension {
                 entity_type: Some(ENTITY_LLM.to_owned()),
                 entity_name: Some("test-model".to_owned()),
                 ..Default::default()
             })),
-            completion: total.map(|total_tokens| {
+            completion: tokens.map(|tokens| {
                 Arc::new(CompletionExtension {
-                    tokens: Some(TokenUsage {
-                        total_tokens,
-                        ..Default::default()
-                    }),
+                    tokens: Some(tokens),
                     ..Default::default()
                 })
             }),

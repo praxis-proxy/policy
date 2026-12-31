@@ -17,6 +17,8 @@ use praxis_policy_core::ratelimit_hook::{
 };
 use serde::Deserialize;
 
+use super::weights::TokenWeights;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
@@ -168,8 +170,15 @@ pub(super) enum AccountingUnit {
 pub(super) enum Accounting {
     /// One request.
     Requests,
-    /// The completion's `total_tokens`, or this many when none is reported.
-    Tokens(NonZeroU32),
+    /// The completion's reconciled token cost, or this many when usage is absent.
+    Tokens(TokenAccounting),
+}
+
+/// Token accounting settings resolved when the policy loads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TokenAccounting {
+    pub(super) missing_usage_charge: NonZeroU32,
+    pub(super) weights: Option<TokenWeights>,
 }
 
 /// Where the plugin dispatches, validated against `unit:`.
@@ -252,6 +261,8 @@ pub(super) struct RateLimitConfig {
     pub namespace: String,
     #[serde(default)]
     pub on_store_error: OnStoreError,
+    #[serde(default)]
+    pub token_weights: Option<TokenWeights>,
     #[serde(default)]
     pub unit: AccountingUnit,
     #[serde(default)]
@@ -352,14 +363,25 @@ impl RateLimitConfig {
     /// `unit: tokens` config needs the fallback, and a `unit: requests` config
     /// has no use for it.
     pub(super) fn accounting(&self) -> Result<Accounting, String> {
-        match (self.unit, self.missing_usage_charge) {
-            (AccountingUnit::Tokens, Some(charge)) => Ok(Accounting::Tokens(charge)),
-            (AccountingUnit::Tokens, None) => {
+        match (self.unit, self.missing_usage_charge, self.token_weights) {
+            (AccountingUnit::Tokens, Some(charge), weights) => {
+                if let Some(weights) = weights {
+                    weights.validate()?;
+                }
+                Ok(Accounting::Tokens(TokenAccounting {
+                    missing_usage_charge: charge,
+                    weights,
+                }))
+            },
+            (AccountingUnit::Tokens, None, _) => {
                 Err("`missing_usage_charge` is required when `unit: tokens`".to_owned())
             },
-            (AccountingUnit::Requests, None) => Ok(Accounting::Requests),
-            (AccountingUnit::Requests, Some(_)) => {
+            (AccountingUnit::Requests, None, None) => Ok(Accounting::Requests),
+            (AccountingUnit::Requests, Some(_), _) => {
                 Err("`missing_usage_charge` requires `unit: tokens`".to_owned())
+            },
+            (AccountingUnit::Requests, None, Some(_)) => {
+                Err("`token_weights` requires `unit: tokens`".to_owned())
             },
         }
     }
@@ -783,15 +805,26 @@ mod tests {
             }),
         ] {
             let config: RateLimitConfig = serde_json::from_value(raw)?;
-            let expected = match config.unit {
-                AccountingUnit::Requests => Accounting::Requests,
-                AccountingUnit::Tokens => Accounting::Tokens(NonZeroU32::MIN),
-            };
-            assert_eq!(
-                config.accounting(),
-                Ok(expected),
-                "a requests config has no fallback and a tokens config carries its own"
+            let accounting = config.accounting();
+            assert!(
+                matches!(
+                    (config.unit, &accounting),
+                    (AccountingUnit::Requests, Ok(Accounting::Requests))
+                        | (AccountingUnit::Tokens, Ok(Accounting::Tokens(_)))
+                ),
+                "valid configuration must select matching accounting: {accounting:?}"
             );
+            if let Ok(Accounting::Tokens(accounting)) = accounting {
+                assert_eq!(
+                    accounting.missing_usage_charge,
+                    NonZeroU32::MIN,
+                    "token accounting retains the configured missing-usage charge"
+                );
+                assert_eq!(
+                    accounting.weights, None,
+                    "token accounting has no weights until token_weights is configured"
+                );
+            }
         }
         Ok(())
     }
@@ -816,6 +849,15 @@ mod tests {
                     "limits": [{"max": 1, "seconds": 1}],
                 }),
                 "`missing_usage_charge` requires `unit: tokens`",
+            ),
+            (
+                "requests with token weights",
+                serde_json::json!({
+                    "namespace": "n",
+                    "token_weights": {"output": "2"},
+                    "limits": [{"max": 1, "seconds": 1}],
+                }),
+                "`token_weights` requires `unit: tokens`",
             ),
         ] {
             let config: RateLimitConfig = serde_json::from_value(raw)?;

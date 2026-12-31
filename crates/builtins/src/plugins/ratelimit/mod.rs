@@ -32,6 +32,7 @@
 mod config;
 mod factory;
 mod handler;
+mod weights;
 
 pub use factory::{KIND, RateLimitFactory};
 pub use handler::{

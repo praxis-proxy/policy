@@ -182,6 +182,11 @@ plugins:
       namespace: llm-tokens
       unit: tokens
       missing_usage_charge: 100
+      token_weights:
+        input: 1
+        output: "2"
+        cached_input: "0.5"
+        reasoning: "1.5"
       bindings:
         subject_id: subject.id
       limits:
@@ -198,9 +203,37 @@ routes:
 required with `unit: tokens` and rejected with `unit: requests`. It must be an
 integer from 1 through 4,294,967,295 (`u32::MAX`), matching the range of reported
 token counts; a larger value fails configuration loading. This bound prevents a
-few large fallback reports from wrapping Limitador's in-memory counter. When
-`CompletionExtension.tokens` is absent or `total_tokens` is zero, the report
-charges the fallback and logs a warning once per interval.
+few large fallback reports from wrapping Limitador's in-memory counter. Without
+`token_weights`, an absent report or a zero `total_tokens` report charges the
+fallback and logs a warning once per interval.
+
+`token_weights` is optional and only valid with `unit: tokens`. Without it,
+token accounting preserves the M2 behavior and charges `total_tokens`. With it,
+the report separates cached input from input and, when the host marks reasoning
+as nested, separates reasoning from output before applying the weights. This
+avoids charging an overlapping provider count twice. `cached_input` inherits the
+input weight when omitted, and `reasoning` inherits the output weight; omitted
+root weights default to `1`.
+
+Weights accept integers or quoted base-10 decimal strings with at most nine
+fractional digits. Quote decimals such as `"0.5"` so their exact value is
+preserved; unquoted YAML floats are rejected. The final weighted sum rounds up
+once to a whole budget unit. A valid usage report can therefore cost `0`, for
+example when cached input has weight `0`. With `token_weights`, a present
+all-zero report is also valid zero-cost usage; `missing_usage_charge` applies
+only when the usage report is absent. Without `token_weights`, the legacy
+zero-`total_tokens` fallback remains unchanged.
+
+Weights must also be small enough that every possible `TokenUsage` report fits
+in Limitador's signed 64-bit counter range. The policy is rejected at load time
+otherwise, so an already-generated response is never left uncharged because
+Redis cannot store its calculated delta.
+
+When a weighted report has only `total_tokens`, Limitador charges that total at
+the highest effective weight because its type breakdown is unknown. If a total
+is larger than the classified parts, the unclassified remainder uses the input
+weight. This preserves the all-ones total and matches the existing token-quota
+accounting convention.
 
 `ratelimit.llm_input` and `ratelimit.llm_output` together are valid on `llm:` routes, `global`, `global.defaults.llm`, or any group joined by an `llm:` route. They are rejected on `tool:`, `resource:`, `prompt:`, `http:`, and `global.defaults.http`. Existing `unit: requests` configurations need no change.
 
@@ -208,8 +241,9 @@ charges the fallback and logs a warning once per interval.
 
 | Situation | Host dispatches `llm_output` | Counter outcome |
 | --- | --- | --- |
-| Normal completion with `total_tokens` | yes | charge `total_tokens` |
-| Completion without usage or zero | yes | charge `missing_usage_charge`, warn |
+| Normal completion with `total_tokens` | yes | charge `total_tokens`, or the reconciled weighted cost when configured |
+| Completion without a usage report | yes | charge `missing_usage_charge`, warn |
+| Completion with all-zero usage | yes | weighted mode charges `0`; legacy mode uses its zero-total fallback |
 | Response policy denies after generation | yes | charge usage |
 | Stream or cancel after response start | yes, if response phase reached | charge usage |
 | Upstream failure before generation | no | unchanged |

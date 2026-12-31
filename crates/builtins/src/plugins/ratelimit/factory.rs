@@ -115,7 +115,7 @@ fn create_instance(
                 HOOK_RATELIMIT_LLM_INPUT,
                 Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&core))),
             )],
-            (Stage::Llm, Accounting::Tokens(charge)) => {
+            (Stage::Llm, Accounting::Tokens(accounting)) => {
                 vec![
                     (
                         HOOK_RATELIMIT_LLM_INPUT,
@@ -126,7 +126,7 @@ fn create_instance(
                     (
                         HOOK_RATELIMIT_LLM_OUTPUT,
                         Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
-                            ReportHandler::new(Arc::clone(&core), charge),
+                            ReportHandler::new(Arc::clone(&core), accounting),
                         ))),
                     ),
                 ]
