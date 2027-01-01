@@ -163,7 +163,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `policy.envelope_replaced` under both dispatch modes and in mode `transform`,
   as it already was when a field rule read the part. So is a message that lost
   the part or holds a copy of it. Plugins may still change arguments and content,
-  reorder parts and add others. The hooks of a model are not checked.
+  reorder parts and add others. The hooks of a model are not checked. A tool call
+  that takes the place of a prompt request on a tool's hook, or the reverse, must
+  have its ID and name, and a namespace that is the prompt's server; field rules
+  after the plugin deny one that names another.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,

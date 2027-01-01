@@ -324,6 +324,44 @@ async fn an_added_part_of_the_preferred_kind_is_read_instead() {
     );
 }
 
+/// A tool call read in the place of a prompt request must name what it named.
+#[tokio::test]
+async fn a_part_read_in_the_place_of_another_names_the_same() {
+    let hook = "cmf.tool_pre_invoke";
+    let renamed = |call: &str| {
+        let mut part = tool_call(SECRET, call);
+        if let ContentPart::ToolCall { content } = &mut part {
+            content.name = "other".to_owned();
+        }
+        part
+    };
+    let steps = || vec!["run(replace)".to_owned(), "args.id | redact".to_owned()];
+    for (label, part) in [
+        ("another name", renamed("1")),
+        ("another ID", tool_call(SECRET, "2")),
+    ] {
+        for replaces in [true, false] {
+            let part = part.clone();
+            let plugins = [(
+                "replace",
+                edit(move |parts| {
+                    if replaces {
+                        parts.clear();
+                    }
+                    parts.push(part.clone());
+                }),
+            )];
+            let before = vec![prompt_request("a")];
+            let left = Box::pin(run_plugins("tool", hook, steps(), before, &plugins)).await;
+            let reason = left.expect_err(label);
+            assert!(
+                reason.contains("does not name what the"),
+                "{label}, replaces {replaces}: {reason}"
+            );
+        }
+    }
+}
+
 /// The same for a prompt route, which prefers a prompt request.
 #[tokio::test]
 async fn an_added_prompt_request_is_read_instead_of_a_tool_call() {

@@ -154,14 +154,19 @@ pub(crate) fn payload_identities<P: PayloadFields>(payload: &P) -> [ResultIdenti
 }
 
 /// The part that the rules of `phase` read from now on, if a plugin added it to a
-/// message that had none of its kind. The error is for a caller that cannot
-/// change over to it.
+/// message that had none of its kind. The error beside it is for a caller that
+/// cannot change over to it.
+///
+/// # Errors
+///
+/// An added part that may not take the place of the one the rules read, because
+/// it names another.
 pub(crate) fn added_part<P: PayloadFields>(
     payload: &P,
     phase: DispatchPhase,
     projection: Projection,
     identity: &ResultIdentity,
-) -> Option<(ResultIdentity, EnvelopeReplaced)> {
+) -> Option<Result<(ResultIdentity, EnvelopeReplaced), EnvelopeReplaced>> {
     let message = &payload.as_any().downcast_ref::<MessagePayload>()?.message;
     let (now, preferred) = match (phase, projection) {
         (DispatchPhase::Pre, Projection::Resource) => (
@@ -189,9 +194,10 @@ pub(crate) fn added_part<P: PayloadFields>(
             ReplacedPart::ToolResult,
         ),
     };
-    let part = identity.gives_way_to(&now, preferred)?;
-    let error = EnvelopeError::Added;
-    Some((now, EnvelopeReplaced { part, error }))
+    Some(identity.gives_way_to(&now, preferred)?.map(|part| {
+        let error = EnvelopeError::Added;
+        (now, EnvelopeReplaced { part, error })
+    }))
 }
 
 /// Return the field associated with the route's selected part and expanded path.

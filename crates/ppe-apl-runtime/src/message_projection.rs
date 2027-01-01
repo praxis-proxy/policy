@@ -295,6 +295,11 @@ pub(crate) fn envelope_reason(replaced: EnvelopeReplaced, block: &str) -> String
             "a plugin added a `{part}` after the `{block}:` rules had edited or hidden \
              a value in another part of the message; put the plugin before the field rules"
         ),
+        EnvelopeError::NamesAnother => format!(
+            "a plugin added a `{part}` that the `{block}:` rules would read in the place of \
+             the part they read so far, but it does not name what the other part named; keep \
+             its ID, name, and namespace or server"
+        ),
         EnvelopeError::Ambiguous => format!(
             "the `{block}:` pipeline cannot identify a unique `{part}` because several \
              parts share its identity; emit one part per message or use unique identities"

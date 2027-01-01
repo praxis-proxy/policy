@@ -880,6 +880,13 @@ in another order and add parts. A plugin cannot send a call to another tool: the
 host names the tool, and the route follows. The hooks of a model, whose messages
 may hold several calls, are not checked.
 
+If the message had only a prompt request on the hook of a tool, a plugin may put
+a tool call in its place or next to it, and the reverse on the hook of a prompt.
+The new part must have the ID and the name of the one that stood in, and the
+namespace of the tool call must be the server of the prompt request. Both may be
+unset. Otherwise the request is denied, and so is a field rule that would read
+the new part.
+
 ### A plugin does not bring back what its rule has hidden
 
 In a rule such as `redact | run(scanner)`, the plugin reads the field from the
@@ -927,7 +934,9 @@ if the plugin writes a new `id` instead, that one is masked.
   the rules after it read that part, as if it had come with the message. Before, they
   went on reading the text of the message, and the new part left unchecked. The same goes
   for a tool call added next to a prompt request on a `tool:` route, and the reverse on a
-  `prompt:` route. The plugin can also remove the text or the other part.
+  `prompt:` route, if it has the ID and name of the prompt request, and its namespace is
+  the prompt's server. If it names another, the next rule denies. The plugin can also
+  remove the text or the other part.
 - Those rules no longer read the text or the other part, which then leaves as it is. So
   `"**": redact`, which redacted the text, now denies, as it does for any message with
   such a part. Name a field instead, such as `"**.id": redact`.

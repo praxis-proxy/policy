@@ -235,6 +235,46 @@ async fn a_part_that_stands_in_may_give_way_only_to_the_preferred_kind() {
 }
 
 #[tokio::test]
+async fn a_part_that_stands_in_gives_way_only_to_one_that_names_the_same() {
+    let mut failures = Vec::new();
+    let calls: &[Case] = &[
+        ("a call to another tool", |m| {
+            m.content[0] = call_for_prompt();
+            call_mut(m).name = "delete".to_owned();
+        }),
+        ("a call with another ID", |m| {
+            m.content[0] = call_for_prompt();
+            call_mut(m).tool_call_id = "tc_2".to_owned();
+        }),
+        ("a call in another namespace", |m| {
+            m.content[0] = call_for_prompt();
+            call_mut(m).namespace = None;
+        }),
+        ("a call to another tool next to it", |m| {
+            m.content.push(call_for_prompt());
+            call_mut(m).name = "delete".to_owned();
+        }),
+    ];
+    failures.extend(allowed(TOOL_PRE, vec![prompt_request()], calls).await);
+    let requests: &[Case] = &[
+        ("a request for another prompt", |m| {
+            m.content[0] = prompt_for_call();
+            prompt_request_mut(m).name = "other".to_owned();
+        }),
+        ("a request with another ID", |m| {
+            m.content[0] = prompt_for_call();
+            prompt_request_mut(m).prompt_request_id = "pr_2".to_owned();
+        }),
+        ("a request from another server", |m| {
+            m.content[0] = prompt_for_call();
+            prompt_request_mut(m).server_id = Some("other".to_owned());
+        }),
+    ];
+    failures.extend(allowed(PROMPT_PRE, vec![tool_call()], requests).await);
+    assert_all_denied(&failures);
+}
+
+#[tokio::test]
 async fn edits_that_keep_the_request_part_are_allowed() {
     let cases: &[(Hook, Vec<ContentPart>, Case)] = &[
         (
@@ -311,7 +351,14 @@ async fn edits_that_keep_the_request_part_are_allowed() {
             TOOL_PRE,
             vec![prompt_request()],
             ("a tool call for the request that stood in", |m| {
-                m.content[0] = tool_call();
+                m.content[0] = call_for_prompt();
+            }),
+        ),
+        (
+            PROMPT_PRE,
+            vec![tool_call()],
+            ("a prompt request for the call that stood in", |m| {
+                m.content[0] = prompt_for_call();
             }),
         ),
         (
@@ -526,6 +573,30 @@ fn tool_call() -> ContentPart {
             name: "echo".to_owned(),
             arguments: [("city".to_owned(), serde_json::json!("London"))].into(),
             namespace: Some("tools".to_owned()),
+        },
+    }
+}
+
+/// A tool call with the ID, name and server of [`prompt_request`].
+fn call_for_prompt() -> ContentPart {
+    ContentPart::ToolCall {
+        content: ToolCall {
+            tool_call_id: "pr_1".to_owned(),
+            name: "greet".to_owned(),
+            arguments: Default::default(),
+            namespace: Some("prompts".to_owned()),
+        },
+    }
+}
+
+/// A prompt request with the ID, name and namespace of [`tool_call`].
+fn prompt_for_call() -> ContentPart {
+    ContentPart::PromptRequest {
+        content: PromptRequest {
+            prompt_request_id: "tc_1".to_owned(),
+            name: "echo".to_owned(),
+            arguments: Default::default(),
+            server_id: Some("tools".to_owned()),
         },
     }
 }

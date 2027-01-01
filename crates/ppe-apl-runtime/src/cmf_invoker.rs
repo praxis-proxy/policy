@@ -824,7 +824,10 @@ where
             // An edit in what the rules read so far would be lost.
             let edited = added == AddedPart::Refuse || !writes.is_empty();
             match part {
-                Some((part, error)) if added == AddedPart::Read && !edited => {
+                Some(Err(names_another)) if added != AddedPart::Later => {
+                    return Err(denial(names_another));
+                },
+                Some(Ok((part, error))) if added == AddedPart::Read && !edited => {
                     let fields = read(&part).map_err(denial)?;
                     let mut slots = self.added(phase).iter();
                     let slot = slots.find(|slot| slot.get().is_none());
@@ -833,7 +836,7 @@ where
                     }
                     fields
                 },
-                Some((_, error)) if added != AddedPart::Later => {
+                Some(Ok((_, error))) if added != AddedPart::Later => {
                     read(identity).map_err(denial)?;
                     return Err(denial(error));
                 },

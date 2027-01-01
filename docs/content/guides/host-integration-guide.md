@@ -96,7 +96,9 @@ hooks of a tool, prompt or resource it denies with `policy.envelope_replaced`
 when plugins leave a message whose first call, prompt request or resource
 reference, or first result, is gone, of another kind, renamed or re-addressed,
 or copied. Plugins may change arguments and content, reorder parts and add
-others. The hooks of a model are not checked.
+others. The hooks of a model are not checked. A tool call that a plugin puts in
+the place of a prompt request on the hook of a tool, or the reverse, must have
+its ID and name, and the tool's namespace must be the prompt's server.
 
 ## Resource responses
 

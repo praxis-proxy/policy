@@ -86,6 +86,9 @@ pub enum EnvelopeError {
     /// A plugin added the part after a rule had edited or hidden a value in what
     /// stood in for it.
     Added,
+    /// A plugin put a part of the preferred kind where one of the fallback kind
+    /// stood in, with another ID, name, or namespace or server.
+    NamesAnother,
 }
 
 /// The selected part must remain unique before and after plugin execution.
@@ -141,14 +144,15 @@ impl ResultIdentity {
                 .ok_or_else(|| self.removed()),
             _ => self.index(msg).map(|_| ()),
         };
-        let given_way = || {
-            Self::select_for_hook(hook_name, msg).is_some_and(|(now, preferred)| {
-                !now.is_ambiguous() && self.gives_way_to(&now, preferred).is_some()
-            })
-        };
-        held.err()
-            .filter(|_| !given_way())
-            .map(changed_part_violation)
+        let now = Self::select_for_hook(hook_name, msg);
+        let given_way = now
+            .as_ref()
+            .and_then(|(now, preferred)| Some((now, self.gives_way_to(now, *preferred)?)));
+        match given_way {
+            Some((_, Err(names_another))) => Some(changed_part_violation(names_another)),
+            Some((now, Ok(_))) if !now.is_ambiguous() => None,
+            _ => held.err().map(changed_part_violation),
+        }
     }
 
     /// The part the rules of `hook_name` read in `msg`, and the kind they prefer.
@@ -239,18 +243,38 @@ impl ResultIdentity {
         self.ambiguous
     }
 
-    /// The kind of the part that is missing here and that `now` has, if `now`
-    /// is what the same rules would read in the message as it is now.
+    /// The kind of the part that takes the place of this one, if `now` is what
+    /// the same rules would read in the message as it is now.
     ///
-    /// Text gives way to any part, and a part of the fallback kind to one of the
-    /// `preferred` kind.
-    pub fn gives_way_to(&self, now: &Self, preferred: ReplacedPart) -> Option<ReplacedPart> {
-        let kind = now.key.as_ref()?.kind();
-        let gives_way = match &self.key {
-            Some(key) => kind == preferred && key.kind() != preferred,
-            None => self.text,
-        };
-        gives_way.then_some(kind)
+    /// Text gives way to any part. A part of the fallback kind gives way to one of
+    /// the `preferred` kind that has its ID and name, and the namespace of a tool
+    /// call for the server of a prompt request.
+    ///
+    /// # Errors
+    ///
+    /// A part of the `preferred` kind that names another, with
+    /// [`EnvelopeError::NamesAnother`].
+    pub fn gives_way_to(
+        &self,
+        now: &Self,
+        preferred: ReplacedPart,
+    ) -> Option<Result<ReplacedPart, EnvelopeReplaced>> {
+        let now = now.key.as_ref()?;
+        let kind = now.kind();
+        match &self.key {
+            Some(key) if kind == preferred && key.kind() != preferred => {
+                Some(if key.names_the_same(now) {
+                    Ok(kind)
+                } else {
+                    Err(EnvelopeReplaced {
+                        part: kind,
+                        error: EnvelopeError::NamesAnother,
+                    })
+                })
+            },
+            Some(_) => None,
+            None => self.text.then_some(Ok(kind)),
+        }
     }
 
     /// Whether the text of the message was read, for want of a part.
@@ -391,6 +415,38 @@ enum PartKey {
 }
 
 impl PartKey {
+    /// Whether a tool call and a prompt request have the same ID and name, and
+    /// the tool's namespace is the prompt's server.
+    fn names_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::PromptRequest {
+                    request_id,
+                    name,
+                    server_id: group,
+                },
+                Self::ToolCall {
+                    request_id: other_id,
+                    name: other_name,
+                    namespace: other_group,
+                },
+            )
+            | (
+                Self::ToolCall {
+                    request_id,
+                    name,
+                    namespace: group,
+                },
+                Self::PromptRequest {
+                    request_id: other_id,
+                    name: other_name,
+                    server_id: other_group,
+                },
+            ) => request_id == other_id && name == other_name && group == other_group,
+            _ => false,
+        }
+    }
+
     fn same_address(&self, part: &ContentPart) -> bool {
         match (self, part) {
             (Self::Resource { uri, .. }, ContentPart::Resource { content }) => content.uri == *uri,
@@ -503,6 +559,11 @@ impl PartKey {
 fn changed_part_violation(changed: EnvelopeReplaced) -> PluginViolation {
     let part = changed.part;
     let reason = match changed.error {
+        EnvelopeError::NamesAnother => format!(
+            "a plugin added a `{part}` that is read in the place of the part this request is \
+             about, but it does not name what the other part named; keep its ID, name, and \
+             namespace or server"
+        ),
         EnvelopeError::Ambiguous => format!(
             "a plugin changed the message so that the `{part}` this request is about can no \
              longer be told apart from another part; a plugin may add parts, but not copies of it"
@@ -649,10 +710,25 @@ mod tests {
 
         assert!(
             asked
-                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![call("1", "echo")]))
+                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![call("1", "greet")]))
                 .is_none(),
             "on a tool's hook a tool call takes the place of a prompt request"
         );
+        for other in [call("2", "greet"), call("1", "echo")] {
+            let violation = asked
+                .changed_in(
+                    HOOK_CMF_TOOL_PRE_INVOKE,
+                    &payload(vec![prompt("greet"), other]),
+                )
+                .expect("the call names another");
+            assert!(
+                violation
+                    .reason
+                    .contains("does not name what the other part named"),
+                "a call in its place keeps its ID and name: {}",
+                violation.reason
+            );
+        }
         assert!(
             asked
                 .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![prompt("other")]))
