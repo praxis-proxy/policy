@@ -238,7 +238,7 @@ impl AcquiredFacts {
         let _syntax: &serde_json::value::RawValue = serde_json::from_str(json)
             .map_err(|error| MetadataInstallError::InvalidJson(error.to_string()))?;
         validate_json_number_tokens(json)?;
-        let value = serde_json::from_str(json)
+        let value = crate::json::from_str(json)
             .map_err(|error| MetadataInstallError::InvalidJson(error.to_string()))?;
         let mut facts = Self::success(value, fetched_at, cache);
         facts.numbers_validated = true;

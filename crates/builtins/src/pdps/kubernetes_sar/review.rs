@@ -91,8 +91,8 @@ pub(crate) enum Verdict {
 /// A body that is not JSON or not a v1 `SubjectAccessReview`, has no `status`
 /// object, lacks a boolean `allowed`, or carries a non-boolean `denied`.
 pub(crate) fn read_verdict(body: &[u8]) -> Result<Verdict, String> {
-    let parsed: Value =
-        serde_json::from_slice(body).map_err(|e| format!("the review is not JSON: {e}"))?;
+    let parsed: Value = praxis_policy_core::json::from_slice(body)
+        .map_err(|e| format!("the review is not JSON: {e}"))?;
     if parsed.get("apiVersion").and_then(Value::as_str) != Some(API_VERSION)
         || parsed.get("kind").and_then(Value::as_str) != Some(KIND)
     {

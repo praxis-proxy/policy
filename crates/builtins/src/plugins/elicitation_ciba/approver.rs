@@ -888,7 +888,7 @@ fn decode_jwt_claim(token: &str, claim: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
         .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let json: serde_json::Value = praxis_policy_core::json::from_slice(&bytes).ok()?;
     json.get(claim)?.as_str().map(str::to_owned)
 }
 

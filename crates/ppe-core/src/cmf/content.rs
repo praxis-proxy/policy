@@ -23,7 +23,7 @@ pub struct ToolCall {
     /// Tool name.
     pub name: String,
     /// Arguments as a JSON-serializable map.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::object")]
     pub arguments: HashMap<String, serde_json::Value>,
     /// Optional namespace for namespaced tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,7 +38,7 @@ pub struct ToolResult {
     /// Name of the tool that was executed.
     pub tool_name: String,
     /// Result content (any JSON-serializable value).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::value")]
     pub content: serde_json::Value,
     /// Whether the result represents an error.
     #[serde(default)]
@@ -76,7 +76,11 @@ pub struct Resource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     /// Metadata (classification, retention, etc.).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "crate::json::object"
+    )]
     pub annotations: HashMap<String, serde_json::Value>,
     /// Version tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,7 +133,7 @@ pub struct PromptRequest {
     /// Prompt template name.
     pub name: String,
     /// Arguments to pass to the template.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::object")]
     pub arguments: HashMap<String, serde_json::Value>,
     /// Source server for multi-server scenarios.
     #[serde(default, skip_serializing_if = "Option::is_none")]

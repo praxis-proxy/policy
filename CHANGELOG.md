@@ -192,6 +192,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **JSON keeps the keys its sender wrote.** In a build where a crate turns on
+  the `raw_value` feature of `serde_json`, as `regorus` does for `opa`, an
+  object whose only key is `$serde_json::private::RawValue` was read as the
+  JSON text under that key. The arguments, results and annotations of messages,
+  the MCP metadata, fetched metadata, and the tokens and backend answers that
+  builtins read now keep it as an ordinary key. `praxis_policy_core::json`
+  reads JSON the same way for a host.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A configuration is published once, when it is complete.** Requests could
   meet a policy whose route handlers were not installed yet, and a failed load
   could leave parts behind.

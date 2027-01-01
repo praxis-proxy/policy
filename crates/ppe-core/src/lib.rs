@@ -105,6 +105,9 @@ pub mod http_retry;
 pub mod http_testing;
 /// The identity resolution hook and its payload.
 pub mod identity;
+/// JSON read as its sender wrote it, whatever features `serde_json` is built
+/// with.
+pub mod json;
 /// The plugins of one loaded configuration, for the routes it installed.
 pub mod loaded_plugins;
 /// Typed metadata-source hook and request/result contract.

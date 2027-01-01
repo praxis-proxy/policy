@@ -90,7 +90,7 @@ impl TokenReviewDirectory {
 
     /// Turn a review answer into an outcome.
     fn read_response(&self, body: &[u8], token: &str) -> Result<Option<KeyRecord>, DirectoryError> {
-        let mut parsed: Value = serde_json::from_slice(body)
+        let mut parsed: Value = praxis_policy_core::json::from_slice(body)
             .map_err(|e| DirectoryError::Malformed(format!("the review is not JSON: {e}")))?;
         let Some(status) = parsed.get_mut("status").and_then(Value::as_object_mut) else {
             return Err(DirectoryError::Malformed(
@@ -226,7 +226,7 @@ fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    let claims: Value = praxis_policy_core::json::from_slice(&bytes).ok()?;
     numeric_date(claims.get("exp")?)
 }
 

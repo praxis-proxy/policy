@@ -1198,7 +1198,7 @@ impl MetadataHttp {
             return Err(auth_failed());
         }
         let value: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|_error| auth_failed())?;
+            praxis_policy_core::json::from_slice(&response.body).map_err(|_error| auth_failed())?;
         let token = value
             .get("access_token")
             .and_then(serde_json::Value::as_str)

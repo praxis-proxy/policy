@@ -1721,7 +1721,12 @@ fn validate_token(
         // no audience is then a missing-claim error, not a pass.
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     }
-    decode::<ClaimMap>(token, key, &validation).map_err(ValidateError::Jwt)
+    decode::<praxis_policy_core::json::PlainObject>(token, key, &validation)
+        .map(|data| jsonwebtoken::TokenData {
+            header: data.header,
+            claims: data.claims.0,
+        })
+        .map_err(ValidateError::Jwt)
 }
 
 fn has_unsupported_critical_extensions(header: &jsonwebtoken::Header) -> bool {

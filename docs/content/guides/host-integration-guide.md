@@ -48,6 +48,13 @@ paths. See [payload projection] for the tool and prompt argument contract.
 
 [payload projection]: ../concepts/cmf-extensions.md#payloads-that-are-not-slots
 
+PPE's message types read a JSON object whose only key is
+`$serde_json::private::RawValue` as an ordinary object, even in a build where
+a crate turns on the `raw_value` feature of `serde_json`; a host that parses a
+body into `serde_json::Value` itself before it fills a `ContentPart` should do
+so with `praxis_policy_core::json::from_slice`, or deserialize the PPE type
+directly.
+
 `HttpExtension` holds one value for each header name. PPE denies a rule that reads a
 header sent under two spellings, such as `X-Env` and `x-env`. It cannot see that a
 request repeated one name, which is what a host gets from a header map that lowercases

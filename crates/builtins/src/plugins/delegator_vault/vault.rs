@@ -322,6 +322,7 @@ struct KvV2Response {
 
 #[derive(Deserialize)]
 struct KvV2Envelope {
+    #[serde(deserialize_with = "praxis_policy_core::json::object")]
     data: HashMap<String, serde_json::Value>,
     metadata: KvV2Metadata,
 }

@@ -216,7 +216,7 @@ impl HttpDirectory {
 
     /// Turn a response body into an outcome.
     fn read_response(&self, body: &[u8]) -> Result<Option<KeyRecord>, DirectoryError> {
-        let parsed: Value = serde_json::from_slice(body)
+        let parsed: Value = praxis_policy_core::json::from_slice(body)
             .map_err(|e| DirectoryError::Malformed(format!("the response is not JSON: {e}")))?;
         let Value::Object(mut object) = parsed else {
             return Err(DirectoryError::Malformed(
