@@ -2015,141 +2015,21 @@ pub(crate) async fn evaluate_pipeline_at(
 
     for (idx, stage) in pipeline.stages.iter().enumerate() {
         match stage {
-            Stage::Type(tc) => {
-                if !type_check(tc, &current) {
+            Stage::Type(_)
+            | Stage::Length { .. }
+            | Stage::Range { .. }
+            | Stage::Enum { .. }
+            | Stage::Regex { .. }
+            | Stage::Validate { .. } => {
+                if let Err(reason) = check(stage, &current) {
                     return PipelineEvaluation {
                         outcome: FieldOutcome::Deny {
-                            reason: format!("expected {:?}, got {}", tc, value_kind(&current)),
+                            reason,
                             stage_index: idx,
                         },
                         taints,
                     };
                 }
-            },
-            Stage::Length { min, max } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "len(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                let len = s.chars().count();
-                if min.is_some_and(|m| len < m) || max.is_some_and(|m| len > m) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("length {len} outside [{min:?}, {max:?}]"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Range { min, max } => {
-                let Some(n) = current.as_i64() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "range requires integer value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value outside [{min:?}, {max:?}]"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Enum { values } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "enum(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if !values.iter().any(|v| v == s) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value not in enum {values:?}"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Regex { pattern } => {
-                // Compile-at-eval for now. A future step can swap to a
-                // route-level pre-compile cache keyed by pattern.
-                let re = match regex::Regex::new(pattern) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return PipelineEvaluation {
-                            outcome: FieldOutcome::Deny {
-                                reason: format!("invalid regex `{pattern}`: {e}"),
-                                stage_index: idx,
-                            },
-                            taints,
-                        };
-                    },
-                };
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "regex requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if !re.is_match(s) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value did not match regex `{pattern}`"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Validate { name } => {
-                // Named-validator dispatch is not implemented in this
-                // build. The parser rejects `validate(...)` at compile
-                // time (parser.rs); this branch covers IR built
-                // programmatically bypassing the parser. Same shape
-                // as the parser's diagnostic — operators reach for
-                // `regex(...)` or `run(...)` instead.
-                return PipelineEvaluation {
-                    outcome: FieldOutcome::Deny {
-                        reason: format!(
-                            "`validate({name})` is not implemented; use `regex(...)` \
-                             or `run({name})` instead",
-                        ),
-                        stage_index: idx,
-                    },
-                    taints,
-                };
             },
 
             Stage::Mask { .. } | Stage::Redact { .. } | Stage::Hash => {
@@ -2298,6 +2178,83 @@ pub(crate) async fn evaluate_pipeline_at(
         FieldOutcome::Pass
     };
     PipelineEvaluation { outcome, taints }
+}
+
+/// Whether `value` passes `stage`, if that is a check: a type, `len`, a range,
+/// `enum`, `regex` or `validate`. Any other stage passes. A check reads nothing
+/// but the value, so it can run again on a value that a plugin writes later.
+///
+/// # Errors
+///
+/// Why the value does not pass.
+pub(crate) fn check(stage: &Stage, value: &serde_json::Value) -> Result<(), String> {
+    match stage {
+        Stage::Type(tc) if !type_check(tc, value) => {
+            Err(format!("expected {:?}, got {}", tc, value_kind(value)))
+        },
+        Stage::Length { min, max } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "len(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            let len = s.chars().count();
+            if min.is_some_and(|m| len < m) || max.is_some_and(|m| len > m) {
+                return Err(format!("length {len} outside [{min:?}, {max:?}]"));
+            }
+            Ok(())
+        },
+        Stage::Range { min, max } => {
+            let Some(n) = value.as_i64() else {
+                return Err(format!(
+                    "range requires integer value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
+                return Err(format!("value outside [{min:?}, {max:?}]"));
+            }
+            Ok(())
+        },
+        Stage::Enum { values } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "enum(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if !values.iter().any(|v| v == s) {
+                return Err(format!("value not in enum {values:?}"));
+            }
+            Ok(())
+        },
+        Stage::Regex { pattern } => {
+            // Compile-at-eval for now. A future step can swap to a
+            // route-level pre-compile cache keyed by pattern.
+            let re = regex::Regex::new(pattern)
+                .map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "regex requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if !re.is_match(s) {
+                return Err(format!("value did not match regex `{pattern}`"));
+            }
+            Ok(())
+        },
+        // Named-validator dispatch is not implemented in this build. The parser
+        // rejects `validate(...)` at compile time (parser.rs); this branch covers
+        // IR built programmatically bypassing the parser. Same shape as the
+        // parser's diagnostic — operators reach for `regex(...)` or `run(...)`
+        // instead.
+        Stage::Validate { name } => Err(format!(
+            "`validate({name})` is not implemented; use `regex(...)` or `run({name})` instead",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// What `stage` puts in the place of `value` to hide it, or `None` if it leaves
