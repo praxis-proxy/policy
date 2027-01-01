@@ -14196,6 +14196,131 @@ plugins:
         );
     }
 
+    /// Declares the `credential.bind` hook for a handler that is never run.
+    struct ServingBind;
+
+    #[async_trait]
+    impl AnyHookHandler for ServingBind {
+        async fn invoke(
+            &self,
+            payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            ctx: &mut PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            ErrorHandler.invoke(payload, extensions, ctx).await
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            crate::credential_plan::CredentialBindHook::NAME
+        }
+    }
+
+    struct BindStepFactory;
+
+    impl crate::factory::PluginFactory for BindStepFactory {
+        fn create(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
+            Ok(crate::factory::PluginInstance {
+                plugin: Arc::new(AllowPlugin {
+                    cfg: config.clone(),
+                }),
+                handlers: vec![(
+                    crate::credential_plan::HOOK_CREDENTIAL_BIND,
+                    Arc::new(ServingBind),
+                )],
+            })
+        }
+    }
+
+    /// An engine whose `tool:chat` route lists `steps` under `credential_bind:`.
+    async fn bind_step_engine(steps: &str) -> PolicyEngine {
+        let yaml = format!(
+            "engine_settings:\n  dispatch: policy\nplugins:\n  - name: step\n    kind: \
+             test/bind-step\n    hooks: [credential.bind]\n    mode: concurrent\nroutes:\n  - \
+             tool: chat\n    credential_bind: {steps}\n"
+        );
+        let engine = PolicyEngine::default();
+        engine.register_factory("test/bind-step", Box::new(BindStepFactory));
+        engine
+            .load_config(parse_fixture_config(&yaml).expect("the fixture parses"))
+            .expect("the fixture loads");
+        engine.initialize().await.expect("initialize");
+        engine
+    }
+
+    /// Resolve the `credential.bind` entries of `tool:chat` three times, and
+    /// return the events that contain `needle`.
+    async fn bind_resolution_logs(engine: &PolicyEngine, needle: &str) -> Vec<String> {
+        let hook_type = HookType::new(crate::credential_plan::HOOK_CREDENTIAL_BIND);
+        let (events, sink) = crate::trace_capture::capturing();
+        for _ in 0..3 {
+            let snapshot = engine.load_runtime();
+            let entries = snapshot.registry.entries_for_hook(&hook_type);
+            let resolved = engine
+                .filter_entries_by_route(
+                    &snapshot,
+                    entries,
+                    &make_meta("tool", "chat", None, &[]),
+                    crate::credential_plan::HOOK_CREDENTIAL_BIND,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(
+                    resolved,
+                    Err(RouteResolutionError::CredentialBindUnavailable)
+                ),
+                "the step cannot refuse, so the credential is refused"
+            );
+        }
+        drop(sink);
+        events.matching(needle)
+    }
+
+    #[tokio::test]
+    async fn a_missing_credential_bind_step_is_logged_once() {
+        for steps in ["[step]", "[{ name: step, config: { tag: own } }]"] {
+            let engine = bind_step_engine(steps).await;
+            assert!(engine.unregister("step").is_some());
+
+            let logged =
+                bind_resolution_logs(&engine, "a credential_bind step has no plugin").await;
+
+            assert_eq!(logged.len(), 1, "logged once for {steps}: {logged:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lenient_credential_bind_step_is_logged_once() {
+        for (mode, on_error) in [
+            (PluginMode::Concurrent, OnError::Ignore),
+            (PluginMode::Sequential, OnError::Fail),
+        ] {
+            let engine = bind_step_engine("[step]").await;
+            let removed = engine.unregister("step").expect("registered");
+            let config = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            engine
+                .register_raw::<crate::credential_plan::CredentialBindHook>(
+                    Arc::new(AllowPlugin {
+                        cfg: config.clone(),
+                    }),
+                    config,
+                    Arc::new(ServingBind),
+                )
+                .expect("the name is free");
+
+            let logged = bind_resolution_logs(&engine, "is not registered as `concurrent`").await;
+
+            assert_eq!(logged.len(), 1, "logged once for {mode:?}: {logged:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_register_factory_then_load_config() {
         register_fixture_hooks();
