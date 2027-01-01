@@ -92,6 +92,9 @@ pub mod content;
 pub mod enums;
 /// The `Message` type and its parts.
 pub mod message;
+/// Which part of a message a request is about, shared by the Policy crates.
+#[doc(hidden)]
+pub mod part_identity;
 /// Read-only views over a message, for plugins that only inspect.
 pub mod view;
 

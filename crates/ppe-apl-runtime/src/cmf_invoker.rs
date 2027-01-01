@@ -69,6 +69,9 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
+use praxis_policy_core::cmf::part_identity::{
+    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, ResultIdentity,
+};
 use praxis_policy_core::cmf::{CmfHook, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::extensions::{MetadataOutcome, ResolvedSession};
@@ -89,10 +92,7 @@ use praxis_policy_apl_core::step::{
 };
 
 use crate::dispatch_plan::RouteDispatchPlan;
-use crate::message_projection::{
-    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, FieldWrite, Projection, ResultIdentity,
-    apply_written_paths,
-};
+use crate::message_projection::{FieldWrite, Projection, apply_written_paths, envelope_reason};
 use crate::payload_fields::{
     PayloadFields, added_part, field_value_for_identity, fields_for_identity, payload_identities,
 };
@@ -1012,10 +1012,13 @@ fn hydrate_labels(mut extensions: Extensions, labels: &[String]) -> Extensions {
 /// A plugin cannot return a field value for a removed or ambiguous resource.
 fn result_target_denial(error: EnvelopeReplaced, phase: DispatchPhase) -> Decision {
     Decision::Deny {
-        reason: Some(error.reason(match phase {
-            DispatchPhase::Pre => "args",
-            DispatchPhase::Post => "result",
-        })),
+        reason: Some(envelope_reason(
+            error,
+            match phase {
+                DispatchPhase::Pre => "args",
+                DispatchPhase::Post => "result",
+            },
+        )),
         rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
     }
 }

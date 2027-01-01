@@ -5,14 +5,15 @@
 // runtime instead of adding an APL dependency to the leaf core crate.
 
 use praxis_policy_core::cmf::MessagePayload;
+use praxis_policy_core::cmf::part_identity::{
+    EnvelopeError, EnvelopeReplaced, ReplacedPart, ResultIdentity,
+};
 use praxis_policy_core::hooks::payload::PluginPayload;
 use praxis_policy_core::http_hook::HttpPayload;
 
 use praxis_policy_apl_core::step::{DispatchPhase, FieldLocation, FieldParent};
 
-use crate::message_projection::{
-    EnvelopeError, EnvelopeReplaced, Projection, ReplacedPart, ResultIdentity,
-};
+use crate::message_projection::{Projection, shape_changed};
 
 /// Reads one pipeline field off a hook payload.
 ///
@@ -223,10 +224,7 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
             let parents =
                 message_field_parents(&message.message, phase, projection, identity, path)?;
             if parents.as_slice() != location.parents {
-                return Err(EnvelopeReplaced::shape_changed(
-                    projection,
-                    phase == DispatchPhase::Pre,
-                ));
+                return Err(shape_changed(projection, phase == DispatchPhase::Pre));
             }
         }
         if phase == DispatchPhase::Pre && projection == Projection::Prompt {
@@ -444,7 +442,7 @@ fn message_field_parents(
         }
         .or_else(|| path.is_empty().then(Vec::new)),
     };
-    parents.ok_or_else(|| EnvelopeReplaced::shape_changed(projection, phase == DispatchPhase::Pre))
+    parents.ok_or_else(|| shape_changed(projection, phase == DispatchPhase::Pre))
 }
 
 fn argument_field(

@@ -41,6 +41,7 @@ use serde_json::Value;
 use praxis_policy_core::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL,
 };
+use praxis_policy_core::cmf::part_identity::{ENVELOPE_REPLACED_CODE, EnvelopeReplaced};
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::elicitation::STORE_UNAVAILABLE_CODE;
@@ -72,9 +73,9 @@ use crate::delegation_invoker::DelegationPluginInvoker;
 use crate::dispatch_plan::DispatchCache;
 use crate::elicitation_invoker::ElicitationPluginInvoker;
 use crate::message_projection::{
-    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, Projection, apply_written_paths,
-    extract_args_by_identity, extract_args_from_message, extract_result_by_identity,
-    extract_result_from_message, write_args_by_identity, write_result_back_to_message,
+    Projection, apply_written_paths, envelope_reason, extract_args_by_identity,
+    extract_args_from_message, extract_result_by_identity, extract_result_from_message,
+    write_args_by_identity, write_result_back_to_message,
 };
 use crate::payload_fields::PayloadFields;
 use crate::pdp_router::PdpRouter;
@@ -989,7 +990,7 @@ impl AplRouteHandler {
             );
             if continue_processing {
                 continue_processing = false;
-                let reason = replaced.reason(block);
+                let reason = envelope_reason(replaced, block);
                 let mut v = PluginViolation::new(ENVELOPE_REPLACED_CODE, reason);
                 decorate_denial_response(&mut v, self.route.response.as_ref());
                 violation = Some(v);
