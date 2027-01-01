@@ -996,6 +996,14 @@ PPE also skipped a listed plugin with `mode: disabled`, or one that an error had
 turned off under `on_error: disable`. Requests that need such a plugin are now denied
 in the same way. To stop using a plugin, take it out of the list.
 
+Since an entry without a condition is needed by every request, a list such as
+`authentication: [api-key, corp-jwt]` would then deny every request once
+`api-key` was off. So a plugin in an `authentication:` list may not use
+`on_error: disable`, and an entry without a condition may not have
+`mode: disabled`; such a configuration does not load. Use `on_error: fail`, and
+put a resolver you keep disabled in a `when:` step or a `first_applicable:`
+branch, where it denies only the requests that choose it.
+
 ### A plugin that a host registers again must still be able to refuse
 
 A host can unregister a plugin and register it again with another mode or `on_error:`

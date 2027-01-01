@@ -14136,32 +14136,22 @@ routes:
                 let plugin = Arc::new(AllowPlugin {
                     cfg: config.clone(),
                 });
-                let handler: Arc<dyn AnyHookHandler> = Arc::new(ErrorHandler);
                 Ok(crate::factory::PluginInstance {
                     plugin,
-                    handlers: vec![(
-                        crate::identity::HOOK_IDENTITY_RESOLVE,
-                        Arc::new(ServingIdentity(handler)),
-                    )],
+                    handlers: vec![("test_hook", Arc::new(ErrorHandler))],
                 })
             }
         }
 
         let yaml = r#"
 engine_settings:
-  dispatch: policy
+  dispatch: hooks
 plugins:
   - name: flaky
     kind: test/error_on_invoke
-    hooks: [identity.resolve]
+    hooks: [test_hook]
     mode: sequential
     on_error: disable
-routes:
-  - tool: get_compensation
-    authentication:
-      - name: flaky
-        config:
-          something: changed
 "#;
         let policy_config = parse_fixture_config(yaml).unwrap();
 
@@ -14175,20 +14165,31 @@ routes:
             "should start enabled"
         );
 
-        // Invoke a route that uses the override. The override's handler
-        // errors with `on_error: Disable`, so the executor calls disable()
-        // on the *override's* plugin_ref. Independent circuit breakers
-        // mean the base must stay enabled.
-        let payload: Box<dyn PluginPayload> = Box::new(TestPayload { value: "t".into() });
+        // A `config:` override is its own instance. Its handler errors with
+        // `on_error: Disable`, so the executor calls disable() on the
+        // *override's* plugin_ref. Independent circuit breakers mean the base
+        // must stay enabled.
+        let config: serde_yaml::Value = serde_yaml::from_str("something: changed").unwrap();
+        let entries: Vec<_> = mgr
+            .build_override_entries("flaky", Some(&config), None, None)
+            .await
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect();
+        assert!(!entries.is_empty(), "the override is built");
         let _ = mgr
-            .invoke_by_name(
-                crate::identity::HOOK_IDENTITY_RESOLVE,
-                payload,
-                make_meta("tool", "get_compensation", None, &[]),
+            .invoke_entries::<TestHook>(
+                &entries,
+                TestPayload { value: "t".into() },
+                Extensions::default(),
                 None,
             )
             .await;
 
+        assert!(
+            entries.iter().all(|entry| entry.plugin_ref.is_disabled()),
+            "the override trips its own circuit breaker",
+        );
         assert!(
             !mgr.get_plugin("flaky").unwrap().is_disabled(),
             "base must NOT be disabled when an override trips its own circuit breaker",

@@ -180,6 +180,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `first_applicable:` branch that returns one has not completed, so the branch
   denies under `on_error: ignore` too.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a resolver that would deny every request once off does not
+  load.** A plugin in an `authentication:` list may not use
+  `on_error: disable`, and an entry without a condition may not have
+  `mode: disabled`. A `when:` step or a `first_applicable:` branch may still
+  name a disabled resolver.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
   `HttpDirectoryConfig` has a new field `expires_at_field`,

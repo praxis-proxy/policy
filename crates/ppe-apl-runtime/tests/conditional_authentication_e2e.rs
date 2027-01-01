@@ -1266,38 +1266,39 @@ async fn a_list_whose_plain_resolver_is_unregistered_denies() {
     }
 }
 
-/// The executor skips a disabled resolver, which would leave the route open.
+/// The executor skips a disabled resolver, which would leave the route open. So
+/// an entry that every request needs may not be disabled, and a `when:` step
+/// that is denies the requests that choose it.
 #[tokio::test]
 async fn a_disabled_resolver_that_a_request_needs_denies() {
     for entries in [
-        "      - idle-key\n".to_owned(),
-        "      - idle-key\n      - fallback\n".to_owned(),
-        "      - fallback\n      - idle-key\n".to_owned(),
-        "      - { name: idle-key, config: { tag: own } }\n".to_owned(),
-        keyed_when_then_fallback("idle-key"),
+        "      - idle-key\n",
+        "      - idle-key\n      - fallback\n",
+        "      - fallback\n      - idle-key\n",
+        "      - { name: idle-key, config: { tag: own } }\n",
     ] {
-        let (mgr, ledger) = engine(&entries).await;
-
-        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
-        assert_eq!(
-            denial(&result),
-            Some("auth.resolver_unavailable"),
-            "{entries}"
-        );
+        let error = load_error(entries);
         assert!(
-            result
-                .violation
-                .as_ref()
-                .unwrap()
-                .reason
-                .contains("resolver `idle-key` is disabled"),
-            "{entries}: {:?}",
-            result.violation
+            error.contains("plugin 'idle-key', which has `mode: disabled`"),
+            "every request needs it, so the list does not load: {entries}: {error}"
         );
-        assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
     }
 
-    let (mgr, _ledger) = engine(&keyed_when_then_fallback("idle-key")).await;
+    let (mgr, ledger) = engine(&keyed_when_then_fallback("idle-key")).await;
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("resolver `idle-key` is disabled"),
+        "{:?}",
+        result.violation
+    );
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+
     let result = resolve(&mgr, &[]).await;
     assert_eq!(
         subject(&result).as_deref(),

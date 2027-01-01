@@ -383,10 +383,15 @@ Every plugin in an `authentication:` list must serve `identity.resolve`;
 otherwise the load fails. If a host unregisters one of them, the requests that
 need it are denied with `auth.resolver_unavailable` until it is registered
 again or a configuration is loaded. Requests that need a resolver with
-`mode: disabled`, or one that an error has turned off, are denied the same way.
+`mode: disabled`, or one that a host has turned off, are denied the same way.
 So are those that need one that a host registered again with a weaker `mode:` or
 `on_error:` than the configuration declares, because it could not refuse a request.
-To stop using a resolver, take it out of the list.
+A resolver in an `authentication:` list may not use `on_error: disable`, whose
+first error would turn it off until a reload, and an entry that every request
+needs may not have `mode: disabled`; such a configuration does not load. A
+`when:` step or a `first_applicable:` branch may name a disabled resolver. A
+route's `plugins:` override does not change a resolver's `on_error`. To stop
+using a resolver, take it out of the list.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and

@@ -3264,6 +3264,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
         validate_rate_limits(config)?;
         validate_revocation(config)?;
+        validate_resolvers_stay_on(config)?;
         validate_credential_bind(config)?;
     }
     validate_lists_with_groups(config)?;
@@ -3507,6 +3508,49 @@ pub(crate) fn authentication_resolver_names(
         .flat_map(|(_, block)| block.resolver_steps())
         .map(|step| step.name.as_str())
         .collect()
+}
+
+/// Refuse a resolver in an `authentication:` list that, once off, would deny
+/// every request until a reload.
+///
+/// A request that needs a resolver that is off is denied, and an unconditional
+/// entry is needed by every request. So no resolver in a list may use
+/// `on_error: disable`, whose first error turns it off, and an unconditional
+/// entry may not be `mode: disabled`. A `when:` step or a branch may be
+/// `disabled`: it denies only the requests that choose it. A route's `plugins:`
+/// override does not reach a resolver, so the plugin's own entry decides.
+fn validate_resolvers_stay_on(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::identity::AuthenticationEntry;
+    use crate::plugin::{OnError, PluginMode};
+
+    let plugin = |name: &str| config.plugins.iter().find(|p| p.name == name);
+    for (context, block) in authentication_sections(config) {
+        for step in block.resolver_steps() {
+            if plugin(&step.name).is_some_and(|p| p.on_error == OnError::Disable) {
+                return Err(config_error(format!(
+                    "{context} authentication lists plugin '{}' with `on_error: disable`; the \
+                     first error would turn it off, and every request that needs it would be \
+                     denied until a reload. Use `on_error: fail`",
+                    step.name
+                )));
+            }
+        }
+        for entry in &block.steps {
+            let AuthenticationEntry::Resolver(step) = entry else {
+                continue;
+            };
+            if plugin(&step.name).is_some_and(|p| p.mode == PluginMode::Disabled) {
+                return Err(config_error(format!(
+                    "{context} authentication lists plugin '{}', which has `mode: disabled`, as \
+                     an entry that every request needs, so every request would be denied. Take \
+                     it out of the list, or put it in a `when:` step or a `first_applicable:` \
+                     branch",
+                    step.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check every `revocation:` step and, under `require_revocation`, coverage.
@@ -7931,6 +7975,41 @@ routes:
             .expect_err("a checker that could fail open must not load")
             .to_string();
             assert!(err.contains(expected), "{setting}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_resolver_that_would_deny_every_request_once_off_does_not_load() {
+        let plain = "[key]";
+        let when = "[{ when: \"exists(http.request_headers['x-api-key'])\", do: [key] }]";
+        let branch = "[{ first_applicable: { steps: [key] } }]";
+        let load = |setting: &str, entries: &str| {
+            parse_config(&format!(
+                "plugins:\n  - {{ name: key, kind: builtin, hooks: [identity.resolve], \
+                 {setting} }}\nglobal:\n  authentication: {entries}\n"
+            ))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        for entries in [plain, when, branch] {
+            let error = load("on_error: disable", entries).expect_err(entries);
+            assert!(
+                error.contains("`on_error: disable`") && error.contains("plugin 'key'"),
+                "{entries}: {error}"
+            );
+        }
+        let error = load("mode: disabled", plain).expect_err("a plain entry");
+        assert!(
+            error.contains("`mode: disabled`") && error.contains("plugin 'key'"),
+            "{error}"
+        );
+        for entries in [when, branch] {
+            load("mode: disabled", entries).unwrap_or_else(|error| {
+                panic!("{entries}: only requests that choose it deny: {error}")
+            });
+        }
+        for setting in ["on_error: fail", "on_error: ignore"] {
+            load(setting, plain).unwrap_or_else(|error| panic!("{setting}: {error}"));
         }
     }
 
