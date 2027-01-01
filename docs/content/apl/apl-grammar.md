@@ -202,7 +202,9 @@ happens when a dotted name reaches beneath a list that holds objects or lists, a
 Each key repeats the names of all objects around its field, so many fields deep inside
 objects with long names make many long keys. If all keys of `args` together take more
 than 16 MiB, the route denies the call with `args.keys_too_long`. For `result`, it denies
-the response with `result.keys_too_long`. A field rule also reaches
+the response with `result.keys_too_long`. The limit covers `args` and `result` only, not
+`data`, token claims, `custom`, fetched metadata, MCP annotations or framework
+metadata. A field rule also reaches
 fields inside lists. A rule that finds more than 100,000 fields denies, and so does one
 whose paths would bring those of all rules of the call or response to more than 64 MiB.
 
@@ -297,6 +299,9 @@ when that value is anything else, such as a list, an object, `null`, a fraction,
 number too large to compare exactly. If it is a single value rather than a list, `in`
 is false and `not in` is true.
 When either attribute is absent, `in` is false and `not in` is true.
+
+So for the text `"5"`, `args.id == 5` is false, while `args.id >= 5` holds, and so
+does `args.id in args.ids` when the list is `[5]`.
 
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:

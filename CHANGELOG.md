@@ -74,8 +74,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: the attribute keys of a payload have a limit.** If those of `args` or
   `result` take more than 16 MiB together, the call or response is denied with
-  `args.keys_too_long` or `result.keys_too_long`. A field rule denies if the
-  paths of the fields that the rules find take more than 64 MiB together.
+  `args.keys_too_long` or `result.keys_too_long`. The limit covers `args` and
+  `result` only. A field rule denies if the paths of the fields that the rules
+  find take more than 64 MiB together.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: approval plugins need `mode: sequential`.** The other modes can
   drop the answer. An approval plugin that an error has turned off, whose copy for
@@ -138,14 +139,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   it denies, and so does the request if the plugin replaced what the rule had read. The same goes for a tool call added next to a prompt request on a `tool:`
   route, and the reverse on a `prompt:` route.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **The rules of an `args:` or `result:` block run in the order that they are
-  written.** The order was random. `RouteYaml::args` and `RouteYaml::result` are now
-  lists of pairs, which breaks code that reads them as maps.
+- **Breaking: the rules of an `args:` or `result:` block run in the order that
+  they are written.** The order was random. `RouteYaml::args` and
+  `RouteYaml::result` are now lists of pairs, which breaks code that reads them
+  as maps.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **`omit` on `"**"` covers what a plugin adds later**, also if there was nothing to
-  omit when the rule ran.
+- **Breaking: `omit` on `"**"` covers what a plugin adds later**, also if there
+  was nothing to omit when the rule ran.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **A host that registers an enforcing plugin again must keep it enforcing.**
+- **Breaking: a host that registers an enforcing plugin again must keep it
+  enforcing.**
   Requests that a revocation checker covers deny unless it is registered again
   with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin
   needs `mode: concurrent` and `on_error: fail`. A resolver, a limiter or a plugin
@@ -186,6 +189,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `mode: disabled`. A `when:` step or a `first_applicable:` branch may still
   name a disabled resolver.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a reload drops the `attribute_files` tree and the session store of
+  the last document** if the new one does not name them.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a denial or lost answer is not taken for an allow.**
+  `PluginError::Violation` from a plugin that can block, and the lost task of a
+  `concurrent` plugin, deny under every `on_error`. So does an approval left
+  waiting inside `parallel`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
   `HttpDirectoryConfig` has a new field `expires_at_field`,
@@ -215,9 +226,6 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   meet a policy whose route handlers were not installed yet, and a failed load
   could leave parts behind.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **A reload drops the `attribute_files` tree and the session store of the last
-  document** if the new one does not name them.
-  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Cached dispatch plans and step instances belong to one configuration.** A
   plan could be used for another route of the same name, and an unregistered
   plugin kept running in steps with their own `config:`.
@@ -228,11 +236,6 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   names no actor keeps the one before. A `delegation_update` without the
   request's whole chain is dropped. `restrict`
   narrows a constraint that is already there.
-  ([#496](https://github.com/praxis-proxy/policy/pull/496))
-- **A denial or lost answer is not taken for an allow.**
-  `PluginError::Violation` from a plugin that can block, and the lost task of a
-  `concurrent` plugin, deny under every `on_error`. So does an approval left
-  waiting inside `parallel`.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Rules on `client.*`, `caller_workload.*` and `this_workload.*` take effect**
   without a plugin that declares `read_client` or `read_workload`.
@@ -257,6 +260,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **`allow_models` keeps the narrower of two patterns**, so `vllm/*` and
   `vllm/llama-3` leave `vllm/llama-3`, and not no model.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A `*` in a model pattern also matches a `*` in a model name**, as it matches
+  any other text, so `a*b` matches `a*xb`. This goes for `deny_models` as for
+  `allow_models`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A sent request is not reported as refused before it left.** `HyperTransport`
   looks for its own egress refusal only in an error from connecting, not in what
   the server said when it closed an HTTP/2 connection.

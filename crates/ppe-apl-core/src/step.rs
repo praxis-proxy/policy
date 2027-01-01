@@ -875,7 +875,9 @@ pub trait PluginInvoker: Send + Sync {
     /// Record a successful policy write, including one that leaves the value
     /// equal to its input. Hosts use this to reconcile independent plugin edits.
     /// `value` is the replacement; `None` records an omission. `parents`
-    /// describes the containers before the write.
+    /// describes the containers before the write. The default does nothing, so
+    /// an invoker that wraps another one has to forward the call, or the inner
+    /// one does not learn what the policy wrote.
     async fn record_field_write(
         &self,
         _path: &[String],

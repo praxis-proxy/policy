@@ -777,7 +777,8 @@ already happened when `o` was an object.
 The keys of `args` may take 16 MiB together, and so may those of `result`. A call over
 the limit is denied with `args.keys_too_long`, and a response with
 `result.keys_too_long`. Only a payload with many fields deep inside objects with long
-names gets there.
+names gets there. The limit covers `args` and `result` only, not `data`, token claims,
+`custom`, fetched metadata, MCP annotations or framework metadata.
 
 ### A value that cannot be looked up between `[` and `]` denies
 
@@ -848,7 +849,8 @@ steps directly. Check first whether you want them, since they start to run.
 
 A rule such as `"**": redact` reads the text parts of a message as one string, but
 only the first part took the new text, and the others kept theirs. Now the first
-text part holds the new text and the other text parts are removed.
+text part holds the new text and the other text parts are removed. `Thinking` parts
+are not text parts: the rules neither read nor rewrite them.
 
 ### The rules of a block run in order
 
