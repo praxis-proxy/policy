@@ -155,6 +155,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   After an unregistration, a `rate_limits:`, `revocation:` or `credential_bind:` step
   with its own `config:` is unavailable until a configuration is loaded.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin cannot make a request name another tool, prompt or
+  resource.** A plugin that may change the message could give the tool call
+  another name, namespace or ID, the prompt request another name, server or ID,
+  or the resource reference another URI or ID, and the request went on. So did a
+  response with the result of another call. This is now denied with
+  `policy.envelope_replaced` under both dispatch modes and in mode `transform`,
+  as it already was when a field rule read the part. So is a message that lost
+  the part or holds a copy of it. Plugins may still change arguments and content,
+  reorder parts and add others. The hooks of a model are not checked.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
   `HttpDirectoryConfig` has a new field `expires_at_field`,

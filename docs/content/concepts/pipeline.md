@@ -119,6 +119,12 @@ Modes and their ordering apply under `dispatch: hooks`. Under the default
 `dispatch: policy` a step names the one plugin to run, so nothing orders
 a hook's entries and a per-plugin `priority:` is a load error.
 
+A plugin that can modify may change the arguments and content of a tool call,
+prompt or resource, but not which one the message names. If the plugins leave a
+message whose call, request or result has another name, URI or ID, is of
+another kind, is gone or has a copy, PPE denies it, in `transform` mode too. See
+[Tool calls and results](../guides/host-integration-guide.md#tool-calls-and-results).
+
 Error handling is set separately with `on_error` (`fail`, `ignore`, or
 `disable`), independent of mode. A `sequential` policy plugin with `on_error:
 fail` denies the operation if it errors; an `audit` plugin with `on_error:

@@ -864,6 +864,22 @@ another one has the same ID and name, the request is denied. The code is
 the edit. A plugin that renames the tool counts as removing the part. The same goes
 for a rule that read the text of a message, if a plugin edit leaves no text part.
 
+### A plugin may not change what a request names
+
+A route and its policy are chosen for the tool, prompt or resource that the host
+names. If a plugin that may change the message gave the tool call another name,
+the request went on to that tool, unless a field rule read the call. PPE now
+compares the message after the plugins with the one it was given, under both
+dispatch modes and for a plugin in mode `transform` too. It denies with
+`policy.envelope_replaced` if the part the request is about is gone, is of
+another kind, has another ID, name or URI, namespace or server, or has a copy
+that makes it ambiguous. That part is the first tool call, prompt request or
+resource reference before the call, and the first tool result, prompt result or
+resource after it. Plugins may still change arguments and content, put the parts
+in another order and add parts. A plugin cannot send a call to another tool: the
+host names the tool, and the route follows. The hooks of a model, whose messages
+may hold several calls, are not checked.
+
 ### A plugin does not bring back what its rule has hidden
 
 In a rule such as `redact | run(scanner)`, the plugin reads the field from the

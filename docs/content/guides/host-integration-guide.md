@@ -91,6 +91,13 @@ name, PPE denies the request. The code is `policy.envelope_replaced`, or the
 rule's own code if a plugin stage of the rule made the edit. A plugin that
 renames the tool counts as removing the part.
 
+PPE checks this without a field rule too, under both dispatch modes. At the
+hooks of a tool, prompt or resource it denies with `policy.envelope_replaced`
+when plugins leave a message whose first call, prompt request or resource
+reference, or first result, is gone, of another kind, renamed or re-addressed,
+or copied. Plugins may change arguments and content, reorder parts and add
+others. The hooks of a model are not checked.
+
 ## Resource responses
 
 Only the first `Resource` part is projected. For a read returning several

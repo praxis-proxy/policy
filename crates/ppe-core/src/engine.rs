@@ -4724,6 +4724,9 @@ impl PolicyEngine {
             (Some(_), None) => http_route_pin(snapshot, &extensions),
             _ => None,
         };
+        // Taken before any plugin runs: the route and its policy were chosen for
+        // what the message names now.
+        let asked = crate::cmf::part_identity::ResultIdentity::for_hook(hook_name, &*payload);
 
         let Dispatched {
             mut result,
@@ -4741,6 +4744,25 @@ impl PolicyEngine {
                 route_pin,
             )
             .await;
+
+        // Here rather than in a route's policy handler, so that it also holds
+        // under `dispatch: hooks`, and for a `transform` plugin, which cannot deny.
+        if let Some(asked) = &asked
+            && result.payload_modified
+            && !result.is_denied()
+            && let Some(violation) = result
+                .modified_payload
+                .as_deref()
+                .and_then(|payload| asked.changed_in(hook_name, payload))
+        {
+            warn!(
+                hook = hook_name,
+                reason = %violation.reason,
+                "plugins changed what the request is about; denying it",
+            );
+            refused = result.modified_payload.take();
+            result = deny_allowed(violation, result);
+        }
 
         // On the extensions the pipeline finished with, so a check after a
         // delegation step sees the identities that step left behind.

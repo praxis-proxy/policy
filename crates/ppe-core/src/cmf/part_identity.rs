@@ -3,9 +3,14 @@
 
 // Which content part of a message a request is about, and whether a changed
 // message still holds it. The policy runtime reads and writes a route's fields
-// through it, so it lives beside the message types that both crates share.
+// through it, and the engine checks with it what plugins returned under either
+// dispatch mode, so it lives beside the message types.
 
-use super::{ContentPart, Message, Resource};
+use super::constants::{ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL};
+use super::{ContentPart, Message, MessagePayload, Resource};
+use crate::error::PluginViolation;
+use crate::hooks::payload::PluginPayload;
+use crate::hooks::{HookPhase, lookup_hook_metadata};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -97,6 +102,90 @@ pub struct ResultIdentity {
 }
 
 impl ResultIdentity {
+    /// The part that a request at `hook_name` is about, as the field rules of
+    /// its route read it: the tool call, prompt request or resource reference
+    /// before the call, and its result after.
+    ///
+    /// `None` for a hook of another entity, such as a model's, whose message
+    /// may hold any number of calls, for another payload, and for a message
+    /// without such a part.
+    pub(crate) fn for_hook(hook_name: &str, payload: &dyn PluginPayload) -> Option<Self> {
+        let msg = &payload.as_any().downcast_ref::<MessagePayload>()?.message;
+        let (identity, _) = Self::select_for_hook(hook_name, msg)?;
+        (!identity.is_text()).then_some(identity)
+    }
+
+    /// The violation for a `payload` that plugins changed at `hook_name` so that
+    /// it no longer holds the part this identity selected, or `None` if it does.
+    ///
+    /// Parts that shared the identity from the start keep their order, so the
+    /// first of them must then be left as it was. A part that stood in for one of
+    /// the kind the hook prefers gives way to one of that kind, as it does for
+    /// the field rules.
+    pub(crate) fn changed_in(
+        &self,
+        hook_name: &str,
+        payload: &dyn PluginPayload,
+    ) -> Option<PluginViolation> {
+        let Some(payload) = payload.as_any().downcast_ref::<MessagePayload>() else {
+            return Some(changed_part_violation(self.removed()));
+        };
+        let msg = &payload.message;
+        let held = match &self.key {
+            Some(key) if self.ambiguous => msg
+                .content
+                .iter()
+                .find_map(|part| PartKey::from_part(part, key.kind()).map(|_| part))
+                .filter(|part| key.matches(part))
+                .map(|_| ())
+                .ok_or_else(|| self.removed()),
+            _ => self.index(msg).map(|_| ()),
+        };
+        let given_way = || {
+            Self::select_for_hook(hook_name, msg).is_some_and(|(now, preferred)| {
+                !now.is_ambiguous() && self.gives_way_to(&now, preferred).is_some()
+            })
+        };
+        held.err()
+            .filter(|_| !given_way())
+            .map(changed_part_violation)
+    }
+
+    /// The part the rules of `hook_name` read in `msg`, and the kind they prefer.
+    fn select_for_hook(hook_name: &str, msg: &Message) -> Option<(Self, ReplacedPart)> {
+        let meta = lookup_hook_metadata(hook_name)?;
+        Some(match (meta.entity_type?, meta.phase) {
+            (ENTITY_TOOL, HookPhase::Pre) => {
+                (Self::from_tool_call_message(msg), ReplacedPart::ToolCall)
+            },
+            (ENTITY_TOOL, HookPhase::Post) => (
+                Self::from_tool_result_message(msg),
+                ReplacedPart::ToolResult,
+            ),
+            (ENTITY_PROMPT, HookPhase::Pre) => (
+                Self::from_prompt_request_message(msg),
+                ReplacedPart::PromptRequest,
+            ),
+            (ENTITY_PROMPT, HookPhase::Post) => {
+                (Self::from_prompt_message(msg), ReplacedPart::PromptResult)
+            },
+            (ENTITY_RESOURCE, HookPhase::Pre) => {
+                (Self::from_reference_message(msg), ReplacedPart::ResourceRef)
+            },
+            (ENTITY_RESOURCE, HookPhase::Post) => {
+                (Self::from_resource_message(msg), ReplacedPart::Resource)
+            },
+            _ => return None,
+        })
+    }
+
+    fn removed(&self) -> EnvelopeReplaced {
+        EnvelopeReplaced {
+            part: self.key.as_ref().map_or(ReplacedPart::Text, PartKey::kind),
+            error: EnvelopeError::Removed,
+        }
+    }
+
     /// Identify the first resource and record whether its URI is unique.
     pub fn from_resource_message(msg: &Message) -> Self {
         Self::select(msg, ReplacedPart::Resource)
@@ -410,8 +499,225 @@ impl PartKey {
 // Utilities
 // -----------------------------------------------------------------------------
 
+/// The denial for a message that no longer holds the part its request is about.
+fn changed_part_violation(changed: EnvelopeReplaced) -> PluginViolation {
+    let part = changed.part;
+    let reason = match changed.error {
+        EnvelopeError::Ambiguous => format!(
+            "a plugin changed the message so that the `{part}` this request is about can no \
+             longer be told apart from another part; a plugin may add parts, but not copies of it"
+        ),
+        _ => format!(
+            "a plugin removed the `{part}` this request is about, or changed its kind, name, \
+             URI or ID; a plugin may change its arguments or content, but not what it names"
+        ),
+    };
+    PluginViolation::new(ENVELOPE_REPLACED_CODE, reason)
+}
+
 fn has_text(msg: &Message) -> bool {
     msg.content
         .iter()
         .any(|part| matches!(part, ContentPart::Text { .. }))
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+mod tests {
+    use super::*;
+    use crate::cmf::constants::{
+        HOOK_CMF_LLM_OUTPUT, HOOK_CMF_PROMPT_PRE_INVOKE, HOOK_CMF_TOOL_POST_INVOKE,
+        HOOK_CMF_TOOL_PRE_INVOKE,
+    };
+    use crate::cmf::enums::Role;
+    use crate::cmf::{PromptRequest, ToolCall, ToolResult};
+    use crate::http_hook::{HOOK_HTTP_REQUEST, HttpPayload};
+
+    // -------------------------------------------------------------------------
+    // Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn only_the_hooks_of_a_tool_prompt_or_resource_name_a_part() {
+        let calls = payload(vec![call("1", "echo"), call("2", "delete")]);
+
+        assert!(
+            ResultIdentity::for_hook(HOOK_CMF_TOOL_PRE_INVOKE, &calls).is_some(),
+            "a tool call names the tool"
+        );
+        assert!(
+            ResultIdentity::for_hook(HOOK_CMF_LLM_OUTPUT, &calls).is_none(),
+            "a model's message may hold any number of calls"
+        );
+        assert!(
+            ResultIdentity::for_hook(HOOK_HTTP_REQUEST, &HttpPayload).is_none(),
+            "an HTTP request carries no message"
+        );
+        assert!(
+            ResultIdentity::for_hook("host.custom", &calls).is_none(),
+            "a hook without metadata names no part"
+        );
+        assert!(
+            ResultIdentity::for_hook(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![text()])).is_none(),
+            "a message without the part names none"
+        );
+    }
+
+    #[test]
+    fn a_renamed_call_is_refused_and_an_edited_one_kept() {
+        let before = payload(vec![call("1", "echo")]);
+        let asked = ResultIdentity::for_hook(HOOK_CMF_TOOL_PRE_INVOKE, &before).expect("a call");
+        let mut edited = before.clone();
+        if let ContentPart::ToolCall { content } = &mut edited.message.content[0] {
+            content
+                .arguments
+                .insert("city".to_owned(), serde_json::json!("x"));
+        }
+
+        assert!(
+            asked
+                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &edited)
+                .is_none(),
+            "new arguments leave the call it names"
+        );
+        let renamed = payload(vec![call("1", "delete")]);
+        let violation = asked
+            .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &renamed)
+            .expect("a renamed call is refused");
+        assert_eq!(
+            violation.code, ENVELOPE_REPLACED_CODE,
+            "the refusal has the code of the field rules"
+        );
+        assert!(
+            violation.reason.contains("`ToolCall`"),
+            "the reason names the part: {}",
+            violation.reason
+        );
+        assert!(
+            asked
+                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &HttpPayload)
+                .is_some(),
+            "a payload of another type holds no call"
+        );
+    }
+
+    #[test]
+    fn a_copy_of_the_call_is_refused() {
+        let before = payload(vec![call("1", "echo")]);
+        let asked = ResultIdentity::for_hook(HOOK_CMF_TOOL_PRE_INVOKE, &before).expect("a call");
+        let copied = payload(vec![call("1", "echo"), call("1", "echo")]);
+
+        let violation = asked
+            .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &copied)
+            .expect("a copy is refused");
+        assert!(
+            violation.reason.contains("told apart"),
+            "the reason says the call is ambiguous: {}",
+            violation.reason
+        );
+    }
+
+    #[test]
+    fn of_results_alike_from_the_start_the_first_must_stay() {
+        let before = payload(vec![result("echo"), result("echo")]);
+        let asked = ResultIdentity::for_hook(HOOK_CMF_TOOL_POST_INVOKE, &before).expect("a result");
+
+        assert!(
+            asked
+                .changed_in(
+                    HOOK_CMF_TOOL_POST_INVOKE,
+                    &payload(vec![result("echo"), result("x")])
+                )
+                .is_none(),
+            "the first result is the one the request is about"
+        );
+        assert!(
+            asked
+                .changed_in(
+                    HOOK_CMF_TOOL_POST_INVOKE,
+                    &payload(vec![result("x"), result("echo")])
+                )
+                .is_some(),
+            "the first result must keep its identity"
+        );
+    }
+
+    #[test]
+    fn a_part_that_stands_in_gives_way_only_to_the_preferred_kind() {
+        let before = payload(vec![prompt("greet")]);
+        let asked = ResultIdentity::for_hook(HOOK_CMF_TOOL_PRE_INVOKE, &before).expect("a request");
+
+        assert!(
+            asked
+                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![call("1", "echo")]))
+                .is_none(),
+            "on a tool's hook a tool call takes the place of a prompt request"
+        );
+        assert!(
+            asked
+                .changed_in(HOOK_CMF_TOOL_PRE_INVOKE, &payload(vec![prompt("other")]))
+                .is_some(),
+            "a prompt request cannot name another prompt"
+        );
+        let asked =
+            ResultIdentity::for_hook(HOOK_CMF_PROMPT_PRE_INVOKE, &before).expect("a request");
+        assert!(
+            asked
+                .changed_in(
+                    HOOK_CMF_PROMPT_PRE_INVOKE,
+                    &payload(vec![call("1", "greet")])
+                )
+                .is_some(),
+            "on a prompt's hook a tool call cannot take the place of a prompt request"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    fn payload(content: Vec<ContentPart>) -> MessagePayload {
+        MessagePayload {
+            message: Message::with_content(Role::User, content),
+        }
+    }
+
+    fn text() -> ContentPart {
+        ContentPart::Text {
+            text: "hello".to_owned(),
+        }
+    }
+
+    fn call(id: &str, name: &str) -> ContentPart {
+        ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: id.to_owned(),
+                name: name.to_owned(),
+                arguments: std::collections::HashMap::new(),
+                namespace: None,
+            },
+        }
+    }
+
+    fn result(name: &str) -> ContentPart {
+        ContentPart::ToolResult {
+            content: ToolResult {
+                tool_call_id: "1".to_owned(),
+                tool_name: name.to_owned(),
+                content: serde_json::json!("done"),
+                is_error: false,
+            },
+        }
+    }
+
+    fn prompt(name: &str) -> ContentPart {
+        ContentPart::PromptRequest {
+            content: PromptRequest {
+                prompt_request_id: "1".to_owned(),
+                name: name.to_owned(),
+                arguments: std::collections::HashMap::new(),
+                server_id: None,
+            },
+        }
+    }
 }
