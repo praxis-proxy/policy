@@ -186,8 +186,41 @@ impl AnyHookHandler for FailingResolver {
     }
 }
 
+/// The handler for `outcome: foreign`: records that it ran, then allows with a
+/// payload of another type, which a handler registered without the typed
+/// adapter can return.
+struct ForeignResolver {
+    name: String,
+    ledger: Ledger,
+    inner: Arc<dyn AnyHookHandler>,
+}
+
+#[async_trait]
+impl AnyHookHandler for ForeignResolver {
+    async fn invoke(
+        &self,
+        _payload: &dyn PluginPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<CoreError>> {
+        self.ledger.lock().unwrap().push(self.name.clone());
+        Ok(Box::new(praxis_policy_core::executor::ErasedResultFields {
+            continue_processing: true,
+            modified_payload: Some(Box::new(praxis_policy_core::http_hook::HttpPayload)),
+            modified_extensions: None,
+            violation: None,
+            published_session: None,
+        }))
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
+    }
+}
+
 /// Builds a [`ScriptedResolver`]. `outcome: error` serves a
-/// [`FailingResolver`], `outcome: unbound` serves no handler at all, and
+/// [`FailingResolver`], `outcome: foreign` a [`ForeignResolver`],
+/// `outcome: unbound` serves no handler at all, and
 /// `reject: true` is a config the factory refuses, which fails the load.
 struct ScriptedFactory(Ledger);
 
@@ -218,6 +251,12 @@ impl PluginFactory for ScriptedFactory {
             .and_then(serde_json::Value::as_str);
         if outcome == Some("error") {
             adapter = Arc::new(FailingResolver {
+                name: config.name.clone(),
+                ledger: Arc::clone(&self.0),
+                inner: adapter,
+            });
+        } else if outcome == Some("foreign") {
+            adapter = Arc::new(ForeignResolver {
                 name: config.name.clone(),
                 ledger: Arc::clone(&self.0),
                 inner: adapter,
@@ -253,6 +292,8 @@ fn config(entries: &str) -> String {
         ("fallback", "subject", ""),
         ("client-key", "client", ""),
         ("erring-key", "error", "    on_error: ignore\n"),
+        ("foreign-key", "foreign", ""),
+        ("shrugging-key", "foreign", "    on_error: ignore\n"),
         ("idle-key", "subject", "    mode: disabled\n"),
         ("shaping-key", "subject", "    mode: transform\n"),
         ("hookless-key", "unbound", ""),
@@ -991,6 +1032,47 @@ async fn a_same_name_error_outside_the_branch_does_not_deny_it() {
     );
     assert_eq!(subject(&result).as_deref(), Some("erring-key"));
     assert_eq!(ran(&ledger), ["erring-key", "erring-key"]);
+}
+
+/// With no `fills:`, only the branch's own resolver shows that it kept to the
+/// branch. A payload of another type is dropped, so the resolver did not
+/// complete, whatever its `on_error` says.
+#[tokio::test]
+async fn a_chosen_branch_whose_resolver_returns_another_type_is_denied() {
+    for (resolver, code) in [
+        ("foreign-key", "plugin_error"),
+        ("shrugging-key", "auth.resolver_unavailable"),
+    ] {
+        let (mgr, ledger) = engine(&format!(
+            "      - first_applicable:
+          steps:
+            - id: keyed
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [{resolver}]
+            - do: [fallback]
+"
+        ))
+        .await;
+        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+        assert_eq!(
+            denial(&result),
+            Some(code),
+            "{resolver}: {:?}",
+            result.violation
+        );
+        assert_eq!(
+            ran(&ledger),
+            [resolver],
+            "{resolver}: no other resolver stands in"
+        );
+        assert!(
+            result
+                .modified_payload
+                .as_ref()
+                .is_none_or(|payload| payload.as_any().is::<IdentityPayload>()),
+            "{resolver}: the host reads no payload of another type"
+        );
+    }
 }
 
 #[tokio::test]

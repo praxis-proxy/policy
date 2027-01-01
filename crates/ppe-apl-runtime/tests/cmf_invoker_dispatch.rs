@@ -1600,46 +1600,63 @@ impl PluginFactory for ForeignPayloadFactory {
     }
 }
 
-/// The mutation is dropped rather than written over the request's payload,
-/// and the host is told nothing changed. Claiming otherwise would forward an
-/// unmutated payload while asserting it was mutated.
+/// The payload is dropped rather than written over the request's, and the host
+/// is told nothing changed: claiming otherwise would forward an unmutated payload
+/// while asserting it was mutated. A result that cannot become the payload is a
+/// plugin error, so under the default `on_error: fail` the step denies.
 #[tokio::test]
-async fn a_payload_of_another_family_is_dropped_and_not_reported_as_a_mutation() {
-    let mgr = build_manager("foreign-payload", Box::new(ForeignPayloadFactory)).await;
-    let plan = plan_for(&mgr, "foreign-payload");
-    let invoker = CmfPluginInvoker::for_request(
-        mgr,
-        Extensions::default(),
-        payload_with_text("hello"),
-        plan,
-        Arc::new(MemorySessionStore::new()),
-    )
-    .await
-    .expect("for_request");
-
-    let bag = empty_bag();
-    let outcome = invoker
-        .invoke(
-            "foreign-payload",
-            &bag,
-            PluginInvocation::Step {
-                phase: praxis_policy_apl_core::step::DispatchPhase::Pre,
-            },
+async fn a_payload_of_another_family_is_dropped_and_fails_the_plugin() {
+    for (on_error, denies) in [("fail", true), ("ignore", false)] {
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory("foreign-payload", Box::new(ForeignPayloadFactory));
+        let yaml = format!(
+            "engine_settings:\n  dispatch: hooks\nplugins:\n  - name: foreign-payload\n    \
+             kind: foreign-payload\n    on_error: {on_error}\n"
+        );
+        let cfg = praxis_policy_core::config::parse_config(&yaml).expect("parse_config");
+        mgr.load_config(cfg).expect("load_config");
+        mgr.initialize().await.expect("initialize");
+        let plan = plan_for(&mgr, "foreign-payload");
+        let invoker = CmfPluginInvoker::for_request(
+            mgr,
+            Extensions::default(),
+            payload_with_text("hello"),
+            plan,
+            Arc::new(MemorySessionStore::new()),
         )
         .await
-        .expect("invoke");
+        .expect("for_request");
 
-    assert!(matches!(outcome.decision, Decision::Allow));
-    assert!(
-        !invoker.payload_was_modified(),
-        "nothing was written, so the host must keep forwarding the payload it has"
-    );
-    let current = invoker.current_payload().await;
-    assert_eq!(
-        current.message.content.len(),
-        1,
-        "the request's own payload is untouched"
-    );
+        let outcome = invoker
+            .invoke(
+                "foreign-payload",
+                &empty_bag(),
+                PluginInvocation::Step {
+                    phase: praxis_policy_apl_core::step::DispatchPhase::Pre,
+                },
+            )
+            .await
+            .expect("invoke");
+
+        match (&outcome.decision, denies) {
+            (Decision::Deny { rule_source, .. }, true) => {
+                assert_eq!(rule_source, "plugin_error", "on_error: {on_error}");
+            },
+            (Decision::Allow, false) => {},
+            (other, _) => panic!("on_error: {on_error}: unexpected {other:?}"),
+        }
+        assert!(
+            !invoker.payload_was_modified(),
+            "on_error: {on_error}: nothing was written, so the host must keep forwarding the \
+             payload it has"
+        );
+        let current = invoker.current_payload().await;
+        assert_eq!(
+            current.message.content.len(),
+            1,
+            "on_error: {on_error}: the request's own payload is untouched"
+        );
+    }
 }
 
 #[tokio::test]

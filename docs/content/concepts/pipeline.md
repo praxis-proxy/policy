@@ -129,6 +129,8 @@ Error handling is set separately with `on_error` (`fail`, `ignore`, or
 `disable`), independent of mode. A `sequential` policy plugin with `on_error:
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
+A plugin whose result PPE cannot read has failed, and so has one that returns a
+payload of another type than the one it was given; that payload is dropped.
 A plugin that returns the error `PluginError::Violation` has denied, not failed,
 so `on_error` does not apply to it. As with any denial, only a `sequential` or
 `concurrent` plugin can block the request with it.

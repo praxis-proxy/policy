@@ -659,6 +659,25 @@ ignore` or `disable` the request went on. It is now denied if the plugin's mode 
 block, which is `sequential` or `concurrent`. The same goes for a `concurrent` plugin
 whose task the runtime dropped, as it does while shutting down.
 
+### A payload of another type counts as a plugin error
+
+A handler that the host registers itself, with `register_raw` or from a
+factory, could return a payload of another type than the one it was given, such
+as an `HttpPayload` at the hook of a tool. It became the payload, and the
+checks after the plugin, which read the payload as the hook's type, did not see
+it. So a credential that an identity resolver had declined was not refused. Now
+such a result counts as one that PPE cannot read: it is dropped, and the
+plugin's `on_error` applies. With `fail`, a `sequential` plugin denies with
+`plugin_error`; a `transform` plugin, or one with `ignore` or `disable`, leaves
+the payload as it was and records the error. So the payload of a `transform`
+plugin no longer reaches the checks after the plugins, such as the check of
+what a request names: the request goes on with the payload it had. A plugin
+that denies keeps its deny whatever payload it returns, since a denial never
+takes one. The resolver of a chosen `first_applicable:` branch that returns
+another type has not completed, so the branch is denied with
+`auth.resolver_unavailable` under `on_error: ignore` too. A handler behind
+`TypedHandlerAdapter` cannot return another type.
+
 ### A plugin that adds a delegation hop has less say over the actor
 
 A plugin with `append_delegation` could set `delegation.actor_subject_id` and

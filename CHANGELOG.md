@@ -168,6 +168,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   have its ID and name, and a namespace that is the prompt's server; field rules
   after the plugin deny one that names another.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin that returns a payload of another type has failed.** A
+  handler registered without the typed adapter could return, say, an
+  `HttpPayload` in the place of the hook's payload. It became the payload, and
+  the checks that read the payload as the hook's type skipped it, so a credential
+  that a resolver had declined was not refused. The payload is now dropped and
+  the plugin's `on_error` applies, as for a result that PPE cannot read. A
+  `transform` plugin cannot deny, so its payload no longer reaches the checks after
+  the plugins: the request goes on with the payload it had, and the error is
+  recorded. A plugin that denies keeps its deny. The resolver of a chosen
+  `first_applicable:` branch that returns one has not completed, so the branch
+  denies under `on_error: ignore` too.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
   `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
   `HttpDirectoryConfig` has a new field `expires_at_field`,

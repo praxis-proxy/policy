@@ -948,7 +948,8 @@ fn condition_refusal(
 
 /// A chosen branch's resolver for one request, recording how far it got: it
 /// completes when it returns a result that continues the pipeline without a
-/// violation. One that is skipped, fails or times out does not.
+/// violation, with a payload the executor takes. One that is skipped, fails,
+/// times out or returns a payload of another type does not.
 struct Tracked {
     inner: Arc<dyn AnyHookHandler>,
     progress: Arc<AtomicU8>,
@@ -966,7 +967,11 @@ impl AnyHookHandler for Tracked {
         let result = self.inner.invoke(payload, extensions, ctx).await?;
         if result
             .downcast_ref::<ErasedResultFields>()
-            .is_some_and(|fields| fields.continue_processing && fields.violation.is_none())
+            .is_some_and(|fields| {
+                fields.continue_processing
+                    && fields.violation.is_none()
+                    && crate::executor::replacement_fits(fields, payload)
+            })
         {
             self.progress.store(COMPLETED, Ordering::Release);
         }
