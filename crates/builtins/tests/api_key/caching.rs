@@ -17,6 +17,8 @@ const KEY: &[u8] = b"sk-oai-abc123_secret";
 const OTHER: &[u8] = b"sk-oai-zzz999_other";
 
 const VALID: &str = r#"{"valid": true, "username": "alice", "groups": ["reader"], "tenant": "t"}"#;
+const EXPIRED: &str =
+    r#"{"valid": true, "username": "alice", "expires_at": "2020-01-01T00:00:00Z"}"#;
 const MISS: &str = r#"{"valid": false, "reason": "key not found", "tenant": ""}"#;
 
 fn backend() -> Arc<HttpDirectory> {
@@ -193,6 +195,76 @@ async fn a_flood_of_guesses_does_not_evict_a_resolved_record() {
     assert_eq!(directory.len(), 1, "the resolved record is still held");
     let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
     assert_eq!(hit.call_count(), 1, "and is still served without a request");
+}
+
+/// A record that the directory sends already expired denies every time. Held
+/// as a refusal, it costs one request per `negative_ttl_secs` rather than one
+/// per use, and still reads as expired rather than unknown.
+#[tokio::test]
+async fn a_record_that_arrives_expired_is_held_as_a_miss() {
+    let (services, transport) = serving(200, EXPIRED);
+    let directory = cached("ttl_secs: 60\nnegative_ttl_secs: 30");
+
+    for _ in 0..5 {
+        let record = directory
+            .lookup(&PresentedKey::new(KEY), &services)
+            .await
+            .expect("the directory answers")
+            .expect("the record is still there");
+        assert!(
+            record
+                .expires_at
+                .is_some_and(|expiry| expiry < chrono::Utc::now()),
+            "and still says that it has expired"
+        );
+    }
+
+    assert_eq!(transport.call_count(), 1, "one request served five lookups");
+    assert_eq!(
+        directory.len(),
+        0,
+        "it takes no room among resolved records"
+    );
+    assert_eq!(directory.negative_len(), 1);
+}
+
+#[tokio::test]
+async fn without_a_negative_ttl_a_record_that_arrives_expired_is_asked_again() {
+    let (services, transport) = serving(200, EXPIRED);
+    let directory = cached("ttl_secs: 60");
+
+    for _ in 0..3 {
+        let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    }
+
+    assert_eq!(transport.call_count(), 3);
+    assert_eq!(directory.len(), 0);
+    assert_eq!(directory.negative_len(), 0);
+}
+
+#[tokio::test]
+async fn records_that_arrive_expired_are_bounded_as_misses() {
+    let hit = Arc::new(FakeTransport::new().json("api-keys/validate", 200, VALID));
+    let directory =
+        cached("ttl_secs: 60\nnegative_ttl_secs: 60\nmax_entries: 1\nmax_negative_entries: 2");
+    let (expired, _transport) = serving(200, EXPIRED);
+    for n in 0..20_u32 {
+        let guess = format!("sk-oai-expired{n}_x");
+        let _ = directory
+            .lookup(&PresentedKey::new(guess.as_bytes()), &expired)
+            .await;
+    }
+
+    assert!(
+        directory.negative_len() <= 2,
+        "held {}",
+        directory.negative_len()
+    );
+    let services = granting(Arc::clone(&hit));
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    let _ = directory.lookup(&PresentedKey::new(KEY), &services).await;
+    assert_eq!(directory.len(), 1, "the resolved record still has its room");
+    assert_eq!(hit.call_count(), 1);
 }
 
 #[test]

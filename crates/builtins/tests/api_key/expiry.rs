@@ -110,6 +110,7 @@ async fn an_expiry_from_an_http_directory_is_enforced() {
     for extra in [
         serde_json::json!({}),
         serde_json::json!({ "cache": { "ttl_secs": 60 } }),
+        serde_json::json!({ "cache": { "ttl_secs": 60, "negative_ttl_secs": 30 } }),
     ] {
         for (expiry, denial) in [
             ("\"2020-01-01T00:00:00Z\"", Some("auth.key_expired")),

@@ -69,7 +69,8 @@ pub struct CacheConfig {
     /// directory keeps authenticating until its entry expires.
     pub ttl_secs: u64,
 
-    /// How long an unknown credential is remembered as unknown.
+    /// How long an unknown credential is remembered as unknown, and a record
+    /// that the directory sent already expired as expired.
     ///
     /// Short by default relative to the positive TTL: the cost of forgetting a
     /// miss is one extra lookup, while the cost of remembering one too long is
@@ -81,7 +82,7 @@ pub struct CacheConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
 
-    /// How many unknown credentials are held.
+    /// How many unknown credentials and expired records are held.
     ///
     /// Its own ceiling rather than a share of `max_entries`, so a flood of
     /// guesses cannot evict the credentials that are actually in use.
@@ -120,7 +121,8 @@ impl CacheConfig {
 /// One cached answer.
 #[derive(Debug, Clone)]
 struct Entry {
-    /// `None` for a credential the directory did not recognise.
+    /// `None` for a credential the directory did not recognise. In the
+    /// refusals, a record held there because it arrived expired.
     record: Option<KeyRecord>,
     /// Milliseconds since the cache was built, after which this is stale.
     expires_at_ms: u64,
@@ -138,7 +140,8 @@ pub struct CachingDirectory {
     started: Instant,
     /// Resolved records, keyed by digest.
     hits: RwLock<HashMap<[u8; 32], Entry>>,
-    /// Credentials the directory did not recognise, keyed by digest.
+    /// Credentials the directory did not recognise, and records that arrived
+    /// expired, keyed by digest.
     misses: RwLock<HashMap<[u8; 32], Entry>>,
 }
 
@@ -175,7 +178,7 @@ impl CachingDirectory {
         self.hits.read().map_or(0, |map| map.len())
     }
 
-    /// How many unknown credentials are held.
+    /// How many unknown credentials and expired records are held.
     pub fn negative_len(&self) -> usize {
         self.misses.read().map_or(0, |map| map.len())
     }
@@ -283,22 +286,32 @@ impl KeyDirectory for CachingDirectory {
         // behaviour an operator recovering a directory needs.
         let answer = self.inner.lookup(presented, services).await?;
 
+        let expired = answer
+            .as_ref()
+            .and_then(|record| record.expires_at)
+            .is_some_and(|expiry| expiry <= asked);
         match &answer {
-            Some(_) => Self::put(
+            Some(_) if !expired => Self::put(
                 &self.hits,
                 self.config.max_entries,
                 key,
                 Self::entry(answer.clone(), self.config.ttl_secs, now, asked),
                 now,
             ),
-            None if self.config.negative_ttl_secs > 0 => Self::put(
+            // A record that arrives expired would be stale as soon as it was
+            // stored, so it is held with the refusals instead, for their TTL,
+            // and still says that it has expired.
+            _ if self.config.negative_ttl_secs > 0 => Self::put(
                 &self.misses,
                 self.config.max_negative_entries,
                 key,
-                Self::entry(None, self.config.negative_ttl_secs, now, asked),
+                Entry {
+                    record: answer.clone(),
+                    ..Self::entry(None, self.config.negative_ttl_secs, now, asked)
+                },
                 now,
             ),
-            None => {},
+            _ => {},
         }
 
         Ok(answer)

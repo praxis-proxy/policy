@@ -198,6 +198,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **An API key that the directory reports expired is held as a refusal.** The
+  cache stored such a record already stale, so each request with it reached the
+  directory. With `negative_ttl_secs` it is now held for that long, outside the
+  `max_entries` ceiling, and still denies as `auth.key_expired`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **JSON keeps the keys its sender wrote.** In a build where a crate turns on
   the `raw_value` feature of `serde_json`, as `regorus` does for `opa`, an
   object whose only key is `$serde_json::private::RawValue` was read as the

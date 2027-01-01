@@ -883,7 +883,9 @@ If the answer carries an `expires_at` (`expires_at_field`), it must be an
 RFC 3339 timestamp. PPE enforces it on every request, including a cached one, and
 denies one it cannot read, `null` included, as `auth.directory_unavailable`. Set
 `expiry: directory` to leave expiry to the directory; the field is then projected
-like any other.
+like any other. With `cache.negative_ttl_secs`, a record
+that arrives already expired is held with the refusals for that long, and keeps
+denying as `auth.key_expired`; without it, each such request asks the directory.
 
 An invalid key returns HTTP 200 with `valid: false`; a failed directory request
 denies as `auth.directory_unavailable`. In `prefix: "Bearer sk-oai-"`, the
