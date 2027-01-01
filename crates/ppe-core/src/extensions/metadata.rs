@@ -235,7 +235,9 @@ impl AcquiredFacts {
         fetched_at: DateTime<Utc>,
         cache: MetadataCacheDisposition,
     ) -> Result<Self, MetadataInstallError> {
-        let _syntax: &serde_json::value::RawValue = serde_json::from_str(json)
+        // The syntax alone, so that invalid JSON is told from a number outside
+        // the shared domain.
+        let _syntax: serde::de::IgnoredAny = serde_json::from_str(json)
             .map_err(|error| MetadataInstallError::InvalidJson(error.to_string()))?;
         validate_json_number_tokens(json)?;
         let value = crate::json::from_str(json)
