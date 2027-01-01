@@ -565,8 +565,8 @@ A plugin reads the message without the edits of the policy. If it writes a new
 value, the `mask`, `redact`, `hash` and `pii.redact` stages before it are applied
 to that value too, and so is what earlier rules hid or omitted. If a plugin is to
 choose the final value, leave those stages out. If it removes the field, the field
-stays removed and the later stages do not run. Checks before the plugin, in this or
-an earlier rule, are not run again, so put them after it.
+stays removed and the later stages do not run. A check before the plugin is for
+what the plugin reads, and does not look at what it writes.
 
 The rules of an `args:` or `result:` block run in the order that they are written.
 Those of outer layers, such as `global`, run first. A rule that replaces an inherited
@@ -575,8 +575,12 @@ one runs at its own place, not at the place of the other.
 A field rule reads the fields as the plugins before it left them, also those that
 a plugin wrote while it ran for another field or another item of a list. What a
 rule hid is hidden again in what plugins write later, also by a `run(plugin)` step
-after the last rule. A field that a plugin adds where the rule had found none is
-not hidden. Conditions keep reading the request as it came.
+after the last rule. What a rule checked must pass its checks again if a later
+plugin changes it: those after the last plugin of the rule, or all of them if it
+runs none. Each check sees the value as the rules before it left it, and the
+stages before it in its rule, as when the rule ran, and it denies with the same
+code and reason. A field that a plugin adds where the rule had found none is not
+hidden or checked. Conditions keep reading the request as it came.
 
 An empty stage is invalid, including one created by a leading, trailing, or
 doubled `|`.

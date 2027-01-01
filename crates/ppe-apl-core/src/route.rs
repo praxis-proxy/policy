@@ -570,7 +570,7 @@ pub(crate) async fn run_field_rule(
         .stages
         .iter()
         .any(|stage| matches!(stage, Stage::Plugin { .. }));
-    let mut hides = HidingRule::new(pipeline, bag);
+    let mut hides = HidingRule::new(pipeline, bag, source);
     let mut left_by_plugins = Vec::new();
     let mut omissions = Vec::new();
     let mut outcome = Ok(());
@@ -583,7 +583,6 @@ pub(crate) async fn run_field_rule(
             path: &path,
             parents: &parents,
         };
-        hides.found(&path, &parents);
         // A plugin can write this value while it runs for another one.
         if !left_by_plugins.is_empty() {
             match plugins.field_after_plugins(phase, location).await {
@@ -596,8 +595,11 @@ pub(crate) async fn run_field_rule(
                         })?;
                 },
                 FieldAfterPlugins::Removed => {
-                    left_by_plugins.push((path.clone(), parents, FieldAfterPlugins::Removed));
-                    *modified |= omit_field(root, path, &mut omissions, plugins, phase).await;
+                    let left = FieldAfterPlugins::Removed;
+                    left_by_plugins.push((path.clone(), parents.clone(), left));
+                    *modified |=
+                        omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
+                    hides.found(path, parents, None);
                     continue;
                 },
                 FieldAfterPlugins::Unknown => {},
@@ -623,7 +625,7 @@ pub(crate) async fn run_field_rule(
                 }
             },
             FieldOutcome::Omit => {
-                *modified |= omit_field(root, path, &mut omissions, plugins, phase).await;
+                *modified |= omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
             },
             FieldOutcome::Deny { reason, .. } => {
                 outcome = Err(Decision::Deny {
@@ -633,6 +635,8 @@ pub(crate) async fn run_field_rule(
                 break;
             },
         }
+        // Without a plugin, the checks ran on the value as it was.
+        hides.found(path, parents, (!runs_plugins).then_some(current));
     }
     *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
     outcome?;

@@ -2180,6 +2180,19 @@ pub(crate) async fn evaluate_pipeline_at(
     PipelineEvaluation { outcome, taints }
 }
 
+/// Whether `stage` is a check, which [`check`] runs.
+pub(crate) fn is_check(stage: &Stage) -> bool {
+    matches!(
+        stage,
+        Stage::Type(_)
+            | Stage::Length { .. }
+            | Stage::Range { .. }
+            | Stage::Enum { .. }
+            | Stage::Regex { .. }
+            | Stage::Validate { .. }
+    )
+}
+
 /// Whether `value` passes `stage`, if that is a check: a type, `len`, a range,
 /// `enum`, `regex` or `validate`. Any other stage passes. A check reads nothing
 /// but the value, so it can run again on a value that a plugin writes later.

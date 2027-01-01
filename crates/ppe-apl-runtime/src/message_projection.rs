@@ -292,8 +292,9 @@ pub(crate) fn envelope_reason(replaced: EnvelopeReplaced, block: &str) -> String
             "the `{block}:` pipeline and plugin payload disagree on parent structure or array indexes"
         ),
         EnvelopeError::Added => format!(
-            "a plugin added a `{part}` after the `{block}:` rules had edited or hidden \
-             a value in another part of the message; put the plugin before the field rules"
+            "a plugin added a `{part}` after the `{block}:` rules had checked, edited or \
+             hidden a value in another part of the message; put the plugin before the field \
+             rules"
         ),
         EnvelopeError::NamesAnother => format!(
             "a plugin added a `{part}` that the `{block}:` rules would read in the place of \

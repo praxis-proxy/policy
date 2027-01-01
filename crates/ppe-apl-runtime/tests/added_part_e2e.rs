@@ -503,16 +503,20 @@ async fn a_rule_reads_the_last_of_two_parts_that_plugins_add() {
     };
     let check = "args.id | len(..100)";
     assert_eq!(
-        run(&["run(a)", check, "run(b)", "args.id | redact"]).await,
+        run(&["run(a)", "args.zz | str", "run(b)", "args.id | redact"]).await,
         Ok(json!([
             text("hello"),
             prompt_request("a"),
             tool_call("[REDACTED]", "1")
         ])),
     );
-    let left = run(&["run(a)", "args.id | redact", "run(b)", check]).await;
-    let reason = left.expect_err("the prompt request was edited");
-    assert!(reason.contains("a plugin added a `ToolCall`"), "{reason}");
+    // A rule that hid or checked a value in the prompt request could no longer
+    // follow it.
+    for (first, done) in [("args.id | redact", "edited"), (check, "checked")] {
+        let left = run(&["run(a)", first, "run(b)", check]).await;
+        let reason = left.expect_err(&format!("the prompt request was {done}"));
+        assert!(reason.contains("a plugin added a `ToolCall`"), "{reason}");
+    }
 }
 
 /// The first of two parts is read, unless they look the same.

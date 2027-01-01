@@ -132,6 +132,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   `PluginInvoker` needs the new methods `take_plugin_edits` and
   `field_after_plugins`, and one that wraps another must forward them. A `RoutePayload` can only be built with its constructors.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: what a field rule checked is checked again after a later plugin.** A
+  plugin in a later rule or step could write a value that the rule's type, `len`,
+  range, `enum` or `regex` check refuses, and it left unchecked. The value must now
+  pass the checks after the last plugin of the rule, or all of them if it runs none,
+  and the request denies with the code and reason of the rule. As for a hidden value,
+  it also denies if a plugin changes the lists or objects around the value, if PPE can
+  no longer tell which part of the message the rule read, or if a plugin adds a part
+  that a later rule would read instead.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Breaking: field rules read a part that a plugin adds.** If a message had no tool
   call, result, resource or prompt and a plugin adds one, the rules after the plugin
   read it. They went on reading the text of the message, which they now leave as it is.

@@ -407,6 +407,109 @@ async fn rules_and_the_message_agree_after_every_plugin() {
     }
 }
 
+/// A check holds for the value that leaves, also one that a later plugin writes.
+/// It then denies as it would have if the value had come with the request.
+#[tokio::test]
+async fn what_a_rule_checked_is_checked_again_after_a_later_plugin() {
+    let fields = json!({"priority": "high", "kept": "x"});
+    let items = json!({"items": [{"priority": "high"}, {"priority": "low"}], "kept": "x"});
+    let code = json!({"code": "abcdef"});
+    let check = "priority: enum(low, high)";
+    let items_check = "items.priority: enum(low, high)";
+    let code_check = "code: regex(\"^[*]+[a-z]{2}$\")";
+    let mut urgent = fields.clone();
+    urgent["priority"] = json!("urgent");
+    let mut urgent_items = items.clone();
+    urgent_items["items"][0]["priority"] = json!("urgent");
+    urgent_items["items"][1]["priority"] = json!("urgent");
+    // The check sees what the earlier `mask` left, as it did when it ran.
+    let masked_code = json!({"code": "****z1"});
+    let mut low = fields.clone();
+    low["priority"] = json!("low");
+    for (before, rules, expected) in [
+        // In another rule, in a list, and as a step.
+        (
+            &fields,
+            vec![check, "kept: run(urgent)"],
+            Err((&urgent, check)),
+        ),
+        (
+            &items,
+            vec![items_check, "kept: run(urgent)"],
+            Err((&urgent_items, items_check)),
+        ),
+        (&fields, vec![check, "run(urgent)"], Err((&urgent, check))),
+        (
+            &items,
+            vec![items_check, "run(urgent)"],
+            Err((&urgent_items, items_check)),
+        ),
+        // The checks after the last plugin of a rule hold on.
+        (
+            &fields,
+            vec!["priority: run(low) | enum(low, high)", "kept: run(urgent)"],
+            Err((&urgent, check)),
+        ),
+        // A check before the plugin of its rule is for what the plugin reads.
+        (
+            &fields,
+            vec!["priority: enum(low, high) | run(urgent)"],
+            Ok(urgent.clone()),
+        ),
+        (&fields, vec![check, "kept: run(low)"], Ok(low.clone())),
+        (
+            &fields,
+            vec![check, "kept: run(set_kept)"],
+            Ok(json!({"priority": "high", "kept": "token-of"})),
+        ),
+        (&fields, vec![check], Ok(fields.clone())),
+        (&urgent, vec![check], Err((&urgent, check))),
+        // A check sees the value before the rules after it hid it, and after the
+        // rules before it did.
+        (
+            &fields,
+            vec![check, "priority: redact", "run(urgent)"],
+            Err((&urgent, check)),
+        ),
+        (
+            &fields,
+            vec![check, "priority: redact", "run(low)"],
+            Ok(json!({"priority": "[REDACTED]", "kept": "x"})),
+        ),
+        (
+            &code,
+            vec!["code: mask(2)", code_check, "run(set_code)"],
+            Ok(json!({"code": "****zz"})),
+        ),
+        (
+            &code,
+            vec!["code: mask(2)", code_check, "run(set_code_digit)"],
+            Err((&masked_code, code_check)),
+        ),
+    ] {
+        for place in PLACES {
+            if !place.can_hold(&rules) {
+                continue;
+            }
+            let expected = match &expected {
+                Ok(fields) => Ok(fields.clone()),
+                Err((fields, rule)) => {
+                    let in_place = Box::pin(leaves(place, &[*rule], &[*fields])).await;
+                    Err(in_place.expect_err("the check denies in place"))
+                },
+            };
+            let left = Box::pin(leaves(place, &rules, &[before])).await;
+            assert_eq!(left, expected, "{place:?} {rules:?}");
+        }
+    }
+    // As for a hidden value, PPE cannot tell which item a check was for.
+    for place in [Place::Steps, Place::ResultSteps] {
+        let left = Box::pin(run(place, &[items_check, "run(add_item)"], &items)).await;
+        let reason = left.expect_err("the list changed");
+        assert!(reason.contains("a rule had handled"), "{place:?} {reason}");
+    }
+}
+
 /// A part of a condition can settle it when another part has no answer: `kept` is
 /// text, and not a Boolean.
 #[tokio::test]
@@ -489,9 +592,10 @@ async fn a_rule_after_a_plugin_needs_to_find_its_call() {
             let left = Box::pin(run_on(place, &[rule], &parts)).await;
             assert!(left.is_ok(), "{place:?} {rule} {left:?}");
         }
-        // Nothing has to find the call after a check.
+        // A check before the plugin has to find the call too, since it holds for
+        // the value that leaves.
         let left = Box::pin(run_on(place, &["id: enum(a)", "run(trim)"], &parts)).await;
-        assert!(left.is_ok(), "{place:?} {left:?}");
+        assert!(left.is_err(), "{place:?} {left:?}");
     }
 }
 
@@ -530,7 +634,15 @@ impl Place {
 }
 
 /// The plugins by name, with what each does to the fields of the message.
-const PLUGINS: [(&str, fn(&mut Value)); 19] = [
+const PLUGINS: [(&str, fn(&mut Value)); 24] = [
+    ("add_item", |fields| {
+        let items = fields["items"].as_array_mut().expect("a list");
+        items.push(json!({"priority": "low"}));
+    }),
+    ("urgent", |fields| each_priority(fields, "urgent")),
+    ("low", |fields| each_priority(fields, "low")),
+    ("set_code", |fields| fields["code"] = json!("zzzzzz")),
+    ("set_code_digit", |fields| fields["code"] = json!("zzzzz1")),
     ("set_kept", |fields| fields["kept"] = json!("token-of")),
     ("set_text", |fields| *fields = json!("111-22-3333")),
     ("set_number", |fields| *fields = json!(5)),
@@ -589,6 +701,23 @@ const PLUGINS: [(&str, fn(&mut Value)); 19] = [
     }),
 ];
 
+fn each_priority(value: &mut Value, priority: &str) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                match name.as_str() {
+                    "priority" => *field = json!(priority),
+                    _ => each_priority(field, priority),
+                }
+            }
+        },
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| each_priority(item, priority)),
+        _ => {},
+    }
+}
+
 fn each_text(value: &mut Value, edit: &dyn Fn(&str) -> Value) {
     match value {
         Value::Object(fields) => fields.values_mut().for_each(|field| each_text(field, edit)),
@@ -606,6 +735,13 @@ async fn run(place: Place, rules: &[&str], fields: &Value) -> Result<Value, Stri
 /// The same for a message with several calls or results, which share their ID.
 /// Rules and plugins work on the first.
 async fn run_on(place: Place, rules: &[&str], parts: &[Value]) -> Result<Value, String> {
+    let parts: Vec<&Value> = parts.iter().collect();
+    let left = Box::pin(leaves(place, rules, &parts)).await;
+    left.map_err(|(_, reason)| reason)
+}
+
+/// The same, with the code of a denial before its reason.
+async fn leaves(place: Place, rules: &[&str], parts: &[&Value]) -> Result<Value, (String, String)> {
     let hook = match place {
         Place::Args | Place::Steps => "cmf.tool_pre_invoke",
         Place::Result | Place::ResultSteps => "cmf.tool_post_invoke",
@@ -684,7 +820,7 @@ async fn run_on(place: Place, rules: &[&str], parts: &[Value]) -> Result<Value, 
             },
         },
     };
-    message.content = parts.iter().map(part).collect();
+    message.content = parts.iter().copied().map(part).collect();
     let extensions = Extensions {
         meta: Some(Arc::new(MetaExtension {
             entity_type: Some("tool".to_owned()),
@@ -697,7 +833,8 @@ async fn run_on(place: Place, rules: &[&str], parts: &[Value]) -> Result<Value, 
         .invoke_named::<CmfHook>(hook, MessagePayload { message }, extensions, None)
         .await;
     if !result.continue_processing {
-        return Err(result.violation.expect("a violation").reason);
+        let violation = result.violation.expect("a violation");
+        return Err((violation.code, violation.reason));
     }
     let payload = result.modified_payload.expect("the final payload");
     let payload = payload

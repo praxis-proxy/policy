@@ -939,9 +939,17 @@ if the plugin writes a new `id` instead, that one is masked.
 - A check such as `enum` that stands after a plugin sees the plugin's value and can deny
   it. In a list, the checks after the last plugin of a rule look at an item again if the
   plugin changed it while it ran for another one.
-- If a plugin changes a field after the last rule that checks it, the plugin's value
-  leaves unchecked. Before, a value that a `run(plugin) | enum(...)` rule had accepted
-  replaced it. Put checks after the last plugin.
+- If a plugin in a later rule or step changes a field that a rule has checked, the new
+  value must pass the checks of that rule again, and the request denies with the code
+  and reason of the rule. Those are the checks after the last plugin of the rule, or all
+  of them if it runs none: in `str | run(tokenizer)`, `str` is for what the plugin
+  reads. A check sees the value as the rules before it left it, so after
+  `code: mask(2)` it sees the masked value, but not what a later rule hid. Before, the
+  plugin's value left unchecked, and with a `run(plugin) | enum(...)` rule, the value
+  that the rule had accepted replaced it.
+- As for a hidden value, the request denies if a plugin changes the lists or objects
+  around a value that a rule checked, for example by adding an item to the list, or if
+  PPE can no longer tell which part of the message the rule read.
 - If a plugin sets a field to `null` or a number, a later `mask`, `str` or `len` on it
   denies. If an earlier rule had hidden the field, PPE redacts a number first, so they
   see `[REDACTED]`.
@@ -949,8 +957,8 @@ if the plugin writes a new `id` instead, that one is masked.
   `redact` or `hash` fills it again.
 - A field rule after a plugin denies if PPE can no longer tell which tool call, result or
   other part it means, for example because two calls share an ID and a name.
-- A field that a plugin adds where the rule had found none is not hidden. Put the rule
-  after the plugin.
+- A field that a plugin adds where the rule had found none is not hidden or checked.
+  Put the rule after the plugin.
 - If a plugin adds a tool call, result, resource or prompt to a message that had none,
   the rules after it read that part, as if it had come with the message. Before, they
   went on reading the text of the message, and the new part left unchecked. The same goes
@@ -961,9 +969,9 @@ if the plugin writes a new `id` instead, that one is masked.
 - Those rules no longer read the text or the other part, which then leaves as it is. So
   `"**": redact`, which redacted the text, now denies, as it does for any message with
   such a part. Name a field instead, such as `"**.id": redact`.
-- If a rule had already changed or hidden a value in the text or the other part when the
-  plugin added the new one, the next rule denies. This includes a rule that runs the
-  plugin as one of its stages. If the plugin put the new part in the place of the old
+- If a rule had already checked, changed or hidden a value in the text or the other part
+  when the plugin added the new one, the next rule denies. This includes a rule that runs
+  the plugin as one of its stages. If the plugin put the new part in the place of the old
   one, the request denies even without a next rule. Put the plugin before the field
   rules.
 - A rule that omits every field with `"**"` also omits what a plugin adds later. If the
