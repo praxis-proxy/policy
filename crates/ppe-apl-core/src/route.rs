@@ -571,7 +571,7 @@ pub(crate) async fn run_field_rule(
         .iter()
         .any(|stage| matches!(stage, Stage::Plugin { .. }));
     let mut hides = HidingRule::new(pipeline, bag, source);
-    let mut left_by_plugins = Vec::new();
+    let mut plugin_ran = false;
     let mut omissions = Vec::new();
     let mut outcome = Ok(());
     for path in paths {
@@ -584,7 +584,7 @@ pub(crate) async fn run_field_rule(
             parents: &parents,
         };
         // A plugin can write this value while it runs for another one.
-        if !left_by_plugins.is_empty() {
+        if plugin_ran {
             match plugins.field_after_plugins(phase, location).await {
                 FieldAfterPlugins::Holds(value) => {
                     current = hidden
@@ -595,8 +595,6 @@ pub(crate) async fn run_field_rule(
                         })?;
                 },
                 FieldAfterPlugins::Removed => {
-                    let left = FieldAfterPlugins::Removed;
-                    left_by_plugins.push((path.clone(), parents.clone(), left));
                     *modified |=
                         omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
                     hides.found(path, parents, None);
@@ -610,10 +608,7 @@ pub(crate) async fn run_field_rule(
         )
         .await;
         taints.extend(eval.taints);
-        if runs_plugins {
-            let left = plugins.field_after_plugins(phase, location).await;
-            left_by_plugins.push((path.clone(), parents.clone(), left));
-        }
+        plugin_ran |= runs_plugins;
         match eval.outcome {
             FieldOutcome::Pass => {},
             FieldOutcome::Replace(new_val) => {
@@ -640,36 +635,9 @@ pub(crate) async fn run_field_rule(
     }
     *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
     outcome?;
-    // While it ran for one value, a plugin may have changed another one that the
-    // rule had already checked.
-    if runs_plugins {
-        let checks = after_last_plugin(pipeline, bag);
-        for (path, parents, left) in &left_by_plugins {
-            let location = FieldLocation { parents, path };
-            let now = plugins.field_after_plugins(phase, location).await;
-            if now == *left {
-                continue;
-            }
-            let deny = |reason| Decision::Deny {
-                reason: Some(reason),
-                rule_source: source.to_owned(),
-            };
-            let value = match &now {
-                FieldAfterPlugins::Holds(value) => value,
-                FieldAfterPlugins::Removed => continue,
-                FieldAfterPlugins::Unknown => return Err(deny(hiding::MOVED.to_owned())),
-            };
-            let value = hidden.hide_value(path, value.clone()).map_err(deny)?;
-            let eval = evaluate_pipeline_at(
-                &checks, &value, bag, plugins, field, phase, location, hidden,
-            )
-            .await;
-            if let FieldOutcome::Deny { reason, .. } = eval.outcome {
-                return Err(deny(reason));
-            }
-        }
-    }
     hidden.add(hides);
+    // While it ran for one value, a plugin may have changed another one that the
+    // rule had already checked, which the checks then look at again.
     if runs_plugins {
         *modified |= hidden
             .follow_plugins(root, plugins, phase, false, source)
