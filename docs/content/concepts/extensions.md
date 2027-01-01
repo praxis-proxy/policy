@@ -189,7 +189,7 @@ Four capabilities grant write tokens rather than read access:
 | Capability | Grants |
 |---|---|
 | `append_labels` | add a taint or classification label (monotonic; cannot remove) |
-| `append_delegation` | extend the delegation chain (monotonic); the origin, the current actor and the age change only with a new hop; the actor only if its `subject_id` is the actor before, if there was one; the age never falls |
+| `append_delegation` | extend the delegation chain (monotonic); the origin, the current actor and the age change only with a new hop; the actor only if the writer names one and the new hop's `subject_id` is the actor before, if there was one; the age never falls |
 | `write_headers` | rewrite request and response headers (implies `read_headers`) |
 | `write_candidate_constraint` | narrow the backends the router may select |
 
@@ -237,7 +237,8 @@ enforces the tier:
   never removed) and the delegation chain (extended via `append_delegation`, or
   by the result of a delegator). A writer that adds a hop also names the new
   actor, and PPE cannot check that name, so grant `append_delegation` only to a
-  plugin that you trust with it.
+  plugin that you trust with it. A writer that names no actor keeps the one
+  before.
 - Mutable: may be rewritten. HTTP headers (via `write_headers`) and the
   custom namespace.
 

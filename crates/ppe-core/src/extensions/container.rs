@@ -701,8 +701,10 @@ fn narrow_candidates(
 ///
 /// - `origin_subject_id` is the chain's root identity, and is taken only when
 ///   canonical state has none.
-/// - `actor_subject_id` is taken only when the first new hop names the standing
-///   actor as the one who delegated. The chain then still shows that actor.
+/// - `actor_subject_id` is taken only when the writer names an actor and the
+///   first new hop names the standing actor, if there is one, as the one who
+///   delegated. The chain then still shows that actor. A writer that names no
+///   actor leaves the standing one.
 /// - `age_seconds` never falls, so a writer cannot make a chain look fresh. An
 ///   age that is not a number stays.
 pub(crate) fn extended_delegation(
@@ -717,10 +719,11 @@ pub(crate) fn extended_delegation(
         if merged.origin_subject_id.is_none() {
             merged.origin_subject_id = owned.origin_subject_id;
         }
-        if merged
-            .actor_subject_id
-            .as_ref()
-            .is_none_or(|actor| *actor == new_hop.subject_id)
+        if owned.actor_subject_id.is_some()
+            && merged
+                .actor_subject_id
+                .as_ref()
+                .is_none_or(|actor| *actor == new_hop.subject_id)
         {
             merged.actor_subject_id = owned.actor_subject_id;
         }
@@ -2261,6 +2264,12 @@ mod tests {
                 Some(slot(alice, &["alice"], Some("bot"), f64::NAN)),
                 slot(alice, &["alice", "bot"], Some("tool"), 5.0),
                 (alice, Some("tool"), f64::NAN),
+            ),
+            // The writer names no one as acting.
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], None, 90.0),
+                (alice, Some("bot"), 90.0),
             ),
             // The new hop leaves out who was acting.
             (

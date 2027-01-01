@@ -993,6 +993,22 @@ mod tests {
                 "{update:?}"
             );
         }
+
+        let mut update = slot(&["alice", "bot"], "gateway", 0.0);
+        update.actor_subject_id = None;
+        let mut payload = DelegationPayload::new("tok", "tool");
+        payload.delegation_update = Some(update);
+        let ext = payload.apply_to_extensions(Extensions {
+            delegation: Some(Arc::new(slot(&["alice"], "bot", 60.0))),
+            ..Default::default()
+        });
+        let delegation = ext.delegation.expect("the slot stays");
+        assert_eq!(delegation.chain.len(), 2, "the hop is appended");
+        assert_eq!(
+            delegation.actor_subject_id.as_deref(),
+            Some("bot"),
+            "an update that names no actor keeps the standing one"
+        );
     }
 
     #[test]

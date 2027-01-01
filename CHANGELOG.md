@@ -219,8 +219,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **Plugins stay within their capabilities.** `write_candidate_constraint` only
   narrows the backends that are allowed. A new hop is needed to change who acts
-  in a delegation, and it has to follow from the actor before. A
-  `delegation_update` without the request's whole chain is dropped. `restrict`
+  in a delegation, and it has to follow from the actor before; a writer that
+  names no actor keeps the one before. A `delegation_update` without the
+  request's whole chain is dropped. `restrict`
   narrows a constraint that is already there.
   ([#496](https://github.com/praxis-proxy/policy/pull/496))
 - **A denial or lost answer is not taken for an allow.**
