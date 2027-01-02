@@ -35,11 +35,19 @@ pub struct ToolMetadata {
     pub description: Option<String>,
 
     /// Input JSON schema.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json::optional_value"
+    )]
     pub input_schema: Option<serde_json::Value>,
 
     /// Output JSON schema.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json::optional_value"
+    )]
     pub output_schema: Option<serde_json::Value>,
 
     /// Source server ID.
@@ -51,7 +59,7 @@ pub struct ToolMetadata {
     pub namespace: Option<String>,
 
     /// Tool annotations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::object")]
     pub annotations: HashMap<String, serde_json::Value>,
 }
 
@@ -78,7 +86,7 @@ pub struct ResourceMetadata {
     pub server_id: Option<String>,
 
     /// Resource annotations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::object")]
     pub annotations: HashMap<String, serde_json::Value>,
 }
 
@@ -93,7 +101,11 @@ pub struct PromptMetadata {
     pub description: Option<String>,
 
     /// Prompt arguments schema.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json::optional_list"
+    )]
     pub arguments: Option<Vec<serde_json::Value>>,
 
     /// Source server ID.
@@ -101,7 +113,7 @@ pub struct PromptMetadata {
     pub server_id: Option<String>,
 
     /// Prompt annotations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::object")]
     pub annotations: HashMap<String, serde_json::Value>,
 }
 

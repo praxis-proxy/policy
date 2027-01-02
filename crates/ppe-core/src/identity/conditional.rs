@@ -28,6 +28,7 @@
 // chosen branch must fill its group's `fills:` slot. The engine reads no
 // plugin's config to enforce either.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -49,6 +50,7 @@ use crate::identity::IdentityPayload;
 use crate::identity::credential::{
     ExtractionError, single_header_ci, split_auth_scheme, unverified_jwt_issuer,
 };
+use crate::plugin::PluginMode;
 use crate::registry::{AnyHookHandler, HookEntry};
 
 /// The denial when no resolver recognized the credential, or when no entry
@@ -74,13 +76,13 @@ pub const VIOLATION_SLOT_COLLISION: &str = "auth.slot_collision";
 /// other slots, which is a configuration fault rather than a bad credential.
 pub const VIOLATION_SLOT_UNFILLED: &str = "auth.slot_unfilled";
 
-/// The denial when a chosen `first_applicable:` branch cannot run as
-/// configured: a resolver has no `identity.resolve` handler, its `config:`
-/// override could not be built, or it was disabled, failed or was skipped. A
-/// matching `when:` step whose resolver has no handler or whose override could
-/// not be built is denied the same way, as is a plain step whose override could
-/// not be built, and every request on a list with a group when one of its
-/// resolvers is registered in mode `transform`.
+/// The denial when a resolver that a request must run cannot run as configured:
+/// it has no `identity.resolve` handler, it is disabled, or its `config:`
+/// override could not be built. That goes for a plain step, a matching `when:`
+/// step and a chosen `first_applicable:` branch. A chosen branch is also denied
+/// when one of its resolvers failed or was skipped, and so is every request on a
+/// list with a group when one of its resolvers is registered in mode
+/// `transform`.
 pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 
 /// Write the request attributes an `authentication:` condition may read: the
@@ -94,8 +96,11 @@ pub const VIOLATION_RESOLVER_UNAVAILABLE: &str = "auth.resolver_unavailable";
 /// praxis-policy-apl-cmf writes these keys for `authorization:` by calling
 /// this, so a condition choosing a resolver and a rule reading the same key
 /// see the same value. The `Authorization` split is the one a resolver's
-/// prefix gate makes, and a header the resolver would refuse as ambiguous
-/// writes neither key.
+/// prefix gate makes.
+///
+/// A header the request carries under two spellings is noted as ambiguous, and
+/// so are the keys split from it: the resolver would refuse it, and the bag
+/// could only hold whichever value it wrote last.
 pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) {
     if let Some(method) = &http.method {
         bag.set("http.method", method.clone());
@@ -106,14 +111,15 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
     if let Some(host) = &http.host {
         bag.set("http.host", host.clone());
     }
-    for (name, value) in &http.request_headers {
-        bag.set(
-            format!("http.request_headers.{}", name.to_lowercase()),
-            value.clone(),
-        );
-    }
-    let Ok(value) = single_header_ci(&http.request_headers, "authorization") else {
-        return;
+    extract_header_attributes(&http.request_headers, "http.request_headers.", bag);
+    let value = match single_header_ci(&http.request_headers, "authorization") {
+        Ok(value) => value,
+        Err(ExtractionError::Ambiguous) => {
+            bag.set_ambiguous("http.authorization.scheme");
+            bag.set_ambiguous("http.authorization.credentials");
+            return;
+        },
+        Err(_) => return,
     };
     match split_auth_scheme(value) {
         (scheme, Some(credentials)) if !scheme.is_empty() => {
@@ -126,6 +132,24 @@ pub fn extract_request_attributes(http: &HttpExtension, bag: &mut AttributeBag) 
             bag.set("http.authorization.credentials", bare);
         },
         _ => {},
+    }
+}
+
+/// Write each header under `prefix` and its lowercased name. One that `headers`
+/// holds under two spellings is noted as ambiguous.
+pub fn extract_header_attributes(
+    headers: &HashMap<String, String>,
+    prefix: &str,
+    bag: &mut AttributeBag,
+) {
+    let mut written = HashSet::with_capacity(headers.len());
+    for (name, value) in headers {
+        let key = format!("{prefix}{}", name.to_ascii_lowercase());
+        if written.insert(key.clone()) {
+            bag.set(key, value.clone());
+        } else {
+            bag.set_ambiguous(key);
+        }
     }
 }
 
@@ -174,9 +198,9 @@ impl<'a> ConditionInput<'a> {
     /// It runs the way authorization runs one, on its own task under a budget,
     /// so a decision point that hangs or panics is an error too.
     ///
-    /// A header the request carries under two spellings is an error to read. The
-    /// bag lowercases names, so it would hold whichever value it wrote last, and
-    /// a condition must not choose a resolver from a value no resolver reads.
+    /// A header the request carries under two spellings is an error to read: a
+    /// condition must not choose a resolver from a value no resolver reads. It is
+    /// looked for here so that the reason names the header.
     /// What headers a decision point's condition reads is not known, so any such
     /// header is an error for one.
     async fn holds(&self, condition: &AuthenticationCondition) -> Result<bool, ConditionError> {
@@ -372,25 +396,30 @@ fn prepare(steps: Vec<PlanStep>, wrap: impl Fn(usize) -> Wrap) -> Vec<Step> {
         .collect()
 }
 
-/// The handlers `steps` run, or why one of them cannot.
+/// The handlers `steps` run, or why one of them cannot. The executor skips a
+/// disabled resolver, so running the others would let the request on without it.
 async fn resolve_steps(
     steps: &[Step],
     builder: &dyn BuildOverride,
 ) -> Result<Vec<HookEntry>, String> {
     let mut run = Vec::with_capacity(steps.len());
     for step in steps {
-        match step {
-            Step::Ready(entry) => run.push(entry.clone()),
-            Step::Lazy(lazy) => match lazy.entry(builder).await {
-                Some(entry) => run.push(entry),
-                None => {
-                    return Err(format!(
-                        "the `config:` override of resolver `{}` could not be built",
-                        lazy.base.plugin_ref.name()
-                    ));
-                },
-            },
+        let entry = match step {
+            Step::Ready(entry) => entry.clone(),
+            Step::Lazy(lazy) => lazy.entry(builder).await.ok_or_else(|| {
+                format!(
+                    "the `config:` override of resolver `{}` could not be built",
+                    lazy.base.plugin_ref.name()
+                )
+            })?,
+        };
+        if entry.plugin_ref.mode() == PluginMode::Disabled {
+            return Err(format!(
+                "resolver `{}` is disabled",
+                entry.plugin_ref.name()
+            ));
         }
+        run.push(entry);
     }
     Ok(run)
 }
@@ -514,8 +543,9 @@ impl AuthenticationPlan {
     }
 
     /// Append resolvers that run on every request. A request is denied with
-    /// `auth.resolver_unavailable` while one of their overrides cannot be
-    /// built, rather than running the plugin with its base config.
+    /// `auth.resolver_unavailable` while one of them is disabled, and while one
+    /// of their overrides cannot be built, rather than running the plugin with
+    /// its base config.
     pub(crate) fn push_always(&mut self, run: Vec<PlanStep>) {
         let steps = prepare(run, self.plain_wrap());
         self.units.push(Unit::Always(steps));
@@ -611,7 +641,8 @@ impl AuthenticationPlan {
     ///
     /// Returns a [`Refusal`] when a condition cannot be evaluated, when a group
     /// has no branch that holds, when no entry applies, or when an entry that
-    /// runs has a `config:` override that cannot be built.
+    /// runs has a resolver that is disabled or a `config:` override that cannot
+    /// be built.
     pub(crate) async fn select(
         &self,
         extensions: &Extensions,
@@ -621,7 +652,9 @@ impl AuthenticationPlan {
         if let Some(reason) = &self.refused {
             return Err(unavailable(reason.clone(), Vec::new()));
         }
-        let input = ConditionInput::new(extensions, pdps);
+        // A list without conditions needs none.
+        let conditions = OnceLock::new();
+        let input = || conditions.get_or_init(|| ConditionInput::new(extensions, pdps));
         let mut selection = Selection::default();
         let mut applied = false;
         for (index, unit) in self.units.iter().enumerate() {
@@ -641,7 +674,7 @@ impl AuthenticationPlan {
                     condition,
                     entries,
                 } => {
-                    let holds = input.holds(condition).await.map_err(|error| {
+                    let holds = input().holds(condition).await.map_err(|error| {
                         condition_refusal(&mut selection.notes, index, id.as_deref(), &error)
                     })?;
                     if holds {
@@ -681,7 +714,7 @@ impl AuthenticationPlan {
                             fallback = Some((position, branch));
                             break;
                         };
-                        let holds = input.holds(condition).await.map_err(|error| {
+                        let holds = input().holds(condition).await.map_err(|error| {
                             let label = branch_label(branch.id.as_deref(), position);
                             condition_refusal(&mut selection.notes, index, Some(&label), &error)
                         })?;
@@ -761,18 +794,25 @@ fn unrecognized(reason: String, notes: Vec<DecisionNote>) -> Refusal {
 }
 
 /// The refusal when the chosen branch or matching `when:` step cannot run as
-/// configured. Logged, since it is a fault an operator fixes rather than a
-/// credential a caller retries.
+/// configured.
 fn unavailable(reason: String, notes: Vec<DecisionNote>) -> Refusal {
-    tracing::warn!(
-        reason = %reason,
-        "a chosen authentication entry cannot run, so the request is denied with \
-         auth.resolver_unavailable",
-    );
     Refusal {
         violation: Box::new(PluginViolation::new(VIOLATION_RESOLVER_UNAVAILABLE, reason)),
         notes,
     }
+}
+
+/// The violation when a resolver was turned off after it had been chosen, so that
+/// the executor left it out.
+pub(crate) fn turned_off(resolver: Option<&str>) -> PluginViolation {
+    let resolver = resolver.map_or_else(
+        || "a resolver".to_owned(),
+        |name| format!("resolver '{name}'"),
+    );
+    PluginViolation::new(
+        VIOLATION_RESOLVER_UNAVAILABLE,
+        format!("{resolver} was turned off before it could run"),
+    )
 }
 
 /// The violation when a branch the request chose did not do what it must,
@@ -908,7 +948,8 @@ fn condition_refusal(
 
 /// A chosen branch's resolver for one request, recording how far it got: it
 /// completes when it returns a result that continues the pipeline without a
-/// violation. One that is skipped, fails or times out does not.
+/// violation, with a payload the executor takes. One that is skipped, fails,
+/// times out or returns a payload of another type does not.
 struct Tracked {
     inner: Arc<dyn AnyHookHandler>,
     progress: Arc<AtomicU8>,
@@ -926,7 +967,11 @@ impl AnyHookHandler for Tracked {
         let result = self.inner.invoke(payload, extensions, ctx).await?;
         if result
             .downcast_ref::<ErasedResultFields>()
-            .is_some_and(|fields| fields.continue_processing && fields.violation.is_none())
+            .is_some_and(|fields| {
+                fields.continue_processing
+                    && fields.violation.is_none()
+                    && crate::executor::replacement_fits(fields, payload)
+            })
         {
             self.progress.store(COMPLETED, Ordering::Release);
         }
@@ -1159,8 +1204,6 @@ fn slot_denial(code: &'static str, reason: String) -> Box<dyn std::any::Any + Se
     reason = "tests"
 )]
 mod tests {
-    use std::collections::HashMap;
-
     use base64::Engine as _;
     use praxis_policy_apl_core::authentication::{AuthenticationEntry, parse_authentication_entry};
     use praxis_policy_apl_core::step::{PdpCall, PdpDecision, PdpDialect, PdpError};
@@ -1361,6 +1404,15 @@ mod tests {
             ),
             "the whole value is the credentials"
         );
+    }
+
+    #[test]
+    fn a_header_attribute_folds_only_ascii_case() {
+        let ext = request_with("GET", "/", &[("x-api-\u{212A}ey", "look-alike")]);
+        let mut bag = AttributeBag::new();
+        extract_request_attributes(ext.http.as_deref().unwrap(), &mut bag);
+
+        assert_eq!(bag.get_string("http.request_headers.x-api-key"), None);
     }
 
     #[test]

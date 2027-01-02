@@ -336,7 +336,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -468,7 +468,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -567,7 +567,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -685,7 +685,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -808,7 +808,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -919,7 +919,7 @@ route:
     )
     .await;
 
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let registry = cfg.plugins.clone();
     let plan = cache.get_or_build(route, &registry, &mgr).await;
 
@@ -1035,7 +1035,7 @@ async fn run_route(
     cfg: &praxis_policy_apl_core::test_util::TestPolicy,
 ) -> (Decision, AttributeBag, Extensions) {
     let cache = DispatchCache::new();
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let plan = cache.get_or_build(route, &cfg.plugins, mgr).await;
     let session_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let invoker = Arc::new(

@@ -3918,14 +3918,92 @@ routes:
             disabled.get_plugin("step").expect("registered").disable();
             let (removed, _) = judged_engine(&mounts, &plugins, "", "[step]").await;
             assert!(removed.unregister("step").is_some());
+            let steps = "[{ name: step, config: { tag: own } }]";
+            let (removed_with_config, _) = judged_engine(&mounts, &plugins, "", steps).await;
+            assert!(removed_with_config.unregister("step").is_some());
 
-            for engine in [disabled, removed] {
+            for engine in [disabled, removed, removed_with_config] {
                 let bound = bind(&engine, to_openai()).await;
                 if refuses {
                     assert_refused(&bound, CREDENTIAL_BIND_UNAVAILABLE_CODE, 503);
                 } else {
                     assert_bound(&bound, "authorization", &format!("Bearer {OPENAI}"));
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enforcing_step_registered_again_must_still_be_able_to_refuse() {
+        use praxis_policy_core::plugin::{OnError, PluginMode};
+
+        let mounts = Mounts::new();
+        for (loaded, mode, on_error, refused_with) in [
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Fail,
+                Some(("quota.exhausted", 403)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Ignore,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Concurrent,
+                OnError::Disable,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Sequential,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Transform,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::Audit,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            (
+                "concurrent",
+                PluginMode::FireAndForget,
+                OnError::Fail,
+                Some((CREDENTIAL_BIND_UNAVAILABLE_CODE, 503)),
+            ),
+            ("audit", PluginMode::FireAndForget, OnError::Ignore, None),
+        ] {
+            let plugins = judge("quota", loaded, "{ deny: openai_provider }");
+            let (engine, calls) = judged_engine(&mounts, &plugins, "", "[quota]").await;
+            let removed = engine.unregister("quota").expect("registered");
+            let cfg = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            let again = Arc::new(Judge {
+                cfg: cfg.clone(),
+                calls,
+            });
+            engine
+                .register_raw::<CredentialBindHook>(Arc::<Judge>::clone(&again), cfg, again)
+                .expect("the name is free");
+
+            let bound = bind(&engine, to_openai()).await;
+
+            match refused_with {
+                Some((code, status)) => assert_refused(&bound, code, status),
+                None => assert_bound(&bound, "authorization", &format!("Bearer {OPENAI}")),
             }
         }
     }
@@ -3963,6 +4041,21 @@ routes:
         assert!(bound.outcome.is_ok(), "{:?}", bound.audit);
         assert_eq!(tags(&calls), ["new"]);
         assert_eq!(bound.audit.generation, engine.config_generation());
+    }
+
+    #[tokio::test]
+    async fn a_held_plan_runs_a_step_whose_plugin_was_unregistered_since() {
+        let mounts = Mounts::new();
+        for steps in ["[step]", "[{ name: step, config: { tag: step } }]"] {
+            let plugins = judge("step", "concurrent", "{ tag: step }");
+            let (engine, calls) = judged_engine(&mounts, &plugins, "", steps).await;
+            let held = plan(&engine).await;
+            assert!(engine.unregister("step").is_some());
+
+            let bound = engine.bind_credential(held, to_openai(), None).await;
+            assert!(bound.outcome.is_ok(), "{steps}: {:?}", bound.audit);
+            assert_eq!(tags(&calls), ["step"], "{steps}");
+        }
     }
 
     #[tokio::test]

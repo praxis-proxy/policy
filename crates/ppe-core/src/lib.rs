@@ -49,6 +49,8 @@ pub mod audit;
 pub mod cmf;
 /// YAML configuration parsing for plugins, routes, and policies.
 pub mod config;
+/// The configuration a load is still building, kept from every request.
+mod config_staging;
 /// Per-plugin state carried across hook invocations.
 pub mod context;
 /// The sealed plan for a routed provider credential, and binding it.
@@ -103,6 +105,11 @@ pub mod http_retry;
 pub mod http_testing;
 /// The identity resolution hook and its payload.
 pub mod identity;
+/// JSON read as its sender wrote it, whatever features `serde_json` is built
+/// with.
+pub mod json;
+/// The plugins of one loaded configuration, for the routes it installed.
+pub mod loaded_plugins;
 /// Typed metadata-source hook and request/result contract.
 pub mod metadata;
 /// Stable errors and value-free observations for metadata callouts.

@@ -63,17 +63,20 @@
 // invoker.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use praxis_policy_core::cmf::CmfHook;
+use praxis_policy_core::cmf::part_identity::{
+    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, ResultIdentity,
+};
+use praxis_policy_core::cmf::{CmfHook, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::extensions::{MetadataOutcome, ResolvedSession};
 use praxis_policy_core::hooks::HookPhase;
-use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::hooks::payload::{Extensions, PluginPayload as _};
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
 use praxis_policy_core::metadata::{MetadataFetchHook, MetadataFetchRequest};
@@ -83,15 +86,16 @@ use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::pipeline::{TaintEvent, TaintScope};
 use praxis_policy_apl_core::step::{
-    DispatchPhase, FetchStep, FieldLocation, FieldParent, MetadataFetchError, MetadataFetchOutcome,
-    PluginError, PluginInvocation, PluginInvoker, PluginOutcome,
+    AddedPart, DispatchPhase, FetchStep, FieldAfterPlugins, FieldLocation, FieldParent,
+    MetadataFetchError, MetadataFetchOutcome, PluginError, PluginInvocation, PluginInvoker,
+    PluginOutcome,
 };
 
 use crate::dispatch_plan::RouteDispatchPlan;
-use crate::message_projection::{
-    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, FieldWrite, Projection, ResultIdentity,
+use crate::message_projection::{FieldWrite, Projection, apply_written_paths, envelope_reason};
+use crate::payload_fields::{
+    PayloadFields, added_part, field_value_for_identity, fields_for_identity, payload_identities,
 };
-use crate::payload_fields::{PayloadFields, field_value_for_identity, payload_identities};
 use crate::session_store::{SessionStore, SessionStoreError};
 
 /// The invoker an MCP or A2A route builds: CMF hooks, carrying the request's
@@ -137,6 +141,9 @@ where
     /// parts only, so a redaction of a `ToolResult` (or any other
     /// non-text part) looks identical to no mutation at all.
     payload_modified: AtomicBool,
+    /// For each phase, whether a plugin has changed the payload since the policy
+    /// last took over its fields.
+    fields_changed: [AtomicBool; 2],
     /// Pre-resolved per-route plugin lineup. Built (or fetched from a
     /// shared `DispatchCache`) at request start by the host.
     plan: Arc<RouteDispatchPlan>,
@@ -162,13 +169,22 @@ where
     /// the additions to the session store. Empty when there was no
     /// `session_id` (so no hydration happened).
     initial_labels: HashSet<String>,
+    /// Labels the session store returned at request start.
+    stored_labels: HashSet<String>,
+    /// Labels a policy asked to save to the session. Kept apart from
+    /// `security.labels`, which cannot show that a policy added a label the
+    /// request already had.
+    session_taints: Mutex<HashSet<String>>,
     /// Whether this phase has a PDP consumer for structured metadata.
     project_structured_metadata: bool,
     /// Which content parts a field stage's readback reads. Must match the
     /// route handler's, so the readback sees the part the pipeline wrote.
     projection: Projection,
     /// Original reference, resource and prompt selections.
-    identities: [ResultIdentity; 5],
+    identities: [ResultIdentity; 7],
+    /// For each phase, the parts that plugins added and that the rules read since,
+    /// first one of the fallback kind and then one of the preferred kind.
+    added: [[OnceLock<ResultIdentity>; 2]; 2],
     written_fields: Mutex<Vec<(DispatchPhase, FieldWrite)>>,
 }
 
@@ -188,6 +204,31 @@ where
     /// without the session's existing taint would be deciding on a partial view.
     pub async fn for_request(
         engine: Arc<PolicyEngine>,
+        extensions: Extensions,
+        payload: H::Payload,
+        plan: Arc<RouteDispatchPlan>,
+        session_store: Arc<dyn SessionStore>,
+    ) -> Result<Self, SessionStoreError> {
+        let identified = extensions.clone();
+        Self::for_identified_request(
+            engine,
+            &identified,
+            extensions,
+            payload,
+            plan,
+            session_store,
+        )
+        .await
+    }
+
+    /// [`Self::for_request`], with the session resolved from `identified`, which
+    /// may hold identity fields that `extensions` hides from this route.
+    /// # Errors
+    ///
+    /// As [`Self::for_request`].
+    pub(crate) async fn for_identified_request(
+        engine: Arc<PolicyEngine>,
+        identified: &Extensions,
         mut extensions: Extensions,
         payload: H::Payload,
         plan: Arc<RouteDispatchPlan>,
@@ -202,7 +243,7 @@ where
             SessionStoreError::Backend("session id hashing failed".to_owned())
         };
         let resolved =
-            crate::session_resolver::resolve_session(&extensions).map_err(crypto_failed)?;
+            crate::session_resolver::resolve_session(identified).map_err(crypto_failed)?;
         // What audit may record: an opaque digest of the key and its tier.
         // The key itself stays inside this invoker.
         let resolved_session = match &resolved {
@@ -213,7 +254,7 @@ where
             None => None,
         };
         let session_owner = match &resolved {
-            Some((_key, source)) => crate::session_resolver::session_owner(&extensions, *source)
+            Some((_key, source)) => crate::session_resolver::session_owner(identified, *source)
                 .map_err(crypto_failed)?,
             None => None,
         };
@@ -226,10 +267,12 @@ where
         // caller fails the request closed *before* any decision is made
         // — a distributed store being unreachable must never silently
         // present as "no accumulated labels".
+        let mut stored_labels = HashSet::new();
         if let Some(sid) = &session_id {
             let stored = session_store.load_labels(sid).await?;
             if !stored.is_empty() {
                 extensions = hydrate_labels(extensions, &stored);
+                stored_labels.extend(stored);
             }
         }
 
@@ -241,15 +284,19 @@ where
             extensions: Arc::new(Mutex::new(extensions)),
             payload: Arc::new(Mutex::new(payload)),
             payload_modified: AtomicBool::new(false),
+            fields_changed: Default::default(),
             plan,
             session_id,
             session_owner,
             resolved_session,
             session_store,
             initial_labels,
+            stored_labels,
+            session_taints: Mutex::new(HashSet::new()),
             project_structured_metadata: true,
             projection: Projection::default(),
             identities,
+            added: Default::default(),
             written_fields: Mutex::new(Vec::new()),
         })
     }
@@ -348,6 +395,10 @@ where
         if session_labels.is_empty() {
             return;
         }
+        self.session_taints
+            .lock()
+            .await
+            .extend(session_labels.iter().map(|label| (*label).to_owned()));
         let mut current = self.extensions.lock().await;
         // `Extensions.security` is `Option<Arc<SecurityExtension>>`.
         // Initialize the slot if absent; `Arc::make_mut` gives us a
@@ -364,9 +415,10 @@ where
 
     /// Persist session-scoped state added during this request. Diffs
     /// current `security.labels` against the post-hydration snapshot
-    /// and appends new labels to the session store. No-op (returns
-    /// `Ok`) when there was no session ID or no new labels. Host calls
-    /// this exactly once after route evaluation completes.
+    /// and appends new labels to the session store, along with any label
+    /// [`Self::apply_session_taints`] added that the session does not hold
+    /// yet. No-op (returns `Ok`) when there was no session ID or no new
+    /// labels. Host calls this exactly once after route evaluation completes.
     ///
     /// An append error is returned so the caller can fail the request
     /// closed. Because this runs after the policy decision is
@@ -382,6 +434,7 @@ where
         let Some(sid) = &self.session_id else {
             return Ok(());
         };
+        let session_taints = self.session_taints.lock().await.clone();
         let current = self.extensions.lock().await;
         let Some(security) = current.security.as_ref() else {
             return Ok(());
@@ -389,7 +442,11 @@ where
         let new_labels: Vec<String> = security
             .labels
             .iter()
-            .filter(|l| !self.initial_labels.contains(l.as_str()))
+            .filter(|l| {
+                !self.stored_labels.contains(l.as_str())
+                    && (session_taints.contains(l.as_str())
+                        || !self.initial_labels.contains(l.as_str()))
+            })
             .cloned()
             .collect();
         drop(current); // release the lock before the await
@@ -453,6 +510,19 @@ where
                 ))
             })?;
 
+        // The executor skips a plugin that is off. Under `on_error: disable` an
+        // error may turn one off. Under `fail` only the host does.
+        let trusted = entry.plugin_ref.trusted_config();
+        let must_run = trusted.mode.can_block() && trusted.on_error == OnError::Fail;
+        let turned_off = || {
+            (must_run && entry.plugin_ref.is_disabled()).then(|| {
+                PluginError::Dispatch(format!("plugin '{plugin_name}' has been turned off"))
+            })
+        };
+        if let Some(off) = turned_off() {
+            return Err(off);
+        }
+
         // Snapshot the current payload + extensions — `invoke_entries`
         // consumes by-value, so we clone for the call and keep the
         // canonical copies in shared state for the next dispatch. This
@@ -508,6 +578,12 @@ where
                 None,
             )
             .await;
+        // It may have been turned off before it could run.
+        if !result.is_denied()
+            && let Some(off) = turned_off()
+        {
+            return Err(off);
+        }
 
         // Map deny: violation reason → APL deny reason; plugin code →
         // rule_source for audit attribution.
@@ -542,6 +618,9 @@ where
                 // flag is visible to `payload_was_modified` even when
                 // this call ran on a `dispatch_parallel` branch task.
                 self.payload_modified.store(true, Ordering::Release);
+                for changed in &self.fields_changed {
+                    changed.store(true, Ordering::Release);
+                }
                 match invocation {
                     PluginInvocation::Field { name, phase, .. } => {
                         let rewritten = match field_value_for_identity(
@@ -625,13 +704,47 @@ where
         })
     }
 
+    fn fields_changed(&self, phase: DispatchPhase) -> &AtomicBool {
+        let [pre, post] = &self.fields_changed;
+        match phase {
+            DispatchPhase::Pre => pre,
+            DispatchPhase::Post => post,
+        }
+    }
+
+    fn added(&self, phase: DispatchPhase) -> &[OnceLock<ResultIdentity>; 2] {
+        let [pre, post] = &self.added;
+        match phase {
+            DispatchPhase::Pre => pre,
+            DispatchPhase::Post => post,
+        }
+    }
+
+    /// The part that the field rules of `phase` read.
     pub(crate) fn identity(&self, phase: DispatchPhase) -> &ResultIdentity {
+        let added = self.added(phase).iter().rev();
+        if let Some(added) = added.filter_map(OnceLock::get).next() {
+            return added;
+        }
         match (phase, self.projection) {
             (DispatchPhase::Pre, Projection::Resource) => &self.identities[0],
             (DispatchPhase::Post, Projection::Resource) => &self.identities[1],
             (DispatchPhase::Post, Projection::Prompt) => &self.identities[2],
             (DispatchPhase::Pre, Projection::Prompt) => &self.identities[3],
-            _ => &self.identities[4],
+            (_, Projection::Tool) => {
+                let [.., call, result, first] = &self.identities;
+                let selected = match phase {
+                    DispatchPhase::Pre => call,
+                    DispatchPhase::Post => result,
+                };
+                // Calls and results without unique IDs stay in their order
+                // until a plugin edits the message.
+                if selected.is_ambiguous() && !self.payload_was_modified() {
+                    first
+                } else {
+                    selected
+                }
+            },
         }
     }
 
@@ -691,6 +804,95 @@ where
                 value: value.cloned(),
             },
         ));
+    }
+
+    async fn take_plugin_edits(
+        &self,
+        phase: DispatchPhase,
+        added: AddedPart,
+    ) -> Result<Option<serde_json::Value>, Decision> {
+        let denial = |error| result_target_denial(error, phase);
+        if !self.fields_changed(phase).swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        let writes = self.field_writes(phase).await;
+        let fields = {
+            let payload = self.payload.lock().await;
+            let identity = self.identity(phase);
+            let read = |identity| fields_for_identity(&*payload, phase, self.projection, identity);
+            let part = added_part(&*payload, phase, self.projection, identity);
+            // An edit in what the rules read so far would be lost.
+            let edited = added == AddedPart::Refuse || !writes.is_empty();
+            match part {
+                Some(Err(names_another)) if added != AddedPart::Later => {
+                    return Err(denial(names_another));
+                },
+                Some(Ok((part, error))) if added == AddedPart::Read && !edited => {
+                    let fields = read(&part).map_err(denial)?;
+                    let mut slots = self.added(phase).iter();
+                    let slot = slots.find(|slot| slot.get().is_none());
+                    if slot.is_none_or(|slot| slot.set(part).is_err()) {
+                        return Err(denial(error));
+                    }
+                    fields
+                },
+                Some(Ok((_, error))) if added != AddedPart::Later => {
+                    read(identity).map_err(denial)?;
+                    return Err(denial(error));
+                },
+                part => {
+                    // An added part is for the next rule, if there is one.
+                    self.fields_changed(phase)
+                        .store(part.is_some(), Ordering::Release);
+                    // This also denies if what the rules read is gone.
+                    read(identity).map_err(denial)?
+                },
+            }
+        };
+        let Some(fields) = fields else {
+            return Ok(None);
+        };
+        // The policy's edits so far are made again from here, which must not
+        // hide that a list they reached into has changed its length.
+        if !writes.is_empty() {
+            let mut merged = fields.clone();
+            apply_written_paths(
+                &mut merged,
+                writes,
+                self.projection,
+                phase == DispatchPhase::Pre,
+            )
+            .map_err(denial)?;
+        }
+        Ok(Some(fields))
+    }
+
+    async fn field_after_plugins(
+        &self,
+        phase: DispatchPhase,
+        location: FieldLocation<'_>,
+    ) -> FieldAfterPlugins {
+        // Without its parents, a path does not say where the field was.
+        let is_placed = !location.parents.is_empty() || location.path.is_empty();
+        if !is_placed || !self.payload_was_modified() {
+            return FieldAfterPlugins::Unknown;
+        }
+        let payload = self.payload.lock().await;
+        match field_value_for_identity(
+            &*payload,
+            &location.path.join("."),
+            phase,
+            self.projection,
+            self.identity(phase),
+            Some(location),
+        ) {
+            Ok(Some(value)) => FieldAfterPlugins::Holds(value),
+            // The whole value cannot be removed, and may not be read this way.
+            Ok(None) if !location.path.is_empty() && payload.as_any().is::<MessagePayload>() => {
+                FieldAfterPlugins::Removed
+            },
+            Ok(None) | Err(_) => FieldAfterPlugins::Unknown,
+        }
     }
 
     /// Dispatch one resolved source and publish its validated acquired facts.
@@ -813,10 +1015,13 @@ fn hydrate_labels(mut extensions: Extensions, labels: &[String]) -> Extensions {
 /// A plugin cannot return a field value for a removed or ambiguous resource.
 fn result_target_denial(error: EnvelopeReplaced, phase: DispatchPhase) -> Decision {
     Decision::Deny {
-        reason: Some(error.reason(match phase {
-            DispatchPhase::Pre => "args",
-            DispatchPhase::Post => "result",
-        })),
+        reason: Some(envelope_reason(
+            error,
+            match phase {
+                DispatchPhase::Pre => "args",
+                DispatchPhase::Post => "result",
+            },
+        )),
         rule_source: ENVELOPE_REPLACED_CODE.to_owned(),
     }
 }

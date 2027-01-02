@@ -59,7 +59,7 @@ global:
 A `pdp:` entry may carry an optional `cache:` block with positive
 `ttl_seconds` and `max_entries`. Omission leaves evaluation uncached.
 The cache stores Allow and Deny only when the resolver marks the result as
-cacheable; dispatch errors are never stored. The `cel` and `opa` resolvers
+cacheable; dispatch errors are never stored. The built-in resolvers
 never mark a decision from an error as cacheable, including an
 `on_error: allow` or `on_error: deny` fallback: the current request follows
 `on_error`, and the next one evaluates again.
@@ -159,6 +159,13 @@ holding more than 126 dots, denies the step with the same `pdp.input_too_deep`
 code, whatever `on_error` says. In a `when:` condition it is an evaluation
 error, which denies. Both keep a header name as one name, so the dots in a
 header name never count.
+
+A step for any decision point also denies when the request carries a header under two
+spellings, such as `X-Env` and `x-env`. In the response phase, the headers of the
+request and those of the response both count. The code is `pdp.ambiguous_attribute`, whatever `on_error` says, and the engine never
+runs, because PPE does not know which headers a policy reads. In a `when:` condition
+it is an evaluation error, which denies. A host that merges such headers is not
+affected.
 
 ### Evaluation limits
 
@@ -638,7 +645,9 @@ ClusterRole grants together with `tokenreviews`.
 The `cache:` option above applies, and it keys on the whole bag. While an
 answer is cached, an RBAC change waits out its `ttl_seconds`. Neither
 `on_error` fallback is cached: the current request follows `on_error`, and
-the next request asks the API server again.
+the next request asks the API server again. The same goes for a denial that
+carries an `evaluationError`. The API server also sends one for a binding whose
+role is gone, so remove such bindings to get those denials cached.
 
 [SubjectAccessReview]: https://kubernetes.io/docs/reference/kubernetes-api/authorization-resources/subject-access-review-v1/
 

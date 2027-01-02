@@ -31,14 +31,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use praxis_policy_apl_runtime::{AplOptions, register_apl};
 use praxis_policy_core::audit::AuditHandler;
+use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::decision::DecisionLog;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::PluginError;
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::payload::{Extensions, PluginPayload};
+use praxis_policy_core::hooks::{HookHandler, PluginResult, TypedHandlerAdapter};
+use praxis_policy_core::identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use praxis_policy_core::registry::AnyHookHandler;
 
-/// A plugin that registers no handler. Every case here is decided at load, so
+/// A plugin that does nothing. It serves only `identity.resolve`, which an
+/// `authentication:` list needs. Every case here is decided at load, so
 /// what the plugin would do on a request is beside the point; what matters is
 /// that the declaration resolves to a factory, since an unknown `kind:` fails
 /// the load first and would mask the checks under test.
@@ -50,14 +55,36 @@ impl Plugin for Inert {
     }
 }
 
+impl HookHandler<IdentityHook> for Inert {
+    async fn handle(
+        &self,
+        _payload: &IdentityPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<IdentityPayload> {
+        PluginResult::allow()
+    }
+}
+
 struct InertFactory;
 
 impl PluginFactory for InertFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
-        Ok(PluginInstance {
-            plugin: Arc::new(Inert(config.clone())),
-            handlers: Vec::new(),
-        })
+        let plugin = Arc::new(Inert(config.clone()));
+        let mut handlers: Vec<(&'static str, Arc<dyn AnyHookHandler>)> = Vec::new();
+        if config
+            .hooks
+            .iter()
+            .any(|hook| hook == HOOK_IDENTITY_RESOLVE)
+        {
+            handlers.push((
+                HOOK_IDENTITY_RESOLVE,
+                Arc::new(TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(
+                    &plugin,
+                ))),
+            ));
+        }
+        Ok(PluginInstance { plugin, handlers })
     }
 }
 

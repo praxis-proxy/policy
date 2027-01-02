@@ -48,7 +48,8 @@ The map key is a SHA-256 digest of:
 1. the PDP dialect
 2. the call arguments, with YAML mappings hashed in sorted-key order
 3. the complete attribute bag, with keys sorted and `StringSet` members
-   sorted
+   sorted, and what it notes beside the values: lists with a rounded
+   number, keys with more than one value, and names that hold a `.`
 4. the structured request input (`llm_request` and `args`), with JSON
    objects hashed in sorted-key order. An `evaluate` call with no request
    JSON uses the empty input, so it does not collide with a call that
@@ -70,9 +71,9 @@ Resolvers set `PdpDecision.cacheable` for each result. Setting it to `true`
 makes the result eligible for an enabled cache; it does not enable caching.
 Setting it to `false` preserves the current request's decision and
 diagnostics while requiring a fresh evaluation for the next identical call.
-Kubernetes SubjectAccessReview outage fallbacks are never cached, and
-neither is any CEL or OPA decision produced by an error, including an
-`on_error: allow` fallback.
+The built-in resolvers never cache a decision produced by an error. That
+covers `on_error` fallbacks, Cedar's denial after an evaluation error, and a
+Kubernetes SubjectAccessReview that denies with an `evaluationError`.
 
 Expired entries are dropped on lookup and never returned. When an
 insert would exceed `max_entries`, every expired slot is dropped

@@ -602,16 +602,19 @@ impl HyperTransport {
 /// [`EGRESS_DENIED_PREFIX`]. Walk [`Error::source`] instead; otherwise a
 /// filtered hostname reports `Connect`, maps to `idp_unreachable`, and
 /// is retried against a destination that can never be reached.
+///
+/// The resolver only speaks while connecting. After that, the chain can hold
+/// text from the peer, such as the debug data of an HTTP/2 `GOAWAY`, and a
+/// marker in it says nothing.
 fn classify(err: &hyper_util::client::legacy::Error) -> HttpTransportError {
-    if let Some(reason) = denied_reason(err) {
-        return HttpTransportError::Rejected(reason);
-    }
     let msg = err.to_string();
-    if err.is_connect() {
-        HttpTransportError::Connect(msg)
-    } else {
-        HttpTransportError::Io(msg)
+    if !err.is_connect() {
+        return HttpTransportError::Io(msg);
     }
+    denied_reason(err).map_or(
+        HttpTransportError::Connect(msg),
+        HttpTransportError::Rejected,
+    )
 }
 
 /// The private-address reason [`EgressResolver`] stuffed behind

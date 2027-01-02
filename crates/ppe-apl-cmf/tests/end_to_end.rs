@@ -96,6 +96,22 @@ impl PluginInvoker for NoPlugins {
     ) -> Result<PluginOutcome, PluginError> {
         Err(PluginError::NotFound(name.into()))
     }
+
+    async fn take_plugin_edits(
+        &self,
+        _phase: praxis_policy_apl_core::step::DispatchPhase,
+        _added: praxis_policy_apl_core::step::AddedPart,
+    ) -> Result<Option<serde_json::Value>, praxis_policy_apl_core::evaluator::Decision> {
+        Ok(None)
+    }
+
+    async fn field_after_plugins(
+        &self,
+        _phase: praxis_policy_apl_core::step::DispatchPhase,
+        _location: praxis_policy_apl_core::step::FieldLocation<'_>,
+    ) -> praxis_policy_apl_core::step::FieldAfterPlugins {
+        praxis_policy_apl_core::step::FieldAfterPlugins::Unknown
+    }
 }
 
 // ---------- Realistic extension fixtures ----------

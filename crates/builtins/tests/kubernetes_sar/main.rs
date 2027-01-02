@@ -330,6 +330,33 @@ async fn outage_fallbacks_are_not_cached_and_recovered_verdicts_are() {
 }
 
 #[tokio::test]
+async fn a_denial_with_an_evaluation_error_is_not_cached() {
+    let token = TokenFile::write(REVIEWER);
+    let failed = r#"{
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SubjectAccessReview",
+        "status": { "allowed": false, "evaluationError": "webhook timed out" }
+    }"#;
+    let api = Arc::new(FakeTransport::new().json(REVIEW_PATH, 201, failed).json(
+        REVIEW_PATH,
+        201,
+        ALLOWED,
+    ));
+    let engine = engine(
+        &policy(&token, DECISION_CACHE, "search", NON_RESOURCE_STEP),
+        Some(&api),
+    )
+    .await
+    .expect("the policy loads");
+
+    for (allowed, reviews) in [(false, 1), (true, 2), (true, 2)] {
+        let result = call(&engine, "search", serde_json::json!({}), Some(agent())).await;
+        assert_eq!(result.continue_processing, allowed);
+        assert_eq!(api.call_count(), reviews);
+    }
+}
+
+#[tokio::test]
 async fn a_failed_attempt_is_retried_and_the_retry_decides() {
     let token = TokenFile::write(REVIEWER);
     let api = Arc::new(

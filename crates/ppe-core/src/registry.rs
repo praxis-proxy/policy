@@ -142,6 +142,8 @@ impl PluginRef {
     /// Runtime-disable this plugin (one-way circuit breaker).
     ///
     /// Called by the executor when a plugin errors with `on_error: Disable`.
+    /// A route or step with its own settings for the plugin runs under a
+    /// reference of its own, which stays enabled.
     /// All clones of this `PluginRef` (in `HookEntry`, etc.) share the same
     /// `AtomicBool`, so the disable is visible across the system.
     ///
@@ -202,6 +204,13 @@ pub trait AnyHookHandler: Send + Sync {
 
     /// The hook type name this handler was registered for.
     fn hook_type_name(&self) -> &'static str;
+
+    /// This handler for downcasting, when its type lets a host inspect it.
+    /// `None` says that the host cannot know what the handler does, not that it
+    /// does nothing.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// A registered hook handler paired with its `PluginRef`.

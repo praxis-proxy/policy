@@ -48,7 +48,7 @@ use crate::error::PluginError;
 use crate::extensions::filter_extensions;
 use crate::extensions::raw_credentials::TokenRole;
 use crate::hooks::payload::{Extensions, PluginPayload, WriteToken};
-use crate::plugin::OnError;
+use crate::plugin::{OnError, PluginMode};
 use crate::registry::{AnyHookHandler, HookEntry, group_by_mode};
 
 pub(crate) const DEFAULT_AUDIT_TIMEOUT_MILLISECONDS: u64 = 100;
@@ -117,6 +117,31 @@ enum ContainedOutcome {
     Lost,
 }
 
+/// Call a handler, taking [`PluginError::Violation`] as the denial it reports.
+///
+/// Left as an error it would follow `on_error`, so `ignore` or `disable` would
+/// let a request go on that the plugin denied.
+async fn invoke_handler(
+    handler: &dyn AnyHookHandler,
+    payload: &dyn PluginPayload,
+    extensions: &Extensions,
+    ctx: &mut PluginContext,
+) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+    match handler.invoke(payload, extensions, ctx).await {
+        Err(error) => match *error {
+            PluginError::Violation { violation, .. } => Ok(Box::new(ErasedResultFields {
+                continue_processing: false,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: Some(violation),
+                published_session: None,
+            })),
+            error => Err(Box::new(error)),
+        },
+        result => result,
+    }
+}
+
 /// Timeout the invoke, and catch a panic, by running it on a task.
 ///
 /// Serial and audit used to `.await` the handler inline. A panic then
@@ -147,7 +172,7 @@ async fn invoke_contained(
         let result = timeout_excluding(
             timeout_dur,
             &sink_wait,
-            handler.invoke(&*payload, &extensions, &mut ctx),
+            invoke_handler(&*handler, &*payload, &extensions, &mut ctx),
         )
         .await;
         (result, ctx)
@@ -1009,6 +1034,18 @@ impl Executor {
         // the phases, finalized at each return point, and attached to the
         // result for audit sinks.
         let mut decisions = invocation.entry_decisions(&*current_payload, &current_extensions);
+        let enabled = entries
+            .iter()
+            .filter(|entry| entry.plugin_ref.trusted_config().mode != PluginMode::Disabled)
+            .count();
+        let grouped = [
+            &sequential,
+            &transform,
+            &audit,
+            &concurrent,
+            &fire_and_forget,
+        ];
+        decisions.set_turned_off(enabled - grouped.map(Vec::len).iter().sum::<usize>());
 
         if let Some(v) = self
             .run_serial_phase(
@@ -1247,24 +1284,53 @@ impl Executor {
             match contained {
                 ContainedOutcome::Success(result_box, ctx) => {
                     ctx_after = Some(ctx);
-                    if let Some(mut erased) = extract_erased(result_box) {
-                        if !erased.continue_processing && can_block {
-                            // A blocking result always halts; synthesize a violation
-                            // when the plugin did not provide one.
-                            let mut v = erased.violation.take().unwrap_or_else(|| {
-                                crate::error::PluginViolation::new(
-                                    "plugin_deny",
-                                    format!("Plugin '{plugin_name}' denied"),
-                                )
-                            });
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            decisions.record(
-                                plugin_name,
-                                phase,
-                                PluginAction::Denied(Box::new(v.clone())),
-                            );
-                            // A denying handler's other changes are dropped,
-                            // but the session it resolved still reaches audit.
+                    match read_result(result_box, &**payload) {
+                        Ok(mut erased) => {
+                            if !erased.continue_processing && can_block {
+                                // A blocking result always halts; synthesize a violation
+                                // when the plugin did not provide one.
+                                let mut v = erased.violation.take().unwrap_or_else(|| {
+                                    crate::error::PluginViolation::new(
+                                        "plugin_deny",
+                                        format!("Plugin '{plugin_name}' denied"),
+                                    )
+                                });
+                                v.plugin_name = Some(plugin_name.to_owned());
+                                decisions.record(
+                                    plugin_name,
+                                    phase,
+                                    PluginAction::Denied(Box::new(v.clone())),
+                                );
+                                // A denying handler's other changes are dropped,
+                                // but the session it resolved still reaches audit.
+                                if let Some(session) = published_session(
+                                    entry,
+                                    &capabilities,
+                                    erased.published_session.take(),
+                                ) {
+                                    extensions.publish_session(session);
+                                }
+                                return Some(v);
+                            }
+
+                            // A stop signalled from a phase that cannot block
+                            // (Transform) is suppressed: the pipeline proceeds.
+                            // It is recorded as the plugin's actual intent rather
+                            // than as an allow, and its modifications are skipped,
+                            // since it asked to halt rather than to shape.
+                            let deny_ignored = !erased.continue_processing && !can_block;
+                            if deny_ignored {
+                                let mut v = erased.violation.take().unwrap_or_else(|| {
+                                    crate::error::PluginViolation::new(
+                                        "plugin_deny",
+                                        format!("Plugin '{plugin_name}' denied"),
+                                    )
+                                });
+                                v.plugin_name = Some(plugin_name.to_owned());
+                                action = PluginAction::DenyIgnored(Box::new(v));
+                            }
+
+                            // Not an extension change, so the step's action stays.
                             if let Some(session) = published_session(
                                 entry,
                                 &capabilities,
@@ -1272,239 +1338,220 @@ impl Executor {
                             ) {
                                 extensions.publish_session(session);
                             }
-                            return Some(v);
-                        }
 
-                        // A stop signalled from a phase that cannot block
-                        // (Transform) is suppressed: the pipeline proceeds.
-                        // It is recorded as the plugin's actual intent rather
-                        // than as an allow, and its modifications are skipped,
-                        // since it asked to halt rather than to shape.
-                        let deny_ignored = !erased.continue_processing && !can_block;
-                        if deny_ignored {
-                            let mut v = erased.violation.take().unwrap_or_else(|| {
-                                crate::error::PluginViolation::new(
-                                    "plugin_deny",
-                                    format!("Plugin '{plugin_name}' denied"),
-                                )
-                            });
-                            v.plugin_name = Some(plugin_name.to_owned());
-                            action = PluginAction::DenyIgnored(Box::new(v));
-                        }
-
-                        // Not an extension change, so the step's action stays.
-                        if let Some(session) =
-                            published_session(entry, &capabilities, erased.published_session.take())
-                        {
-                            extensions.publish_session(session);
-                        }
-
-                        // Accept modifications
-                        if can_modify && !deny_ignored {
-                            if let Some(mut mp) = erased.modified_payload {
-                                if let Some(identity) =
-                                    mp.as_any_mut()
-                                        .downcast_mut::<crate::identity::IdentityPayload>()
-                                {
-                                    for role in identity.declined_roles() {
-                                        if !declined_roles.contains(role) {
-                                            declined_roles.push(role.clone());
+                            // Accept modifications
+                            if can_modify && !deny_ignored {
+                                if let Some(mut mp) = erased.modified_payload {
+                                    if let Some(identity) =
+                                        mp.as_any_mut()
+                                            .downcast_mut::<crate::identity::IdentityPayload>()
+                                    {
+                                        for role in identity.declined_roles() {
+                                            if !declined_roles.contains(role) {
+                                                declined_roles.push(role.clone());
+                                            }
+                                        }
+                                        if let Some(before) = payload
+                                            .as_any()
+                                            .downcast_ref::<crate::identity::IdentityPayload>(
+                                        ) {
+                                            identity.settle_tokens_after(before);
                                         }
                                     }
-                                    if let Some(before) = payload
-                                        .as_any()
-                                        .downcast_ref::<crate::identity::IdentityPayload>(
-                                    ) {
-                                        identity.settle_tokens_after(before);
-                                    }
+                                    *payload = mp;
+                                    action = PluginAction::ModifiedPayload;
+                                    *payload_modified = true;
                                 }
-                                *payload = mp;
-                                action = PluginAction::ModifiedPayload;
-                                *payload_modified = true;
-                            }
-                            if let Some(mut owned) = erased.modified_extensions {
-                                let mut immutable_ok = false;
-                                let may_publish_metadata =
-                                    entry.plugin_ref.is_framework_registered()
-                                        && capabilities.contains(
-                                            crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
-                                        );
-                                let may_narrow_credentials =
-                                    entry.plugin_ref.is_framework_registered()
-                                        && capabilities.contains(
-                                            crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
-                                        );
-                                let may_add_delegated_tokens =
-                                    entry.plugin_ref.is_framework_registered()
+                                if let Some(mut owned) = erased.modified_extensions {
+                                    let mut immutable_ok = false;
+                                    let may_publish_metadata =
+                                        entry.plugin_ref.is_framework_registered()
+                                            && capabilities.contains(
+                                                crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
+                                            );
+                                    let may_narrow_credentials =
+                                        entry.plugin_ref.is_framework_registered()
+                                            && capabilities.contains(
+                                                crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+                                            );
+                                    let may_add_delegated_tokens = entry
+                                        .plugin_ref
+                                        .is_framework_registered()
                                         && capabilities.contains(
                                             crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
                                         );
-                                let published_metadata = may_publish_metadata
-                                    .then(|| owned.metadata.clone())
-                                    .flatten();
-                                if extensions
-                                    .validate_immutable_with_metadata(&owned, may_publish_metadata)
-                                {
-                                    // `merge_owned` enforces the tiers per
-                                    // *field*, gated on the write tokens that
-                                    // `owned` carries. It is not a slot swap: a
-                                    // field with no token keeps its canonical
-                                    // value, so an ungated edit is dropped
-                                    // rather than merged. Previously this arm
-                                    // was reached by a bare `else` that merged
-                                    // the plugin's whole capability-filtered
-                                    // view over canonical state — a plugin with
-                                    // no security capability could wipe the
-                                    // pipeline's labels by returning `custom`.
-                                    //
-                                    // The monotonic label check that used to
-                                    // live here moved into `merge_security`,
-                                    // where it applies unconditionally instead
-                                    // of only when `read_labels` was held.
-                                    //
-                                    // Authority is re-derived from the internal
-                                    // framework-registration marker and *this*
-                                    // plugin's declared capabilities rather than
-                                    // read off the returned value. A handler is
-                                    // free to build its `OwnedExtensions` any
-                                    // way it likes — praxis-policy-apl-runtime's synthetic route
-                                    // handler returns `cow_copy()` of a freshly
-                                    // accumulated `Extensions`, whose tokens
-                                    // `Clone` deliberately drops — so tokens
-                                    // surviving the round trip is a statement
-                                    // about plumbing, not about permission. An
-                                    // ordinary registration cannot create the
-                                    // marker, and the return value cannot widen
-                                    // either grant.
-                                    owned.http_write_token = capabilities
-                                        .contains("write_headers")
-                                        .then(WriteToken::new);
-                                    owned.labels_write_token = capabilities
-                                        .contains("append_labels")
-                                        .then(WriteToken::new);
-                                    owned.delegation_write_token = capabilities
-                                        .contains("append_delegation")
-                                        .then(WriteToken::new);
-                                    immutable_ok = true;
-                                }
-                                // Monotonic security labels: a plugin that can see
-                                // labels (`read_labels`) may only add them, never
-                                // remove. A plugin without `read_labels` saw an empty
-                                // label set in its filtered view, so an absent label
-                                // there is not a removal.
-                                let labels_ok = !capabilities.contains("read_labels")
-                                    || match (&extensions.security, &owned.security) {
-                                        (Some(orig), Some(new)) => {
-                                            new.labels.is_superset(&orig.labels)
-                                        },
-                                        _ => true,
-                                    };
-
-                                // Candidate-constraint authority: the folded routing
-                                // constraint is the policy engine's output. Only a
-                                // holder of `write_candidate_constraint` may create,
-                                // change, or remove it; any other plugin that alters
-                                // the slot (by value) is rejected. A plugin that
-                                // leaves it untouched passes (the common case).
-                                let constraint_ok =
-                                    extensions.candidate_constraint_write_ok(&owned, &capabilities);
-                                let credentials_ok = extensions
-                                    .credential_constraint_write_ok(&owned, may_narrow_credentials);
-                                let delegated_tokens_ok = extensions
-                                    .delegated_tokens_write_ok(&owned, may_add_delegated_tokens);
-
-                                if !immutable_ok {
-                                    warn!(
-                                        "{} plugin '{}' violated immutable tier — \
-                                         modified an immutable extension slot. \
-                                         Extension changes rejected.",
-                                        phase_label, plugin_name
-                                    );
-                                } else if !labels_ok {
-                                    warn!(
-                                        "{} plugin '{}' violated monotonic tier — \
-                                         removed a security label. \
-                                         Extension changes rejected.",
-                                        phase_label, plugin_name
-                                    );
-                                } else if !constraint_ok {
-                                    warn!(
-                                        "{} plugin '{}' lacks `write_candidate_constraint` \
-                                         — attempted to modify the policy engine's routing \
-                                         constraint. Extension changes rejected.",
-                                        phase_label, plugin_name
-                                    );
-                                } else if !credentials_ok {
-                                    warn!(
-                                        "{} plugin '{}' attempted to modify the set of \
-                                         credentials policy allows this request. Extension \
-                                         changes rejected.",
-                                        phase_label, plugin_name
-                                    );
-                                } else if !delegated_tokens_ok {
-                                    warn!(
-                                        "{} plugin '{}' attempted to add a delegated token \
-                                         outside the delegation path. Extension changes \
-                                         rejected.",
-                                        phase_label, plugin_name
-                                    );
-                                } else {
-                                    if may_narrow_credentials {
-                                        extensions
-                                            .narrow_credentials(owned.credential_constraint.take());
+                                    let published_metadata = may_publish_metadata
+                                        .then(|| owned.metadata.clone())
+                                        .flatten();
+                                    if extensions.validate_immutable_with_metadata(
+                                        &owned,
+                                        may_publish_metadata,
+                                    ) {
+                                        // `merge_owned` enforces the tiers per
+                                        // *field*, gated on the write tokens that
+                                        // `owned` carries. It is not a slot swap: a
+                                        // field with no token keeps its canonical
+                                        // value, so an ungated edit is dropped
+                                        // rather than merged. Previously this arm
+                                        // was reached by a bare `else` that merged
+                                        // the plugin's whole capability-filtered
+                                        // view over canonical state — a plugin with
+                                        // no security capability could wipe the
+                                        // pipeline's labels by returning `custom`.
+                                        //
+                                        // The monotonic label check that used to
+                                        // live here moved into `merge_security`,
+                                        // where it applies unconditionally instead
+                                        // of only when `read_labels` was held.
+                                        //
+                                        // Authority is re-derived from the internal
+                                        // framework-registration marker and *this*
+                                        // plugin's declared capabilities rather than
+                                        // read off the returned value. A handler is
+                                        // free to build its `OwnedExtensions` any
+                                        // way it likes — praxis-policy-apl-runtime's synthetic route
+                                        // handler returns `cow_copy()` of a freshly
+                                        // accumulated `Extensions`, whose tokens
+                                        // `Clone` deliberately drops — so tokens
+                                        // surviving the round trip is a statement
+                                        // about plumbing, not about permission. An
+                                        // ordinary registration cannot create the
+                                        // marker, and the return value cannot widen
+                                        // either grant.
+                                        owned.http_write_token = capabilities
+                                            .contains("write_headers")
+                                            .then(WriteToken::new);
+                                        owned.labels_write_token = capabilities
+                                            .contains("append_labels")
+                                            .then(WriteToken::new);
+                                        owned.delegation_write_token = capabilities
+                                            .contains("append_delegation")
+                                            .then(WriteToken::new);
+                                        immutable_ok = true;
                                     }
-                                    extensions.merge_owned(owned);
-                                    if let Some(metadata) = published_metadata {
-                                        extensions.metadata = Some(metadata);
-                                    }
-                                    if action == PluginAction::Allowed {
-                                        action = PluginAction::ModifiedExtensions;
+                                    // Monotonic security labels: a plugin that can see
+                                    // labels (`read_labels`) may only add them, never
+                                    // remove. A plugin without `read_labels` saw an empty
+                                    // label set in its filtered view, so an absent label
+                                    // there is not a removal.
+                                    let labels_ok = !capabilities.contains("read_labels")
+                                        || match (&extensions.security, &owned.security) {
+                                            (Some(orig), Some(new)) => {
+                                                new.labels.is_superset(&orig.labels)
+                                            },
+                                            _ => true,
+                                        };
+
+                                    // Candidate-constraint authority: the folded routing
+                                    // constraint is the policy engine's output. Only a
+                                    // holder of `write_candidate_constraint` may create
+                                    // or narrow it; any other plugin that alters
+                                    // the slot (by value) is rejected. A plugin that
+                                    // leaves it untouched passes (the common case).
+                                    let constraint_ok = extensions
+                                        .candidate_constraint_write_ok(&owned, &capabilities);
+                                    let credentials_ok = extensions.credential_constraint_write_ok(
+                                        &owned,
+                                        may_narrow_credentials,
+                                    );
+                                    let delegated_tokens_ok = extensions.delegated_tokens_write_ok(
+                                        &owned,
+                                        may_add_delegated_tokens,
+                                    );
+
+                                    if !immutable_ok {
+                                        warn!(
+                                            "{} plugin '{}' violated immutable tier — \
+                                                 modified an immutable extension slot. \
+                                                 Extension changes rejected.",
+                                            phase_label, plugin_name
+                                        );
+                                    } else if !labels_ok {
+                                        warn!(
+                                            "{} plugin '{}' violated monotonic tier — \
+                                                 removed a security label. \
+                                                 Extension changes rejected.",
+                                            phase_label, plugin_name
+                                        );
+                                    } else if !constraint_ok {
+                                        warn!(
+                                            "{} plugin '{}' lacks `write_candidate_constraint` \
+                                                 — attempted to modify the policy engine's routing \
+                                                 constraint. Extension changes rejected.",
+                                            phase_label, plugin_name
+                                        );
+                                    } else if !credentials_ok {
+                                        warn!(
+                                            "{} plugin '{}' attempted to modify the set of \
+                                                 credentials policy allows this request. Extension \
+                                                 changes rejected.",
+                                            phase_label, plugin_name
+                                        );
+                                    } else if !delegated_tokens_ok {
+                                        warn!(
+                                            "{} plugin '{}' attempted to add a delegated token \
+                                                 outside the delegation path. Extension changes \
+                                                 rejected.",
+                                            phase_label, plugin_name
+                                        );
+                                    } else {
+                                        if may_narrow_credentials {
+                                            extensions.narrow_credentials(
+                                                owned.credential_constraint.take(),
+                                            );
+                                        }
+                                        extensions.merge_owned(owned);
+                                        if let Some(metadata) = published_metadata {
+                                            extensions.metadata = Some(metadata);
+                                        }
+                                        if action == PluginAction::Allowed {
+                                            action = PluginAction::ModifiedExtensions;
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        // Plugin writes to ctx.global_state are committed back
-                        // to the canonical store via store_context() below.
-                    } else {
-                        // A handler that boxed the wrong type used to be
-                        // treated as Allow. An unreadable result is an
-                        // execution error: Fail halts, Ignore/Disable are
-                        // the documented knobs.
-                        error!(
-                            "{} plugin '{}' returned unexpected result type",
-                            phase_label, plugin_name
-                        );
-                        let e = crate::error::PluginError::Execution {
-                            plugin_name: plugin_name.to_owned(),
-                            message: "handler returned unexpected result type".into(),
-                            source: None,
-                            code: None,
-                            details: std::collections::HashMap::new(),
-                            proto_error_code: None,
-                        };
-                        action = PluginAction::Error(e.to_string());
-                        match on_error {
-                            OnError::Fail if can_block => {
-                                let mut v = crate::error::PluginViolation::new(
-                                    "plugin_error",
-                                    format!("Plugin '{plugin_name}' failed: {e}"),
-                                );
-                                v.plugin_name = Some(plugin_name.to_owned());
-                                decisions.record(plugin_name, phase, action.clone());
-                                return Some(v);
-                            },
-                            OnError::Fail => {
-                                errors.push((&e).into());
-                            },
-                            OnError::Ignore => {
-                                errors.push((&e).into());
-                            },
-                            OnError::Disable => {
-                                errors.push((&e).into());
-                                entry.plugin_ref.disable();
-                            },
-                        }
+                            // Plugin writes to ctx.global_state are committed back
+                            // to the canonical store via store_context() below.
+                        },
+                        Err(unreadable) => {
+                            // A handler that boxed the wrong type used to be
+                            // treated as Allow, and a payload of another type
+                            // became the payload. An unreadable result is an
+                            // execution error: Fail halts, Ignore/Disable are
+                            // the documented knobs.
+                            error!("{} plugin '{}' {}", phase_label, plugin_name, unreadable);
+                            let e = crate::error::PluginError::Execution {
+                                plugin_name: plugin_name.to_owned(),
+                                message: format!("handler {unreadable}"),
+                                source: None,
+                                code: None,
+                                details: std::collections::HashMap::new(),
+                                proto_error_code: None,
+                            };
+                            action = PluginAction::Error(e.to_string());
+                            match on_error {
+                                OnError::Fail if can_block => {
+                                    let mut v = crate::error::PluginViolation::new(
+                                        "plugin_error",
+                                        format!("Plugin '{plugin_name}' failed: {e}"),
+                                    );
+                                    v.plugin_name = Some(plugin_name.to_owned());
+                                    decisions.record(plugin_name, phase, action.clone());
+                                    return Some(v);
+                                },
+                                OnError::Fail => {
+                                    errors.push((&e).into());
+                                },
+                                OnError::Ignore => {
+                                    errors.push((&e).into());
+                                },
+                                OnError::Disable => {
+                                    errors.push((&e).into());
+                                    entry.plugin_ref.disable();
+                                },
+                            }
+                        },
                     }
                     // If no modifications — payload unchanged
                 },
@@ -1925,7 +1972,7 @@ impl Executor {
             });
 
             branches.push(Box::pin(async move {
-                match handler.invoke(&**payload_clone, &filtered, &mut ctx).await {
+                match invoke_handler(&*handler, &**payload_clone, &filtered, &mut ctx).await {
                     Ok(result_box) => match extract_erased(result_box) {
                         Some(erased) if !erased.continue_processing => {
                             let violation = erased.violation.map(|mut v| {
@@ -2036,6 +2083,9 @@ impl Executor {
                 // Cancelled because another branch short-circuited the phase:
                 // an intentional abort, not a crash.
                 BranchOutcome::Aborted => PluginAction::Aborted,
+                BranchOutcome::Lost => {
+                    PluginAction::Error("task ended without a result".to_owned())
+                },
             };
             decisions.record(plugin_name, entry.plugin_ref.trusted_config().mode, action);
 
@@ -2131,6 +2181,20 @@ impl Executor {
                     // Cancelled because an earlier branch hit a halt
                     // condition under short_circuit_on_deny. Intentional
                     // — no error to record.
+                },
+                // Denied under every `on_error`, as in the sequential phase:
+                // nobody knows what the plugin would have decided.
+                BranchOutcome::Lost => {
+                    if first_violation.is_none() {
+                        let mut v = crate::error::PluginViolation::new(
+                            "executor_invariant",
+                            format!(
+                                "Plugin '{plugin_name}' task ended without a result; cannot attribute an allow"
+                            ),
+                        );
+                        v.plugin_name = Some(plugin_name.to_owned());
+                        first_violation = Some(v);
+                    }
                 },
             }
         }
@@ -2315,6 +2379,39 @@ pub fn extract_erased(result: Box<dyn Any + Send + Sync>) -> Option<ErasedResult
         warn!("extract_erased: downcast failed — handler returned unexpected type");
         None
     }
+}
+
+/// The fields of a serial plugin's result, or why the executor cannot read it.
+///
+/// A result that continues the pipeline with a payload that may not take the
+/// place of `payload` (see [`replacement_fits`]) cannot be read. A plugin that
+/// denies keeps its deny: the deny paths never take its payload, and an error
+/// would let `on_error: ignore` or `disable` drop the deny.
+fn read_result(
+    result: Box<dyn Any + Send + Sync>,
+    payload: &dyn PluginPayload,
+) -> Result<ErasedResultFields, &'static str> {
+    let erased = extract_erased(result).ok_or("returned unexpected result type")?;
+    if erased.continue_processing && !replacement_fits(&erased, payload) {
+        return Err("returned a payload of another type than the one it was given");
+    }
+    Ok(erased)
+}
+
+/// Whether the payload a result returns, if any, may take the place of
+/// `payload`, the one the plugin was given: it must be of its type, which is
+/// the hook's. Checks after the plugin read it as that type, and a host reads
+/// the result as that type. The typed adapter cannot return another, but a
+/// handler registered with [`PolicyEngine::register_raw`] or built by a factory
+/// can. A wrapper that judges a result before the executor does reads it by
+/// this rule too, so that the two agree.
+///
+/// [`PolicyEngine::register_raw`]: crate::engine::PolicyEngine::register_raw
+pub(crate) fn replacement_fits(fields: &ErasedResultFields, payload: &dyn PluginPayload) -> bool {
+    fields
+        .modified_payload
+        .as_ref()
+        .is_none_or(|replacement| (**replacement).as_any().type_id() == payload.as_any().type_id())
 }
 
 /// Convert a typed `PluginResult<P>` into `ErasedResultFields`.
@@ -2786,7 +2883,6 @@ mod tests {
     // being dispatched.
 
     use crate::fault_testing::{InjectedFailure, fault_entry};
-    use crate::plugin::PluginMode;
 
     fn concurrent_entry(
         name: &str,
@@ -2885,6 +2981,33 @@ mod tests {
         let v = r.violation.expect("a violation is required to halt");
         assert_eq!(v.code, "plugin_error");
         assert_eq!(v.plugin_name.as_deref(), Some("mock"));
+    }
+
+    // ---- lost task --------------------------------------------------------
+
+    /// A runtime that is shutting down drops a plugin's task before it ends.
+    /// Every `on_error` denies, as in the sequential phase.
+    #[test]
+    fn a_concurrent_plugin_whose_task_is_lost_denies() {
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("the runtime starts")
+            .handle()
+            .clone();
+        let _context = stopped.enter();
+
+        for on_error in [OnError::Fail, OnError::Ignore, OnError::Disable] {
+            let (r, _) = futures::executor::block_on(run_one(InjectedFailure::None, on_error));
+            assert!(!r.continue_processing, "{on_error:?}: nobody approved");
+            let v = r.violation.expect("a violation is required to halt");
+            assert_eq!(v.code, "executor_invariant", "{on_error:?}");
+            assert_eq!(v.plugin_name.as_deref(), Some("mock"), "{on_error:?}");
+            let steps = r.decision_log.steps();
+            assert!(
+                matches!(&steps[0].action, PluginAction::Error(e) if e.contains("without a result")),
+                "{on_error:?}: {steps:?}"
+            );
+        }
     }
 
     // ---- returned error ---------------------------------------------------
@@ -3220,7 +3343,7 @@ mod audit_seam_tests {
     use crate::decision::DecisionStep;
     use crate::error::PluginViolation;
     use crate::hooks::PluginResult;
-    use crate::plugin::{Plugin, PluginConfig, PluginMode};
+    use crate::plugin::{Plugin, PluginConfig};
     use crate::registry::PluginRef;
 
     #[derive(Debug, Clone)]
@@ -4674,5 +4797,260 @@ mod audit_seam_tests {
             seqs.windows(2).all(|w| w[1] == w[0] + 1),
             "and stays dense: {seqs:?}"
         );
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests")]
+mod replacement_type_tests {
+    //! A plugin that changes the payload returns one of the hook's own type. A
+    //! handler registered without the typed adapter can return another, and
+    //! checks that read the payload as the hook's type must not miss it.
+
+    use tokio_util::task::TaskTracker;
+
+    use super::*;
+    use crate::http_hook::HttpPayload;
+    use crate::identity::{IdentityPayload, TokenSource};
+    use crate::plugin::{Plugin, PluginConfig};
+    use crate::registry::PluginRef;
+
+    // -------------------------------------------------------------------------
+    // Tests
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_declined_credential_is_refused_when_a_later_plugin_returns_another_type() {
+        let declined = run(&[entry(
+            "declines",
+            PluginMode::Sequential,
+            OnError::Fail,
+            declines,
+        )])
+        .await;
+        assert_eq!(
+            violation_code(&declined),
+            Some("auth.unrecognized_credential"),
+            "a credential that no resolver recognized is refused"
+        );
+
+        let replaced = run(&[
+            entry("declines", PluginMode::Sequential, OnError::Fail, declines),
+            entry(
+                "replaces",
+                PluginMode::Sequential,
+                OnError::Fail,
+                another_type,
+            ),
+        ])
+        .await;
+        assert_eq!(
+            violation_code(&replaced),
+            Some("plugin_error"),
+            "a payload of another type is a result the executor cannot read"
+        );
+        assert_eq!(
+            replaced
+                .violation
+                .as_ref()
+                .and_then(|v| v.plugin_name.as_deref()),
+            Some("replaces")
+        );
+
+        let ignored = run(&[
+            entry("declines", PluginMode::Sequential, OnError::Fail, declines),
+            entry(
+                "replaces",
+                PluginMode::Sequential,
+                OnError::Ignore,
+                another_type,
+            ),
+        ])
+        .await;
+        assert_eq!(
+            violation_code(&ignored),
+            Some("auth.unrecognized_credential"),
+            "under on_error: ignore the payload is dropped, and the decline still counts"
+        );
+        assert_eq!(ignored.errors.len(), 1, "the error is recorded");
+    }
+
+    #[tokio::test]
+    async fn a_payload_of_another_type_never_becomes_the_payload() {
+        for mode in [PluginMode::Sequential, PluginMode::Transform] {
+            let result = run(&[entry("replaces", mode, OnError::Fail, another_type)]).await;
+            assert!(
+                result
+                    .modified_payload
+                    .as_ref()
+                    .is_none_or(|payload| payload.as_any().is::<IdentityPayload>()),
+                "{mode:?}: the host reads no payload of another type"
+            );
+            assert!(
+                !result.payload_modified,
+                "{mode:?}: the payload is as given"
+            );
+            assert_eq!(
+                result.is_denied(),
+                mode == PluginMode::Sequential,
+                "{mode:?}: only a phase that may deny halts"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deny_with_a_payload_of_another_type_stays_a_deny() {
+        let mut failures = Vec::new();
+        for on_error in [OnError::Fail, OnError::Ignore, OnError::Disable] {
+            let entry = denies_with_another_type(PluginMode::Sequential, on_error);
+            let result = run(std::slice::from_ref(&entry)).await;
+            let code = violation_code(&result);
+            if code != Some(OWN_DENY) || !result.errors.is_empty() || entry.plugin_ref.is_disabled()
+            {
+                failures.push(format!(
+                    "{on_error:?}: code {code:?}, {} errors, disabled {}",
+                    result.errors.len(),
+                    entry.plugin_ref.is_disabled()
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the plugin's own deny must win: {failures:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deny_that_cannot_block_keeps_the_payload_it_had() {
+        let entry = denies_with_another_type(PluginMode::Transform, OnError::Fail);
+        let result = run(std::slice::from_ref(&entry)).await;
+        assert!(!result.is_denied(), "a transform plugin cannot deny");
+        assert!(!result.payload_modified, "the payload is as given");
+        assert!(
+            result
+                .modified_payload
+                .as_ref()
+                .is_none_or(|payload| payload.as_any().is::<IdentityPayload>()),
+            "the host reads no payload of another type"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    /// Returns the payload that its function makes of the one it was given,
+    /// and allows unless it `denies`.
+    struct Replaces {
+        config: PluginConfig,
+        replace: fn(&dyn PluginPayload) -> Box<dyn PluginPayload>,
+        denies: bool,
+    }
+
+    impl Plugin for Replaces {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for Replaces {
+        async fn invoke(
+            &self,
+            payload: &dyn PluginPayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> Result<Box<dyn Any + Send + Sync>, Box<PluginError>> {
+            Ok(Box::new(ErasedResultFields {
+                continue_processing: !self.denies,
+                modified_payload: Some((self.replace)(payload)),
+                modified_extensions: None,
+                violation: self
+                    .denies
+                    .then(|| crate::error::PluginViolation::new(OWN_DENY, "the plugin denied")),
+                published_session: None,
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            "identity"
+        }
+    }
+
+    fn entry(
+        name: &str,
+        mode: PluginMode,
+        on_error: OnError,
+        replace: fn(&dyn PluginPayload) -> Box<dyn PluginPayload>,
+    ) -> HookEntry {
+        let config = PluginConfig {
+            name: name.to_owned(),
+            mode,
+            on_error,
+            ..Default::default()
+        };
+        let handler = Arc::new(Replaces {
+            config: config.clone(),
+            replace,
+            denies: false,
+        });
+        HookEntry {
+            plugin_ref: Arc::new(PluginRef::new(handler.clone(), config)),
+            handler,
+        }
+    }
+
+    /// Denies with [`OWN_DENY`], and returns a payload of another type.
+    fn denies_with_another_type(mode: PluginMode, on_error: OnError) -> HookEntry {
+        let config = PluginConfig {
+            name: "denies".to_owned(),
+            mode,
+            on_error,
+            ..Default::default()
+        };
+        let handler = Arc::new(Replaces {
+            config: config.clone(),
+            replace: another_type,
+            denies: true,
+        });
+        HookEntry {
+            plugin_ref: Arc::new(PluginRef::new(handler.clone(), config)),
+            handler,
+        }
+    }
+
+    const OWN_DENY: &str = "test.own_deny";
+
+    /// Declines the subject's credential, so that another resolver may take
+    /// it.
+    fn declines(payload: &dyn PluginPayload) -> Box<dyn PluginPayload> {
+        let mut identity = payload
+            .as_any()
+            .downcast_ref::<IdentityPayload>()
+            .expect("an identity payload")
+            .clone();
+        identity.mark_credential_declined(TokenRole::User);
+        Box::new(identity)
+    }
+
+    fn another_type(_payload: &dyn PluginPayload) -> Box<dyn PluginPayload> {
+        Box::new(HttpPayload)
+    }
+
+    fn violation_code(result: &PipelineResult) -> Option<&str> {
+        result.violation.as_ref().map(|v| v.code.as_str())
+    }
+
+    async fn run(entries: &[HookEntry]) -> PipelineResult {
+        Executor::new(ExecutorConfig::default())
+            .execute(
+                entries,
+                Box::new(IdentityPayload::new("a token", TokenSource::Bearer)),
+                Extensions::default(),
+                None,
+                &TaskTracker::new(),
+            )
+            .await
+            .0
     }
 }

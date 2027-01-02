@@ -32,6 +32,7 @@
 // the duration of the call. If the upgrade fails (engine has been
 // dropped) the call returns a configuration error.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -40,26 +41,29 @@ use serde_json::Value;
 use praxis_policy_core::cmf::constants::{
     ENTITY_HTTP, ENTITY_LLM, ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL,
 };
+use praxis_policy_core::cmf::part_identity::{ENVELOPE_REPLACED_CODE, EnvelopeReplaced};
 use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::elicitation::STORE_UNAVAILABLE_CODE;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
 use praxis_policy_core::executor::ErasedResultFields;
-use praxis_policy_core::extensions::Extensions;
+use praxis_policy_core::extensions::{Extensions, filter_extensions};
 use praxis_policy_core::hooks::PluginPayload;
 use praxis_policy_core::hooks::trait_def::HookTypeDef;
 use praxis_policy_core::http_hook::HttpHook;
+use praxis_policy_core::identity::{ExtractionError, single_header_ci};
+use praxis_policy_core::loaded_plugins::LoadedPlugins;
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_core::registry::AnyHookHandler;
 
 use praxis_policy_apl_cmf::constants::{DETAIL_HTTP_BODY, DETAIL_HTTP_HEADERS, DETAIL_HTTP_STATUS};
-use praxis_policy_apl_cmf::{BagBuilder, extract_args, extract_result};
+use praxis_policy_apl_cmf::{BagBuilder, FlattenError, extract_args, extract_result};
 use praxis_policy_apl_core::AttributeTree;
 use praxis_policy_apl_core::evaluator::Decision;
 use praxis_policy_apl_core::plugin_decl::PluginRegistry;
 
-use crate::candidate_constraint::{fold_candidate_constraints, fold_credential_constraints};
+use crate::candidate_constraint::{fold_credential_constraints, narrow_candidate_constraint};
 use praxis_policy_apl_core::route::{RoutePayload, StructuredInput, evaluate_post, evaluate_pre};
 use praxis_policy_apl_core::rules::{CompiledRoute, DenyResponse};
 use praxis_policy_apl_core::step::PdpResolver;
@@ -69,9 +73,9 @@ use crate::delegation_invoker::DelegationPluginInvoker;
 use crate::dispatch_plan::DispatchCache;
 use crate::elicitation_invoker::ElicitationPluginInvoker;
 use crate::message_projection::{
-    ENVELOPE_REPLACED_CODE, EnvelopeReplaced, Projection, apply_written_paths,
-    extract_args_by_identity, extract_args_from_message, extract_result_by_identity,
-    extract_result_from_message, write_args_by_identity, write_result_back_to_message,
+    Projection, apply_written_paths, envelope_reason, extract_args_by_identity,
+    extract_args_from_message, extract_result_by_identity, extract_result_from_message,
+    write_args_by_identity, write_result_back_to_message,
 };
 use crate::payload_fields::PayloadFields;
 use crate::pdp_router::PdpRouter;
@@ -87,8 +91,17 @@ pub const ELICITATION_PENDING_CODE: i64 = -32120;
 /// Violation code when two argument fields flatten to one attribute key.
 pub(crate) const ARGS_AMBIGUOUS_KEY_CODE: &str = "args.ambiguous_key";
 
+/// Violation code when the attribute keys of the arguments are too long.
+pub(crate) const ARGS_KEYS_TOO_LONG_CODE: &str = "args.keys_too_long";
+
+/// Violation code when the attribute keys of the result are too long.
+pub(crate) const RESULT_KEYS_TOO_LONG_CODE: &str = "result.keys_too_long";
+
 /// Violation code when two result fields flatten to one attribute key.
 pub(crate) const RESULT_AMBIGUOUS_KEY_CODE: &str = "result.ambiguous_key";
+
+const KEYS_COLLIDE: &str = "payload fields collide on one attribute key";
+const KEYS_TOO_LONG: &str = "the attribute keys of the payload are too long";
 
 /// Header an agent echoes on retry to continue a suspended elicitation —
 /// its value is the `elicitation_id` from a prior `-32120`. The handler
@@ -182,6 +195,9 @@ pub struct AplRouteHandler {
     /// The hook family this handler dispatches. Decides which payload
     /// `invoke` expects and which typed invoker a request builds.
     family: HookFamily,
+    /// The capabilities that decide which identity fields policy and plugins
+    /// see. `None` shows them everything the handler was given.
+    policy_view: Option<HashSet<String>>,
     /// Which content parts `args.*` / `result.*` read, from the route's
     /// entity type. Shared with the plugin invoker so a field stage's
     /// readback reads the same part.
@@ -193,6 +209,9 @@ pub struct AplRouteHandler {
     /// dispatch into them by-name. `Weak` avoids the
     /// engine↔snapshot↔annotation↔handler cycle.
     engine: Weak<PolicyEngine>,
+    /// The plugins of the configuration that installed this handler. `None`
+    /// uses those of the configuration in force.
+    plugins: Option<LoadedPlugins>,
     /// PDP resolver. APL routes that don't use `pdp(...)` steps never
     /// touch this. Default is an empty [`PdpRouter`] — any `pdp(...)`
     /// step against an unregistered dialect returns
@@ -235,16 +254,41 @@ impl AplRouteHandler {
             route,
             phase,
             family,
+            policy_view: None,
             projection: Projection::default(),
             plugin_registry,
             dispatch_cache,
             session_store,
             engine,
+            plugins: None,
             pdp: Arc::new(PdpRouter::new()),
             attribute_tree: Arc::new(praxis_policy_apl_core::AttributeTree::empty()),
             structured_args: false,
             structured_input: false,
         }
+    }
+
+    /// The policy this handler evaluates, with every inherited layer applied.
+    ///
+    /// A host reaches it from
+    /// [`PolicyEngine::find_entity_handler`](PolicyEngine::find_entity_handler)
+    /// through [`AnyHookHandler::as_any`].
+    pub fn compiled_route(&self) -> &CompiledRoute {
+        &self.route
+    }
+
+    /// Limit the identity fields that policy and plugins see to what `view` may
+    /// read. The session key still covers all of them. `None` hides nothing.
+    pub(crate) fn with_policy_view(mut self, view: Option<HashSet<String>>) -> Self {
+        self.policy_view = view;
+        self
+    }
+
+    /// Run only `plugins`, also for a request that is still running when another
+    /// configuration is loaded.
+    pub(crate) fn with_plugins(mut self, plugins: LoadedPlugins) -> Self {
+        self.plugins = Some(plugins);
+        self
     }
 
     /// Hand PDPs the pre-pipeline call arguments as structured JSON. The
@@ -317,6 +361,10 @@ impl AnyHookHandler for AplRouteHandler {
     fn hook_type_name(&self) -> &'static str {
         self.family.hook_type_name()
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 impl AplRouteHandler {
@@ -371,12 +419,13 @@ impl AplRouteHandler {
             })
         })?;
 
-        // Build (or reuse) the dispatch plan for this route. Cache keyed
-        // by `(route_key, engine.config_generation())` — if the engine
-        // has reloaded since the last invoke, the next lookup rebuilds.
+        let plugins = self
+            .plugins
+            .clone()
+            .unwrap_or_else(|| engine.loaded_plugins());
         let plan = self
             .dispatch_cache
-            .get_or_build(&self.route, &self.plugin_registry, &engine)
+            .get_or_build_from(&self.route, &self.plugin_registry, &engine, &plugins)
             .await;
 
         // The invoker carries the request-scoped payload + extensions
@@ -396,8 +445,19 @@ impl AplRouteHandler {
         // distinguished violation rather than proceeding as if the
         // session carried no taint. Sessionless traffic never reaches
         // the store, so this only denies session-bearing requests.
-        let invoker = match HookPluginInvoker::<H>::for_request(
+        let identified = extensions;
+        let shown = self.policy_view.as_ref().map(|view| {
+            let narrowed = filter_extensions(identified, view);
+            Extensions {
+                agent: narrowed.agent,
+                security: narrowed.security,
+                ..identified.clone()
+            }
+        });
+        let extensions = shown.as_ref().unwrap_or(identified);
+        let invoker = match HookPluginInvoker::<H>::for_identified_request(
             Arc::clone(&engine),
+            identified,
             extensions.clone(),
             typed_payload.clone(),
             plan,
@@ -474,11 +534,14 @@ impl AplRouteHandler {
         // the "id present → check" path (poll the existing approval) instead
         // of dispatching a fresh one. Without this, every retry would open a
         // new approval and the loop would never resolve.
-        if let Some(elicitation_id) = elicitation_id_from_headers(&post_extensions) {
-            bag.set(
-                praxis_policy_apl_core::step::elicitation_bag_keys::ID,
-                elicitation_id,
-            );
+        match elicitation_id_from_headers(&post_extensions) {
+            PresentedId::One(id) => {
+                bag.set(praxis_policy_apl_core::step::elicitation_bag_keys::ID, id);
+            },
+            PresentedId::Several => {
+                bag.set_ambiguous(praxis_policy_apl_core::step::elicitation_bag_keys::ID);
+            },
+            PresentedId::Absent => {},
         }
 
         // Build `RoutePayload.args` from the message. Per-content shape:
@@ -561,22 +624,25 @@ impl AplRouteHandler {
         // result is `None` by construction.
         //
         // Two fields that flatten to one key would leave the bag holding
-        // only one of them, so the phase fails closed instead.
+        // only one of them, and keys past the limit could take all memory, so
+        // the phase fails closed instead.
         // The colliding key is caller-chosen, so it is not logged.
         let flattened = extract_args(&route_payload.args, &mut bag)
-            .map_err(|_collision| ARGS_AMBIGUOUS_KEY_CODE)
+            .map_err(|e| match e {
+                FlattenError::KeysTooLong => (ARGS_KEYS_TOO_LONG_CODE, KEYS_TOO_LONG),
+                _ => (ARGS_AMBIGUOUS_KEY_CODE, KEYS_COLLIDE),
+            })
             .and_then(|()| match (self.phase, route_payload.result.as_ref()) {
                 (Phase::Post, Some(result_value)) => extract_result(result_value, &mut bag)
-                    .map_err(|_collision| RESULT_AMBIGUOUS_KEY_CODE),
+                    .map_err(|e| match e {
+                        FlattenError::KeysTooLong => (RESULT_KEYS_TOO_LONG_CODE, KEYS_TOO_LONG),
+                        _ => (RESULT_AMBIGUOUS_KEY_CODE, KEYS_COLLIDE),
+                    }),
                 _ => Ok(()),
             });
-        if let Err(code) = flattened {
-            tracing::warn!(
-                route = %self.route.route_key,
-                code,
-                "payload fields collide in the attribute bag; failing closed"
-            );
-            let mut v = PluginViolation::new(code, "payload fields collide on one attribute key");
+        if let Err((code, reason)) = flattened {
+            tracing::warn!(route = %self.route.route_key, code, "{reason}; failing closed");
+            let mut v = PluginViolation::new(code, reason);
             decorate_denial_response(&mut v, self.route.response.as_ref());
             return Ok(Box::new(ErasedResultFields {
                 continue_processing: false,
@@ -610,7 +676,7 @@ impl AplRouteHandler {
         // the same plan, sharing the request's Extensions so the handler
         // reads the same identity. Routes with no elicitation steps have
         // an empty `elicitation_entries` map; an accidental `Effect::Elicit`
-        // then returns `NotFound`, handled by the step's `on_error`.
+        // then denies, whatever the step's `on_error` says.
         let tool = message
             .and_then(|msg| msg.get_tool_calls().first().map(|call| call.name.clone()))
             .unwrap_or_else(|| self.route.route_key.clone());
@@ -671,17 +737,6 @@ impl AplRouteHandler {
         // No-op when no taints emitted.
         invoker.apply_session_taints(&decision.taints).await;
 
-        // Fold this request's `restrict` constraints into one typed
-        // `CandidateConstraintExtension`. A custom-label contradiction
-        // (two restricts requiring the same label to differ) cannot be
-        // honored by any backend, so it fails closed below (mirrors the
-        // persist-failure handling). `Ok(None)` = no restrict fired.
-        let (folded_constraint, constraint_conflict) =
-            match fold_candidate_constraints(&decision.constraints) {
-                Ok(folded) => (folded, None),
-                Err(e) => (None, Some(e)),
-            };
-
         // Commit any session-scoped labels accumulated during this
         // request. No-op when there was no session id. The result is
         // folded into the decision below — captured here because
@@ -694,6 +749,19 @@ impl AplRouteHandler {
         // (e.g. a redact stage that rewrote args.text).
         let final_payload = invoker.current_payload().await;
         let final_extensions = invoker.current_extensions().await;
+
+        // Fold this request's `restrict` constraints into one typed
+        // `CandidateConstraintExtension`, on top of any constraint a plugin
+        // or an earlier handler left in the slot. A custom-label contradiction
+        // (two restricts requiring the same label to differ) cannot be
+        // honored by any backend, so it fails closed below (mirrors the
+        // persist-failure handling). `Ok(None)` = no restrict fired.
+        let existing_constraint = final_extensions.candidate_constraint.as_deref();
+        let (folded_constraint, constraint_conflict) =
+            match narrow_candidate_constraint(existing_constraint, &decision.constraints) {
+                Ok(folded) => (folded, None),
+                Err(e) => (None, Some(e)),
+            };
 
         // Write events retain policy edits even when their output equals the input.
         let mut envelope_replaced: Option<(&'static str, EnvelopeReplaced)> = None;
@@ -777,9 +845,10 @@ impl AplRouteHandler {
         // `candidate_constraint` extension slot so the host router reads
         // it TYPED off `PipelineResult.modified_extensions` — the same
         // in-process, type-shared channel `raw_credentials.delegated_tokens`
-        // rides. `extensions_changed` doesn't track this
-        // slot, so we force `modified_extensions` to `Some` here to
-        // guarantee the constraint reaches the executor's merge.
+        // rides. The fold is not part of `final_extensions`, so
+        // `extensions_changed` cannot see it: force
+        // `modified_extensions` to `Some` here to guarantee the
+        // constraint reaches the executor's merge.
         if let Some(constraint) = folded_constraint {
             let mut owned = modified_extensions
                 .take()
@@ -921,7 +990,7 @@ impl AplRouteHandler {
             );
             if continue_processing {
                 continue_processing = false;
-                let reason = replaced.reason(block);
+                let reason = envelope_reason(replaced, block);
                 let mut v = PluginViolation::new(ENVELOPE_REPLACED_CODE, reason);
                 decorate_denial_response(&mut v, self.route.response.as_ref());
                 violation = Some(v);
@@ -1027,7 +1096,16 @@ fn extensions_changed(before: &Extensions, after: &Extensions) -> bool {
         (None, None) => false,
         _ => true,
     };
-    // `http` and `custom` are mutable slots; `candidate_constraint` is handled above.
+    // A plugin holding `write_candidate_constraint` may narrow the backends and
+    // change nothing else. Missing it would let the request route unrestricted.
+    let constraint_changed = match (
+        before.candidate_constraint.as_ref(),
+        after.candidate_constraint.as_ref(),
+    ) {
+        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+        (None, None) => false,
+        _ => true,
+    };
     let http_changed = match (before.http.as_ref(), after.http.as_ref()) {
         (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
         (None, None) => false,
@@ -1042,19 +1120,33 @@ fn extensions_changed(before: &Extensions, after: &Extensions) -> bool {
         || security_changed
         || delegation_changed
         || raw_creds_changed
+        || constraint_changed
         || http_changed
         || custom_changed
 }
 
-/// Extract the elicitation id an agent echoes on retry from the
-/// `X-Policy-Elicitation-Id` request header. `None` when absent/empty.
+/// What an agent sends in the `X-Policy-Elicitation-Id` request header.
+#[derive(Debug, PartialEq, Eq)]
+enum PresentedId {
+    /// No header, or an empty one: the first arrival.
+    Absent,
+    /// The id echoed on a retry.
+    One(String),
+    /// The header under two spellings. Neither value counts.
+    Several,
+}
+
+/// Extract the elicitation id an agent echoes on retry.
 /// Pure so it's unit-testable without the full handler path.
-fn elicitation_id_from_headers(ext: &Extensions) -> Option<String> {
-    ext.http
-        .as_ref()
-        .and_then(|h| h.get_request_header(ELICITATION_ID_HEADER))
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+fn elicitation_id_from_headers(ext: &Extensions) -> PresentedId {
+    let Some(http) = ext.http.as_ref() else {
+        return PresentedId::Absent;
+    };
+    match single_header_ci(&http.request_headers, ELICITATION_ID_HEADER) {
+        Ok(id) if !id.is_empty() => PresentedId::One(id.to_owned()),
+        Err(ExtractionError::Ambiguous) => PresentedId::Several,
+        _ => PresentedId::Absent,
+    }
 }
 
 fn unavailable_id(
@@ -1063,16 +1155,23 @@ fn unavailable_id(
 ) -> Option<String> {
     bag.get_string(praxis_policy_apl_core::step::elicitation_bag_keys::ID)
         .map(str::to_owned)
-        .or_else(|| elicitation_id_from_headers(ext))
+        .or_else(|| match elicitation_id_from_headers(ext) {
+            PresentedId::One(id) => Some(id),
+            PresentedId::Absent | PresentedId::Several => None,
+        })
 }
 
 /// True when the agent set `X-Policy-Elicitation-Peek` to a truthy value —
-/// it wants to resolve the approval's status without committing the action.
+/// it wants to resolve the approval's status without committing the action. If
+/// it sends the header under two spellings, one truthy value is enough, since a
+/// peek is the answer that commits nothing.
 fn elicitation_peek_from_headers(ext: &Extensions) -> bool {
-    ext.http
-        .as_ref()
-        .and_then(|h| h.get_request_header(ELICITATION_PEEK_HEADER))
-        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0")
+    let is_truthy = |v: &str| !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0";
+    ext.http.as_ref().is_some_and(|http| {
+        http.request_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case(ELICITATION_PEEK_HEADER) && is_truthy(value)
+        })
+    })
 }
 
 /// Build the `-32121` "approved — confirm to apply" violation for a peek
@@ -1287,15 +1386,18 @@ mod tests {
             ..Extensions::default()
         };
         assert_eq!(
-            elicitation_id_from_headers(&ext).as_deref(),
-            Some("elic-42")
+            elicitation_id_from_headers(&ext),
+            PresentedId::One("elic-42".to_owned())
         );
     }
 
     #[test]
     fn no_header_yields_none() {
         // No http extension at all.
-        assert!(elicitation_id_from_headers(&Extensions::default()).is_none());
+        assert_eq!(
+            elicitation_id_from_headers(&Extensions::default()),
+            PresentedId::Absent
+        );
         // Header present but empty → treated as absent.
         let mut http = HttpExtension::default();
         http.set_request_header(ELICITATION_ID_HEADER, "");
@@ -1303,7 +1405,27 @@ mod tests {
             http: Some(Arc::new(http)),
             ..Extensions::default()
         };
-        assert!(elicitation_id_from_headers(&ext).is_none());
+        assert_eq!(elicitation_id_from_headers(&ext), PresentedId::Absent);
+    }
+
+    /// A header map lists its names in any order, so each case runs many times.
+    #[test]
+    fn elicitation_headers_under_two_spellings_do_not_depend_on_their_order() {
+        for _ in 0..50 {
+            let mut http = HttpExtension::default();
+            for (name, id, peek) in [("X-Policy-", "elic-1", "1"), ("x-policy-", "elic-2", "0")] {
+                http.set_request_header(format!("{name}Elicitation-Id"), id);
+                http.set_request_header(format!("{name}Elicitation-Peek"), peek);
+            }
+            let ext = Extensions {
+                http: Some(Arc::new(http)),
+                ..Extensions::default()
+            };
+            assert_eq!(elicitation_id_from_headers(&ext), PresentedId::Several);
+            assert!(elicitation_peek_from_headers(&ext));
+            let bag = praxis_policy_apl_core::attributes::AttributeBag::new();
+            assert_eq!(unavailable_id(&bag, &ext), None);
+        }
     }
 
     #[test]
@@ -1599,6 +1721,24 @@ mod tests {
                 &with_custom(&Arc::new(CustomMap::new()))
             ),
             "a replaced custom slot must be detected"
+        );
+
+        use praxis_policy_core::extensions::CandidateConstraintExtension;
+        let constraint = Arc::new(CandidateConstraintExtension::default());
+        let with_constraint = |c: &Arc<CandidateConstraintExtension>| Extensions {
+            candidate_constraint: Some(Arc::clone(c)),
+            ..Extensions::default()
+        };
+        assert!(
+            !extensions_changed(&with_constraint(&constraint), &with_constraint(&constraint)),
+            "the same constraint Arc on both sides is not a change"
+        );
+        assert!(
+            extensions_changed(
+                &with_constraint(&constraint),
+                &with_constraint(&Arc::new(CandidateConstraintExtension::default()))
+            ),
+            "a replaced candidate constraint must be detected"
         );
     }
 }

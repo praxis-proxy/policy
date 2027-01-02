@@ -159,9 +159,8 @@ pub(crate) fn read_positive_usize(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::test_logs::capture;
 
     #[test]
     fn a_full_set_of_slots_refuses_until_a_permit_drops() {
@@ -228,55 +227,5 @@ mod tests {
             let error = read_positive(&map, key).unwrap_err();
             assert!(error.contains(key), "{key}: {error}");
         }
-    }
-
-    // -----------------------------------------------------------------------------
-    // Test Utilities
-    // -----------------------------------------------------------------------------
-
-    /// The fields of every event `run` logs on this thread, one line each.
-    fn capture(run: impl FnOnce()) -> Vec<String> {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Capture(Arc::clone(&events));
-        tracing::subscriber::with_default(subscriber, run);
-        events.lock().unwrap().clone()
-    }
-
-    struct Capture(Arc<Mutex<Vec<String>>>);
-
-    struct Fields(String);
-
-    impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!("{}={value:?} ", field.name()));
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.push_str(&format!("{}={value} ", field.name()));
-        }
-    }
-
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut fields = Fields(String::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-
-        fn enter(&self, _: &tracing::span::Id) {}
-
-        fn exit(&self, _: &tracing::span::Id) {}
     }
 }

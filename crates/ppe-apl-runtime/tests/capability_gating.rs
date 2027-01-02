@@ -39,17 +39,20 @@ use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::delegation::{DelegationPayload, HOOK_TOKEN_DELEGATE, TokenDelegateHook};
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::PluginError as CoreError;
+use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::extensions::raw_credentials::{
     Credential, RawCredentialsExtension, RawDelegatedToken, RawInboundToken, TokenKind, TokenRole,
 };
 use praxis_policy_core::extensions::{
-    AcquiredFacts, LlmRequestDocument, MetaExtension, MetadataCacheDisposition, SecurityExtension,
+    AcquiredFacts, ClientExtension, LlmRequestDocument, MetaExtension, MetadataCacheDisposition,
+    SecurityExtension, SubjectExtension, WorkloadIdentity,
 };
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
 use praxis_policy_core::hooks::trait_def::{HookHandler, PluginResult};
 use praxis_policy_core::plugin::{Plugin, PluginConfig};
+use praxis_policy_core::revocation::{IdentitySlot, RevocationCheck, RevocationHook};
 
 use praxis_policy_apl_core::attributes::AttributeBag;
 use praxis_policy_apl_core::evaluator::Decision;
@@ -103,6 +106,58 @@ impl PluginFactory for LabelReaderFactory {
         let plugin = Arc::new(LabelReader {
             cfg: config.clone(),
             observed_labels: Arc::clone(&self.observed_labels),
+        });
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                "cmf.tool_pre_invoke",
+                Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+/// Plugin that records whether it was shown the client and the workloads.
+struct CallerReader {
+    cfg: PluginConfig,
+    observed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl Plugin for CallerReader {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for CallerReader {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        self.observed
+            .lock()
+            .unwrap()
+            .push(extensions.security.as_ref().is_some_and(|security| {
+                security.client.is_some()
+                    || security.caller_workload.is_some()
+                    || security.this_workload.is_some()
+            }));
+        PluginResult::allow()
+    }
+}
+
+struct CallerReaderFactory {
+    observed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl PluginFactory for CallerReaderFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(CallerReader {
+            cfg: config.clone(),
+            observed: Arc::clone(&self.observed),
         });
         Ok(PluginInstance {
             plugin: plugin.clone(),
@@ -1077,6 +1132,76 @@ routes:
     );
 }
 
+/// A condition cannot tell an attribute it may not read from one the request
+/// lacks, so a deny rule on a withheld attribute would silently never fire.
+#[tokio::test]
+async fn a_policy_reads_the_client_and_workloads_that_no_plugin_declares() {
+    let trust_domain = |name: &str| {
+        Some(WorkloadIdentity {
+            trust_domain: Some(name.to_owned()),
+            ..Default::default()
+        })
+    };
+    for (condition, denied) in [
+        ("client.client_id == 'agent-x'", true),
+        ("client.client_id == 'agent-y'", false),
+        ("caller_workload.trust_domain == 'corp'", true),
+        ("caller_workload.trust_domain == 'other'", false),
+        ("this_workload.trust_domain == 'gateway'", true),
+        ("this_workload.trust_domain == 'other'", false),
+    ] {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mgr = Arc::new(PolicyEngine::default());
+        mgr.register_factory(
+            "caller-reader",
+            Box::new(CallerReaderFactory {
+                observed: Arc::clone(&observed),
+            }),
+        );
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: caller-reader
+    kind: caller-reader
+    hooks: [cmf.tool_pre_invoke]
+global:
+  authorization:
+    pre_invocation:
+      - "run(caller-reader)"
+      - "{condition}: deny"
+"#
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        let mut security = SecurityExtension::default();
+        security.client = Some(ClientExtension {
+            client_id: "agent-x".to_owned(),
+            ..Default::default()
+        });
+        security.caller_workload = trust_domain("corp");
+        security.this_workload = trust_domain("gateway");
+        let ext = Extensions {
+            meta: Some(Arc::new(meta_for_tool("get_weather"))),
+            security: Some(Arc::new(security)),
+            ..Default::default()
+        };
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), ext, None)
+            .await;
+
+        assert_eq!(result.is_denied(), denied, "{condition}");
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![false],
+            "the policy's grant must not reach a plugin that did not ask for it"
+        );
+    }
+}
+
 /// Plugin declares `append_labels` and emits a new label via
 /// `modify_extensions`. The synthetic `AplRouteHandler` must also be
 /// granted `append_labels` (from the per-route union) so its outer
@@ -1685,6 +1810,9 @@ routes:
       pre_invocation:
         - cel:
             expr: "true"
+      post_invocation:
+        - cel:
+            expr: "true"
 "#
     );
     let recorder = Arc::new(StructuredRecorder::default());
@@ -1894,12 +2022,290 @@ async fn tool_route_too_deep_args_deny_before_the_pdp() {
         |inner, _| serde_json::json!({MARKER: inner}),
     );
     let payload = tool_call_payload(serde_json::json!({"deep": deep}));
-    let (seen, result) =
-        run_structured("tool: classify", "", "cmf.tool_pre_invoke", payload, ext).await;
-    assert!(seen.is_empty(), "the PDP must not run");
-    assert!(!result.continue_processing, "expected deny");
-    let violation = result.violation.expect("deny must carry a violation");
-    assert_eq!(violation.code, praxis_policy_apl_core::INPUT_TOO_DEEP_CODE);
-    let rendered = format!("{violation:?}");
-    assert!(!rendered.contains(MARKER), "{rendered}");
+    for hook in ["cmf.tool_pre_invoke", "cmf.tool_post_invoke"] {
+        let (seen, result) =
+            run_structured("tool: classify", "", hook, payload.clone(), ext.clone()).await;
+        assert!(seen.is_empty(), "{hook}: the PDP must not run");
+        assert!(!result.continue_processing, "{hook}: expected deny");
+        let violation = result.violation.expect("deny must carry a violation");
+        assert_eq!(violation.code, praxis_policy_apl_core::INPUT_TOO_DEEP_CODE);
+        let rendered = format!("{violation:?}");
+        assert!(!rendered.contains(MARKER), "{rendered}");
+    }
+}
+
+// =====================================================================
+// Whose capabilities a route's plugin runs with
+// =====================================================================
+
+const LABEL_PLUGINS: &str = "
+engine_settings:
+  dispatch: policy
+plugins:
+  - name: label-writer
+    kind: label-writer
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [read_labels]
+  - name: label-reader
+    kind: label-reader
+    hooks: [cmf.tool_pre_invoke]
+    capabilities: [append_labels, read_labels]
+";
+
+/// A route that runs both label plugins and gives `label-writer` only
+/// `capabilities`. `label-reader` keeps `append_labels` in the route's union,
+/// so what `label-writer` holds is what decides whether its label lands.
+fn label_route(matcher: &str, capabilities: &str) -> String {
+    format!(
+        r#"
+  - {matcher}
+    plugins:
+      label-writer: {{ capabilities: [{capabilities}] }}
+    authorization:
+      pre_invocation: ["run(label-writer)", "run(label-reader)"]
+"#
+    )
+}
+
+fn label_engine(options: AplOptions) -> Arc<PolicyEngine> {
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory("label-writer", Box::new(LabelWriterFactory));
+    engine.register_factory(
+        "label-reader",
+        Box::new(LabelReaderFactory {
+            observed_labels: Arc::default(),
+        }),
+    );
+    register_apl(&engine, options);
+    engine
+}
+
+async fn call(engine: &PolicyEngine, tool: &str, scope: Option<&str>) -> PipelineResult {
+    let mut meta = meta_for_tool(tool);
+    meta.scope = scope.map(ToOwned::to_owned);
+    let mut security = SecurityExtension::default();
+    // One caller per route, so that no session label carries over to another.
+    security.subject = Some(SubjectExtension {
+        id: Some(format!("{tool} {scope:?}")),
+        ..Default::default()
+    });
+    let extensions = Extensions {
+        meta: Some(Arc::new(meta)),
+        security: Some(Arc::new(security)),
+        ..Default::default()
+    };
+    engine
+        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload("hi"), extensions, None)
+        .await
+        .0
+}
+
+fn has_added_label(result: &PipelineResult) -> bool {
+    result
+        .modified_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.security.as_ref())
+        .is_some_and(|security| security.has_label("APPENDED"))
+}
+
+/// Whether `label-writer` could add its label to an allowed call of `tool`.
+async fn adds_label(engine: &PolicyEngine, tool: &str, scope: Option<&str>) -> bool {
+    let result = call(engine, tool, scope).await;
+    assert!(result.continue_processing, "{:?}", result.violation);
+    has_added_label(&result)
+}
+
+#[tokio::test]
+async fn routes_with_the_same_printed_name_keep_their_own_capabilities() {
+    let yaml = format!(
+        "{LABEL_PLUGINS}routes:{}{}",
+        label_route(
+            "tool: pay\n    meta: { scope: hr }",
+            "append_labels, read_labels"
+        ),
+        label_route("tool: pay@hr", ""),
+    );
+    for scoped_first in [true, false] {
+        let engine = label_engine(AplOptions::in_process());
+        engine.load_config_yaml(&yaml).expect("it loads");
+        engine.initialize().await.expect("it initializes");
+
+        if scoped_first {
+            assert!(adds_label(&engine, "pay", Some("hr")).await);
+        }
+        assert!(
+            !adds_label(&engine, "pay@hr", None).await,
+            "this route gives the plugin nothing (scoped route first: {scoped_first})"
+        );
+        assert!(adds_label(&engine, "pay", Some("hr")).await);
+    }
+}
+
+#[tokio::test]
+async fn engines_sharing_a_dispatch_cache_keep_their_own_capabilities() {
+    let dispatch_cache = Arc::new(DispatchCache::new());
+    for (capabilities, expected) in [("append_labels, read_labels", true), ("", false)] {
+        let engine = label_engine(AplOptions {
+            dispatch_cache: Arc::clone(&dispatch_cache),
+            ..AplOptions::in_process()
+        });
+        let route = label_route("tool: pay", capabilities);
+        engine
+            .load_config_yaml(&format!("{LABEL_PLUGINS}routes:{route}"))
+            .expect("it loads");
+        engine.initialize().await.expect("it initializes");
+
+        assert_eq!(
+            adds_label(&engine, "pay", None).await,
+            expected,
+            "this engine's policy gives [{capabilities}]"
+        );
+    }
+}
+
+/// Vouches for the caller, holding the first check until it is released.
+struct Gate {
+    cfg: PluginConfig,
+    signals: Arc<GateSignals>,
+}
+
+#[derive(Default)]
+struct GateSignals {
+    held: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Plugin for Gate {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<RevocationHook> for Gate {
+    async fn handle(
+        &self,
+        payload: &RevocationCheck,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<RevocationCheck> {
+        if !self
+            .signals
+            .held
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.signals.reached.notify_one();
+            self.signals.released.notified().await;
+        }
+        PluginResult::modify_payload(payload.clone().vouch(IdentitySlot::Subject))
+    }
+}
+
+struct GateFactory(Arc<GateSignals>);
+
+impl PluginFactory for GateFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        let plugin = Arc::new(Gate {
+            cfg: config.clone(),
+            signals: Arc::clone(&self.0),
+        });
+        Ok(PluginInstance {
+            plugin: plugin.clone(),
+            handlers: vec![(
+                "revocation.check",
+                Arc::new(TypedHandlerAdapter::<RevocationHook, _>::new(plugin)),
+            )],
+        })
+    }
+}
+
+/// An engine that also has the `gate` plugin, with a call of `pay` held in it.
+async fn engine_with_held_call(
+    policy: &str,
+) -> (
+    Arc<PolicyEngine>,
+    Arc<GateSignals>,
+    tokio::task::JoinHandle<PipelineResult>,
+) {
+    let signals = Arc::new(GateSignals::default());
+    let engine = label_engine(AplOptions::in_process());
+    engine.register_factory("gate", Box::new(GateFactory(Arc::clone(&signals))));
+    engine.load_config_yaml(policy).expect("it loads");
+    engine.initialize().await.expect("it initializes");
+    let running = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { call(&engine, "pay", None).await }
+    });
+    signals.reached.notified().await;
+    (engine, signals, running)
+}
+
+fn gated_policy(declared: &str, route: &str) -> String {
+    let plugins = LABEL_PLUGINS.replacen(
+        "capabilities: [read_labels]",
+        &format!("capabilities: [{declared}]"),
+        1,
+    );
+    format!(
+        "{plugins}  - {{ name: gate, kind: gate, hooks: [revocation.check] }}\n\
+         global:\n  revocation: [gate]\nroutes:{route}"
+    )
+}
+
+#[tokio::test]
+async fn a_request_running_through_a_reload_does_not_mix_capabilities() {
+    // Neither policy lets the plugin add a label. The route of the old one
+    // gives it what its own entry in the new one declares.
+    let inherits = label_route("tool: pay", "").replace(
+        "    plugins:\n      label-writer: { capabilities: [] }\n",
+        "",
+    );
+    let old = gated_policy("read_labels", &inherits);
+    let new = gated_policy("append_labels, read_labels", &label_route("tool: pay", ""));
+    let (engine, signals, running) = engine_with_held_call(&old).await;
+
+    for plugin in ["gate", "label-writer", "label-reader"] {
+        engine.unregister(plugin);
+    }
+    engine.load_config_yaml(&new).expect("it reloads");
+    signals.released.notify_one();
+
+    let finished = running.await.expect("the request completes");
+    assert!(
+        !finished.continue_processing && !has_added_label(&finished),
+        "the plugins of its policy are gone, and the new ones are not for it: {:?}",
+        finished.violation
+    );
+    assert!(
+        !adds_label(&engine, "pay", None).await,
+        "the policy now in force does not allow it"
+    );
+}
+
+#[tokio::test]
+async fn a_request_of_an_earlier_policy_does_not_run_a_plugin_unregistered_since() {
+    let granted = "append_labels, read_labels";
+    let old = gated_policy(granted, &label_route("tool: pay", granted));
+    for (loads, unregisters) in [(1, false), (1, true), (2, true)] {
+        let (engine, signals, running) = engine_with_held_call(&old).await;
+        for _ in 0..loads {
+            engine
+                .load_config_yaml("engine_settings: { dispatch: policy }\nroutes: []\n")
+                .expect("a policy that names none of the plugins loads");
+        }
+        if unregisters {
+            engine.unregister("label-writer");
+        }
+        signals.released.notify_one();
+
+        let finished = running.await.expect("the request completes");
+        let ran = !unregisters;
+        assert_eq!(
+            (finished.continue_processing, has_added_label(&finished)),
+            (ran, ran),
+            "after {loads} load(s), unregistered: {unregisters}: {:?}",
+            finished.violation
+        );
+    }
 }

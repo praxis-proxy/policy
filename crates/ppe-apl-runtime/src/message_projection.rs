@@ -13,14 +13,14 @@ use praxis_policy_apl_core::route::field_parents;
 use praxis_policy_apl_core::step::FieldParent;
 use serde_json::{Value, json};
 
+use praxis_policy_core::cmf::part_identity::{
+    EnvelopeError, EnvelopeReplaced, ReplacedPart, ResultIdentity,
+};
 use praxis_policy_core::cmf::{ContentPart, Message, PromptResult, Resource, ResourceReference};
 
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
-
-/// Denial code for a structured result that cannot be written safely.
-pub(crate) const ENVELOPE_REPLACED_CODE: &str = "policy.envelope_replaced";
 
 /// Every field of the [`ResourceReference`] `args` envelope.
 ///
@@ -115,17 +115,23 @@ impl Projection {
     }
 }
 
-/// Replace the first text part, or append one when the message has no text part.
+/// Replace the whole text of a message, which policy reads as one string.
+///
+/// The first text part takes the new text and the others are removed, since
+/// they hold text that the new one replaces. Appends a part when the message
+/// has no text part.
 pub(crate) fn rewrite_message_text(msg: &mut Message, new_text: &str) {
-    for part in &mut msg.content {
-        if let ContentPart::Text { text } = part {
-            *text = new_text.to_owned();
-            return;
-        }
-    }
-    msg.content.push(ContentPart::Text {
-        text: new_text.to_owned(),
+    let mut new_text = Some(new_text.to_owned());
+    msg.content.retain_mut(|part| match part {
+        ContentPart::Text { text } => new_text.take().is_some_and(|new_text| {
+            *text = new_text;
+            true
+        }),
+        _ => true,
     });
+    if let Some(text) = new_text {
+        msg.content.push(ContentPart::Text { text });
+    }
 }
 
 /// Return the arguments addressed by `projection`.
@@ -246,110 +252,59 @@ pub(crate) fn project_prompt_result(prompt: &PromptResult) -> Value {
     })
 }
 
-/// Which content part's envelope was replaced by a non-object value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReplacedPart {
-    ToolCall,
-    ToolResult,
-    PromptRequest,
-    ResourceRef,
-    Resource,
-    PromptResult,
-}
-
-impl ReplacedPart {
-    /// A representative field name the error message can suggest instead of
-    /// the whole-envelope replacement.
-    pub(crate) fn suggested_field(self) -> &'static str {
-        match self {
-            Self::Resource | Self::PromptResult => "content",
-            _ => "<field>",
-        }
+/// The refusal for a field write whose parents the plugin payload no longer has.
+pub(crate) fn shape_changed(projection: Projection, args: bool) -> EnvelopeReplaced {
+    let part = match (projection, args) {
+        (Projection::Resource, true) => ReplacedPart::ResourceRef,
+        (Projection::Resource, false) => ReplacedPart::Resource,
+        (Projection::Prompt, true) => ReplacedPart::PromptRequest,
+        (Projection::Prompt, false) => ReplacedPart::PromptResult,
+        (Projection::Tool, true) => ReplacedPart::ToolCall,
+        (Projection::Tool, false) => ReplacedPart::ToolResult,
+    };
+    EnvelopeReplaced {
+        part,
+        error: EnvelopeError::ShapeChanged,
     }
 }
 
-impl std::fmt::Display for ReplacedPart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ToolCall => f.write_str("ToolCall"),
-            Self::ToolResult => f.write_str("ToolResult"),
-            Self::PromptRequest => f.write_str("PromptRequest"),
-            Self::ResourceRef => f.write_str("ResourceRef"),
-            Self::Resource => f.write_str("Resource"),
-            Self::PromptResult => f.write_str("PromptResult"),
-        }
-    }
-}
-
-/// A selected envelope cannot accept a result edit.
-///
-/// Callers must deny the request when its envelope was replaced with a
-/// non-object or its resource target is missing or ambiguous.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct EnvelopeReplaced {
-    /// The content part whose envelope could not be written.
-    pub(crate) part: ReplacedPart,
-    /// Why write-back could not apply the result.
-    pub(crate) error: EnvelopeError,
-}
-
-/// Why an [`EnvelopeReplaced`] write-back failed. The caller denies the
-/// request either way; the error only picks the denial's wording.
-///
-/// [`EnvelopeReplaced`]: EnvelopeReplaced
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EnvelopeError {
-    /// The pipeline replaced the envelope as a whole with a non-object value.
-    Replaced,
-    /// The part the route projected is no longer in the message, for
-    /// example because a plugin removed it.
-    Removed,
-    /// Several parts share the selected identity.
-    Ambiguous,
-    /// Plugin edits changed the shape needed to locate a field write.
-    ShapeChanged,
-}
-
-impl EnvelopeReplaced {
-    pub(crate) fn shape_changed(projection: Projection, args: bool) -> Self {
-        let part = match (projection, args) {
-            (Projection::Resource, true) => ReplacedPart::ResourceRef,
-            (Projection::Resource, false) => ReplacedPart::Resource,
-            (Projection::Prompt, true) => ReplacedPart::PromptRequest,
-            (Projection::Prompt, false) => ReplacedPart::PromptResult,
-            (Projection::Tool, true) => ReplacedPart::ToolCall,
-            (Projection::Tool, false) => ReplacedPart::ToolResult,
-        };
-        Self {
-            part,
-            error: EnvelopeError::ShapeChanged,
-        }
-    }
-
-    /// Explain why the selected envelope cannot be safely written.
-    pub(crate) fn reason(self, block: &str) -> String {
-        let part = self.part;
-        match self.error {
-            EnvelopeError::Replaced => {
-                let example = part.suggested_field();
-                format!(
-                    "the `{block}:` pipeline replaced the whole `{part}` envelope, which \
-                     cannot be applied; address a field instead, such as `{example}: \
-                     redact` or `\"**.<field>\": redact`"
-                )
-            },
-            EnvelopeError::Removed => format!(
-                "the `{part}` that the `{block}:` pipeline checked is no longer in the \
-                 message, so its result cannot be written back; a plugin may have removed it"
-            ),
-            EnvelopeError::ShapeChanged => format!(
-                "the `{block}:` pipeline and plugin payload disagree on parent structure or array indexes"
-            ),
-            EnvelopeError::Ambiguous => format!(
-                "the `{block}:` pipeline cannot identify a unique `{part}` because several \
-                 parts share its identity; emit one part per message or use unique identities"
-            ),
-        }
+/// Explain why the envelope that the `block:` pipeline selected cannot be
+/// safely written.
+pub(crate) fn envelope_reason(replaced: EnvelopeReplaced, block: &str) -> String {
+    let part = replaced.part;
+    match replaced.error {
+        EnvelopeError::Replaced => {
+            let example = match part {
+                ReplacedPart::Resource | ReplacedPart::PromptResult => "content",
+                _ => "<field>",
+            };
+            format!(
+                "the `{block}:` pipeline replaced the whole `{part}` envelope, which \
+                 cannot be applied; address a field instead, such as `{example}: \
+                 redact` or `\"**.<field>\": redact`"
+            )
+        },
+        EnvelopeError::Removed => format!(
+            "the `{part}` that the `{block}:` pipeline checked is no longer in the \
+             message, so its result cannot be written back; a plugin may have removed it"
+        ),
+        EnvelopeError::ShapeChanged => format!(
+            "the `{block}:` pipeline and plugin payload disagree on parent structure or array indexes"
+        ),
+        EnvelopeError::Added => format!(
+            "a plugin added a `{part}` after the `{block}:` rules had checked, edited or \
+             hidden a value in another part of the message; put the plugin before the field \
+             rules"
+        ),
+        EnvelopeError::NamesAnother => format!(
+            "a plugin added a `{part}` that the `{block}:` rules would read in the place of \
+             the part they read so far, but it does not name what the other part named; keep \
+             its ID, name, and namespace or server"
+        ),
+        EnvelopeError::Ambiguous => format!(
+            "the `{block}:` pipeline cannot identify a unique `{part}` because several \
+             parts share its identity; emit one part per message or use unique identities"
+        ),
     }
 }
 
@@ -416,11 +371,13 @@ pub(crate) fn extract_args_by_identity(
         Some(ContentPart::ToolCall { content }) => return Ok(clone_arguments(&content.arguments)),
         _ => {},
     }
-    Ok(if projection == Projection::Resource {
-        Value::String(msg.get_text_content())
-    } else {
-        extract_args_from_message(msg, projection)
-    })
+    Ok(
+        if projection == Projection::Resource || identity.is_text() {
+            Value::String(msg.get_text_content())
+        } else {
+            extract_args_from_message(msg, projection)
+        },
+    )
 }
 
 /// Write arguments to the originally selected request part.
@@ -442,7 +399,7 @@ pub(crate) fn write_args_by_identity(
             _ => {},
         }
     }
-    if projection == Projection::Resource {
+    if projection == Projection::Resource || identity.is_text() {
         if let Some(text) = args.as_str() {
             rewrite_message_text(msg, text);
         }
@@ -507,250 +464,6 @@ fn write_arguments_at(
         _ => {},
     }
     Ok(())
-}
-
-/// The selected part must remain unique before and after plugin execution.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ResultIdentity {
-    ambiguous: bool,
-    key: Option<PartKey>,
-}
-
-impl ResultIdentity {
-    /// Identify the first resource and record whether its URI is unique.
-    pub(crate) fn from_resource_message(msg: &Message) -> Self {
-        Self::select(msg, ReplacedPart::Resource)
-    }
-
-    /// Identify the first resource reference by URI.
-    pub(crate) fn from_reference_message(msg: &Message) -> Self {
-        Self::select(msg, ReplacedPart::ResourceRef)
-    }
-
-    /// Identify the first prompt result by request ID and prompt name.
-    pub(crate) fn from_prompt_message(msg: &Message) -> Self {
-        Self::select(msg, ReplacedPart::PromptResult)
-    }
-
-    /// Identify the preferred prompt request, retaining the tool-call fallback.
-    pub(crate) fn from_prompt_request_message(msg: &Message) -> Self {
-        let kind = if msg
-            .content
-            .iter()
-            .any(|part| matches!(part, ContentPart::PromptRequest { .. }))
-        {
-            ReplacedPart::PromptRequest
-        } else {
-            ReplacedPart::ToolCall
-        };
-        Self::select(msg, kind)
-    }
-
-    fn select(msg: &Message, kind: ReplacedPart) -> Self {
-        let key = msg
-            .content
-            .iter()
-            .find_map(|part| PartKey::from_part(part, kind));
-        let ambiguous = key.as_ref().is_some_and(|key| {
-            msg.content
-                .iter()
-                .filter(|part| key.same_address(part))
-                .take(2)
-                .count()
-                > 1
-        });
-        Self { ambiguous, key }
-    }
-
-    /// Return the selected resource, or `None` when no resource was selected.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a removed target or a URI that was or became ambiguous.
-    pub(crate) fn resource<'a>(
-        &self,
-        msg: &'a Message,
-    ) -> Result<Option<&'a Resource>, EnvelopeReplaced> {
-        if !matches!(self.key, Some(PartKey::Resource { .. })) {
-            return Ok(None);
-        }
-        let Some(index) = self.index(msg)? else {
-            return Ok(None);
-        };
-        match msg.content.get(index) {
-            Some(ContentPart::Resource { content }) => Ok(Some(content)),
-            _ => Err(EnvelopeReplaced {
-                part: ReplacedPart::Resource,
-                error: EnvelopeError::Removed,
-            }),
-        }
-    }
-
-    pub(crate) fn part<'a>(
-        &self,
-        msg: &'a Message,
-    ) -> Result<Option<&'a ContentPart>, EnvelopeReplaced> {
-        self.index(msg)
-            .map(|index| index.and_then(|index| msg.content.get(index)))
-    }
-
-    fn index(&self, msg: &Message) -> Result<Option<usize>, EnvelopeReplaced> {
-        let Some(key) = &self.key else {
-            return Ok(None);
-        };
-        let part = key.kind();
-        if self.ambiguous {
-            return Err(EnvelopeReplaced {
-                part,
-                error: EnvelopeError::Ambiguous,
-            });
-        }
-        let mut matches = msg
-            .content
-            .iter()
-            .enumerate()
-            .filter_map(|(index, part)| key.same_address(part).then_some(index));
-        let Some(index) = matches.next() else {
-            return Err(EnvelopeReplaced {
-                part,
-                error: EnvelopeError::Removed,
-            });
-        };
-        if matches.next().is_some() {
-            return Err(EnvelopeReplaced {
-                part,
-                error: EnvelopeError::Ambiguous,
-            });
-        }
-        if !msg.content.get(index).is_some_and(|part| key.matches(part)) {
-            return Err(EnvelopeReplaced {
-                part,
-                error: EnvelopeError::Removed,
-            });
-        }
-        Ok(Some(index))
-    }
-}
-
-#[derive(Clone, Debug)]
-enum PartKey {
-    Resource {
-        uri: String,
-        request_id: String,
-    },
-    ResourceRef {
-        uri: String,
-        request_id: String,
-    },
-    PromptRequest {
-        request_id: String,
-        name: String,
-        server_id: Option<String>,
-    },
-    ToolCall {
-        request_id: String,
-        name: String,
-        namespace: Option<String>,
-    },
-    PromptResult {
-        request_id: String,
-        name: String,
-    },
-}
-
-impl PartKey {
-    fn same_address(&self, part: &ContentPart) -> bool {
-        match (self, part) {
-            (Self::Resource { uri, .. }, ContentPart::Resource { content }) => content.uri == *uri,
-            (Self::ResourceRef { uri, .. }, ContentPart::ResourceRef { content }) => {
-                content.uri == *uri
-            },
-            _ => self.matches(part),
-        }
-    }
-
-    fn from_part(part: &ContentPart, kind: ReplacedPart) -> Option<Self> {
-        match (kind, part) {
-            (ReplacedPart::Resource, ContentPart::Resource { content }) => Some(Self::Resource {
-                uri: content.uri.clone(),
-                request_id: content.resource_request_id.clone(),
-            }),
-            (ReplacedPart::ResourceRef, ContentPart::ResourceRef { content }) => {
-                Some(Self::ResourceRef {
-                    uri: content.uri.clone(),
-                    request_id: content.resource_request_id.clone(),
-                })
-            },
-            (ReplacedPart::PromptResult, ContentPart::PromptResult { content }) => {
-                Some(Self::PromptResult {
-                    request_id: content.prompt_request_id.clone(),
-                    name: content.prompt_name.clone(),
-                })
-            },
-            (ReplacedPart::PromptRequest, ContentPart::PromptRequest { content }) => {
-                Some(Self::PromptRequest {
-                    request_id: content.prompt_request_id.clone(),
-                    name: content.name.clone(),
-                    server_id: content.server_id.clone(),
-                })
-            },
-            (ReplacedPart::ToolCall, ContentPart::ToolCall { content }) => Some(Self::ToolCall {
-                request_id: content.tool_call_id.clone(),
-                name: content.name.clone(),
-                namespace: content.namespace.clone(),
-            }),
-            _ => None,
-        }
-    }
-
-    fn kind(&self) -> ReplacedPart {
-        match self {
-            Self::Resource { .. } => ReplacedPart::Resource,
-            Self::ResourceRef { .. } => ReplacedPart::ResourceRef,
-            Self::PromptResult { .. } => ReplacedPart::PromptResult,
-            Self::PromptRequest { .. } => ReplacedPart::PromptRequest,
-            Self::ToolCall { .. } => ReplacedPart::ToolCall,
-        }
-    }
-
-    fn matches(&self, part: &ContentPart) -> bool {
-        match (self, part) {
-            (Self::Resource { uri, request_id }, ContentPart::Resource { content }) => {
-                content.uri == *uri && content.resource_request_id == *request_id
-            },
-            (Self::ResourceRef { uri, request_id }, ContentPart::ResourceRef { content }) => {
-                content.uri == *uri && content.resource_request_id == *request_id
-            },
-            (Self::PromptResult { request_id, name }, ContentPart::PromptResult { content }) => {
-                content.prompt_request_id == *request_id && content.prompt_name == *name
-            },
-            (
-                Self::PromptRequest {
-                    request_id,
-                    name,
-                    server_id,
-                },
-                ContentPart::PromptRequest { content },
-            ) => {
-                content.prompt_request_id == *request_id
-                    && content.name == *name
-                    && content.server_id == *server_id
-            },
-            (
-                Self::ToolCall {
-                    request_id,
-                    name,
-                    namespace,
-                },
-                ContentPart::ToolCall { content },
-            ) => {
-                content.tool_call_id == *request_id
-                    && content.name == *name
-                    && content.namespace == *namespace
-            },
-            _ => false,
-        }
-    }
 }
 
 /// Return the result addressed by `projection` and its structured-part identity.
@@ -920,7 +633,7 @@ pub(crate) fn prompt_result_field(prompt: &PromptResult, name: &str) -> Option<V
     })
 }
 
-/// Return the originally selected resource or prompt result.
+/// Return the originally selected result.
 ///
 /// # Errors
 ///
@@ -934,10 +647,11 @@ pub(crate) fn extract_result_by_identity(
         return Ok(match part {
             ContentPart::Resource { content } => project_resource_result(content),
             ContentPart::PromptResult { content } => project_prompt_result(content),
+            ContentPart::ToolResult { content } => content.content.clone(),
             _ => Value::Null,
         });
     }
-    Ok(if projection == Projection::Tool {
+    Ok(if projection == Projection::Tool && !identity.is_text() {
         extract_result_from_message(msg, projection).0
     } else {
         Value::String(msg.get_text_content())
@@ -946,8 +660,8 @@ pub(crate) fn extract_result_by_identity(
 
 /// Apply a result edit to the selected content part.
 ///
-/// Resource and prompt edits require the original identity to remain unique.
-/// Tool projections address their first matching result part.
+/// An edit requires the original identity to remain unique. An identity that
+/// selects nothing addresses the first tool result.
 ///
 /// # Errors
 ///
@@ -962,13 +676,17 @@ pub(crate) fn write_result_back_to_message(
         return match msg.content.get_mut(index) {
             Some(ContentPart::Resource { content }) => write_resource(content, result),
             Some(ContentPart::PromptResult { content }) => write_prompt_result(content, result),
+            Some(ContentPart::ToolResult { content }) => {
+                content.content = result.clone();
+                Ok(())
+            },
             _ => Err(EnvelopeReplaced {
                 part: ReplacedPart::Resource,
                 error: EnvelopeError::Removed,
             }),
         };
     }
-    if projection != Projection::Tool {
+    if projection != Projection::Tool || identity.is_text() {
         if let Some(text) = result.as_str() {
             rewrite_message_text(msg, text);
         }
@@ -1149,7 +867,7 @@ pub(crate) fn apply_written_paths(
             _ => false,
         }
     }
-    let error = EnvelopeReplaced::shape_changed(projection, args);
+    let error = shape_changed(projection, args);
     for write in writes {
         if field_parents(base, &write.path).as_deref() != Some(write.parents.as_slice()) {
             return Err(error);
@@ -1605,6 +1323,31 @@ mod tests {
             extract_result_from_message(&msg),
             Value::String("replaced".to_owned())
         );
+    }
+
+    #[test]
+    fn rewriting_text_replaces_every_text_part() {
+        let text = |text: &str| ContentPart::Text {
+            text: text.to_owned(),
+        };
+        let thinking = || ContentPart::Thinking {
+            text: "kept".to_owned(),
+        };
+        let mut msg = Message::with_content(
+            Role::Assistant,
+            vec![thinking(), text("SSN "), thinking(), text("123-45-6789")],
+        );
+
+        rewrite_message_text(&mut msg, "[REDACTED]");
+
+        assert_eq!(msg.get_text_content(), "[REDACTED]");
+        assert_eq!(
+            msg.content.len(),
+            3,
+            "parts of another kind must stay: {:?}",
+            msg.content
+        );
+        assert!(matches!(msg.content[1], ContentPart::Text { .. }));
     }
 
     #[test]

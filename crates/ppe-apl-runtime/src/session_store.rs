@@ -482,8 +482,13 @@ impl CapacityRefusals {
 /// shares one set of sessions, so a reload that keeps `kind: memory` keeps
 /// the labels and applies only the new limits. Registered on every
 /// [`crate::AplConfigVisitor`]; a host factory of the same kind replaces it.
+///
+/// A host that runs several engines on one policy gives them all the same
+/// factory, in [`crate::AplOptions::session_store_factories`], so that a label
+/// saved by one is seen by the others. Give those stores the same limits,
+/// because the shortest `ttl_seconds` expires sessions for all of them.
 #[derive(Default)]
-pub(crate) struct MemorySessionStoreFactory {
+pub struct MemorySessionStoreFactory {
     state: Arc<RwLock<MemoryState>>,
 }
 

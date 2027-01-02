@@ -89,6 +89,32 @@ rejecting the poll (`elicitation.op_rejected`) or a malformed OP answer
 With `on_error: continue`, a channel failure lets the call through without
 an approval.
 
+An elicitation plugin must be able to hand back its answer, so give it
+`mode: sequential`, the default. The load refuses a policy whose steps use one with
+`mode: concurrent`, `audit` or `fire_and_forget`, because those modes drop the
+answer, a refusal included. It also refuses `mode: transform`, which drops an
+error that the plugin reports, such as lost approval state. If only a tool, prompt,
+resource or model default that no route uses names the plugin, the policy can load,
+but PPE then denies the calls that the default is for.
+
+If an application registers the plugin after the policy loads, PPE checks its mode
+when a step calls it. With any of the modes above, the call is denied with
+`elicitation.invalid`, whatever `on_error` says. A plugin with `mode: disabled` is never asked, and
+with `on_error: continue` the call then goes on without an approval.
+
+A plugin whose own `on_error` is `disable` is turned off by its first error. Until the
+next reload PPE then denies every call that needs its approval, with `elicitation.invalid`,
+also under the step's `on_error: continue`. Use `fail`, the default.
+
+A route that gives the plugin fewer capabilities can get its own copy of the plugin. If
+that copy cannot start, PPE denies the route's calls that need its approval in the same
+way, until the next reload. It also does so while no plugin of that name is registered,
+such as after an application unregistered it.
+
+If a request carries `X-Policy-Elicitation-Id` under two spellings, which differ only
+in case, a step that needs an approval denies with `elicitation.invalid`. For
+`X-Policy-Elicitation-Peek`, one spelling with a true value makes the call a peek.
+
 An approval that does not hold for this call always denies, whatever
 `on_error` says. The agent supplies the id in `X-Policy-Elicitation-Id`, so
 these are verdicts on what the caller presented, not channel failures:
@@ -98,7 +124,7 @@ these are verdicts on what the caller presented, not channel failures:
 | `elicitation.unknown_id` | The channel does not hold the id: invented, spent, or already expired from the store. |
 | `elicitation.binding_mismatch` | The id was opened for another route, tool, or requester. |
 | `elicitation.expired` | The approval expired before anyone answered. |
-| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch. |
+| `elicitation.invalid` | The response failed the channel's genuineness check, such as an approver mismatch, the plugin's `mode` can drop its answer, an error turned the plugin off, the route's copy of the plugin could not start, or the request sent the id under two spellings. |
 | `elicitation.approver_mismatch` | The approval came from someone other than the approver `from` selects for the live request, the channel named no approver, or a `from` attribute does not resolve, on a first call or a retry. |
 | `elicitation.scope_not_satisfied` | `scope` is false for the live request, cannot be evaluated, or fails to parse. |
 

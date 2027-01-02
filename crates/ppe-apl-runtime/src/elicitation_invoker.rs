@@ -46,6 +46,7 @@ use praxis_policy_core::elicitation::{
 };
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::plugin::PluginMode;
 
 use praxis_policy_apl_core::step::{
     ElicitStep, ElicitationDispatch, ElicitationError, ElicitationInvoker, ElicitationOutcome,
@@ -105,18 +106,25 @@ impl ElicitationPluginInvoker {
         self
     }
 
-    /// Resolve the route's `elicit` entry for `plugin_name`, or
-    /// `NotFound` (which the evaluator's `on_error` then handles). Routes
-    /// that don't reference this plugin won't have it in the plan.
+    /// Resolve the route's `elicit` entry for `plugin_name`. A plugin without one
+    /// is not registered, or could not be built for the route. That is `Rejected`,
+    /// not `NotFound`: under `on_error: continue`, going on would drop the approval.
     fn entry_for(
         &self,
+        op: &str,
         plugin_name: &str,
     ) -> Result<praxis_policy_core::registry::HookEntry, ElicitationError> {
         self.plan
             .elicitation_entries
             .get(plugin_name)
             .cloned()
-            .ok_or_else(|| ElicitationError::NotFound(plugin_name.to_owned()))
+            .ok_or_else(|| ElicitationError::Rejected {
+                code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                reason: format!(
+                    "{op}: plugin `{plugin_name}` is not registered for approvals, or could not \
+                     be started for this route"
+                ),
+            })
     }
 
     /// Common dispatch: invoke the resolved entry with `payload`, returns
@@ -130,7 +138,32 @@ impl ElicitationPluginInvoker {
         plugin_name: &str,
         payload: ElicitationPayload,
     ) -> Result<ElicitationPayload, ElicitationError> {
-        let entry = self.entry_for(plugin_name)?;
+        let entry = self.entry_for(op, plugin_name)?;
+        // The load checks this too, but an application can register the plugin
+        // after it.
+        let mode = entry.plugin_ref.trusted_config().mode;
+        if can_drop_the_answer(mode) {
+            return Err(ElicitationError::Rejected {
+                code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                reason: format!(
+                    "{op}: plugin `{plugin_name}` uses mode `{mode}`, which can drop its \
+                     answer; use `sequential`"
+                ),
+            });
+        }
+        // Turned off by an error under `on_error: disable`, not by its author.
+        // Going on without it would drop the approval from every later call.
+        let turned_off = || {
+            (mode != PluginMode::Disabled && entry.plugin_ref.is_disabled()).then(|| {
+                ElicitationError::Rejected {
+                    code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+                    reason: format!("{op}: an earlier error turned plugin `{plugin_name}` off"),
+                }
+            })
+        };
+        if let Some(off) = turned_off() {
+            return Err(off);
+        }
         let current_extensions = self.extensions.lock().await.clone();
 
         let (result, _bg) = self
@@ -142,6 +175,13 @@ impl ElicitationPluginInvoker {
                 None,
             )
             .await;
+        // Another request's error may have turned it off since. One of its own
+        // is in `errors`.
+        if result.errors.is_empty()
+            && let Some(off) = turned_off()
+        {
+            return Err(off);
+        }
 
         // A check or validate judges whether an approval holds, for an id the
         // caller presented or one just dispatched. Only a channel that could
@@ -186,6 +226,17 @@ impl ElicitationPluginInvoker {
             )
         })
     }
+}
+
+/// Whether PPE can lose what an elicitation plugin says in this `mode`.
+///
+/// The plugin answers by changing the payload, or by denying when, say, the
+/// approval state is lost. Only `sequential` keeps both. When either is dropped
+/// while the approval is asked for, a step with `on_error: continue` lets the
+/// request go on. A plugin with `mode: disabled` is never asked, so it
+/// has no answer to lose.
+pub(crate) fn can_drop_the_answer(mode: PluginMode) -> bool {
+    !matches!(mode, PluginMode::Sequential | PluginMode::Disabled)
 }
 
 /// A plugin failure with no code. On a check or validate it denies as

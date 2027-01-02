@@ -93,6 +93,10 @@ routes:
         - "data.org.default_region == 'eu': deny('eu-restricted')"
 "#;
 
+const EU_REGION: &str = "data:\n  org:\n    default_region: eu\n";
+
+const US_REGION: &str = "data:\n  org:\n    default_region: us\n";
+
 /// The predicate reads `data.org.default_region`; with the tree saying
 /// `eu`, the deny fires.
 #[tokio::test]
@@ -436,4 +440,78 @@ routes:
         mgr.load_config_yaml(yaml).is_err(),
         "a missing attribute file must fail config load"
     );
+}
+
+#[tokio::test]
+async fn a_reload_reads_the_attribute_files_again() {
+    let (dir, paths) = write_attr_files("reread", &[("org.yaml", US_REGION)]);
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, default_opts());
+    let policy = with_attribute_file(&paths[0]);
+    mgr.load_config_yaml(&policy).expect("the policy loads");
+    assert!(invoke_tool(&mgr, "fetch").await, "the region is us");
+
+    std::fs::write(&paths[0], EU_REGION).unwrap();
+    mgr.load_config_yaml(&policy).expect("the policy reloads");
+
+    assert!(
+        !invoke_tool(&mgr, "fetch").await,
+        "the file now says eu, which the route denies"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_reload_without_attribute_files_drops_their_data() {
+    let (dir, paths) = write_attr_files("dropped", &[("org.yaml", EU_REGION)]);
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, default_opts());
+    mgr.load_config_yaml(&with_attribute_file(&paths[0]))
+        .expect("the policy loads");
+    assert!(!invoke_tool(&mgr, "fetch").await, "the region is eu");
+
+    mgr.load_config_yaml(ROUTE).expect("the policy reloads");
+
+    assert!(
+        invoke_tool(&mgr, "fetch").await,
+        "the policy in force lists no attribute file"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_load_that_fails_leaves_no_attribute_data_behind() {
+    let (dir, paths) = write_attr_files("failed", &[("org.yaml", EU_REGION)]);
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, default_opts());
+    let broken = with_attribute_file(&paths[0]).replace("deny('eu-restricted')", "deny(");
+    mgr.load_config_yaml(&broken)
+        .expect_err("the step does not parse");
+
+    mgr.load_config_yaml(ROUTE).expect("the policy loads");
+
+    assert!(
+        invoke_tool(&mgr, "fetch").await,
+        "only the document that failed listed the file"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_reload_keeps_the_tree_the_host_injected() {
+    let (dir, paths) = write_attr_files("kept", &[("org.yaml", US_REGION)]);
+    let mgr = build_manager_with_data(ROUTE, EU_REGION).await;
+
+    for policy in [with_attribute_file(&paths[0]), ROUTE.to_owned()] {
+        mgr.load_config_yaml(&policy).expect("the policy reloads");
+        assert!(
+            !invoke_tool(&mgr, "fetch").await,
+            "the injected tree says eu, whatever the document lists"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn with_attribute_file(path: &std::path::Path) -> String {
+    format!("{ROUTE}global:\n  attribute_files: [{}]\n", path.display())
 }

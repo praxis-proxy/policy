@@ -362,6 +362,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_checker_registered_again_must_still_be_able_to_deny() {
+        use crate::plugin::{OnError, PluginMode};
+
+        for (mode, on_error, passes) in [
+            (PluginMode::Sequential, OnError::Fail, true),
+            (PluginMode::Sequential, OnError::Ignore, false),
+            (PluginMode::Sequential, OnError::Disable, false),
+            (PluginMode::Transform, OnError::Fail, false),
+            (PluginMode::Audit, OnError::Fail, false),
+            (PluginMode::Concurrent, OnError::Fail, false),
+            (PluginMode::FireAndForget, OnError::Fail, false),
+        ] {
+            let (engine, calls) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", "{ vouch: [subject, client] }")
+            ))
+            .await;
+            let removed = engine.unregister("kc").expect("registered");
+            let case = format!("{mode:?} with on_error: {on_error}");
+            let config = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            let again = Arc::new(Checker {
+                calls: Arc::clone(&calls),
+                cfg: config.clone(),
+            });
+            engine
+                .register_raw::<crate::revocation::RevocationHook>(
+                    Arc::<Checker>::clone(&again),
+                    config,
+                    Arc::new(CheckerHandler(again)),
+                )
+                .expect("the name is free");
+
+            let denied = check(&engine, both_slots()).await;
+
+            assert_eq!(
+                denied.map(|violation| violation.code).as_deref(),
+                (!passes).then_some(REVOCATION_UNAVAILABLE_CODE),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_request_with_no_route_metadata_is_refused_when_only_revocation_is_configured() {
         let (engine, _) = engine(&format!(
             "{}global:\n  revocation: [kc]\n",
@@ -399,16 +446,91 @@ mod tests {
             .expect("registered")
             .disable();
 
-        let denied = check(&engine, both_slots())
-            .await
-            .expect("a configured checker that cannot run must not let requests through");
-
-        assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "disabled checker");
+        let (events, sink) = crate::trace_capture::capturing();
+        for _ in 0..2 {
+            let denied = check(&engine, both_slots())
+                .await
+                .expect("a configured checker that cannot run must not let requests through");
+            assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "disabled checker");
+        }
+        let logged = events.matching("a revocation checker on this route is disabled");
+        assert_eq!(logged.len(), 1, "logged once: {logged:?}");
+        drop(sink);
         assert_eq!(
             calls.load(Ordering::Acquire),
             0,
             "the route is refused before any checker runs, so kc cannot vouch alone"
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_checker_is_logged_once() {
+        for steps in [
+            "[kc]",
+            "[{ name: kc, config: { vouch: [subject, client] } }]",
+        ] {
+            let (engine, _) = engine(&format!(
+                "{}global:\n  revocation: {steps}\nroutes:\n  - tool: t\n",
+                checker("kc", "{ vouch: [subject, client] }")
+            ))
+            .await;
+            engine.unregister("kc");
+
+            let (events, sink) = capturing();
+            for _ in 0..3 {
+                let denied = check(&engine, both_slots())
+                    .await
+                    .expect("a configured checker that is gone must not let requests through");
+                assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "{steps}");
+            }
+            let logged = events.matching("a revocation step has no checker");
+            assert_eq!(logged.len(), 1, "logged once for {steps}: {logged:?}");
+            drop(sink);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lenient_checker_is_logged_once() {
+        use crate::plugin::{OnError, PluginMode};
+
+        for (mode, on_error) in [
+            (PluginMode::Sequential, OnError::Ignore),
+            (PluginMode::Audit, OnError::Fail),
+        ] {
+            let (engine, calls) = engine(&format!(
+                "{}global:\n  revocation: [kc]\nroutes:\n  - tool: t\n",
+                checker("kc", "{ vouch: [subject, client] }")
+            ))
+            .await;
+            let removed = engine.unregister("kc").expect("registered");
+            let config = PluginConfig {
+                mode,
+                on_error,
+                ..removed.trusted_config().clone()
+            };
+            let again = Arc::new(Checker {
+                calls,
+                cfg: config.clone(),
+            });
+            engine
+                .register_raw::<crate::revocation::RevocationHook>(
+                    Arc::<Checker>::clone(&again),
+                    config,
+                    Arc::new(CheckerHandler(again)),
+                )
+                .expect("the name is free");
+
+            let (events, sink) = capturing();
+            for _ in 0..3 {
+                let denied = check(&engine, both_slots()).await.expect(
+                    "a checker whose denial could be ignored must not let requests through",
+                );
+                assert_eq!(denied.code, REVOCATION_UNAVAILABLE_CODE, "{mode:?}");
+            }
+            let logged = events.matching("is not registered as `sequential`");
+            assert_eq!(logged.len(), 1, "logged once for {mode:?}: {logged:?}");
+            drop(sink);
+        }
     }
 
     #[tokio::test]

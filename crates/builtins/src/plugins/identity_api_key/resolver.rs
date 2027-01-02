@@ -100,7 +100,12 @@ impl ApiKeyIdentityResolver {
                 Arc::new(FileDirectory::new(file.clone()).map_err(|e| config_error(&config, e))?)
             },
             ProviderConfig::Http(http) => {
-                Arc::new(HttpDirectory::new(http.clone()).map_err(|e| config_error(&config, e))?)
+                let directory =
+                    HttpDirectory::new(http.clone()).map_err(|e| config_error(&config, e))?;
+                Arc::new(match settings.expiry {
+                    ExpiryPolicy::Enforce => directory,
+                    ExpiryPolicy::Directory => directory.trusting_its_expiry(),
+                })
             },
         };
         let directory = with_cache(&config, directory, settings.cache.as_ref(), &PROFILE)?;

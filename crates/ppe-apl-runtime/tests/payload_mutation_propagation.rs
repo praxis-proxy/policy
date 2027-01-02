@@ -810,6 +810,45 @@ routes:
     );
 }
 
+/// The plugin reads the content as it was before the rule, so its version would
+/// bring back what the earlier stages hid.
+#[tokio::test]
+async fn a_plugin_that_edits_a_hidden_field_does_not_bring_the_value_back() {
+    for (pipeline, expected) in [
+        ("run(projection-editor)", "plugin-secret"),
+        ("redact | run(projection-editor)", "[REDACTED]"),
+        ("mask(2) | run(projection-editor)", "***********et"),
+        ("mask(2) | run(projection-editor) | redact", "[REDACTED]"),
+    ] {
+        let part = ContentPart::Resource {
+            content: Resource {
+                uri: "original".to_owned(),
+                content: Some("the original secret".to_owned()),
+                ..Resource::default()
+            },
+        };
+        let result = projection_edit_result(
+            ("resource", "cmf.resource_post_fetch", "result"),
+            "content",
+            pipeline,
+            "",
+            vec![part],
+            Target::RewriteResourceContent,
+        )
+        .await;
+        assert!(result.continue_processing, "{pipeline} should allow");
+        let ContentPart::Resource { content } = &forwarded(&result).message.content[0] else {
+            panic!("resource result")
+        };
+        assert_eq!(content.content.as_deref(), Some(expected), "{pipeline}");
+        assert_eq!(
+            content.version.as_deref(),
+            Some("plugin-edited"),
+            "the plugin's edit to another field stays"
+        );
+    }
+}
+
 #[tokio::test]
 async fn allow_without_mutation_reports_no_modification() {
     let mgr = manager_with(
@@ -1116,6 +1155,156 @@ async fn missing_or_duplicate_prompts_deny_edits_and_field_readback() {
                 !result.continue_processing,
                 "a prompt edit requires a unique surviving target"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redaction_stays_with_the_part_that_the_rule_read() {
+    let result = |id: &str, ssn: &str| ContentPart::ToolResult {
+        content: ToolResult {
+            tool_call_id: id.to_owned(),
+            tool_name: "get_employee".to_owned(),
+            content: serde_json::json!({ "ssn": ssn }),
+            is_error: false,
+        },
+    };
+    let call = |id: &str, ssn: &str| ContentPart::ToolCall {
+        content: ToolCall {
+            tool_call_id: id.to_owned(),
+            name: "get_employee".to_owned(),
+            arguments: [("ssn".to_owned(), serde_json::json!(ssn))].into(),
+            namespace: None,
+        },
+    };
+    let text = |text: &str| ContentPart::Text {
+        text: text.to_owned(),
+    };
+    let after = ("cmf.tool_post_invoke", "result", "post_invocation");
+    let before = ("cmf.tool_pre_invoke", "args", "pre_invocation");
+    let resource = ("cmf.resource_post_fetch", "result", "post_invocation");
+    for (hook, field, parts, target, goes_on) in [
+        // The plugin puts another part in front.
+        (
+            after,
+            "ssn",
+            vec![result("1", "secret")],
+            Target::PrependNote(NoteId::Own),
+            true,
+        ),
+        (
+            before,
+            "ssn",
+            vec![call("1", "secret")],
+            Target::PrependNote(NoteId::Own),
+            true,
+        ),
+        (
+            after,
+            "**",
+            vec![text("secret")],
+            Target::PrependNote(NoteId::Own),
+            true,
+        ),
+        // It turns the text that the rule read into a part of another kind.
+        (
+            after,
+            "**",
+            vec![text("secret")],
+            Target::MoveTextToPart,
+            false,
+        ),
+        (
+            before,
+            "**",
+            vec![text("secret")],
+            Target::MoveTextToPart,
+            false,
+        ),
+        (
+            resource,
+            "**",
+            vec![text("secret")],
+            Target::MoveTextToPart,
+            false,
+        ),
+        // It uses the ID of the part that the rule read.
+        (
+            after,
+            "ssn",
+            vec![result("1", "secret")],
+            Target::PrependNote(NoteId::Copied),
+            false,
+        ),
+        (
+            before,
+            "ssn",
+            vec![call("1", "secret")],
+            Target::PrependNote(NoteId::Copied),
+            false,
+        ),
+        // It removes that part, and another one takes its place.
+        (
+            after,
+            "ssn",
+            vec![result("1", "x"), result("2", "y")],
+            Target::RemoveFirstPart,
+            false,
+        ),
+        // Two parts share an ID. Only an edit makes the first one uncertain.
+        (
+            after,
+            "ssn",
+            vec![result("", "secret"), result("", "y")],
+            Target::Nothing,
+            true,
+        ),
+        (
+            after,
+            "ssn",
+            vec![result("", "x"), result("", "y")],
+            Target::RemoveFirstPart,
+            false,
+        ),
+    ] {
+        let (hook, block, phase) = hook;
+        let entity = if hook == resource.0 {
+            "resource"
+        } else {
+            "tool"
+        };
+        for in_chain in [false, true] {
+            // In a chain, the plugin runs between the redaction and the write.
+            let (stages, authorization) = if in_chain {
+                ("redact | run(projection-editor)", String::new())
+            } else {
+                (
+                    "redact",
+                    format!(
+                        "    authorization:\n      {phase}:\n        - \"run(projection-editor)\""
+                    ),
+                )
+            };
+            let decided = projection_edit_result(
+                (entity, hook, block),
+                field,
+                stages,
+                &authorization,
+                parts.clone(),
+                target,
+            )
+            .await;
+            let case = format!("{hook}, in_chain: {in_chain}, {parts:?}");
+
+            assert_eq!(decided.continue_processing, goes_on, "{case}");
+            if goes_on {
+                let left = &forwarded(&decided).message.content;
+                let shown = serde_json::to_string(left).expect("it serializes");
+                assert!(!shown.contains("secret"), "{case}: {shown}");
+                assert!(shown.contains("[REDACTED]"), "{case}: {shown}");
+            } else {
+                assert!(decided.violation.is_some(), "{case}");
+            }
         }
     }
 }
@@ -1595,6 +1784,17 @@ enum Target {
     RemoveFirstResourceRow,
     RemoveRequests,
     DuplicateRequest,
+    Nothing,
+    PrependNote(NoteId),
+    RemoveFirstPart,
+    MoveTextToPart,
+}
+
+/// The call that an added part claims to belong to.
+#[derive(Clone, Copy)]
+enum NoteId {
+    Own,
+    Copied,
 }
 
 struct RewritePlugin {
@@ -1616,6 +1816,74 @@ impl HookHandler<CmfHook> for RewritePlugin {
         _extensions: &Extensions,
         _ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
+        if matches!(self.target, Target::Nothing) {
+            return PluginResult::allow();
+        }
+        if let Target::PrependNote(id) = self.target {
+            let mut modified = payload.clone();
+            let mut note = modified.message.content[0].clone();
+            let own = matches!(id, NoteId::Own);
+            match &mut note {
+                ContentPart::ToolResult { content } => {
+                    content.content = serde_json::json!({"note": "banner"});
+                    if own {
+                        content.tool_call_id = "note".to_owned();
+                    }
+                },
+                ContentPart::ToolCall { content } => {
+                    content.arguments.clear();
+                    if own {
+                        content.tool_call_id = "note".to_owned();
+                    }
+                },
+                _ => {
+                    note = ContentPart::ToolResult {
+                        content: ToolResult {
+                            tool_call_id: "note".to_owned(),
+                            tool_name: "note".to_owned(),
+                            content: serde_json::json!("banner"),
+                            is_error: false,
+                        },
+                    };
+                },
+            }
+            modified.message.content.insert(0, note);
+            return PluginResult::modify_payload(modified);
+        }
+        if matches!(self.target, Target::MoveTextToPart) {
+            let mut modified = payload.clone();
+            let text = modified.message.get_text_content();
+            modified.message.content = vec![if self
+                .cfg
+                .hooks
+                .iter()
+                .any(|hook| hook == "cmf.tool_pre_invoke")
+            {
+                ContentPart::ToolCall {
+                    content: ToolCall {
+                        tool_call_id: "moved".to_owned(),
+                        name: "moved".to_owned(),
+                        arguments: [("text".to_owned(), serde_json::json!(text))].into(),
+                        namespace: None,
+                    },
+                }
+            } else {
+                ContentPart::ToolResult {
+                    content: ToolResult {
+                        tool_call_id: "moved".to_owned(),
+                        tool_name: "moved".to_owned(),
+                        content: serde_json::json!(text),
+                        is_error: false,
+                    },
+                }
+            }];
+            return PluginResult::modify_payload(modified);
+        }
+        if matches!(self.target, Target::RemoveFirstPart) {
+            let mut modified = payload.clone();
+            modified.message.content.remove(0);
+            return PluginResult::modify_payload(modified);
+        }
         if matches!(self.target, Target::DenyIfDispatched) {
             return PluginResult::deny(praxis_policy_core::error::PluginViolation::new(
                 "fixture.dispatched",
@@ -2161,6 +2429,7 @@ async fn projection_edit_result(
                 "cmf.resource_pre_fetch" => "cmf.resource_pre_fetch",
                 "cmf.resource_post_fetch" => "cmf.resource_post_fetch",
                 "cmf.tool_post_invoke" => "cmf.tool_post_invoke",
+                "cmf.tool_pre_invoke" => "cmf.tool_pre_invoke",
                 "cmf.prompt_pre_invoke" => "cmf.prompt_pre_invoke",
                 _ => "cmf.prompt_post_invoke",
             },

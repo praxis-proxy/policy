@@ -795,6 +795,12 @@ impl<'a> PredParser<'a> {
             },
             other => return Err(self.err(&format!("expected literal RHS, got {other:?}"))),
         };
+        if op == CompareOp::Contains && crate::evaluator::literal_item_text(&value).is_none() {
+            return Err(self.err(
+                "`contains` cannot look for a fraction, or for a number from 2^53 on that is \
+                 written with a decimal point or an exponent; quote it to look for its text",
+            ));
+        }
 
         Ok(Expression::Condition(Condition::Comparison {
             key,
@@ -905,7 +911,7 @@ pub fn parse_rule(line: &str, source: &str) -> Result<Rule, ParseError> {
         )
     };
 
-    reject_field_operation_in_rule_position(predicate_str, trimmed)?;
+    reject_misplaced_predicate(predicate_str, trimmed)?;
     reject_require_with_allow(predicate_str, &effects, trimmed)?;
 
     let condition = parse_predicate(predicate_str).map_err(|e| ParseError::Rule {
@@ -926,13 +932,19 @@ pub fn parse_rule(line: &str, source: &str) -> Result<Rule, ParseError> {
 // of three. That is how `when: "require(a)"` with `do: allow` compiled to an
 // allow on `!a`. `rule` is the text to quote back, which differs per spelling.
 
+/// Refuse text in the place of a predicate that would lex as one but cannot be
+/// meant as one.
+///
 /// A field operation is not a rule. `result.x | redact` used to compile as a
 /// disjunction of two truthy attributes and take the default deny, so a chain one
 /// position too high enforced something its author never asked for.
 ///
+/// Nor is `do` or `when`. `- do: [deny]` whose `when:` was forgotten used to
+/// compile as a rule on an attribute named `do`, which never fired.
+///
 /// Call before the predicate parse, so the message names the position rather than
 /// a predicate that happened to lex.
-fn reject_field_operation_in_rule_position(predicate: &str, rule: &str) -> Result<(), ParseError> {
+fn reject_misplaced_predicate(predicate: &str, rule: &str) -> Result<(), ParseError> {
     if let Some(field) = field_operation_in_rule_position(predicate) {
         return Err(ParseError::Rule {
             rule: rule.to_owned(),
@@ -943,7 +955,18 @@ fn reject_field_operation_in_rule_position(predicate: &str, rule: &str) -> Resul
             ),
         });
     }
-    Ok(())
+    let msg = match predicate.trim() {
+        "do" => {
+            "`do:` needs a `when:` beside it; to run the steps on every request, list them \
+             directly or under `sequential:`"
+        },
+        "when" => "`when:` needs a `do:` beside it, the effects to run when it holds",
+        _ => return Ok(()),
+    };
+    Err(ParseError::Rule {
+        rule: rule.to_owned(),
+        msg: msg.to_owned(),
+    })
 }
 
 /// `require(...)` denies when its condition does not hold, so a rule whose
@@ -2072,7 +2095,7 @@ fn parse_when_do_rule(m: &serde_yaml::Mapping, source: &str) -> Result<Step, Par
     })?;
     // `when:` is rule position, so it passes the same guards the string form does.
     let quoted = format!("when: {predicate}");
-    reject_field_operation_in_rule_position(predicate, &quoted)?;
+    reject_misplaced_predicate(predicate, &quoted)?;
     let condition = parse_predicate(predicate).map_err(|e| ParseError::Rule {
         rule: quoted.clone(),
         msg: format!("{e}"),
@@ -2142,7 +2165,7 @@ fn parse_shorthand_multi_effect(
 ) -> Result<Step, ParseError> {
     // The map key is rule position, so it passes the same guards the string form
     // does.
-    reject_field_operation_in_rule_position(predicate, predicate)?;
+    reject_misplaced_predicate(predicate, predicate)?;
     let condition = parse_predicate(predicate).map_err(|e| ParseError::Rule {
         rule: predicate.to_owned(),
         msg: format!("{e}"),
@@ -3281,19 +3304,33 @@ pub struct RouteYaml {
     #[serde(default, deserialize_with = "authorization_block")]
     pub authorization: Option<AuthorizationYaml>,
 
-    /// `args:` field → pipe-chain string. Compiled to per-field pipelines.
-    #[serde(default)]
-    pub args: HashMap<String, String>,
+    /// `args:` fields and their pipe-chain strings, in the order that they are
+    /// written. Compiled to per-field pipelines, which run in that order.
+    #[serde(default, deserialize_with = "fields_as_written")]
+    pub args: Vec<(String, String)>,
 
-    /// `result:` field → pipe-chain string. Compiled to per-field pipelines.
-    #[serde(default)]
-    pub result: HashMap<String, String>,
+    /// `result:` fields, read as `args` is.
+    #[serde(default, deserialize_with = "fields_as_written")]
+    pub result: Vec<(String, String)>,
 
     /// Per-route plugin overrides — only the spec-overridable keys
     /// (config / capabilities / `on_error`). Merged on top of the root
     /// `plugins:` declaration at dispatch time.
     #[serde(default)]
     pub plugins: HashMap<String, PluginOverride>,
+}
+
+/// Read an `args:` or `result:` block without losing the order of its fields,
+/// since a rule can depend on what a plugin did in the one before.
+fn fields_as_written<'de, D>(de: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = |value| String::deserialize(value).map_err(serde::de::Error::custom);
+    serde_yaml::Mapping::deserialize(de)?
+        .into_iter()
+        .map(|(field, chain)| Ok((text(field)?, text(chain)?)))
+        .collect()
 }
 
 /// Read the `authorization:` value, treating an explicit null as a block that
@@ -3571,6 +3608,20 @@ mod tests {
             Step::Delegate(ds) => ds,
             other => panic!("expected Step::Delegate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn contains_refuses_a_number_that_no_list_item_can_match() {
+        for number in ["5.5", "-0.5", "9007199254740993.0"] {
+            let error = parse_predicate(&format!("args.ids contains {number}"))
+                .expect_err(number)
+                .to_string();
+            assert!(error.contains("quote it"), "{error}");
+        }
+        for item in ["5", "5.0", "9007199254740993", "true", "'5.5'"] {
+            parse_predicate(&format!("args.ids contains {item}")).expect(item);
+        }
+        parse_predicate("args.id >= 5.5").expect("other operators take a fraction");
     }
 
     #[test]
@@ -4236,6 +4287,33 @@ do:
         // Existing PDP body validator complains about the shape —
         // proves we didn't try to read `cedar` as a predicate.
         assert!(format!("{err}").contains("body must be a map"));
+    }
+
+    /// Each of these used to load as a rule on an attribute named `do` or
+    /// `when`, which no request has.
+    #[test]
+    fn half_of_a_when_do_rule_is_rejected() {
+        for (step, missing) in [
+            ("do: [deny]", "`when:`"),
+            ("do: [\"run(audit)\", \"deny('no')\"]", "`when:`"),
+            ("'do: deny'", "`when:`"),
+            ("'do'", "`when:`"),
+            ("when: [authenticated]", "`do:`"),
+            ("'when: deny'", "`do:`"),
+            ("sequential: [{ do: [deny] }]", "`when:`"),
+            ("{ when: authenticated, do: [{ do: [deny] }] }", "`when:`"),
+        ] {
+            let value = serde_yaml::from_str(step).expect("valid YAML");
+            let error = parse_step(&value, "p[0]").expect_err(step).to_string();
+            assert!(
+                error.contains(&format!("needs a {missing} beside it")),
+                "{step}: {error}"
+            );
+        }
+        for step in ["do.it: [deny]", "'whenever: deny'"] {
+            let value = serde_yaml::from_str(step).expect("valid YAML");
+            parse_step(&value, "p[0]").expect(step);
+        }
     }
 
     #[test]
@@ -5546,6 +5624,22 @@ route:
         ) -> Result<crate::PluginOutcome, crate::PluginError> {
             panic!("NullPluginInvoker should not be invoked in pure-rule tests");
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     #[test]
@@ -5757,6 +5851,47 @@ route:
         let phases = route.declared_phases();
         assert!(phases.contains(crate::rules::Phase::Args));
         assert!(phases.contains(crate::rules::Phase::Result));
+    }
+
+    #[test]
+    fn field_rules_keep_the_order_that_they_are_written_in() {
+        let fields = ["z", "b", "**.ssn", "a", "m.n", "c", "B", "0"];
+        for half in ["args", "result"] {
+            let lines: Vec<String> = fields
+                .iter()
+                .map(|field| format!("  \"{field}\": redact"))
+                .collect();
+            let block = serde_yaml::from_str(&format!("{half}:\n{}\n", lines.join("\n")))
+                .expect("valid YAML");
+            let route = compile_policy_block_value("route", &block).expect("compiles");
+            let rules = if half == "args" {
+                &route.args
+            } else {
+                &route.result
+            };
+            let compiled: Vec<&str> = rules.iter().map(|rule| rule.field.as_str()).collect();
+            assert_eq!(compiled, fields, "{half}");
+        }
+    }
+
+    #[test]
+    fn a_field_block_without_fields_has_no_rules() {
+        for value in ["", "null", "{}"] {
+            let block = serde_yaml::from_str(&format!("args: {value}\nresult: {value}\n"))
+                .expect("valid YAML");
+            let route = compile_policy_block_value("route", &block).expect("compiles");
+            assert!(
+                route.args.is_empty() && route.result.is_empty(),
+                "{value:?}"
+            );
+        }
+        for value in ["[a]", "text", "{1: redact}", "{a: 1}", "{a: null}"] {
+            let block = serde_yaml::from_str(&format!("args: {value}\n")).expect("valid YAML");
+            assert!(
+                compile_policy_block_value("route", &block).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

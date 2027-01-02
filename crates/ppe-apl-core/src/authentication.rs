@@ -243,13 +243,19 @@ pub struct FirstApplicable {
 }
 
 impl FirstApplicable {
-    /// Why the group's shape is refused: an `exclusive: true` group with fewer
-    /// than two conditions, or with its unconditional branch anywhere but last.
-    /// `None` for any other group.
+    /// Why the group's shape is refused: a branch that names no resolver, or an
+    /// `exclusive: true` group with fewer than two conditions, or with its
+    /// unconditional branch anywhere but last. `None` for any other group.
     ///
     /// Parsing checks it, and so does every load, for a group a host built in
     /// code.
     pub fn structure_error(&self) -> Option<String> {
+        // Chosen, it would let the request on without a resolver.
+        if let Some(position) = self.branches.iter().position(|b| b.run.is_empty()) {
+            return Some(format!(
+                "branch [{position}] of the `first_applicable:` group names no resolver"
+            ));
+        }
         if self.exclusive {
             check_exclusive(&self.branches).err()
         } else {

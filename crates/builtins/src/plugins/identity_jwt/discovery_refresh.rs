@@ -488,6 +488,7 @@ mod tests {
         DecodingKeySource, DpopConfig, TrustedIssuerConfig,
     };
     use crate::plugins::identity_jwt::trusted_issuer::KeyStore;
+    use crate::test_logs::captured;
 
     #[tokio::test]
     async fn boot_fetches_the_document_then_the_jwks_it_names() {
@@ -1636,92 +1637,5 @@ mod tests {
         req.headers
             .get("if-none-match")
             .map(|v| v.to_str().unwrap().to_owned())
-    }
-
-    /// Events one test emitted, captured on its own thread.
-    #[derive(Clone, Default)]
-    struct Events(Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl Events {
-        fn recorded(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-
-        fn matching(&self, needle: &str) -> Vec<String> {
-            self.recorded()
-                .into_iter()
-                .filter(|e| e.contains(needle))
-                .collect()
-        }
-    }
-
-    thread_local! {
-        static SINK: std::cell::RefCell<Option<Events>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// Always interested, so a callsite cached by a parallel test cannot be
-    /// disabled under this one; the thread-local sink keeps tests apart.
-    struct Capture;
-
-    struct Render(String);
-
-    impl tracing::field::Visit for Render {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.push_str(&format!(" {}={value}", field.name()));
-        }
-    }
-
-    impl tracing::Subscriber for Capture {
-        fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::always()
-        }
-
-        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-            Some(tracing::level_filters::LevelFilter::TRACE)
-        }
-
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            SINK.with_borrow(|sink| {
-                if let Some(events) = sink {
-                    let mut render = Render(format!("[{}]", event.metadata().level()));
-                    event.record(&mut render);
-                    events.0.lock().unwrap().push(render.0);
-                }
-            });
-        }
-
-        fn enter(&self, _: &tracing::span::Id) {}
-
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// Run `body` on this thread, capturing what it logs.
-    async fn captured<T>(body: impl std::future::Future<Output = T>) -> (T, Events) {
-        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        INSTALLED.get_or_init(|| {
-            tracing::subscriber::set_global_default(Capture)
-                .expect("no other subscriber is installed in this test binary");
-        });
-        let events = Events::default();
-        SINK.with_borrow_mut(|sink| *sink = Some(events.clone()));
-        let out = body.await;
-        SINK.with_borrow_mut(|sink| *sink = None);
-        (out, events)
     }
 }

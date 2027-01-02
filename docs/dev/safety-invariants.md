@@ -77,9 +77,15 @@ Same catalog.
 **I4. `on_error: ignore` and `on_error: disable` are the configured
 default for that plugin.** They continue in concurrent (and, for
 panic/error/timeout, in serial, transform, and audit). Disable marks the
-plugin so it is not dispatched again.
+plugin so it is not dispatched again. Two outcomes are not failures that
+`on_error` decides about, and deny in a blocking phase whatever it says: a
+plugin that returns `PluginError::Violation` has denied, and a concurrent
+plugin whose task is lost gave no answer.
 Tests: the concurrent nine-cell matrix in `crates/ppe-core/src/executor.rs`
-(`a_concurrent_*_under_ignore_*`, `a_concurrent_*_under_disable_*`), and
+(`a_concurrent_*_under_ignore_*`, `a_concurrent_*_under_disable_*`) and
+`a_concurrent_plugin_whose_task_is_lost_denies` in the same file,
+`an_error_that_reports_a_denial_is_a_denial` in
+`crates/ppe-core/src/engine.rs`, and
 `plugin_ignore_and_disable_do_not_halt_serial_transform_or_audit` in
 `crates/ppe-core/tests/safety_invariants.rs`.
 
@@ -102,9 +108,13 @@ dialect so a new dialect without a cell fails to compile.
 
 **I8. CEL eval errors default to deny.** `CelResolver`'s `OnError`
 defaults to `Deny`. `on_error: allow` is an operator-chosen default for
-runtime eval errors only; compile errors still deny.
-Test: `membership_on_absent_key_denies_but_empty_set_evaluates` in
-`crates/builtins/src/pdps/cel/resolver.rs`, and the missing-attribute cells
+runtime eval errors only; compile errors still deny. No CEL or OPA
+decision produced by an error is cacheable, so a decision cache never
+extends an `on_error: allow` fallback past the request that hit the error.
+Test: `membership_on_absent_key_denies_but_empty_set_evaluates` and
+`error_decisions_are_not_cacheable` in
+`crates/builtins/src/pdps/cel/resolver.rs`, `error_decisions_are_not_cacheable`
+in `crates/builtins/src/pdps/opa/resolver.rs`, and the missing-attribute cells
 below.
 
 **I9. A missing attribute is not an allow.** Each shipped dialect's
@@ -150,7 +160,7 @@ dispatch mode:
 
 | Hook | `dispatch: policy` | `dispatch: hooks` |
 | --- | --- | --- |
-| `ratelimit.pre_identity` | runs the request's `rate_limits:` list; a limiter deny is returned unchanged; a step whose override instance is missing denies `ratelimit.unavailable` (503) | `rate_limits:` fails the load; a plugin on the hook runs by its own `conditions:` |
+| `ratelimit.pre_identity` | runs the request's `rate_limits:` list; a limiter deny is returned unchanged; a step whose override instance is missing, or whose limiter is turned off after the load, denies `ratelimit.unavailable` (503) | `rate_limits:` fails the load; a plugin on the hook runs by its own `conditions:` |
 | `ratelimit.post_identity` | the same, for the route the request matched | the same as pre-identity |
 
 `ratelimit/limitador` refuses `on_error` other than `fail` and `mode` other
@@ -167,15 +177,25 @@ in `crates/ppe-core/src/config.rs`;
 and `a_missing_client_address_denies_before_any_counter_changes` in
 `crates/builtins/tests/ratelimit/main.rs`.
 
+`quota/limitador` refuses the same `on_error` and `mode` values at load,
+on its own entry and in a route `plugins:` override.
+Tests: `a_mode_or_on_error_that_cannot_enforce_fails_the_factory` in
+`crates/builtins/src/plugins/quota/factory.rs` and
+`a_quota_that_cannot_enforce_fails_the_load` in
+`crates/builtins/tests/quota/main.rs`.
+
 **I15. A failed `credential_bind:` step never releases a credential.** A
 selected step in `concurrent` mode that errors, panics, hangs past its
 timeout, is disabled or is no longer registered denies with
 `credential.bind_unavailable` (503), and no header value is returned. A step
 listed in `sequential`, `transform` or `disabled` mode, or with `on_error`
-other than `fail` on a `concurrent` one, fails the load. `audit` and
-`fire_and_forget` steps observe, so their failure changes no outcome.
+other than `fail` on a `concurrent` one, fails the load. If a host registers
+the plugin of a `concurrent` step again with another mode or `on_error`, the
+bind denies with the same code. `audit` and `fire_and_forget` steps observe, so
+their failure changes no outcome.
 Tests: `an_enforcing_step_that_fails_refuses_the_bind`,
-`a_missing_enforcing_step_refuses_and_a_missing_observer_does_not` and
+`a_missing_enforcing_step_refuses_and_a_missing_observer_does_not`,
+`an_enforcing_step_registered_again_must_still_be_able_to_refuse` and
 `a_bind_step_that_cannot_enforce_or_observe_safely_is_refused` in
 `crates/ppe-core/tests/assertions_e2e.rs`.
 

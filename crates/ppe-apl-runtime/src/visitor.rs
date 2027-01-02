@@ -145,9 +145,17 @@ pub fn hook_pair_for_entity(entity_type: &str) -> Option<(&'static str, &'static
 /// `plugin_registry` is populated by `visit_plugins` (called once per
 /// load); the layer fields are populated as the visitor walks
 /// `global` / `defaults` / `policies` / `routes`.
+///
+/// Whatever a document configures belongs here and not on the visitor, which
+/// outlives the load: `visit_plugins` starts each load on a fresh state.
 #[derive(Default)]
 struct VisitorState {
     plugin_registry: PluginRegistry,
+    /// The store `global.session_store` selects. `None` leaves the host's.
+    session_store: Option<Arc<dyn SessionStore>>,
+    /// Static `data.*` tree of this load: the one the host injected or, without
+    /// one, what `global.attribute_files` lists.
+    attribute_tree: Arc<AttributeTree>,
     global_layer: Option<CompiledRoute>,
     default_layers: HashMap<String, CompiledRoute>,
     tag_layers: HashMap<String, CompiledRoute>,
@@ -180,20 +188,12 @@ struct VisitorState {
 pub struct AplConfigVisitor {
     state: RwLock<VisitorState>,
     dispatch_cache: Arc<DispatchCache>,
-    /// Active session store. Behind a `RwLock` because a
-    /// `global.session_store` block can swap it during the
-    /// config walk (`visit_global`), which runs before route handlers
-    /// capture the store in `visit_route`. Only touched during the
-    /// single-threaded config walk — never on the request hot path,
-    /// where each handler holds its own cloned `Arc`.
-    session_store: RwLock<Arc<dyn SessionStore>>,
-    /// Static `data.*` attribute tree, shared into every installed
-    /// handler. Set once before the config walk via
-    /// [`Self::set_attribute_tree`]; defaults to empty. Behind a `RwLock`
-    /// only because it's set after construction — like `session_store`,
-    /// it's touched only during the single-threaded config walk, never on
-    /// the request hot path (handlers hold their own cloned `Arc`).
-    attribute_tree: RwLock<Arc<AttributeTree>>,
+    /// The host's session store, used by every load whose document has no
+    /// `global.session_store` block.
+    session_store: Arc<dyn SessionStore>,
+    /// The `data.*` tree the host injected with [`Self::set_attribute_tree`],
+    /// empty when it injected none. Each load starts from it.
+    injected_attribute_tree: RwLock<Arc<AttributeTree>>,
     engine: Weak<PolicyEngine>,
     /// Baseline capabilities granted to every synthetic `AplRouteHandler`
     /// the visitor installs. Unioned with the per-route plugin
@@ -220,8 +220,8 @@ impl AplConfigVisitor {
         let mut visitor = Self {
             state: RwLock::new(VisitorState::default()),
             dispatch_cache,
-            session_store: RwLock::new(session_store),
-            attribute_tree: RwLock::new(Arc::new(AttributeTree::empty())),
+            session_store,
+            injected_attribute_tree: RwLock::new(Arc::new(AttributeTree::empty())),
             engine,
             base_capabilities: default_base_capabilities(),
             session_store_factories: HashMap::new(),
@@ -252,10 +252,11 @@ impl AplConfigVisitor {
     /// the tree during the config walk). Load it from any
     /// [`praxis_policy_apl_core::AttributeSource`] — e.g.
     /// `FileAttributeSource::new(paths).load()?` — or hand-build one.
-    /// Replacing a previously-set tree is allowed (last set wins).
+    /// Replacing a previously-set tree is allowed (last set wins), and every
+    /// later load uses it.
     pub fn set_attribute_tree(&self, tree: AttributeTree) {
         let mut slot = self
-            .attribute_tree
+            .injected_attribute_tree
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Arc::new(tree);
@@ -279,12 +280,10 @@ impl AplConfigVisitor {
             .insert(factory.kind().to_owned(), factory);
     }
 
-    /// Parse the optional `global.session_store` block and swap the
-    /// active store. Looks up the factory by `kind`, builds the store,
-    /// and replaces the constructor-supplied default. Runs during
-    /// `visit_global` — before `visit_route` clones the store into each
-    /// handler — so the selected store is the one handlers capture.
-    /// Absent block → no-op (the default store stays active).
+    /// Parse the optional `global.session_store` block and select its store
+    /// for this load. Looks up the factory by `kind` and builds the store.
+    /// Runs during `visit_global` — before `visit_route` clones the store into
+    /// each handler — so the selected store is the one handlers capture.
     fn build_session_store_from_config(
         &self,
         block: &serde_yaml::Value,
@@ -305,33 +304,33 @@ impl AplConfigVisitor {
         let store = factory
             .build(block)
             .map_err(|e| format!("global.session_store (kind='{kind}') failed to build: {e}"))?;
-        *self
-            .session_store
+        self.state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_store = Some(store);
         Ok(())
     }
 
     /// Load the static `data.*` tree from a `global.attribute_files`
-    /// list and install it. Paths resolve relative to the process CWD
+    /// list for this load. Paths resolve relative to the process CWD
     /// (the config is loaded from a string, so there is no config-file
     /// directory to anchor to). Fail-fast: a missing file or a same-leaf
     /// merge conflict aborts config load.
     ///
     /// Precedence: a tree injected via
     /// [`AplConfigVisitor::set_attribute_tree`] before the config walk
-    /// wins — declarative `attribute_files` is skipped when a non-empty
-    /// tree is already present (injected > `attribute_files` > none).
+    /// wins — declarative `attribute_files` is skipped when that tree is
+    /// non-empty (injected > `attribute_files` > none).
     fn build_attribute_tree_from_config(
         &self,
         entries: &serde_yaml::Sequence,
     ) -> Result<(), VisitorError> {
         {
-            let current = self
-                .attribute_tree
+            let state = self
+                .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !current.is_empty() {
+            if !state.attribute_tree.is_empty() {
                 tracing::info!(
                     "global.attribute_files present but an attribute tree was already \
                      injected via set_attribute_tree — keeping the injected tree \
@@ -355,10 +354,10 @@ impl AplConfigVisitor {
         let tree = crate::attribute_source::FileAttributeSource::new(paths)
             .load()
             .map_err(|e| format!("global.attribute_files failed to load: {e}"))?;
-        *self
-            .attribute_tree
+        self.state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(tree);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attribute_tree = Arc::new(tree);
         Ok(())
     }
 
@@ -374,8 +373,8 @@ impl AplConfigVisitor {
     }
 
     /// Snapshot the request-time dispatch state — plugin registry, PDP
-    /// router, and active session store — each `Arc`-wrapped for a handler
-    /// to capture. Reads the visitor's `RwLock`s once through a single
+    /// router, active session store, and `data.*` tree — each `Arc`-wrapped
+    /// for a handler to capture. Reads the visitor's state once through a single
     /// poison-recovery path shared by both handler-install sites
     /// (`visit_global`'s entity-less HTTP handler and `visit_route`'s
     /// per-entity handlers) so the policy can't diverge between them. The
@@ -386,21 +385,20 @@ impl AplConfigVisitor {
         Arc<PluginRegistry>,
         Arc<dyn PdpResolver>,
         Arc<dyn SessionStore>,
+        Arc<AttributeTree>,
     ) {
-        let plugin_registry = {
-            let state = self
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::new(state.plugin_registry.clone())
-        };
         let pdp_router_arc: Arc<dyn PdpResolver> = self.pdp_router();
-        let session_store = self
-            .session_store
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        (plugin_registry, pdp_router_arc, session_store)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session_store = state.session_store.as_ref().unwrap_or(&self.session_store);
+        (
+            Arc::new(state.plugin_registry.clone()),
+            pdp_router_arc,
+            Arc::clone(session_store),
+            Arc::clone(&state.attribute_tree),
+        )
     }
 
     /// Run each PDP step's load-time check against the registered resolvers,
@@ -593,11 +591,14 @@ const STEP_LIST_HOOK_FAMILIES: [(&str, &str, fn(&str) -> bool); 3] = [
 
 /// Read-only baseline for APL predicates: enough to make
 /// `authenticated`, `role.*`, `perm.*`, `subject.*`, `claim.*`,
-/// `subject.teams`, `security.labels`, `delegated`, `delegation.*`,
-/// and `agent.*` evaluate correctly. Excludes all *write* capabilities
-/// — those are granted on demand by the per-route plugin union when a
-/// plugin declares `append_labels` / `append_delegation` /
-/// `write_headers`.
+/// `subject.teams`, `client.*`, `caller_workload.*`, `this_workload.*`,
+/// `security.labels`, `delegated`, `delegation.*`, and `agent.*` evaluate
+/// correctly. A condition cannot tell an attribute it may not read from one the
+/// request lacks, so a deny rule on a withheld attribute would never fire.
+///
+/// Excludes all *write* capabilities — those are granted on demand by
+/// the per-route plugin union when a plugin declares `append_labels` /
+/// `append_delegation` / `write_headers`.
 ///
 /// `read_subject` alone unlocks only `subject.id` / `subject.type`;
 /// roles, permissions, teams, and claims are each gated by their own
@@ -615,6 +616,8 @@ fn default_base_capabilities() -> std::collections::HashSet<String> {
         "read_permissions",
         "read_teams",
         "read_claims",
+        "read_client",
+        "read_workload",
         "read_labels",
         "read_delegation",
         "read_agent",
@@ -936,18 +939,16 @@ impl ConfigVisitor for AplConfigVisitor {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.plugin_registry.clear();
-        // A load starts the reachability tally over. `visit_plugins` runs once
-        // per load before any section, so it is the only place that can.
-        state.declared_plugin_hooks.clear();
-        state.reached_plugin_hooks.clear();
-        state.reached_plugin_names.clear();
-        state.global_layer = None;
-        state.default_layers.clear();
-        state.tag_layers.clear();
-        state.global_assertions = None;
-        state.default_assertions.clear();
-        state.tag_assertions.clear();
+        // `visit_plugins` runs once per load before any section, so it is the
+        // only place that can drop what the previous document set.
+        *state = VisitorState {
+            attribute_tree: self
+                .injected_attribute_tree
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            ..VisitorState::default()
+        };
         for cfg in plugins {
             state
                 .declared_plugin_hooks
@@ -1003,8 +1004,8 @@ impl ConfigVisitor for AplConfigVisitor {
         // before committing the config, so route handlers take them from the
         // engine.
 
-        // Process an optional `global.session_store` block: swap the
-        // active store before `visit_route` clones it into handlers.
+        // Process an optional `global.session_store` block: select the
+        // store before `visit_route` clones it into handlers.
         if let Some(block) = apl_block.get("session_store") {
             self.build_session_store_from_config(block)?;
         }
@@ -1072,6 +1073,11 @@ impl ConfigVisitor for AplConfigVisitor {
         validate_secret_narrowing("global", &compiled, &plugin_registry)?;
         validate_plugin_overrides("global", &compiled, mgr)?;
         validate_delegate_steps("global", &compiled)?;
+        validate_elicitation_plugins("global", &compiled, mgr)?;
+        // Generic HTTP requests run this block without passing through a route,
+        // so the check on each route does not cover it.
+        crate::parallel_safety::validate_parallel_plugin_modes(&compiled, mgr.as_ref())
+            .map_err(|msg| format!("global: parallel-safety: {msg}"))?;
         // Install catch-all handlers so the global policy also evaluates for
         // generic (non-MCP/A2A) HTTP requests, which carry no entity.
         // Entity routes still stack `global` via apply_layer in visit_route;
@@ -1096,16 +1102,8 @@ impl ConfigVisitor for AplConfigVisitor {
         if (installs_pre_handler || installs_post_handler)
             && let Some((hook_request, hook_response)) = hook_pair_for_entity(ENTITY_HTTP)
         {
-            let (plugin_registry, pdp_router_arc, session_store) = self.snapshot_dispatch_state();
-            // Snapshot the static attribute tree (built above from
-            // `attribute_files`, or pre-injected). The entity-less HTTP
-            // catch-all handler resolves `data.*` refs against the same
-            // tree the entity routes do.
-            let attribute_tree = self
-                .attribute_tree
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let (plugin_registry, pdp_router_arc, session_store, attribute_tree) =
+                self.snapshot_dispatch_state();
             // The handler runs `global` at the HTTP hooks, so the narrowing
             // report must count them; the entity catch-alls record CMF hooks
             // only, which would otherwise read as narrowed `http.*` coverage.
@@ -1356,12 +1354,13 @@ impl AplConfigVisitor {
 
         // Snapshot the dispatch state once outside the per-entity loop.
         // `visit_plugins` populated the registry before any `visit_route`
-        // call; the router + session store were finalized in `visit_global`.
-        // Routes share all three, so cloning each into an `Arc` once and
-        // handing clones to each handler is cheaper than re-reading the
-        // RwLocks per entity. Cloning `PdpRouter` is refcount bumps on each
-        // inner resolver — cheap.
-        let (plugin_registry, pdp_router_arc, session_store) = self.snapshot_dispatch_state();
+        // call; the router, session store and `data.*` tree were finalized in
+        // `visit_global`. Routes share them all, so cloning each into an `Arc`
+        // once and handing clones to each handler is cheaper than re-reading
+        // the RwLocks per entity. Cloning `PdpRouter` is refcount bumps on
+        // each inner resolver — cheap.
+        let (plugin_registry, pdp_router_arc, session_store, attribute_tree) =
+            self.snapshot_dispatch_state();
 
         // Route-level denial response (transpiled `denyWith`) — parsed once;
         // its input (`yaml`) is loop-invariant across the entity names this
@@ -1371,10 +1370,8 @@ impl AplConfigVisitor {
         let route_response = response_subblock(yaml, &format!("routes.{entity_type}"));
 
         for (idx, entity_name) in entity_names.iter().enumerate() {
-            // route_key is what `DispatchCache` keys on, so it must
-            // disambiguate scoped vs unscoped routes for the same
-            // entity — otherwise two same-named annotations share one
-            // cached plan and the second's overrides leak into the first.
+            // Names the route in logs and errors, so it tells a scoped route
+            // from an unscoped one for the same entity.
             let route_key = match (&scope, slot) {
                 // Apart from an explicit `<entity>: "*"` route's key.
                 (_, InstallSlot::CatchAll { .. }) => format!("{entity_type} catch-all"),
@@ -1487,6 +1484,7 @@ impl AplConfigVisitor {
                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
                 validate_plugin_overrides(&route_key, &effective, mgr)?;
                 validate_delegate_steps(&route_key, &effective)?;
+                validate_elicitation_plugins(&route_key, &effective, mgr)?;
             }
 
             // No layers contributed anything? Don't install a handler — the
@@ -1503,10 +1501,8 @@ impl AplConfigVisitor {
             // during the config walk, rather than in
             // `RouteDispatchPlan::build`, which a route reaches only on
             // its first request — the route nobody has called yet is
-            // precisely the one this is for. `load_config` has already
-            // installed the policy config on the engine snapshot by the
-            // time visitors run, so the identity lookup sees the config
-            // being loaded.
+            // precisely the one this is for. On this thread the engine shows
+            // the config being loaded, so the identity lookup reads that one.
             crate::dispatch_plan::warn_if_delegating_without_identity(
                 &effective,
                 entity_type,
@@ -1618,14 +1614,6 @@ impl AplConfigVisitor {
                 self.record_reached_plugins(&route_arc, hook_pre, hook_post);
             }
 
-            // Snapshot the static attribute tree (set before the walk).
-            // Each handler captures its own `Arc` clone — shared, not copied.
-            let attribute_tree = self
-                .attribute_tree
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-
             // Install the halves the route declares. Each handler instance is
             // bound to ONE phase so the executor can pick the right entry-point
             // off the (entity_type, entity_name, scope, hook_name) key. The two
@@ -1667,7 +1655,7 @@ impl AplConfigVisitor {
                     &self.engine,
                     Some(Arc::clone(&pdp_router_arc)),
                     &self.base_capabilities,
-                    attribute_tree,
+                    Arc::clone(&attribute_tree),
                 );
             }
         }
@@ -1905,6 +1893,13 @@ fn install_handler(
         );
     }
 
+    // Routes that may read different identity fields must still agree on the
+    // session key, or one misses the labels another saved. The handler hides
+    // these fields again once it has the key.
+    let policy_view = capabilities.clone();
+    capabilities.extend(["read_agent", "read_subject", "read_workload"].map(str::to_owned));
+    let policy_view = (policy_view != capabilities).then_some(policy_view);
+
     let plugin_config = PluginConfig {
         name: format!(
             "apl::{}::{}::{}",
@@ -1937,6 +1932,8 @@ fn install_handler(
         Arc::clone(session_store),
         engine.clone(),
     )
+    .with_plugins(mgr.loaded_plugins())
+    .with_policy_view(policy_view)
     .with_attribute_tree(attribute_tree)
     .with_projection(Projection::for_entity(entity_type))
     .with_structured_args(entity_type == ENTITY_TOOL)
@@ -2157,6 +2154,29 @@ fn plugin_config_to_yaml(cfg: Option<&serde_json::Value>) -> Option<serde_yaml::
 /// APL spec also allows custom orchestrator-defined error modes).
 fn on_error_to_string(on_err: &praxis_policy_core::plugin::OnError) -> String {
     on_err.to_string()
+}
+
+/// Reject an elicitation plugin whose `mode` can drop its answer. One that is
+/// not registered yet is checked when a step calls it.
+fn validate_elicitation_plugins(
+    location: &str,
+    route: &CompiledRoute,
+    engine: &PolicyEngine,
+) -> Result<(), VisitorError> {
+    for name in crate::dispatch_plan::collect_elicit_plugin_names(route) {
+        let Some(plugin) = engine.get_plugin(&name) else {
+            continue;
+        };
+        let mode = plugin.mode();
+        if crate::elicitation_invoker::can_drop_the_answer(mode) {
+            return Err(format!(
+                "{location}: elicitation plugin `{name}` uses mode `{mode}`, which can drop \
+                 its answer; use `sequential`"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Reject fetch sources whose registration cannot safely publish a result.
@@ -4412,6 +4432,116 @@ routes:
         assert!(
             !mgr.has_hooks_for(super::HOOK_CMF_RESOURCE_PRE_FETCH),
             "`global` alone still leaves the dispatch shape to the routes"
+        );
+    }
+
+    /// How many response steps the handler found for `name` in `scope` runs.
+    fn found_response_steps(
+        mgr: &PolicyEngine,
+        entity_type: &str,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Option<usize> {
+        let (_, post) = super::hook_pair_for_entity(entity_type).expect("an entity family");
+        let entry = mgr
+            .find_entity_handler(entity_type, name, scope, post)
+            .expect("the entity type is not refused")?;
+        let handler = entry
+            .handler
+            .as_any()
+            .and_then(|handler| handler.downcast_ref::<crate::AplRouteHandler>())
+            .expect("the visitor installs its own handlers");
+        Some(handler.compiled_route().post_invocation.len())
+    }
+
+    #[tokio::test]
+    async fn a_host_finds_the_policy_a_dispatch_would_run() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  defaults:
+    llm:
+      authorization:
+        post_invocation: ["allow"]
+groups:
+  checked:
+    authorization:
+      post_invocation: ["allow"]
+routes:
+  - llm: "grouped-*"
+    groups: checked
+  - llm: exact
+    authorization:
+      post_invocation: ["allow", "allow", "allow"]
+  - llm: [exact, listed]
+    meta: { scope: tenant-a }
+  - tool: known
+"#,
+        )
+        .await;
+        for (entity_type, name, scope, steps) in [
+            (super::ENTITY_LLM, "unrouted", None, Some(1)),
+            (super::ENTITY_LLM, "grouped-one", None, Some(2)),
+            (super::ENTITY_LLM, "exact", None, Some(4)),
+            (super::ENTITY_LLM, "exact", Some("tenant-a"), Some(4)),
+            (super::ENTITY_LLM, "listed", Some("tenant-a"), Some(1)),
+            (ENTITY_TOOL, "known", None, None),
+            (ENTITY_TOOL, "unrouted", None, None),
+        ] {
+            assert_eq!(
+                found_response_steps(&mgr, entity_type, name, scope),
+                steps,
+                "{entity_type} {name} in {scope:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_is_told_when_a_dispatch_would_be_refused() {
+        let mgr = engine_with(
+            r#"
+engine_settings:
+  dispatch: policy
+global:
+  authorization:
+    post_invocation: ["result.ssn == 'x': deny"]
+routes:
+  - tool: known
+"#,
+        )
+        .await;
+        let find = |entity_type, hook| {
+            mgr.find_entity_handler(entity_type, "anything", None, hook)
+                .map(|entry| entry.is_some())
+        };
+        assert_eq!(
+            find(ENTITY_TOOL, super::HOOK_CMF_TOOL_POST_INVOKE),
+            Ok(true)
+        );
+        assert_eq!(
+            find(super::ENTITY_RESOURCE, super::HOOK_CMF_RESOURCE_POST_FETCH),
+            Err(praxis_policy_core::engine::RouteResolutionError::EntityPolicyUnavailable)
+        );
+        assert_eq!(
+            find(ENTITY_HTTP, HOOK_HTTP_RESPONSE),
+            Err(praxis_policy_core::engine::RouteResolutionError::UnidentifiedRequest)
+        );
+
+        let mgr = engine_with(
+            "engine_settings:\n  dispatch: policy\nroutes:\n  - resource: \"public/*\"\n",
+        )
+        .await;
+        assert_eq!(
+            mgr.find_entity_handler(
+                super::ENTITY_RESOURCE,
+                "public/x/../secret",
+                None,
+                super::HOOK_CMF_RESOURCE_POST_FETCH
+            )
+            .map(|entry| entry.is_some()),
+            Err(praxis_policy_core::engine::RouteResolutionError::ResourceDotSegment)
         );
     }
 

@@ -189,15 +189,18 @@ Four capabilities grant write tokens rather than read access:
 | Capability | Grants |
 |---|---|
 | `append_labels` | add a taint or classification label (monotonic; cannot remove) |
-| `append_delegation` | extend the delegation chain (monotonic) |
+| `append_delegation` | extend the delegation chain (monotonic); the origin, the current actor and the age change only with a new hop; the actor only if the writer names one and the new hop's `subject_id` is the actor before, if there was one; the age never falls |
 | `write_headers` | rewrite request and response headers (implies `read_headers`) |
 | `write_candidate_constraint` | narrow the backends the router may select |
 
 Reading a candidate constraint is ungated: the host consumes it after
-the pipeline rather than through a filtered plugin view. If a second
-writer is ever introduced, composition should be monotonic, allow-sets
-intersecting and deny-sets unioning, so no writer can weaken another's
-constraint.
+the pipeline rather than through a filtered plugin view. A constraint that a
+plugin returns folds into the one already there by the rules of
+[`restrict`](../apl/restrict.md#how-a-restriction-reaches-the-router), so no
+writer can weaken another's constraint: leaving it out does not lift it. If the
+two require different values of one `custom` label, no backend qualifies and
+`on_empty` becomes `deny`. Otherwise, if no backend is left and every constraint
+that limits something says `on_empty: fallback`, the host may use any backend.
 
 ### Gating an action rather than a slot
 
@@ -231,7 +234,11 @@ enforces the tier:
   extension dumps and session stores; serde cannot carry provenance the
   framework did not stamp.
 - Monotonic: may only grow. Security labels (added via `append_labels`,
-  never removed) and the delegation chain (extended via `append_delegation`).
+  never removed) and the delegation chain (extended via `append_delegation`, or
+  by the result of a delegator). A writer that adds a hop also names the new
+  actor, and PPE cannot check that name, so grant `append_delegation` only to a
+  plugin that you trust with it. A writer that names no actor keeps the one
+  before.
 - Mutable: may be rewritten. HTTP headers (via `write_headers`) and the
   custom namespace.
 

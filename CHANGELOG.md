@@ -22,6 +22,26 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - **Limitador counter-store outage policy.** Redis-backed limits can set
   `config.on_store_error: allow` to continue on eligible store failures.
   The default denies.
+- **Hosts can ask which policy a hook will run.**
+  `PolicyEngine::find_entity_handler` returns the policy handler installed for a
+  named entity at a hook, resolved as a dispatch does.
+  `AplRouteHandler::compiled_route` returns the policy with every inherited
+  layer applied, and `AnyHookHandler::as_any` lets a handler type opt in to
+  being inspected. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`MemorySessionStoreFactory` is public**, so a host that runs several engines
+  on one policy can give them one `kind: memory` store.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`PluginError::Conflict`** marks a load, secret reload or initialization that
+  met another change of the engine. Nothing was applied, so the call can be
+  retried. These cases were `PluginError::Config`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`expires_at_field` of the API-key HTTP directory** names the field that
+  holds a key's expiry, `expires_at` by default. PPE takes that field out of the
+  answer, so it is no longer among the caller's claims.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`AttributeBag::notes`** returns what a bag records beside its values, such as a
+  header sent under two spellings. A host with its own decision cache has to make it
+  part of the key. ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
 ### Changed
 
@@ -30,6 +50,234 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
   no invocation deadline. The timeout applies in both outage modes. A
   slow check can return 503 in the default mode. A slow token report can
   finish without a confirmed charge.
+- **Breaking: some session keys change.** Every route now keys a session from
+  the whole identity. Sessions from the caller's identity or an asserted id get
+  a new key on routes that did not see the client ids of the calling workload or
+  this gateway, so labels saved under the old key no longer apply. See the
+  upgrade guide. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: conditions that PPE cannot answer deny.** That goes for a header
+  sent under two spellings, a path on its own whose value is not a Boolean,
+  `contains`, `in` and `not in` on a list that cannot be searched, a comparison
+  that rounding may decide, and a value between `[` and `]` that cannot be
+  looked up exactly. A denied comparison now says `comparison on`, not
+  `order comparison on`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a header under two spellings denies the steps that may read it.** A
+  decision point such as OPA, CEL or Cedar is not asked, and the request gets
+  `pdp.ambiguous_attribute`. An approval step denies with `elicitation.invalid` if
+  the request sends `X-Policy-Elicitation-Id` twice.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a dotted field name beneath a list of objects is refused** with
+  `args.ambiguous_key` or `result.ambiguous_key`, because it reads the same as a
+  nested field. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: `contains`, `in` and `not in` find numbers and Booleans**, and
+  count `5.0` in a list as `5`. A policy that uses `contains` with a fraction no
+  longer loads. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: the attribute keys of a payload have a limit.** If those of `args` or
+  `result` take more than 16 MiB together, the call or response is denied with
+  `args.keys_too_long` or `result.keys_too_long`. The limit covers `args` and
+  `result` only. A field rule denies if the paths of the fields that the rules
+  find take more than 64 MiB together.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: approval plugins need `mode: sequential`.** The other modes can
+  drop the answer. An approval plugin that an error has turned off, whose copy for
+  a route cannot start, or that is not registered denies the calls that need it. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: every plugin in an `authentication:` list must serve
+  `identity.resolve`.** One that did not was skipped, and the request went on
+  without it. Such a configuration no longer loads, and requests that need an
+  unregistered or disabled resolver deny with `auth.resolver_unavailable`. A group branch or
+  `when:` step that a host built without a resolver no longer loads either.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a rate limiter that is turned off denies.** After a host turned one off,
+  or an error did under `on_error: disable`, it was skipped, and requests went on without
+  a limit. They now get `ratelimit.unavailable` until it is registered again or the
+  configuration is reloaded. One
+  declared with `mode: disabled` is still skipped.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a policy step denies if the host has turned its plugin off.** This goes for
+  `run(...)` and plugins in field rules with `on_error: fail` and mode `sequential` or
+  `concurrent`. They were skipped. A route with its own `plugins:` settings for the plugin
+  runs its own copy, which stays on.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: an HTTP directory's `expires_at` is read.** An API key stops at that
+  time. `null`, a number or other text that is no RFC 3339 time denies every key.
+  Set `expires_at_field` or `expiry: directory` for such a directory.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin that may change the request cannot run in a `parallel:` block
+  under `global`.** Its change was dropped. Such a configuration no longer loads, as
+  was already so for a route.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: an unknown entity type is denied** with `unknown_entity_type` when
+  the configuration declares a policy.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a field rule must be able to do what it says.** `omit` on a whole
+  text, number or Boolean denies, and one on all fields of a resource or prompt
+  result fails the load. Denials by `enum` or a range no longer show the refused
+  value. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a field edit denies if its tool call, result or other part is gone**,
+  or if another part has the same ID and name. The code is
+  `policy.envelope_replaced`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: `do:` without `when:`, and `when:` without `do:`, fail the load** in a
+  policy step. They were read as a rule on an attribute of that name, which never
+  fired. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin cannot undo the stages before it in a field rule.** In
+  `redact | run(plugin)`, a new value from the plugin is redacted as well. The same
+  goes for `mask`, `hash` and `pii.redact`, and for what earlier rules hid or
+  omitted, also inside an object or list that the plugin writes.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a field rule goes on from what plugins wrote.** A field that a plugin
+  removed stays removed. Before, a rule that had changed it wrote the old value
+  back. A rule reads each field and list item as plugins left it, and what a rule
+  hid is hidden in what plugins write later. A field rule after a plugin denies if
+  PPE can no longer tell which part of the message it means. Every
+  `PluginInvoker` needs the new methods `take_plugin_edits` and
+  `field_after_plugins`, and one that wraps another must forward them. A `RoutePayload` can only be built with its constructors.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: what a field rule checked is checked again after a later plugin.** A
+  plugin in a later rule or step could write a value that the rule's type, `len`,
+  range, `enum` or `regex` check refuses, and it left unchecked. The value must now
+  pass the checks after the last plugin of the rule, or all of them if it runs none,
+  and the request denies with the code and reason of the rule. As for a hidden value,
+  it also denies if a plugin changes the lists or objects around the value, if PPE can
+  no longer tell which part of the message the rule read, or if a plugin adds a part
+  that a later rule would read instead.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: field rules read a part that a plugin adds.** If a message had no tool
+  call, result, resource or prompt and a plugin adds one, the rules after the plugin
+  read it. They went on reading the text of the message, which they now leave as it is.
+  If a rule before the plugin had already changed or hidden a value there, a rule after
+  it denies, and so does the request if the plugin replaced what the rule had read. The same goes for a tool call added next to a prompt request on a `tool:`
+  route, and the reverse on a `prompt:` route.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: the rules of an `args:` or `result:` block run in the order that
+  they are written.** The order was random. `RouteYaml::args` and
+  `RouteYaml::result` are now lists of pairs, which breaks code that reads them
+  as maps.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: `omit` on `"**"` covers what a plugin adds later**, also if there
+  was nothing to omit when the rule ran.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a host that registers an enforcing plugin again must keep it
+  enforcing.**
+  Requests that a revocation checker covers deny unless it is registered again
+  with `mode: sequential` and `on_error: fail`. A `credential_bind:` plugin
+  needs `mode: concurrent` and `on_error: fail`. A resolver, a limiter or a plugin
+  that a policy runs, such as `run(gate)`, needs its declared `mode:` or `sequential`
+  if the declared one can stop a request, and `on_error: fail` if it declares that. One
+  that declares `on_error: ignore` cannot have `disable`.
+  After an unregistration, a `rate_limits:`, `revocation:` or `credential_bind:` step
+  with its own `config:` is unavailable until a configuration is loaded.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin cannot make a request name another tool, prompt or
+  resource.** A plugin that may change the message could give the tool call
+  another name, namespace or ID, the prompt request another name, server or ID,
+  or the resource reference another URI or ID, and the request went on. So did a
+  response with the result of another call. This is now denied with
+  `policy.envelope_replaced` under both dispatch modes and in mode `transform`,
+  as it already was when a field rule read the part. So is a message that lost
+  the part or holds a copy of it. Plugins may still change arguments and content,
+  reorder parts and add others. The hooks of a model are not checked. A tool call
+  that takes the place of a prompt request on a tool's hook, or the reverse, must
+  have its ID and name, and a namespace that is the prompt's server; field rules
+  after the plugin deny one that names another.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a plugin that returns a payload of another type has failed.** A
+  handler registered without the typed adapter could return, say, an
+  `HttpPayload` in the place of the hook's payload. It became the payload, and
+  the checks that read the payload as the hook's type skipped it, so a credential
+  that a resolver had declined was not refused. The payload is now dropped and
+  the plugin's `on_error` applies, as for a result that PPE cannot read. A
+  `transform` plugin cannot deny, so its payload no longer reaches the checks after
+  the plugins: the request goes on with the payload it had, and the error is
+  recorded. A plugin that denies keeps its deny. The resolver of a chosen
+  `first_applicable:` branch that returns one has not completed, so the branch
+  denies under `on_error: ignore` too.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a resolver that would deny every request once off does not
+  load.** A plugin in an `authentication:` list may not use
+  `on_error: disable`, and an entry without a condition may not have
+  `mode: disabled`. A `when:` step or a `first_applicable:` branch may still
+  name a disabled resolver.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a reload drops the `attribute_files` tree and the session store of
+  the last document** if the new one does not name them.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking: a denial or lost answer is not taken for an allow.**
+  `PluginError::Violation` from a plugin that can block, and the lost task of a
+  `concurrent` plugin, deny under every `on_error`. So does an approval left
+  waiting inside `parallel`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Breaking Rust API changes.** `RouteResolutionError::UnknownEntityType`,
+  `PluginError::Conflict` and `BranchOutcome::Lost` are new variants,
+  `HttpDirectoryConfig` has a new field `expires_at_field`,
+  `DispatchCache::get_or_build` takes `&Arc<CompiledRoute>`, and `extract_args`,
+  `extract_result`, `BagBuilder::with_args` and `BagBuilder::with_result` return
+  `FlattenError`. `initialize` and
+  `reload_secrets` fail when a config visitor calls them during its load, and
+  `config_generation` still returns the number from before the load.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+
+### Fixed
+
+- **An API key that the directory reports expired is held as a refusal.** The
+  cache stored such a record already stale, so each request with it reached the
+  directory. With `negative_ttl_secs` it is now held for that long, outside the
+  `max_entries` ceiling, and still denies as `auth.key_expired`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **JSON keeps the keys its sender wrote.** In a build where a crate turns on
+  the `raw_value` feature of `serde_json`, as `regorus` does for `opa`, an
+  object whose only key is `$serde_json::private::RawValue` was read as the
+  JSON text under that key. The arguments, results and annotations of messages,
+  the MCP metadata, fetched metadata, and the tokens and backend answers that
+  builtins read now keep it as an ordinary key. `praxis_policy_core::json`
+  reads JSON the same way for a host.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A configuration is published once, when it is complete.** Requests could
+  meet a policy whose route handlers were not installed yet, and a failed load
+  could leave parts behind.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Cached dispatch plans and step instances belong to one configuration.** A
+  plan could be used for another route of the same name, and an unregistered
+  plugin kept running in steps with their own `config:`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Plugins stay within their capabilities.** `write_candidate_constraint` only
+  narrows the backends that are allowed. A new hop is needed to change who acts
+  in a delegation, and it has to follow from the actor before; a writer that
+  names no actor keeps the one before. A `delegation_update` without the
+  request's whole chain is dropped. `restrict`
+  narrows a constraint that is already there.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Rules on `client.*`, `caller_workload.*` and `this_workload.*` take effect**
+  without a plugin that declares `read_client` or `read_workload`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A value between `[` and `]` reads only the entry of that name**, not one
+  that is nested deeper or whose name goes on.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`taint(label, session)` saves a label that the request already has.**
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Field rules cover every text part of a message**, and an edit stays with the
+  tool call or result that the rule read.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A replaced identity takes its inbound token along.**
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **The Vault delegator reads a secret again after `cache.ttl_seconds`** also when
+  the host was suspended in between.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **The decision cache does not keep denials that come from an error.** Cedar's
+  denial after an evaluation error and a Kubernetes denial with an
+  `evaluationError` were kept for `ttl_seconds`.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **`allow_models` keeps the narrower of two patterns**, so `vllm/*` and
+  `vllm/llama-3` leave `vllm/llama-3`, and not no model.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A `*` in a model pattern also matches a `*` in a model name**, as it matches
+  any other text, so `a*b` matches `a*xb`. This goes for `deny_models` as for
+  `allow_models`. ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **A sent request is not reported as refused before it left.** `HyperTransport`
+  looks for its own egress refusal only in an error from connecting, not in what
+  the server said when it closed an HTTP/2 connection.
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
+- **Header names match by ASCII case only.**
+  ([#496](https://github.com/praxis-proxy/policy/pull/496))
 
 ## [0.10.0] - 2026-12-22
 

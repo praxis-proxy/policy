@@ -104,8 +104,8 @@ impl IntrospectionClient {
 /// `exp` and `nbf` that are numbers when present. Anything else there, `null`
 /// included, makes the response malformed rather than letting a check skip.
 fn parse(body: &[u8]) -> Result<Answer, String> {
-    let claims: HashMap<String, Value> =
-        serde_json::from_slice(body).map_err(|e| format!("malformed response: {e}"))?;
+    let claims: HashMap<String, Value> = praxis_policy_core::json::object_from_slice(body)
+        .map_err(|e| format!("malformed response: {e}"))?;
     let active = claims
         .get("active")
         .and_then(Value::as_bool)

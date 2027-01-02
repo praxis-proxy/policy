@@ -93,5 +93,8 @@ pub use route_handler::{
     AplRouteHandler, ELICITATION_APPROVED_CODE, ELICITATION_ID_HEADER, ELICITATION_PEEK_HEADER,
     ELICITATION_PENDING_CODE, ELICITATION_UNAVAILABLE_CODE, HookFamily, Phase,
 };
-pub use session_store::{MemorySessionStore, SessionStore, SessionStoreError, SessionStoreFactory};
+pub use session_store::{
+    MemorySessionStore, MemorySessionStoreFactory, SessionStore, SessionStoreError,
+    SessionStoreFactory,
+};
 pub use visitor::AplConfigVisitor;

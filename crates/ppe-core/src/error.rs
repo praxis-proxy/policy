@@ -62,7 +62,8 @@ pub enum PluginError {
         proto_error_code: Option<i64>,
     },
 
-    /// A plugin returned a policy violation (deny).
+    /// A plugin returned a policy violation (deny). The executor treats it as
+    /// a denying result, not as a failure that `on_error` decides about.
     #[error("plugin '{plugin_name}' denied: {}", violation.reason)]
     Violation {
         /// The plugin that denied.
@@ -75,6 +76,14 @@ pub enum PluginError {
     #[error("configuration error: {message}")]
     Config {
         /// What is wrong with the configuration.
+        message: String,
+    },
+
+    /// The engine changed, or was busy, while a load, a secret reload or an
+    /// initialization ran. Nothing was applied, so the caller can retry.
+    #[error("engine conflict: {message}")]
+    Conflict {
+        /// What the call met, and when to retry.
         message: String,
     },
 
@@ -198,6 +207,13 @@ impl From<&PluginError> for PluginErrorRecord {
                 plugin_name: String::new(),
                 message: message.clone(),
                 code: Some("config".into()),
+                details: HashMap::new(),
+                proto_error_code: None,
+            },
+            PluginError::Conflict { message } => Self {
+                plugin_name: String::new(),
+                message: message.clone(),
+                code: Some("conflict".into()),
                 details: HashMap::new(),
                 proto_error_code: None,
             },
@@ -381,6 +397,17 @@ mod tests {
         assert!(rec.message.contains("not an HR user"), "{}", rec.message);
         assert_eq!(rec.details.get("required"), Some(&serde_json::json!("hr")));
         assert_eq!(rec.proto_error_code, Some(-32_001));
+    }
+
+    #[test]
+    fn a_conflict_has_its_own_code() {
+        let record: PluginErrorRecord = (&PluginError::Conflict {
+            message: "retry the load".to_owned(),
+        })
+            .into();
+        assert_eq!(record.plugin_name, "");
+        assert_eq!(record.code.as_deref(), Some("conflict"));
+        assert_eq!(record.message, "retry the load");
     }
 
     /// Config and unknown-hook failures are not attributable to a running

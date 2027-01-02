@@ -393,7 +393,7 @@ impl Write for CountingWriter {
 }
 
 fn parse_auth_payload(response: &HttpResponse, operation: &str) -> Result<Value, SecretError> {
-    let root: Value = serde_json::from_slice(&response.body).map_err(|_json| {
+    let root: Value = praxis_policy_core::json::from_slice(&response.body).map_err(|_json| {
         SecretError::backend(format!("Vault {operation} response was not JSON"))
     })?;
     root.get("auth")
@@ -405,7 +405,7 @@ fn parse_auth_payload(response: &HttpResponse, operation: &str) -> Result<Value,
 }
 
 fn extract_field(body: &Bytes, kv: &KvRef) -> Result<Zeroizing<String>, SecretError> {
-    let root: Value = serde_json::from_slice(body).map_err(|_json| {
+    let root: Value = praxis_policy_core::json::from_slice(body).map_err(|_json| {
         SecretError::malformed(kv_ref_display(kv), "Vault KV response was not JSON")
     })?;
     let data_value = root.pointer("/data/data").ok_or_else(|| {
@@ -442,7 +442,7 @@ fn kv_ref_display(kv: &KvRef) -> String {
 }
 
 fn vault_errors(body: &Bytes) -> Option<String> {
-    let root: Value = serde_json::from_slice(body).ok()?;
+    let root: Value = praxis_policy_core::json::from_slice(body).ok()?;
     let errors = root.get("errors")?.as_array()?;
     let joined: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
     if joined.is_empty() {

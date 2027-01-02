@@ -65,7 +65,7 @@ impl Plugin for ScriptedResolver {
 
     /// With `config.init` set, records `init <name>` in the ledger. `init:
     /// pending` never finishes, and `init: flaky` fails during an [`OUTAGE`].
-    /// `init: broken` always fails, and records nothing.
+    /// `init: broken` always fails, and records nothing. `init: slow` takes a while.
     async fn initialize(&self) -> Result<(), Box<CoreError>> {
         let Some(init) = self
             .cfg
@@ -87,6 +87,10 @@ impl Plugin for ScriptedResolver {
             .push(format!("init {}", self.cfg.name));
         match init {
             "pending" => std::future::pending().await,
+            "slow" => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok(())
+            },
             "flaky" if OUTAGE.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(Box::new(CoreError::Config {
                     message: "the scripted backend is down".to_owned(),
@@ -182,8 +186,41 @@ impl AnyHookHandler for FailingResolver {
     }
 }
 
+/// The handler for `outcome: foreign`: records that it ran, then allows with a
+/// payload of another type, which a handler registered without the typed
+/// adapter can return.
+struct ForeignResolver {
+    name: String,
+    ledger: Ledger,
+    inner: Arc<dyn AnyHookHandler>,
+}
+
+#[async_trait]
+impl AnyHookHandler for ForeignResolver {
+    async fn invoke(
+        &self,
+        _payload: &dyn PluginPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<CoreError>> {
+        self.ledger.lock().unwrap().push(self.name.clone());
+        Ok(Box::new(praxis_policy_core::executor::ErasedResultFields {
+            continue_processing: true,
+            modified_payload: Some(Box::new(praxis_policy_core::http_hook::HttpPayload)),
+            modified_extensions: None,
+            violation: None,
+            published_session: None,
+        }))
+    }
+
+    fn hook_type_name(&self) -> &'static str {
+        self.inner.hook_type_name()
+    }
+}
+
 /// Builds a [`ScriptedResolver`]. `outcome: error` serves a
-/// [`FailingResolver`], `outcome: unbound` serves no handler at all, and
+/// [`FailingResolver`], `outcome: foreign` a [`ForeignResolver`],
+/// `outcome: unbound` serves no handler at all, and
 /// `reject: true` is a config the factory refuses, which fails the load.
 struct ScriptedFactory(Ledger);
 
@@ -214,6 +251,12 @@ impl PluginFactory for ScriptedFactory {
             .and_then(serde_json::Value::as_str);
         if outcome == Some("error") {
             adapter = Arc::new(FailingResolver {
+                name: config.name.clone(),
+                ledger: Arc::clone(&self.0),
+                inner: adapter,
+            });
+        } else if outcome == Some("foreign") {
+            adapter = Arc::new(ForeignResolver {
                 name: config.name.clone(),
                 ledger: Arc::clone(&self.0),
                 inner: adapter,
@@ -249,6 +292,8 @@ fn config(entries: &str) -> String {
         ("fallback", "subject", ""),
         ("client-key", "client", ""),
         ("erring-key", "error", "    on_error: ignore\n"),
+        ("foreign-key", "foreign", ""),
+        ("shrugging-key", "foreign", "    on_error: ignore\n"),
         ("idle-key", "subject", "    mode: disabled\n"),
         ("shaping-key", "subject", "    mode: transform\n"),
         ("hookless-key", "unbound", ""),
@@ -989,6 +1034,47 @@ async fn a_same_name_error_outside_the_branch_does_not_deny_it() {
     assert_eq!(ran(&ledger), ["erring-key", "erring-key"]);
 }
 
+/// With no `fills:`, only the branch's own resolver shows that it kept to the
+/// branch. A payload of another type is dropped, so the resolver did not
+/// complete, whatever its `on_error` says.
+#[tokio::test]
+async fn a_chosen_branch_whose_resolver_returns_another_type_is_denied() {
+    for (resolver, code) in [
+        ("foreign-key", "plugin_error"),
+        ("shrugging-key", "auth.resolver_unavailable"),
+    ] {
+        let (mgr, ledger) = engine(&format!(
+            "      - first_applicable:
+          steps:
+            - id: keyed
+              when: \"exists(http.request_headers['x-api-key'])\"
+              do: [{resolver}]
+            - do: [fallback]
+"
+        ))
+        .await;
+        let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+        assert_eq!(
+            denial(&result),
+            Some(code),
+            "{resolver}: {:?}",
+            result.violation
+        );
+        assert_eq!(
+            ran(&ledger),
+            [resolver],
+            "{resolver}: no other resolver stands in"
+        );
+        assert!(
+            result
+                .modified_payload
+                .as_ref()
+                .is_none_or(|payload| payload.as_any().is::<IdentityPayload>()),
+            "{resolver}: the host reads no payload of another type"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_chosen_branch_whose_resolver_is_disabled_is_denied() {
     the_keyed_branch_is_unavailable("idle-key", "`idle-key`", &[]).await;
@@ -1036,7 +1122,7 @@ fn a_branch_resolver_with_no_identity_handler_fails_the_load() {
     let error = load_error(&keyed_or_fallback("hookless-key"));
 
     assert!(
-        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
+        error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
         "{error}"
     );
 }
@@ -1130,9 +1216,200 @@ fn a_when_resolver_with_no_identity_handler_fails_the_load() {
     let error = load_error(&keyed_when_then_fallback("hookless-key"));
 
     assert!(
-        error.contains("plugin 'hookless-key' runs in a `first_applicable:` branch or a `when:` step but serves no `identity.resolve` handler"),
+        error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
         "{error}"
     );
+}
+
+/// Left out, it would leave the route open to every request.
+#[test]
+fn a_plain_resolver_with_no_identity_handler_fails_the_load() {
+    for entries in [
+        "      - hookless-key\n",
+        "      - hookless-key\n      - fallback\n",
+        "      - { name: hookless-key, config: { tag: own } }\n",
+    ] {
+        let error = load_error(entries);
+        assert!(
+            error.contains("plugin 'hookless-key' is listed under `authentication:` but serves no `identity.resolve` handler"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_list_whose_plain_resolver_is_unregistered_denies() {
+    let when = "      - { when: \"exists(http.request_headers['x-none'])\", do: [client-key] }\n";
+    for entries in [
+        "      - header-key\n",
+        "      - header-key\n      - fallback\n",
+        "      - fallback\n      - header-key\n",
+        "      - { name: header-key, config: { tag: own } }\n",
+        &format!("      - header-key\n{when}"),
+        "      - header-key\n      - first_applicable: { steps: [client-key] }\n",
+    ] {
+        let (mgr, ledger) = engine(entries).await;
+        assert_eq!(denial(&resolve(&mgr, &[]).await), None, "{entries}");
+        ran(&ledger);
+
+        mgr.unregister("header-key")
+            .expect("the resolver was registered");
+        assert!(mgr.has_hooks_for(HOOK_IDENTITY_RESOLVE), "{entries}");
+        let result = resolve(&mgr, &[]).await;
+        assert!(result.is_denied(), "{entries}");
+        assert_eq!(
+            denial(&result),
+            Some("auth.resolver_unavailable"),
+            "{entries}"
+        );
+        assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
+    }
+}
+
+/// The executor skips a disabled resolver, which would leave the route open. So
+/// an entry that every request needs may not be disabled, and a `when:` step
+/// that is denies the requests that choose it.
+#[tokio::test]
+async fn a_disabled_resolver_that_a_request_needs_denies() {
+    for entries in [
+        "      - idle-key\n",
+        "      - idle-key\n      - fallback\n",
+        "      - fallback\n      - idle-key\n",
+        "      - { name: idle-key, config: { tag: own } }\n",
+    ] {
+        let error = load_error(entries);
+        assert!(
+            error.contains("plugin 'idle-key', which has `mode: disabled`"),
+            "every request needs it, so the list does not load: {entries}: {error}"
+        );
+    }
+
+    let (mgr, ledger) = engine(&keyed_when_then_fallback("idle-key")).await;
+    let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(
+        result
+            .violation
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("resolver `idle-key` is disabled"),
+        "{:?}",
+        result.violation
+    );
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(
+        subject(&result).as_deref(),
+        Some("fallback"),
+        "a step that does not match is skipped"
+    );
+}
+
+/// A mode or `on_error` that ignores a refusal would let the request on.
+#[tokio::test]
+async fn a_resolver_registered_again_that_cannot_refuse_denies() {
+    use praxis_policy_core::plugin::{OnError, PluginMode};
+
+    for (mode, on_error, reason) in [
+        (PluginMode::Sequential, OnError::Fail, None),
+        (PluginMode::Audit, OnError::Fail, Some("mode `audit`")),
+        (
+            PluginMode::Transform,
+            OnError::Fail,
+            Some("mode `transform`"),
+        ),
+        (
+            PluginMode::Concurrent,
+            OnError::Fail,
+            Some("mode `concurrent`"),
+        ),
+        (PluginMode::Disabled, OnError::Fail, Some("mode `disabled`")),
+        (
+            PluginMode::Sequential,
+            OnError::Ignore,
+            Some("`on_error: ignore`"),
+        ),
+    ] {
+        for entries in [
+            "      - header-key\n".to_owned(),
+            keyed_when_then_fallback("header-key"),
+            keyed_or_fallback("header-key"),
+        ] {
+            let (mgr, ledger) = engine(&entries).await;
+            let mut cfg = mgr
+                .unregister("header-key")
+                .expect("the resolver was registered")
+                .trusted_config()
+                .clone();
+            cfg.mode = mode;
+            cfg.on_error = on_error;
+            mgr.register_handler::<IdentityHook, _>(
+                Arc::new(ScriptedResolver {
+                    cfg: cfg.clone(),
+                    ledger: Arc::clone(&ledger),
+                }),
+                cfg,
+            )
+            .expect("the handler registers");
+
+            let result = resolve(&mgr, &[("x-api-key", "k")]).await;
+            assert_eq!(
+                denial(&result),
+                reason.map(|_| "auth.resolver_unavailable"),
+                "{mode} {on_error}: {entries}"
+            );
+            if let Some(reason) = reason {
+                let violation = result.violation.as_ref().unwrap();
+                assert!(violation.reason.contains(reason), "{violation:?}");
+                assert!(ran(&ledger).is_empty(), "no resolver runs: {entries}");
+            }
+        }
+    }
+}
+
+/// The second request finds the route in the cache.
+#[tokio::test]
+async fn a_resolver_turned_off_after_the_load_denies() {
+    let (mgr, ledger) = engine("      - header-key\n").await;
+    assert_eq!(denial(&resolve(&mgr, &[]).await), None);
+    ran(&ledger);
+
+    mgr.get_plugin("header-key")
+        .expect("the resolver is registered")
+        .disable();
+    let result = resolve(&mgr, &[]).await;
+    assert_eq!(denial(&result), Some("auth.resolver_unavailable"));
+    assert!(ran(&ledger).is_empty(), "no resolver runs");
+}
+
+/// The first request builds the override. Until then, the other resolver has been
+/// chosen but has not run.
+#[tokio::test]
+async fn a_resolver_turned_off_while_a_request_waits_denies() {
+    let slow = "{ name: fallback, config: { init: slow } }";
+    for turned_off in [true, false] {
+        for entries in [
+            format!("      - header-key\n      - {slow}\n"),
+            format!(
+                "      - when: \"exists(http.request_headers['x-api-key'])\"\n        \
+                 do: [header-key]\n      - {slow}\n"
+            ),
+        ] {
+            let (mgr, ledger) = engine(&entries).await;
+            let headers = [("x-api-key", "k")];
+            let (result, ()) = tokio::join!(resolve(&mgr, &headers), async {
+                assert_eq!(ran(&ledger), ["init fallback"], "the request waits");
+                if turned_off {
+                    mgr.get_plugin("header-key").expect("registered").disable();
+                }
+            });
+
+            let code = turned_off.then_some("auth.resolver_unavailable");
+            assert_eq!(denial(&result), code, "{entries}");
+        }
+    }
 }
 
 #[test]

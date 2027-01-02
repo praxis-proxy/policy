@@ -506,6 +506,9 @@ impl IdentityPayload {
     ///   the payload. Wholesale rather than merged because handlers
     ///   produce the complete set of inbound tokens for this request;
     ///   the host's pre-invoke Extensions wouldn't normally carry one.
+    ///   A payload without any keeps the tokens of `ext`, except those of a
+    ///   slot it changes: the new identity never acts on the old one's
+    ///   credential.
     /// - **`delegation`**: bound to the subject. A payload with a subject
     ///   replaces the chain, clearing it when the subject has none; without
     ///   a subject, a populated chain replaces it. Initial chain from `act`
@@ -517,6 +520,7 @@ impl IdentityPayload {
     pub fn apply_to_extensions(&self, mut ext: Extensions) -> Extensions {
         let needs_security_update =
             self.subject.is_some() || self.client.is_some() || self.caller_workload.is_some();
+        let before = ext.security.clone();
 
         if needs_security_update {
             // Clone-out the existing security extension (or default a
@@ -541,6 +545,18 @@ impl IdentityPayload {
 
         if let Some(rc) = &self.raw_credentials {
             ext.raw_credentials = Some(Arc::new(rc.clone()));
+        } else if let Some(tokens) = ext.raw_credentials.as_mut() {
+            let stale = left_behind(
+                &Slots::of(before.as_deref(), Some(tokens)),
+                &Slots::of(ext.security.as_deref(), Some(tokens)),
+                &HashSet::new(),
+            );
+            if !stale.is_empty() {
+                let tokens = Arc::make_mut(tokens);
+                for role in &stale {
+                    tokens.inbound_tokens.remove(role);
+                }
+            }
         }
 
         // A new subject brings its own chain or none: an earlier chain would
@@ -563,6 +579,21 @@ struct Slots<'a> {
     client: Option<&'a ClientExtension>,
     caller_workload: Option<&'a WorkloadIdentity>,
     tokens: Option<&'a RawCredentialsExtension>,
+}
+
+impl<'a> Slots<'a> {
+    /// The slots of a request's extensions.
+    fn of(
+        security: Option<&'a SecurityExtension>,
+        tokens: Option<&'a RawCredentialsExtension>,
+    ) -> Self {
+        Self {
+            subject: security.and_then(|s| s.subject.as_ref()),
+            client: security.and_then(|s| s.client.as_ref()),
+            caller_workload: security.and_then(|s| s.caller_workload.as_ref()),
+            tokens,
+        }
+    }
 }
 
 /// The roles whose token a resolver left behind going from `before` to
@@ -838,6 +869,27 @@ mod tests {
             published.delegation.is_none(),
             "alice's chain must not describe bob"
         );
+    }
+
+    #[test]
+    fn publishing_another_subject_drops_the_earlier_ones_token() {
+        let earlier =
+            authenticated("alice", "alice-jwt").apply_to_extensions(Extensions::default());
+        let user_token = |ext: &Extensions| {
+            token(ext.raw_credentials.as_deref(), &TokenRole::User).map(str::to_owned)
+        };
+        assert_eq!(user_token(&earlier).as_deref(), Some("alice-jwt"));
+
+        for (id, kept) in [("bob", None), ("alice", Some("alice-jwt"))] {
+            let mut without_token = IdentityPayload::new("key", TokenSource::Bearer);
+            without_token.subject = Some(subject(id));
+
+            let published = without_token.apply_to_extensions(earlier.clone());
+
+            assert_eq!(user_token(&published).as_deref(), kept, "{id}");
+        }
+        let with_token = authenticated("bob", "bob-jwt").apply_to_extensions(earlier);
+        assert_eq!(user_token(&with_token).as_deref(), Some("bob-jwt"));
     }
 
     #[test]

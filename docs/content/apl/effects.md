@@ -91,6 +91,11 @@ because a discarded branch would silently lose those effects. Use `sequential`
 (the default for a `pre_invocation:` list) whenever one effect depends
 on another.
 
+A plugin in `sequential` or `transform` mode may change the request, and
+`parallel` would drop the change, so naming one there fails the load. Give the
+plugin mode `audit`, `concurrent` or `fire_and_forget`, or use `sequential`.
+This holds in a route, in a group it joins, and in `global`.
+
 ## Phases recap
 
 Effects run within the four route phases: `args`,

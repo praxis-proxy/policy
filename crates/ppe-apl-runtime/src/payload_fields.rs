@@ -5,14 +5,21 @@
 // runtime instead of adding an APL dependency to the leaf core crate.
 
 use praxis_policy_core::cmf::MessagePayload;
+use praxis_policy_core::cmf::part_identity::{
+    EnvelopeError, EnvelopeReplaced, ReplacedPart, ResultIdentity,
+};
 use praxis_policy_core::hooks::payload::PluginPayload;
 use praxis_policy_core::http_hook::HttpPayload;
 
 use praxis_policy_apl_core::step::{DispatchPhase, FieldLocation, FieldParent};
 
-use crate::message_projection::{EnvelopeReplaced, Projection, ResultIdentity};
+use crate::message_projection::{Projection, shape_changed};
 
 /// Reads one pipeline field off a hook payload.
+///
+/// After a plugin has changed a payload other than [`MessagePayload`], PPE does not
+/// read its fields again as a whole. A later field rule then starts from the values
+/// that the earlier rules left.
 ///
 /// # Examples
 ///
@@ -125,8 +132,8 @@ impl PayloadFields for MessagePayload {
 /// HTTP exchanges expose attributes through extensions rather than payload fields.
 impl PayloadFields for HttpPayload {}
 
-/// Identify the reference, resource and prompt selected before plugins run.
-pub(crate) fn payload_identities<P: PayloadFields>(payload: &P) -> [ResultIdentity; 5] {
+/// Identify the parts selected before plugins run.
+pub(crate) fn payload_identities<P: PayloadFields>(payload: &P) -> [ResultIdentity; 7] {
     payload
         .as_any()
         .downcast_ref::<MessagePayload>()
@@ -138,10 +145,59 @@ pub(crate) fn payload_identities<P: PayloadFields>(payload: &P) -> [ResultIdenti
                     ResultIdentity::from_resource_message(&message.message),
                     ResultIdentity::from_prompt_message(&message.message),
                     ResultIdentity::from_prompt_request_message(&message.message),
+                    ResultIdentity::from_tool_call_message(&message.message),
+                    ResultIdentity::from_tool_result_message(&message.message),
                     ResultIdentity::default(),
                 ]
             },
         )
+}
+
+/// The part that the rules of `phase` read from now on, if a plugin added it to a
+/// message that had none of its kind. The error beside it is for a caller that
+/// cannot change over to it.
+///
+/// # Errors
+///
+/// An added part that may not take the place of the one the rules read, because
+/// it names another.
+pub(crate) fn added_part<P: PayloadFields>(
+    payload: &P,
+    phase: DispatchPhase,
+    projection: Projection,
+    identity: &ResultIdentity,
+) -> Option<Result<(ResultIdentity, EnvelopeReplaced), EnvelopeReplaced>> {
+    let message = &payload.as_any().downcast_ref::<MessagePayload>()?.message;
+    let (now, preferred) = match (phase, projection) {
+        (DispatchPhase::Pre, Projection::Resource) => (
+            ResultIdentity::from_reference_message(message),
+            ReplacedPart::ResourceRef,
+        ),
+        (DispatchPhase::Pre, Projection::Prompt) => (
+            ResultIdentity::from_prompt_request_message(message),
+            ReplacedPart::PromptRequest,
+        ),
+        (DispatchPhase::Pre, Projection::Tool) => (
+            ResultIdentity::from_tool_call_message(message),
+            ReplacedPart::ToolCall,
+        ),
+        (DispatchPhase::Post, Projection::Resource) => (
+            ResultIdentity::from_resource_message(message),
+            ReplacedPart::Resource,
+        ),
+        (DispatchPhase::Post, Projection::Prompt) => (
+            ResultIdentity::from_prompt_message(message),
+            ReplacedPart::PromptResult,
+        ),
+        (DispatchPhase::Post, Projection::Tool) => (
+            ResultIdentity::from_tool_result_message(message),
+            ReplacedPart::ToolResult,
+        ),
+    };
+    Some(identity.gives_way_to(&now, preferred)?.map(|part| {
+        let error = EnvelopeError::Added;
+        (now, EnvelopeReplaced { part, error })
+    }))
 }
 
 /// Return the field associated with the route's selected part and expanded path.
@@ -159,6 +215,8 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
     identity: &ResultIdentity,
     location: Option<FieldLocation<'_>>,
 ) -> Result<Option<serde_json::Value>, EnvelopeReplaced> {
+    use praxis_policy_core::cmf::ContentPart;
+
     let path = location.map(|location| location.path);
     if let Some(message) = payload.as_any().downcast_ref::<MessagePayload>() {
         let segments;
@@ -172,20 +230,15 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
             let parents =
                 message_field_parents(&message.message, phase, projection, identity, path)?;
             if parents.as_slice() != location.parents {
-                return Err(EnvelopeReplaced::shape_changed(
-                    projection,
-                    phase == DispatchPhase::Pre,
-                ));
+                return Err(shape_changed(projection, phase == DispatchPhase::Pre));
             }
         }
         if phase == DispatchPhase::Pre && projection == Projection::Prompt {
             return Ok(match identity.part(&message.message)? {
-                Some(praxis_policy_core::cmf::ContentPart::PromptRequest { content }) => {
+                Some(ContentPart::PromptRequest { content }) => {
                     argument_field(&content.arguments, path)
                 },
-                Some(praxis_policy_core::cmf::ContentPart::ToolCall { content }) => {
-                    argument_field(&content.arguments, path)
-                },
+                Some(ContentPart::ToolCall { content }) => argument_field(&content.arguments, path),
                 _ => Some(serde_json::Value::String(
                     message.message.get_text_content(),
                 )),
@@ -203,7 +256,7 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
         }
         if phase == DispatchPhase::Post && projection == Projection::Prompt {
             return Ok(match identity.part(&message.message)? {
-                Some(praxis_policy_core::cmf::ContentPart::PromptResult { content }) => {
+                Some(ContentPart::PromptResult { content }) => {
                     path.first().filter(|_| path.len() == 1).and_then(|field| {
                         crate::message_projection::prompt_result_field(content, field)
                     })
@@ -212,6 +265,32 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
                     message.message.get_text_content(),
                 )),
             });
+        }
+        if projection == Projection::Tool {
+            match identity.part(&message.message)? {
+                Some(ContentPart::ToolCall { content }) => {
+                    return Ok(argument_field(&content.arguments, path));
+                },
+                Some(ContentPart::PromptRequest { content }) => {
+                    return Ok(argument_field(&content.arguments, path));
+                },
+                Some(ContentPart::ToolResult { content }) => {
+                    let value = &content.content;
+                    // A caller without a location reads a list as a whole.
+                    let has_fields = value.is_object() || (value.is_array() && location.is_some());
+                    return Ok(if has_fields {
+                        crate::message_projection::value_at(value, path).cloned()
+                    } else {
+                        Some(value.clone())
+                    });
+                },
+                _ if identity.is_text() => {
+                    return Ok(Some(serde_json::Value::String(
+                        message.message.get_text_content(),
+                    )));
+                },
+                _ => {},
+            }
         }
         let projected = match (phase, projection) {
             (DispatchPhase::Pre, Projection::Resource) => {
@@ -236,6 +315,31 @@ pub(crate) fn field_value_for_identity<P: PayloadFields>(
     } else {
         payload.field_value_with_projection(field, phase, projection)
     })
+}
+
+/// The value whose fields the rules of `phase` read, or `None` for a payload
+/// without a message.
+///
+/// # Errors
+///
+/// Refuses a removed or ambiguous structured target.
+pub(crate) fn fields_for_identity<P: PayloadFields>(
+    payload: &P,
+    phase: DispatchPhase,
+    projection: Projection,
+    identity: &ResultIdentity,
+) -> Result<Option<serde_json::Value>, EnvelopeReplaced> {
+    use crate::message_projection::{extract_args_by_identity, extract_result_by_identity};
+
+    let Some(payload) = payload.as_any().downcast_ref::<MessagePayload>() else {
+        return Ok(None);
+    };
+    let message = &payload.message;
+    match phase {
+        DispatchPhase::Pre => extract_args_by_identity(message, projection, identity),
+        DispatchPhase::Post => extract_result_by_identity(message, projection, identity),
+    }
+    .map(Some)
 }
 
 fn message_field_parents(
@@ -314,9 +418,14 @@ fn message_field_parents(
             Some(ContentPart::ToolCall { content }) => map_parents(&content.arguments, path),
             _ => path.is_empty().then(Vec::new),
         },
-        (DispatchPhase::Pre, _) => arguments_for_projection(message, projection)
-            .and_then(|map| map_parents(map, path))
-            .or_else(|| path.is_empty().then(Vec::new)),
+        (DispatchPhase::Pre, Projection::Tool) => match identity.part(message)? {
+            Some(ContentPart::ToolCall { content }) => map_parents(&content.arguments, path),
+            Some(ContentPart::PromptRequest { content }) => map_parents(&content.arguments, path),
+            _ if identity.is_text() => path.is_empty().then(Vec::new),
+            _ => arguments_for_projection(message, projection)
+                .and_then(|map| map_parents(map, path))
+                .or_else(|| path.is_empty().then(Vec::new)),
+        },
         (DispatchPhase::Post, Projection::Resource) => match identity.resource(message)? {
             Some(resource) => resource_parents(resource, path),
             None => path.is_empty().then(Vec::new),
@@ -325,17 +434,21 @@ fn message_field_parents(
             Some(ContentPart::PromptResult { .. }) => fixed_parents(path),
             _ => path.is_empty().then(Vec::new),
         },
-        (DispatchPhase::Post, Projection::Tool) => message
-            .content
-            .iter()
-            .find_map(|part| match part {
-                ContentPart::ToolResult { content } => Some(&content.content),
-                _ => None,
-            })
-            .and_then(|value| field_parents(value, path))
-            .or_else(|| path.is_empty().then(Vec::new)),
+        (DispatchPhase::Post, Projection::Tool) => match identity.part(message)? {
+            Some(ContentPart::ToolResult { content }) => field_parents(&content.content, path),
+            _ if identity.is_text() => None,
+            _ => message
+                .content
+                .iter()
+                .find_map(|part| match part {
+                    ContentPart::ToolResult { content } => Some(&content.content),
+                    _ => None,
+                })
+                .and_then(|value| field_parents(value, path)),
+        }
+        .or_else(|| path.is_empty().then(Vec::new)),
     };
-    parents.ok_or_else(|| EnvelopeReplaced::shape_changed(projection, phase == DispatchPhase::Pre))
+    parents.ok_or_else(|| shape_changed(projection, phase == DispatchPhase::Pre))
 }
 
 fn argument_field(

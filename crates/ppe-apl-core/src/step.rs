@@ -751,6 +751,19 @@ pub enum DispatchPhase {
     Post,
 }
 
+/// What to do about a part that a plugin added to the message, and that the next
+/// field rule would read if it had been there from the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedPart {
+    /// No rule is about to run, so keep to the part that the rules have read.
+    Later,
+    /// Read the added part from now on.
+    Read,
+    /// Deny, since a rule has hidden a value in the part that the rules have read,
+    /// and plugins could still write that value there.
+    Refuse,
+}
+
 /// Context for one plugin invocation: tells the invoker the *intent* of
 /// the call so it can dispatch to the right PPE hook contract.
 ///
@@ -810,6 +823,17 @@ pub enum FieldParent {
     Object,
 }
 
+/// What stands in a field after plugins have run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldAfterPlugins {
+    /// No plugin has changed the message, or the invoker cannot tell.
+    Unknown,
+    /// The field is gone.
+    Removed,
+    /// The field holds this value.
+    Holds(serde_json::Value),
+}
+
 /// The concrete location of one field-stage invocation.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldLocation<'a> {
@@ -851,7 +875,9 @@ pub trait PluginInvoker: Send + Sync {
     /// Record a successful policy write, including one that leaves the value
     /// equal to its input. Hosts use this to reconcile independent plugin edits.
     /// `value` is the replacement; `None` records an omission. `parents`
-    /// describes the containers before the write.
+    /// describes the containers before the write. The default does nothing, so
+    /// an invoker that wraps another one has to forward the call, or the inner
+    /// one does not learn what the policy wrote.
     async fn record_field_write(
         &self,
         _path: &[String],
@@ -860,6 +886,37 @@ pub trait PluginInvoker: Send + Sync {
         _parents: &[FieldParent],
     ) {
     }
+
+    /// Take the value whose fields the rules of `phase` read, if a plugin has
+    /// changed the message since the last call. The policy's edits are not in it,
+    /// and the invoker forgets those recorded so far: the caller records again
+    /// the ones that it keeps.
+    ///
+    /// `added` says whether the fields may come from a part that a plugin added.
+    ///
+    /// `Ok(None)` means that no plugin has changed the message, and so the rules
+    /// keep the values that they have. An invoker that wraps another one has to
+    /// forward the call. Without it, a value that a plugin writes over a hidden one
+    /// could leave.
+    ///
+    /// # Errors
+    ///
+    /// The denial, if the part that holds the fields is gone or ambiguous, or if
+    /// a recorded edit no longer fits, or if a rule needs an added part that it
+    /// cannot read.
+    async fn take_plugin_edits(
+        &self,
+        phase: DispatchPhase,
+        added: AddedPart,
+    ) -> Result<Option<serde_json::Value>, Decision>;
+
+    /// What plugins have left at `location`, without the policy's edits. An
+    /// invoker that wraps another one has to forward the call.
+    async fn field_after_plugins(
+        &self,
+        phase: DispatchPhase,
+        location: FieldLocation<'_>,
+    ) -> FieldAfterPlugins;
 
     /// Acquire one named metadata record and return its APL projection.
     async fn fetch_metadata(
@@ -1423,6 +1480,18 @@ impl PdpDecision {
         Self::not_evaluated(
             "PDP step denied: too many evaluations in progress",
             crate::route::EVALUATION_CAPACITY_EXCEEDED_CODE,
+        )
+    }
+
+    /// Deny for a PDP step on a request that gives an attribute more than one
+    /// value, with
+    /// [`AMBIGUOUS_ATTRIBUTE_CODE`](crate::route::AMBIGUOUS_ATTRIBUTE_CODE). The
+    /// reason does not name the attribute, whose name the client may have chosen.
+    pub(crate) fn ambiguous_attribute() -> Self {
+        Self::not_evaluated(
+            "PDP step denied: an attribute, such as a header sent under two spellings, has \
+             more than one value",
+            crate::route::AMBIGUOUS_ATTRIBUTE_CODE,
         )
     }
 

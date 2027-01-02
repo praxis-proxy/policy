@@ -103,7 +103,8 @@ fn hash_bag(hasher: &mut impl HashSink, bag: &AttributeBag) -> Result<(), Crypto
         hash_bytes(hasher, key.as_bytes())?;
         hash_attr(hasher, value)?;
     }
-    Ok(())
+    // `resolve_key` and `is_rounded_list` answer by more than the values.
+    hash_json(hasher, &bag.notes())
 }
 
 fn hash_attr(hasher: &mut impl HashSink, value: &AttributeValue) -> Result<(), CryptoError> {
@@ -354,6 +355,66 @@ mod tests {
             CacheKey::for_call(&call, &left),
             CacheKey::for_call(&call, &right)
         );
+    }
+
+    #[test]
+    fn what_a_bag_notes_beside_its_values_changes_the_digest() {
+        let call = PdpCall {
+            dialect: PdpDialect::Cel,
+            args: serde_yaml::Value::Null,
+        };
+        let key = |change: &dyn Fn(&mut AttributeBag)| {
+            let mut bag = AttributeBag::new();
+            bag.set("data.a.b", "x");
+            bag.set("data.ids", HashSet::from(["1".to_owned(), "2".to_owned()]));
+            change(&mut bag);
+            CacheKey::for_call(&call, &bag)
+        };
+        let names = |names: serde_json::Value| {
+            move |bag: &mut AttributeBag| bag.note_names("data", names.as_object().unwrap())
+        };
+        assert_distinct(&[
+            key(&|_| {}),
+            key(&|bag| {
+                let ids = HashSet::from(["1".to_owned(), "2".to_owned()]);
+                bag.set_rounded_list("data.ids", ids);
+            }),
+            key(&|bag| bag.set_ambiguous("http.request_headers.x-env")),
+            key(&names(
+                serde_json::json!({ "a": { "b": "x" }, "ids": [1, 2] }),
+            )),
+            key(&names(serde_json::json!({ "a.b": "x", "ids": [1, 2] }))),
+        ]);
+
+        let ambiguous =
+            |keys: [&str; 3]| key(&|bag| keys.into_iter().for_each(|key| bag.set_ambiguous(key)));
+        assert_eq!(ambiguous(["a", "b", "c"]), ambiguous(["c", "a", "b"]));
+    }
+
+    /// Claims are a `HashMap`, and each one has an order of its own.
+    #[test]
+    fn equal_claims_with_dotted_names_give_one_digest() {
+        let call = PdpCall {
+            dialect: PdpDialect::Cel,
+            args: serde_yaml::Value::Null,
+        };
+        let key = || {
+            let claims: std::collections::HashMap<String, serde_json::Value> = [
+                "https://app.example/roles",
+                "https://app.example/team",
+                "email",
+                "locale",
+                "name",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), serde_json::json!({ "b": 1, "a": 2 })))
+            .collect();
+            let mut bag = AttributeBag::new();
+            bag.note_names("claim", &claims);
+            format!("{:?}", CacheKey::for_call(&call, &bag))
+        };
+        let keys: HashSet<_> = std::iter::repeat_with(key).take(20).collect();
+        assert_eq!(keys.len(), 1);
     }
 
     #[test]

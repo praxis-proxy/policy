@@ -380,10 +380,11 @@ async fn the_connect_timeout_reaches_the_request() {
     );
 }
 
-/// A field name that is empty addresses nothing, so it fails at load rather
-/// than making every answer unreadable.
+/// A field name that is empty addresses nothing, and one field cannot be both
+/// the verdict and the expiry, so either fails at load rather than making every
+/// answer unreadable.
 #[test]
-fn an_empty_field_name_fails_at_config_load() {
+fn an_unusable_field_name_fails_at_config_load() {
     for (block, expected) in [
         (
             format!("url: {URL}\nkey_field: \"\""),
@@ -393,9 +394,17 @@ fn an_empty_field_name_fails_at_config_load() {
             format!("url: {URL}\nvalid_field: \"  \""),
             "`valid_field` is empty",
         ),
+        (
+            format!("url: {URL}\nexpires_at_field: \"\""),
+            "`expires_at_field` is empty",
+        ),
+        (
+            format!("url: {URL}\nexpires_at_field: valid"),
+            "`valid_field` and `expires_at_field` name the same field",
+        ),
     ] {
         let config: HttpDirectoryConfig = serde_yaml::from_str(&block).expect("the block parses");
-        let error = HttpDirectory::new(config).expect_err("an empty field name must not build");
+        let error = HttpDirectory::new(config).expect_err("the field name must not build");
         assert!(error.contains(expected), "got: {error}");
     }
 }

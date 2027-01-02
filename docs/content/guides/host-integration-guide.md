@@ -10,10 +10,13 @@ Resource and prompt response inspection requires the adapter work in
 
 [praxis#1583]: https://github.com/praxis-proxy/praxis/pull/1583
 
-If configuration loading fails, stop using that engine. `load_config_yaml`
-does not roll back partial loads. Hosts that must retain the current policy
-on failure should build and validate a replacement engine before switching
-traffic to it.
+`load_config_yaml` replaces the policy in one step. Requests meet the current
+policy until the new one is complete, and a load that fails leaves the current
+policy in place. An engine whose first load fails has no policy, so do not send
+it traffic. Do not change the engine from another thread during a load, for
+example with a plugin registration, `initialize`, `reload_secrets` or
+`set_effect_log`: the load then fails with `PluginError::Conflict`. That error
+means that nothing was applied and that the call can be retried.
 
 ## Message inputs
 
@@ -45,6 +48,20 @@ paths. See [payload projection] for the tool and prompt argument contract.
 
 [payload projection]: ../concepts/cmf-extensions.md#payloads-that-are-not-slots
 
+PPE's message types read a JSON object whose only key is
+`$serde_json::private::RawValue` as an ordinary object, even in a build where
+a crate turns on the `raw_value` feature of `serde_json`; a host that parses a
+body into `serde_json::Value` itself before it fills a `ContentPart` should do
+so with `praxis_policy_core::json::from_slice`, or deserialize the PPE type
+directly.
+
+`HttpExtension` holds one value for each header name. PPE denies a rule that reads a
+header sent under two spellings, such as `X-Env` and `x-env`. It cannot see that a
+request repeated one name, which is what a host gets from a header map that lowercases
+names. Refuse such a request if your policies read the header. Joining the values with
+a comma is right for headers that hold a list, but a rule such as
+`http.request_headers['x-env'] == "dev"` does not match `prod, dev`.
+
 ## Wire names and catalog names
 
 `ContentPart` carries the wire view: `ToolCall.name` comes from
@@ -67,6 +84,28 @@ accordingly. PPE performs no alias resolution.
 `ToolCall.namespace` is the agent-facing namespace, if one exists, such as
 `hr` in `hr__get_salary`. The upstream namespace belongs in
 `ToolMetadata.namespace`.
+
+## Tool calls and results
+
+Only the first `ToolCall` is projected as `args.*`, and only the first
+`ToolResult` as `result.*`. Evaluate each one in its own message if field
+rules must cover them all.
+
+A field edit goes to the call or result that the rule read, which PPE finds
+again by its `tool_call_id` and name. Give each one its own ID. If a plugin
+edited the message and that part is gone, or another one has the same ID and
+name, PPE denies the request. The code is `policy.envelope_replaced`, or the
+rule's own code if a plugin stage of the rule made the edit. A plugin that
+renames the tool counts as removing the part.
+
+PPE checks this without a field rule too, under both dispatch modes. At the
+hooks of a tool, prompt or resource it denies with `policy.envelope_replaced`
+when plugins leave a message whose first call, prompt request or resource
+reference, or first result, is gone, of another kind, renamed or re-addressed,
+or copied. Plugins may change arguments and content, reorder parts and add
+others. The hooks of a model are not checked. A tool call that a plugin puts in
+the place of a prompt request on the hook of a tool, or the reverse, must have
+its ID and name, and the tool's namespace must be the prompt's server.
 
 ## Resource responses
 
@@ -134,17 +173,20 @@ load and write-back preserves their original values:
 | `resource:` | `result` | `uri`, `resource_type`, `icons` |
 | `prompt:` | `result` | `prompt_name`, `is_error` |
 
+A rule that omits all fields, such as `"**": "redact | omit"`, is refused at
+load on these routes, since it would leave the read-only ones.
+
 The URI identifies the fetch that was authorized. Redirecting a fetch after
 the route and PDP have decided requires separate routing and authorization.
 
 Array fields use indexes. Plugins must retain element order when editing
 array leaves. A write is refused if its parent structure or array length no
 longer matches the recorded state. These checks do not detect same-length
-reordering. Use one chain, such as `run(plugin) | omit`,
-when a plugin must inspect an element before removal. Use ordered `do:` steps
-for operations that depend on earlier edits; field maps define no execution
-order. A later field plugin addressing that array is refused while its
-payload still has the old indexes.
+reordering, after which a value that an earlier rule had hidden can leave in plain text
+at its new position. Use one chain, such as `run(plugin) | omit`,
+when a plugin must inspect an element before removal. The rules of a block run
+in the order that they are written. A later field plugin addressing that array
+is refused while its payload still has the old indexes.
 
 A bare `**` redaction replaces a whole envelope with a string. On
 `ResourceRef`, `Resource`, `PromptResult`, `ToolCall` or `PromptRequest`,

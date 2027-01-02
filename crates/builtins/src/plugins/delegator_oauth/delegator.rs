@@ -533,7 +533,7 @@ fn names_bound_key(token: &str) -> bool {
                 .decode(payload)
                 .ok()
         })
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|bytes| praxis_policy_core::json::from_slice(&bytes).ok())
         .is_some_and(|claims| claims.pointer("/cnf/jkt").is_some())
 }
 
@@ -1060,7 +1060,7 @@ fn jwt_payload_omits_act(access_token: &str) -> bool {
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
         return false;
     };
-    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(claims) = praxis_policy_core::json::from_slice(&bytes) else {
         return false;
     };
     // Treat both a missing `act` and an explicit `"act": null` as absent —
@@ -1083,7 +1083,7 @@ fn jwt_claims(token: &str) -> Option<serde_json::Value> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let claims: serde_json::Value = praxis_policy_core::json::from_slice(&bytes).ok()?;
     claims.is_object().then_some(claims)
 }
 

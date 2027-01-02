@@ -118,6 +118,13 @@ lowercases header names whatever case the request sent, so a header name under
 `http.request_headers` or `http.response_headers` must be written in lowercase.
 `['X-Api-Key']` is a parse error.
 
+A host may pass on a header that the request sent under two spellings, such as
+`X-Env` and `x-env`. A predicate that reads it, `exists(...)` included, has no
+answer, and the phase denies unless another part of the condition settles it. For
+`Authorization` that includes `http.authorization.scheme` and
+`http.authorization.credentials`. A step or a condition that asks a [decision
+point](pdp.md) denies whenever the request carries such a header.
+
 A segment after the first may start with one `$`. These name reserved
 framework leaves, such as the provenance of acquired metadata:
 `metadata.account.$outcome`. A path cannot start with `$`, and `$` cannot
@@ -176,14 +183,30 @@ Precedence, from loosest to tightest:
 | 4 | `!` |
 | 5 | comparisons, `contains`, `starts_with`, `in`, `not in` |
 
-A bare path is true when its value is truthy. `exists(path)` is true when the
-key is present, regardless of its value. A JSON `null` or object under
-`args` or `result` counts as present.
+A bare path is for a Boolean. It is true for `true`, and false for `false` and for
+an absent attribute. Any other value, such as `"true"`, `1` or `null` in `args`, has no
+answer, and the phase denies unless another part of the condition settles it. In a
+token claim, `custom` or `data`, an object, `null` and a list that holds an object
+count as absent.
+`exists(path)` is true when the key is present, regardless of its value. A JSON
+`null` or object under `args` or `result` counts as present.
 
 A member name of `args` or `result` may contain `.`: `{"payment.amount": 5}`
 is read as `args.payment.amount`. When two fields flatten to the same key, as
 in `{"payment": {"amount": 1}, "payment.amount": 5}`, the route denies the call
-with `args.ambiguous_key`, or the response with `result.ambiguous_key`.
+with `args.ambiguous_key`, or the response with `result.ambiguous_key`. The same
+happens when a dotted name reaches beneath a list that holds objects or lists, as in
+`{"o": [{"id": "a"}], "o.id": "b"}`, because a rule on `args.o.id` would not see the
+`id` in the list.
+
+Each key repeats the names of all objects around its field, so many fields deep inside
+objects with long names make many long keys. If all keys of `args` together take more
+than 16 MiB, the route denies the call with `args.keys_too_long`. For `result`, it denies
+the response with `result.keys_too_long`. The limit covers `args` and `result` only, not
+`data`, token claims, `custom`, fetched metadata, MCP annotations or framework
+metadata. A field rule also reaches
+fields inside lists. A rule that finds more than 100,000 fields denies, and so does one
+whose paths would bring those of all rules of the call or response to more than 64 MiB.
 
 A field rule under `args:` or `result:`, and a field op in a `do:` body,
 resolve their path through nested objects, so `user.ssn` does not find
@@ -221,8 +244,7 @@ http.authorization.scheme == 'bearer' & http.authorization.credentials starts_wi
 `==` and `!=` are typed. An argument keeps its JSON type, and `==` is false
 between values of different types: a string equals only a string, a Boolean
 only a Boolean, and a number only a number. An integer and a float compare by
-exact value, so `args.n == 1` holds for `1.0`, but an integer past 2^53 does
-not equal the float it would round to. Nothing else is coerced, so
+value, so `args.n == 1` holds for `1.0`. Nothing else is coerced, so
 `args.amount == 0` is false for the string `"0"`, `args.amount == "0"` is false
 for the number `0`, and `args.flag == true` is false for the string `"true"`.
 
@@ -235,6 +257,51 @@ either side is parsed as a number, because tool arguments often arrive as
 strings, so `args.amount > 10000` holds for `"25000"`. A value that is not a
 finite number, such as a Boolean, a non-numeric string or `"NaN"`, cannot be
 ordered, and the phase denies. An absent attribute makes the comparison false.
+
+A number that is not a 64-bit integer is compared as a 64-bit float, which cannot
+tell every whole number from 2^53 on from its neighbors. The phase denies when that
+could change the answer, so `args.amount > 9007199254740992` denies for the
+string `"9007199254740993.0"`. That also holds for `==` and `!=` when two
+numbers may be the same but for rounding, so `args.id == 9007199254740993` denies for
+`9007199254740993.0`. JSON numbers with a
+decimal point or an exponent are rounded before PPE sees them.
+
+`<`, `<=`, `>` and `>=` deny in more cases. If one side is text or has a decimal point
+or an exponent, a 64-bit integer beyond 2^53 on either side denies, even if the answer
+is clear. So `args.amount > 10000` denies for the string `"9007199254740993"`, but not
+for the number.
+
+`contains` searches a list of plain values. Numbers and Booleans in it are
+compared as text, so `args.ids contains "5"` and `args.ids contains 5` both hold for
+`[5]`, and for `[5.0]`. A policy that looks for a fraction, or for a number of 2^53 or
+more, or -2^53 or less, that is written with a decimal point or an exponent, does not
+load. In the `scope:` of an approval step it does load, and the approved call is denied.
+Text in a list is compared as it is written, so `5` does not find `"05"` or
+`"5.0"`, although `args.id >= 5` reads both as numbers. In `args`, `result`
+and fetched `metadata`, a list that holds an object or another list cannot be
+searched, and neither can an object or `null`. The phase denies then, so a caller
+cannot get past `args.tags contains "secret": deny` by sending `["secret", {}]`. In
+`metadata`, that goes for every list that holds something other than strings.
+Elsewhere, such as in token claims, `custom` and `data`, such a value counts as
+absent. `contains` is false for an absent attribute, and for a string, which is not
+a list.
+
+A list in `args` or `result` cannot be searched either when it holds a number of
+2^53 or more, or -2^53 or less, that is written with a decimal point or an exponent,
+such as `9007199254740993.0` or `1e19`, or a whole number too large for 64 bits. PPE
+sees such a number rounded, so it cannot tell which number was sent.
+
+`in` and `not in` read a list the same way, so the phase also denies when
+`args.names` is `["alice", {}]` in `subject.id in args.names: deny`. The value on
+the left is compared as text too, so `args.id in args.ids` holds for `5`, `5.0` and
+`"5"` when the list is `[5]`. If the attribute on the right is a list, the phase denies
+when that value is anything else, such as a list, an object, `null`, a fraction, or a
+number too large to compare exactly. If it is a single value rather than a list, `in`
+is false and `not in` is true.
+When either attribute is absent, `in` is false and `not in` is true.
+
+So for the text `"5"`, `args.id == 5` is false, while `args.id >= 5` holds, and so
+does `args.id in args.ids` when the list is `[5]`.
 
 The asymmetry matters in an equality-shaped deny rule. An upstream that parses
 `"0"` as 0 still receives the call:
@@ -259,6 +326,12 @@ authorization:
 
 Or write the rule as an allow-list, `require(args.account_id == 7)` or
 `args.account_id != 7: deny`, which fails closed on a value of another type.
+
+Prefer an allow-list wherever the caller chooses the value. A deny rule stops only
+what it names, and the caller can often send the same thing in another form: `"5"` for
+`5`, `"Admin"` for `"admin"`, or `[{"id": 5}]` where the rule reads `args.order.id`.
+The field is absent there, so `args.order.id == 5: deny` does not fire, and
+`require(args.order.id == 7)` denies.
 
 ### Authentication conditions
 
@@ -387,7 +460,9 @@ The following steps use YAML maps:
 
 The set of map-bodied step keys is closed. A map body is required for delegation,
 restriction, and PDP calls. A sequence body under a predicate key is the
-multi-effect rule shorthand rather than a step map.
+multi-effect rule shorthand rather than a step map. `do:` without `when:`, and
+`when:` without `do:`, are refused. To run steps on every request, list them
+directly or under `sequential:`.
 
 ### PDP calls
 
@@ -485,6 +560,27 @@ Stages execute from left to right:
 | Effects | `taint(label, scope)` |
 | Scans | `pii.redact`, `pii.detect`, `injection.scan` |
 | Plugin dispatch | `run(name)` |
+
+A plugin reads the message without the edits of the policy. If it writes a new
+value, the `mask`, `redact`, `hash` and `pii.redact` stages before it are applied
+to that value too, and so is what earlier rules hid or omitted. If a plugin is to
+choose the final value, leave those stages out. If it removes the field, the field
+stays removed and the later stages do not run. A check before the plugin is for
+what the plugin reads, and does not look at what it writes.
+
+The rules of an `args:` or `result:` block run in the order that they are written.
+Those of outer layers, such as `global`, run first. A rule that replaces an inherited
+one runs at its own place, not at the place of the other.
+
+A field rule reads the fields as the plugins before it left them, also those that
+a plugin wrote while it ran for another field or another item of a list. What a
+rule hid is hidden again in what plugins write later, also by a `run(plugin)` step
+after the last rule. What a rule checked must pass its checks again if a later
+plugin changes it: those after the last plugin of the rule, or all of them if it
+runs none. Each check sees the value as the rules before it left it, and the
+stages before it in its rule, as when the rule ran, and it denies with the same
+code and reason. A field that a plugin adds where the rule had found none is not
+hidden or checked. Conditions keep reading the request as it came.
 
 An empty stage is invalid, including one created by a leading, trailing, or
 doubled `|`.

@@ -36,6 +36,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use praxis_policy_core::host::{HostServices, HttpRequestError};
 use praxis_policy_core::http::HttpRequest;
 use praxis_policy_core::http_retry::RetryPolicy;
@@ -72,6 +73,10 @@ fn default_valid_field() -> String {
     "valid".to_owned()
 }
 
+fn default_expires_at_field() -> String {
+    "expires_at".to_owned()
+}
+
 fn default_timeout_secs() -> u64 {
     5
 }
@@ -98,6 +103,13 @@ pub struct HttpDirectoryConfig {
     #[serde(default = "default_valid_field")]
     pub valid_field: String,
 
+    /// The response field carrying an RFC 3339 expiry, when the directory
+    /// sends one.
+    ///
+    /// Not read under `expiry: directory`, which leaves the field to the map.
+    #[serde(default = "default_expires_at_field")]
+    pub expires_at_field: String,
+
     /// Overall deadline for the call, covering connect and I/O.
     ///
     /// A lookup sits on the request path, so this is a ceiling on how long a
@@ -116,8 +128,9 @@ impl HttpDirectoryConfig {
     ///
     /// # Errors
     ///
-    /// A URL that is not absolute HTTP(S), an empty field name, or a zero
-    /// timeout, which would fail every lookup before it left the process.
+    /// A URL that is not absolute HTTP(S), an empty field name, one field
+    /// named for both the verdict and the expiry, or a zero timeout, which
+    /// would fail every lookup before it left the process.
     pub fn validate(&self) -> Result<(), String> {
         if !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
             return Err(format!(
@@ -131,6 +144,12 @@ impl HttpDirectoryConfig {
         if self.valid_field.trim().is_empty() {
             return Err("`valid_field` is empty".to_owned());
         }
+        if self.expires_at_field.trim().is_empty() {
+            return Err("`expires_at_field` is empty".to_owned());
+        }
+        if self.valid_field == self.expires_at_field {
+            return Err("`valid_field` and `expires_at_field` name the same field".to_owned());
+        }
         if self.timeout_secs == 0 {
             return Err("`timeout_secs` is zero, so every lookup would time out".to_owned());
         }
@@ -142,6 +161,7 @@ impl HttpDirectoryConfig {
 #[derive(Debug)]
 pub struct HttpDirectory {
     config: HttpDirectoryConfig,
+    reads_expiry: bool,
 }
 
 impl HttpDirectory {
@@ -152,7 +172,17 @@ impl HttpDirectory {
     /// Whatever [`HttpDirectoryConfig::validate`] rejects.
     pub fn new(config: HttpDirectoryConfig) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            reads_expiry: true,
+        })
+    }
+
+    /// Leave expiry to the directory: its answers carry no date to enforce,
+    /// and an expiry field is an attribute like any other.
+    pub(crate) fn trusting_its_expiry(mut self) -> Self {
+        self.reads_expiry = false;
+        self
     }
 
     /// The request body for a credential.
@@ -186,9 +216,9 @@ impl HttpDirectory {
 
     /// Turn a response body into an outcome.
     fn read_response(&self, body: &[u8]) -> Result<Option<KeyRecord>, DirectoryError> {
-        let parsed: Value = serde_json::from_slice(body)
+        let parsed: Value = praxis_policy_core::json::from_slice(body)
             .map_err(|e| DirectoryError::Malformed(format!("the response is not JSON: {e}")))?;
-        let Value::Object(object) = parsed else {
+        let Value::Object(mut object) = parsed else {
             return Err(DirectoryError::Malformed(
                 "the response is not a JSON object".to_owned(),
             ));
@@ -213,6 +243,11 @@ impl HttpDirectory {
         if !valid {
             return Ok(None);
         }
+        let expires_at = if self.reads_expiry {
+            self.take_expiry(&mut object)?
+        } else {
+            None
+        };
 
         let fields: HashMap<String, Value> = object
             .into_iter()
@@ -220,13 +255,34 @@ impl HttpDirectory {
                 name != &self.config.valid_field && !ENVELOPE_FIELDS.contains(&name.as_str())
             })
             .collect();
-        Ok(Some(KeyRecord {
-            fields,
-            // The directory holding the records enforces its own expiry, and
-            // `maas-api` answers `key revoked or expired` rather than handing
-            // back a date. A backend that does return one can populate this.
-            expires_at: None,
-        }))
+        Ok(Some(KeyRecord { fields, expires_at }))
+    }
+
+    /// Take the expiry out of an accepted answer.
+    ///
+    /// Often there is none: `maas-api` answers `key revoked or expired` rather
+    /// than handing back a date. One that is present and unreadable, null
+    /// included, must not read as "never expires".
+    fn take_expiry(
+        &self,
+        object: &mut serde_json::Map<String, Value>,
+    ) -> Result<Option<DateTime<Utc>>, DirectoryError> {
+        let Some(value) = object.remove(&self.config.expires_at_field) else {
+            return Ok(None);
+        };
+        value
+            .as_str()
+            // RFC 3339 is ASCII throughout, but the parser alone also takes a
+            // U+2212 offset sign.
+            .filter(|text| text.is_ascii())
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .map(|at| Some(at.with_timezone(&Utc)))
+            .ok_or_else(|| {
+                DirectoryError::Malformed(format!(
+                    "`{}` is not an RFC 3339 timestamp",
+                    self.config.expires_at_field
+                ))
+            })
     }
 }
 

@@ -15,9 +15,100 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use praxis_policy_apl_runtime::{AplOptions, register_apl};
 
+use praxis_policy_core::cmf::enums::Role;
+use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
 use praxis_policy_core::engine::PolicyEngine;
+use praxis_policy_core::error::PluginError as CoreError;
+use praxis_policy_core::extensions::MetaExtension;
+use praxis_policy_core::factory::{PluginFactory, PluginInstance};
+use praxis_policy_core::hooks::payload::Extensions;
+use praxis_policy_core::plugin::{Plugin, PluginConfig};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+const PARALLEL_IN_A_ROUTE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - parallel:
+            - "run(scan)"
+"#;
+
+const PARALLEL_IN_GLOBAL: &str = r#"
+global:
+  authorization:
+    pre_invocation:
+      - parallel:
+          - "run(scan)"
+"#;
+
+const APPROVAL_IN_A_ROUTE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - when: "authenticated"
+          do: ["require_approval(scan, from: claim.manager)"]
+"#;
+
+const APPROVAL_IN_A_RESPONSE: &str = r#"
+routes:
+  - tool: get_weather
+    authorization:
+      post_invocation:
+        - "require_approval(scan, from: claim.manager)"
+"#;
+
+const APPROVAL_IN_GLOBAL: &str = r#"
+global:
+  authorization:
+    pre_invocation:
+      - "require_approval(scan, from: claim.manager)"
+"#;
+
+const APPROVAL_IN_A_GROUP: &str = r#"
+groups:
+  payments:
+    authorization:
+      pre_invocation:
+        - "require_approval(scan, from: claim.manager)"
+routes:
+  - tool: get_weather
+    groups: [payments]
+"#;
+
+const APPROVAL_IN_A_DEFAULT: &str = r#"
+global:
+  defaults:
+    tool:
+      authorization:
+        pre_invocation:
+          - "require_approval(scan, from: claim.manager)"
+routes:
+  - tool: get_weather
+"#;
+
+/// No route takes the tool default, so nothing but the prompt route needs `scan`
+/// when the policy loads.
+const APPROVAL_IN_AN_UNUSED_DEFAULT: &str = r#"
+global:
+  defaults:
+    tool:
+      authorization:
+        pre_invocation:
+          - "require_approval(scan, from: claim.manager, on_error: continue)"
+routes:
+  - prompt: summary
+    authorization:
+      pre_invocation:
+        - "run(scan)"
+"#;
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -397,6 +488,49 @@ fn a_recursive_path_ending_in_a_read_only_field_is_refused() {
         e.contains("`**.uri`") && e.contains("read-only"),
         "a recursive path that can reach uri must be refused as read-only: {e}"
     );
+}
+
+#[test]
+fn omitting_all_fields_is_refused_where_some_are_read_only() {
+    let in_block =
+        |block: &str, path: &str, stages: &str| format!("{block}: {{ '{path}': '{stages}' }}");
+    let route = |entity: &str, policy: &str| format!("routes:\n  - {entity}: 'a'\n    {policy}\n");
+    for (entity, block, phase, left) in [
+        ("resource", "args", "pre_invocation", "`resource_type`"),
+        ("resource", "result", "post_invocation", "`icons`"),
+        ("prompt", "result", "post_invocation", "`prompt_name`"),
+    ] {
+        for (path, stages) in [
+            ("**", "redact | omit"),
+            ("**", "omit | redact(!perm.pii)"),
+            ("**.**", "redact | omit"),
+        ] {
+            let in_step = format!(
+                "authorization: {{ {phase}: [{{ when: '!perm.pii', do: ['{block}.{path} | {stages}'] }}] }}"
+            );
+            for (scope, yaml) in [
+                ("route", route(entity, &in_block(block, path, stages))),
+                ("route", route(entity, &in_step)),
+                (
+                    "global",
+                    format!("global:\n  {in_step}\nroutes:\n  - {entity}: 'a'\n"),
+                ),
+            ] {
+                let e = load_err(&yaml);
+                assert!(
+                    e.contains(scope)
+                        && e.contains(&format!("`{path}`"))
+                        && e.contains(left)
+                        && e.contains("read-only"),
+                    "{yaml}\nmust be refused: {e}"
+                );
+            }
+        }
+        loads(&route(entity, &in_block(block, "**", "redact")));
+    }
+    for (entity, block) in [("tool", "args"), ("tool", "result"), ("prompt", "args")] {
+        loads(&route(entity, &in_block(block, "**", "redact | omit")));
+    }
 }
 
 #[test]
@@ -903,9 +1037,147 @@ fn a_delegate_step_with_an_unknown_key_is_rejected() {
     ));
 }
 
+#[test]
+fn a_plugin_that_may_change_the_request_is_refused_inside_a_parallel_block() {
+    for mode in ["sequential", "transform"] {
+        for policy in [PARALLEL_IN_GLOBAL, PARALLEL_IN_A_ROUTE] {
+            let e = load_parallel(mode, policy).expect_err("this config must not load");
+            assert!(
+                e.contains("parallel-safety") && e.contains("`scan`") && e.contains(mode),
+                "the message must name the check, the plugin and its mode: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refused_global_parallel_block_is_located_at_the_global_scope() {
+    let e = load_parallel("sequential", PARALLEL_IN_GLOBAL).expect_err("this config must not load");
+    assert!(
+        e.contains("global: parallel-safety"),
+        "the message must name the scope to edit: {e}"
+    );
+}
+
+#[test]
+fn a_plugin_that_cannot_change_the_request_loads_inside_a_parallel_block() {
+    for mode in ["audit", "concurrent", "fire_and_forget"] {
+        for policy in [PARALLEL_IN_GLOBAL, PARALLEL_IN_A_ROUTE] {
+            load_parallel(mode, policy).expect("this config must load");
+        }
+    }
+}
+
+#[test]
+fn an_approval_plugin_whose_mode_can_drop_its_answer_is_rejected() {
+    for mode in ["concurrent", "audit", "fire_and_forget", "transform"] {
+        for (policy, location) in [
+            (APPROVAL_IN_A_ROUTE, "get_weather"),
+            (APPROVAL_IN_A_RESPONSE, "get_weather"),
+            (APPROVAL_IN_GLOBAL, "global"),
+            (APPROVAL_IN_A_GROUP, "get_weather"),
+            (APPROVAL_IN_A_DEFAULT, "get_weather"),
+        ] {
+            let e = load_with_scan("elicit", mode, policy).expect_err("this config must not load");
+            assert!(
+                e.contains(location) && e.contains("`scan`") && e.contains(mode),
+                "the message must name the scope, the plugin and its mode: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_approval_plugin_that_can_answer_or_is_turned_off_loads() {
+    for mode in ["sequential", "disabled"] {
+        for policy in [
+            APPROVAL_IN_A_ROUTE,
+            APPROVAL_IN_A_RESPONSE,
+            APPROVAL_IN_GLOBAL,
+            APPROVAL_IN_A_GROUP,
+            APPROVAL_IN_A_DEFAULT,
+        ] {
+            load_with_scan("elicit", mode, policy).expect("this config must load");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unused_default_whose_approval_can_be_dropped_denies_its_calls() {
+    for mode in ["concurrent", "audit", "fire_and_forget", "transform"] {
+        let hooks = "elicit, cmf.prompt_pre_invoke";
+        let mgr = engine_with_scan(hooks, mode, APPROVAL_IN_AN_UNUSED_DEFAULT)
+            .expect("this config must load");
+        mgr.initialize().await.expect("initialize");
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "hi"),
+        };
+        let ext = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("get_weather".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert!(!result.continue_processing, "mode {mode}");
+        let code = result.violation.map(|v| v.code);
+        assert_eq!(
+            code.as_deref(),
+            Some("entity_policy_unavailable"),
+            "mode {mode}"
+        );
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+struct Scan(PluginConfig);
+
+#[async_trait]
+impl Plugin for Scan {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+struct ScanFactory;
+
+impl PluginFactory for ScanFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<CoreError>> {
+        Ok(PluginInstance {
+            plugin: Arc::new(Scan(config.clone())),
+            handlers: Vec::new(),
+        })
+    }
+}
+
+fn load_parallel(mode: &str, policy: &str) -> Result<(), String> {
+    load_with_scan("cmf.tool_pre_invoke", mode, policy)
+}
+
+fn load_with_scan(hook: &str, mode: &str, policy: &str) -> Result<(), String> {
+    engine_with_scan(hook, mode, policy).map(|_| ())
+}
+
+fn engine_with_scan(hooks: &str, mode: &str, policy: &str) -> Result<Arc<PolicyEngine>, String> {
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_factory("scan", Box::new(ScanFactory));
+    register_apl(&mgr, AplOptions::in_process());
+    let plugins = format!(
+        "plugins:\n  - name: scan\n    kind: scan\n    hooks: [{hooks}]\n    mode: {mode}\n"
+    );
+    mgr.load_config_yaml(&in_policy_mode(&format!("{plugins}{policy}")))
+        .map_err(|e| e.to_string())?;
+    Ok(mgr)
+}
 
 fn in_policy_mode(yaml: &str) -> String {
     format!("engine_settings:\n  dispatch: policy\n{yaml}")

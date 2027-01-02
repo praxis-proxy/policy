@@ -511,7 +511,7 @@ impl<'a> DpopVerifier<'a> {
                     .decode(h)
                     .ok()
             })
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|bytes| praxis_policy_core::json::from_slice(&bytes).ok())
             .ok_or_else(|| invalid("the DPoP proof is not a well-formed JWT".into()))?;
         let typ = header_json.get("typ").and_then(Value::as_str);
         if !typ.is_some_and(|t| t.eq_ignore_ascii_case("dpop+jwt")) {

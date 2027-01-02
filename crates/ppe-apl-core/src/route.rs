@@ -22,15 +22,20 @@
 // isn't there. If a route needs to require presence, that's a policy-phase
 // `require(exists(args.X))` rule.
 
+mod hiding;
+
 use std::sync::Arc;
+
+pub(crate) use hiding::Hidden;
+use hiding::HidingRule;
 
 use crate::attributes::AttributeBag;
 use crate::evaluator::{Decision, FieldOutcome, evaluate_effects, evaluate_pipeline_at};
-use crate::pipeline::{Stage, TaintEvent};
+use crate::pipeline::{Pipeline, Stage, TaintEvent};
 use crate::rules::CompiledRoute;
 use crate::step::{
-    DelegationInvoker, DispatchPhase, ElicitationInvoker, FieldLocation, FieldParent, PdpResolver,
-    PluginInvoker,
+    DelegationInvoker, DispatchPhase, ElicitationInvoker, FieldAfterPlugins, FieldLocation,
+    FieldParent, PdpResolver, PluginInvoker,
 };
 
 /// Deepest structured input a PDP step accepts, the default recursion limit
@@ -68,6 +73,10 @@ pub const EVALUATION_BUDGET_EXCEEDED_CODE: &str = "pdp.evaluation_budget_exceede
 /// Violation code for a PDP step refused because its decision point already
 /// runs as many evaluations as it allows at once.
 pub const EVALUATION_CAPACITY_EXCEEDED_CODE: &str = "pdp.evaluation_capacity_exceeded";
+
+/// Violation code for a PDP step refused because the request gives an attribute
+/// more than one value, as a header sent under two spellings does.
+pub const AMBIGUOUS_ATTRIBUTE_CODE: &str = "pdp.ambiguous_attribute";
 
 /// Violation code for a PDP step that requires an absent request document.
 pub const LLM_REQUEST_MISSING_CODE: &str = "pdp.llm_request_missing";
@@ -243,6 +252,11 @@ pub struct RoutePayload {
     /// Structured JSON passed to PDPs through
     /// [`PdpResolver::evaluate_structured`]. Pipelines never rewrite it.
     pub structured: StructuredInput,
+    /// What field rules have hidden in `args` and in `result`.
+    hidden_args: Hidden,
+    hidden_result: Hidden,
+    /// How much memory the paths of the field rules may still take.
+    path_bytes: usize,
 }
 
 impl RoutePayload {
@@ -252,6 +266,9 @@ impl RoutePayload {
             args,
             result: None,
             structured: StructuredInput::default(),
+            hidden_args: Hidden::default(),
+            hidden_result: Hidden::default(),
+            path_bytes: MAX_EXPANDED_PATH_BYTES,
         }
     }
 
@@ -261,6 +278,9 @@ impl RoutePayload {
             args,
             result: Some(result),
             structured: StructuredInput::default(),
+            hidden_args: Hidden::default(),
+            hidden_result: Hidden::default(),
+            path_bytes: MAX_EXPANDED_PATH_BYTES,
         }
     }
 
@@ -325,103 +345,31 @@ pub async fn evaluate_pre(
     let mut args_modified = false;
 
     for rule in &route.args {
-        // Expand intermediate arrays; excessive fan-out and a dotted member
-        // the rule cannot reach fail closed.
-        let paths = match field_rule_paths(&payload.args, &rule.field, &rule.pipeline.stages) {
-            Ok(paths) => paths,
-            Err(refusal) => {
-                return RouteDecision {
-                    decision: Decision::Deny {
-                        reason: Some(refusal.reason("args", &rule.field)),
-                        rule_source: refusal.code("args", &rule.source),
-                    },
-                    taints,
-                    constraints: Vec::new(),
-                    args_modified,
-                    result_modified: false,
-                    pending: None,
-                };
-            },
-        };
-        let mut omissions = Vec::new();
-        for path in paths {
-            let Some(current) = get_concrete(&payload.args, &path).cloned() else {
-                continue; // missing field on this element → no pipeline to run
-            };
-            let parents = field_parents(&payload.args, &path).unwrap_or_default();
-            let eval = evaluate_pipeline_at(
-                &rule.pipeline,
-                &current,
-                bag,
-                plugins,
-                &rule.field,
-                DispatchPhase::Pre,
-                FieldLocation {
-                    path: &path,
-                    parents: &parents,
-                },
-            )
-            .await;
-            taints.extend(eval.taints);
-            match eval.outcome {
-                FieldOutcome::Pass => {},
-                FieldOutcome::Replace(new_val) => {
-                    if set_concrete(&mut payload.args, &path, new_val) {
-                        plugins
-                            .record_field_write(
-                                &path,
-                                DispatchPhase::Pre,
-                                get_concrete(&payload.args, &path),
-                                &parents,
-                            )
-                            .await;
-                        args_modified = true;
-                    }
-                },
-                FieldOutcome::Omit => {
-                    args_modified |= omit_field(
-                        &mut payload.args,
-                        path,
-                        &mut omissions,
-                        plugins,
-                        DispatchPhase::Pre,
-                    )
-                    .await;
-                },
-                FieldOutcome::Deny { reason, .. } => {
-                    args_modified |= apply_omissions(
-                        &mut payload.args,
-                        &mut omissions,
-                        plugins,
-                        DispatchPhase::Pre,
-                    )
-                    .await;
-                    return RouteDecision {
-                        decision: Decision::Deny {
-                            reason: Some(reason),
-                            rule_source: rule.source.clone(),
-                        },
-                        taints,
-                        // `restrict` only fires in the policy phase (below);
-                        // an args-pipeline deny short-circuits before it.
-                        constraints: Vec::new(),
-                        args_modified,
-                        result_modified: false,
-                        pending: None,
-                    };
-                },
-            }
-        }
-        args_modified |= apply_omissions(
-            &mut payload.args,
-            &mut omissions,
-            plugins,
+        if let Err(decision) = run_field_rule(
+            payload,
             DispatchPhase::Pre,
+            (&rule.field, &rule.pipeline, &rule.source),
+            bag,
+            plugins,
+            &mut taints,
+            &mut args_modified,
         )
-        .await;
+        .await
+        {
+            return RouteDecision {
+                decision,
+                taints,
+                // `restrict` only fires in the policy phase (below); an
+                // args-pipeline deny short-circuits before it.
+                constraints: Vec::new(),
+                args_modified,
+                result_modified: false,
+                pending: None,
+            };
+        }
     }
 
-    let policy_eval = evaluate_effects(
+    let mut policy_eval = evaluate_effects(
         &route.pre_invocation,
         bag,
         pdp,
@@ -435,6 +383,13 @@ pub async fn evaluate_pre(
     // FieldOps inside `do:` may have rewritten args during policy —
     // surface that to the host the same way as an `args:` pipeline.
     args_modified |= policy_eval.args_modified;
+    let goes_on = policy_eval.decision == Decision::Allow && policy_eval.pending.is_none();
+    if goes_on {
+        match follow_last_plugins(payload, DispatchPhase::Pre, args_modified, plugins).await {
+            Ok(hid) => args_modified |= hid,
+            Err(denial) => policy_eval.decision = denial,
+        }
+    }
     taints.extend(policy_eval.taints);
     RouteDecision {
         decision: policy_eval.decision,
@@ -465,92 +420,32 @@ pub async fn evaluate_post(
     let mut taints: Vec<TaintEvent> = Vec::new();
     let mut result_modified = false;
 
-    if let Some(result) = payload.result.as_mut() {
-        for rule in &route.result {
-            // Expand intermediate arrays; excessive fan-out and a dotted
-            // member the rule cannot reach fail closed.
-            let paths = match field_rule_paths(result, &rule.field, &rule.pipeline.stages) {
-                Ok(paths) => paths,
-                Err(refusal) => {
-                    return RouteDecision {
-                        decision: Decision::Deny {
-                            reason: Some(refusal.reason("result", &rule.field)),
-                            rule_source: refusal.code("result", &rule.source),
-                        },
-                        taints,
-                        constraints: Vec::new(),
-                        args_modified: false,
-                        result_modified,
-                        pending: None,
-                    };
-                },
+    for rule in &route.result {
+        if let Err(decision) = run_field_rule(
+            payload,
+            DispatchPhase::Post,
+            (&rule.field, &rule.pipeline, &rule.source),
+            bag,
+            plugins,
+            &mut taints,
+            &mut result_modified,
+        )
+        .await
+        {
+            return RouteDecision {
+                decision,
+                taints,
+                // `restrict` fires in post_invocation (below); a
+                // result-pipeline deny short-circuits before it.
+                constraints: Vec::new(),
+                args_modified: false,
+                result_modified,
+                pending: None,
             };
-            let mut omissions = Vec::new();
-            for path in paths {
-                let Some(current) = get_concrete(result, &path).cloned() else {
-                    continue;
-                };
-                let parents = field_parents(result, &path).unwrap_or_default();
-                let eval = evaluate_pipeline_at(
-                    &rule.pipeline,
-                    &current,
-                    bag,
-                    plugins,
-                    &rule.field,
-                    DispatchPhase::Post,
-                    FieldLocation {
-                        path: &path,
-                        parents: &parents,
-                    },
-                )
-                .await;
-                taints.extend(eval.taints);
-                match eval.outcome {
-                    FieldOutcome::Pass => {},
-                    FieldOutcome::Replace(new_val) => {
-                        if set_concrete(result, &path, new_val) {
-                            plugins
-                                .record_field_write(
-                                    &path,
-                                    DispatchPhase::Post,
-                                    get_concrete(result, &path),
-                                    &parents,
-                                )
-                                .await;
-                            result_modified = true;
-                        }
-                    },
-                    FieldOutcome::Omit => {
-                        result_modified |=
-                            omit_field(result, path, &mut omissions, plugins, DispatchPhase::Post)
-                                .await;
-                    },
-                    FieldOutcome::Deny { reason, .. } => {
-                        result_modified |=
-                            apply_omissions(result, &mut omissions, plugins, DispatchPhase::Post)
-                                .await;
-                        return RouteDecision {
-                            decision: Decision::Deny {
-                                reason: Some(reason),
-                                rule_source: rule.source.clone(),
-                            },
-                            taints,
-                            // `restrict` fires in post_invocation (below); a
-                            // result-pipeline deny short-circuits before it.
-                            constraints: Vec::new(),
-                            args_modified: false,
-                            result_modified,
-                            pending: None,
-                        };
-                    },
-                }
-            }
-            result_modified |=
-                apply_omissions(result, &mut omissions, plugins, DispatchPhase::Post).await;
         }
     }
 
-    let post_eval = evaluate_effects(
+    let mut post_eval = evaluate_effects(
         &route.post_invocation,
         bag,
         pdp,
@@ -564,6 +459,13 @@ pub async fn evaluate_post(
     // Same reason as the policy phase: a `do:`-embedded FieldOp may
     // have rewritten result fields during post_invocation.
     result_modified |= post_eval.result_modified;
+    let goes_on = post_eval.decision == Decision::Allow && post_eval.pending.is_none();
+    if goes_on {
+        match follow_last_plugins(payload, DispatchPhase::Post, result_modified, plugins).await {
+            Ok(hid) => result_modified |= hid,
+            Err(denial) => post_eval.decision = denial,
+        }
+    }
     taints.extend(post_eval.taints);
 
     RouteDecision {
@@ -618,6 +520,173 @@ pub async fn evaluate_route(
     }
 }
 
+/// The side of the payload that field rules of `phase` edit.
+fn side(phase: DispatchPhase) -> &'static str {
+    match phase {
+        DispatchPhase::Pre => "args",
+        DispatchPhase::Post => "result",
+    }
+}
+
+/// Run one field rule over every value of this phase's side that its path names,
+/// and write what its stages make of them.
+///
+/// `rule` is the field, its stages and the source for a denial. Without a result
+/// there is nothing to do in [`DispatchPhase::Post`].
+///
+/// # Errors
+///
+/// The denial, when a stage refuses a value or the path cannot be followed safely.
+pub(crate) async fn run_field_rule(
+    payload: &mut RoutePayload,
+    phase: DispatchPhase,
+    (field, pipeline, source): (&str, &Pipeline, &str),
+    bag: &AttributeBag,
+    plugins: &Arc<dyn PluginInvoker>,
+    taints: &mut Vec<TaintEvent>,
+    modified: &mut bool,
+) -> Result<(), Decision> {
+    let side = side(phase);
+    let (root, hidden) = match phase {
+        DispatchPhase::Pre => (&mut payload.args, &mut payload.hidden_args),
+        DispatchPhase::Post => match payload.result.as_mut() {
+            Some(result) => (result, &mut payload.hidden_result),
+            None => return Ok(()),
+        },
+    };
+    let deny = |(refusal, reason): (FieldPathRefusal, String)| Decision::Deny {
+        reason: Some(reason),
+        rule_source: refusal.code(side, source),
+    };
+    // Start from what plugins made of the fields, not from what the request held.
+    *modified |= hidden
+        .follow_plugins(root, plugins, phase, true, source)
+        .await?;
+    // Expand intermediate arrays; excessive fan-out and a dotted member the
+    // rule cannot reach fail closed.
+    let paths = field_rule_paths(root, field, &pipeline.stages, &mut payload.path_bytes)
+        .map_err(|refusal| deny((refusal, refusal.reason(side, field))))?;
+    let runs_plugins = pipeline
+        .stages
+        .iter()
+        .any(|stage| matches!(stage, Stage::Plugin { .. }));
+    let mut hides = HidingRule::new(pipeline, bag, source);
+    let mut plugin_ran = false;
+    let mut omissions = Vec::new();
+    let mut outcome = Ok(());
+    for path in paths {
+        let Some(mut current) = get_concrete(root, &path).cloned() else {
+            continue; // missing field on this element → no pipeline to run
+        };
+        let parents = field_parents(root, &path).unwrap_or_default();
+        let location = FieldLocation {
+            path: &path,
+            parents: &parents,
+        };
+        // A plugin can write this value while it runs for another one.
+        if plugin_ran {
+            match plugins.field_after_plugins(phase, location).await {
+                FieldAfterPlugins::Holds(value) => {
+                    current = hidden
+                        .hide_value(&path, value)
+                        .map_err(|reason| Decision::Deny {
+                            reason: Some(reason),
+                            rule_source: source.to_owned(),
+                        })?;
+                },
+                FieldAfterPlugins::Removed => {
+                    *modified |=
+                        omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
+                    hides.found(path, parents, None);
+                    continue;
+                },
+                FieldAfterPlugins::Unknown => {},
+            }
+        }
+        let eval = evaluate_pipeline_at(
+            pipeline, &current, bag, plugins, field, phase, location, hidden,
+        )
+        .await;
+        taints.extend(eval.taints);
+        plugin_ran |= runs_plugins;
+        match eval.outcome {
+            FieldOutcome::Pass => {},
+            FieldOutcome::Replace(new_val) => {
+                if set_concrete(root, &path, new_val) {
+                    plugins
+                        .record_field_write(&path, phase, get_concrete(root, &path), &parents)
+                        .await;
+                    *modified = true;
+                }
+            },
+            FieldOutcome::Omit => {
+                *modified |= omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
+            },
+            FieldOutcome::Deny { reason, .. } => {
+                outcome = Err(Decision::Deny {
+                    reason: Some(reason),
+                    rule_source: source.to_owned(),
+                });
+                break;
+            },
+        }
+        // Without a plugin, the checks ran on the value as it was.
+        hides.found(path, parents, (!runs_plugins).then_some(current));
+    }
+    *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
+    outcome?;
+    hidden.add(hides);
+    // While it ran for one value, a plugin may have changed another one that the
+    // rule had already checked, which the checks then look at again.
+    if runs_plugins {
+        *modified |= hidden
+            .follow_plugins(root, plugins, phase, false, source)
+            .await?;
+    }
+    Ok(())
+}
+
+/// What `pipeline` does to a value that its last plugin has left: the stages
+/// before that plugin which hide, and all stages after it.
+fn after_last_plugin(pipeline: &Pipeline, bag: &AttributeBag) -> Pipeline {
+    let is_plugin = |stage: &Stage| matches!(stage, Stage::Plugin { .. });
+    let last = pipeline.stages.iter().rposition(is_plugin).unwrap_or(0);
+    let (before, after) = pipeline.stages.split_at(last);
+    let mut stages = hiding::stages_that_hide(before, bag);
+    stages.extend(after.iter().filter(|stage| !is_plugin(stage)).cloned());
+    Pipeline { stages }
+}
+
+/// Bring the fields of `phase` in line with what plugins changed after the last
+/// field rule. Returns whether anything was hidden.
+///
+/// A rule that hides can leave a value as it was, such as an empty one, so this
+/// does not only depend on whether the policy has `modified` the fields.
+///
+/// # Errors
+///
+/// As [`Hidden::follow_plugins`].
+async fn follow_last_plugins(
+    payload: &mut RoutePayload,
+    phase: DispatchPhase,
+    modified: bool,
+    plugins: &Arc<dyn PluginInvoker>,
+) -> Result<bool, Decision> {
+    let (root, hidden) = match phase {
+        DispatchPhase::Pre => (&mut payload.args, &payload.hidden_args),
+        DispatchPhase::Post => match payload.result.as_mut() {
+            Some(result) => (result, &payload.hidden_result),
+            None => return Ok(false),
+        },
+    };
+    if !modified && hidden.is_empty() {
+        return Ok(false);
+    }
+    hidden
+        .follow_plugins(root, plugins, phase, false, side(phase))
+        .await
+}
+
 /// Maximum traversal depth, counting path segments and implicit array fan-out.
 const MAX_FANOUT_DEPTH: usize = 128;
 
@@ -625,12 +694,18 @@ const MAX_FANOUT_DEPTH: usize = 128;
 /// before failing closed.
 const MAX_EXPANDED_PATHS: usize = 100_000;
 
+/// Maximum memory for the concrete paths of all field rules that run on a payload.
+/// Each path repeats all segments around its value, so a small payload with long
+/// names or many nested lists could otherwise take gigabytes. The rules share it
+/// because what they hid and wrote is kept until the last one has run.
+const MAX_EXPANDED_PATH_BYTES: usize = 67_108_864; // 64 MiB
+
 /// Bound recursive redaction even when no path matches and nothing is emitted.
 const MAX_REDACTION_WALK_STATES: usize = 100_000;
 
 /// Resolve one path segment against a value. Object segments index by key; a
 /// numeric segment indexes into an array, so a path produced by
-/// [`expand_field_paths`] resolves.
+/// [`expand_for_pipeline`] resolves.
 fn segment_get<'a>(value: &'a serde_json::Value, seg: &str) -> Option<&'a serde_json::Value> {
     match value {
         serde_json::Value::Object(_) => value.get(seg),
@@ -639,64 +714,8 @@ fn segment_get<'a>(value: &'a serde_json::Value, seg: &str) -> Option<&'a serde_
     }
 }
 
-/// Expand a dotted field path into the concrete paths it names once arrays
-/// along the way are accounted for.
-///
-/// Intermediate arrays fan out into indexed paths; missing leaves are skipped.
-/// A terminal array remains one path so whole-value operations still apply.
-/// Returns `None` when depth or leaf-count bounds are exceeded, allowing callers
-/// to fail closed rather than apply a partial transformation.
-pub(crate) fn expand_field_paths(root: &serde_json::Value, path: &str) -> Option<Vec<String>> {
-    fn join(prefix: &str, seg: &str) -> String {
-        if prefix.is_empty() {
-            seg.to_owned()
-        } else {
-            format!("{prefix}.{seg}")
-        }
-    }
-
-    fn walk(
-        value: &serde_json::Value,
-        segs: &[&str],
-        prefix: &str,
-        depth: usize,
-        out: &mut Vec<String>,
-    ) -> bool {
-        if depth > MAX_FANOUT_DEPTH || out.len() > MAX_EXPANDED_PATHS {
-            return false;
-        }
-        let Some((seg, rest)) = segs.split_first() else {
-            out.push(prefix.to_owned());
-            return true;
-        };
-        if let serde_json::Value::Array(items) = value {
-            if let Ok(idx) = seg.parse::<usize>() {
-                if let Some(child) = items.get(idx) {
-                    return walk(child, rest, &join(prefix, &idx.to_string()), depth + 1, out);
-                }
-            } else {
-                // Apply an unnamed intermediate array to every element.
-                for (i, item) in items.iter().enumerate() {
-                    if !walk(item, segs, &join(prefix, &i.to_string()), depth + 1, out) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        let Some(child) = segment_get(value, seg) else {
-            return true; // missing segment on this branch, so emit no path
-        };
-        walk(child, rest, &join(prefix, seg), depth + 1, out)
-    }
-
-    let segs: Vec<&str> = path.split('.').collect();
-    let mut out = Vec::new();
-    walk(root, &segs, "", 0, &mut out).then_some(out)
-}
-
 /// Keep array indexes stable while retaining immediate object-key omissions.
-pub(crate) async fn omit_field(
+async fn omit_field(
     root: &mut serde_json::Value,
     path: Vec<String>,
     omissions: &mut Vec<Vec<String>>,
@@ -718,12 +737,28 @@ pub(crate) async fn omit_field(
 }
 
 /// Apply omissions after a field rule has evaluated every selected value.
-pub(crate) async fn apply_omissions(
+async fn apply_omissions(
     root: &mut serde_json::Value,
     paths: &mut Vec<Vec<String>>,
     plugins: &Arc<dyn PluginInvoker>,
     phase: DispatchPhase,
 ) -> bool {
+    last_first(paths);
+    let mut modified = false;
+    for path in paths.drain(..) {
+        let parents = field_parents(root, &path).unwrap_or_default();
+        if remove_concrete(root, &path) {
+            plugins
+                .record_field_write(&path, phase, None, &parents)
+                .await;
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Sort paths so that removing one does not move the values of those after it.
+fn last_first(paths: &mut [Vec<String>]) {
     paths.sort_by(|left, right| {
         for (left, right) in left.iter().zip(right) {
             let order = match (left.parse::<usize>(), right.parse::<usize>()) {
@@ -740,145 +775,145 @@ pub(crate) async fn apply_omissions(
         }
         right.len().cmp(&left.len())
     });
-    let mut modified = false;
-    for path in paths.drain(..) {
-        let parents = field_parents(root, &path).unwrap_or_default();
-        if remove_concrete(root, &path) {
-            plugins
-                .record_field_write(&path, phase, None, &parents)
-                .await;
-            modified = true;
-        }
-    }
-    modified
 }
 
-/// Redaction matches JSON keys without case sensitivity. `**` is an optional
-/// recursive segment that visits descendants at any depth.
+/// The concrete paths that `path` names in `root`, for a rule with `stages`.
+///
+/// A list that `path` does not index fans out into its items. A list or object at
+/// the end is one path, so that a stage applies to all of it. Missing fields are
+/// skipped. With a `redact` stage, object keys match in any case, and `**` stands
+/// for any number of segments.
+///
+/// The paths are paid for with `bytes`. `None` if they exceed a limit, so that the
+/// caller can deny and not handle a part of the fields.
 pub(crate) fn expand_for_pipeline(
     root: &serde_json::Value,
     path: &str,
     stages: &[Stage],
+    bytes: &mut usize,
 ) -> Option<Vec<Vec<String>>> {
-    if !stages
+    let redacts = stages
         .iter()
-        .any(|stage| matches!(stage, Stage::Redact { .. }))
-    {
-        return expand_field_paths(root, path).map(|paths| {
-            paths
-                .into_iter()
-                .map(|path| path.split('.').map(str::to_owned).collect())
-                .collect()
-        });
+        .any(|stage| matches!(stage, Stage::Redact { .. }));
+    let segs: Vec<&str> = path.split('.').collect();
+    let mut out = Expansion {
+        redacts,
+        states: if redacts && segs.contains(&"**") {
+            MAX_REDACTION_WALK_STATES
+        } else {
+            usize::MAX
+        },
+        bytes: *bytes,
+        paths: Vec::new(),
+    };
+    if !out.walk(root, &segs, &mut Vec::new(), 0) {
+        return None;
     }
+    *bytes = out.bytes;
+    let mut paths = out.paths;
+    if redacts {
+        // `**` can reach a value in more than one way.
+        paths.sort();
+        paths.dedup();
+    }
+    Some(paths)
+}
+
+/// What the walk of [`expand_for_pipeline`] may still spend, and what it found.
+struct Expansion {
+    redacts: bool,
+    states: usize,
+    bytes: usize,
+    paths: Vec<Vec<String>>,
+}
+
+impl Expansion {
+    /// Add the paths that `segs` names in `value`, which stands at `prefix`.
+    /// Returns whether they are within the limits.
+    fn walk(
+        &mut self,
+        value: &serde_json::Value,
+        segs: &[&str],
+        prefix: &mut Vec<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_FANOUT_DEPTH || self.states == 0 {
+            return false;
+        }
+        self.states -= 1;
+        let Some((seg, rest)) = segs.split_first() else {
+            return self.push(prefix);
+        };
+        let any_depth = self.redacts && *seg == "**";
+        if any_depth && !self.walk(value, rest, prefix, depth + 1) {
+            return false;
+        }
+        match value {
+            serde_json::Value::Object(map) if any_depth => map
+                .iter()
+                .all(|(key, child)| self.descend(child, segs, key, prefix, depth)),
+            serde_json::Value::Object(map) if self.redacts => map
+                .iter()
+                .filter(|(key, _)| key.to_lowercase() == seg.to_lowercase())
+                .all(|(key, child)| self.descend(child, rest, key, prefix, depth)),
+            serde_json::Value::Object(map) => map
+                .get(*seg)
+                .is_none_or(|child| self.descend(child, rest, seg, prefix, depth)),
+            serde_json::Value::Array(items) => match seg.parse::<usize>() {
+                Ok(index) => items.get(index).is_none_or(|child| {
+                    self.descend(child, rest, &index.to_string(), prefix, depth)
+                }),
+                Err(_) => items.iter().enumerate().all(|(index, child)| {
+                    self.descend(child, segs, &index.to_string(), prefix, depth)
+                }),
+            },
+            _ => true,
+        }
+    }
+
     fn descend(
+        &mut self,
         value: &serde_json::Value,
         segs: &[&str],
         segment: &str,
         prefix: &mut Vec<String>,
         depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<Vec<String>>,
     ) -> bool {
         prefix.push(segment.to_owned());
-        let ok = walk(value, segs, prefix, depth + 1, budget, out);
+        let ok = self.walk(value, segs, prefix, depth + 1);
         prefix.pop();
         ok
     }
-    fn walk(
-        value: &serde_json::Value,
-        segs: &[&str],
-        prefix: &mut Vec<String>,
-        depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<Vec<String>>,
-    ) -> bool {
-        if depth > MAX_FANOUT_DEPTH || *budget == 0 || out.len() > MAX_EXPANDED_PATHS {
+
+    /// Add `path`, unless that is one too many.
+    fn push(&mut self, path: &[String]) -> bool {
+        // A rule that hides keeps the containers of each segment as well.
+        let bytes = path
+            .iter()
+            .map(|segment| size_of::<String>() + segment.len() + size_of::<FieldParent>())
+            .sum();
+        let Some(left) = self.bytes.checked_sub(bytes) else {
+            return false;
+        };
+        if self.paths.len() == MAX_EXPANDED_PATHS {
             return false;
         }
-        *budget -= 1;
-        let Some((seg, rest)) = segs.split_first() else {
-            if out.len() == MAX_EXPANDED_PATHS {
-                return false;
-            }
-            out.push(prefix.clone());
-            return true;
-        };
-        if *seg == "**" {
-            if !walk(value, rest, prefix, depth + 1, budget, out) {
-                return false;
-            }
-            match value {
-                serde_json::Value::Object(map) => {
-                    for (key, child) in map {
-                        if !descend(child, segs, key, prefix, depth, budget, out) {
-                            return false;
-                        }
-                    }
-                },
-                serde_json::Value::Array(items) => {
-                    for (index, child) in items.iter().enumerate() {
-                        if !descend(child, segs, &index.to_string(), prefix, depth, budget, out) {
-                            return false;
-                        }
-                    }
-                },
-                _ => {},
-            }
-            return true;
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                for (key, child) in map {
-                    if key.to_lowercase() == seg.to_lowercase()
-                        && !descend(child, rest, key, prefix, depth, budget, out)
-                    {
-                        return false;
-                    }
-                }
-            },
-            serde_json::Value::Array(items) => {
-                if let Ok(index) = seg.parse::<usize>() {
-                    if let Some(child) = items.get(index)
-                        && !descend(child, rest, &index.to_string(), prefix, depth, budget, out)
-                    {
-                        return false;
-                    }
-                } else {
-                    for (index, child) in items.iter().enumerate() {
-                        if !descend(child, segs, &index.to_string(), prefix, depth, budget, out) {
-                            return false;
-                        }
-                    }
-                }
-            },
-            _ => {},
-        }
+        self.bytes = left;
+        self.paths.push(path.to_vec());
         true
     }
-    let segs: Vec<&str> = path.split('.').collect();
-    let mut paths = Vec::new();
-    let mut budget = if segs.contains(&"**") {
-        MAX_REDACTION_WALK_STATES
-    } else {
-        usize::MAX
-    };
-    if !walk(root, &segs, &mut Vec::new(), 0, &mut budget, &mut paths) {
-        return None;
-    }
-    paths.sort();
-    paths.dedup();
-    Some(paths)
 }
 
 /// Why a field rule cannot run over a payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FieldPathRefusal {
-    /// The field fans out past the depth or path bounds.
+    /// The field fans out past the depth, path or memory bounds.
     TooMany,
     /// A value the field names is held under a dotted member name the rule
     /// cannot reach.
     DottedMember,
+    /// The rule omits the whole value, which has no parent to remove it from.
+    WholeValue,
 }
 
 impl FieldPathRefusal {
@@ -892,14 +927,18 @@ impl FieldPathRefusal {
                 "{side} field `{field}` is held under a dotted member name the field rule cannot \
                  reach"
             ),
+            Self::WholeValue => format!(
+                "{side} field `{field}` is the whole value, which `omit` cannot remove; use \
+                 `redact` alone"
+            ),
         }
     }
 
-    /// The deny code for `side`: the rule's own `source` for fan-out, a fixed
-    /// code for a dotted member.
+    /// The deny code for `side`: a fixed code for a dotted member, the rule's
+    /// own `source` for the others.
     pub(crate) fn code(self, side: &str, source: &str) -> String {
         match (self, side) {
-            (Self::TooMany, _) => source.to_owned(),
+            (Self::TooMany | Self::WholeValue, _) => source.to_owned(),
             (Self::DottedMember, "args") => ARGS_DOTTED_FIELD_CODE.to_owned(),
             (Self::DottedMember, _) => RESULT_DOTTED_FIELD_CODE.to_owned(),
         }
@@ -916,12 +955,30 @@ impl FieldPathRefusal {
 /// rule with [`FieldPathRefusal::DottedMember`]. Arrays and `**` are read as
 /// the expansion reads them. A dotted name `path` does not spell, such as
 /// `report.pdf`, is left alone.
+///
+/// `omit` over a whole text, number or Boolean refuses the rule with
+/// [`FieldPathRefusal::WholeValue`]. An object or a list is emptied through the
+/// members that the same rule names.
 pub(crate) fn field_rule_paths(
     root: &serde_json::Value,
     path: &str,
     stages: &[Stage],
+    bytes: &mut usize,
 ) -> Result<Vec<Vec<String>>, FieldPathRefusal> {
-    let paths = expand_for_pipeline(root, path, stages).ok_or(FieldPathRefusal::TooMany)?;
+    let paths = expand_for_pipeline(root, path, stages, bytes).ok_or(FieldPathRefusal::TooMany)?;
+    let holds_one_value = match root {
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            false
+        },
+    };
+    if holds_one_value
+        && paths.iter().any(Vec::is_empty)
+        && stages.iter().any(|stage| matches!(stage, Stage::Omit))
+    {
+        return Err(FieldPathRefusal::WholeValue);
+    }
     let reached = paths
         .iter()
         .filter_map(|concrete| get_concrete(root, concrete))
@@ -1085,7 +1142,7 @@ fn parent_mut<'a, S: AsRef<str>>(
 /// Read `root.a.b.c` from a JSON value via dot-separated path. Returns
 /// `None` if any segment is missing. Object segments index by key; a numeric
 /// segment indexes into an array, so a path expanded by
-/// `expand_field_paths` resolves.
+/// `expand_for_pipeline` resolves.
 ///
 /// Public because host bridges read fields back out of their own payload
 /// projections — a plugin dispatched from a pipeline stage reports a new
@@ -1267,7 +1324,7 @@ pub(crate) fn remove_dotted(root: &mut serde_json::Value, path: &str) -> bool {
 )]
 mod tests {
     use super::*;
-    use crate::pipeline::{FieldRule, Pipeline, TaintScope, TypeCheck};
+    use crate::pipeline::{FieldRule, TaintScope, TypeCheck};
     use crate::rules::{Effect, Expression, Rule};
     use crate::step::{
         NoopDelegationInvoker, NoopElicitationInvoker, PdpCall, PdpDecision, PdpDialect, PdpError,
@@ -1394,6 +1451,22 @@ mod tests {
             _invocation: PluginInvocation<'_>,
         ) -> Result<PluginOutcome, PluginError> {
             Err(PluginError::NotFound(name.into()))
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 
@@ -1867,12 +1940,27 @@ mod tests {
         assert!(!r.args_modified);
     }
 
+    /// [`expand_for_pipeline`] for the first rule of a payload.
+    fn paths_of_one_rule(
+        root: &serde_json::Value,
+        path: &str,
+        stages: &[Stage],
+    ) -> Option<Vec<Vec<String>>> {
+        expand_for_pipeline(root, path, stages, &mut { MAX_EXPANDED_PATH_BYTES })
+    }
+
+    /// The paths of a rule that does not redact, joined by dots.
+    fn paths_without_redact(root: &serde_json::Value, path: &str) -> Option<Vec<String>> {
+        let paths = paths_of_one_rule(root, path, &[Stage::Omit])?;
+        Some(paths.iter().map(|path| path.join(".")).collect())
+    }
+
     #[test]
-    fn expand_field_paths_fans_out_over_intermediate_arrays() {
+    fn paths_fan_out_over_intermediate_arrays() {
         let v = json!({
             "rows": [ { "ssn": "a" }, { "ssn": "b" }, { "other": 1 } ]
         });
-        let mut paths = expand_field_paths(&v, "rows.ssn").expect("within bounds");
+        let mut paths = paths_without_redact(&v, "rows.ssn").expect("within bounds");
         paths.sort();
         assert_eq!(
             paths,
@@ -1880,18 +1968,18 @@ mod tests {
         );
 
         assert_eq!(
-            expand_field_paths(&v, "rows"),
+            paths_without_redact(&v, "rows"),
             Some(vec!["rows".to_owned()])
         );
 
         let flat = json!({ "a": { "b": 1 } });
         assert_eq!(
-            expand_field_paths(&flat, "a.b"),
+            paths_without_redact(&flat, "a.b"),
             Some(vec!["a.b".to_owned()])
         );
 
         assert_eq!(
-            expand_field_paths(&v, "rows.0.ssn"),
+            paths_without_redact(&v, "rows.0.ssn"),
             Some(vec!["rows.0.ssn".to_owned()])
         );
     }
@@ -1905,7 +1993,7 @@ mod tests {
         });
         let stages = [Stage::Redact { condition: None }];
         assert_eq!(
-            expand_for_pipeline(&root, "**.ssn", &stages),
+            paths_of_one_rule(&root, "**.ssn", &stages),
             Some(vec![
                 vec!["SSN".to_owned()],
                 vec!["employee".to_owned(), "ssn".to_owned()],
@@ -1913,7 +2001,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            expand_for_pipeline(&root, "ssn", &stages),
+            paths_of_one_rule(&root, "ssn", &stages),
             Some(vec![vec!["SSN".to_owned()]])
         );
     }
@@ -1922,7 +2010,7 @@ mod tests {
     fn recursive_redaction_keeps_dotted_object_keys_intact() {
         let mut root = json!({ "employee.v2": { "ssn": "secret" } });
         let stages = [Stage::Redact { condition: None }];
-        let paths = expand_for_pipeline(&root, "**.ssn", &stages).expect("within bounds");
+        let paths = paths_of_one_rule(&root, "**.ssn", &stages).expect("within bounds");
         assert_eq!(
             paths,
             vec![vec!["employee.v2".to_owned(), "ssn".to_owned()]]
@@ -1930,6 +2018,81 @@ mod tests {
         assert_eq!(get_concrete(&root, &paths[0]), Some(&json!("secret")));
         assert!(set_concrete(&mut root, &paths[0], json!("[REDACTED]")));
         assert_eq!(root["employee.v2"]["ssn"], "[REDACTED]");
+    }
+
+    /// About 220 KB of JSON would give 410 MB of paths.
+    #[test]
+    fn long_names_around_many_fields_exceed_the_memory_for_paths() {
+        let around = |fields: usize| {
+            let mut value: serde_json::Value = (0..fields)
+                .map(|field| (field.to_string(), json!(1)))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            for _ in 0..100 {
+                value = json!({ "n".repeat(2_000): value });
+            }
+            json!({ "l": [value] })
+        };
+        let stages = [Stage::Redact { condition: None }];
+
+        assert!(paths_of_one_rule(&around(2_000), "**", &stages).is_none());
+        let few = paths_of_one_rule(&around(2), "**", &stages).expect("within bounds");
+        assert_eq!(
+            few.len(),
+            105,
+            "the value, the list, 101 objects and 2 fields"
+        );
+    }
+
+    /// With 100,000 items, less than 1 MB of JSON took 2 GB for paths and copies.
+    #[test]
+    fn many_nested_lists_around_many_fields_exceed_the_memory_for_paths() {
+        let around = |items: usize| {
+            let mut value = json!(vec![json!({ "x": "" }); items]);
+            for _ in 0..110 {
+                value = json!([value]);
+            }
+            json!({ "items": value })
+        };
+        let (many, few) = (around(20_000), around(100));
+        for stage in [
+            Stage::Mask { keep_last: 4 },
+            Stage::Hash,
+            Stage::Omit,
+            Stage::Redact { condition: None },
+        ] {
+            let paths = |root| paths_of_one_rule(root, "items.x", std::slice::from_ref(&stage));
+            assert!(paths(&many).is_none(), "{stage:?}");
+            assert_eq!(paths(&few).map(|all| all.len()), Some(100), "{stage:?}");
+        }
+    }
+
+    /// Each rule alone is within the limit.
+    #[tokio::test]
+    async fn the_rules_of_a_payload_share_the_memory_for_paths() {
+        let mut value = json!(vec![json!({ "a": "", "b": "", "c": "" }); 5_000]);
+        for _ in 0..110 {
+            value = json!([value]);
+        }
+        let mut payload = RoutePayload::new(json!({ "items": value }));
+        let pipeline = Pipeline {
+            stages: vec![Stage::Mask { keep_last: 4 }],
+        };
+        let mut allowed = Vec::new();
+        for field in ["items.a", "items.b", "items.c"] {
+            let outcome = run_field_rule(
+                &mut payload,
+                DispatchPhase::Pre,
+                (field, &pipeline, field),
+                &AttributeBag::new(),
+                &plugins(),
+                &mut Vec::new(),
+                &mut false,
+            )
+            .await;
+            allowed.push(outcome.is_ok());
+        }
+        assert_eq!(allowed, [true, true, false]);
     }
 
     #[test]
@@ -1940,7 +2103,7 @@ mod tests {
         }
         let stages = [Stage::Redact { condition: None }];
         assert!(
-            expand_for_pipeline(&root, "**.**.**.**.**.**.**.**.missing", &stages).is_none(),
+            paths_of_one_rule(&root, "**.**.**.**.**.**.**.**.missing", &stages).is_none(),
             "no-match traversal must exhaust its bounded work budget"
         );
     }
@@ -1949,40 +2112,40 @@ mod tests {
     fn wide_non_recursive_redaction_keeps_the_emitted_path_limit() {
         let stages = [Stage::Redact { condition: None }];
         let matching = json!({ "rows": vec![json!({ "ssn": "secret" }); 50_001] });
-        let paths = expand_for_pipeline(&matching, "rows.ssn", &stages).expect("within path limit");
+        let paths = paths_of_one_rule(&matching, "rows.ssn", &stages).expect("within path limit");
         assert_eq!(paths.len(), 50_001);
 
         let no_match = json!({ "rows": vec![json!({ "other": true }); 100_001] });
         assert_eq!(
-            expand_for_pipeline(&no_match, "rows.ssn", &stages),
+            paths_of_one_rule(&no_match, "rows.ssn", &stages),
             Some(Vec::new()),
             "a wide no-match result should not spend a recursive-path budget"
         );
     }
 
     #[test]
-    fn expand_field_paths_fails_closed_on_deep_nesting() {
+    fn paths_through_deep_nesting_fail_closed() {
         let mut v = json!({ "leaf": 1 });
         for _ in 0..(super::MAX_FANOUT_DEPTH + 5) {
             v = serde_json::Value::Array(vec![v]);
         }
         let root = json!({ "rows": v });
         assert_eq!(
-            expand_field_paths(&root, "rows.leaf"),
+            paths_without_redact(&root, "rows.leaf"),
             None,
             "deep nesting must fail closed"
         );
     }
 
     #[test]
-    fn expand_field_paths_fails_closed_on_wide_array() {
+    fn paths_over_a_wide_array_fail_closed() {
         let mut rows = Vec::with_capacity(super::MAX_EXPANDED_PATHS + 2);
         for i in 0..(super::MAX_EXPANDED_PATHS + 2) {
             rows.push(json!({ "ssn": i }));
         }
         let root = json!({ "rows": serde_json::Value::Array(rows) });
         assert_eq!(
-            expand_field_paths(&root, "rows.ssn"),
+            paths_without_redact(&root, "rows.ssn"),
             None,
             "a wide array past the leaf cap must fail closed"
         );
@@ -2475,6 +2638,70 @@ mod tests {
         assert_eq!(result["name"], json!("alice"), "siblings are untouched");
     }
 
+    #[tokio::test]
+    async fn omitting_a_whole_value_denies_or_empties_it() {
+        let stages = || vec![Stage::Redact { condition: None }, Stage::Omit];
+        let step = |path: &str| crate::rules::Effect::FieldOp {
+            path: path.to_owned(),
+            stages: stages(),
+        };
+        let mut in_fields = CompiledRoute::new("fields");
+        in_fields.args.push(field_rule("**", stages()));
+        in_fields.result.push(field_rule("**", stages()));
+        let mut in_steps = CompiledRoute::new("steps");
+        in_steps.pre_invocation.push(step("args.**"));
+        in_steps.post_invocation.push(step("result.**"));
+
+        for route in [&in_fields, &in_steps] {
+            for (value, left) in [
+                (json!("secret"), None),
+                (json!(5), None),
+                (json!(true), None),
+                (json!(""), Some(json!(""))),
+                (json!(null), Some(json!(null))),
+                (json!({"a": "secret", "b": ["secret"]}), Some(json!({}))),
+                (json!(["secret", {"a": "secret"}]), Some(json!([]))),
+            ] {
+                for of_result in [false, true] {
+                    let mut payload = if of_result {
+                        RoutePayload::with_result(json!({}), value.clone())
+                    } else {
+                        RoutePayload::with_result(value.clone(), json!({}))
+                    };
+                    let decided = evaluate_route(
+                        route,
+                        &mut AttributeBag::new(),
+                        &mut payload,
+                        &pdp_arc(),
+                        &plugins(),
+                        &delegations(),
+                        &elicitations(),
+                    )
+                    .await;
+                    let case = format!("{}: {value}", route.route_key);
+                    match &left {
+                        None => {
+                            let Decision::Deny { reason, .. } = decided.decision else {
+                                panic!("{case} must deny");
+                            };
+                            let reason = reason.expect("a reason");
+                            assert!(reason.contains("`omit` cannot remove"), "{case}: {reason}");
+                        },
+                        Some(left) => {
+                            assert_eq!(decided.decision, Decision::Allow, "{case}");
+                            let seen = if of_result {
+                                payload.result.as_ref()
+                            } else {
+                                Some(&payload.args)
+                            };
+                            assert_eq!(seen, Some(left), "{case}");
+                        },
+                    }
+                }
+            }
+        }
+    }
+
     /// A result-pipeline deny turns an otherwise-allowed call into a denial after
     /// the tool has already run. The decision has to carry the rule source, since
     /// that is what an operator reads to find which rule fired.
@@ -2662,7 +2889,7 @@ mod tests {
         assert_eq!(decision.decision, Decision::Allow);
         assert_eq!(payload.result, Some(json!([[4]])));
         assert_eq!(
-            expand_field_paths(&json!({"00": [1]}), "00.00"),
+            paths_without_redact(&json!({"00": [1]}), "00.00"),
             Some(vec!["00.0".to_owned()]),
             "object keys retain their spelling while array indexes are canonical"
         );
@@ -2801,6 +3028,72 @@ mod tests {
         );
     }
 
+    /// A host's own invoker need not know where a plugin wrote.
+    #[tokio::test]
+    async fn an_omitted_item_does_not_take_the_next_one_with_it() {
+        struct Rewrites;
+        #[async_trait::async_trait]
+        impl PluginInvoker for Rewrites {
+            async fn invoke(
+                &self,
+                _name: &str,
+                _bag: &AttributeBag,
+                _invocation: crate::step::PluginInvocation<'_>,
+            ) -> Result<crate::step::PluginOutcome, crate::step::PluginError> {
+                Ok(crate::step::PluginOutcome {
+                    decision: Decision::Allow,
+                    taints: Vec::new(),
+                    modified_value: Some(json!("written")),
+                })
+            }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
+            }
+        }
+        let plugins: Arc<dyn PluginInvoker> = Arc::new(Rewrites);
+        let run = Stage::Plugin {
+            name: "p".to_owned(),
+        };
+        let mut payload = RoutePayload::new(json!({"list": ["a", "b", "c"], "id": "x"}));
+        for (field, stages) in [
+            ("list.2", vec![Stage::Mask { keep_last: 3 }]),
+            ("list.0", vec![Stage::Omit]),
+            ("list.0", vec![run.clone()]),
+            ("list.1", vec![run.clone()]),
+            ("id", vec![Stage::Mask { keep_last: 1 }]),
+            ("id", vec![run]),
+        ] {
+            run_field_rule(
+                &mut payload,
+                DispatchPhase::Pre,
+                (field, &Pipeline { stages }, "test"),
+                &AttributeBag::new(),
+                &plugins,
+                &mut Vec::new(),
+                &mut false,
+            )
+            .await
+            .expect("allowed");
+        }
+        assert_eq!(
+            payload.args,
+            json!({"list": ["written", "****ten"], "id": "******n"})
+        );
+    }
+
     #[tokio::test]
     async fn standalone_field_plugins_keep_the_existing_value_contract() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2899,6 +3192,22 @@ mod tests {
                 taints: Vec::new(),
                 modified_value: None,
             })
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 }

@@ -449,7 +449,7 @@ impl Extensions {
     /// the plugin's `capabilities`.
     ///
     /// The routing constraint is the policy engine's *output*: only a holder
-    /// of [`CAP_WRITE_CANDIDATE_CONSTRAINT`] may create, change, or remove it.
+    /// of [`CAP_WRITE_CANDIDATE_CONSTRAINT`] may create or narrow it.
     /// A plugin that leaves the slot at its original value (or holds the cap)
     /// passes; any other plugin that alters it by value is rejected, so a
     /// downstream plugin cannot overwrite, drop, or forge the constraint.
@@ -534,7 +534,8 @@ impl Extensions {
     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
         self.merge_http(owned.http, owned.http_write_token.as_ref());
         self.merge_security(owned.security, owned.labels_write_token.as_ref());
-        self.candidate_constraint = owned.candidate_constraint.map(Arc::new);
+        self.candidate_constraint =
+            narrow_candidates(self.candidate_constraint.take(), owned.candidate_constraint);
         self.merge_delegation(owned.delegation, owned.delegation_write_token.as_ref());
 
         // `custom` is the Mutable tier with `AccessPolicy::Unrestricted` — no
@@ -659,51 +660,86 @@ impl Extensions {
         self.security = Some(Arc::new(merged));
     }
 
-    /// Merge the `delegation` slot — append-only chain growth, validated.
-    ///
-    /// The chain is the Monotonic tier: `append_delegation` permits appending
-    /// hops. A returned chain must therefore *extend* the canonical one — same
-    /// length-or-longer, with every existing hop unchanged. A shortened or
-    /// rewritten chain is a forged lineage (dropping the hop that recorded a
-    /// scope narrowing widens effective authority) and is dropped whole.
-    ///
-    /// `depth` and `delegated` are recomputed from the merged chain rather than
-    /// taken from the wire, so a plugin cannot claim a depth its chain does not
-    /// have. `origin_subject_id` is the chain's root identity and is preserved
-    /// once canonical state has one.
+    /// Fold a returned delegation back in, as [`extended_delegation`] allows.
     fn merge_delegation(&mut self, owned: Option<DelegationExtension>, token: Option<&WriteToken>) {
         let Some(owned) = owned else { return };
         if token.is_none() {
             return;
         }
-
-        let canonical = self.delegation.as_ref().map(|arc| (**arc).clone());
-        let mut merged = canonical.clone().unwrap_or_default();
-
-        if let Some(canonical) = canonical.as_ref()
-            && !chain_extends(&canonical.chain, &owned.chain)
-        {
-            return;
+        if let Some(merged) = extended_delegation(self.delegation.as_deref(), owned) {
+            self.delegation = Some(Arc::new(merged));
         }
-        merged.chain = owned.chain;
+    }
+}
 
-        // Derived from the chain, not asserted by the plugin. Saturating rather
-        // than wrapping: a chain long enough to overflow a u32 would have failed
-        // allocation long ago, but a wrapped depth reads as shallow, and depth is
-        // what a `delegation.depth > N` rule tests. Saturating fails closed.
-        merged.depth = u32::try_from(merged.chain.len()).unwrap_or(u32::MAX);
-        merged.delegated = !merged.chain.is_empty();
+/// The backend constraint after an update that returned `narrower`. Leaving the
+/// slot out does not lift the standing constraint.
+fn narrow_candidates(
+    canonical: Option<Arc<CandidateConstraintExtension>>,
+    narrower: Option<CandidateConstraintExtension>,
+) -> Option<Arc<CandidateConstraintExtension>> {
+    let Some(narrower) = narrower else {
+        return canonical;
+    };
+    match canonical {
+        Some(standing) => Some(Arc::new(standing.narrowed_by(&narrower))),
+        None => Some(Arc::new(narrower)),
+    }
+}
 
-        // The root of the chain cannot be re-pointed once established; the
-        // current actor legitimately advances with each appended hop.
+/// The delegation after an update that returned `owned`, or `None` when the
+/// update rewrites the chain and is dropped whole.
+///
+/// The chain is the Monotonic tier: a writer may append hops. A returned chain
+/// must therefore *extend* the canonical one, same length or longer, with every
+/// existing hop unchanged. A shortened or rewritten chain is a forged lineage:
+/// dropping the hop that recorded a scope narrowing widens effective authority.
+///
+/// `depth` and `delegated` are recomputed from the merged chain rather than
+/// taken from the writer, so it cannot claim a depth its chain does not have.
+/// The other fields change only with a new hop, since policy decides on them:
+///
+/// - `origin_subject_id` is the chain's root identity, and is taken only when
+///   canonical state has none.
+/// - `actor_subject_id` is taken only when the writer names an actor and the
+///   first new hop names the standing actor, if there is one, as the one who
+///   delegated. The chain then still shows that actor. A writer that names no
+///   actor leaves the standing one.
+/// - `age_seconds` never falls, so a writer cannot make a chain look fresh. An
+///   age that is not a number stays.
+pub(crate) fn extended_delegation(
+    canonical: Option<&DelegationExtension>,
+    owned: DelegationExtension,
+) -> Option<DelegationExtension> {
+    let mut merged = canonical.cloned().unwrap_or_default();
+    if !chain_extends(&merged.chain, &owned.chain) {
+        return None;
+    }
+    if let Some(new_hop) = owned.chain.get(merged.chain.len()) {
         if merged.origin_subject_id.is_none() {
             merged.origin_subject_id = owned.origin_subject_id;
         }
-        merged.actor_subject_id = owned.actor_subject_id;
-        merged.age_seconds = owned.age_seconds;
-
-        self.delegation = Some(Arc::new(merged));
+        if owned.actor_subject_id.is_some()
+            && merged
+                .actor_subject_id
+                .as_ref()
+                .is_none_or(|actor| *actor == new_hop.subject_id)
+        {
+            merged.actor_subject_id = owned.actor_subject_id;
+        }
+        if owned.age_seconds > merged.age_seconds {
+            merged.age_seconds = owned.age_seconds;
+        }
     }
+    merged.chain = owned.chain;
+
+    // Saturating rather than wrapping: a chain long enough to overflow a u32
+    // would have failed allocation long ago, but a wrapped depth reads as
+    // shallow, and depth is what a `delegation.depth > N` rule tests.
+    // Saturating fails closed.
+    merged.depth = u32::try_from(merged.chain.len()).unwrap_or(u32::MAX);
+    merged.delegated = !merged.chain.is_empty();
+    Some(merged)
 }
 
 /// True when `returned` is `canonical` plus zero or more appended hops.
@@ -812,6 +848,7 @@ pub struct OwnedExtensions {
 )]
 mod tests {
     use super::*;
+    use crate::extensions::OnEmpty;
     use crate::extensions::llm::{LlmInstruction, LlmInstructionRole, LlmRequestParts};
     use crate::extensions::security::SubjectExtension;
     use crate::http::{HttpTransport, HttpTransportError};
@@ -1128,7 +1165,7 @@ mod tests {
         let mut owned = ext.cow_copy();
         owned.candidate_constraint = Some(a_constraint("us")); // weakened/changed
         assert!(!ext.candidate_constraint_write_ok(&owned, &caps(&[])));
-        // ...but a cap-holder (the APL engine) may overwrite.
+        // ...but a cap-holder (the APL engine) may offer one to fold in.
         assert!(
             ext.candidate_constraint_write_ok(&owned, &caps(&[CAP_WRITE_CANDIDATE_CONSTRAINT]))
         );
@@ -1153,6 +1190,71 @@ mod tests {
         assert!(
             ext.candidate_constraint_write_ok(&owned, &caps(&[CAP_WRITE_CANDIDATE_CONSTRAINT]))
         );
+    }
+
+    #[test]
+    fn a_merge_narrows_the_backend_constraint_and_never_widens_it() {
+        let regions = |names: &[&str]| CandidateConstraintExtension {
+            allow_regions: Some(names.iter().map(|&name| name.to_owned()).collect()),
+            ..Default::default()
+        };
+        let gpu = |model: &str| CandidateConstraintExtension {
+            custom: [("gpu".to_owned(), model.to_owned())].into(),
+            on_empty: OnEmpty::Fallback,
+            ..Default::default()
+        };
+        let contradiction = CandidateConstraintExtension {
+            allow_models: Some(Vec::new()),
+            on_empty: OnEmpty::Deny,
+            ..gpu("h100")
+        };
+        for (standing, returned, expected) in [
+            (None, Some(regions(&["eu"])), Some(regions(&["eu"]))),
+            (Some(regions(&["eu"])), None, Some(regions(&["eu"]))),
+            (
+                Some(regions(&["eu"])),
+                Some(CandidateConstraintExtension::default()),
+                Some(regions(&["eu"])),
+            ),
+            (
+                Some(regions(&["eu"])),
+                Some(regions(&["eu", "us"])),
+                Some(regions(&["eu"])),
+            ),
+            (
+                Some(regions(&["eu"])),
+                Some(regions(&["us"])),
+                Some(regions(&[])),
+            ),
+            (Some(gpu("h100")), Some(gpu("a100")), Some(contradiction)),
+        ] {
+            let mut ext = Extensions {
+                candidate_constraint: standing.clone().map(Arc::new),
+                ..Default::default()
+            };
+            let mut owned = ext.cow_copy();
+            owned.candidate_constraint = returned.clone();
+            ext.merge_owned(owned);
+            assert_eq!(
+                ext.candidate_constraint.as_deref(),
+                expected.as_ref(),
+                "{standing:?} then {returned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_an_untouched_backend_constraint_as_it_was_written() {
+        let unsorted = CandidateConstraintExtension {
+            allow_regions: Some(vec!["us".to_owned(), "eu".to_owned()]),
+            ..Default::default()
+        };
+        let mut ext = Extensions {
+            candidate_constraint: Some(Arc::new(unsorted.clone())),
+            ..Default::default()
+        };
+        ext.merge_owned(ext.cow_copy());
+        assert_eq!(ext.candidate_constraint.as_deref(), Some(&unsorted));
     }
 
     #[test]
@@ -2110,6 +2212,99 @@ mod tests {
     }
 
     #[test]
+    fn who_acts_and_since_when_change_only_with_a_new_hop() {
+        use crate::extensions::delegation::DelegationHop;
+
+        let slot = |origin: Option<&str>, hops: &[&str], actor: Option<&str>, age_seconds| {
+            DelegationExtension {
+                chain: hops
+                    .iter()
+                    .map(|&hop| DelegationHop {
+                        subject_id: hop.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                origin_subject_id: origin.map(str::to_owned),
+                actor_subject_id: actor.map(str::to_owned),
+                age_seconds,
+                ..Default::default()
+            }
+        };
+        let alice = Some("alice");
+        let standing = Some(slot(alice, &["alice"], Some("bot"), 60.0));
+        for (standing, returned, (origin, actor, age)) in [
+            // No new hop.
+            (
+                standing.clone(),
+                slot(Some("eve"), &["alice"], Some("eve"), 90.0),
+                (alice, Some("bot"), 60.0),
+            ),
+            (
+                None,
+                slot(Some("eve"), &[], Some("eve"), 5.0),
+                (None, None, 0.0),
+            ),
+            // The standing actor delegated.
+            (
+                standing.clone(),
+                slot(Some("eve"), &["alice", "bot"], Some("tool"), 90.0),
+                (alice, Some("tool"), 90.0),
+            ),
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], Some("tool"), 0.0),
+                (alice, Some("tool"), 60.0),
+            ),
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], Some("tool"), f64::NAN),
+                (alice, Some("tool"), 60.0),
+            ),
+            (
+                Some(slot(alice, &["alice"], Some("bot"), f64::NAN)),
+                slot(alice, &["alice", "bot"], Some("tool"), 5.0),
+                (alice, Some("tool"), f64::NAN),
+            ),
+            // The writer names no one as acting.
+            (
+                standing.clone(),
+                slot(alice, &["alice", "bot"], None, 90.0),
+                (alice, Some("bot"), 90.0),
+            ),
+            // The new hop leaves out who was acting.
+            (
+                standing,
+                slot(alice, &["alice", "x"], Some("payroll-admin"), 0.0),
+                (alice, Some("bot"), 60.0),
+            ),
+            // The first delegation of a direct call.
+            (
+                None,
+                slot(alice, &["alice"], Some("tool"), 5.0),
+                (alice, Some("tool"), 5.0),
+            ),
+        ] {
+            let mut ext = Extensions {
+                delegation: standing.map(Arc::new),
+                delegation_write_token: Some(WriteToken::new()),
+                ..Default::default()
+            };
+            let mut owned = ext.cow_copy();
+            owned.delegation = Some(returned.clone());
+            ext.merge_owned(owned);
+            let merged = ext.delegation.expect("the slot stays");
+            assert_eq!(merged.origin_subject_id.as_deref(), origin, "{returned:?}");
+            assert_eq!(merged.actor_subject_id.as_deref(), actor, "{returned:?}");
+            assert_eq!(
+                merged.age_seconds.total_cmp(&age),
+                std::cmp::Ordering::Equal,
+                "{returned:?}: {}",
+                merged.age_seconds
+            );
+        }
+    }
+
+    #[test]
     fn test_delegation_merge_needs_the_token() {
         use crate::extensions::delegation::DelegationHop;
 
@@ -2218,6 +2413,35 @@ mod tests {
             assert_eq!(
                 safe.http.as_ref().unwrap().get_request_header("x-client"),
                 Some("updated")
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_write_cannot_shadow_a_secret_header() {
+        let mut http = HttpExtension::default();
+        http.set_request_header("x-api-key", "credential");
+        http.secret_headers
+            .markers
+            .insert("x-api-key".into(), "<redacted secret.key>".into());
+        let canonical = Extensions {
+            http: Some(Arc::new(http)),
+            http_write_token: Some(WriteToken::new()),
+            ..Default::default()
+        };
+
+        for attempt in 0..64 {
+            let mut merged = canonical.clone();
+            let mut owned = canonical.cow_copy();
+            let token = owned.http_write_token.as_ref().unwrap();
+            let http = owned.http.as_mut().unwrap().write(token);
+            http.set_request_header("x-api-\u{212A}ey", "forged");
+            merged.merge_owned(owned);
+
+            assert_eq!(
+                merged.http.unwrap().get_request_header("x-api-key"),
+                Some("credential"),
+                "map order must not decide the value, attempt {attempt}"
             );
         }
     }

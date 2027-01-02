@@ -36,7 +36,9 @@ use praxis_policy_core::elicitation::{
 };
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError, PluginViolation};
-use praxis_policy_core::extensions::{AcquiredFacts, MetaExtension, MetadataCacheDisposition};
+use praxis_policy_core::extensions::{
+    AcquiredFacts, HttpExtension, MetaExtension, MetadataCacheDisposition,
+};
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -494,6 +496,67 @@ async fn elicitation_saw_metadata(read_metadata: bool) -> bool {
     ledger.lock().unwrap()[0].saw_metadata
 }
 
+/// The load cannot check a plugin that the application registers after it.
+#[tokio::test]
+async fn an_approver_registered_after_the_load_is_not_asked_if_its_answer_can_be_dropped() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    for (mode, asked, code) in [
+        (PluginMode::Sequential, true, "elicitation.pending"),
+        (PluginMode::Transform, false, "elicitation.invalid"),
+        (PluginMode::Audit, false, "elicitation.invalid"),
+        (PluginMode::Concurrent, false, "elicitation.invalid"),
+        (PluginMode::FireAndForget, false, "elicitation.invalid"),
+    ] {
+        let ledger = Arc::new(Mutex::new(Vec::new()));
+        let cfg = PluginConfig {
+            mode,
+            ..approver_cfg("manager-approver")
+        };
+        let plugin = Arc::new(FakeApprover {
+            cfg: cfg.clone(),
+            ledger: Arc::clone(&ledger),
+            check_status: ElicitationStatusKind::Pending,
+            check_outcome: None,
+            validate_valid: true,
+            deny_code: None,
+        });
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(YAML).expect("configuration loads");
+        mgr.register_handler::<ElicitationHook, _>(plugin, cfg)
+            .expect("register elicitation plugin");
+        mgr.initialize().await.expect("engine initializes");
+
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+
+        assert!(!result.continue_processing, "mode {mode}");
+        let violation = result.violation.expect("a denial has a violation");
+        assert_eq!(violation.code, code, "mode {mode}");
+        assert_eq!(!ledger.lock().unwrap().is_empty(), asked, "mode {mode}");
+    }
+}
+
 #[tokio::test]
 async fn check_maps_pending_and_resolved() {
     // Pending.
@@ -606,9 +669,8 @@ async fn handler_deny_surfaces_as_error() {
 }
 
 #[tokio::test]
-async fn unregistered_plugin_is_not_found() {
-    // Plan has no entry for a plugin the step names → NotFound, which the
-    // evaluator's on_error then handles.
+async fn a_plugin_that_the_plan_does_not_have_is_rejected() {
+    // `Rejected` halts whatever the step's `on_error` says.
     let plugin = Arc::new(FakeApprover {
         cfg: approver_cfg("manager-approver"),
         ledger: Arc::new(Mutex::new(Vec::new())),
@@ -628,6 +690,251 @@ async fn unregistered_plugin_is_not_found() {
         .expect_err("unregistered");
     assert!(matches!(
         err,
-        praxis_policy_apl_core::ElicitationError::NotFound(p) if p == "nonexistent"
+        praxis_policy_apl_core::ElicitationError::Rejected { code, .. }
+            if code == "elicitation.invalid"
     ));
+}
+
+/// Between `unregister` and the next registration, and also if there was none.
+#[tokio::test]
+async fn an_approver_that_is_not_registered_denies_the_calls_that_need_it() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    // What the host registers before and after the load, and the answer.
+    for (before, after, code) in [
+        (
+            Some(PluginMode::Sequential),
+            None,
+            Some("elicitation.invalid"),
+        ),
+        (None, None, Some("elicitation.invalid")),
+        (
+            Some(PluginMode::Sequential),
+            Some(PluginMode::Sequential),
+            Some("elicitation.pending"),
+        ),
+        (
+            Some(PluginMode::Sequential),
+            Some(PluginMode::Disabled),
+            None,
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        let register = |mode| {
+            let cfg = PluginConfig {
+                mode,
+                ..approver_cfg("manager-approver")
+            };
+            let plugin = FakeApprover {
+                cfg: cfg.clone(),
+                ledger: Arc::new(Mutex::new(Vec::new())),
+                check_status: ElicitationStatusKind::Pending,
+                check_outcome: None,
+                validate_valid: true,
+                deny_code: None,
+            };
+            mgr.register_handler::<ElicitationHook, _>(Arc::new(plugin), cfg)
+                .expect("register elicitation plugin");
+        };
+        before.map(register);
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(YAML).expect("configuration loads");
+        mgr.initialize().await.expect("engine initializes");
+        mgr.unregister("manager-approver");
+        after.map(register);
+
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+        let answer = result.violation.map(|violation| violation.code);
+        assert_eq!(answer.as_deref(), code, "{before:?}, then {after:?}");
+    }
+}
+
+/// An approver that fails each time it is asked.
+struct BrokenApprover(PluginConfig);
+
+#[async_trait]
+impl Plugin for BrokenApprover {
+    fn config(&self) -> &PluginConfig {
+        &self.0
+    }
+}
+
+impl HookHandler<ElicitationHook> for BrokenApprover {
+    async fn handle(
+        &self,
+        _payload: &ElicitationPayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<ElicitationPayload> {
+        panic!("the approval state is lost")
+    }
+}
+
+/// Neither of the two ids is taken for the approval, and no new one is asked for.
+#[tokio::test]
+async fn an_id_under_two_spellings_denies() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    let ledger = Arc::new(Mutex::new(Vec::new()));
+    let cfg = approver_cfg("manager-approver");
+    let plugin = FakeApprover {
+        cfg: cfg.clone(),
+        ledger: Arc::clone(&ledger),
+        check_status: ElicitationStatusKind::Resolved,
+        check_outcome: Some(ElicitationOutcomeKind::Approved),
+        validate_valid: true,
+        deny_code: None,
+    };
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_handler::<ElicitationHook, _>(Arc::new(plugin), cfg)
+        .expect("register elicitation plugin");
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(YAML).expect("configuration loads");
+    mgr.initialize().await.expect("engine initializes");
+
+    for (names, code) in [
+        (&["X-Policy-Elicitation-Id"][..], None),
+        (
+            &["X-Policy-Elicitation-Id", "x-policy-elicitation-id"],
+            Some("elicitation.invalid"),
+        ),
+    ] {
+        ledger.lock().unwrap().clear();
+        let headers = names
+            .iter()
+            .map(|name| ((*name).to_owned(), "elic-1".to_owned()));
+        let http = HttpExtension {
+            request_headers: headers.collect(),
+            ..Default::default()
+        };
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            http: Some(Arc::new(http)),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+
+        let answer = result.violation.map(|violation| violation.code);
+        assert_eq!(answer.as_deref(), code, "{names:?}");
+        let asked = ledger.lock().unwrap().len();
+        assert_eq!(asked == 0, code.is_some(), "{names:?}: asked {asked} times");
+    }
+}
+
+/// The step's `on_error: continue` covers the request that met the error, not
+/// every later one.
+#[tokio::test]
+async fn an_approver_turned_off_by_an_error_denies_the_calls_that_need_it() {
+    const YAML: &str = r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: payroll_adjust
+    authorization:
+      pre_invocation:
+        - 'require_approval(manager-approver, from: "alice@example.com", on_error: continue)'
+"#;
+    let cfg = PluginConfig {
+        on_error: OnError::Disable,
+        ..approver_cfg("manager-approver")
+    };
+    let mgr = Arc::new(PolicyEngine::default());
+    mgr.register_handler::<ElicitationHook, _>(Arc::new(BrokenApprover(cfg.clone())), cfg)
+        .expect("register elicitation plugin");
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(YAML).expect("configuration loads");
+    mgr.initialize().await.expect("engine initializes");
+
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let extensions = Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("payroll_adjust".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let payload = MessagePayload {
+            message: Message::text(Role::User, "adjust payroll"),
+        };
+        let (result, _background) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, extensions, None)
+            .await;
+        answers.push(result.violation.map(|violation| violation.code));
+    }
+
+    assert_eq!(answers, [None, Some("elicitation.invalid".to_owned())]);
+}
+
+/// The approver is turned off after the step looked at it, but before it is asked.
+#[tokio::test]
+async fn an_approver_turned_off_meanwhile_denies_too() {
+    let cfg = PluginConfig {
+        on_error: OnError::Disable,
+        ..approver_cfg("manager-approver")
+    };
+    let plugin = Arc::new(FakeApprover {
+        cfg: cfg.clone(),
+        ledger: Arc::new(Mutex::new(Vec::new())),
+        check_status: ElicitationStatusKind::Pending,
+        check_outcome: None,
+        validate_valid: true,
+        deny_code: None,
+    });
+    let (mgr, plan) = setup(plugin, cfg).await;
+    let extensions = Arc::new(AsyncMutex::new(Extensions::default()));
+    let invoker = ElicitationPluginInvoker::new(Arc::clone(&mgr), Arc::clone(&extensions), plan);
+
+    // The step waits here for the extensions.
+    let held = extensions.lock().await;
+    let step = elicit_step();
+    let mut asked = std::pin::pin!(invoker.dispatch(&step, "alice@example.com"));
+    let soon = std::time::Duration::from_millis(1);
+    tokio::time::timeout(soon, &mut asked)
+        .await
+        .expect_err("the step waits");
+    mgr.get_plugin("manager-approver")
+        .expect("registered")
+        .disable();
+    drop(held);
+
+    let error = asked.await.expect_err("nobody was asked");
+    assert_eq!(error.code(), Some("elicitation.invalid"), "{error}");
 }

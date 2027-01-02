@@ -592,8 +592,9 @@ plugins:
     route_override
         .plugin_overrides
         .insert("gate".to_owned(), override_block);
-    let plan_override: std::sync::Arc<RouteDispatchPlan> =
-        cache.get_or_build(&route_override, &registry, &mgr).await;
+    let plan_override: std::sync::Arc<RouteDispatchPlan> = cache
+        .get_or_build(&Arc::new(route_override), &registry, &mgr)
+        .await;
     let entry_override = plan_override
         .plugins
         .get("gate")
@@ -614,7 +615,9 @@ plugins:
     route_base.pre_invocation.push(Effect::Plugin {
         name: "gate".into(),
     });
-    let plan_base = cache.get_or_build(&route_base, &registry, &mgr).await;
+    let plan_base = cache
+        .get_or_build(&Arc::new(route_base), &registry, &mgr)
+        .await;
     let entry_base = plan_base
         .plugins
         .get("gate")

@@ -3264,6 +3264,7 @@ pub(crate) fn validate_config(config: &PolicyConfig) -> Result<(), Box<PluginErr
 
         validate_rate_limits(config)?;
         validate_revocation(config)?;
+        validate_resolvers_stay_on(config)?;
         validate_credential_bind(config)?;
     }
     validate_lists_with_groups(config)?;
@@ -3478,11 +3479,9 @@ fn branch_steps(
         .flat_map(|branch| branch.run.iter())
 }
 
-/// Whether any `authentication:` block has a `when:` step or a
-/// `first_applicable:` group.
-pub(crate) fn declares_conditional_authentication(config: &PolicyConfig) -> bool {
-    authentication_sections(config)
-        .any(|(_, block)| block.steps.iter().any(|entry| !entry.is_unconditional()))
+/// Whether any `authentication:` block names a resolver.
+pub(crate) fn declares_authentication(config: &PolicyConfig) -> bool {
+    authentication_sections(config).any(|(_, block)| !block.steps.is_empty())
 }
 
 /// Every `authentication:` step with a `config:` override, and the section
@@ -3500,32 +3499,58 @@ pub(crate) fn authentication_override_steps(
         .collect()
 }
 
-/// The names of the resolvers in a `first_applicable:` branch or a `when:`
-/// step of any `authentication:` block: global, `global.defaults`, a route's
-/// or a group's.
-pub(crate) fn conditional_resolver_names(
+/// The names of the resolvers in any `authentication:` block, including those of
+/// `when:` steps and group branches.
+pub(crate) fn authentication_resolver_names(
     config: &PolicyConfig,
 ) -> std::collections::BTreeSet<&str> {
-    std::iter::once(&config.global.authentication)
-        .chain(config.global.defaults.values().map(|d| &d.authentication))
-        .chain(config.routes.iter().map(|route| &route.authentication))
-        .chain(
-            config
-                .global
-                .bundles
-                .values()
-                .map(|group| &group.authentication),
-        )
-        .flatten()
-        .flat_map(|block| {
-            let when_steps = block.steps.iter().flat_map(|entry| match entry {
-                crate::identity::AuthenticationEntry::When { run, .. } => run.as_slice(),
-                _ => &[],
-            });
-            branch_steps(block).chain(when_steps)
-        })
+    authentication_sections(config)
+        .flat_map(|(_, block)| block.resolver_steps())
         .map(|step| step.name.as_str())
         .collect()
+}
+
+/// Refuse a resolver in an `authentication:` list that, once off, would deny
+/// every request until a reload.
+///
+/// A request that needs a resolver that is off is denied, and an unconditional
+/// entry is needed by every request. So no resolver in a list may use
+/// `on_error: disable`, whose first error turns it off, and an unconditional
+/// entry may not be `mode: disabled`. A `when:` step or a branch may be
+/// `disabled`: it denies only the requests that choose it. A route's `plugins:`
+/// override does not reach a resolver, so the plugin's own entry decides.
+fn validate_resolvers_stay_on(config: &PolicyConfig) -> Result<(), Box<PluginError>> {
+    use crate::identity::AuthenticationEntry;
+    use crate::plugin::{OnError, PluginMode};
+
+    let plugin = |name: &str| config.plugins.iter().find(|p| p.name == name);
+    for (context, block) in authentication_sections(config) {
+        for step in block.resolver_steps() {
+            if plugin(&step.name).is_some_and(|p| p.on_error == OnError::Disable) {
+                return Err(config_error(format!(
+                    "{context} authentication lists plugin '{}' with `on_error: disable`; the \
+                     first error would turn it off, and every request that needs it would be \
+                     denied until a reload. Use `on_error: fail`",
+                    step.name
+                )));
+            }
+        }
+        for entry in &block.steps {
+            let AuthenticationEntry::Resolver(step) = entry else {
+                continue;
+            };
+            if plugin(&step.name).is_some_and(|p| p.mode == PluginMode::Disabled) {
+                return Err(config_error(format!(
+                    "{context} authentication lists plugin '{}', which has `mode: disabled`, as \
+                     an entry that every request needs, so every request would be denied. Take \
+                     it out of the list, or put it in a `when:` step or a `first_applicable:` \
+                     branch",
+                    step.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check every `revocation:` step and, under `require_revocation`, coverage.
@@ -4992,8 +5017,9 @@ fn authentication_sections(
 /// Returns `PluginError::Config` naming the step, when no decision point
 /// evaluates the condition, when it does not compile, or when it reads a
 /// variable other than `http`: nothing else is known before identity is
-/// resolved. Also when an `exclusive: true` group has fewer than two
-/// conditions or its unconditional branch is not last.
+/// resolved. Also when a branch or a `when:` step names no resolver, and when an
+/// `exclusive: true` group has fewer than two conditions or its unconditional
+/// branch is not last.
 pub(crate) fn validate_authentication_conditions(
     config: &PolicyConfig,
     pdps: &dyn praxis_policy_apl_core::step::PdpResolver,
@@ -5026,10 +5052,16 @@ pub(crate) fn validate_authentication_conditions(
             let at = format!("{section} authentication step [{i}]");
             match entry {
                 AuthenticationEntry::Resolver(_) => {},
-                AuthenticationEntry::When { condition, .. } => check(condition, &at)?,
+                AuthenticationEntry::When { condition, run, .. } => {
+                    // The parser refuses this; a step built in code skips it.
+                    if run.is_empty() {
+                        return Err(config_error(format!("{at}: `do:` names no resolver")));
+                    }
+                    check(condition, &at)?;
+                },
                 AuthenticationEntry::FirstApplicable(group) => {
-                    // The parser checks an exclusive group's shape; a group
-                    // built in code skips it, and selection relies on it.
+                    // The parser checks a group's shape; a group built in code
+                    // skips it, and selection relies on it.
                     if let Some(error) = group.structure_error() {
                         return Err(config_error(format!("{at}: {error}")));
                     }
@@ -7947,6 +7979,41 @@ routes:
     }
 
     #[test]
+    fn a_resolver_that_would_deny_every_request_once_off_does_not_load() {
+        let plain = "[key]";
+        let when = "[{ when: \"exists(http.request_headers['x-api-key'])\", do: [key] }]";
+        let branch = "[{ first_applicable: { steps: [key] } }]";
+        let load = |setting: &str, entries: &str| {
+            parse_config(&format!(
+                "plugins:\n  - {{ name: key, kind: builtin, hooks: [identity.resolve], \
+                 {setting} }}\nglobal:\n  authentication: {entries}\n"
+            ))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        for entries in [plain, when, branch] {
+            let error = load("on_error: disable", entries).expect_err(entries);
+            assert!(
+                error.contains("`on_error: disable`") && error.contains("plugin 'key'"),
+                "{entries}: {error}"
+            );
+        }
+        let error = load("mode: disabled", plain).expect_err("a plain entry");
+        assert!(
+            error.contains("`mode: disabled`") && error.contains("plugin 'key'"),
+            "{error}"
+        );
+        for entries in [when, branch] {
+            load("mode: disabled", entries).unwrap_or_else(|error| {
+                panic!("{entries}: only requests that choose it deny: {error}")
+            });
+        }
+        for setting in ["on_error: fail", "on_error: ignore"] {
+            load(setting, plain).unwrap_or_else(|error| panic!("{setting}: {error}"));
+        }
+    }
+
+    #[test]
     fn global_revocation_alone_is_a_policy_scope() {
         let config = revocation_config("global:\n  revocation: [introspect]\n")
             .expect("a global revocation block loads");
@@ -8482,6 +8549,47 @@ global:
             error.to_string().contains("must be the last branch"),
             "the error says where the fallback belongs, got {error}"
         );
+    }
+
+    /// A request that chose it would go on without a resolver.
+    #[test]
+    fn a_step_built_in_code_that_names_no_resolver_is_refused() {
+        use crate::identity::AuthenticationEntry;
+
+        let yaml = r#"
+engine_settings:
+  dispatch: policy
+plugins:
+  - { name: api-key, kind: builtin, hooks: [identity.resolve] }
+  - { name: corp-jwt, kind: builtin, hooks: [identity.resolve] }
+global:
+  authentication:
+    - when: "exists(http.request_headers['x-api-key'])"
+      do: [api-key]
+    - first_applicable:
+        steps:
+          - when: "exists(http.request_headers['x-api-key'])"
+            do: [api-key]
+          - corp-jwt
+"#;
+        let pdps = crate::pdp::PdpRouter::new();
+        for (step, branch, expected) in [
+            (0, 0, "authentication step [0]: `do:` names no resolver"),
+            (1, 0, "branch [0] of the `first_applicable:` group names no"),
+            (1, 1, "branch [1] of the `first_applicable:` group names no"),
+        ] {
+            let mut cfg = parse_config(yaml).unwrap();
+            validate_authentication_conditions(&cfg, &pdps).expect("the fixture is valid");
+            let steps = &mut cfg.global.authentication.as_mut().unwrap().steps;
+            match &mut steps[step] {
+                AuthenticationEntry::When { run, .. } => run.clear(),
+                AuthenticationEntry::FirstApplicable(group) => group.branches[branch].run.clear(),
+                AuthenticationEntry::Resolver(_) => panic!("the fixture has no plain entry"),
+            }
+            let error = validate_authentication_conditions(&cfg, &pdps)
+                .expect_err("a step with nothing to run fails the load");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]

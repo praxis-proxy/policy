@@ -31,6 +31,7 @@ pub fn extract_framework(f: &FrameworkExtension, bag: &mut AttributeBag) {
     for (k, v) in &f.metadata {
         crate::payload::walk(v, &format!("framework.metadata.{k}"), bag);
     }
+    bag.note_names("framework.metadata", &f.metadata);
 }
 
 #[cfg(test)]

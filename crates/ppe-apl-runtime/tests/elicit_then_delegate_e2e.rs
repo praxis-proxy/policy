@@ -248,7 +248,7 @@ async fn run_route(outcome: ElicitationOutcomeKind) -> (Decision, usize) {
     mgr.initialize().await.expect("initialize");
 
     let cfg = compile_test_policy("payroll_adjust", ROUTE_YAML).expect("compile route YAML");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = Arc::new(DispatchCache::new());
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
 

@@ -80,8 +80,9 @@ Each limit must be at least 1, the per-subject limit must not exceed
 `max_sessions_per_subject`, it is 1,000 or `max_sessions`, whichever is
 smaller. Reloading config into the same engine keeps the stored labels while
 the block stays `kind: memory`; adding or removing the block switches to
-another store, which starts empty, as does a host that builds a new engine per
-reload.
+another store and carries no labels over. A host that builds a new engine per
+reload starts with an empty store each time, unless it gives all of them the same
+`MemorySessionStoreFactory`.
 
 The memory store fails closed. It never evicts a live session to make room,
 since that would drop its taint: when either cap is reached, a request that
@@ -187,6 +188,15 @@ looked up itself (a signed token, the authorization server's answer, the
 operator's key directory), never from the request. Whoever controls that source
 decides session boundaries: a new login, or switching keys, starts a different
 session-scoped history.
+A label the host puts on a request is not part of the session on its own. It is
+saved when a policy adds the same label with `taint(label, session)`. A plugin that
+appends a label the request already has does not save it, so use a `taint` step for
+that.
+
+Which session a request belongs to does not depend on the route it takes or on
+what that route's plugins may read, so every route in a session sees the labels
+the others saved.
+
 A `subject` scope for taint that must survive a new session is tracked in
 [#217](https://github.com/praxis-proxy/policy/issues/217).
 

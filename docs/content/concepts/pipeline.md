@@ -119,14 +119,35 @@ Modes and their ordering apply under `dispatch: hooks`. Under the default
 `dispatch: policy` a step names the one plugin to run, so nothing orders
 a hook's entries and a per-plugin `priority:` is a load error.
 
+A plugin that can modify may change the arguments and content of a tool call,
+prompt or resource, but not which one the message names. If the plugins leave a
+message whose call, request or result has another name, URI or ID, is of
+another kind, is gone or has a copy, PPE denies it, in `transform` mode too. See
+[Tool calls and results](../guides/host-integration-guide.md#tool-calls-and-results).
+
 Error handling is set separately with `on_error` (`fail`, `ignore`, or
 `disable`), independent of mode. A `sequential` policy plugin with `on_error:
 fail` denies the operation if it errors; an `audit` plugin with `on_error:
 ignore` never blocks the request even if logging fails.
+A plugin whose result PPE cannot read has failed, and so has one that returns a
+payload of another type than the one it was given; that payload is dropped.
+A plugin that returns the error `PluginError::Violation` has denied, not failed,
+so `on_error` does not apply to it. As with any denial, only a `sequential` or
+`concurrent` plugin can block the request with it.
+A blocking plugin whose task ends without a result, as when the process shuts
+down, denies the operation whatever its own `on_error` says. A `delegate`
+step with `on_error: continue` still lets the policy go on, and so does an
+elicitation step whose request for approval was lost. If the check of an
+approval is lost, the step denies whatever its `on_error` says.
 `disable` is a circuit breaker: the first error, timeout or panic turns the
 plugin off for every later request, on every route that shares its entry,
 until the config is reloaded. A step whose only plugin is off then runs
-nothing, so keep enforcing plugins on `fail`. Identity resolvers,
+nothing, so keep enforcing plugins on `fail`. If the host turns off a `sequential` or
+`concurrent` plugin with `on_error: fail`, the steps and field rules that run it deny.
+A route with its own `plugins:` settings for that plugin runs its own copy, which stays
+on.
+Requests that need an approval, an identity resolver, a rate limiter, a revocation
+checker or a credential binding are denied whenever its plugin is off. Identity resolvers,
 `ratelimit/*` limiters and revocation checkers refuse anything but `fail` at
 load.
 

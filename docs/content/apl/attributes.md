@@ -61,6 +61,9 @@ the same leaf to different values cause a load error. A file without the `data:`
 wrapper is also rejected. Either error stops the gateway before it can route
 against incorrect attributes.
 
+Each configuration load reads the files again, so a reload applies their current
+content. Dropping `attribute_files:` drops the data it loaded.
+
 The built-in loader reads files. A host whose attributes live in etcd, a
 database, or a k8s ConfigMap implements the `AttributeSource` trait, loads the
 tree at startup, and injects it in code — an injected tree takes precedence over
@@ -99,6 +102,29 @@ whole path resolves to *absent*, and the predicate is simply false (and a
 `require(...)` on it fails closed). A lookup keyed on an unknown value never
 matches a half-built key.
 
+A number or a Boolean is looked up by its text, so `5` and `5.0` both read the
+entry `"5"`. If the request does send a value but it cannot be looked up exactly,
+the predicate has no answer, and the phase denies unless another part of the
+condition settles it. That goes for a list, an object, `null` in `args` or
+`result`, and a number that may have been rounded: one of 2^53 or more, or -2^53 or
+less, that is written with a decimal point or an exponent, or a whole number outside
+the range of a signed 64-bit integer. In a token claim, `custom` or `data`, an object,
+`null` and a list that holds an object count as not sent.
+
+A value with a dot, such as `acme.com`, reads only an entry with that very name. For
+`5.kid`, the entry `kid` inside `"5"` does not count, so the path is absent unless there
+is an entry `"5.kid"`. If the whole path is written the same way for a value in `"5.kid"`
+and for one inside `"5"`, the predicate has no answer, and the phase denies unless
+another part of the condition settles it.
+
+It also has no answer if the value is only a part of a name. So do not write a nested
+entry as `"accounts.acme": {open: true}`: for `acme`, `data.accounts[args.id].open` then
+denies. Write `accounts: {acme: {open: true}}`.
+
+PPE knows the names in `data`, `args`, `result`, `custom`, token claims, fetched
+`metadata`, framework metadata and MCP annotations. In other attributes, such as
+`http.request_headers`, a value with a dot can still read a nested one.
+
 Beyond predicates, a `data.*` reference may supply a `restrict` field:
 `allow_models: "data.agents[subject.id].allowed_models"`. A single
 routing rule reads each caller's own allow-list from the tree. See [Backend
@@ -118,8 +144,8 @@ second, shadow policy engine. It provisions the facts; APL decides with them.
 Capability-Gating](../concepts/extensions.md)): predicates read it exactly like
 `subject.*` or `session.labels`, and it composes with them freely —
 `data.tenants[subject.tenant].data_region` ties a static fact to a per-request
-identity in one predicate. The tree is loaded once at startup and shared across
-requests, so reading it costs nothing on the hot path.
+identity in one predicate. The tree is loaded with the configuration and shared
+across requests, so reading it costs nothing on the hot path.
 [Identity](identity.md) supplies the *dynamic* attributes a request carries;
 static provisioning supplies the *stable* ones a deployment maintains. A
 predicate reasons over both.

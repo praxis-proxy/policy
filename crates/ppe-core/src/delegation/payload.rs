@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::executor::PipelineResult;
+use crate::extensions::container::extended_delegation;
 use crate::extensions::raw_credentials::{DelegationMode, TokenRole};
 use crate::extensions::{DelegationExtension, Extensions, RawDelegatedToken};
 use crate::impl_plugin_payload;
@@ -316,9 +317,10 @@ pub struct DelegationPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_token: Option<RawDelegatedToken>,
 
-    /// Chain update — the new hop to append to the running
-    /// `DelegationExtension`. Handlers append themselves to the
-    /// chain so audit / policy can trace who delegated to whom.
+    /// Chain update: the request's `DelegationExtension` with new hops
+    /// appended, so audit / policy can trace who delegated to whom. The
+    /// current actor changes only if the first new hop names the one
+    /// before as the delegator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_update: Option<DelegationExtension>,
 
@@ -618,8 +620,9 @@ impl DelegationPayload {
     ///   carries a `delegated_token`, it's inserted into the map under
     ///   a `DelegationKey` derived from the delegation inputs and resolved
     ///   principal identity. Pre-existing delegated tokens are preserved.
-    /// - **`delegation`** — `delegation_update` overlays on top of
-    ///   the existing chain (Some replaces None / appends).
+    /// - **`delegation`** — `delegation_update` holds the request's chain
+    ///   plus the new hops. It is merged by the rules for a plugin with
+    ///   `append_delegation`, and dropped if it rewrites the chain.
     ///
     /// # Key composition
     ///
@@ -710,13 +713,15 @@ impl DelegationPayload {
             ext.raw_credentials = Some(Arc::new(raw));
         }
 
-        if let Some(ref update) = self.delegation_update {
-            // Replace wholesale for v0. A per-hop append semantics
-            // would deep-merge the chain, but `DelegationExtension`'s
-            // append rules live with the type — handlers that want
-            // to add a hop produce a `DelegationExtension` containing
-            // the new hop in its chain.
-            ext.delegation = Some(Arc::new(update.clone()));
+        if let Some(update) = &self.delegation_update {
+            if let Some(extended) = extended_delegation(ext.delegation.as_deref(), update.clone()) {
+                ext.delegation = Some(Arc::new(extended));
+            } else {
+                tracing::warn!(
+                    delegator = %self.delegator_name,
+                    "delegation update dropped: its chain does not extend the request's"
+                );
+            }
         }
 
         ext
@@ -942,6 +947,68 @@ mod tests {
         // Metadata merged additively — both keys present.
         assert!(base.metadata.contains_key("attempt"));
         assert!(base.metadata.contains_key("latency_ms"));
+    }
+
+    #[test]
+    fn a_delegator_can_only_extend_the_chain() {
+        use crate::extensions::DelegationHop;
+
+        let slot = |hops: &[&str], actor: &str, age_seconds| {
+            let mut slot = DelegationExtension {
+                origin_subject_id: Some("alice".to_owned()),
+                actor_subject_id: Some(actor.to_owned()),
+                age_seconds,
+                ..Default::default()
+            };
+            for hop in hops {
+                slot.append_hop(DelegationHop {
+                    subject_id: (*hop).to_owned(),
+                    ..Default::default()
+                });
+            }
+            slot
+        };
+        for (update, hops, actor) in [
+            (slot(&["alice", "bot"], "gateway", 0.0), 2, "gateway"),
+            (slot(&["alice", "x"], "gateway", 0.0), 2, "bot"),
+            (slot(&["alice"], "gateway", 0.0), 1, "bot"),
+            (slot(&["mallory"], "gateway", 0.0), 1, "bot"),
+            (slot(&[], "gateway", 0.0), 1, "bot"),
+        ] {
+            let mut payload = DelegationPayload::new("tok", "tool");
+            payload.delegation_update = Some(update.clone());
+            let ext = payload.apply_to_extensions(Extensions {
+                delegation: Some(Arc::new(slot(&["alice"], "bot", 60.0))),
+                ..Default::default()
+            });
+            let delegation = ext.delegation.expect("the slot stays");
+            assert_eq!(delegation.chain.len(), hops, "{update:?}");
+            assert_eq!(
+                delegation.actor_subject_id.as_deref(),
+                Some(actor),
+                "{update:?}"
+            );
+            assert!(
+                (delegation.age_seconds - 60.0).abs() < f64::EPSILON,
+                "{update:?}"
+            );
+        }
+
+        let mut update = slot(&["alice", "bot"], "gateway", 0.0);
+        update.actor_subject_id = None;
+        let mut payload = DelegationPayload::new("tok", "tool");
+        payload.delegation_update = Some(update);
+        let ext = payload.apply_to_extensions(Extensions {
+            delegation: Some(Arc::new(slot(&["alice"], "bot", 60.0))),
+            ..Default::default()
+        });
+        let delegation = ext.delegation.expect("the slot stays");
+        assert_eq!(delegation.chain.len(), 2, "the hop is appended");
+        assert_eq!(
+            delegation.actor_subject_id.as_deref(),
+            Some("bot"),
+            "an update that names no actor keeps the standing one"
+        );
     }
 
     #[test]

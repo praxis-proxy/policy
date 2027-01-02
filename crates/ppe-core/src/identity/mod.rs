@@ -27,8 +27,8 @@ pub mod payload;
 /// Per-route identity configuration.
 pub mod route_config;
 
-pub use conditional::extract_request_attributes;
-pub use credential::{CredentialLocation, ExtractionError};
+pub use conditional::{extract_header_attributes, extract_request_attributes};
+pub use credential::{CredentialLocation, ExtractionError, single_header_ci};
 pub use hook::{HOOK_IDENTITY_RESOLVE, IdentityHook};
 pub use mapping::{
     ClaimMap, ClaimMapConfig, ClaimMapper, ClaimPath, ConfiguredClaimMap, MappingProfile,

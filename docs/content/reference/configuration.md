@@ -539,6 +539,12 @@ A request carrying no entity metadata resolves no route. It is denied
 with the violation code `unidentified_request` and a 400-class status,
 kept distinct from a policy's own deny because no rule was reached.
 
+A request whose `meta.entity_type` is not `tool`, `prompt`, `resource`, `llm`
+or `http` is denied with `unknown_entity_type` and a 400-class status, since no
+route can name it and `global` does not run for it. The names are
+case-sensitive. An application that installs its own handlers for another type
+can use it for the entities that they serve.
+
 For authorizing plain HTTP requests rather than named entities, see
 [HTTP Routing](../guides/http-routing.md).
 
@@ -875,7 +881,7 @@ A route that drops a grant runs its own instance of the plugin, initialized
 without that handle, because the shared instance already holds it. Loading warns
 about the drop. The instance is built on the route's first request, so a plugin
 that requires the value fails there rather than at startup, and the route denies
-unless a delegation or elicitation step sets `on_error: continue`.
+unless it is a delegation plugin and the step sets `on_error: continue`.
 
 Identity and rate-limit plugins always run their own entry, which holds the
 secret. An override that drops a grant from one is refused at load.

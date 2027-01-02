@@ -29,14 +29,18 @@
     clippy::unwrap_used,
     reason = "test and example code"
 )]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use praxis_policy_core::cmf::enums::Role;
-use praxis_policy_core::cmf::{CmfHook, Message, MessagePayload};
+use praxis_policy_core::cmf::{
+    CmfHook, ContentPart, Message, MessagePayload, ToolCall, ToolResult,
+};
 use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::engine::PolicyEngine;
 use praxis_policy_core::error::{PluginError as CoreError, PluginViolation};
+use praxis_policy_core::executor::PipelineResult;
 use praxis_policy_core::factory::{PluginFactory, PluginInstance};
 use praxis_policy_core::hooks::adapter::TypedHandlerAdapter;
 use praxis_policy_core::hooks::payload::Extensions;
@@ -46,8 +50,8 @@ use praxis_policy_core::plugin::{Plugin, PluginConfig};
 use praxis_policy_apl_core::pipeline::TaintScope;
 use praxis_policy_apl_core::test_util::compile_test_policy;
 use praxis_policy_apl_core::{
-    AttributeBag, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall, PdpDecision,
-    PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
+    AttributeBag, AttributeTree, Decision, NoopDelegationInvoker, NoopElicitationInvoker, PdpCall,
+    PdpDecision, PdpDialect, PdpError, PdpResolver, RoutePayload, evaluate_route,
 };
 
 use praxis_policy_apl_runtime::{
@@ -244,7 +248,7 @@ route:
 
     let mgr = manager_with("scope-gate", Box::new(AllowPluginFactory)).await;
     let cfg = compile_test_policy("get_weather", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
     let invoker = Arc::new(
@@ -296,7 +300,7 @@ route:
 
     let mgr = manager_with("scope-gate", Box::new(DenyPluginFactory)).await;
     let cfg = compile_test_policy("get_weather", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
     let invoker = Arc::new(
@@ -424,7 +428,7 @@ route:
 
     let mgr = tainting_manager().await;
     let cfg = compile_test_policy("classify", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let cache = DispatchCache::new();
     let plan = cache.get_or_build(route, &cfg.plugins, &mgr).await;
 
@@ -510,7 +514,7 @@ route:
       - "run(tagger)"
 "#;
     let cfg = compile_test_policy("classify", yaml).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let plan = DispatchCache::new()
         .get_or_build(route, &cfg.plugins, &mgr)
         .await;
@@ -579,7 +583,7 @@ route:
 
     let mgr = manager_with("noop", Box::new(AllowPluginFactory)).await;
     let cfg = compile_test_policy("classify", YAML).expect("compile_test_policy");
-    let route = &cfg.route;
+    let route = &Arc::new(cfg.route.clone());
     let plan = DispatchCache::new()
         .get_or_build(route, &cfg.plugins, &mgr)
         .await;
@@ -1539,4 +1543,844 @@ async fn a_tainting_route_is_still_recorded_modified() {
         session.is_some(),
         "the session reaches audit beside the taint"
     );
+}
+
+/// The caller writes the list, so nothing it adds may hide what a rule denies.
+#[tokio::test]
+async fn a_list_that_contains_cannot_search_denies_the_request() {
+    for (hook, phase, side) in [
+        ("cmf.tool_pre_invoke", "pre_invocation", "args"),
+        ("cmf.tool_post_invoke", "post_invocation", "result"),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      {phase}:
+        - \"{side}.tags contains 'secret': deny\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (tags, goes_on) in [
+            (serde_json::json!(["public"]), true),
+            (serde_json::json!([]), true),
+            // A text is not a list, and that is an answer.
+            (serde_json::json!("secret"), true),
+            (serde_json::json!(["secret"]), false),
+            (serde_json::json!(["secret", null, 5]), false),
+            (serde_json::json!(["secret", {}]), false),
+            (serde_json::json!(["secret", []]), false),
+            (serde_json::json!([{ "tag": "secret" }]), false),
+            (serde_json::json!({ "tag": "secret" }), false),
+            (serde_json::json!(null), false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![if side == "args" {
+                ContentPart::ToolCall {
+                    content: ToolCall {
+                        tool_call_id: "1".to_owned(),
+                        name: "get_weather".to_owned(),
+                        arguments: HashMap::from([("tags".to_owned(), tags.clone())]),
+                        namespace: None,
+                    },
+                }
+            } else {
+                let content = serde_json::from_value(serde_json::json!({
+                    "tool_call_id": "1", "tool_name": "get_weather", "content": { "tags": tags },
+                }))
+                .expect("a tool result");
+                ContentPart::ToolResult { content }
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
+
+            assert_goes_on(&result, goes_on, &format!("{side}: {tags}"));
+        }
+    }
+}
+
+/// The caller writes the list, so nothing it adds may hide who is on it.
+#[tokio::test]
+async fn a_list_that_in_cannot_search_denies_the_request() {
+    for (rule, goes_on) in [
+        (
+            "subject.id in args.names: deny",
+            [true, false, false, false],
+        ),
+        (
+            "require(subject.id not in args.names)",
+            [true, false, false, false],
+        ),
+        (
+            "require(subject.id in args.names)",
+            [false, true, false, false],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (names, goes_on) in [
+            serde_json::json!(["bob"]),
+            serde_json::json!(["alice"]),
+            serde_json::json!(["alice", {}]),
+            serde_json::json!(["alice", ["bob"]]),
+        ]
+        .into_iter()
+        .zip(goes_on)
+        {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([("names".to_owned(), names.clone())]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {names}"));
+        }
+    }
+}
+
+/// The caller picks the type of the value, so `5` must not pass where `"5"` is
+/// denied.
+#[tokio::test]
+async fn a_number_on_the_list_is_found_whatever_type_the_caller_sends() {
+    let whole = serde_json::json!([5, 7]);
+    let decimal = serde_json::json!([5.0, 7.0]);
+    for (rule, listed_goes_on, other_goes_on) in [
+        ("args.id in args.ids: deny", false, true),
+        ("require(args.id not in args.ids)", false, true),
+        ("require(args.id in args.ids)", true, false),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (ids, id, goes_on) in [
+            (&whole, serde_json::json!(5), listed_goes_on),
+            (&decimal, serde_json::json!(5), listed_goes_on),
+            (&whole, serde_json::json!("5"), listed_goes_on),
+            (&decimal, serde_json::json!("5"), listed_goes_on),
+            (&whole, serde_json::json!(5.0), listed_goes_on),
+            (&decimal, serde_json::json!(5.0), listed_goes_on),
+            (&whole, serde_json::json!(6), other_goes_on),
+            (&decimal, serde_json::json!(6), other_goes_on),
+            (&whole, serde_json::json!(5.5), false),
+            (&whole, serde_json::json!([5]), false),
+            (&whole, serde_json::json!({}), false),
+            (&whole, serde_json::json!(null), false),
+        ] {
+            let arguments = HashMap::from([
+                ("id".to_owned(), id.clone()),
+                ("ids".to_owned(), ids.clone()),
+            ]);
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments,
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {id} in {ids}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn contains_finds_a_whole_number_however_it_is_written() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        r#"
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - "args.ids contains '5': deny"
+"#,
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (ids, goes_on) in [
+        (serde_json::json!([5]), false),
+        (serde_json::json!([5.0]), false),
+        (serde_json::json!([5.5]), true),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: HashMap::from([("ids".to_owned(), ids.clone())]),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_goes_on(&result, goes_on, &format!("{ids}"));
+    }
+}
+
+/// `9007199254740993.0` is read as `9007199254740992`. A caller who hides a
+/// listed number that way is denied, and so is one who relies on it.
+#[tokio::test]
+async fn a_list_with_a_number_that_may_be_rounded_denies_the_request() {
+    for (rule, rounded_goes_on, exact_goes_on) in [
+        ("args.ids contains '9007199254740993': deny", false, false),
+        ("args.id in args.ids: deny", false, false),
+        ("require(args.id not in args.ids)", false, false),
+        ("require(args.id in args.ids)", false, true),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (ids, goes_on) in [
+            ("[9007199254740993.0]", rounded_goes_on),
+            ("[9007199254740993]", exact_goes_on),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([
+                        (
+                            "id".to_owned(),
+                            serde_json::json!(9_007_199_254_740_993_i64),
+                        ),
+                        ("ids".to_owned(), serde_json::from_str(ids).expect("JSON")),
+                    ]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {ids}"));
+        }
+    }
+}
+
+/// The rules name a whole number, and the caller sends that number or its
+/// neighbor with a decimal point, which rounds both to the same float.
+#[tokio::test]
+async fn a_number_that_rounding_may_have_made_equal_denies_the_request() {
+    for (rule, goes_on) in [
+        (
+            "args.id == 9007199254740993: deny",
+            [false, false, true, true],
+        ),
+        (
+            "require(args.id != 9007199254740993)",
+            [false, false, true, true],
+        ),
+        (
+            "require(args.id == 9007199254740993)",
+            [true, false, false, false],
+        ),
+        (
+            "args.id == 9007199254740992: deny",
+            [true, false, true, true],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (id, goes_on) in [
+            "9007199254740993",
+            "9007199254740993.0",
+            "9007199254740996.0",
+            "5",
+        ]
+        .into_iter()
+        .zip(goes_on)
+        {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: HashMap::from([(
+                        "id".to_owned(),
+                        serde_json::from_str(id).expect("JSON"),
+                    )]),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {id}"));
+        }
+    }
+}
+
+/// That the call goes on, or that a rule of the route denied it.
+fn assert_goes_on(result: &PipelineResult, goes_on: bool, case: &str) {
+    let denied_by = result.violation.as_ref().map(|v| v.code.as_str());
+    assert_eq!(result.continue_processing, goes_on, "{case}: {denied_by:?}");
+    assert_eq!(
+        denied_by.is_some_and(|code| code.starts_with("routes.tool:")),
+        !goes_on,
+        "{case}: {denied_by:?}"
+    );
+}
+
+/// The rule does not name the fields that make the keys too long.
+#[tokio::test]
+async fn a_payload_whose_attribute_keys_are_too_long_is_denied() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(args.id == 'ok')\"
+      post_invocation:
+        - \"require(result.id == 'ok')\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (fields, code) in [
+        (1, None),
+        (1_000, Some("args.keys_too_long")),
+        (1_000, Some("result.keys_too_long")),
+    ] {
+        let of_result = code.is_some_and(|code| code.starts_with("result."));
+        let inside: serde_json::Map<_, _> = (0..fields)
+            .map(|field| (field.to_string(), serde_json::json!(1)))
+            .collect();
+        let mut payload = cmf_payload();
+        let content = HashMap::from([
+            ("id".to_owned(), serde_json::json!("ok")),
+            ("n".repeat(20_000), inside.into()),
+        ]);
+        payload.message.content = vec![if of_result {
+            ContentPart::ToolResult {
+                content: ToolResult {
+                    tool_call_id: "1".to_owned(),
+                    tool_name: "get_weather".to_owned(),
+                    content: serde_json::json!(content),
+                    is_error: false,
+                },
+            }
+        } else {
+            ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: content,
+                    namespace: None,
+                },
+            }
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let hook = if of_result {
+            "cmf.tool_post_invoke"
+        } else {
+            "cmf.tool_pre_invoke"
+        };
+        let (result, _bg) = mgr.invoke_named::<CmfHook>(hook, payload, ext, None).await;
+
+        assert_eq!(result.continue_processing, code.is_none(), "{fields}");
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            code,
+            "{fields}"
+        );
+    }
+}
+
+/// The rule names a field of an object, and the caller sends a list there with
+/// a field whose name spells the whole path.
+#[tokio::test]
+async fn a_dotted_field_name_cannot_answer_for_a_list_of_objects() {
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process());
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(args.o.id == 'ok')\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (args, code) in [
+        (serde_json::json!({"o": {"id": "ok"}}), None),
+        (
+            serde_json::json!({"o": [{"id": "bad"}], "o.id": "ok"}),
+            Some("args.ambiguous_key"),
+        ),
+        (
+            serde_json::json!({"o": {"id": "bad"}, "o.id": "ok"}),
+            Some("args.ambiguous_key"),
+        ),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: serde_json::from_value(args.clone()).expect("an object"),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, "get_weather");
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_eq!(result.continue_processing, code.is_none(), "{args}");
+        assert_eq!(
+            result.violation.as_ref().map(|v| v.code.as_str()),
+            code,
+            "{args}"
+        );
+    }
+}
+
+/// The accounts `0`, `5` and `9007199254740993` are blocked, and the caller
+/// writes their numbers in ways that do not spell the entry's name.
+#[tokio::test]
+async fn a_value_that_cannot_be_looked_up_in_a_path_denies_the_request() {
+    let accounts = serde_json::json!({
+        "accounts": {
+            "0": {"blocked": true},
+            "5": {"blocked": true},
+            "7": {"blocked": false},
+            "9007199254740993": {"blocked": true},
+        }
+    });
+
+    for rule in [
+        "data.accounts[args.id].blocked: deny",
+        "require(!data.accounts[args.id].blocked)",
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process())
+            .set_attribute_tree(AttributeTree::new(accounts.clone()));
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (args, goes_on) in [
+            (r#"{"id": 7}"#, true),
+            (r#"{"id": 7.0}"#, true),
+            (r#"{"id": 5.5}"#, true),
+            ("{}", true),
+            (r#"{"id": 5}"#, false),
+            (r#"{"id": "5"}"#, false),
+            (r#"{"id": 5.0}"#, false),
+            (r#"{"id": -0}"#, false),
+            (r#"{"id": -0.0}"#, false),
+            (r#"{"id": [5]}"#, false),
+            (r#"{"id": {"v": 5}}"#, false),
+            (r#"{"id": null}"#, false),
+            (r#"{"id": 9007199254740993.0}"#, false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_str(args).expect("JSON"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
+        }
+    }
+}
+
+/// The caller names an entry nested inside another account.
+#[tokio::test]
+async fn a_value_with_a_dot_does_not_reach_into_another_entry() {
+    let accounts = serde_json::json!({
+        "accounts": {
+            "5": {"open": false, "kid": {"open": true}},
+            "acme.com": {"open": true},
+            "acme.com.au": {"open": false},
+            "9": {"kid": {"open": true}},
+            "9.kid": {"open": true},
+            "acme.org": {"open": false},
+            "7": {"kid.open": true, "members": {"kid": {"open": true}}},
+            "7.kid": {"open": false},
+            "8": {"kid.open": true},
+            "8.kid": {"name": "x"},
+        }
+    });
+    let mgr = Arc::new(PolicyEngine::default());
+    register_apl(&mgr, AplOptions::in_process()).set_attribute_tree(AttributeTree::new(accounts));
+    mgr.load_config_yaml(
+        "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"require(data.accounts[args.id].open)\"
+  - tool: get_member
+    authorization:
+      pre_invocation:
+        - \"require(data.accounts[args.id].members[args.member].open)\"
+",
+    )
+    .expect("load_config_yaml");
+    mgr.initialize().await.expect("initialize");
+
+    for (tool, args, goes_on) in [
+        ("get_weather", serde_json::json!({"id": "acme.com"}), true),
+        ("get_weather", serde_json::json!({"id": "acme.org"}), false),
+        ("get_weather", serde_json::json!({"id": "5"}), false),
+        ("get_weather", serde_json::json!({"id": "5.kid"}), false),
+        (
+            "get_weather",
+            serde_json::json!({"id": "acme.com.au"}),
+            false,
+        ),
+        ("get_weather", serde_json::json!({"id": "9.kid"}), false),
+        ("get_weather", serde_json::json!({"id": "7.kid"}), false),
+        ("get_weather", serde_json::json!({"id": "8.kid"}), false),
+        // The upgrade guide advises this instead.
+        (
+            "get_member",
+            serde_json::json!({"id": "7", "member": "kid"}),
+            true,
+        ),
+        (
+            "get_member",
+            serde_json::json!({"id": "8", "member": "kid"}),
+            false,
+        ),
+    ] {
+        let mut payload = cmf_payload();
+        payload.message.content = vec![ContentPart::ToolCall {
+            content: ToolCall {
+                tool_call_id: "1".to_owned(),
+                name: tool.to_owned(),
+                arguments: serde_json::from_value(args.clone()).expect("an object"),
+                namespace: None,
+            },
+        }];
+        let (mut ext, _key) = session_ext_and_key("sess", "alice");
+        set_tool_meta(&mut ext, tool);
+
+        let (result, _bg) = mgr
+            .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+            .await;
+
+        assert_goes_on(&result, goes_on, &format!("{tool}: {args}"));
+    }
+}
+
+/// The caller picks the name and what it leads to.
+#[tokio::test]
+async fn a_value_that_cannot_be_judged_beneath_a_dotted_name_denies_the_request() {
+    for (rule, harmless, refused) in [
+        (
+            "args.map[args.id]: deny",
+            serde_json::json!(false),
+            vec![
+                serde_json::json!({ "x": 1 }),
+                serde_json::json!({}),
+                serde_json::json!(null),
+                serde_json::json!([]),
+            ],
+        ),
+        (
+            "args.map[args.id].n > 5: deny",
+            serde_json::json!({ "n": 1 }),
+            vec![
+                serde_json::json!({ "n": {} }),
+                serde_json::json!({ "n": null }),
+                serde_json::json!({ "n": [9] }),
+            ],
+        ),
+        (
+            "args.map[args.id].tags contains 'secret': deny",
+            serde_json::json!({ "tags": ["open"] }),
+            vec![
+                serde_json::json!({ "tags": ["secret", {}] }),
+                serde_json::json!({ "tags": { "secret": 1 } }),
+                serde_json::json!({ "tags": null }),
+            ],
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        let sent = refused.into_iter().map(|value| (value, false));
+        for (value, goes_on) in sent.chain([(harmless, true)]) {
+            let args = serde_json::json!({ "id": "acme.com", "map": { "acme.com": value } });
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_value(args.clone()).expect("an object"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
+        }
+    }
+}
+
+/// A path on its own is for a Boolean, and the caller sends something else.
+#[tokio::test]
+async fn a_bare_path_that_is_not_a_boolean_denies_the_request() {
+    for (rule, on_true, on_false) in [
+        ("args.flag: deny", false, true),
+        ("require(!args.flag)", false, true),
+        ("require(args.flag)", true, false),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (args, goes_on) in [
+            (r#"{"flag": true}"#, on_true),
+            (r#"{"flag": false}"#, on_false),
+            ("{}", on_false),
+            (r#"{"flag": "true"}"#, false),
+            (r#"{"flag": 1}"#, false),
+            (r#"{"flag": [true]}"#, false),
+            (r#"{"flag": {}}"#, false),
+            (r#"{"flag": null}"#, false),
+        ] {
+            let mut payload = cmf_payload();
+            payload.message.content = vec![ContentPart::ToolCall {
+                content: ToolCall {
+                    tool_call_id: "1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::from_str(args).expect("JSON"),
+                    namespace: None,
+                },
+            }];
+            let (mut ext, _key) = session_ext_and_key("sess", "alice");
+            set_tool_meta(&mut ext, "get_weather");
+
+            let (result, _bg) = mgr
+                .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, ext, None)
+                .await;
+
+            assert_goes_on(&result, goes_on, &format!("{rule}: {args}"));
+        }
+    }
+}
+
+/// The bag lowercases header names, so it could only hold one of two values.
+/// Each request is sent several times, because which one it was varied.
+#[tokio::test]
+async fn a_header_under_two_spellings_denies_a_rule_that_reads_it() {
+    for (rule, on_prod, on_dev) in [
+        ("http.request_headers['x-env'] == 'prod': deny", false, true),
+        (
+            "require(http.request_headers['x-env'] == 'prod')",
+            true,
+            false,
+        ),
+    ] {
+        let mgr = Arc::new(PolicyEngine::default());
+        register_apl(&mgr, AplOptions::in_process());
+        mgr.load_config_yaml(&format!(
+            "
+engine_settings:
+  dispatch: policy
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation:
+        - \"{rule}\"
+"
+        ))
+        .expect("load_config_yaml");
+        mgr.initialize().await.expect("initialize");
+
+        for (headers, goes_on) in [
+            (vec![("X-Env", "prod")], on_prod),
+            (vec![("x-env", "dev")], on_dev),
+            (vec![("X-Env", "prod"), ("x-env", "dev")], false),
+            (vec![("X-Env", "dev"), ("x-env", "prod")], false),
+            (
+                vec![("X-Env", "prod"), ("x-env", "dev"), ("X-ENV", "dev")],
+                false,
+            ),
+        ] {
+            for _ in 0..8 {
+                let mut http = praxis_policy_core::extensions::HttpExtension::default();
+                for (name, value) in &headers {
+                    http.set_request_header(*name, *value);
+                }
+                let (mut ext, _key) = session_ext_and_key("sess", "alice");
+                set_tool_meta(&mut ext, "get_weather");
+                ext.http = Some(Arc::new(http));
+
+                let (result, _bg) = mgr
+                    .invoke_named::<CmfHook>("cmf.tool_pre_invoke", cmf_payload(), ext, None)
+                    .await;
+
+                assert_goes_on(&result, goes_on, &format!("{rule}: {headers:?}"));
+            }
+        }
+    }
 }

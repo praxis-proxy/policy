@@ -86,7 +86,7 @@ pub use raw_credentials::{
 pub use request::RequestExtension;
 pub use routing::{
     BackendLabels, CAP_FRAMEWORK_NARROW_CREDENTIALS, CAP_WRITE_CANDIDATE_CONSTRAINT,
-    CandidateConstraintExtension, CredentialConstraintExtension, OnEmpty,
+    CandidateConstraintExtension, ConstraintConflict, CredentialConstraintExtension, OnEmpty,
 };
 pub use security::{
     CAP_FRAMEWORK_PUBLISH_SESSION, ClientExtension, ClientTrustLevel, DataPolicy, KeyBinding,

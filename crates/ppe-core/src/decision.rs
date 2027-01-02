@@ -267,6 +267,7 @@ pub struct DecisionLog {
     stream_id: Option<String>,
     stream_seq: Option<u64>,
     emission_seq: Option<u64>,
+    turned_off: usize,
 }
 
 impl DecisionLog {
@@ -288,6 +289,17 @@ impl DecisionLog {
             phase,
             action,
         });
+    }
+
+    /// Set how many of the plugins to run were left out, because they were turned
+    /// off after they had been chosen.
+    pub(crate) fn set_turned_off(&mut self, plugins: usize) {
+        self.turned_off = plugins;
+    }
+
+    /// Whether a plugin was left out because it was turned off.
+    pub(crate) fn left_one_out(&self) -> bool {
+        self.turned_off > 0
     }
 
     /// Attach a framework warning that audit sinks must serialize.

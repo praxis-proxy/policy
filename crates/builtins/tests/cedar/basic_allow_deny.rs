@@ -245,6 +245,7 @@ async fn evaluation_error_denies_even_when_a_permit_fired() {
         .await
         .expect("evaluate");
 
+    assert!(!decision.cacheable, "an error must not be cached");
     match decision.decision {
         Decision::Deny {
             reason,

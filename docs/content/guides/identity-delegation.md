@@ -347,7 +347,7 @@ What denies:
 | `auth.ambiguous_credential` | more than one branch of an `exclusive: true` group holds; no resolver runs |
 | `auth.slot_collision` | in a list with a group, a resolver replaces a slot an earlier one filled, or a group with `fills:` starts with that slot already filled |
 | `auth.slot_unfilled` | a chosen branch of a group with `fills:` finishes without filling that slot |
-| `auth.resolver_unavailable` | a chosen branch cannot run as configured: its resolver's `config:` override could not be built, or the resolver is disabled, failed under `on_error: ignore`, or did not run; a plain step's or a matching `when:` step's `config:` override could not be built; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
+| `auth.resolver_unavailable` | a resolver that must run is disabled, was unregistered, or was registered again with a weaker `mode:` or `on_error:`, or its `config:` override could not be built; a resolver of a chosen branch failed under `on_error: ignore` or did not run; or, in a list with a group, a resolver is registered at runtime in mode `transform` |
 
 A decline in a chosen branch is final. Trying the next branch would let a
 resolver's prefix check overrule the policy's choice. To make a group optional,
@@ -378,6 +378,20 @@ usually the narrower one, such as a stricter audience. Each failed build
 raises alarm `authentication_override_unavailable`, naming the route and the
 resolver. The config still loads, and routes without the override keep
 serving.
+
+Every plugin in an `authentication:` list must serve `identity.resolve`;
+otherwise the load fails. If a host unregisters one of them, the requests that
+need it are denied with `auth.resolver_unavailable` until it is registered
+again or a configuration is loaded. Requests that need a resolver with
+`mode: disabled`, or one that a host has turned off, are denied the same way.
+So are those that need one that a host registered again with a weaker `mode:` or
+`on_error:` than the configuration declares, because it could not refuse a request.
+A resolver in an `authentication:` list may not use `on_error: disable`, whose
+first error would turn it off until a reload, and an entry that every request
+needs may not have `mode: disabled`; such a configuration does not load. A
+`when:` step or a `first_applicable:` branch may name a disabled resolver. A
+route's `plugins:` override does not change a resolver's `on_error`. To stop
+using a resolver, take it out of the list.
 
 A chosen branch runs exactly the resolvers it names, so the engine checks the
 result once the pipeline ends. Each of them must have run and succeeded, and
@@ -864,6 +878,14 @@ Group names containing `:` cannot be used in attribute paths such as
 ```apl
 require(subject.roles contains "system:authenticated")
 ```
+
+If the answer carries an `expires_at` (`expires_at_field`), it must be an
+RFC 3339 timestamp. PPE enforces it on every request, including a cached one, and
+denies one it cannot read, `null` included, as `auth.directory_unavailable`. Set
+`expiry: directory` to leave expiry to the directory; the field is then projected
+like any other. With `cache.negative_ttl_secs`, a record
+that arrives already expired is held with the refusals for that long, and keeps
+denying as `auth.key_expired`; without it, each such request asks the directory.
 
 An invalid key returns HTTP 200 with `valid: false`; a failed directory request
 denies as `auth.directory_unavailable`. In `prefix: "Bearer sk-oai-"`, the
@@ -1426,7 +1448,7 @@ require(subject.roles contains "system:serviceaccounts:team-a")
 |---|---|
 | `auth.missing_credential` | nothing at the configured location |
 | `auth.token_unauthenticated` | the API server did not authenticate the token, or not for a configured audience |
-| `auth.token_expired` | a cached answer outlived the token's own `exp` |
+| `auth.token_expired` | the token's own `exp` has passed, although the API server accepted it |
 | `auth.directory_unavailable` | the API server could not answer, or refused the reviewer token (`401`, `403`) |
 | `auth.mapping_failed` | the review resolved and the map could not project it |
 
@@ -2358,7 +2380,8 @@ when `on_error: continue` let the route allow. The host must then not forward
 the caller's own credential in place of the missing one: it strips the
 credential or refuses the request. The flag stays unset on a route with no
 `delegate` step and on one whose step was never reached, and once set it is not
-cleared for the rest of the request.
+cleared for the rest of the request. A plugin may also set it, without a
+capability, because it can only make the host withhold a credential.
 
 Since a failure never grants, a lenient plugin-level `on_error` on a delegator
 cannot turn a failed exchange into a forwarded credential. Keep the default
@@ -2534,6 +2557,10 @@ follow it.
 |---|---|---|
 | `auth.revoked` | the checker | The issuer says the credential is no longer active. |
 | `auth.revocation_unavailable` | the checker or the engine | A checker errored, timed out or panicked; no checker vouched for one of the identities; or a listed checker is missing from the running configuration or disabled (status 503). |
+
+If a host unregisters a checker, the requests that it covers are denied until a
+configuration is loaded. For a step without its own `config:` it is enough to register
+the checker again, with `mode: sequential` and `on_error: fail`.
 
 Every checker selected for a request must run before the engine allows it.
 If a host disables one during dispatch and the executor skips it, the

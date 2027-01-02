@@ -106,7 +106,8 @@ pub enum Condition {
         /// The right-hand side.
         value: Literal,
     },
-    /// True when the attribute at `key` is truthy.
+    /// True when the attribute at `key` is the Boolean `true`. A value of
+    /// another type is not an answer.
     IsTrue {
         /// The attribute to read.
         key: String,
@@ -118,16 +119,17 @@ pub enum Condition {
     },
     /// DSL `exists(key)` — true iff the key is present in the
     /// `AttributeBag`, regardless of its value. Distinct from `IsTrue`
-    /// (which only succeeds for truthy values).
+    /// (which only succeeds for `true`).
     Exists {
         /// The attribute whose presence is tested.
         key: String,
     },
     /// DSL `value_key in set_key` (negate=false) / `value_key not in set_key`
     /// (negate=true). Both operands are attribute keys, not literals — the
-    /// scalar at `value_key` is checked for membership in the `StringSet` at
-    /// `set_key`. Returns `false` if either key is missing or
-    /// the types don't match (scalar must resolve to a string).
+    /// value at `value_key` is looked up in the `StringSet` at `set_key`, as
+    /// text. If either key is missing, or `set_key` holds a scalar, `in` is
+    /// false and `not in` is true. If the value cannot be looked up, or the
+    /// list was not kept, there is no answer and the phase denies.
     InSet {
         /// The attribute holding the scalar to look for.
         value_key: String,
@@ -780,7 +782,7 @@ impl CompiledRoute {
     ///   route-specific rules get a chance.
     /// - **`args` / `result`**: per-field; if both layers declare the
     ///   same field, `more_specific`'s rule replaces self's. Fields
-    ///   only in self stay; fields only in `more_specific` are added.
+    ///   only in self stay and run first; those of `more_specific` follow.
     /// - **`plugin_overrides`**: `HashMap` merge; `more_specific` wins
     ///   on key collisions, otherwise prefix's entries fill gaps.
     ///

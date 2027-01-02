@@ -178,7 +178,14 @@ the fine-grained decision, then pin routing on allow.
 
 Multiple `restrict` effects in one request fold into a single constraint:
 allow-sets intersect, deny-sets and `custom` grow, tier ceilings combine, and
-`on_empty` takes the strictest. The result rides out on the typed
+`on_empty` takes the strictest. Of two `allow_models` patterns, the narrower stays:
+`vllm/*` and `vllm/llama-3` leave `vllm/llama-3`. Two that overlap only in part, such
+as `vllm/*` and `*/llama-3`, leave no model, so name the models in one of them. A constraint that a plugin already wrote folds in
+by the same rules, so a route can narrow it but not widen it. Two `custom` values
+for one label cannot both hold, so PPE denies that request with
+`policy.restrict_conflict`. If it is a plugin's value that conflicts with one
+already there, PPE does not deny. It leaves a constraint that no backend meets, with
+`on_empty: deny`, and the host must refuse the request. The result rides out on the typed
 `candidate_constraint` extension (see [Extensions](../concepts/extensions.md)) —
 the same in-process channel minted delegation tokens use, not a request header.
 

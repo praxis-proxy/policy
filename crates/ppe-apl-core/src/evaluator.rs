@@ -14,7 +14,9 @@
 // Order comparison on a *present* value that is not a finite number is
 // not a boolean. `false` skips a deny rule; `true` inverts under `!`.
 // A definite sibling can settle `&` or `|` without coercing the comparison.
-// Otherwise the phase Denies with a fail-closed reason.
+// Otherwise the phase Denies with a fail-closed reason. The same goes for
+// `contains`, `in` and `not in` when a present value cannot be searched or
+// looked up.
 // The host drives the four phases separately by calling `evaluate_rules` once
 // per declared phase — phase orchestration lives in `praxis-policy-apl-runtime`.
 //
@@ -22,13 +24,18 @@
 //   - operators, actions, require
 //   - native fast-path, sync inside async outer
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::attributes::{AttributeBag, AttributeValue};
+use crate::attributes::{AttributeBag, AttributeValue, NotAPathSegment};
 use crate::pipeline::{Pipeline, ScanKind, Stage, TaintEvent, TaintScope, TypeCheck};
+use crate::route::Hidden;
 use crate::rules::{CompareOp, Condition, Effect, Expression, Literal, Rule};
-use crate::step::{FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
+use crate::step::{FieldAfterPlugins, FieldLocation, PdpResolver, PluginInvocation, PluginInvoker};
+
+/// What stands in the place of a value that a rule redacted.
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// Outcome of evaluating a phase's rule list.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +158,12 @@ fn eval_strict(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderabl
     }
 }
 
+/// Whether a stage with this condition runs. The answer is the one that [`hide`]
+/// gets, except that it is also `true` where `hide` denies.
+pub(crate) fn may_hold(expr: &Expression, bag: &AttributeBag) -> bool {
+    eval_expression(expr, bag).unwrap_or(true)
+}
+
 fn eval_expression(expr: &Expression, bag: &AttributeBag) -> Result<bool, Unorderable> {
     match expr {
         Expression::Condition(c) => eval_condition(c, bag),
@@ -209,19 +222,12 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
         // treated as an absent key: `IsTrue`/`Exists`/`Comparison` are
         // false, but `IsFalse` is true (absent is falsy — keeps
         // `require(...)` fail-closed when the keyed lookup can't resolve).
-        Condition::IsTrue { key } => Ok(bag
-            .resolve_key(key)
-            .map(|k| bag.get_bool(&k).unwrap_or(false))
-            .unwrap_or(false)),
-        Condition::IsFalse { key } => Ok(bag
-            .resolve_key(key)
-            .map(|k| !bag.get_bool(&k).unwrap_or(false))
-            .unwrap_or(true)),
-        Condition::Exists { key } => Ok(bag
-            .resolve_key(key)
+        Condition::IsTrue { key } => is_true(key, bag),
+        Condition::IsFalse { key } => Ok(!is_true(key, bag)?),
+        Condition::Exists { key } => Ok(resolve(key, bag)?
             .map(|k| bag.contains(&k))
             .unwrap_or(false)),
-        Condition::Comparison { key, op, value } => match bag.resolve_key(key) {
+        Condition::Comparison { key, op, value } => match resolve(key, bag)? {
             Some(k) => eval_comparison(&k, *op, value, bag),
             // An unresolvable interpolated path is an absent key.
             None => Ok(matches!(*op, CompareOp::NotEq)),
@@ -231,16 +237,109 @@ fn eval_condition(cond: &Condition, bag: &AttributeBag) -> Result<bool, Unordera
             set_key,
             negate,
         } => {
-            let in_set = match bag.resolve_key(value_key).zip(bag.resolve_key(set_key)) {
-                Some((vk, sk)) => match (bag.get_string(&vk), bag.get_string_set(&sk)) {
-                    (Some(s), Some(set)) => set.contains(s),
-                    _ => false, // missing key or wrong type → not in set
+            let in_set = match resolve(value_key, bag)?.zip(resolve(set_key, bag)?) {
+                Some((vk, sk)) => match (bag.get(&vk), bag.get(&sk)) {
+                    // As for `contains`: whoever writes the list could lift a
+                    // deny rule by adding `{}` to it.
+                    (Some(_), Some(list)) if is_unsearchable(&sk, list, bag) => {
+                        return Err(Unorderable {
+                            key: sk.into_owned(),
+                            why: UNSEARCHABLE,
+                        });
+                    },
+                    // Whoever sends the value picks its type, so one that
+                    // cannot be looked up is not an answer either.
+                    (Some(value), Some(AttributeValue::StringSet(set))) => {
+                        let Some(text) = list_item_text(value) else {
+                            return Err(Unorderable {
+                                key: vk.into_owned(),
+                                why: NOT_AN_ITEM,
+                            });
+                        };
+                        set.contains(text.as_ref())
+                    },
+                    _ => false, // missing key, or `sk` is not a list → not in set
                 },
                 None => false, // an interpolated key didn't resolve
             };
             Ok(if *negate { !in_set } else { in_set })
         },
     }
+}
+
+/// The bag key that `key` names, or `None` if it goes through an absent value.
+/// A key with more than one value cannot be read, whatever the question.
+fn resolve<'a>(key: &'a str, bag: &AttributeBag) -> Result<Option<Cow<'a, str>>, Unorderable> {
+    let key = bag
+        .lookup_key(key)
+        .map_err(|NotAPathSegment(inner)| Unorderable {
+            key: inner.to_owned(),
+            why: NOT_A_SEGMENT,
+        })?;
+    match key {
+        Some(key) if bag.is_ambiguous(&key) => Err(Unorderable {
+            key: key.into_owned(),
+            why: AMBIGUOUS,
+        }),
+        key => Ok(key),
+    }
+}
+
+/// Whether the Boolean at `key` is true. An absent one is not. "No" for a value
+/// of another type would let a caller lift `args.flag: deny` by sending
+/// `"true"`, and "yes" would let `"no"` satisfy `require(args.flag)`.
+fn is_true(key: &str, bag: &AttributeBag) -> Result<bool, Unorderable> {
+    let Some(key) = resolve(key, bag)? else {
+        return Ok(false);
+    };
+    match bag.get(&key) {
+        None => Ok(false),
+        Some(AttributeValue::Bool(value)) => Ok(*value),
+        Some(_) => Err(Unorderable {
+            key: key.into_owned(),
+            why: NOT_A_BOOLEAN,
+        }),
+    }
+}
+
+/// Whether the list at `key` was not kept, or holds a number that may have been
+/// rounded, so that what it holds is not known.
+fn is_unsearchable(key: &str, list: &AttributeValue, bag: &AttributeBag) -> bool {
+    matches!(list, AttributeValue::NonScalar) || bag.is_rounded_list(key)
+}
+
+/// `value` as a list keeps it, or `None` if it has no exact form there. A list
+/// keeps numbers and Booleans as text, so `5` and `5.0` are both looked up as
+/// `"5"`.
+fn list_item_text(value: &AttributeValue) -> Option<Cow<'_, str>> {
+    match value {
+        AttributeValue::String(s) => Some(Cow::Borrowed(s)),
+        AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
+        AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+        AttributeValue::Float(f) => whole_number_text(*f).map(Cow::Owned),
+        AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
+    }
+}
+
+/// As [`list_item_text`], for a value that the policy names.
+pub(crate) fn literal_item_text(literal: &Literal) -> Option<Cow<'_, str>> {
+    match literal {
+        Literal::String(s) => Some(Cow::Borrowed(s)),
+        Literal::Int(i) => Some(Cow::Owned(i.to_string())),
+        Literal::Bool(b) => Some(Cow::Owned(b.to_string())),
+        Literal::Float(f) => whole_number_text(*f).map(Cow::Owned),
+    }
+}
+
+/// `f` as a list keeps it, or `None` for a fraction, and past 2^53, where a
+/// float may stand for a neighbor.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "`f` is whole and below 2^53, so the casts are exact"
+)]
+fn whole_number_text(f: f64) -> Option<String> {
+    (f.fract() == 0.0 && f.abs() < F64_EXACT_INT_BOUND as f64).then(|| (f as i64).to_string())
 }
 
 fn eval_comparison(
@@ -259,16 +358,37 @@ fn eval_comparison(
     };
 
     match op {
-        CompareOp::Contains => Ok(match (attr, lit) {
-            (AttributeValue::StringSet(_), Literal::String(s)) => bag.set_contains(key, s),
-            _ => false,
-        }),
+        CompareOp::Contains => match (attr, lit) {
+            // "No" would let a caller lift a deny rule by adding `{}` to the
+            // list.
+            _ if is_unsearchable(key, attr, bag) => Err(Unorderable {
+                key: key.to_owned(),
+                why: UNSEARCHABLE,
+            }),
+            (AttributeValue::StringSet(list), _) => match literal_item_text(lit) {
+                Some(text) => Ok(list.contains(text.as_ref())),
+                None => Err(Unorderable {
+                    key: key.to_owned(),
+                    why: NOT_A_LITERAL_ITEM,
+                }),
+            },
+            _ => Ok(false),
+        },
         CompareOp::StartsWith => Ok(match (attr, lit) {
             (AttributeValue::String(value), Literal::String(prefix)) => value.starts_with(prefix),
             _ => false,
         }),
-        CompareOp::Eq => Ok(values_eq(attr, lit)),
-        CompareOp::NotEq => Ok(!values_eq(attr, lit)),
+        CompareOp::Eq | CompareOp::NotEq => {
+            // The caller picks how a number is written, so a rounded one that
+            // meets the literal could be the number a deny rule names.
+            if may_be_equal_by_rounding(attr, lit) {
+                return Err(Unorderable {
+                    key: key.to_owned(),
+                    why: INEXACT,
+                });
+            }
+            Ok(values_eq(attr, lit) == matches!(op, CompareOp::Eq))
+        },
         CompareOp::Gt => order_compare(key, attr, lit, OrderOp::Gt),
         CompareOp::GtEq => order_compare(key, attr, lit, OrderOp::GtEq),
         CompareOp::Lt => order_compare(key, attr, lit, OrderOp::Lt),
@@ -284,23 +404,34 @@ fn order_compare(
 ) -> Result<bool, Unorderable> {
     numeric_compare(attr, lit, op).map_err(|()| Unorderable {
         key: key.to_owned(),
+        why: INEXACT,
     })
 }
 
-/// An order operator was applied to a value that cannot be ordered
-/// exactly. There is no boolean that is safe to return: `false` skips
+/// A comparison was applied to a value that cannot be compared
+/// exactly, or searched. There is no boolean that is safe to return: `false` skips
 /// a deny rule, `true` inverts under `!`. The phase Denies instead.
 #[derive(Debug)]
 struct Unorderable {
     key: String,
+    why: &'static str,
 }
+
+const INEXACT: &str = "value is not a finite number, or is too large to compare exactly";
+const UNSEARCHABLE: &str =
+    "value is not a list of plain, exact values that `contains` or `in` can search";
+const AMBIGUOUS: &str = "the request gives it more than one value";
+const NOT_A_BOOLEAN: &str = "value is not a Boolean, which a path on its own must be";
+const NOT_A_SEGMENT: &str = "value cannot be looked up exactly between `[` and `]`";
+const NOT_AN_ITEM: &str = "value is not text, a whole number or a Boolean that `in` can look up";
+const NOT_A_LITERAL_ITEM: &str =
+    "the policy does not name text, a whole number or a Boolean that `contains` can look up";
 
 impl Unorderable {
     fn reason(&self) -> String {
         format!(
-            "order comparison on `{}` failed (fail-closed): value is not a finite number, \
-             or an integer that cannot be compared exactly through f64",
-            self.key
+            "comparison on `{}` failed (fail-closed): {}",
+            self.key, self.why
         )
     }
 }
@@ -334,9 +465,26 @@ fn values_eq(attr: &AttributeValue, lit: &Literal) -> bool {
     }
 }
 
+/// Whether `attr` and `lit` are numbers, at least one of them a float, that
+/// only rounding may have made equal. An integer is rounded here as a float
+/// that was sent in its place would have been.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the rounding is what is being asked about"
+)]
+fn may_be_equal_by_rounding(attr: &AttributeValue, lit: &Literal) -> bool {
+    match (attr, lit) {
+        (AttributeValue::Float(a), Literal::Float(b)) => may_have_rounded_together(*a, *b),
+        (AttributeValue::Int(a), Literal::Float(b)) => may_have_rounded_together(*a as f64, *b),
+        (AttributeValue::Float(a), Literal::Int(b)) => may_have_rounded_together(*a, *b as f64),
+        _ => false,
+    }
+}
+
 /// Exact mixed equality: `f` must be a whole number in the `i64` range that
-/// converts back to `i`. Promoting `i` to `f64` instead would make 2^53 + 1
-/// equal 2^53. `NaN` and infinities equal no integer; `-0.0` equals `0`.
+/// converts back to `i`. [`may_be_equal_by_rounding`] has taken out the pairs
+/// that this cannot tell apart. `NaN` and infinities equal no integer; `-0.0`
+/// equals `0`.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "`f` is whole and inside the i64 range, so the cast is exact"
@@ -375,6 +523,9 @@ fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<
     // too, same as `NaN`.
     let a = coerce_f64_attr(attr).ok_or(())?;
     let b = coerce_f64_lit(lit).ok_or(())?;
+    if may_have_rounded_together(a, b) {
+        return Err(());
+    }
     Ok(match op {
         OrderOp::Gt => a > b,
         OrderOp::GtEq => a >= b,
@@ -386,6 +537,19 @@ fn numeric_compare(attr: &AttributeValue, lit: &Literal, op: OrderOp) -> Result<
 /// Largest `|n|` for which every integer in `[-n, n]` is a distinct `f64`.
 /// Above this, mixed int/float order would collapse distinct amounts.
 const F64_EXACT_INT_BOUND: i64 = 9_007_199_254_740_992; // 2^53
+
+/// Whether two floats are equal but may stand for different numbers. A string,
+/// a literal or a JSON integer outside the `i64` range is rounded when it is
+/// read as `f64`. Rounding keeps order, so two floats that differ are still
+/// answered; past 2^53 two that are equal are not.
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "only values that rounding made identical are in question, and 2^53 is exact"
+)]
+fn may_have_rounded_together(a: f64, b: f64) -> bool {
+    a == b && a.abs() >= F64_EXACT_INT_BOUND as f64
+}
 
 /// Convert `n` to `f64` only when the conversion is exact.
 #[allow(
@@ -431,8 +595,8 @@ fn coerce_f64_lit(lit: &Literal) -> Option<f64> {
 /// Integer spellings go through [`i64_as_exact_f64`]. `parse::<f64>()`
 /// rounds `"9007199254740993"` onto 2^53, which is the same collapse the
 /// `Int` arm refuses — LLM tool arguments arrive as strings, so that is
-/// the operand shape the bound was written for. Fractional strings still
-/// parse as `f64`.
+/// the operand shape the bound was written for. Other spellings parse as
+/// `f64`, and [`may_have_rounded_together`] catches the ones that collapse.
 fn coerce_f64_numeric_string(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Ok(n) = s.parse::<i64>() {
@@ -653,7 +817,8 @@ impl Drop for AbortOnDrop {
 
 /// Evaluate a decision point condition the way a PDP step is called: on its
 /// own task, under the same 30 second budget, so a panic or hang is an error.
-/// Input too deep for any resolver is an error too.
+/// Input too deep for any resolver is an error too, and so is a bag with an
+/// ambiguous attribute: which attributes the condition reads is not known.
 ///
 /// Authorization's `when:` and authentication's conditions both use it. The
 /// bag moves into the task as an `Arc` clone, so a caller evaluating several
@@ -662,7 +827,8 @@ impl Drop for AbortOnDrop {
 /// # Errors
 ///
 /// The resolver's error, or [`PdpError::Dispatch`](crate::step::PdpError::Dispatch)
-/// for a timeout, panic, cancellation or input nested too deep.
+/// for a timeout, panic, cancellation, input nested too deep or an ambiguous
+/// attribute.
 pub async fn evaluate_condition_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
@@ -674,6 +840,11 @@ pub async fn evaluate_condition_contained(
             "input nests deeper than {} levels",
             crate::route::MAX_STRUCTURED_DEPTH
         )));
+    }
+    if bag.has_ambiguous() {
+        return Err(crate::step::PdpError::Dispatch(
+            "the request gives an attribute more than one value".to_owned(),
+        ));
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -694,7 +865,8 @@ pub async fn evaluate_condition_contained(
 ///
 /// The structured input moves into the task as `Arc` clones only. Input
 /// that is [too deep](crate::route::StructuredInput::too_deep) denies here,
-/// so no resolver sees it.
+/// so no resolver sees it. So does a bag with an ambiguous attribute. A resolver
+/// would see it as absent, and a deny rule that reads it would not fire.
 async fn evaluate_pdp_contained(
     pdp: &Arc<dyn PdpResolver>,
     call: &crate::step::PdpCall,
@@ -706,6 +878,9 @@ async fn evaluate_pdp_contained(
     }
     if structured.too_deep() {
         return Ok(crate::step::PdpDecision::input_too_deep());
+    }
+    if bag.has_ambiguous() {
+        return Ok(crate::step::PdpDecision::ambiguous_attribute());
     }
     let pdp = Arc::clone(pdp);
     let call = call.clone();
@@ -1287,6 +1462,15 @@ async fn dispatch_elicitation(
     // attribute vocabulary lives here in the runtime, so the invoker
     // receives the resolved identity rather than re-deriving it.
     //
+    // Two ids leave open which approval this is. Asking for a new one instead
+    // would hide that.
+    if bag.is_ambiguous(bk::ID) {
+        return reject(
+            "the request presents more than one elicitation id".to_owned(),
+            elicitation_codes::INVALID,
+        );
+    }
+
     // A retry resolves `from` too: the presented approval must come from
     // the approver this request selects, and without one it cannot.
     let presented = bag.get_string(bk::ID).map(str::to_owned);
@@ -1546,6 +1730,18 @@ fn dispatch_parallel<'a>(
                     &mut branch_payload,
                 ))
                 .await;
+                // Config-load rejects an approval here. A policy built in code
+                // can still hold one, and a parallel step cannot suspend.
+                let outcome = match outcome {
+                    EffectOutcome::Pending(pending) => EffectOutcome::Halt(Decision::Deny {
+                        reason: Some(format!(
+                            "approval by `{}` cannot be awaited inside `parallel:` (fail-closed)",
+                            pending.plugin_name
+                        )),
+                        rule_source: pending.source,
+                    }),
+                    outcome => outcome,
+                };
                 (outcome, branch_taints, branch_constraints)
             }));
         }
@@ -1566,8 +1762,8 @@ fn dispatch_parallel<'a>(
         // Aggregate in input order: append every branch's taints; pick
         // the first Halt (by branch index, not wall-clock order) as the
         // overall result. Aborted branches contribute no taints — they
-        // were cancelled because a sibling already denied. A panicked
-        // or timed-out branch is a Halt: dropping it would let a
+        // were cancelled because a sibling already denied. A panicked,
+        // lost or timed-out branch is a Halt: dropping it would let a
         // sibling Allow stand in for a gate that never finished, which
         // is the same fail-open shape as pairing a Deny with Aborted.
         let mut first_halt: Option<Decision> = None;
@@ -1589,6 +1785,21 @@ fn dispatch_parallel<'a>(
                 BranchOutcome::Aborted => {
                     // Short-circuit cancelled this branch — intentional,
                     // no diagnostic needed.
+                },
+                BranchOutcome::Lost => {
+                    // Cancelled although no sibling denied, so this gate
+                    // never finished and cannot become Allow.
+                    if first_halt.is_none() {
+                        let label = effects
+                            .get(idx)
+                            .map_or_else(|| "unknown".to_owned(), parallel_branch_label);
+                        first_halt = Some(Decision::Deny {
+                            reason: Some(format!(
+                                "parallel branch {idx} ({label}) ended without a result (fail-closed)"
+                            )),
+                            rule_source: fallback_source.to_owned(),
+                        });
+                    }
                 },
                 BranchOutcome::TimedOut => {
                     // Unreachable today (no per-branch timeout
@@ -1676,29 +1887,14 @@ async fn dispatch_field_op(
     result_modified: &mut bool,
     payload: &mut crate::route::RoutePayload,
 ) -> EffectOutcome {
-    use crate::route::{apply_omissions, field_parents, get_concrete, omit_field, set_concrete};
     use crate::step::DispatchPhase;
 
     // Pick the right side of the payload based on the path prefix.
     // Out-of-phase ops drop silently (see the doc comment).
-    #[derive(Clone, Copy)]
-    enum Side {
-        Args,
-        Result,
-    }
-    let (root, subpath, side) = if let Some(rest) = path.strip_prefix("args.") {
-        if !matches!(phase, DispatchPhase::Pre) {
-            return EffectOutcome::Continue;
-        }
-        (&mut payload.args, rest, Side::Args)
+    let (field, of_phase, modified) = if let Some(rest) = path.strip_prefix("args.") {
+        (rest, DispatchPhase::Pre, args_modified)
     } else if let Some(rest) = path.strip_prefix("result.") {
-        if !matches!(phase, DispatchPhase::Post) {
-            return EffectOutcome::Continue;
-        }
-        let Some(result) = payload.result.as_mut() else {
-            return EffectOutcome::Continue;
-        };
-        (result, rest, Side::Result)
+        (rest, DispatchPhase::Post, result_modified)
     } else {
         return EffectOutcome::Halt(Decision::Deny {
             reason: Some(format!(
@@ -1707,88 +1903,17 @@ async fn dispatch_field_op(
             rule_source: fallback_source.to_owned(),
         });
     };
-
-    // Expand intermediate arrays; excessive fan-out and a dotted member the
-    // op cannot reach fail closed.
-    let paths = match crate::route::field_rule_paths(root, subpath, stages) {
-        Ok(paths) => paths,
-        Err(crate::route::FieldPathRefusal::TooMany) => {
-            return EffectOutcome::Halt(Decision::Deny {
-                reason: Some(format!(
-                    "FieldOp path `{path}` expands to too many elements to redact safely"
-                )),
-                rule_source: fallback_source.to_owned(),
-            });
-        },
-        Err(refusal) => {
-            let side = match side {
-                Side::Args => "args",
-                Side::Result => "result",
-            };
-            return EffectOutcome::Halt(Decision::Deny {
-                reason: Some(refusal.reason(side, subpath)),
-                rule_source: refusal.code(side, fallback_source),
-            });
-        },
-    };
-
-    let pipeline = crate::pipeline::Pipeline {
+    if phase != of_phase {
+        return EffectOutcome::Continue;
+    }
+    let pipeline = Pipeline {
         stages: stages.to_vec(),
     };
-    let mark_modified = |side: Side, args: &mut bool, result: &mut bool| match side {
-        Side::Args => *args = true,
-        Side::Result => *result = true,
-    };
-    let mut omissions = Vec::new();
-    for concrete in paths {
-        let Some(current) = get_concrete(root, &concrete).cloned() else {
-            continue; // missing field on this element → silent no-op
-        };
-        // Plugins receive a root-relative field name; deny messages use the
-        // prefixed path to identify the args or result side.
-        let parents = field_parents(root, &concrete).unwrap_or_default();
-        let location = FieldLocation {
-            path: &concrete,
-            parents: &parents,
-        };
-        let eval =
-            evaluate_pipeline_at(&pipeline, &current, bag, plugins, subpath, phase, location).await;
-        taints.extend(eval.taints);
-        match eval.outcome {
-            FieldOutcome::Pass => {},
-            FieldOutcome::Replace(new_val) => {
-                if set_concrete(root, &concrete, new_val) {
-                    plugins
-                        .record_field_write(
-                            &concrete,
-                            phase,
-                            get_concrete(root, &concrete),
-                            &parents,
-                        )
-                        .await;
-                    mark_modified(side, args_modified, result_modified);
-                }
-            },
-            FieldOutcome::Omit => {
-                if omit_field(root, concrete, &mut omissions, plugins, phase).await {
-                    mark_modified(side, args_modified, result_modified);
-                }
-            },
-            FieldOutcome::Deny { reason, .. } => {
-                if apply_omissions(root, &mut omissions, plugins, phase).await {
-                    mark_modified(side, args_modified, result_modified);
-                }
-                return EffectOutcome::Halt(Decision::Deny {
-                    reason: Some(reason),
-                    rule_source: fallback_source.to_owned(),
-                });
-            },
-        }
+    let rule = (field, &pipeline, fallback_source);
+    match crate::route::run_field_rule(payload, phase, rule, bag, plugins, taints, modified).await {
+        Ok(()) => EffectOutcome::Continue,
+        Err(decision) => EffectOutcome::Halt(decision),
     }
-    if apply_omissions(root, &mut omissions, plugins, phase).await {
-        mark_modified(side, args_modified, result_modified);
-    }
-    EffectOutcome::Continue
 }
 
 /// Result of running a pipeline against one field's value.
@@ -1857,10 +1982,23 @@ pub async fn evaluate_pipeline(
         path: &path,
         parents: &[],
     };
-    evaluate_pipeline_at(pipeline, value, bag, plugins, field_name, phase, location).await
+    evaluate_pipeline_at(
+        pipeline,
+        value,
+        bag,
+        plugins,
+        field_name,
+        phase,
+        location,
+        &Hidden::default(),
+    )
+    .await
 }
 
 /// Evaluate one expanded field without splitting keys that contain dots.
+///
+/// `hidden` is what the rules before this one hid.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_pipeline_at(
     pipeline: &Pipeline,
     value: &serde_json::Value,
@@ -1869,6 +2007,7 @@ pub(crate) async fn evaluate_pipeline_at(
     field_name: &str,
     phase: crate::step::DispatchPhase,
     location: FieldLocation<'_>,
+    hidden: &Hidden,
 ) -> PipelineEvaluation {
     let mut current = value.clone();
     let mut replaced = false;
@@ -1876,184 +2015,39 @@ pub(crate) async fn evaluate_pipeline_at(
 
     for (idx, stage) in pipeline.stages.iter().enumerate() {
         match stage {
-            Stage::Type(tc) => {
-                if !type_check(tc, &current) {
+            Stage::Type(_)
+            | Stage::Length { .. }
+            | Stage::Range { .. }
+            | Stage::Enum { .. }
+            | Stage::Regex { .. }
+            | Stage::Validate { .. } => {
+                if let Err(reason) = check(stage, &current) {
                     return PipelineEvaluation {
                         outcome: FieldOutcome::Deny {
-                            reason: format!("expected {:?}, got {}", tc, value_kind(&current)),
+                            reason,
                             stage_index: idx,
                         },
                         taints,
                     };
                 }
             },
-            Stage::Length { min, max } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "len(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                let len = s.chars().count();
-                if min.is_some_and(|m| len < m) || max.is_some_and(|m| len > m) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("length {len} outside [{min:?}, {max:?}]"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Range { min, max } => {
-                let Some(n) = current.as_i64() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "range requires integer value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value {n} outside [{min:?}, {max:?}]"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Enum { values } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "enum(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if !values.iter().any(|v| v == s) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value `{s}` not in enum {values:?}"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Regex { pattern } => {
-                // Compile-at-eval for now. A future step can swap to a
-                // route-level pre-compile cache keyed by pattern.
-                let re = match regex::Regex::new(pattern) {
-                    Ok(r) => r,
-                    Err(e) => {
+
+            Stage::Mask { .. } | Stage::Redact { .. } | Stage::Hash => {
+                match hide(stage, &current, bag) {
+                    Ok(Some(hidden)) => {
+                        current = hidden;
+                        replaced = true;
+                    },
+                    Ok(None) => {},
+                    Err(reason) => {
                         return PipelineEvaluation {
                             outcome: FieldOutcome::Deny {
-                                reason: format!("invalid regex `{pattern}`: {e}"),
+                                reason,
                                 stage_index: idx,
                             },
                             taints,
                         };
                     },
-                };
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "regex requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                if !re.is_match(s) {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!("value did not match regex `{pattern}`"),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                }
-            },
-            Stage::Validate { name } => {
-                // Named-validator dispatch is not implemented in this
-                // build. The parser rejects `validate(...)` at compile
-                // time (parser.rs); this branch covers IR built
-                // programmatically bypassing the parser. Same shape
-                // as the parser's diagnostic — operators reach for
-                // `regex(...)` or `run(...)` instead.
-                return PipelineEvaluation {
-                    outcome: FieldOutcome::Deny {
-                        reason: format!(
-                            "`validate({name})` is not implemented; use `regex(...)` \
-                             or `run({name})` instead",
-                        ),
-                        stage_index: idx,
-                    },
-                    taints,
-                };
-            },
-
-            Stage::Mask { keep_last } => {
-                let Some(s) = current.as_str() else {
-                    return PipelineEvaluation {
-                        outcome: FieldOutcome::Deny {
-                            reason: format!(
-                                "mask(...) requires string value, got {}",
-                                value_kind(&current)
-                            ),
-                            stage_index: idx,
-                        },
-                        taints,
-                    };
-                };
-                let chars: Vec<char> = s.chars().collect();
-                let keep = (*keep_last).min(chars.len());
-                let mask_count = chars.len() - keep;
-                let masked: String = std::iter::repeat_n('*', mask_count)
-                    .chain(chars.into_iter().skip(mask_count))
-                    .collect();
-                current = serde_json::Value::String(masked);
-                replaced = true;
-            },
-            Stage::Redact { condition } => {
-                let should_redact = match condition {
-                    None => true,
-                    Some(expr) => match eval_expression(expr, bag) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            return PipelineEvaluation {
-                                outcome: FieldOutcome::Deny {
-                                    reason: err.reason(),
-                                    stage_index: idx,
-                                },
-                                taints,
-                            };
-                        },
-                    },
-                };
-                if should_redact {
-                    current = serde_json::Value::String("[REDACTED]".into());
-                    replaced = true;
                 }
             },
             Stage::Omit => {
@@ -2061,15 +2055,6 @@ pub(crate) async fn evaluate_pipeline_at(
                     outcome: FieldOutcome::Omit,
                     taints,
                 };
-            },
-            Stage::Hash => {
-                // Simple deterministic digest — DefaultHasher is fine for
-                // de-identification (not for cryptographic use).
-                use std::hash::{Hash as _, Hasher as _};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                value_for_hash(&current).hash(&mut h);
-                current = serde_json::Value::String(format!("hash:{:016x}", h.finish()));
-                replaced = true;
             },
 
             Stage::Taint { label, scopes } => {
@@ -2079,13 +2064,13 @@ pub(crate) async fn evaluate_pipeline_at(
                 });
             },
             Stage::Plugin { name } => {
-                // Known limitation: `current` carries the edits earlier
-                // stages made, but the invoker's payload does not — a
-                // `mask` before this stage is visible here and invisible
-                // to the plugin, which reads the field from the payload.
-                // Pushing interim pipeline state into the payload would
-                // change what every later plugin in the request sees, so
-                // it's left alone deliberately.
+                // `current` carries the edits earlier stages made, but the
+                // invoker's payload does not — a `mask` before this stage is
+                // visible here and invisible to the plugin, which reads the
+                // field from the payload. Pushing interim pipeline state
+                // into the payload would change what every later plugin in
+                // the request sees, so the edits are made again on what the
+                // plugin returns.
                 let invocation = PluginInvocation::Field {
                     name: field_name,
                     value: &current,
@@ -2100,9 +2085,45 @@ pub(crate) async fn evaluate_pipeline_at(
                         taints.extend(outcome.taints);
                         match outcome.decision {
                             Decision::Allow => {
-                                if let Some(new_value) = outcome.modified_value {
-                                    current = new_value;
-                                    replaced = true;
+                                let written = match outcome.modified_value {
+                                    Some(value) => value,
+                                    None if plugins.field_after_plugins(phase, location).await
+                                        == FieldAfterPlugins::Removed =>
+                                    {
+                                        return PipelineEvaluation {
+                                            outcome: FieldOutcome::Omit,
+                                            taints,
+                                        };
+                                    },
+                                    None => continue,
+                                };
+                                match hidden.hide_value(location.path, written) {
+                                    Ok(value) => current = value,
+                                    Err(reason) => {
+                                        return PipelineEvaluation {
+                                            outcome: FieldOutcome::Deny {
+                                                reason,
+                                                stage_index: idx,
+                                            },
+                                            taints,
+                                        };
+                                    },
+                                }
+                                replaced = true;
+                                for earlier in pipeline.stages.iter().take(idx) {
+                                    match hide(earlier, &current, bag) {
+                                        Ok(Some(hidden)) => current = hidden,
+                                        Ok(None) => {},
+                                        Err(reason) => {
+                                            return PipelineEvaluation {
+                                                outcome: FieldOutcome::Deny {
+                                                    reason,
+                                                    stage_index: idx,
+                                                },
+                                                taints,
+                                            };
+                                        },
+                                    }
                                 }
                             },
                             Decision::Deny { reason, .. } => {
@@ -2135,17 +2156,16 @@ pub(crate) async fn evaluate_pipeline_at(
                 // lives in run(...) variants of the same scanners; this
                 // stage just records the label so downstream policies can
                 // gate on it. `pii.redact` additionally rewrites the value.
-                let (label, redact): (&str, bool) = match kind {
-                    ScanKind::PiiDetect => ("PII", false),
-                    ScanKind::PiiRedact => ("PII", true),
-                    ScanKind::InjectionScan => ("injection", false),
+                let label = match kind {
+                    ScanKind::PiiDetect | ScanKind::PiiRedact => "PII",
+                    ScanKind::InjectionScan => "injection",
                 };
                 taints.push(TaintEvent {
                     label: label.to_owned(),
                     scopes: vec![TaintScope::Session],
                 });
-                if redact {
-                    current = serde_json::Value::String("[REDACTED]".into());
+                if let Ok(Some(hidden)) = hide(stage, &current, bag) {
+                    current = hidden;
                     replaced = true;
                 }
             },
@@ -2158,6 +2178,145 @@ pub(crate) async fn evaluate_pipeline_at(
         FieldOutcome::Pass
     };
     PipelineEvaluation { outcome, taints }
+}
+
+/// Whether `stage` is a check, which [`check`] runs.
+pub(crate) fn is_check(stage: &Stage) -> bool {
+    matches!(
+        stage,
+        Stage::Type(_)
+            | Stage::Length { .. }
+            | Stage::Range { .. }
+            | Stage::Enum { .. }
+            | Stage::Regex { .. }
+            | Stage::Validate { .. }
+    )
+}
+
+/// Whether `value` passes `stage`, if that is a check: a type, `len`, a range,
+/// `enum`, `regex` or `validate`. Any other stage passes. A check reads nothing
+/// but the value, so it can run again on a value that a plugin writes later.
+///
+/// # Errors
+///
+/// Why the value does not pass.
+pub(crate) fn check(stage: &Stage, value: &serde_json::Value) -> Result<(), String> {
+    match stage {
+        Stage::Type(tc) if !type_check(tc, value) => {
+            Err(format!("expected {:?}, got {}", tc, value_kind(value)))
+        },
+        Stage::Length { min, max } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "len(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            let len = s.chars().count();
+            if min.is_some_and(|m| len < m) || max.is_some_and(|m| len > m) {
+                return Err(format!("length {len} outside [{min:?}, {max:?}]"));
+            }
+            Ok(())
+        },
+        Stage::Range { min, max } => {
+            let Some(n) = value.as_i64() else {
+                return Err(format!(
+                    "range requires integer value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
+                return Err(format!("value outside [{min:?}, {max:?}]"));
+            }
+            Ok(())
+        },
+        Stage::Enum { values } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "enum(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if !values.iter().any(|v| v == s) {
+                return Err(format!("value not in enum {values:?}"));
+            }
+            Ok(())
+        },
+        Stage::Regex { pattern } => {
+            // Compile-at-eval for now. A future step can swap to a
+            // route-level pre-compile cache keyed by pattern.
+            let re = regex::Regex::new(pattern)
+                .map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "regex requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            if !re.is_match(s) {
+                return Err(format!("value did not match regex `{pattern}`"));
+            }
+            Ok(())
+        },
+        // Named-validator dispatch is not implemented in this build. The parser
+        // rejects `validate(...)` at compile time (parser.rs); this branch covers
+        // IR built programmatically bypassing the parser. Same shape as the
+        // parser's diagnostic — operators reach for `regex(...)` or `run(...)`
+        // instead.
+        Stage::Validate { name } => Err(format!(
+            "`validate({name})` is not implemented; use `regex(...)` or `run({name})` instead",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What `stage` puts in the place of `value` to hide it, or `None` if it leaves
+/// the value as it is. `omit` ends the pipeline, so it is not among these.
+///
+/// # Errors
+///
+/// The reason to deny when the stage cannot do its part.
+pub(crate) fn hide(
+    stage: &Stage,
+    value: &serde_json::Value,
+    bag: &AttributeBag,
+) -> Result<Option<serde_json::Value>, String> {
+    let hidden = match stage {
+        Stage::Mask { keep_last } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!(
+                    "mask(...) requires string value, got {}",
+                    value_kind(value)
+                ));
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let mask_count = chars.len().saturating_sub(*keep_last);
+            std::iter::repeat_n('*', mask_count)
+                .chain(chars.into_iter().skip(mask_count))
+                .collect()
+        },
+        Stage::Redact { condition } => {
+            if let Some(condition) = condition
+                && !eval_expression(condition, bag).map_err(|err| err.reason())?
+            {
+                return Ok(None);
+            }
+            REDACTED.to_owned()
+        },
+        Stage::Scan {
+            kind: ScanKind::PiiRedact,
+        } => REDACTED.to_owned(),
+        Stage::Hash => {
+            // Simple deterministic digest — DefaultHasher is fine for
+            // de-identification (not for cryptographic use).
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            value_for_hash(value).hash(&mut h);
+            format!("hash:{:016x}", h.finish())
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(serde_json::Value::String(hidden)))
 }
 
 fn type_check(tc: &TypeCheck, v: &serde_json::Value) -> bool {
@@ -2387,6 +2546,92 @@ mod tests {
         }
     }
 
+    /// The strings and floats here stand for whole numbers that differ from the
+    /// literal and round onto it. Any answer could be the wrong one.
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the lossy conversion is the premise under test"
+    )]
+    fn numbers_that_rounding_made_equal_are_not_compared() {
+        let order = [
+            CompareOp::Gt,
+            CompareOp::GtEq,
+            CompareOp::Lt,
+            CompareOp::LtEq,
+        ];
+        let boundary = 9_007_199_254_740_992_i64; // 2^53
+        let from_json = u64::MAX as f64;
+        let refused = [
+            (
+                AttributeValue::from("9007199254740993.0"),
+                Literal::Int(boundary),
+                &order[..],
+            ),
+            (
+                AttributeValue::from("-9007199254740993.0"),
+                Literal::Int(-boundary),
+                &order[..],
+            ),
+            (
+                AttributeValue::from("9223372036854775809"),
+                Literal::Float(9.223_372_036_854_776e18),
+                &order[..],
+            ),
+            (
+                AttributeValue::Float(from_json),
+                Literal::Float(from_json),
+                &[
+                    CompareOp::Gt,
+                    CompareOp::GtEq,
+                    CompareOp::Lt,
+                    CompareOp::LtEq,
+                    CompareOp::Eq,
+                    CompareOp::NotEq,
+                ][..],
+            ),
+        ];
+        for (attr, lit, ops) in refused {
+            let mut bag = AttributeBag::new();
+            bag.set("args.amount", attr.clone());
+            for op in ops {
+                let answer = super::eval_comparison("args.amount", *op, &lit, &bag);
+                assert!(answer.is_err(), "{attr:?} {op:?} {lit:?} gave {answer:?}");
+            }
+        }
+    }
+
+    /// Rounding keeps order, so a large number away from the literal has a
+    /// certain answer and must not be refused.
+    #[test]
+    fn a_large_number_away_from_the_literal_still_compares() {
+        let mut bag = AttributeBag::new();
+        bag.set("args.text", "9223372036854775809");
+        bag.set("args.float", 1.8e19);
+        for key in ["args.text", "args.float"] {
+            assert!(eval_comparison(
+                key,
+                CompareOp::Gt,
+                &Literal::Int(10_000),
+                &bag
+            ));
+            assert!(!eval_comparison(
+                key,
+                CompareOp::LtEq,
+                &Literal::Int(10_000),
+                &bag
+            ));
+        }
+        let other = Literal::Float(1.9e19);
+        assert!(!eval_comparison("args.float", CompareOp::Eq, &other, &bag));
+        assert!(eval_comparison(
+            "args.float",
+            CompareOp::NotEq,
+            &other,
+            &bag
+        ));
+    }
+
     #[test]
     fn mixed_int_float_order_within_exact_range_still_compares() {
         let mut bag = AttributeBag::default();
@@ -2406,8 +2651,8 @@ mod tests {
         );
     }
 
-    /// Mixed int/float `==` is exact: an integer past 2^53 must not equal
-    /// the float it rounds onto, in either operand order.
+    /// Mixed int/float `==` is exact, in either operand order. From 2^53 on, an
+    /// integer and the float it rounds onto have no answer.
     #[test]
     #[allow(
         clippy::cast_precision_loss,
@@ -2418,35 +2663,47 @@ mod tests {
         let boundary = 9_007_199_254_740_992_i64; // 2^53
         let eq_both_ways = |i: i64, f: f64| {
             let mut bag = AttributeBag::default();
-            bag.set("args.n", AttributeValue::Int(i));
-            let int_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Float(f), &bag);
-            let int_ne = eval_comparison("args.n", CompareOp::NotEq, &Literal::Float(f), &bag);
-            bag.set("args.n", AttributeValue::Float(f));
-            let float_attr = eval_comparison("args.n", CompareOp::Eq, &Literal::Int(i), &bag);
+            let mut ask = |attr: AttributeValue, op, lit: &Literal| {
+                bag.set("args.n", attr);
+                super::eval_comparison("args.n", op, lit, &bag).ok()
+            };
+            let (int, float) = (AttributeValue::Int(i), AttributeValue::Float(f));
+            let answer = ask(int.clone(), CompareOp::Eq, &Literal::Float(f));
             assert_eq!(
-                int_attr, float_attr,
+                ask(float.clone(), CompareOp::Eq, &Literal::Int(i)),
+                answer,
                 "`==` must be symmetric for {i} and {f}"
             );
-            assert_eq!(int_ne, !int_attr, "`!=` must negate `==` for {i} and {f}");
-            int_attr
+            for not_equal in [
+                ask(int, CompareOp::NotEq, &Literal::Float(f)),
+                ask(float, CompareOp::NotEq, &Literal::Int(i)),
+            ] {
+                assert_eq!(
+                    not_equal,
+                    answer.map(|equal| !equal),
+                    "`!=` must negate `==` for {i} and {f}"
+                );
+            }
+            answer
         };
 
-        assert!(!eq_both_ways(big, boundary as f64), "2^53 + 1 is not 2^53");
-        assert!(eq_both_ways(boundary, boundary as f64), "2^53 is exact");
-        assert!(eq_both_ways(1, 1.0), "1 == 1.0");
-        assert!(!eq_both_ways(1, 1.5), "1 != 1.5");
-        assert!(eq_both_ways(0, -0.0), "0 == -0.0");
-        assert!(!eq_both_ways(0, f64::NAN), "NaN equals nothing");
-        assert!(
-            !eq_both_ways(i64::MAX, f64::INFINITY),
-            "infinity equals no integer"
-        );
-        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range.
-        assert!(
-            !eq_both_ways(i64::MAX, i64::MAX as f64),
-            "i64::MAX is not 2^63"
-        );
-        assert!(eq_both_ways(i64::MIN, i64::MIN as f64), "i64::MIN is -2^63");
+        assert_eq!(eq_both_ways(1, 1.0), Some(true));
+        assert_eq!(eq_both_ways(1, 1.5), Some(false));
+        assert_eq!(eq_both_ways(0, -0.0), Some(true));
+        assert_eq!(eq_both_ways(0, f64::NAN), Some(false));
+        assert_eq!(eq_both_ways(i64::MAX, f64::INFINITY), Some(false));
+
+        let below = boundary - 1;
+        assert_eq!(eq_both_ways(below, below as f64), Some(true));
+        assert_eq!(eq_both_ways(-below, -below as f64), Some(true));
+        assert_eq!(eq_both_ways(below, boundary as f64), Some(false));
+        assert_eq!(eq_both_ways(big, boundary as f64 + 2.0), Some(false));
+
+        // `i64::MAX as f64` rounds up to 2^63, one past the i64 range, and
+        // `i64::MIN as f64` could be the next integer below.
+        for i in [boundary, big, -boundary, -big, i64::MAX, i64::MIN] {
+            assert_eq!(eq_both_ways(i, i as f64), None, "{i}");
+        }
     }
 
     fn deny(reason: &str) -> Effect {
@@ -2517,6 +2774,130 @@ mod tests {
             "data.tenants[subject.tenant].data_region == 'us'",
             &bag
         ));
+    }
+
+    #[test]
+    fn an_ambiguous_attribute_has_no_answer() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        bag.set("data.envs", HashSet::from(["prod".to_owned()]));
+        bag.set_ambiguous("http.request_headers.env");
+        for src in [
+            "http.request_headers.env",
+            "exists(http.request_headers.env)",
+            "http.request_headers.env == 'prod'",
+            "http.request_headers.env != 'prod'",
+            "http.request_headers.env > 1",
+            "http.request_headers.env contains 'prod'",
+            "http.request_headers.env starts_with 'prod'",
+            "http.request_headers.env in data.envs",
+            "http.request_headers.env not in data.envs",
+            "subject.id in http.request_headers.env",
+            "exists(data.envs[http.request_headers.env])",
+        ] {
+            for rule in [
+                format!("{src}: deny"),
+                format!("!({src}): deny"),
+                format!("require({src})"),
+            ] {
+                let rule = crate::parser::parse_rule(&rule, "test").unwrap();
+                assert!(
+                    matches!(
+                        evaluate_rules(std::slice::from_ref(&rule), &bag),
+                        Decision::Deny { .. }
+                    ),
+                    "{rule:?}"
+                );
+            }
+        }
+        let rule = crate::parser::parse_rule("subject.id == 'eve': deny", "test").unwrap();
+        assert_eq!(
+            evaluate_rules(&[rule], &bag),
+            Decision::Allow,
+            "a rule that does not read it still decides"
+        );
+    }
+
+    #[test]
+    fn a_bare_path_has_an_answer_only_for_a_boolean() {
+        let allows = |rule: &str, bag: &AttributeBag| {
+            let rule = crate::parser::parse_rule(rule, "test").unwrap();
+            evaluate_rules(&[rule], bag) == Decision::Allow
+        };
+        let mut bag = AttributeBag::new();
+        assert!(allows("args.flag: deny", &bag));
+        assert!(allows("require(!args.flag)", &bag));
+        assert!(!allows("require(args.flag)", &bag));
+
+        for value in [true, false] {
+            bag.set("args.flag", value);
+            assert_eq!(allows("args.flag: deny", &bag), !value);
+            assert_eq!(allows("require(!args.flag)", &bag), !value);
+            assert_eq!(allows("require(args.flag)", &bag), value);
+        }
+
+        for value in [
+            AttributeValue::from("true"),
+            AttributeValue::from("false"),
+            AttributeValue::from(""),
+            AttributeValue::from(1_i64),
+            AttributeValue::from(0_i64),
+            AttributeValue::from(1.0),
+            AttributeValue::from(HashSet::from(["true".to_owned()])),
+            AttributeValue::NonScalar,
+        ] {
+            bag.set("args.flag", value.clone());
+            for rule in [
+                "args.flag: deny",
+                "!args.flag: deny",
+                "require(args.flag)",
+                "require(!args.flag)",
+                "args.flag | args.other: deny",
+            ] {
+                assert!(!allows(rule, &bag), "{rule} with {value:?}");
+            }
+            assert!(
+                allows("args.flag & args.other: deny", &bag),
+                "another part of the condition settles it: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inner_value_that_cannot_be_looked_up_has_no_answer() {
+        let mut bag = AttributeBag::new();
+        bag.set("data.ids", HashSet::from(["alice".to_owned()]));
+        bag.set("subject.id", "alice");
+        for value in [
+            AttributeValue::NonScalar,
+            AttributeValue::from(HashSet::from(["5".to_owned()])),
+            AttributeValue::from(9_007_199_254_740_992.0),
+        ] {
+            bag.set("args.id", value.clone());
+            for src in [
+                "data.acc[args.id].blocked",
+                "!data.acc[args.id].blocked",
+                "exists(data.acc[args.id].owner)",
+                "data.acc[args.id].owner == 'alice'",
+                "data.acc[args.id].owner != 'alice'",
+                "data.acc[args.id].limit < 5",
+                "data.acc[args.id].tags contains 'x'",
+                "data.acc[args.id].owner starts_with 'a'",
+                "data.acc[args.id].owner in data.ids",
+                "subject.id not in data.acc[args.id].banned",
+            ] {
+                for rule in [format!("{src}: deny"), format!("require({src})")] {
+                    let rule = crate::parser::parse_rule(&rule, "test").unwrap();
+                    assert!(
+                        matches!(
+                            evaluate_rules(std::slice::from_ref(&rule), &bag),
+                            Decision::Deny { .. }
+                        ),
+                        "{rule:?} with {value:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3272,6 +3653,155 @@ mod tests {
     }
 
     #[test]
+    fn contains_has_no_answer_for_a_value_that_was_not_kept() {
+        let mut bag = AttributeBag::new();
+        bag.set("args.tags", AttributeValue::NonScalar);
+        let has_secret = Expression::Condition(Condition::Comparison {
+            key: "args.tags".into(),
+            op: CompareOp::Contains,
+            value: "secret".into(),
+        });
+        // Under a negation a "no" would grant what the rule withholds.
+        for expr in [
+            has_secret.clone(),
+            Expression::Not(Box::new(has_secret.clone())),
+        ] {
+            let err = super::eval_expression(&expr, &bag).expect_err("no answer");
+            assert!(err.reason().contains("`args.tags`"), "{}", err.reason());
+            assert!(err.reason().contains("contains"), "{}", err.reason());
+        }
+
+        // An absent list holds nothing, so that is an answer.
+        assert!(!eval_expression(&has_secret, &AttributeBag::new()));
+    }
+
+    #[test]
+    fn in_has_no_answer_for_a_list_that_was_not_kept() {
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        bag.set("args.names", AttributeValue::NonScalar);
+        let in_names = |value: &str, negate| {
+            Expression::Condition(Condition::InSet {
+                value_key: value.into(),
+                set_key: "args.names".into(),
+                negate,
+            })
+        };
+        for negate in [false, true] {
+            let expr = in_names("subject.id", negate);
+            // Under a negation a guess would grant what the rule withholds.
+            for expr in [expr.clone(), Expression::Not(Box::new(expr))] {
+                let err = super::eval_expression(&expr, &bag).expect_err("no answer");
+                assert!(err.reason().contains("`args.names`"), "{}", err.reason());
+            }
+            // An absent value is in no list, whatever the list holds.
+            assert_eq!(
+                eval_expression(&in_names("subject.absent", negate), &bag),
+                negate
+            );
+        }
+
+        // An absent list holds nothing, so that is an answer. So is a text,
+        // which is not a list.
+        let mut bag = AttributeBag::new();
+        bag.set("subject.id", "alice");
+        for _ in 0..2 {
+            assert!(!eval_expression(&in_names("subject.id", false), &bag));
+            assert!(eval_expression(&in_names("subject.id", true), &bag));
+            bag.set("args.names", "alice");
+        }
+    }
+
+    #[test]
+    fn contains_looks_a_literal_up_as_the_list_keeps_it() {
+        let mut bag = AttributeBag::new();
+        let ids = ["5", "0", "true", "9007199254740993"].map(str::to_owned);
+        bag.set("args.ids", HashSet::from(ids.clone()));
+        bag.set("args.id", 5_i64);
+        bag.set("args.object", AttributeValue::NonScalar);
+        bag.set_rounded_list("args.rounded", HashSet::from(ids));
+        for (literal, listed) in [
+            ("'5'", Some(true)),
+            ("5", Some(true)),
+            ("5.0", Some(true)),
+            ("-0.0", Some(true)),
+            ("true", Some(true)),
+            ("9007199254740993", Some(true)),
+            ("'6'", Some(false)),
+            ("6", Some(false)),
+            ("-5", Some(false)),
+            ("false", Some(false)),
+            ("5.5", None),
+            ("9007199254740993.0", None),
+        ] {
+            let ask = |list: &str| {
+                // A policy built in code can hold a literal that the parser refuses.
+                let condition = match literal.parse() {
+                    Ok(number) if literal.contains('.') => {
+                        Expression::Condition(Condition::Comparison {
+                            key: list.to_owned(),
+                            op: CompareOp::Contains,
+                            value: Literal::Float(number),
+                        })
+                    },
+                    _ => crate::parser::parse_predicate(&format!("{list} contains {literal}"))
+                        .expect("a condition"),
+                };
+                super::eval_expression(&condition, &bag)
+            };
+            assert_eq!(ask("args.ids").ok(), listed, "{literal}");
+            // A caller could otherwise hide a number behind `{}` or a rounded one.
+            assert!(ask("args.object").is_err(), "{literal}");
+            assert!(ask("args.rounded").is_err(), "{literal}");
+            for no_list in ["args.id", "args.absent"] {
+                assert_eq!(ask(no_list).ok(), Some(false), "{no_list}: {literal}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_looks_a_value_up_as_the_list_keeps_it() {
+        let in_ids = |negate| {
+            Expression::Condition(Condition::InSet {
+                value_key: "args.id".into(),
+                set_key: "args.ids".into(),
+                negate,
+            })
+        };
+        let two_to_the_53 = 9_007_199_254_740_992.0;
+        for (value, listed) in [
+            (AttributeValue::from("5"), Some(true)),
+            (AttributeValue::from(5_i64), Some(true)),
+            (AttributeValue::from(5.0), Some(true)),
+            (AttributeValue::from(-0.0), Some(true)),
+            (AttributeValue::from(true), Some(true)),
+            (AttributeValue::from("6"), Some(false)),
+            (AttributeValue::from(6_i64), Some(false)),
+            (AttributeValue::from(false), Some(false)),
+            (AttributeValue::from(5.5), None),
+            (AttributeValue::from(f64::NAN), None),
+            (AttributeValue::from(two_to_the_53), None),
+            (AttributeValue::from(-two_to_the_53), None),
+            (AttributeValue::StringSet(["5".to_owned()].into()), None),
+            (AttributeValue::NonScalar, None),
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("args.id", value.clone());
+            let ids = ["5", "0", "true", "9007199254740992"].map(str::to_owned);
+            bag.set("args.ids", std::collections::HashSet::from(ids));
+            for negate in [false, true] {
+                let answer = super::eval_expression(&in_ids(negate), &bag);
+                if let Some(listed) = listed {
+                    assert_eq!(answer.expect("an answer"), listed != negate, "{value:?}");
+                } else {
+                    let reason = answer.expect_err("no answer").reason();
+                    assert!(reason.contains("`args.id`"), "{reason}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn starts_with_tests_a_string_prefix() {
         let mut bag = AttributeBag::new();
         bag.set("http.authorization.credentials", "sk-oai-abc");
@@ -3489,6 +4019,22 @@ mod tests {
         ) -> Result<PluginOutcome, PluginError> {
             panic!("NullPipelinePlugins should not dispatch; got run({name})");
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     #[tokio::test]
@@ -3624,6 +4170,79 @@ mod tests {
                 assert_eq!(stage_index, 1);
             },
             other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_value_is_not_in_the_reason() {
+        let text = || json!("secret-31337");
+        let number = || json!(31_337);
+        for (stage, value) in [
+            (Stage::Type(TypeCheck::Int), text()),
+            (Stage::Type(TypeCheck::Str), number()),
+            (Stage::Type(TypeCheck::Email), text()),
+            (
+                Stage::Length {
+                    min: None,
+                    max: Some(5),
+                },
+                text(),
+            ),
+            (
+                Stage::Length {
+                    min: None,
+                    max: Some(5),
+                },
+                number(),
+            ),
+            (
+                Stage::Range {
+                    min: Some(0),
+                    max: Some(10),
+                },
+                number(),
+            ),
+            (
+                Stage::Range {
+                    min: Some(0),
+                    max: Some(10),
+                },
+                text(),
+            ),
+            (
+                Stage::Enum {
+                    values: vec!["low".to_owned()],
+                },
+                text(),
+            ),
+            (
+                Stage::Enum {
+                    values: vec!["low".to_owned()],
+                },
+                number(),
+            ),
+            (
+                Stage::Regex {
+                    pattern: "^[a-z]+$".to_owned(),
+                },
+                text(),
+            ),
+            (
+                Stage::Regex {
+                    pattern: "^[a-z]+$".to_owned(),
+                },
+                number(),
+            ),
+            (Stage::Mask { keep_last: 2 }, number()),
+        ] {
+            let pipeline = make_pipeline(vec![stage]);
+            match run_pipeline(&pipeline, &value, &AttributeBag::new()).await {
+                FieldOutcome::Deny { reason, .. } => assert!(
+                    !reason.contains("31337"),
+                    "{pipeline:?} shows the value: {reason}"
+                ),
+                other => panic!("{pipeline:?}: expected Deny, got {other:?}"),
+            }
         }
     }
 
@@ -3941,6 +4560,22 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| PluginError::NotFound(name.into()))
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     #[tokio::test]
@@ -4010,6 +4645,106 @@ mod tests {
                 label: "PII".into(),
                 scopes: vec![TaintScope::Session],
             }]
+        );
+    }
+
+    /// A plugin reads the field as it was before the pipeline, so what it
+    /// returns has to be hidden again.
+    #[tokio::test]
+    async fn what_a_stage_hides_stays_hidden_after_a_plugin() {
+        let new_value = |value: serde_json::Value| PluginOutcome {
+            decision: Decision::Allow,
+            taints: Vec::new(),
+            modified_value: Some(value),
+        };
+        let plugins: Arc<dyn PluginInvoker> = Arc::new(PipePlugin {
+            outcomes: std::collections::HashMap::from([
+                ("a".to_owned(), new_value(json!("a-secret"))),
+                ("b".to_owned(), new_value(json!("b-secret"))),
+                ("number".to_owned(), new_value(json!(5))),
+            ]),
+        });
+        let run = |name: &str| Stage::Plugin { name: name.into() };
+        let redact_if = |key: &str| Stage::Redact {
+            condition: Some(Expression::Condition(Condition::IsTrue {
+                key: key.to_owned(),
+            })),
+        };
+        let scan = Stage::Scan {
+            kind: ScanKind::PiiRedact,
+        };
+        let digest = {
+            let hashed = hide(&Stage::Hash, &json!("a-secret"), &AttributeBag::new());
+            hashed.expect("a digest").expect("a new value")
+        };
+        let mut bag = AttributeBag::new();
+        bag.set("yes", true);
+        bag.set("no", false);
+
+        for (stages, expected) in [
+            (
+                vec![Stage::Redact { condition: None }, run("a")],
+                json!("[REDACTED]"),
+            ),
+            (vec![redact_if("yes"), run("a")], json!("[REDACTED]")),
+            (vec![redact_if("no"), run("a")], json!("a-secret")),
+            (vec![scan, run("a")], json!("[REDACTED]")),
+            (vec![Stage::Hash, run("a")], digest),
+            (
+                vec![Stage::Mask { keep_last: 2 }, run("a")],
+                json!("******et"),
+            ),
+            (
+                vec![
+                    Stage::Mask { keep_last: 4 },
+                    run("a"),
+                    Stage::Mask { keep_last: 2 },
+                    run("b"),
+                ],
+                json!("******et"),
+            ),
+            // A check looks at the value that it was written for.
+            (
+                vec![
+                    Stage::Length {
+                        min: None,
+                        max: Some(3),
+                    },
+                    run("a"),
+                ],
+                json!("a-secret"),
+            ),
+        ] {
+            let result = evaluate_pipeline(
+                &make_pipeline(stages.clone()),
+                &json!("raw"),
+                &bag,
+                &plugins,
+                "note",
+                crate::step::DispatchPhase::Pre,
+            )
+            .await;
+            assert_eq!(
+                result.outcome,
+                FieldOutcome::Replace(expected),
+                "{stages:?}"
+            );
+        }
+
+        let stages = vec![Stage::Mask { keep_last: 2 }, run("number")];
+        let result = evaluate_pipeline(
+            &make_pipeline(stages),
+            &json!("raw"),
+            &bag,
+            &plugins,
+            "note",
+            crate::step::DispatchPhase::Pre,
+        )
+        .await;
+        assert!(
+            matches!(result.outcome, FieldOutcome::Deny { stage_index: 1, .. }),
+            "a number cannot be masked: {:?}",
+            result.outcome
         );
     }
 
@@ -4454,6 +5189,22 @@ mod tests {
                 None => Err(PluginError::NotFound(name.into())),
             }
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     /// Null invoker — fails any plugin call (for PDP-only tests).
@@ -4468,6 +5219,22 @@ mod tests {
         ) -> Result<PluginOutcome, PluginError> {
             Err(PluginError::NotFound(name.into()))
         }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
+        }
     }
 
     /// Invoker that panics on every plugin call.
@@ -4481,6 +5248,22 @@ mod tests {
             _invocation: PluginInvocation<'_>,
         ) -> Result<PluginOutcome, PluginError> {
             panic!("plugin blew up mid-branch");
+        }
+
+        async fn take_plugin_edits(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _added: crate::step::AddedPart,
+        ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+            Ok(None)
+        }
+
+        async fn field_after_plugins(
+            &self,
+            _phase: crate::step::DispatchPhase,
+            _location: crate::step::FieldLocation<'_>,
+        ) -> crate::step::FieldAfterPlugins {
+            crate::step::FieldAfterPlugins::Unknown
         }
     }
 
@@ -4665,6 +5448,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ambiguous_attribute_denies_without_calling_the_pdp() {
+        let when = when_pdp("subject.id", vec![Effect::Allow]);
+        for effect in [
+            pdp_step("a"),
+            Effect::Parallel(vec![pdp_step("a"), pdp_step("b")]),
+            when,
+        ] {
+            let mut bag = AttributeBag::new();
+            bag.set("subject.id", "alice");
+            bag.set_ambiguous("http.request_headers.name-marker");
+            let is_condition = matches!(effect, Effect::WhenPdp { .. });
+            let evaluation = evaluate_effects(
+                &[effect],
+                &mut bag,
+                &(Arc::new(UnreachablePdp) as Arc<dyn PdpResolver>),
+                &null_plugins(),
+                &noop_delegations(),
+                &noop_elicitations(),
+                crate::step::DispatchPhase::Pre,
+                &mut crate::route::RoutePayload::new(serde_json::Value::Null),
+            )
+            .await;
+            let Decision::Deny {
+                reason,
+                rule_source,
+            } = evaluation.decision
+            else {
+                panic!("expected deny, got {:?}", evaluation.decision);
+            };
+            let reason = reason.unwrap();
+            assert!(reason.contains("more than one value"), "{reason}");
+            assert!(!reason.contains("name-marker"), "{reason}");
+            if !is_condition {
+                assert_eq!(rule_source, crate::route::AMBIGUOUS_ATTRIBUTE_CODE);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn required_missing_request_denies_without_calling_the_pdp() {
         let mut args = serde_yaml::Mapping::new();
         args.insert("require_llm_request".into(), true.into());
@@ -4682,6 +5504,79 @@ mod tests {
             panic!("expected deny, got {decision:?}");
         };
         assert_eq!(rule_source, crate::route::LLM_REQUEST_MISSING_CODE);
+    }
+
+    #[tokio::test]
+    async fn a_denial_without_a_call_still_runs_on_deny() {
+        let shallow = serde_json::json!({});
+        let too_deep = nested_object(crate::route::MAX_STRUCTURED_DEPTH + 1);
+        let mut needs_request = serde_yaml::Mapping::new();
+        needs_request.insert("require_llm_request".into(), true.into());
+
+        for (ambiguous, input, call_args) in [
+            (
+                Some("http.request_headers.x"),
+                &shallow,
+                serde_yaml::Value::Null,
+            ),
+            (
+                Some("http.response_headers.x"),
+                &shallow,
+                serde_yaml::Value::Null,
+            ),
+            (None, &too_deep, serde_yaml::Value::Null),
+            (None, &shallow, serde_yaml::Value::Mapping(needs_request)),
+        ] {
+            // A reaction may change the reason, but not undo the denial.
+            for changes_reason in [true, false] {
+                let reaction = if changes_reason {
+                    Effect::Deny {
+                        reason: Some("changed".to_owned()),
+                        code: None,
+                    }
+                } else {
+                    Effect::Allow
+                };
+                let step = Effect::Pdp {
+                    call: PdpCall {
+                        dialect: PdpDialect::Cedar,
+                        args: call_args.clone(),
+                    },
+                    on_deny: vec![reaction],
+                    on_allow: vec![],
+                };
+                let mut bag = AttributeBag::new();
+                if let Some(key) = ambiguous {
+                    bag.set_ambiguous(key);
+                }
+                let mut payload =
+                    crate::route::RoutePayload::new(serde_json::Value::Null).with_structured(
+                        crate::route::StructuredInput::new(None, Some(Arc::new(input.clone()))),
+                    );
+
+                let decision = evaluate_effects(
+                    &[step],
+                    &mut bag,
+                    &(Arc::new(UnreachablePdp) as Arc<dyn PdpResolver>),
+                    &null_plugins(),
+                    &noop_delegations(),
+                    &noop_elicitations(),
+                    crate::step::DispatchPhase::Pre,
+                    &mut payload,
+                )
+                .await
+                .decision;
+
+                let Decision::Deny { reason, .. } = decision else {
+                    panic!("expected deny, got {decision:?} for {ambiguous:?} {call_args:?}");
+                };
+                assert_eq!(
+                    reason.as_deref() == Some("changed"),
+                    changes_reason,
+                    "{reason:?} for {ambiguous:?} {call_args:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5541,6 +6436,22 @@ mod tests {
                 }
                 Ok(PluginOutcome::allow())
             }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
+            }
         }
 
         let recorder = Arc::new(NameRecorder {
@@ -5724,6 +6635,22 @@ mod tests {
             ) -> Result<PluginOutcome, PluginError> {
                 panic!("simulated plugin panic");
             }
+
+            async fn take_plugin_edits(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _added: crate::step::AddedPart,
+            ) -> Result<Option<serde_json::Value>, crate::evaluator::Decision> {
+                Ok(None)
+            }
+
+            async fn field_after_plugins(
+                &self,
+                _phase: crate::step::DispatchPhase,
+                _location: crate::step::FieldLocation<'_>,
+            ) -> crate::step::FieldAfterPlugins {
+                crate::step::FieldAfterPlugins::Unknown
+            }
         }
 
         let mut bag = AttributeBag::new();
@@ -5885,6 +6812,38 @@ mod tests {
                 assert_eq!(rule_source, "parallel.branch_panic");
             },
             other => panic!("panicked branch must deny, got {other:?}"),
+        }
+    }
+
+    /// A runtime that is shutting down drops a branch before it ends.
+    #[test]
+    fn parallel_lost_branch_fails_closed() {
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("the runtime starts")
+            .handle()
+            .clone();
+        let _context = stopped.enter();
+
+        let eval = futures::executor::block_on(evaluate_effects(
+            &[Effect::Parallel(vec![Effect::Allow])],
+            &mut AttributeBag::new(),
+            &(Arc::new(FakePdp {
+                decision: Decision::Allow,
+            }) as Arc<dyn PdpResolver>),
+            &(Arc::new(PanicPlugins) as Arc<dyn PluginInvoker>),
+            &noop_delegations(),
+            &noop_elicitations(),
+            crate::step::DispatchPhase::Pre,
+            &mut crate::route::RoutePayload::new(json!({})),
+        ));
+
+        match eval.decision {
+            Decision::Deny {
+                reason: Some(reason),
+                ..
+            } => assert!(reason.contains("branch 0 (allow)"), "{reason}"),
+            other => panic!("a lost branch must deny, got {other:?}"),
         }
     }
 
@@ -6061,6 +7020,27 @@ mod tests {
                 assert_eq!(bag.get_string("elicitation.id"), Some("req-1"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn two_presented_ids_halt_without_asking_the_approver() {
+        // `dispatch` of this one panics.
+        let elicitations: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(RetryElicitor {
+            check: || Ok(approved()),
+            valid: true,
+        });
+        let mut bag = AttributeBag::new();
+        bag.set_ambiguous(crate::step::elicitation_bag_keys::ID);
+        let eval = run_elicit(
+            elicit_effect(None, Some("continue")),
+            &elicitations,
+            &mut bag,
+        )
+        .await;
+        let Decision::Deny { rule_source, .. } = eval.decision else {
+            panic!("expected a denial, got {:?}", eval.decision);
+        };
+        assert_eq!(rule_source, "elicitation.invalid");
     }
 
     #[tokio::test]
@@ -6335,6 +7315,30 @@ mod tests {
             eval.pending.is_some(),
             "pending must survive on_error=continue"
         );
+    }
+
+    /// Config-load rejects these, so only a policy built in code gets here. The
+    /// unanswered approval must not read as a branch that let the call go on.
+    #[tokio::test]
+    async fn an_approval_left_waiting_inside_parallel_denies() {
+        let pending: Arc<dyn crate::step::ElicitationInvoker> = Arc::new(StillPendingElicitor);
+        let approval = elicit_effect(None, Some("continue"));
+        for branch in [
+            approval.clone(),
+            Effect::Sequential(vec![Effect::Allow, approval.clone()]),
+            Effect::Parallel(vec![approval]),
+        ] {
+            let block = Effect::Parallel(vec![Effect::Allow, branch]);
+            let eval = run_elicit(block, &pending, &mut AttributeBag::new()).await;
+            match eval.decision {
+                Decision::Deny {
+                    reason: Some(reason),
+                    ..
+                } => assert!(reason.contains("manager-approver"), "{reason}"),
+                other => panic!("an unanswered approval must deny, got {other:?}"),
+            }
+            assert!(eval.pending.is_none(), "a denied request is not waiting");
+        }
     }
 
     #[tokio::test]
